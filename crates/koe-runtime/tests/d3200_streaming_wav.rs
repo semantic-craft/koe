@@ -278,3 +278,140 @@ fn retry_with_existing_wav_needs_no_second_disk_copy() {
     assert!(fs::read(&path).unwrap() == original);
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn undecodable_opus_does_not_open_a_preexisting_wav_symlink() {
+    for frame in [[0; OPUS_FRAME_BYTES], padded_frame(&[0xff])] {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let opus = OggOpus::mux_raw_frames(&frame);
+        let digest = koe_engine::hash::sha256_hex(&opus);
+        let id = format!("bean-{FILE_ID}-{}", &digest[..16]);
+        let wav = recording_assets::audio_path(&dir.0, &id).unwrap();
+        fs::create_dir(wav.parent().unwrap()).unwrap();
+        let sentinel = dir.0.join("sentinel");
+        fs::write(&sentinel, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&sentinel, &wav).unwrap();
+
+        feed_offline(&mut runtime, 1, &frame);
+        finish(&mut runtime);
+        assert!(runtime.snapshot(NOW)["error"].is_null());
+        assert_eq!(asset_id(&runtime, 1), id);
+        assert_eq!(
+            fs::read(recording_assets::opus_path(&dir.0, &id).unwrap()).unwrap(),
+            opus
+        );
+        assert_eq!(fs::read_link(wav).unwrap(), sentinel);
+        assert_eq!(fs::read(sentinel).unwrap(), b"untouched");
+    }
+}
+
+#[test]
+fn capture_recovery_replaces_a_truncated_or_corrupt_published_wav() {
+    let dir = Sandbox::new();
+    for (id, truncate) in [("truncated", true), ("corrupt", false)] {
+        let mut asset = CaptureAsset::create(&dir.0, id, 16_000).unwrap();
+        asset.append(&[31; 320]).unwrap();
+        drop(asset);
+
+        let wav = recording_assets::audio_path(&dir.0, id).unwrap();
+        let staged = wav.with_extension("capture");
+        let expected = fs::read(&staged).unwrap();
+        let invalid: &[u8] = if truncate {
+            &expected[..44]
+        } else {
+            b"broken RIFF"
+        };
+        fs::write(&wav, invalid).unwrap();
+
+        assert_eq!(CaptureAsset::recover(&dir.0, id).unwrap(), Some(20));
+        assert!(
+            fs::read(&wav).unwrap() == expected,
+            "recovered WAV for {id}"
+        );
+        assert!(
+            staged.exists(),
+            "recovery keeps the source through metadata commit"
+        );
+        CaptureAsset::release_recovered(&dir.0, id).unwrap();
+        assert!(fs::read(&wav).unwrap() == expected);
+    }
+}
+
+#[test]
+fn startup_removes_crash_temps_and_preserves_capture_spools() {
+    let dir = Sandbox::new();
+    let mut asset = CaptureAsset::create(&dir.0, "mic-active", 16_000).unwrap();
+    asset.append(&[7; 320]).unwrap();
+    let audio = dir.0.join("audio");
+    let wav_tmp = audio.join(".bean-5.wav.999.1.tmp");
+    let opus_tmp = audio.join(".bean-5.opus.999.2.tmp");
+    let capture_tmp = audio.join("mic-old.publish-tmp");
+    fs::write(&wav_tmp, b"partial wav").unwrap();
+    fs::write(&opus_tmp, b"partial opus").unwrap();
+    fs::write(&capture_tmp, b"partial capture").unwrap();
+
+    let _runtime = KoeRuntime::open(&dir.0).unwrap();
+    assert!(!wav_tmp.exists(), "startup retains a stale WAV temp");
+    assert!(!opus_tmp.exists(), "startup retains a stale Opus temp");
+    assert!(
+        !capture_tmp.exists(),
+        "startup retains a stale capture publish temp"
+    );
+    assert!(audio.join("mic-active.capture").exists());
+    asset.publish().unwrap();
+}
+
+#[test]
+fn offline_retry_keeps_the_live_record_after_wav_lands_first() {
+    use koe_client_services::product_store::ProductStore;
+    use koe_engine::product::RecordOrigin;
+
+    for restart in [false, true] {
+        let dir = Sandbox::new();
+        let id = "live-salvage";
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        store
+            .transact(|w| {
+                w.insert_record(
+                    id.into(),
+                    "Bean".into(),
+                    RecordOrigin::Bean,
+                    FILE_ID,
+                    NOW,
+                    0,
+                )
+            })
+            .unwrap();
+        drop(store);
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let frame = padded_frame(&REAL_OPUS_20MS_440HZ_PACKET);
+        feed_offline(&mut runtime, 3, &frame);
+
+        let fault = arm_fs_fault(
+            FsFaultPoint::AtomicRename,
+            1,
+            "fixture interrupted Opus publish",
+        );
+        finish(&mut runtime);
+        assert!(runtime
+            .snapshot(NOW)
+            .to_string()
+            .contains("fixture interrupted Opus publish"));
+        assert!(recording_assets::audio_path(&dir.0, id).unwrap().exists());
+        assert!(!recording_assets::opus_path(&dir.0, id).unwrap().exists());
+        drop(fault);
+
+        if restart {
+            drop(runtime);
+            runtime = KoeRuntime::open(&dir.0).unwrap();
+            feed_offline(&mut runtime, 3, &frame);
+            finish(&mut runtime);
+        } else {
+            runtime.poll_timers(0, NOW);
+        }
+        assert_eq!(asset_id(&runtime, 3), id);
+        assert_saved(&dir.0, &runtime, 3, &frame);
+    }
+}

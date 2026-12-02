@@ -14,6 +14,7 @@
 
 use crate::ogg_opus::{OggOpus, FRAME_SIZE};
 use std::{
+    fmt,
     io::{self, Read, Seek, SeekFrom, Write},
     ops::Range,
 };
@@ -21,6 +22,24 @@ use std::{
 const WAV_HEADER_BYTES: usize = 44;
 const MAX_WAV_PCM_BYTES: u32 = u32::MAX - 36;
 const WAV_BATCH_FRAMES: usize = 50;
+
+/// The PCM payload and RIFF overhead exceed the 32-bit container size.
+#[derive(Debug)]
+pub struct WavCapacityExceeded;
+
+impl fmt::Display for WavCapacityExceeded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WAV 音频超出 RIFF 容量")
+    }
+}
+
+impl std::error::Error for WavCapacityExceeded {}
+
+fn checked_pcm_len(bytes: u64, max_pcm_bytes: u32) -> Option<u32> {
+    u32::try_from(bytes)
+        .ok()
+        .filter(|&len| len <= max_pcm_bytes)
+}
 
 /// Standard output sample rate for decoded D3200 WAV files (`48_000` Hz).
 pub const WAV_SAMPLE_RATE: u32 = 48_000;
@@ -478,23 +497,47 @@ impl OpusWave {
         mark_positions_ms: &[u64],
         factory: Option<OpusDecoderFactory>,
     ) -> Option<Vec<u8>> {
+        Self::decode_raw_frames_to_wav_with_limit(
+            raw_opus,
+            sample_rate,
+            mark_positions_ms,
+            factory,
+            MAX_WAV_PCM_BYTES,
+        )
+    }
+
+    fn decode_raw_frames_to_wav_with_limit(
+        raw_opus: &[u8],
+        sample_rate: u32,
+        mark_positions_ms: &[u64],
+        factory: Option<OpusDecoderFactory>,
+        max_pcm_bytes: u32,
+    ) -> Option<Vec<u8>> {
         let mut decoder = raw_frame_decoder(raw_opus, sample_rate, factory)?;
         let mut wav = vec![0; WAV_HEADER_BYTES];
-        wav.reserve_exact(estimated_pcm_bytes(raw_opus, sample_rate));
-        if !decode_frames_into(decoder.as_mut(), raw_opus, &mut wav)
-            || wav.len() == WAV_HEADER_BYTES
-        {
+        wav.try_reserve_exact(
+            estimated_pcm_bytes(raw_opus, sample_rate).min(max_pcm_bytes as usize),
+        )
+        .ok()?;
+        let mut decoded = false;
+        let mut pcm_len = 0;
+        for frame in raw_opus.chunks(FRAME_SIZE) {
+            decoded |= Self::decode_frame_into(decoder.as_mut(), frame, &mut wav);
+            pcm_len = checked_pcm_len((wav.len() - WAV_HEADER_BYTES) as u64, max_pcm_bytes)?;
+        }
+        if !decoded || pcm_len == 0 {
             return None;
         }
         let (header, pcm) = wav.split_at_mut(WAV_HEADER_BYTES);
         Self::overlay_mark_chimes_in_place(pcm, sample_rate, mark_positions_ms);
-        header.copy_from_slice(&Self::wav_header_with_rate(pcm.len() as u32, sample_rate));
+        header.copy_from_slice(&Self::wav_header_with_rate(pcm_len, sample_rate));
         Some(wav)
     }
 
     /// Writes a marked PCM16 WAV to a fresh output, reusing one batch buffer.
-    /// Returns `Ok(false)` without writing when no frames decode. After an I/O error,
-    /// the caller must discard the partially written output.
+    /// Returns `Ok(false)` without writing when no frames decode. An overflow
+    /// carries [`WavCapacityExceeded`] as the I/O error's inner error. Discard the
+    /// partially written output after any error.
     pub fn decode_raw_frames_to_wav_writer<W: Write + Seek>(
         raw_opus: &[u8],
         sample_rate: u32,
@@ -517,19 +560,14 @@ impl OpusWave {
             if !decode_frames_into(decoder.as_mut(), frames, &mut pcm) || pcm.is_empty() {
                 continue;
             }
-            let next = u64::from(written) + pcm.len() as u64;
-            if next > u64::from(MAX_WAV_PCM_BYTES) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "WAV 音频超出 RIFF 容量",
-                ));
-            }
+            let next = checked_pcm_len(u64::from(written) + pcm.len() as u64, MAX_WAV_PCM_BYTES)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, WavCapacityExceeded))?;
             if written == 0 {
                 writer.write_all(&[0; WAV_HEADER_BYTES])?;
             }
             mix_mark_chimes(&mut pcm, sample_rate, &marks, written as usize / 2);
             writer.write_all(&pcm)?;
-            written = next as u32;
+            written = next;
         }
         if written == 0 {
             return Ok(false);
@@ -622,6 +660,20 @@ mod tests {
             sample_rate,
             step: 0,
         }))
+    }
+
+    #[test]
+    fn in_memory_wav_rejects_pcm_beyond_the_riff_limit() {
+        let mut raw = [0; 3 * FRAME_SIZE];
+        for frame in raw.chunks_mut(FRAME_SIZE) {
+            frame[0] = 0x78;
+        }
+        let factory = Some(mock_decoder_factory as OpusDecoderFactory);
+        let decode = |raw| {
+            OpusWave::decode_raw_frames_to_wav_with_limit(raw, WAV_SAMPLE_RATE, &[], factory, 3840)
+        };
+        assert_eq!(decode(&raw[..2 * FRAME_SIZE]).unwrap().len(), 44 + 3840);
+        assert!(decode(&raw).is_none());
     }
 
     #[test]

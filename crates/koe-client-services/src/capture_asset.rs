@@ -84,16 +84,31 @@ impl CaptureAsset {
             Err(e) => return Err(io_error(e)),
         };
         let file_len = file.metadata().map_err(io_error)?.len();
-        let duration = koe_engine::wav::pcm_wave_duration(&mut file, file_len)
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::InvalidData {
-                    format!("未完成录音格式无效：{:?}", e.to_string())
-                } else {
-                    io_error(e)
+        let duration = koe_engine::wav::pcm_wave_duration(&mut file, file_len).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                format!("未完成录音格式无效：{:?}", e.to_string())
+            } else {
+                io_error(e)
+            }
+        })?;
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => {
+                let mut existing = File::open(&target).map_err(io_error)?;
+                let len = existing.metadata().map_err(io_error)?.len();
+                match koe_engine::wav::pcm_wave_duration(&mut existing, len) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        drop(existing);
+                        copy_staging_atomically(&staging, &target).map_err(io_error)?;
+                    }
+                    Err(e) => return Err(io_error(e)),
                 }
-            })?;
-        if !target.exists() {
-            publish_staging_file(&staging, &target).map_err(io_error)?;
+            }
+            Ok(_) => return Err("目标录音不是普通文件".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                publish_staging_file(&staging, &target).map_err(io_error)?;
+            }
+            Err(e) => return Err(io_error(e)),
         }
         File::open(&target)
             .and_then(|f| f.sync_all())
@@ -196,27 +211,31 @@ where
                     "target audio already exists",
                 ));
             }
-            let tmp_path = target.with_extension("publish-tmp");
-            let _ = fs::remove_file(&tmp_path);
-            let result = (|| -> std::io::Result<()> {
-                let mut src = File::open(staging)?;
-                let mut tmp = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&tmp_path)?;
-                std::io::copy(&mut src, &mut tmp)?;
-                tmp.sync_all()?;
-                drop(tmp);
-                fs::rename(&tmp_path, target)?;
-                Ok(())
-            })();
-            if result.is_err() {
-                let _ = fs::remove_file(&tmp_path);
-            }
-            result
+            copy_staging_atomically(staging, target)
         }
         Err(err) => Err(err),
     }
+}
+
+fn copy_staging_atomically(staging: &Path, target: &Path) -> std::io::Result<()> {
+    let tmp_path = target.with_extension("publish-tmp");
+    let _ = fs::remove_file(&tmp_path);
+    let result = (|| -> std::io::Result<()> {
+        let mut src = File::open(staging)?;
+        let mut tmp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        std::io::copy(&mut src, &mut tmp)?;
+        tmp.sync_all()?;
+        drop(tmp);
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
 }
 
 fn io_error(e: std::io::Error) -> String {
