@@ -1160,7 +1160,27 @@ fn review_ble_duplicate_peer_keeps_key_and_rotated_peer_clears_it() {
         now,
     );
 
-    for (frame, key_ready) in [(&initial, true), (&reply([0x38; 32]).0, false)] {
+    // The scalar n - k produces -P and the same ECDH shared X as k.
+    let mut negative = [
+        0xffu8, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63,
+        0x25, 0x51,
+    ];
+    let mut borrow = 0i16;
+    for byte in negative.iter_mut().rev() {
+        let difference = i16::from(*byte) - 0x37 - borrow;
+        *byte = difference as u8;
+        borrow = i16::from(difference < 0);
+    }
+    let (opposite, opposite_shared) = reply(negative);
+    assert_ne!(opposite[9..74], initial[9..74]);
+    assert_eq!(opposite_shared, shared);
+
+    for (frame, key_ready) in [
+        (&initial, true),
+        (&opposite, true),
+        (&reply([0x38; 32]).0, false),
+    ] {
         runtime.ingest_ble_chunk(frame, now + 1);
         let bundle: DiagnosticsBundle =
             serde_json::from_str(&runtime.export_diagnostics_json(now + 1)).unwrap();
@@ -1268,24 +1288,90 @@ fn review_ble_coalesced_file_end_switches_to_plaintext_audio() {
     let replay = TempWorkspace::new("file-switch-replay");
     let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
     assert_eq!(report.snapshot_summary.record_count, 2);
-    let second_file_digest = |workspace: &TempWorkspace| {
-        let path = fs::read_dir(workspace.0.join("audio"))
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("bean-902-")
-                    && path
-                        .extension()
-                        .is_some_and(|extension| extension == "opus")
-            })
-            .expect("the second recording must have a persisted Opus asset");
-        koe_engine::sha256_hex(&fs::read(path).unwrap())
-    };
-    assert_eq!(second_file_digest(&replay), second_file_digest(&live));
+    assert_eq!(opus_digest(&replay, 902), opus_digest(&live, 902));
+}
+
+fn opus_digest(workspace: &TempWorkspace, file_id: u32) -> String {
+    let prefix = format!("bean-{file_id}-");
+    let path = fs::read_dir(workspace.0.join("audio"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "opus")
+        })
+        .expect("recording must have a persisted Opus asset");
+    koe_engine::sha256_hex(&fs::read(path).unwrap())
+}
+
+#[test]
+fn review_ble_premature_done_keeps_encrypted_audio_within_notification() {
+    let now = 1_800_120_000;
+    let live = TempWorkspace::new("premature-done");
+    let mut runtime = open_replay_fixture(&live, now);
+    let session_key = connect_deterministic_bean(&mut runtime, "premature-done", now);
+    let key = [0xB9; 32];
+    let nonce = [0xC7; 16];
+    runtime.ingest_ble_chunk(
+        &build_file_head_rx(&session_key, 901, 332, &key, &nonce),
+        now,
+    );
+    runtime.ingest_ble_chunk(&build_encrypted_audio_rx(0, &key, &nonce), now);
+    let done = build_rx_frame(0x1A, 0x0A, &[]);
+    let audio = build_encrypted_audio_rx(1, &key, &nonce);
+    runtime.ingest_ble_chunk(&[&done[..], &audio, &done].concat(), now + 1);
+    let bundle = runtime.export_diagnostics_bundle(now + 1);
+    let replay = TempWorkspace::new("premature-done-replay");
+    let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+    assert_eq!(report.doctor["runtimeState"], bundle.doctor["runtimeState"]);
+    assert_eq!(report.snapshot_summary.record_count, 1);
+    assert_eq!(opus_digest(&replay, 901), opus_digest(&live, 901));
+}
+
+#[test]
+fn review_ble_replays_65_reconnects_within_recorder_capacity() {
+    let now = 1_800_120_000;
+    let live = TempWorkspace::new("many-reconnects");
+    let mut runtime = open_replay_fixture(&live, now);
+    for i in 0..=65 {
+        if i > 0 {
+            dispatch(
+                &mut runtime,
+                json!({"type": "device_event", "event": "disconnected", "connectionId": "reconnect"}),
+                now + i,
+            );
+        }
+        connect_deterministic_bean(&mut runtime, "reconnect", now + i);
+    }
+    let bundle = runtime.export_diagnostics_bundle(now + 65);
+    assert_eq!(bundle.flight_recorder.dropped_count, 0);
+    let replay = TempWorkspace::new("many-reconnects-replay");
+    let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+    assert_eq!(report.doctor["runtimeState"], bundle.doctor["runtimeState"]);
+    assert_eq!(report.doctor["device"], bundle.doctor["device"]);
+
+    let rejected_reply = json!({"cmd": 46, "sub": 1, "status": 1, "payload": {"type": "handshake", "data": {"accepted": false}}});
+    let rejected_only = bundle_with_ble_frames(now, &[vec![rejected_reply; 513]]);
+    let rejected_replay = TempWorkspace::new("rejected-replies-replay");
+    assert!(KoeRuntime::replay_bundle(&rejected_replay.0, &rejected_only).is_ok());
+}
+
+#[test]
+fn review_ble_preflight_rejects_total_catalog_metadata_before_open() {
+    let now = 1_800_120_000;
+    let page = json!({"cmd": 27, "sub": 14, "status": 1, "payload": {"type": "metadata", "data": vec![0u8; 32_768]}});
+    let groups = vec![vec![page]; 9];
+    let bundle = bundle_with_ble_frames(now, &groups);
+    let replay = TempWorkspace::new("total-catalog-metadata");
+    let error = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap_err();
+    assert!(error.contains("元数据总量"), "{error}");
+    assert_eq!(fs::read_dir(&replay.0).unwrap().count(), 0);
 }
 
 fn bundle_with_ble_frames(now: u64, frame_groups: &[Vec<Value>]) -> DiagnosticsBundle {
@@ -1351,8 +1437,9 @@ fn review_ble_preflight_rejects_handshake_and_metadata_work_before_open() {
     assert_eq!(fs::read_dir(&replay.0).unwrap().count(), 0);
 
     let mut legacy = bundle_with_ble_frames(now, &[]);
-    let wire = build_rx_frame(0x2E, 1, &[0; 97]).repeat(65);
-    for (index, chunk) in wire.chunks(20).enumerate() {
+    let wire = build_rx_frame(0x2E, 1, &[0; 97]).repeat(513);
+    let (prefix, rest) = wire.split_at(3);
+    for (index, chunk) in std::iter::once(prefix).chain(rest.chunks(185)).enumerate() {
         legacy
             .flight_recorder
             .entries

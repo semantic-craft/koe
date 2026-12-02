@@ -40,8 +40,10 @@ const MAX_SINGLE_ENTRY_BYTES: usize = 128 * 1024;
 const MAX_REPLAY_BLE_FRAMES: u64 = MAX_REPLAY_BLE_SLICES;
 const MAX_REPLAY_BLE_OTHER_FRAMES: u64 = 131_072;
 const MAX_NOTIFICATION_FRAMES: u64 = (MAX_SINGLE_ENTRY_BYTES / 10) as u64;
-const MAX_REPLAY_BLE_HANDSHAKES: u64 = 64;
+const MAX_REPLAY_BLE_HANDSHAKES: u64 = 512;
 const MAX_REPLAY_BLE_METADATA_BYTES: usize = MAX_SINGLE_ENTRY_BYTES / 4;
+const MAX_REPLAY_TOTAL_METADATA_BYTES: usize = 256 * 1024;
+const MAX_REPLAY_PREVIEW_OPUS_BYTES: usize = 8 * MAX_REPLAY_BLE_SLICES as usize * OPUS_FRAME_BYTES;
 const MAX_RECORDED_COMMAND_TYPE_BYTES: usize = 128;
 const MAX_TZ_OFFSET_SECS: i32 = 86_399;
 const INVALID_DISPATCH_SENTINEL: &str = "__invalid_dispatch_json";
@@ -243,14 +245,14 @@ enum BlePayload {
 }
 
 #[derive(Default)]
-struct PeerKeyEpoch {
+struct SessionKeyEpoch {
     fingerprint: Option<[u8; 32]>,
     epoch: u32,
 }
 
-impl PeerKeyEpoch {
-    fn accept(&mut self, public_key: &[u8]) -> u32 {
-        let fingerprint = sha256(public_key);
+impl SessionKeyEpoch {
+    fn accept(&mut self, session_key: &[u8; 32]) -> u32 {
+        let fingerprint = sha256(session_key);
         if self.fingerprint.is_some_and(|last| last != fingerprint) {
             self.epoch = self.epoch.saturating_add(1);
         }
@@ -264,7 +266,7 @@ impl ScrubbedBleFrame {
         packet: DecodedPacket,
         session: &TransportSession,
         session_key: &mut Option<[u8; 32]>,
-        peer_key_epoch: &mut PeerKeyEpoch,
+        session_key_epoch: &mut SessionKeyEpoch,
     ) -> Self {
         let payload = &packet.payload;
         let cmd = packet.cmd_type;
@@ -278,8 +280,9 @@ impl ScrubbedBleFrame {
                         .filter(|shared| shared == expected)
                 });
                 let key_epoch = shared.map_or(0, |shared| {
-                    *session_key = Some(derive_session_key(&shared));
-                    peer_key_epoch.accept(&payload[..65])
+                    let derived = derive_session_key(&shared);
+                    *session_key = Some(derived);
+                    session_key_epoch.accept(&derived)
                 });
                 BlePayload::Handshake {
                     accepted: shared.is_some(),
@@ -454,7 +457,7 @@ pub(crate) struct FlightRecorder {
     entries: VecDeque<(FlightRecorderEntry, usize, bool)>,
     ble_framer: FrameReassembler,
     replay_discarded_bytes: Option<usize>,
-    peer_key_epoch: PeerKeyEpoch,
+    session_key_epoch: SessionKeyEpoch,
 }
 
 impl Default for FlightRecorder {
@@ -476,7 +479,7 @@ impl FlightRecorder {
             entries: VecDeque::with_capacity(cap.min(64)),
             ble_framer: FrameReassembler::new(),
             replay_discarded_bytes: None,
-            peer_key_epoch: PeerKeyEpoch::default(),
+            session_key_epoch: SessionKeyEpoch::default(),
         }
     }
 
@@ -520,7 +523,7 @@ impl FlightRecorder {
                 packet,
                 session,
                 &mut session_key,
-                &mut self.peer_key_epoch,
+                &mut self.session_key_epoch,
             );
             if matches!(frame.payload, BlePayload::Ignored) {
                 if let Some(previous) = frames.last_mut() {
@@ -869,6 +872,7 @@ const REPLAY_SESSION_NONCE: [u8; 16] = [0x33; 16];
 struct BleReplay {
     client_public_key: Option<[u8; 65]>,
     audio_cipher: AesCtrStreamDecrypt,
+    preview_opus_bytes: usize,
 }
 
 impl BleReplay {
@@ -877,6 +881,7 @@ impl BleReplay {
             client_public_key: None,
             audio_cipher: AesCtrStreamDecrypt::new(&REPLAY_FILE_KEY, &REPLAY_FILE_NONCE)
                 .ok_or("无法初始化回放音频密码")?,
+            preview_opus_bytes: 0,
         })
     }
 
@@ -892,16 +897,43 @@ impl BleReplay {
     }
 
     fn ingest_notification(
-        &self,
+        &mut self,
         runtime: &mut KoeRuntime,
         frames: &[ScrubbedBleFrame],
         discarded_bytes: usize,
         now: u64,
     ) -> Result<(), String> {
-        let mut session_key = runtime.device.session.session_key;
-        let mut audio_key_available = runtime.device.session.active_file_key.is_some();
+        let session = &runtime.device.session;
+        // Preview the prefix with the real transport rules, then commit one notification.
+        let preview_until = frames
+            .iter()
+            .rposition(|frame| {
+                matches!(
+                    frame.payload,
+                    BlePayload::Audio(_) | BlePayload::FileHead { sealed: true, .. }
+                )
+            })
+            .filter(|&end| {
+                frames[..end].iter().any(|frame| {
+                    !matches!(
+                        frame.payload,
+                        BlePayload::Audio(_) | BlePayload::Ignored | BlePayload::IgnoredRun(_)
+                    )
+                })
+            })
+            .unwrap_or(0);
+        let mut preview = if preview_until > 0 {
+            self.preview_opus_bytes += session.opus_buffer.len();
+            if self.preview_opus_bytes > MAX_REPLAY_PREVIEW_OPUS_BYTES {
+                return Err("诊断包的 BLE 混合通知预演超过回放上限".into());
+            }
+            Some(session.clone())
+        } else {
+            None
+        };
         let mut notification = Vec::new();
-        for frame in frames {
+        for (index, frame) in frames.iter().enumerate() {
+            let state = preview.as_ref().unwrap_or(session);
             let mut payload = Vec::new();
             match &frame.payload {
                 BlePayload::Ignored => {
@@ -915,9 +947,6 @@ impl BleReplay {
                     continue;
                 }
                 BlePayload::Metadata(bytes) => {
-                    if matches!((frame.cmd, frame.sub), (0x1A | 0x1B, 0x09 | 0x0A)) {
-                        audio_key_available = false;
-                    }
                     payload = scrub_ble_metadata(frame.cmd, frame.sub, bytes).unwrap_or_default();
                 }
                 BlePayload::Handshake {
@@ -936,11 +965,6 @@ impl BleReplay {
                             .ok_or("无法生成回放设备公钥")?;
                         let shared = DeviceCrypto::p256_ecdh_shared_secret(&private, &client)
                             .ok_or("无法建立回放设备会话密钥")?;
-                        let key = Some(derive_session_key(&shared));
-                        if key != session_key {
-                            audio_key_available = false;
-                        }
-                        session_key = key;
                         payload.extend_from_slice(&public);
                         payload.extend_from_slice(&shared);
                     }
@@ -952,10 +976,9 @@ impl BleReplay {
                     sealed,
                     key_available,
                 } => {
-                    if *key_available && session_key.is_none() {
+                    if *key_available && state.session_key.is_none() {
                         return Err("BLE 文件头需要已建立的回放会话密钥".into());
                     }
-                    audio_key_available = *key_available;
                     payload.extend_from_slice(&file_id.to_le_bytes());
                     payload.extend_from_slice(&file_size.to_le_bytes());
                     if *sealed {
@@ -966,7 +989,7 @@ impl BleReplay {
                             material[..14].copy_from_slice(FILE_KEY_MAGIC);
                             material[14..].copy_from_slice(&REPLAY_FILE_KEY);
                         }
-                        let wrapped = session_key.as_ref().and_then(|key| {
+                        let wrapped = state.session_key.as_ref().and_then(|key| {
                             DeviceCrypto::aes_ctr_decrypt(&material, key, &REPLAY_SESSION_NONCE)
                         });
                         payload.extend_from_slice(wrapped.as_deref().unwrap_or(&[0; 46]));
@@ -981,11 +1004,12 @@ impl BleReplay {
                         payload.extend_from_slice(&self.audio_payload(
                             sequence,
                             mark,
-                            audio_key_available,
+                            state.active_file_key.is_some() && state.active_nonce.is_some(),
                         ));
                     }
                 }
             }
+            let start = notification.len();
             append_rx_frame(
                 &mut notification,
                 frame.status,
@@ -993,6 +1017,12 @@ impl BleReplay {
                 frame.sub,
                 &payload,
             )?;
+            if index < preview_until {
+                if let Some(preview) = &mut preview {
+                    let packet = DecodedPacket::from_bytes(&notification[start..]);
+                    preview.ingest_ble_frame(&packet, now);
+                }
+            }
         }
         // Preserve recorder accounting without regenerating malformed wire bytes.
         runtime.flight_recorder.replay_discarded_bytes = Some(discarded_bytes);
@@ -1543,6 +1573,7 @@ impl KoeRuntime {
         let mut ble_frames = 0u64;
         let mut other_ble_frames = 0u64;
         let mut handshakes = 0u64;
+        let mut metadata_bytes = 0usize;
         let mut legacy_hex_bytes = 0usize;
         let mut legacy_tail = Vec::new();
         for entry in &bundle.flight_recorder.entries {
@@ -1602,16 +1633,21 @@ impl KoeRuntime {
                                 (u64::from(*count), false)
                             }
                             BlePayload::IgnoredRun(_) => return Err("无效的 BLE 忽略帧计数".into()),
-                            BlePayload::Metadata(bytes)
-                                if bytes.len() > MAX_REPLAY_BLE_METADATA_BYTES =>
-                            {
-                                return Err("单个 BLE 帧的元数据超过回放上限".into());
+                            BlePayload::Metadata(bytes) => {
+                                if bytes.len() > MAX_REPLAY_BLE_METADATA_BYTES {
+                                    return Err("单个 BLE 帧的元数据超过回放上限".into());
+                                }
+                                metadata_bytes += bytes.len();
+                                if metadata_bytes > MAX_REPLAY_TOTAL_METADATA_BYTES {
+                                    return Err("诊断包的 BLE 元数据总量超过回放上限".into());
+                                }
+                                (1, false)
                             }
-                            BlePayload::Handshake { .. } => {
+                            BlePayload::Handshake { accepted, .. } => {
                                 if (frame.cmd, frame.sub) != (0x2E, 0x01) {
                                     return Err("无效的 BLE 握手命令".into());
                                 }
-                                handshakes += 1;
+                                handshakes += u64::from(*accepted);
                                 (1, false)
                             }
                             _ => (1, false),
