@@ -7,8 +7,11 @@ use crate::{
     command::{CaptureAction, CaptureMode},
     *,
 };
+use koe_engine::frame::DecodedPacket;
 use serde::Serialize;
 use serde_json::json;
+
+const MAX_DEFERRED_BEAN_FRAMES: usize = 2_048;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +57,7 @@ impl KoeRuntime {
     pub(crate) fn bean_capture_pending(&self) -> bool {
         self.is_bean_meeting_recording()
             || self.device.session.pending_realtime_subscribe
+            || !self.captures.bean_frames.is_empty()
             || !self.captures.active.is_empty()
             || self.device.finalized.iter().any(|recording| {
                 recording.is_realtime
@@ -123,10 +127,26 @@ impl KoeRuntime {
         if self.device.explicitly_disconnected {
             return false;
         }
-        let frames = self.device.session.reassemble_ble_frames(bytes);
-        let received = !frames.is_empty();
-        self.captures.bean_frames.extend(frames);
-        self.drain_all_day_bean_ble(now).0 || received
+        let mut frames = self.device.session.reassemble_ble_frames(bytes).into_iter();
+        let mut changed = frames.len() != 0;
+        loop {
+            let room = MAX_DEFERRED_BEAN_FRAMES - self.captures.bean_frames.len();
+            self.captures.bean_frames.extend(frames.by_ref().take(room));
+            let (progress, drained) = self.drain_all_day_bean_ble(now);
+            changed |= progress;
+            if frames.len() == 0 {
+                break;
+            }
+            if !drained && self.captures.bean_frames.len() == MAX_DEFERRED_BEAN_FRAMES {
+                if !self.captures.bean_backpressured {
+                    self.captures.bean_backpressured = true;
+                    self.stop_device_recording();
+                }
+                self.set_error("录音豆音频持续保存失败，缓冲已满，已请求停止录音");
+                break;
+            }
+        }
+        changed
     }
 
     pub(crate) fn drain_all_day_bean_ble(&mut self, now: u64) -> (bool, bool) {
@@ -140,23 +160,32 @@ impl KoeRuntime {
             let Some(frame) = self.captures.bean_frames.pop_front() else {
                 return (changed, true);
             };
-            let was_paused = self.device.session.realtime_paused();
-            let outcome = self.device.session.ingest_ble_frame(&frame, now);
-            changed |= self.device.accept(outcome);
-            if was_paused != self.device.session.realtime_paused() {
-                if let Some(vad) = &mut self.captures.all_day_vad {
-                    vad.on_pause_resume();
-                }
-            }
+            changed |= self.apply_all_day_bean_frame(&frame, now);
         }
     }
 
-    pub(crate) fn close_all_day_bean_ble(&mut self, now: u64) {
-        if self.active_capture.all_day_is_bean() {
-            self.drain_all_day_bean_ble(now);
+    fn apply_all_day_bean_frame(&mut self, frame: &DecodedPacket, now: u64) -> bool {
+        let was_paused = self.device.session.realtime_paused();
+        let outcome = self.device.session.ingest_ble_frame(frame, now);
+        let changed = self.device.accept(outcome);
+        if was_paused != self.device.session.realtime_paused() {
+            if let Some(vad) = &mut self.captures.all_day_vad {
+                vad.on_pause_resume();
+            }
         }
-        // Unapplied frames belong to the previous transport, even if the connection ID is reused.
-        self.captures.bean_frames.clear();
+        changed
+    }
+
+    pub(crate) fn close_all_day_bean_ble(&mut self, now: u64) {
+        if self.active_capture.all_day_is_bean() && !self.drain_all_day_bean_ble(now).1 {
+            // The old link still owns these frames and its decryptor. Only disk work can wait.
+            self.checkpoint_deferred_bean(now);
+            while let Some(frame) = self.captures.bean_frames.pop_front() {
+                self.apply_all_day_bean_frame(&frame, now);
+                self.checkpoint_deferred_bean(now);
+            }
+        }
+        self.captures.bean_backpressured = false;
     }
 
     pub(crate) fn capture_action(

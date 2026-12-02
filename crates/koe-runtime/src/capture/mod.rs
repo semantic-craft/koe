@@ -278,6 +278,9 @@ pub(crate) struct Captures {
     pub(crate) targets: VecDeque<(u32, String)>,
     pub(super) all_day_vad: Option<AllDayVadSegmenter>,
     pub(super) bean_frames: VecDeque<DecodedPacket>,
+    bean_backpressured: bool,
+    // The prefix of capture events whose wire boundaries were sealed without storage.
+    bean_sealed_events: usize,
 }
 
 const BEAN_HARD_CAP_SLICES: u32 = (all_day::SEGMENT_MS / SliceMark::SLICE_DURATION_MS) as u32;
@@ -384,7 +387,11 @@ impl KoeRuntime {
                 }
                 CaptureEvent::Audio { file_id, mut pcm16 } => {
                     let id = self.ensure_capture(file_id, now)?;
-                    let rollover = self.bean_rollover(file_id, &pcm16)?;
+                    let rollover = if self.captures.bean_sealed_events == 0 {
+                        self.bean_rollover(file_id, &pcm16)?
+                    } else {
+                        None
+                    };
                     let tail = rollover
                         .map(|(_, prefix_bytes)| pcm16.split_off(prefix_bytes))
                         .unwrap_or_default();
@@ -409,6 +416,16 @@ impl KoeRuntime {
                     }
                 }
                 CaptureEvent::Finished { file_id, saved } => {
+                    if saved
+                        && self.active_capture.all_day_is_bean()
+                        && !self.captures.active.contains_key(&file_id)
+                        && self.device.finalized.iter().any(|recording| {
+                            recording.is_realtime && recording.entry.id == file_id
+                        })
+                    {
+                        // Zero-only segments may have neither a Started nor an Audio event.
+                        self.ensure_capture(file_id, now)?;
+                    }
                     let id = self.captures.active.remove(&file_id);
                     if let Some(id) = &id {
                         self.finish_speech(id);
@@ -463,6 +480,7 @@ impl KoeRuntime {
                 }
             }
             self.device.captures.pop_front();
+            self.captures.bean_sealed_events = self.captures.bean_sealed_events.saturating_sub(1);
         }
         // Raw Opus may advance without emitting a decoded audio event.
         while self.active_capture.all_day_is_bean()
@@ -480,6 +498,40 @@ impl KoeRuntime {
         }
         Ok(())
     }
+
+    fn checkpoint_deferred_bean(&mut self, now: u64) {
+        let session = &mut self.device.session;
+        let slices = session.received_slice_count();
+        if let Some(file_id) = session.active_file_id {
+            if session.active_is_realtime && slices >= BEAN_HARD_CAP_SLICES {
+                let suffix_bytes = session.realtime_suffix_pcm_bytes(slices - BEAN_HARD_CAP_SLICES);
+                if let Some(recording) = session.checkpoint_realtime_prefix(BEAN_HARD_CAP_SLICES, now)
+                {
+                    // One protocol frame emits at most one PCM event. Keep its suffix in
+                    // the same event queue, after the boundary that will bind the saved prefix.
+                    let tail = if self.device.captures.len() > self.captures.bean_sealed_events {
+                        match self.device.captures.back_mut() {
+                            Some(CaptureEvent::Audio { file_id: queued, pcm16 })
+                                if *queued == file_id =>
+                            {
+                                pcm16.split_off(pcm16.len().saturating_sub(suffix_bytes))
+                            }
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    self.device.finalized.push(recording);
+                    self.device.captures.push_back(CaptureEvent::Finished { file_id, saved: true });
+                    if !tail.is_empty() {
+                        self.device.captures.push_back(CaptureEvent::Audio { file_id, pcm16: tail });
+                    }
+                }
+            }
+        }
+        self.captures.bean_sealed_events = self.device.captures.len();
+    }
+
     fn stage_bean_checkpoint(&mut self, file_id: u32, id: String, recording: FinalizedRecording) {
         if let Some(vad) = &mut self.captures.all_day_vad {
             vad.reset_segment();

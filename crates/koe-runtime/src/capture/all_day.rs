@@ -41,6 +41,7 @@ impl KoeRuntime {
             _ => return Err(format!("请选择 {}或录音豆", self.platform.mic_label())),
         }
         self.captures.all_day_vad = None;
+        self.captures.bean_backpressured = false;
         Ok(())
     }
 

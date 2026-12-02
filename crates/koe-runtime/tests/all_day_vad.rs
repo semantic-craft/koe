@@ -1069,3 +1069,153 @@ fn assert_bean_done_retries_registration(disconnect: bool) {
     assert_eq!(records[1].aggregate.bookmarks, [299_980]);
     assert_eq!(records[2].aggregate.bookmarks, [0]);
 }
+
+#[test]
+fn bean_disconnect_preserves_deferred_audio_and_marks_while_storage_is_down() {
+    for file_done in [false, true] {
+        assert_bean_disconnect_preserves_deferred_audio_and_marks(file_done);
+    }
+}
+
+fn assert_bean_disconnect_preserves_deferred_audio_and_marks(file_done: bool) {
+    use koe_engine::ogg_opus::OggOpus;
+    use koe_engine::wav::OpusWave;
+
+    let dir = Sandbox::new();
+    let (mut runtime, cipher) = start_bean(&dir.0);
+    command(
+        &mut runtime,
+        json!({"type":"configure_speech","engine":"apple_speech"}),
+    );
+    command(
+        &mut runtime,
+        json!({"type":"local_asr_readiness","state":"ready","message":"ready"}),
+    );
+    bean_zeroes(&mut runtime, &cipher, 0, 29_999);
+
+    let faults: Vec<_> = (0..12)
+        .map(|_| arm_fs_fault(FsFaultPoint::AtomicRename, 0, "disk still full"))
+        .collect();
+    let tone = REAL_OPUS_20MS_440HZ_PACKET.as_slice();
+    let mut notification =
+        bean_audio_packets(&cipher, 29_999, [tone, OPUS_SILENCE], &[29_999, 30_000]);
+    notification.extend(bean_audio(&cipher, 30_001, 20, tone, &[30_002]));
+    if file_done {
+        notification.extend(bean_done());
+    }
+    runtime.ingest_ble_chunk(&notification, NOW);
+    let reply: Value = ok(serde_json::from_str(&runtime.dispatch_json(
+        &json!({"type":"device_event","event":"disconnected","connectionId":"vad-fixture"})
+            .to_string(),
+        NOW,
+    )));
+    assert!(reply["error"].to_string().contains("disk still full"), "{reply}");
+    drop(faults);
+    runtime.poll_timers(0, NOW);
+
+    let mut decoder = koe_opus::create_libopus_decoder(16_000)
+        .unwrap_or_else(|| panic!("missing fixture decoder"));
+    let mut expected_prefix = Vec::new();
+    assert!(decoder.decode_trimmed_packet(tone, &mut expected_prefix));
+    let mut expected_tail = Vec::new();
+    assert!(decoder.decode_trimmed_packet(OPUS_SILENCE, &mut expected_tail));
+    for _ in 0..20 {
+        assert!(decoder.decode_trimmed_packet(tone, &mut expected_tail));
+    }
+    let (first_op, first_pcm) = apple_pcm(&mut runtime);
+    assert_eq!(first_pcm, expected_prefix);
+    command(
+        &mut runtime,
+        json!({"type":"local_asr_finished","operationId":first_op}),
+    );
+    runtime.poll_timers(0, NOW);
+    let (second_op, second_pcm) = apple_pcm(&mut runtime);
+    assert_ne!(first_op, second_op);
+    assert_eq!(second_pcm, expected_tail);
+    drop(runtime);
+
+    let reopened = ok(KoeRuntime::open(&dir.0));
+    let mut records: Vec<_> = reopened.workspace().records().values().collect();
+    records.sort_by_key(|record| record.all_day.as_ref().map(|segment| segment.ordinal));
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.aggregate.duration_ms)
+            .collect::<Vec<_>>(),
+        [300_000, 300_000, 420]
+    );
+
+    let mut prefix = vec![0; 15_000 * OPUS_FRAME_BYTES];
+    prefix[14_999 * OPUS_FRAME_BYTES..][..tone.len()].copy_from_slice(tone);
+    let mut tail = vec![0; 21 * OPUS_FRAME_BYTES];
+    tail[..OPUS_SILENCE.len()].copy_from_slice(OPUS_SILENCE);
+    for packet in &mut tail.as_chunks_mut::<OPUS_FRAME_BYTES>().0[1..] {
+        packet[..tone.len()].copy_from_slice(tone);
+    }
+    for (record, raw, marks) in [
+        (records[1], prefix, &[299_980][..]),
+        (records[2], tail, &[0, 40][..]),
+    ] {
+        assert_eq!(record.aggregate.bookmarks, marks);
+        let id = &record.aggregate.recording_id;
+        let opus = ok(std::fs::read(ok(recording_assets::opus_path(&dir.0, id))));
+        assert_eq!(opus, OggOpus::mux_raw_frames(&raw));
+        let wav = ok(std::fs::read(ok(recording_assets::audio_path(&dir.0, id))));
+        let expected_wav = OpusWave::decode_raw_frames_to_wav(
+            &raw,
+            48_000,
+            marks,
+            Some(koe_opus::create_libopus_decoder),
+        );
+        assert_eq!(Some(wav), expected_wav);
+    }
+}
+
+#[test]
+fn bean_storage_backpressure_stops_recording_without_evicting_accepted_frames() {
+    use koe_engine::commands::DeviceCommands;
+
+    const LIMIT: u32 = 2_048;
+    let dir = Sandbox::new();
+    let (mut runtime, cipher) = start_bean(&dir.0);
+    bean_zeroes(&mut runtime, &cipher, 0, 29_999);
+    runtime.drain_outbound_ble_frames();
+    let faults: Vec<_> = (0..32)
+        .map(|_| arm_fs_fault(FsFaultPoint::AtomicRename, 0, "disk still full"))
+        .collect();
+    // The first frame hits the cap and cannot register a record. Each subsequent wire
+    // frame is one slice, so the length of the saved tail measures the admitted queue.
+    runtime.ingest_ble_chunk(&bean_audio(&cipher, 29_999, 1, &[], &[]), NOW);
+    let frames: Vec<_> = (30_000..30_000 + LIMIT + 3)
+        .map(|seq| bean_audio(&cipher, seq, 1, &[], &[30_000, 30_000 + LIMIT - 1]))
+        .collect();
+    for batch in frames[..LIMIT as usize].chunks(256) {
+        runtime.ingest_ble_chunk(&batch.concat(), NOW);
+    }
+    let stop = DeviceCommands::pause_record();
+    assert!(!runtime.drain_outbound_ble_frames().contains(&stop));
+    for frame in &frames[LIMIT as usize..] {
+        runtime.ingest_ble_chunk(frame, NOW);
+        let commands = runtime.drain_outbound_ble_frames();
+        if frame == &frames[LIMIT as usize] {
+            assert!(commands.contains(&stop), "missing backpressure stop");
+            let snapshot = runtime.snapshot_json(NOW);
+            assert!(snapshot.contains("持续保存失败"), "{snapshot}");
+        } else {
+            assert!(!commands.contains(&stop), "repeated backpressure stop");
+        }
+    }
+    drop(faults);
+    command(
+        &mut runtime,
+        json!({"type":"device_event","event":"disconnected","connectionId":"vad-fixture"}),
+    );
+    let tail = runtime
+        .workspace()
+        .records()
+        .values()
+        .find(|r| r.all_day.as_ref().is_some_and(|day| day.ordinal == 3))
+        .unwrap_or_else(|| panic!("missing deferred tail"));
+    assert_eq!(tail.aggregate.duration_ms, u64::from(LIMIT) * 20);
+    assert_eq!(tail.aggregate.bookmarks, [0, u64::from(LIMIT - 1) * 20]);
+}
