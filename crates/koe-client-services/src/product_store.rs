@@ -66,6 +66,7 @@ pub struct ProductStore {
     record_json_cache: codec::RecordJsonCache,
     last_record_encode_misses: usize,
     search_index: WorkspaceSearchIndex,
+    search_cache_dirty: bool,
     _lock: WorkspaceLockGuard,
     uncertain: bool,
 }
@@ -76,33 +77,26 @@ impl ProductStore {
         let directory = directory.as_ref();
         let lock = WorkspaceLockGuard::acquire(directory)?;
         let path = directory.join(PRODUCT_WORKSPACE_FILE);
-        let (workspace, raw) = match read_checked_string(&path) {
-            Ok(raw) => {
-                let workspace = codec::decode(&raw)?;
-                let raw = workspace.has_pending_work().then_some(raw);
-                (workspace, raw)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (ProductWorkspace::new(), None)
-            }
+        let workspace = match read_checked_string(&path) {
+            Ok(raw) => codec::decode(&raw)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => ProductWorkspace::new(),
             Err(error) => return Err(StoreError::Io(error)),
         };
-        let search_index = search_index_cache::open(directory, &workspace);
+        let (search_index, search_cache_clean) = search_index_cache::open(directory, &workspace);
         let mut store = Self {
             path,
             workspace,
             record_json_cache: codec::RecordJsonCache::new(),
             last_record_encode_misses: 0,
             search_index,
+            search_cache_dirty: !search_cache_clean,
             _lock: lock,
             uncertain: false,
         };
-        if let Some(raw) = raw {
+        if store.workspace.has_pending_work() {
             let mut recovered = store.workspace.clone();
             if recovered.interrupt_pending() {
-                let fragments = codec::recovery_fragments(&raw, &store.workspace);
-                drop(raw);
-                store.commit(recovered, fragments.as_ref())?;
+                store.commit(recovered)?;
             }
         }
         Ok(store)
@@ -161,18 +155,13 @@ impl ProductStore {
         let mut candidate = self.workspace.clone();
         let output = change(&mut candidate)?;
         if candidate.revision() != self.workspace.revision() || candidate != self.workspace {
-            self.commit(candidate, None)?;
+            self.commit(candidate)?;
         }
         Ok(output)
     }
 
-    fn commit(
-        &mut self,
-        candidate: ProductWorkspace,
-        recovery_fragments: Option<&codec::RecordJsonCache>,
-    ) -> Result<(), StoreError> {
-        let cache = recovery_fragments.unwrap_or(&self.record_json_cache);
-        let (raw, updates) = codec::encode(&candidate, cache)?;
+    fn commit(&mut self, candidate: ProductWorkspace) -> Result<(), StoreError> {
+        let (raw, updates) = codec::encode(&candidate, &self.record_json_cache)?;
         write_atomic(&self.path, &raw)?;
         drop(raw);
         let parent = self
@@ -212,8 +201,9 @@ impl ProductStore {
         self.last_record_encode_misses = updates.len();
         self.record_json_cache.extend(updates);
         self.workspace = candidate;
-        if corpus_changed {
-            search_index_cache::refresh(parent, &self.workspace, &self.search_index);
+        if corpus_changed || self.search_cache_dirty {
+            self.search_cache_dirty =
+                !search_index_cache::refresh(parent, &self.workspace, &self.search_index);
         }
         Ok(())
     }

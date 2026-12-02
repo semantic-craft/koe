@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::Path;
 
 use koe_client_base::atomic_fs::{read_private_regular_file, write_atomic_private};
@@ -11,7 +12,7 @@ use koe_engine::product::{ProductRecord, ProductWorkspace};
 
 const CACHE_FILE: &str = "search-index.cache";
 
-pub(crate) fn open(directory: &Path, workspace: &ProductWorkspace) -> WorkspaceSearchIndex {
+pub(crate) fn open(directory: &Path, workspace: &ProductWorkspace) -> (WorkspaceSearchIndex, bool) {
     let path = directory.join(CACHE_FILE);
     let digest = content_digest(workspace);
     let cached = read_private_regular_file(&path, WorkspaceSearchIndex::MAX_CACHE_BYTES)
@@ -27,27 +28,27 @@ pub(crate) fn open(directory: &Path, workspace: &ProductWorkspace) -> WorkspaceS
             )
         }))
     }) {
-        return index;
+        return (index, true);
     }
 
     let mut index = WorkspaceSearchIndex::default();
     for (id, segments) in corpus(workspace) {
         upsert(&mut index, id, segments);
     }
-    write_cache(&path, &digest, &index);
-    index
+    let clean = write_cache(&path, &digest, &index);
+    (index, clean)
 }
 
 pub(crate) fn refresh(
     directory: &Path,
     workspace: &ProductWorkspace,
     index: &WorkspaceSearchIndex,
-) {
+) -> bool {
     write_cache(
         &directory.join(CACHE_FILE),
         &content_digest(workspace),
         index,
-    );
+    )
 }
 
 pub(crate) fn update(
@@ -126,13 +127,20 @@ fn content_digest(workspace: &ProductWorkspace) -> [u8; 32] {
     hasher.finalize()
 }
 
-fn write_cache(path: &Path, digest: &[u8; 32], index: &WorkspaceSearchIndex) {
+fn write_cache(path: &Path, digest: &[u8; 32], index: &WorkspaceSearchIndex) -> bool {
     let saved = check(FsFaultPoint::SearchIndexCacheWrite)
         .ok()
         .and_then(|()| index.try_to_bytes(digest))
         .is_some_and(|bytes| write_atomic_private(path, &bytes).is_ok() && sync_parent(path));
-    if !saved && fs::remove_file(path).is_ok() {
-        sync_parent(path);
+    if saved {
+        return true;
+    }
+    match check(FsFaultPoint::SearchIndexCacheRemove).and_then(|()| fs::remove_file(path)) {
+        Ok(()) => {
+            sync_parent(path);
+            true
+        }
+        Err(error) => error.kind() == ErrorKind::NotFound,
     }
 }
 

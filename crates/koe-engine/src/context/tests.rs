@@ -271,3 +271,30 @@ fn encoder_rejects_record_count_above_decoder_limit() {
     index.upsert_record("100000", &[(segment, "!")]);
     assert!(index.try_to_bytes(&[0; 32]).is_none());
 }
+
+#[test]
+fn decoded_cache_must_cover_the_live_corpus() {
+    let first = SegmentId::new(1).unwrap();
+    let second = SegmentId::new(2).unwrap();
+    let corpus = [(first, "", "alpha"), (second, "", "second")];
+    let digest = [3; 32];
+
+    for (segments, matches) in [
+        (&[][..], false),
+        (&[(first, "alpha")][..], false),
+        (&[(first, "alpha"), (second, "!")][..], false),
+        (&[(first, "!!!!!"), (second, "!!!!!!")][..], false),
+        (&[(first, "alpha"), (second, "!!!!!!")][..], false),
+        (&[(first, "alpha"), (second, "second")][..], true),
+    ] {
+        let mut index = WorkspaceSearchIndex::default();
+        index.upsert_record("a", segments);
+        let bytes = index.try_to_bytes(&digest).unwrap();
+        let decoded = WorkspaceSearchIndex::from_bytes(&bytes, &digest).unwrap();
+        assert_eq!(
+            decoded.matches_corpus(std::iter::once(("a", corpus.into_iter()))),
+            matches,
+            "{segments:?}"
+        );
+    }
+}

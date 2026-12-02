@@ -106,6 +106,7 @@ struct State {
     encode_misses: u8,
     index: Option<Text>,
     cache: CacheFile,
+    cache_dirty: bool,
 }
 
 impl State {
@@ -135,6 +136,7 @@ enum Commit {
     PrimaryIo,
     Uncertain,
     CacheIo,
+    CacheBlocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +154,7 @@ enum Mutant {
     KeepTrashedPostings,
     AcceptMissingPostings,
     KeepStaleCacheAfterWriteFailure,
+    ForgetBlockedCache,
 }
 
 struct StoreIndexModel(Mutant);
@@ -175,6 +178,7 @@ impl ProtocolModel for StoreIndexModel {
             encode_misses: 2,
             index: Some(Text::Alpha),
             cache: CacheFile::Missing,
+            cache_dirty: false,
         };
         vec![State {
             cache: state.expected_cache(),
@@ -209,6 +213,7 @@ impl ProtocolModel for StoreIndexModel {
                     Commit::PrimaryIo,
                     Commit::Uncertain,
                     Commit::CacheIo,
+                    Commit::CacheBlocked,
                 ] {
                     actions.push(Action::Transact(change, commit));
                 }
@@ -244,14 +249,27 @@ impl ProtocolModel for StoreIndexModel {
                 if self.0 != Mutant::KeepTrashedPostings || change != Change::Trash {
                     next.index = candidate.record.indexed();
                 }
-                if candidate.record.indexed() != state.published.record.indexed() {
-                    if commit == Commit::Success {
-                        next.cache = CacheFile::Snapshot {
-                            digest: candidate.record.indexed(),
-                            postings: next.index,
-                        };
-                    } else if self.0 != Mutant::KeepStaleCacheAfterWriteFailure {
-                        next.cache = CacheFile::Missing;
+                if candidate.record.indexed() != state.published.record.indexed()
+                    || state.cache_dirty
+                {
+                    match commit {
+                        Commit::Success => {
+                            next.cache = CacheFile::Snapshot {
+                                digest: candidate.record.indexed(),
+                                postings: next.index,
+                            };
+                            next.cache_dirty = false;
+                        }
+                        Commit::CacheIo => {
+                            if self.0 != Mutant::KeepStaleCacheAfterWriteFailure {
+                                next.cache = CacheFile::Missing;
+                            }
+                            next.cache_dirty = false;
+                        }
+                        Commit::CacheBlocked => {
+                            next.cache_dirty = self.0 != Mutant::ForgetBlockedCache;
+                        }
+                        _ => unreachable!(),
                     }
                 }
             }
@@ -269,6 +287,7 @@ impl ProtocolModel for StoreIndexModel {
                 next.record_json = None;
                 next.anchor_json_cached = false;
                 next.encode_misses = 0;
+                next.cache_dirty = false;
                 let corpus = state.disk.record.indexed();
                 match state.cache {
                     CacheFile::Snapshot { digest, postings }
@@ -320,6 +339,7 @@ impl ProtocolModel for StoreIndexModel {
                 if !next.uncertain
                     || next.published != previous.published
                     || next.cache != previous.cache
+                    || next.cache_dirty != previous.cache_dirty
                     || next.record_json != previous.record_json
                     || next.encode_misses != previous.encode_misses
                     || next.anchor_json_cached != previous.anchor_json_cached =>
@@ -328,20 +348,28 @@ impl ProtocolModel for StoreIndexModel {
             }
             (
                 Some(previous),
-                Some(Action::Transact(change, commit @ (Commit::Success | Commit::CacheIo))),
+                Some(Action::Transact(
+                    change,
+                    commit @ (Commit::Success | Commit::CacheIo | Commit::CacheBlocked),
+                )),
             ) => {
                 if next.uncertain || next.published != previous.published.next(*change) {
                     return Err("derived I/O affected a confirmed primary commit".into());
                 }
-                let expected =
-                    if next.published.record.indexed() == previous.published.record.indexed() {
-                        previous.cache
-                    } else if *commit == Commit::Success {
-                        next.expected_cache()
-                    } else {
-                        CacheFile::Missing
-                    };
-                if next.cache == expected {
+                let expected = if next.published.record.indexed()
+                    == previous.published.record.indexed()
+                    && !previous.cache_dirty
+                {
+                    (previous.cache, false)
+                } else {
+                    match commit {
+                        Commit::Success => (next.expected_cache(), false),
+                        Commit::CacheIo => (CacheFile::Missing, false),
+                        Commit::CacheBlocked => (previous.cache, true),
+                        _ => unreachable!(),
+                    }
+                };
+                if (next.cache, next.cache_dirty) == expected {
                     Ok(())
                 } else {
                     Err("incorrect cache retention after transaction".into())
@@ -360,7 +388,7 @@ impl ProtocolModel for StoreIndexModel {
     }
 
     fn is_live_goal(&self, state: &State) -> bool {
-        !state.uncertain && state.cache == state.expected_cache()
+        !state.uncertain && !state.cache_dirty && state.cache == state.expected_cache()
     }
 
     fn is_fair_edge(&self, _: &State, action: &Action, _: &State) -> bool {
@@ -390,6 +418,7 @@ fn store_index_safety_liveness_and_mutants() {
         (Mutant::KeepTrashedPostings, "live corpus"),
         (Mutant::AcceptMissingPostings, "live corpus"),
         (Mutant::KeepStaleCacheAfterWriteFailure, "cache retention"),
+        (Mutant::ForgetBlockedCache, "cache retention"),
     ] {
         let outcome = explore_bfs(&StoreIndexModel(mutant), MAX_STATES);
         let ModelOutcome::InvariantViolation {
@@ -478,10 +507,10 @@ fn product_store_refines_index_model_through_failures_and_restart() {
         Action::Reopen {
             can_write_cache: true,
         },
-        Action::Transact(Change::Trash, Commit::Success),
+        Action::Transact(Change::Trash, Commit::CacheBlocked),
         Action::Transact(Change::Purge, Commit::Success),
         Action::Transact(Change::Insert, Commit::Success),
-        Action::OmitPostings,
+        Action::Corrupt,
         Action::Reopen {
             can_write_cache: true,
         },
@@ -498,10 +527,12 @@ fn product_store_refines_index_model_through_failures_and_restart() {
             let fault = match commit {
                 Commit::PrimaryIo => Some(FsFaultPoint::AtomicRename),
                 Commit::Uncertain => Some(FsFaultPoint::StoreDirSync),
-                Commit::CacheIo => Some(FsFaultPoint::SearchIndexCacheWrite),
+                Commit::CacheIo | Commit::CacheBlocked => Some(FsFaultPoint::SearchIndexCacheWrite),
                 _ => None,
             };
             let _guard = fault.map(|point| arm_fs_fault(point, 0, "modeled transaction"));
+            let _unlink = (commit == Commit::CacheBlocked)
+                .then(|| arm_fs_fault(FsFaultPoint::SearchIndexCacheRemove, 0, "modeled unlink"));
             let result = store.transact(|workspace| {
                 apply_change(workspace, change, state.published.next(change).record)?;
                 if commit == Commit::Reject {
@@ -510,7 +541,7 @@ fn product_store_refines_index_model_through_failures_and_restart() {
                 Ok(())
             });
             match commit {
-                Commit::Success | Commit::CacheIo => result.unwrap(),
+                Commit::Success | Commit::CacheIo | Commit::CacheBlocked => result.unwrap(),
                 Commit::Reject => assert!(matches!(result, Err(StoreError::Domain(_)))),
                 Commit::PrimaryIo => assert!(matches!(result, Err(StoreError::Io(_)))),
                 Commit::Uncertain => assert!(matches!(result, Err(StoreError::CommitUncertain(_)))),
@@ -529,21 +560,8 @@ fn product_store_refines_index_model_through_failures_and_restart() {
                     store = ProductStore::open(&path).unwrap();
                 }
                 Action::Corrupt => fs::write(&cache_path, b"corrupt").unwrap(),
-                Action::OmitPostings => {
-                    use koe_engine::{context::WorkspaceSearchIndex, hash::sha256};
-
-                    let mut empty = WorkspaceSearchIndex::default()
-                        .try_to_bytes(&[0; 32])
-                        .unwrap();
-                    let header = empty.len() - 36;
-                    empty[..header].copy_from_slice(&cache_before.as_ref().unwrap()[..header]);
-                    let body = empty.len() - 32;
-                    let checksum = sha256(&empty[..body]);
-                    empty[body..].copy_from_slice(&checksum);
-                    fs::write(&cache_path, empty).unwrap();
-                }
                 Action::RemoveCache => fs::remove_file(&cache_path).unwrap(),
-                Action::Transact(..) => unreachable!(),
+                Action::Transact(..) | Action::OmitPostings => unreachable!(),
             }
         }
 

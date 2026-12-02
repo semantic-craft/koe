@@ -374,57 +374,6 @@ fn replacing_workspace_with_a_same_revision_branch_invalidates_both_caches() {
     assert_text(&dir.open(), "charlie", "bravo");
 }
 
-#[test]
-fn cache_with_valid_checksum_but_missing_corpus_is_rebuilt() {
-    use koe_engine::context::WorkspaceSearchIndex;
-    use koe_engine::hash::sha256;
-
-    let dir = Directory::new();
-    let mut store = seed(&dir);
-    store
-        .transact(|workspace| {
-            workspace.append_transcript("a", "second", 100, 200, "manual")?;
-            Ok(())
-        })
-        .unwrap();
-    let cache = dir.0.join(CACHE);
-    let good = fs::read(&cache).unwrap();
-    let header_size = WorkspaceSearchIndex::default()
-        .try_to_bytes(&[0; 32])
-        .unwrap()
-        .len()
-        - 36;
-    drop(store);
-
-    let first = SegmentId::new(1).unwrap();
-    let second = SegmentId::new(2).unwrap();
-    for segments in [
-        &[][..],
-        &[(first, "alpha")],
-        &[(first, "alpha"), (second, "!")],
-        &[(first, "!!!!!"), (second, "!!!!!!")],
-        &[(first, "alpha"), (second, "!!!!!!")],
-    ] {
-        let mut incomplete = WorkspaceSearchIndex::default();
-        incomplete.upsert_record("a", segments);
-        let mut bytes = incomplete.try_to_bytes(&[0; 32]).unwrap();
-        bytes[..header_size].copy_from_slice(&good[..header_size]);
-        let body = bytes.len() - 32;
-        let checksum = sha256(&bytes[..body]);
-        bytes[body..].copy_from_slice(&checksum);
-        fs::write(&cache, bytes).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&cache, fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let reopened = dir.open();
-        assert_text(&reopened, "alpha", "unmatched");
-        assert_text(&reopened, "second", "unmatched");
-        assert_eq!(fs::read(&cache).unwrap(), good);
-    }
-}
-
 #[cfg(unix)]
 #[test]
 fn cache_starts_private_and_repairs_broad_permissions() {
@@ -485,7 +434,7 @@ fn cache_identity(dir: &Directory) -> (u64, std::time::SystemTime) {
 
 #[cfg(unix)]
 #[test]
-fn ask_recovery_keeps_existing_fragments_and_search_cache() {
+fn ask_recovery_canonicalizes_legacy_records_without_refreshing_search_cache() {
     let dir = Directory::new();
     let mut store = seed(&dir);
     store
@@ -498,26 +447,48 @@ fn ask_recovery_keeps_existing_fragments_and_search_cache() {
             Ok(())
         })
         .unwrap();
+    let mut recovered = store.workspace().clone();
+    let version = recovered.record_version("a");
+    let other_version = recovered.record_version("b");
+    assert!(recovered.interrupt_pending());
+    assert_eq!(recovered.record_version("a"), version);
+    assert_eq!(recovered.record_version("b"), other_version);
+
     let identity = cache_identity(&dir);
     let primary_path = dir.0.join(PRODUCT_WORKSPACE_FILE);
     let before: serde_json::Value =
         serde_json::from_slice(&fs::read(&primary_path).unwrap()).unwrap();
     drop(store);
 
-    let reopened = dir.open();
+    let mut legacy = before.clone();
+    legacy["records"][0]["coarse_place"] = serde_json::json!("legacy location");
+    legacy["records"][0]["selected_format"] = serde_json::json!("legacy format");
+    fs::write(&primary_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+    let mut reopened = dir.open();
     assert!(reopened.workspace().pending_ask().is_none());
-    assert_eq!(reopened.last_record_encode_misses(), 0);
     assert_eq!(cache_identity(&dir), identity);
     let after: serde_json::Value =
         serde_json::from_slice(&fs::read(&primary_path).unwrap()).unwrap();
+    assert!(after["records"][0].get("coarse_place").is_none());
+    assert!(after["records"][0].get("selected_format").is_none());
     assert_eq!(after["records"], before["records"]);
     assert!(after["ask"]["pending"].is_null());
+
+    reopened
+        .transact(|workspace| {
+            workspace.set_ble_auto_connect(!workspace.ble_auto_connect());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(reopened.last_record_encode_misses(), 0);
+    assert_eq!(cache_identity(&dir), identity);
     assert_text(&reopened, "alpha", "unmatched");
 }
 
 #[cfg(unix)]
 #[test]
-fn analysis_recovery_reencodes_only_the_interrupted_record() {
+fn analysis_recovery_fills_json_cache_without_refreshing_search_cache() {
     use koe_engine::product::{AnalysisStage, AnalysisState};
 
     let dir = Directory::new();
@@ -533,12 +504,54 @@ fn analysis_recovery_reencodes_only_the_interrupted_record() {
     let identity = cache_identity(&dir);
     drop(store);
 
-    let reopened = dir.open();
+    let mut reopened = dir.open();
     assert!(matches!(
         reopened.workspace().record("a").unwrap().analysis,
         AnalysisState::Interrupted { .. }
     ));
-    assert_eq!(reopened.last_record_encode_misses(), 1);
+    assert_eq!(reopened.last_record_encode_misses(), 2);
+    reopened
+        .transact(|workspace| {
+            workspace.set_ble_auto_connect(!workspace.ble_auto_connect());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(reopened.last_record_encode_misses(), 0);
     assert_eq!(cache_identity(&dir), identity);
     assert_text(&reopened, "stable", "unmatched");
+}
+
+#[test]
+fn purge_retries_cache_cleanup_after_refresh_and_unlink_both_fail() {
+    let dir = Directory::new();
+    let mut store = seed(&dir);
+    let path = dir.0.join(CACHE);
+    let stale = fs::read(&path).unwrap();
+    assert!(stale.windows(b"alpha".len()).any(|word| word == b"alpha"));
+
+    let write_fault = arm_fs_fault(FsFaultPoint::SearchIndexCacheWrite, 0, "refresh failed");
+    let remove_fault = arm_fs_fault(FsFaultPoint::SearchIndexCacheRemove, 0, "unlink denied");
+    store
+        .transact(|workspace| workspace.trash_record("a", 100))
+        .unwrap();
+    assert!(
+        check(FsFaultPoint::SearchIndexCacheRemove).is_ok(),
+        "unlink fault must fire"
+    );
+    drop(remove_fault);
+    drop(write_fault);
+    assert_eq!(fs::read(&path).unwrap(), stale);
+    assert!(store
+        .search(&SearchScope::All, "alpha", 10)
+        .unwrap()
+        .is_empty());
+
+    store
+        .transact(|workspace| workspace.purge_record("a"))
+        .unwrap();
+    assert!(store.workspace().record("a").is_none());
+    assert!(!fs::read(&path)
+        .unwrap()
+        .windows(b"alpha".len())
+        .any(|word| word == b"alpha"));
 }
