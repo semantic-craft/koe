@@ -339,7 +339,7 @@
         "updated_at": "2026-11-27T15:37:30Z"
       }
     ],
-    "main": "6c3e86d9b68ab54942d25f71740b09be9b037515",
+    "main": "09e863ce49715fa775024757c8d1c18f9d604035",
     "open_pulls": [],
     "pulls": [
       {
@@ -1429,6 +1429,14 @@
         "merged": true,
         "number": 847,
         "state": "closed"
+      },
+      {
+        "base": "6c3e86d9b68ab54942d25f71740b09be9b037515",
+        "head": "3cf335007cd9785b71d8b4e18ffb3ec4bac0af5b",
+        "merge_commit": "09e863ce49715fa775024757c8d1c18f9d604035",
+        "merged": true,
+        "number": 848,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -1498,7 +1506,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-02T20:08:27.844903Z",
+  "observed_at": "2026-12-02T20:20:08.105313Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -4151,7 +4159,8 @@
       844,
       845,
       846,
-      847
+      847,
+      848
     ]
   },
   "visibility": "PUBLIC"
