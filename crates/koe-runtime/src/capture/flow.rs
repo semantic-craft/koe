@@ -123,14 +123,23 @@ impl KoeRuntime {
         if self.device.explicitly_disconnected {
             return false;
         }
-        let mut frames = self
-            .device
-            .session
-            .reassemble_ble_frames(bytes)
-            .into_iter()
-            .peekable();
+        let frames = self.device.session.reassemble_ble_frames(bytes);
+        let received = !frames.is_empty();
+        self.captures.bean_frames.extend(frames);
+        self.drain_all_day_bean_ble(now).0 || received
+    }
+
+    pub(crate) fn drain_all_day_bean_ble(&mut self, now: u64) -> (bool, bool) {
         let mut changed = false;
-        while let Some(frame) = frames.next() {
+        loop {
+            // FILE_DONE and timer-driven finalization must see the buffer after checkpointing.
+            if let Err(error) = self.save_captures(now) {
+                self.set_error(error);
+                return (changed, false);
+            }
+            let Some(frame) = self.captures.bean_frames.pop_front() else {
+                return (changed, true);
+            };
             let was_paused = self.device.session.realtime_paused();
             let outcome = self.device.session.ingest_ble_frame(&frame, now);
             changed |= self.device.accept(outcome);
@@ -139,16 +148,15 @@ impl KoeRuntime {
                     vad.on_pause_resume();
                 }
             }
-
-            // The outer BLE step drains the final frame. Earlier frames must be
-            // drained here while their realtime buffer still belongs to them.
-            if frames.peek().is_some() {
-                if let Err(error) = self.save_captures(now) {
-                    self.set_error(error);
-                }
-            }
         }
-        changed
+    }
+
+    pub(crate) fn close_all_day_bean_ble(&mut self, now: u64) {
+        if self.active_capture.all_day_is_bean() {
+            self.drain_all_day_bean_ble(now);
+        }
+        // Unapplied frames belong to the previous transport, even if the connection ID is reused.
+        self.captures.bean_frames.clear();
     }
 
     pub(crate) fn capture_action(

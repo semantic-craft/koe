@@ -308,6 +308,25 @@ impl KoeRuntime {
                     self.clear_error();
                     self.notice = None;
                 }
+                if let DispatchMessage::Adapter(command::AdapterEvent::DeviceEvent {
+                    event,
+                    connection_id,
+                    ..
+                }) = &message
+                {
+                    let current = self.device.connection.as_deref() == Some(connection_id);
+                    let changes_link = match event.as_str() {
+                        "connecting" => true,
+                        "disconnected" => current,
+                        "ready" => current && self.device.session.connection_phase
+                            != koe_engine::session::ConnectionPhaseTag::Scanning,
+                        "scanning" => !self.device.is_connected(),
+                        _ => false,
+                    };
+                    if changes_link {
+                        self.close_all_day_bean_ble(now);
+                    }
+                }
                 self.dispatch_message(message, now)
             })
         };
@@ -556,6 +575,7 @@ impl KoeRuntime {
     }
 
     fn disconnect_device_session(&mut self, now: u64) -> Result<(), String> {
+        self.close_all_day_bean_ble(now);
         self.device.disconnect();
         self.save_captures(now)?;
         Ok(())
@@ -679,11 +699,12 @@ impl KoeRuntime {
         let mut changed = if self.active_capture.all_day_is_bean() {
             self.ingest_all_day_bean_ble(bytes, now)
         } else {
-            self.device.ingest(bytes, now)
+            let changed = self.device.ingest(bytes, now);
+            if let Err(error) = self.save_captures(now) {
+                self.set_error(error);
+            }
+            changed
         };
-        if let Err(error) = self.save_captures(now) {
-            self.set_error(error);
-        }
         changed |= self.maybe_start_auto_offline_pull();
         self.finish_runtime_step(entry, changed);
         self.flight_recorder.record(recorded_input, self.generation);
@@ -695,15 +716,22 @@ impl KoeRuntime {
         let entry = self.enter_runtime_step(now);
         self.drain_error = None;
         let undo_expired = self.tick_undo_trash(elapsed_ms);
-        let changed = match self.device.tick(elapsed_ms.min(60_000), now) {
-            Ok(changed) => changed,
-            Err(error) => {
-                self.set_error(error);
-                true
-            }
+        let (mut changed, drained) = if self.active_capture.all_day_is_bean() {
+            self.drain_all_day_bean_ble(now)
+        } else {
+            (false, true)
         };
-        if let Err(error) = self.save_captures(now) {
-            self.set_error(error);
+        if drained {
+            match self.device.tick(elapsed_ms.min(60_000), now) {
+                Ok(ticked) => changed |= ticked,
+                Err(error) => {
+                    self.set_error(error);
+                    changed = true;
+                }
+            }
+            if let Err(error) = self.save_captures(now) {
+                self.set_error(error);
+            }
         }
         self.tick_local_asr(elapsed_ms);
         let mut completed = self.poll_offline_speech()

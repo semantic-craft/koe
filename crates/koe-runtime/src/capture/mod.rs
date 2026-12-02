@@ -10,6 +10,7 @@ use crate::command::CaptureMode;
 use crate::speech::CaptureOrigin;
 use crate::*;
 use koe_client_providers::ProviderLane;
+use koe_engine::frame::DecodedPacket;
 use koe_engine::session::{CaptureEvent, FinalizedRecording};
 use koe_engine::slice_marks::SliceMark;
 use koe_engine::wav::ASR_SAMPLE_RATE;
@@ -276,6 +277,7 @@ pub(crate) struct Captures {
     pub(crate) sessions: BTreeMap<String, crate::speech::SpeechSession>,
     pub(crate) targets: VecDeque<(u32, String)>,
     pub(super) all_day_vad: Option<AllDayVadSegmenter>,
+    pub(super) bean_frames: VecDeque<DecodedPacket>,
 }
 
 const BEAN_HARD_CAP_SLICES: u32 = (all_day::SEGMENT_MS / SliceMark::SLICE_DURATION_MS) as u32;
@@ -540,9 +542,19 @@ impl KoeRuntime {
             }
         }
         // Decoding gaps can invalidate PCM alignment. The raw slice clock still seals the prefix.
+        if is_last && hard_cap {
+            let overflow_slices = slices - BEAN_HARD_CAP_SLICES;
+            let tail_bytes = self
+                .device
+                .session
+                .realtime_suffix_pcm_bytes(overflow_slices)
+                .min(overflow_slices as usize * SAMPLES_PER_SLICE as usize * 2)
+                .min(pcm16.len());
+            return Ok(Some((BEAN_HARD_CAP_SLICES, pcm16.len() - tail_bytes)));
+        }
         self.all_day_vad(ASR_SAMPLE_RATE)?
             .feed_pcm16(&samples[used..], SliceMark::position_ms(slices));
-        Ok((is_last && hard_cap).then_some((BEAN_HARD_CAP_SLICES, pcm16.len())))
+        Ok(None)
     }
 
     fn ensure_capture(&mut self, file_id: u32, now: u64) -> Result<String, String> {

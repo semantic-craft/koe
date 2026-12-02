@@ -304,6 +304,18 @@ impl TransportSession {
         self.checkpoint_realtime_prefix(self.received_slice_count(), now_epoch_sec)
     }
 
+    /// Returns the decoded PCM byte count of a buffered realtime suffix.
+    /// Unreadable slices contribute no PCM; the live decoder remains untouched.
+    pub fn realtime_suffix_pcm_bytes(&self, slices: u32) -> usize {
+        let start = self.received_slice_count().saturating_sub(slices) as usize;
+        OpusWave::decode_raw_frames_to_pcm16(
+            &self.opus_buffer[start * OPUS_FRAME_BYTES..],
+            ASR_SAMPLE_RATE,
+            self.decoder_factory,
+        )
+        .map_or(0, |pcm| pcm.len())
+    }
+
     /// Seals exactly the requested number of buffered realtime slices.
     /// Retains the decoder and the remaining slices, rebasing their bookmarks.
     pub fn checkpoint_realtime_prefix(

@@ -149,6 +149,20 @@ impl CaptureAsset {
             Err(e) => Err(io_error(e)),
         }
     }
+    /// Removes this session's unpublished or provisionally published audio.
+    /// The caller must establish that no committed recording owns the asset.
+    pub fn discard_uncommitted(&mut self) -> Result<(), String> {
+        if self.published {
+            match fs::remove_file(&self.target) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_error(e)),
+            }
+            self.published = false;
+        }
+        self.discard()
+    }
+
     /// Removes the redundant staging name only after metadata has committed.
     pub fn release_staging(&self) {
         let _ = fs::remove_file(&self.staging);

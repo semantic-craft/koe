@@ -5,7 +5,7 @@ use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
 use koe_engine::session::REAL_OPUS_20MS_440HZ_PACKET;
 use koe_engine::transport::OPUS_FRAME_BYTES;
 use koe_engine::wav::parse_pcm_wave;
-use koe_runtime::{KoeRuntime, MicrophonePcmChunk, PcmIngestStatus};
+use koe_runtime::{KoeRuntime, LocalAsrEffect, MicrophonePcmChunk, PcmIngestStatus};
 use serde_json::{json, Value};
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -504,6 +504,97 @@ fn cancellation_drains_a_pending_rollover_without_publishing() {
 }
 
 #[test]
+fn cancellation_removes_a_published_wav_after_the_rollover_commit_fails() {
+    let dir = Sandbox::new();
+    let mut mic = Mic::start(&dir.0, 16_000);
+    let samples = mic_crossing();
+    let crossing = 132 * 16_000 - 160;
+    mic.feed(&samples[..crossing], 8192);
+    let callback = &samples[crossing..crossing + 320];
+    let id = mic.ticket["recordId"].as_str().unwrap_or_default();
+    let wav = ok(recording_assets::audio_path(&dir.0, id));
+    let fault = arm_fs_fault(FsFaultPoint::AtomicRename, 0, "rollover metadata");
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Rejected);
+    drop(fault);
+    assert!(wav.is_file());
+    assert!(mic.sealed().is_empty());
+    command(&mut mic.runtime, json!({"type":"cancel_microphone"}));
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Accepted);
+    mic.stop();
+    assert!(!wav.exists());
+    assert!(!wav.with_extension("capture").exists());
+    assert!(ok(KoeRuntime::open(&dir.0))
+        .workspace()
+        .records()
+        .is_empty());
+}
+
+#[test]
+fn cancellation_preserves_a_committed_rollover_when_the_next_spool_cannot_open() {
+    let dir = Sandbox::new();
+    let mut mic = Mic::start(&dir.0, 16_000);
+    let samples = mic_crossing();
+    let crossing = 132 * 16_000 - 160;
+    mic.feed(&samples[..crossing], 8192);
+    let callback = &samples[crossing..crossing + 320];
+    let first = mic
+        .runtime
+        .workspace()
+        .records()
+        .values()
+        .next()
+        .unwrap_or_else(|| panic!("missing active segment"));
+    let first_id = first.aggregate.recording_id.clone();
+    let group = first
+        .all_day
+        .as_ref()
+        .unwrap_or_else(|| panic!("missing all-day group"));
+    let next = format!("{}-2", group.run_id);
+    let occupied = ok(recording_assets::audio_path(&dir.0, &next)).with_extension("capture");
+    ok(std::fs::write(&occupied, []));
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Rejected);
+    assert_eq!(mic.sealed(), [132_000]);
+    ok(std::fs::remove_file(occupied));
+
+    command(&mut mic.runtime, json!({"type":"cancel_microphone"}));
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Accepted);
+    mic.stop();
+    let first_wav = ok(recording_assets::audio_path(&dir.0, &first_id));
+    assert!(first_wav.is_file());
+    assert!(!first_wav.with_extension("capture").exists());
+    assert_eq!(
+        assert_saved_pcm(&dir.0, &samples[..132 * 16_000]),
+        [132_000]
+    );
+}
+
+#[test]
+fn failed_append_before_the_hard_cap_retries_the_same_boundary() {
+    let dir = Sandbox::new();
+    let mut mic = Mic::start(&dir.0, 16_000);
+    let crossing = 300 * 16_000 - 160;
+    let samples = vec![1200; crossing + 320];
+    mic.feed(&samples[..crossing], 8192);
+    let fault = arm_fs_fault(
+        FsFaultPoint::CaptureAssetAppend,
+        0,
+        "hard cap prefix append",
+    );
+    assert_eq!(
+        mic.try_chunk(&samples[crossing..]),
+        PcmIngestStatus::Rejected
+    );
+    drop(fault);
+    assert_eq!(
+        mic.try_chunk(&samples[crossing..]),
+        PcmIngestStatus::Accepted
+    );
+    assert_eq!(mic.sealed(), [300_000]);
+    mic.stop();
+    assert_eq!(assert_saved_pcm(&dir.0, &samples), [300_000, 10]);
+}
+
+#[test]
 fn first_record_in_the_next_segment_is_registered_before_acking_pcm() {
     let dir = Sandbox::new();
     let mut mic = Mic::start(&dir.0, 16_000);
@@ -611,8 +702,23 @@ fn bean_audio(
     packet: &[u8],
     marks: &[u32],
 ) -> Vec<u8> {
+    bean_audio_packets(
+        cipher,
+        start,
+        std::iter::repeat_n(packet, count as usize),
+        marks,
+    )
+}
+
+fn bean_audio_packets<'a>(
+    cipher: &AesCtrStreamDecrypt,
+    start: u32,
+    packets: impl IntoIterator<Item = &'a [u8]>,
+    marks: &[u32],
+) -> Vec<u8> {
     let mut payload = Vec::new();
-    for seq in start..start + count {
+    for (offset, packet) in packets.into_iter().enumerate() {
+        let seq = start + offset as u32;
         payload.extend_from_slice(&seq.to_le_bytes());
         payload.push(u8::from(marks.contains(&seq)));
         let mut opus = [0; OPUS_FRAME_BYTES];
@@ -806,4 +912,160 @@ fn bean_pause_acknowledgements_break_the_quiet_streak() {
         .records()
         .values()
         .any(|r| r.aggregate.duration_ms == 133_020));
+}
+
+fn bean_zeroes(runtime: &mut KoeRuntime, cipher: &AesCtrStreamDecrypt, start: u32, count: u32) {
+    for offset in (0..count).step_by(100) {
+        runtime.ingest_ble_chunk(
+            &bean_audio(cipher, start + offset, (count - offset).min(100), &[], &[]),
+            NOW,
+        );
+    }
+}
+
+fn apple_pcm(runtime: &mut KoeRuntime) -> (u64, Vec<u8>) {
+    let mut effects = Vec::new();
+    for effect in runtime.drain_local_asr_effects() {
+        if let LocalAsrEffect::Audio {
+            operation_id,
+            pcm16_le,
+        } = effect
+        {
+            effects.push((operation_id, pcm16_le));
+        }
+    }
+    assert_eq!(
+        effects.len(),
+        1,
+        "expected PCM for exactly one recognition operation"
+    );
+    effects
+        .pop()
+        .unwrap_or_else(|| panic!("missing live recognition PCM"))
+}
+
+#[test]
+fn mixed_bean_slices_deliver_pcm_to_their_own_recognition_operations() {
+    assert_bean_pcm_split(OPUS_SILENCE);
+    assert_bean_pcm_split(&[]);
+}
+
+fn assert_bean_pcm_split(tail_packet: &[u8]) {
+    let dir = Sandbox::new();
+    let (mut runtime, cipher) = start_bean(&dir.0);
+    command(
+        &mut runtime,
+        json!({"type":"configure_speech","engine":"apple_speech"}),
+    );
+    command(
+        &mut runtime,
+        json!({"type":"local_asr_readiness","state":"ready","message":"ready"}),
+    );
+    bean_zeroes(&mut runtime, &cipher, 0, 14_999);
+    let packets = [REAL_OPUS_20MS_440HZ_PACKET.as_slice(), tail_packet];
+    let expected_pcm = |rate| {
+        let mut decoder = koe_opus::create_libopus_decoder(rate)
+            .unwrap_or_else(|| panic!("missing fixture decoder"));
+        packets.map(|packet| {
+            let mut pcm = Vec::new();
+            if !packet.is_empty() {
+                assert!(decoder.decode_trimmed_packet(packet, &mut pcm));
+            }
+            pcm
+        })
+    };
+    let [prefix, tail] = expected_pcm(16_000);
+    runtime.ingest_ble_chunk(&bean_audio_packets(&cipher, 14_999, packets, &[]), NOW);
+    let (first_op, first_pcm) = apple_pcm(&mut runtime);
+    assert_eq!(first_pcm.len(), 640);
+    assert_eq!(first_pcm, prefix);
+    command(
+        &mut runtime,
+        json!({"type":"local_asr_finished","operationId":first_op}),
+    );
+    runtime.poll_timers(0, NOW);
+    if tail.is_empty() {
+        assert!(!runtime
+            .drain_local_asr_effects()
+            .iter()
+            .any(|effect| { matches!(effect, LocalAsrEffect::Audio { .. }) }));
+    } else {
+        let (second_op, second_pcm) = apple_pcm(&mut runtime);
+        assert_ne!(first_op, second_op);
+        assert_eq!(second_pcm, tail);
+    }
+    runtime.ingest_ble_chunk(&bean_done(), NOW);
+    drop(runtime);
+
+    let reopened = ok(KoeRuntime::open(&dir.0));
+    for record in reopened.workspace().records().values() {
+        let segment = record
+            .all_day
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing all-day group"));
+        let wav = ok(recording_assets::audio_path(
+            &dir.0,
+            &record.aggregate.recording_id,
+        ));
+        if segment.ordinal == 2 && tail_packet.is_empty() {
+            assert!(!wav.exists());
+            continue;
+        }
+        let wav = ok(std::fs::read(wav));
+        let mut decoder = koe_opus::create_libopus_decoder(48_000)
+            .unwrap_or_else(|| panic!("missing fixture decoder"));
+        let mut expected = Vec::new();
+        assert!(decoder.decode_trimmed_packet(packets[segment.ordinal as usize - 1], &mut expected));
+        assert_eq!(ok(parse_pcm_wave(&wav)).samples, expected);
+    }
+    assert_eq!(reopened.workspace().records().len(), 2);
+}
+
+#[test]
+fn coalesced_bean_done_waits_for_a_failed_hard_cap_registration() {
+    assert_bean_done_retries_registration(false);
+    assert_bean_done_retries_registration(true);
+}
+
+fn assert_bean_done_retries_registration(disconnect: bool) {
+    let dir = Sandbox::new();
+    let (mut runtime, cipher) = start_bean(&dir.0);
+    // After the first rollover, zero-only audio needs no record until its own cap.
+    bean_zeroes(&mut runtime, &cipher, 0, 15_000);
+    bean_zeroes(&mut runtime, &cipher, 15_000, 14_999);
+    assert_eq!(runtime.workspace().records().len(), 1);
+    let final_notification = [
+        bean_audio(&cipher, 29_999, 2, &[], &[29_999, 30_000]),
+        bean_done(),
+    ]
+    .concat();
+    let fault = arm_fs_fault(
+        FsFaultPoint::AtomicRename,
+        0,
+        "hard cap record registration",
+    );
+    runtime.ingest_ble_chunk(&final_notification, NOW);
+    drop(fault);
+    if disconnect {
+        command(
+            &mut runtime,
+            json!({
+                "type":"device_event", "event":"disconnected", "connectionId":"vad-fixture"
+            }),
+        );
+    } else {
+        runtime.poll_timers(0, NOW);
+    }
+    drop(runtime);
+
+    let reopened = ok(KoeRuntime::open(&dir.0));
+    let mut records: Vec<_> = reopened.workspace().records().values().collect();
+    records.sort_by_key(|record| record.all_day.as_ref().map(|segment| segment.ordinal));
+    let durations: Vec<_> = records
+        .iter()
+        .map(|record| record.aggregate.duration_ms)
+        .collect();
+    assert_eq!(durations, [300_000, 300_000, 400]);
+    assert_eq!(records[1].aggregate.bookmarks, [299_980]);
+    assert_eq!(records[2].aggregate.bookmarks, [0]);
 }

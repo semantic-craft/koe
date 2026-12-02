@@ -24,6 +24,7 @@ struct CallbackProgress {
     written_samples: usize,
     delivered_samples: usize,
     pending_rollover: bool,
+    detect_rollover: bool,
     expected_len: usize,
     clock: Option<(u64, u64)>,
 }
@@ -403,6 +404,9 @@ impl KoeRuntime {
             written_samples: 0,
             delivered_samples: 0,
             pending_rollover: false,
+            detect_rollover: lane == "microphone"
+                && self.active_capture.is_active_all_day_microphone()
+                && matches!(m.phase, Phase::Recording | Phase::Pausing),
             expected_len: samples.len(),
             clock,
         });
@@ -464,6 +468,7 @@ impl KoeRuntime {
                 rate,
                 &samples[progress.written_samples..],
                 part_timing,
+                progress.detect_rollover,
             );
             let l = self
                 .active_capture
@@ -500,14 +505,9 @@ impl KoeRuntime {
         rate: u32,
         samples: &[i16],
         timing: Option<CaptureTiming>,
+        detect_rollover: bool,
     ) -> Result<(usize, bool), String> {
-        let detect = lane == "microphone"
-            && self.active_capture.is_active_all_day_microphone()
-            && self
-                .active_capture
-                .microphone()
-                .is_some_and(|m| matches!(m.phase, Phase::Recording | Phase::Pausing));
-        let mut vad = if detect {
+        let mut vad = if detect_rollover {
             Some(self.all_day_vad(rate)?.clone())
         } else {
             None
@@ -739,7 +739,7 @@ impl KoeRuntime {
             TakenMicSlot::SingleShot(mode) => mode,
             TakenMicSlot::AllDay => None,
         };
-        let mut published_any_audio = false;
+        let mut audio_storage_changed = false;
         let mut open_committed_record = None;
         let result: Result<(), String> = (|| {
             if !m.lanes.values().all(|l| l.producer_stopped) {
@@ -767,21 +767,41 @@ impl KoeRuntime {
                     .values()
                     .all(|l| l.asset.as_ref().is_none_or(|a| a.is_empty()))
             {
-                if m.phase == Phase::Cancelling {
-                    let purged_id = m.current_record_id.clone();
-                    self.cancel_capture_speech(&purged_id);
-                    if self.workspace().record(&purged_id).is_some() {
-                        self.commit(|w| {
-                            w.trash_record(&purged_id, 1)?;
-                            w.purge_record(&purged_id).map(|_| ())
-                        })?;
+                let cancelling = m.phase == Phase::Cancelling;
+                let mut committed = false;
+                if cancelling {
+                    if self.store.requires_reopen() {
+                        return Err("无法确认录音保存结果，请重新打开工作区".into());
                     }
-                    self.detach_records_from_session(&std::collections::BTreeSet::from([
-                        purged_id,
-                    ]));
+                    let id = &m.current_record_id;
+                    // Rollover may have committed the old segment before opening the next spool.
+                    committed = self.workspace().record(id).is_some_and(|record| {
+                        record.capture_lanes.iter().any(|lane| lane.asset_id.is_some())
+                    });
+                    if committed {
+                        self.finish_speech(id);
+                        self.capture_saved(id);
+                        self.poll_captures();
+                    } else {
+                        self.cancel_capture_speech(id);
+                        if self.workspace().record(id).is_some() {
+                            self.commit(|w| {
+                                w.trash_record(id, 1)?;
+                                w.purge_record(id).map(|_| ())
+                            })?;
+                        }
+                        self.detach_records_from_session(&std::collections::BTreeSet::from([
+                            id.clone(),
+                        ]));
+                    }
                 }
-                for l in m.lanes.values_mut() {
-                    if let Some(asset) = &mut l.asset {
+                for asset in m.lanes.values_mut().filter_map(|lane| lane.asset.as_mut()) {
+                    if committed {
+                        asset.release_staging();
+                    } else if cancelling {
+                        audio_storage_changed = true;
+                        asset.discard_uncommitted()?;
+                    } else {
                         asset.discard()?;
                     }
                 }
@@ -807,7 +827,7 @@ impl KoeRuntime {
                 if let Some(asset) = &mut l.asset {
                     if nonempty {
                         asset.publish()?;
-                        published_any_audio = true;
+                        audio_storage_changed = true;
                     } else {
                         asset.discard()?;
                     }
@@ -887,7 +907,7 @@ impl KoeRuntime {
             });
             Ok(())
         })();
-        if published_any_audio {
+        if audio_storage_changed {
             self.refresh_audio_storage_summary();
         }
         if result.is_err() || !m.lanes.values().all(|l| l.producer_stopped) {
