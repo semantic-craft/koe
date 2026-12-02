@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::domain::SegmentId;
 
 use super::citations::{cited_labels, render_source_lines, SourceLine};
-use super::index::{ContextSearchIndex, ScoringMode};
+use super::index::{ScoringMode, WorkspaceSearchIndex};
 
 /// System prompt for Koe personal-context Q&A (`#141`).
 pub const ASK_SYSTEM_PROMPT: &str =
@@ -240,6 +240,7 @@ impl AskSession {
             via_voice,
             now_epoch_sec,
             scope,
+            None,
             |question, previous| Self::retrieve_from_corpus(corpus_candidates, question, previous),
         )
     }
@@ -250,6 +251,7 @@ impl AskSession {
         via_voice: bool,
         now_epoch_sec: u64,
         scope: AskScope,
+        record_scope: Option<&str>,
         retrieve: impl FnOnce(&str, Option<&str>) -> Vec<SourceLine>,
     ) -> AskStepOutcome {
         let trimmed = question.trim();
@@ -277,7 +279,7 @@ impl AskSession {
             return AskStepOutcome::NoticeReplyEmitted;
         }
 
-        self.plan_answer_for_last_question(now_epoch_sec, scope, retrieve)
+        self.plan_answer_for_last_question(now_epoch_sec, scope, record_scope, retrieve)
     }
 
     /// Appends a completed local Koe notice message without dispatching an LLM call.
@@ -318,7 +320,7 @@ impl AskSession {
             return AskStepOutcome::Ignored;
         }
         self.messages.pop();
-        self.plan_answer_for_last_question(now_epoch_sec, scope, |question, previous| {
+        self.plan_answer_for_last_question(now_epoch_sec, scope, None, |question, previous| {
             Self::retrieve_from_corpus(corpus_candidates, question, previous)
         })
     }
@@ -328,32 +330,29 @@ impl AskSession {
         question: &str,
         previous: Option<&str>,
     ) -> Vec<SourceLine> {
-        let texts: Vec<_> = corpus
-            .iter()
-            .map(|line| format!("{} {}", line.title, line.text))
-            .collect();
-        let index =
-            ContextSearchIndex::build(&texts.iter().map(String::as_str).collect::<Vec<_>>());
-        let by_source: BTreeMap<_, _> = corpus
-            .iter()
-            .map(|line| {
-                (
-                    (line.source.recording_key.as_str(), line.source.segment_id),
-                    line,
-                )
-            })
-            .collect();
+        let mut records = BTreeMap::new();
+        let mut by_source = BTreeMap::new();
+        for line in corpus {
+            let record = line.source.recording_key.as_str();
+            let segment = line.source.segment_id;
+            let (_, segments) = records
+                .entry(record)
+                .or_insert_with(|| (line.title.as_str(), Vec::new()));
+            segments.push((segment, line.text.as_str()));
+            by_source.insert((record, segment), line);
+        }
+        let mut index = WorkspaceSearchIndex::default();
+        for (record, (title, segments)) in records {
+            index.upsert_titled_record(record, title, &segments);
+        }
         Self::pack_ranked_sources(
             question,
             previous,
             |query| {
                 index
-                    .search(query, ASK_TOP_K_LIMIT, ScoringMode::default())
+                    .search_scoped(None, query, ASK_TOP_K_LIMIT, ScoringMode::default())
                     .into_iter()
-                    .map(|hit| {
-                        let source = &corpus[hit.doc_index].source;
-                        (source.recording_key.clone(), source.segment_id)
-                    })
+                    .map(|hit| (hit.record_id, hit.segment_id))
                     .collect()
             },
             |record, id| by_source.get(&(record, id)).map(|&line| line.clone()),
@@ -415,11 +414,13 @@ impl AskSession {
         }
         selected.sort_by(|a, b| {
             (
+                a.at_epoch_sec,
                 &a.source.recording_key,
                 a.source.start_ms,
                 a.source.segment_id,
             )
                 .cmp(&(
+                    b.at_epoch_sec,
                     &b.source.recording_key,
                     b.source.start_ms,
                     b.source.segment_id,
@@ -435,17 +436,42 @@ impl AskSession {
         &mut self,
         now_epoch_sec: u64,
         scope: AskScope,
+        record_scope: Option<&str>,
         retrieve: impl FnOnce(&str, Option<&str>) -> Vec<SourceLine>,
     ) -> AskStepOutcome {
         let Some(last_user) = self.messages.last() else {
             return AskStepOutcome::Ignored;
         };
         let question = last_user.text.clone();
+        let earlier = &self.messages[..self.messages.len() - 1];
+        let history: Vec<_> = earlier
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| {
+                if let Some(record_id) = record_scope {
+                    // User turns have no sources. Attribute them via the answer that followed.
+                    let answer = match message.role {
+                        AskRole::User => earlier.get(index + 1)?,
+                        AskRole::Koe => message,
+                    };
+                    if answer.role != AskRole::Koe
+                        || answer.status != AskStatus::Done
+                        || answer.sources.is_empty()
+                        || answer
+                            .sources
+                            .iter()
+                            .any(|line| line.source.recording_key != record_id)
+                    {
+                        return None;
+                    }
+                }
+                Some(message)
+            })
+            .collect();
         let previous = is_followup_question(&question).then(|| {
-            self.messages
+            history
                 .iter()
                 .rev()
-                .skip(1)
                 .filter(|m| m.role == AskRole::User)
                 .take(2)
                 .map(|m| m.text.as_str())
@@ -470,9 +496,8 @@ impl AskSession {
             return AskStepOutcome::UngroundedShortCircuit;
         }
 
-        let earlier_len = self.messages.len().saturating_sub(1);
-        let skip_count = earlier_len.saturating_sub(6);
-        let conversation: Vec<String> = self.messages[..earlier_len]
+        let skip_count = history.len().saturating_sub(6);
+        let conversation: Vec<String> = history
             .iter()
             .skip(skip_count)
             .map(|m| {

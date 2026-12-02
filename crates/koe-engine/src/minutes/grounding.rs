@@ -67,7 +67,15 @@ fn extract_percentage_tokens(text: &str) -> Vec<String> {
     const PERCENT: [char; 7] = ['p', 'e', 'r', 'c', 'e', 'n', 't'];
 
     let mut tokens = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
+    let chars: Vec<char> = text
+        .chars()
+        .map(|ch| match ch {
+            '０'..='９' => char::from_u32(ch as u32 - '０' as u32 + '0' as u32).unwrap_or(ch),
+            '％' => '%',
+            '．' => '.',
+            _ => ch,
+        })
+        .collect();
     let mut i = 0;
     while i < chars.len() {
         let start = i;
@@ -76,24 +84,30 @@ fn extract_percentage_tokens(text: &str) -> Vec<String> {
             i += 3;
         }
         let number_start = i;
-        if chars.get(i).is_some_and(char::is_ascii_digit) {
-            i = ascii_number_end(&chars, i);
-        } else if chinese_prefix {
+        if chinese_prefix {
             while chars
                 .get(i)
-                .is_some_and(|&ch| chinese_digit(ch).is_some() || matches!(ch, '十' | '百' | '点'))
+                .is_some_and(|&ch| numeral_digit(ch).is_some() || matches!(ch, '十' | '百'))
             {
                 i += 1;
             }
-        } else {
-            i += 1;
-        }
-
-        if chinese_prefix {
             if i > number_start {
+                if chars.get(i).is_some_and(|ch| matches!(ch, '.' | '点'))
+                    && chars.get(i + 1).copied().and_then(numeral_digit).is_some()
+                {
+                    i += 1;
+                    while chars.get(i).copied().and_then(numeral_digit).is_some() {
+                        i += 1;
+                    }
+                }
                 tokens.push(chars[start..i].iter().collect());
             }
             continue;
+        }
+        if chars[i].is_ascii_digit() {
+            i = ascii_number_end(&chars, i);
+        } else {
+            i += 1;
         }
         if !chars[start].is_ascii_digit() {
             continue;
@@ -103,7 +117,7 @@ fn extract_percentage_tokens(text: &str) -> Vec<String> {
         while chars.get(suffix).is_some_and(|ch| matches!(ch, ' ' | '\t')) {
             suffix += 1;
         }
-        let end = if chars.get(suffix).is_some_and(|ch| matches!(ch, '%' | '％')) {
+        let end = if chars.get(suffix).is_some_and(|ch| *ch == '%') {
             suffix + 1
         } else if suffix > i
             && chars
@@ -142,14 +156,10 @@ fn ascii_number_end(chars: &[char], mut end: usize) -> usize {
 
 fn normalize_percentage_value(token: &str) -> String {
     let number = if let Some(rest) = token.strip_prefix("百分之") {
-        if rest.starts_with(|ch: char| ch.is_ascii_digit()) {
-            rest.to_owned()
-        } else {
-            let Some(converted) = chinese_num_to_ascii(rest) else {
-                return token.to_owned();
-            };
-            converted
-        }
+        let Some(converted) = chinese_num_to_ascii(rest) else {
+            return token.to_owned();
+        };
+        converted
     } else {
         token
             .trim_end_matches(|ch: char| !ch.is_ascii_digit())
@@ -166,8 +176,9 @@ fn normalize_percentage_value(token: &str) -> String {
     }
 }
 
-fn chinese_digit(ch: char) -> Option<char> {
+fn numeral_digit(ch: char) -> Option<char> {
     match ch {
+        '0'..='9' => Some(ch),
         '零' | '〇' => Some('0'),
         '一' => Some('1'),
         '二' | '两' => Some('2'),
@@ -185,7 +196,7 @@ fn chinese_digit(ch: char) -> Option<char> {
 fn chinese_num_to_ascii(number: &str) -> Option<String> {
     fn digit(text: &str) -> Option<u32> {
         let mut chars = text.chars();
-        let value = chinese_digit(chars.next()?)?.to_digit(10)?;
+        let value = numeral_digit(chars.next()?)?.to_digit(10)?;
         chars.next().is_none().then_some(value)
     }
 
@@ -198,7 +209,7 @@ fn chinese_num_to_ascii(number: &str) -> Option<String> {
         (tens > 0).then_some(tens * 10 + ones)
     }
 
-    let (whole, fractional) = number.split_once('点').unwrap_or((number, ""));
+    let (whole, fractional) = number.split_once(['点', '.']).unwrap_or((number, ""));
     let mut normalized = if let Some((hundreds, rest)) = whole.split_once('百') {
         let hundreds = if whole == "百" {
             1
@@ -218,13 +229,13 @@ fn chinese_num_to_ascii(number: &str) -> Option<String> {
     } else {
         whole
             .chars()
-            .map(chinese_digit)
+            .map(numeral_digit)
             .collect::<Option<String>>()?
     };
     if !fractional.is_empty() {
         normalized.push('.');
         for ch in fractional.chars() {
-            normalized.push(chinese_digit(ch)?);
+            normalized.push(numeral_digit(ch)?);
         }
     }
     Some(normalized)
@@ -235,7 +246,19 @@ fn contains_wage_keyword(text: &str) -> bool {
     WAGE_KEYWORDS.iter().any(|kw| text.contains(kw))
 }
 
+fn calculation_verb_positions(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.match_indices("计算").filter_map(|(offset, verb)| {
+        (!text[..offset].ends_with('云') && !text[offset + verb.len()..].starts_with(['机', '器']))
+            .then_some(offset)
+    })
+}
+
 fn contains_ratio_calculation_pattern(text: &str) -> bool {
+    // Keep claim detection broad. An ambiguous term may still introduce a formula.
+    ratio_calculation_pattern(text, |text| text.find("计算"))
+}
+
+fn ratio_calculation_pattern(text: &str, calculation: fn(&str) -> Option<usize>) -> bool {
     if text.contains("基数") {
         return true;
     }
@@ -245,15 +268,13 @@ fn contains_ratio_calculation_pattern(text: &str) -> bool {
         for i in 0..n {
             if i + 1 < n && chars[i] == '基' && chars[i + 1] == '于' {
                 let rest: String = chars[i + 2..(i + 2 + 26).min(n)].iter().collect();
-                if let Some(pos) = rest.find("计算") {
-                    if rest[..pos].chars().count() <= 24 {
-                        return true;
-                    }
+                if calculation(&rest).is_some_and(|pos| rest[..pos].chars().count() <= 24) {
+                    return true;
                 }
             }
             if chars[i] == '按' {
                 let window: String = chars[i + 1..(i + 1 + 48).min(n)].iter().collect();
-                if let Some(pos) = window.find("计算") {
+                if let Some(pos) = calculation(&window) {
                     if window[..pos].chars().count() <= 24 {
                         return true;
                     }
@@ -261,12 +282,13 @@ fn contains_ratio_calculation_pattern(text: &str) -> bool {
                 if let Some(p_pos) = window.find("比例") {
                     if window[..p_pos].chars().count() <= 24 {
                         let after_ratio = &window[p_pos + "比例".len()..];
-                        for target in ["缴纳", "计算"] {
-                            if let Some(t_pos) = after_ratio.find(target) {
-                                if after_ratio[..t_pos].chars().count() <= 16 {
-                                    return true;
-                                }
-                            }
+                        if after_ratio
+                            .find("缴纳")
+                            .into_iter()
+                            .chain(calculation(after_ratio))
+                            .any(|offset| after_ratio[..offset].chars().count() <= 16)
+                        {
+                            return true;
                         }
                     }
                 }
@@ -287,18 +309,12 @@ fn contains_multiplication(text: &str) -> bool {
 }
 
 fn contains_calculation_context(text: &str) -> bool {
-    contains_multiplication(text)
-        || [
-            "计算",
-            "核算",
-            "折算",
-            "基数",
-            "比例缴纳",
-            "calculate",
-            "computed",
-        ]
-        .iter()
-        .any(|keyword| text.contains(keyword))
+    ratio_calculation_pattern(text, |text| calculation_verb_positions(text).next())
+        || contains_multiplication(text)
+        || calculation_verb_positions(text).next().is_some()
+        || ["核算", "折算", "比例缴纳", "calculate", "computed"]
+            .iter()
+            .any(|keyword| text.contains(keyword))
 }
 
 fn validate_claim_grounding_inner(

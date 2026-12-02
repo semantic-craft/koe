@@ -7,11 +7,8 @@ use std::time::Instant;
 
 use koe_client_base::fault_injection::{arm_fs_fault, check, FsFaultPoint};
 use koe_client_services::product_store::{ProductStore, StoreError, PRODUCT_WORKSPACE_FILE};
-use koe_engine::context::{ContextSearchIndex, ScoringMode};
 use koe_engine::domain::SegmentId;
-use koe_engine::product::{
-    Evidence, ProductError, ProductWorkspace, RecordOrigin, SearchScope, SourceRef,
-};
+use koe_engine::product::{ProductError, ProductWorkspace, RecordOrigin, SearchScope, SourceRef};
 
 const CACHE: &str = "search-index.cache";
 
@@ -199,41 +196,6 @@ fn primary_and_derived_faults_preserve_commit_boundaries() {
     assert_ne!(fs::read(&cache).unwrap(), repaired_cache);
 }
 
-fn rebuild_search(
-    workspace: &ProductWorkspace,
-    scope: &SearchScope,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<Evidence>, ProductError> {
-    workspace.validate_scope(scope)?;
-    let mut evidence = Vec::new();
-    let mut documents = Vec::new();
-    for (id, record) in workspace.records() {
-        if !record.is_live() || matches!(scope, SearchScope::Record(wanted) if wanted != id) {
-            continue;
-        }
-        for segment in record.aggregate.spine.segments() {
-            let mut doc = format!("{} ", record.title);
-            if let Some(speaker) = segment.speaker.as_deref().filter(|s| !s.is_empty()) {
-                doc.push_str(speaker);
-                doc.push(' ');
-            }
-            doc.push_str(&segment.text);
-            documents.push(doc);
-            evidence.push(workspace.resolve_live_source(&SourceRef {
-                record_id: id.clone(),
-                segment_id: segment.id,
-            })?);
-        }
-    }
-    let texts: Vec<_> = documents.iter().map(String::as_str).collect();
-    Ok(ContextSearchIndex::build(&texts)
-        .search(query, limit, ScoringMode::default())
-        .into_iter()
-        .map(|hit| evidence[hit.doc_index].clone())
-        .collect())
-}
-
 #[test]
 fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
     let dir = Directory::new();
@@ -304,7 +266,7 @@ fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
                 for limit in [0, 1, 8] {
                     assert_eq!(
                         store.search(&scope, query, limit),
-                        rebuild_search(store.workspace(), &scope, query, limit),
+                        store.workspace().search(&scope, query, limit),
                         "step={step} scope={scope:?} query={query} limit={limit}"
                     );
                 }
@@ -667,4 +629,89 @@ fn title_search_survives_rename_and_v2_cache_rebuild_without_rewriting_workspace
         .is_empty());
     assert_ne!(fs::read(&cache).unwrap(), version_three);
     assert_eq!(fs::read(&primary).unwrap(), restored);
+}
+
+#[test]
+fn existing_periodic_wage_ratio_minutes_reopen_byte_exactly() {
+    use koe_engine::minutes::parse_meeting_minutes_json;
+    use koe_engine::product::AnalysisStage;
+
+    let dir = Directory::new();
+    let mut store = seed(&dir);
+    store.transact(|workspace| {
+        let key = workspace.begin_analysis("a", AnalysisStage::Summarizing)?;
+        let spine = &workspace.record("a").unwrap().aggregate.spine;
+        let minutes = parse_meeting_minutes_json(
+            r#"{"title":"核对","overview":"缴纳","topics":[{"text":"缴纳","sources":["S1"]}],"decisions":[],"actions":[],"questions":[]}"#,
+            spine,
+        ).unwrap();
+        workspace.complete_summary(&key, minutes)
+    }).unwrap();
+    drop(store);
+
+    let path = dir.0.join(PRODUCT_WORKSPACE_FILE);
+    let text = "按工资的 15% 这一比例逐月缴纳";
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    snapshot["records"][0]["segments"][0]["text"] = text.into();
+    let mut minutes: serde_json::Value =
+        serde_json::from_str(snapshot["records"][0]["minutes"].as_str().unwrap()).unwrap();
+    minutes["topics"][0]["text"] = text.into();
+    snapshot["records"][0]["minutes"] = minutes.to_string().into();
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    fs::write(&path, &bytes).unwrap();
+
+    let reopened = dir.open();
+    assert_eq!(
+        reopened
+            .workspace()
+            .record("a")
+            .unwrap()
+            .aggregate
+            .minutes
+            .as_ref()
+            .unwrap()
+            .topics[0]
+            .title,
+        text
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn title_only_match_does_not_fan_out_across_every_segment() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+    store
+        .transact(|workspace| {
+            let title = format!(
+                "needle {}",
+                (0..999)
+                    .map(|n| format!("term{n}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            workspace.insert_record("a".into(), title, RecordOrigin::Note, 0, 100, 0)?;
+            for n in 0..1000 {
+                workspace.append_transcript("a", "same body", n * 100, n * 100 + 100, "manual")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let hits = store.search(&SearchScope::All, "needle", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source.segment_id, SegmentId::new(1).unwrap());
+    assert_eq!(
+        store
+            .workspace()
+            .search(&SearchScope::All, "needle", 10)
+            .unwrap(),
+        hits
+    );
+    assert!(fs::metadata(dir.0.join(CACHE)).unwrap().len() < 100_000);
+    drop(store);
+    assert_eq!(
+        dir.open().search(&SearchScope::All, "needle", 10).unwrap(),
+        hits
+    );
 }

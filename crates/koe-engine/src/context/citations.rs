@@ -108,14 +108,19 @@ fn citation_groups(text: &str) -> impl Iterator<Item = (usize, usize, &str)> {
         })
 }
 
-/// Extracts unique citation labels, including groups like `[S1, S2]`, in appearance order.
+fn canonical_label(label: &str) -> String {
+    // Preserve invalid labels so the caller can reject the whole answer.
+    SegmentId::parse_citation(label).map_or_else(|| label.to_owned(), |id| id.to_string())
+}
+
+/// Extracts unique canonical citation labels, including groups like `[S1, S2]`, in appearance order.
 #[must_use]
 pub fn cited_labels(text: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
     citation_groups(text)
         .flat_map(|(_, _, group)| split_labels(group))
-        .filter(|&label| seen.insert(label))
-        .map(str::to_owned)
+        .map(canonical_label)
+        .filter(|label| seen.insert(label.clone()))
         .collect()
 }
 
@@ -136,15 +141,18 @@ pub fn relabel_citations(text: &str, from: &[SourceLine], to: &[SourceLine]) -> 
     }
     let mut mapping = BTreeMap::new();
     for line in from {
-        mapping.insert(line.label.as_str(), target.get(&key_of(line)).copied());
+        mapping.insert(
+            canonical_label(&line.label),
+            target.get(&key_of(line)).copied(),
+        );
     }
 
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     for (start, end, group) in citation_groups(text) {
         out.push_str(&text[cursor..start]);
-        let mut labels =
-            split_labels(group).filter_map(|label| mapping.get(label).copied().flatten());
+        let mut labels = split_labels(group)
+            .filter_map(|label| mapping.get(&canonical_label(label)).copied().flatten());
         if let Some(first) = labels.next() {
             out.push('[');
             out.push_str(first);

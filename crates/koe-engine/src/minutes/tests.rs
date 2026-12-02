@@ -270,3 +270,78 @@ fn minutes_requires_the_same_ratio_and_calculation_in_a_single_source() {
         ));
     }
 }
+
+#[test]
+fn periodic_wage_ratio_is_grounded_verbatim() {
+    let claim = "按工资的 15% 这一比例逐月缴纳";
+    for source in [claim, "以工资的 15% 作为比例缴纳"] {
+        let spine = source_spine(&[source]);
+        let minutes = minutes_with_claim(claim, vec![SegmentId::new(1).unwrap()], spine.revision());
+        assert_eq!(validate_minutes_grounding(&minutes, &spine), Ok(()), "{source}");
+    }
+}
+
+#[test]
+fn calculation_nouns_do_not_support_a_ratio_formula() {
+    for text in [
+        "计算机的电量为 80%",
+        "计算器的电量为 80%",
+        "云计算的覆盖率为 80%",
+        "超算的使用率为 80%",
+        "按计划维护计算机，电量为 80%",
+    ] {
+        let spine = source_spine(&[text]);
+        let claim = "按 80% 计算报销金额";
+        let minutes = minutes_with_claim(claim, vec![SegmentId::new(1).unwrap()], spine.revision());
+        assert!(
+            matches!(
+                validate_minutes_grounding(&minutes, &spine),
+                Err(MinutesValidationError::BaselessRatioCalculation { .. })
+            ),
+            "{text}"
+        );
+    }
+
+    let spine = source_spine(&["机票报销比例为80%"]);
+    let minutes = minutes_with_claim(
+        "按 80% 计算机票报销金额",
+        vec![SegmentId::new(1).unwrap()],
+        spine.revision(),
+    );
+    assert!(matches!(
+        validate_minutes_grounding(&minutes, &spine),
+        Err(MinutesValidationError::BaselessRatioCalculation { .. })
+    ));
+}
+
+#[test]
+fn mixed_decimal_percentages_keep_the_fraction() {
+    let claim = "增长百分之3点5";
+    let spine = source_spine(&["增长 3%"]);
+    let minutes = minutes_with_claim(claim, vec![SegmentId::new(1).unwrap()], spine.revision());
+    assert!(matches!(
+        validate_minutes_grounding(&minutes, &spine),
+        Err(MinutesValidationError::UncitedPercentageNumber { .. })
+    ));
+    for text in ["增长百分之3.5", "增长 ３．５０％", "增长百分之三点5"] {
+        let spine = source_spine(&[text]);
+        assert_eq!(
+            validate_minutes_grounding(&minutes, &spine),
+            Ok(()),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn full_width_wage_ratio_cannot_bypass_grounding() {
+    let claim = "工资按百分之８０计算";
+    let spine = source_spine(&["工资待核"]);
+    let minutes = minutes_with_claim(claim, vec![SegmentId::new(1).unwrap()], spine.revision());
+    assert!(matches!(
+        validate_minutes_grounding(&minutes, &spine),
+        Err(MinutesValidationError::UngroundedWageCalculation { .. })
+    ));
+    let spine = source_spine(&["工资按80％计算"]);
+    assert_eq!(validate_minutes_grounding(&minutes, &spine), Ok(()));
+}

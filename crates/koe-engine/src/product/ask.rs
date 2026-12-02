@@ -122,60 +122,52 @@ impl ProductWorkspace {
                 })
                 .count(),
         };
+        let record_id = match &scope {
+            SearchScope::All => None,
+            SearchScope::Record(id) => Some(id.as_str()),
+        };
+        let rebuilt;
+        let index = if let Some(index) = index {
+            index
+        } else {
+            rebuilt = self.build_search_index(record_id);
+            &rebuilt
+        };
         self.ask_scope = scope.clone();
         let records = &self.records;
-        let result = if let Some(index) = index {
-            let record_id = match &scope {
-                SearchScope::All => None,
-                SearchScope::Record(id) => Some(id.as_str()),
-            };
-            self.ask_session.submit_question_with_retrieval(
-                &question,
-                false,
-                now,
-                stats,
-                |question, previous| {
-                    AskSession::pack_ranked_sources(
-                        question,
-                        previous,
-                        |query| {
-                            index
-                                .search_scoped(
-                                    record_id,
-                                    query,
-                                    ASK_TOP_K_LIMIT,
-                                    ScoringMode::default(),
-                                )
-                                .into_iter()
-                                .map(|hit| (hit.record_id, hit.segment_id))
-                                .collect()
-                        },
-                        |id, segment| {
-                            let record = records.get(id).filter(|record| record.is_live())?;
-                            Some(source_line(
-                                id,
-                                record,
-                                record.aggregate.spine.get(segment)?,
-                            ))
-                        },
-                    )
-                },
-            )
-        } else {
-            let lines: Vec<_> = selected
-                .iter()
-                .flat_map(|(id, record)| {
-                    record
-                        .aggregate
-                        .spine
-                        .segments()
-                        .iter()
-                        .map(|segment| source_line(id, record, segment))
-                })
-                .collect();
-            self.ask_session
-                .submit_question(&question, false, now, &lines, stats)
-        };
+        let result = self.ask_session.submit_question_with_retrieval(
+            &question,
+            false,
+            now,
+            stats,
+            record_id,
+            |question, previous| {
+                AskSession::pack_ranked_sources(
+                    question,
+                    previous,
+                    |query| {
+                        index
+                            .search_scoped(
+                                record_id,
+                                query,
+                                ASK_TOP_K_LIMIT,
+                                ScoringMode::default(),
+                            )
+                            .into_iter()
+                            .map(|hit| (hit.record_id, hit.segment_id))
+                            .collect()
+                    },
+                    |id, segment| {
+                        let record = records.get(id).filter(|record| record.is_live())?;
+                        Some(source_line(
+                            id,
+                            record,
+                            record.aggregate.spine.get(segment)?,
+                        ))
+                    },
+                )
+            },
+        );
         let request = if let AskStepOutcome::DispatchLlm(plan) = result {
             let evidence: Result<Vec<_>, _> = plan
                 .candidate_sources

@@ -46,7 +46,7 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::context::{AskSession, ContextSearchIndex, ScoringMode};
+use crate::context::{AskSession, ScoringMode, WorkspaceSearchIndex};
 use crate::domain::{RecordingAggregate, SegmentId};
 
 /// Stable recording identity independent of selection and file names.
@@ -706,7 +706,7 @@ impl ProductWorkspace {
         Ok(())
     }
 
-    /// Searches real utterance text and speaker labels with the existing Chinese/Latin BM25 implementation.
+    /// Searches live records using BM25 over transcript segments and record titles.
     pub fn search(
         &self,
         scope: &SearchScope,
@@ -714,52 +714,30 @@ impl ProductWorkspace {
         limit: usize,
     ) -> Result<Vec<Evidence>, ProductError> {
         self.validate_scope(scope)?;
-        let evidence = self.corpus(scope);
-        let docs: Vec<String> = evidence
-            .iter()
-            .map(|item| {
-                self.records
-                    .get(&item.source.record_id)
-                    .and_then(|r| r.aggregate.spine.get(item.source.segment_id))
-                    .and_then(|seg| seg.speaker.as_deref())
-                    .filter(|spk| !spk.is_empty())
-                    .map_or_else(|| item.quote.clone(), |spk| format!("{spk} {}", item.quote))
-            })
-            .collect();
-        let texts: Vec<_> = docs.iter().map(String::as_str).collect();
-        let index = ContextSearchIndex::build(&texts);
-        Ok(index
-            .search(query, limit, ScoringMode::default())
-            .iter()
-            .filter_map(|hit| evidence.get(hit.doc_index).cloned())
-            .collect())
-    }
-
-    fn corpus(&self, scope: &SearchScope) -> Vec<Evidence> {
-        self.records
-            .iter()
-            .filter(|(id, record)| {
-                record.is_live()
-                    && (matches!(scope, SearchScope::All)
-                        || matches!(scope, SearchScope::Record(wanted) if *id == wanted))
-            })
-            .flat_map(|(id, record)| {
-                record
-                    .aggregate
-                    .spine
-                    .segments()
-                    .iter()
-                    .map(move |segment| Evidence {
-                        source: SourceRef {
-                            record_id: id.clone(),
-                            segment_id: segment.id,
-                        },
-                        title: record.title.clone(),
-                        quote: segment.text.clone(),
-                        start_ms: segment.start_ms,
-                    })
+        let record_id = match scope {
+            SearchScope::All => None,
+            SearchScope::Record(id) => Some(id.as_str()),
+        };
+        self.build_search_index(record_id)
+            .search_scoped(record_id, query, limit, ScoringMode::default())
+            .into_iter()
+            .map(|hit| {
+                self.resolve_live_source(&SourceRef {
+                    record_id: hit.record_id,
+                    segment_id: hit.segment_id,
+                })
             })
             .collect()
+    }
+
+    fn build_search_index(&self, scope: Option<&str>) -> WorkspaceSearchIndex {
+        let mut index = WorkspaceSearchIndex::default();
+        for (id, record) in &self.records {
+            if record.is_live() && scope.is_none_or(|wanted| id == wanted) {
+                index.upsert_transcript(id, &record.title, record.aggregate.spine.segments());
+            }
+        }
+        index
     }
 
     /// Checks that a record-scoped search addresses an existing live recording.

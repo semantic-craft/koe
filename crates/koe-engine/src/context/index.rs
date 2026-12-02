@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::domain::SegmentId;
+use crate::domain::{SegmentId, UtteranceSegment};
 use crate::hash::sha256;
 
 const fn pack_pair(c1: char, c2: char) -> u32 {
@@ -503,6 +503,9 @@ enum Term {
 }
 
 type SegmentPostings = Vec<(SegmentId, u16)>;
+type TitlePostings = BTreeMap<Arc<str>, u16>;
+
+const MAX_INDEXED_TITLE_CHARS: usize = 4_096;
 
 const CACHE_MAGIC: &[u8; 8] = b"KOEIDX01";
 const CACHE_VERSION: u32 = 3;
@@ -533,6 +536,8 @@ struct IndexedRecord {
     lengths: BTreeMap<SegmentId, u32>,
     total_chars: u64,
     terms: Vec<Term>,
+    title_length: u32,
+    title_terms: Vec<Term>,
 }
 
 /// Ranked hit in an incremental workspace search.
@@ -553,6 +558,8 @@ pub struct WorkspaceSearchHit {
 pub struct WorkspaceSearchIndex {
     records: BTreeMap<Arc<str>, IndexedRecord>,
     postings: BTreeMap<Term, PostingList>,
+    title_postings: BTreeMap<Term, TitlePostings>,
+    total_title_chars: u64,
     doc_count: usize,
     total_chars: u64,
 }
@@ -566,7 +573,7 @@ impl WorkspaceSearchIndex {
         self.upsert_titled_record(record_id, "", segments);
     }
 
-    /// Indexes the record title alongside each segment. An empty slice removes the record.
+    /// Indexes the record title once and the transcript segments separately. An empty slice removes the record.
     pub fn upsert_titled_record(
         &mut self,
         record_id: &str,
@@ -580,18 +587,9 @@ impl WorkspaceSearchIndex {
         let mut lengths = BTreeMap::new();
         let mut postings: BTreeMap<Term, SegmentPostings> = BTreeMap::new();
         let sorted: BTreeMap<_, _> = segments.iter().copied().collect();
-        let (title_len, title_cjk, title_latin) = document_terms(title);
         for (id, text) in sorted {
-            let (length, mut cjk, mut latin) = document_terms(text);
-            for (&term, &frequency) in &title_cjk {
-                let count = cjk.entry(term).or_default();
-                *count = count.saturating_add(frequency);
-            }
-            for (term, &frequency) in &title_latin {
-                let count = latin.entry(term.clone()).or_default();
-                *count = count.saturating_add(frequency);
-            }
-            lengths.insert(id, with_prefix_length(length, title_len));
+            let (length, cjk, latin) = document_terms(text);
+            lengths.insert(id, length);
             for (term, frequency) in cjk
                 .into_iter()
                 .map(|(key, tf)| (Term::Cjk(key), tf))
@@ -601,6 +599,78 @@ impl WorkspaceSearchIndex {
             }
         }
         self.insert_record(record_id.into(), lengths, postings);
+        self.update_title(record_id, title);
+    }
+
+    /// Indexes transcript text and its speaker labels, with a separate record title.
+    pub fn upsert_transcript(
+        &mut self,
+        record_id: &str,
+        title: &str,
+        segments: &[UtteranceSegment],
+    ) {
+        let documents: Vec<_> = segments
+            .iter()
+            .map(|segment| {
+                let speaker = segment.speaker.as_deref().unwrap_or_default();
+                let text = if speaker.is_empty() {
+                    Cow::Borrowed(segment.text.as_str())
+                } else {
+                    Cow::Owned(format!("{speaker} {}", segment.text))
+                };
+                (segment.id, text)
+            })
+            .collect();
+        let borrowed: Vec<_> = documents
+            .iter()
+            .map(|(id, text)| (*id, text.as_ref()))
+            .collect();
+        self.upsert_titled_record(record_id, title, &borrowed);
+    }
+
+    /// Updates a record's title index after a rename or after restoring cached segments.
+    pub fn update_title(&mut self, record_id: &str, title: &str) {
+        let Some((key, _)) = self.records.get_key_value(record_id) else {
+            return;
+        };
+        let key = Arc::clone(key);
+        self.remove_title(record_id);
+        let end = title
+            .char_indices()
+            .nth(MAX_INDEXED_TITLE_CHARS)
+            .map_or(title.len(), |(offset, _)| offset);
+        let (length, cjk, latin) = document_terms(&title[..end]);
+        if let Some(record) = self.records.get_mut(record_id) {
+            record.title_length = length;
+            self.total_title_chars += u64::from(length);
+            for (term, tf) in cjk
+                .into_iter()
+                .map(|(term, tf)| (Term::Cjk(term), tf))
+                .chain(latin.into_iter().map(|(term, tf)| (Term::Latin(term), tf)))
+            {
+                self.title_postings
+                    .entry(term.clone())
+                    .or_default()
+                    .insert(Arc::clone(&key), tf);
+                record.title_terms.push(term);
+            }
+        }
+    }
+
+    fn remove_title(&mut self, record_id: &str) {
+        if let Some(record) = self.records.get_mut(record_id) {
+            self.total_title_chars -= u64::from(std::mem::take(&mut record.title_length));
+            for term in record.title_terms.drain(..) {
+                if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                    self.title_postings.entry(term)
+                {
+                    entry.get_mut().remove(record_id);
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
+                }
+            }
+        }
     }
 
     fn insert_record(
@@ -625,12 +695,15 @@ impl WorkspaceSearchIndex {
                 lengths,
                 total_chars,
                 terms,
+                title_length: 0,
+                title_terms: Vec::new(),
             },
         );
     }
 
     /// Removes all postings and corpus statistics for the given record, if present.
     pub fn remove_record(&mut self, record_id: &str) {
+        self.remove_title(record_id);
         let Some(record) = self.records.remove(record_id) else {
             return;
         };
@@ -678,11 +751,29 @@ impl WorkspaceSearchIndex {
         let n = doc_count as f64;
         let avgdl = (total_chars as f64 / n).max(1.0);
         let mut scores = BTreeMap::<(&str, SegmentId), f64>::new();
+        let mut title_scores = BTreeMap::<&str, f64>::new();
+        let title_count = self.records.len() as f64;
+        let avg_title_len = (self.total_title_chars as f64 / title_count).max(1.0);
         for term in cjk
             .into_iter()
             .map(Term::Cjk)
             .chain(latin.into_iter().map(Term::Latin))
         {
+            if let Some(postings) = self.title_postings.get(&term) {
+                if let Some(id) = scope_record_id {
+                    if let Some(&tf) = postings.get(id) {
+                        let length = self.records[id].title_length;
+                        *title_scores.entry(id).or_default() +=
+                            term_score(mode, 2.0_f64.ln(), tf, length, f64::from(length).max(1.0));
+                    }
+                } else {
+                    let idf = (1.0 + title_count / postings.len() as f64).ln();
+                    for (id, &tf) in postings {
+                        *title_scores.entry(id).or_default() +=
+                            term_score(mode, idf, tf, self.records[id].title_length, avg_title_len);
+                    }
+                }
+            }
             let Some(list) = self.postings.get(&term) else {
                 continue;
             };
@@ -706,6 +797,23 @@ impl WorkspaceSearchIndex {
                 for (id, postings) in &list.records {
                     accumulate(id.as_ref(), &self.records[id], postings, idf);
                 }
+            }
+        }
+
+        // A matched title boosts the best transcript hit, or supplies one opening
+        // segment when no segment matched the query.
+        for (id, title_score) in title_scores {
+            if let Some((&first, _)) = self.records[id].lengths.first_key_value() {
+                let mut best = (first, 0.0);
+                for (&(hit_record, segment), &score) in scores.range((id, first)..) {
+                    if hit_record != id {
+                        break;
+                    }
+                    if score > best.1 {
+                        best = (segment, score);
+                    }
+                }
+                *scores.entry((id, best.0)).or_default() += title_score;
             }
         }
 
@@ -736,20 +844,8 @@ impl WorkspaceSearchIndex {
     where
         S: Iterator<Item = (SegmentId, &'a str, &'a str)>,
     {
-        self.matches_titled_corpus(records.map(|(id, segments)| (id, "", segments)))
-    }
-
-    /// Verifies the cached corpus shape with a title for each record.
-    #[must_use]
-    pub fn matches_titled_corpus<'a, S>(
-        &self,
-        records: impl Iterator<Item = (&'a str, &'a str, S)>,
-    ) -> bool
-    where
-        S: Iterator<Item = (SegmentId, &'a str, &'a str)>,
-    {
         let mut indexed = self.records.iter();
-        for (record_id, title, segments) in records {
+        for (record_id, segments) in records {
             let Some((id, record)) = indexed.next() else {
                 return false;
             };
@@ -766,12 +862,11 @@ impl WorkspaceSearchIndex {
                 .lengths
                 .iter()
                 .map(|(&id, &len)| (id, len, covered.contains(&id)));
-            let (title_len, title_terms) = segment_shape(title);
             let expected = segments.map(|(id, speaker, text)| {
                 let (text_len, text_terms) = segment_shape(text);
                 let (speaker_len, speaker_terms) = segment_shape(speaker);
-                let len = with_prefix_length(with_prefix_length(text_len, speaker_len), title_len);
-                (id, len, text_terms || speaker_terms || title_terms)
+                let len = with_prefix_length(text_len, speaker_len);
+                (id, len, text_terms || speaker_terms)
             });
             if !actual.eq(expected) {
                 return false;
@@ -780,7 +875,7 @@ impl WorkspaceSearchIndex {
         indexed.next().is_none()
     }
 
-    /// Encodes a deterministic snapshot for the corpus. Returns `None` if it exceeds
+    /// Encodes a deterministic snapshot of segment postings. Titles are restored separately. Returns `None` if it exceeds
     /// the decoder's size limits or storage for the encoded snapshot cannot be reserved.
     #[must_use]
     pub fn try_to_bytes(&self, content_digest: &[u8; 32]) -> Option<Vec<u8>> {

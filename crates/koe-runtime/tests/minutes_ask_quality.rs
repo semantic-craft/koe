@@ -436,3 +436,122 @@ fn workspace_ask_packs_only_adjacent_sources_within_scope_and_budget() {
             .unwrap();
     }
 }
+
+#[test]
+fn scoped_cloud_ask_excludes_prior_local_turns_from_other_records() {
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let private = "private neighbor crimson";
+    store
+        .transact(|workspace| {
+            for id in ["a", "b"] {
+                workspace.insert_record(id.into(), id.into(), RecordOrigin::Note, 0, 100, 0)?;
+                workspace.append_transcript(id, "delivery Friday", 0, 100, "manual")?;
+            }
+            workspace.append_transcript("a", private, 100, 200, "manual")?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    for (id, question, contains_private) in [
+        ("a", "delivery amber question", true),
+        ("b", "Friday", false),
+    ] {
+        send(
+            &mut runtime,
+            json!({"type":"ask","scope":"record","recordId":id,"question":question}),
+        );
+        let answer = runtime.workspace().ask_session().messages.last().unwrap();
+        assert_eq!(answer.text.contains(private), contains_private);
+        assert!(answer
+            .sources
+            .iter()
+            .all(|line| line.source.recording_key == id));
+    }
+    drop(runtime);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let (endpoint, requests, worker) = chat_fixture(vec!["Friday [S1]".into()]);
+    send(
+        &mut runtime,
+        json!({"type":"configure_provider","model":"fixture","chatEndpoint":endpoint}),
+    );
+    send(
+        &mut runtime,
+        json!({"type":"ask","scope":"record","recordId":"b","question":"那 delivery 呢"}),
+    );
+    let request = requests.recv_timeout(WAIT).unwrap();
+    wait_for(&mut runtime, |runtime| {
+        runtime.snapshot(NOW)["ask"]["phase"] == "ready"
+    });
+    worker.join().unwrap();
+    let prompt = request["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        !prompt.contains(private),
+        "prior local neighbor was sent to cloud"
+    );
+    assert!(!prompt.contains("delivery amber question"));
+    assert!(prompt.contains("用户：Friday"));
+}
+
+#[test]
+fn workspace_ask_normalizes_zero_padded_grouped_citations() {
+    let mut workspace = ProductWorkspace::default();
+    workspace
+        .insert_record("a".into(), "Delivery".into(), RecordOrigin::Note, 0, 100, 0)
+        .unwrap();
+    workspace
+        .append_transcript("a", "delivery Friday", 0, 100, "manual")
+        .unwrap();
+    workspace
+        .append_transcript("a", "before lunch", 100, 200, "manual")
+        .unwrap();
+    let request = workspace
+        .begin_ask(SearchScope::All, "delivery", NOW)
+        .unwrap()
+        .unwrap();
+    workspace
+        .complete_ask(request.operation, "周五午前 [S01, S02]。")
+        .unwrap();
+    let answer = workspace.ask_session().messages.last().unwrap();
+    assert_eq!(
+        answer
+            .sources
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect::<Vec<_>>(),
+        ["S1", "S2"]
+    );
+}
+
+#[test]
+fn workspace_ask_orders_cross_record_evidence_by_time() {
+    let mut workspace = ProductWorkspace::default();
+    for (id, created) in [("a", 200), ("z", 100)] {
+        workspace
+            .insert_record(
+                id.into(),
+                "Delivery".into(),
+                RecordOrigin::Note,
+                0,
+                created,
+                0,
+            )
+            .unwrap();
+        workspace
+            .append_transcript(id, "delivery Friday", 0, 100, "manual")
+            .unwrap();
+    }
+    let request = workspace
+        .begin_ask(SearchScope::All, "delivery", NOW)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        request
+            .evidence
+            .iter()
+            .map(|ev| ev.source.record_id.as_str())
+            .collect::<Vec<_>>(),
+        ["z", "a"]
+    );
+}
