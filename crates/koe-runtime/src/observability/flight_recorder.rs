@@ -5,6 +5,13 @@ use crate::{
     observability::env::{RuntimeEnv, RuntimeEnvMetadata},
     KoeRuntime, MicrophonePcmChunk,
 };
+use koe_engine::{
+    crypto::{AesCtrStreamDecrypt, DeviceCrypto, FILE_KEY_MAGIC},
+    frame::{read_u16_le, read_u32_le, DecodedPacket, FrameReassembler, ProtocolFrame, RX_MAGIC},
+    hash::sha256,
+    session::{TransportSession, REAL_OPUS_20MS_440HZ_PACKET},
+    transport::{OPUS_FRAME_BYTES, SLICE_RECORD_BYTES},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{collections::VecDeque, path::Path};
@@ -24,7 +31,20 @@ pub const MAX_REPLAY_BLE_HEX_BYTES: usize = 2 * 1024 * 1024;
 /// Schema version of exported [`DiagnosticsBundle`] JSON documents.
 pub const DIAGNOSTICS_BUNDLE_VERSION: u32 = 1;
 
+const MAX_BLE_RUN_SLICES: u64 = 16_384;
+const MAX_BLE_CLOCK_SEGMENTS: usize = 128;
+// Charge each recorded slice to the ring budget, even if its run takes no extra JSON bytes.
+const BLE_SLICE_BUDGET_BYTES: usize = 2;
+const MAX_REPLAY_BLE_SLICES: u64 = (MAX_FLIGHT_RECORDER_BYTES / BLE_SLICE_BUDGET_BYTES) as u64;
 const MAX_SINGLE_ENTRY_BYTES: usize = 128 * 1024;
+const MAX_REPLAY_BLE_FRAMES: u64 = MAX_REPLAY_BLE_SLICES;
+const MAX_REPLAY_BLE_OTHER_FRAMES: u64 = 131_072;
+const MAX_NOTIFICATION_FRAMES: u64 = (MAX_SINGLE_ENTRY_BYTES / 10) as u64;
+const MAX_REPLAY_BLE_HANDSHAKES: u64 = 512;
+const MAX_REPLAY_BLE_METADATA_BYTES: usize = MAX_SINGLE_ENTRY_BYTES / 4;
+const MAX_REPLAY_TOTAL_METADATA_BYTES: usize = 256 * 1024;
+const MAX_REPLAY_PREVIEW_OPUS_BYTES: usize = 8 * MAX_REPLAY_BLE_SLICES as usize * OPUS_FRAME_BYTES;
+const MAX_RECORDED_COMMAND_TYPE_BYTES: usize = 128;
 const MAX_TZ_OFFSET_SECS: i32 = 86_399;
 const INVALID_DISPATCH_SENTINEL: &str = "__invalid_dispatch_json";
 const OVERSIZED_ENTRY_SENTINEL: &str = "__oversized_entry_truncated";
@@ -40,12 +60,35 @@ pub enum RuntimeInput {
         /// Wall-clock timestamp in Unix epoch seconds.
         now: u64,
     },
-    /// Raw BLE notification bytes encoded as lowercase hex.
+    /// Legacy bundle-v1 BLE input. Live diagnostics do not record raw notifications.
     IngestBleChunk {
         /// Lowercase hex representation of the BLE notification bytes.
         bytes_hex: String,
         /// Wall-clock timestamp in Unix epoch seconds.
         now: u64,
+    },
+    /// One notification's complete BLE frames, after reassembly and field-level scrubbing.
+    IngestScrubbedBle {
+        /// Checksum-verified frames in wire order, without private payloads.
+        frames: Vec<ScrubbedBleFrame>,
+        /// Number of bytes the framer discarded and whose contents were omitted.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        discarded_bytes: usize,
+        /// Wall-clock timestamp in Unix epoch seconds.
+        now: u64,
+    },
+    /// Consecutive BLE audio notifications with zero mark flags and the same frame layout.
+    BleAudioRun {
+        /// Packet status, command and subcommand, in wire order.
+        packet: [u8; 3],
+        /// First 20 ms slice sequence.
+        start_sequence: u32,
+        /// Number of consecutive slices.
+        count: u64,
+        /// Slice counts in each frame of a notification, preserving runtime step boundaries.
+        slices_per_frame: Vec<u16>,
+        /// Piecewise timestamps as (zero-based notification offset, Unix second, seconds per notification).
+        timeline: Vec<(u64, u64, u64)>,
     },
     /// Metadata-only record of an ingested microphone/system PCM chunk (never stores raw audio).
     IngestMicrophonePcm {
@@ -97,10 +140,22 @@ impl RuntimeInput {
                 command: redact_json_value(command),
                 now: *now,
             },
-            Self::IngestBleChunk { bytes_hex, now } => Self::IngestBleChunk {
-                bytes_hex: bytes_hex.clone(),
+            Self::IngestBleChunk { bytes_hex, now } => Self::IngestScrubbedBle {
+                // A legacy entry can start inside a sensitive frame. It has no trusted boundaries.
+                frames: Vec::new(),
+                discarded_bytes: bytes_hex.len() / 2,
                 now: *now,
             },
+            Self::IngestScrubbedBle {
+                frames,
+                discarded_bytes,
+                now,
+            } => Self::IngestScrubbedBle {
+                frames: frames.iter().map(ScrubbedBleFrame::redacted).collect(),
+                discarded_bytes: *discarded_bytes,
+                now: *now,
+            },
+            Self::BleAudioRun { .. } => self.clone(),
             Self::IngestMicrophonePcm {
                 record_id,
                 session_id,
@@ -159,6 +214,212 @@ impl RuntimeInput {
     }
 }
 
+/// A checksum-verified BLE frame reduced to the fields replay needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrubbedBleFrame {
+    status: u8,
+    cmd: u8,
+    sub: u8,
+    payload: BlePayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+enum BlePayload {
+    Ignored,
+    IgnoredRun(u32),
+    Metadata(Vec<u8>),
+    Handshake {
+        accepted: bool,
+        #[serde(default)]
+        key_epoch: u32,
+    },
+    FileHead {
+        file_id: u32,
+        file_size: u32,
+        flag: Option<u8>,
+        sealed: bool,
+        key_available: bool,
+    },
+    Audio(Vec<(u32, u8)>),
+}
+
+#[derive(Default)]
+struct SessionKeyEpoch {
+    fingerprint: Option<[u8; 32]>,
+    epoch: u32,
+}
+
+impl SessionKeyEpoch {
+    fn accept(&mut self, session_key: &[u8; 32]) -> u32 {
+        let fingerprint = sha256(session_key);
+        if self.fingerprint.is_some_and(|last| last != fingerprint) {
+            self.epoch = self.epoch.saturating_add(1);
+        }
+        self.fingerprint = Some(fingerprint);
+        self.epoch
+    }
+}
+
+impl ScrubbedBleFrame {
+    fn from_packet(
+        packet: DecodedPacket,
+        session: &TransportSession,
+        session_key: &mut Option<[u8; 32]>,
+        session_key_epoch: &mut SessionKeyEpoch,
+    ) -> Self {
+        let payload = &packet.payload;
+        let cmd = packet.cmd_type;
+        let sub = packet.cmd_id;
+        let payload = match (cmd, sub) {
+            (0x2E, 0x01) => {
+                let shared = session.ecdh_private_key.as_ref().and_then(|private_key| {
+                    let public_key = payload.get(..65)?;
+                    let expected = payload.get(65..97)?;
+                    DeviceCrypto::p256_ecdh_shared_secret(private_key, public_key)
+                        .filter(|shared| shared == expected)
+                });
+                let key_epoch = shared.map_or(0, |shared| {
+                    let derived = derive_session_key(&shared);
+                    *session_key = Some(derived);
+                    session_key_epoch.accept(&derived)
+                });
+                BlePayload::Handshake {
+                    accepted: shared.is_some(),
+                    key_epoch,
+                }
+            }
+            (0x1A | 0x1B, 0x07) if matches!(payload.len(), 8 | 9 | 87..) => {
+                let sealed = payload.len() >= 87;
+                let flag = payload.get(if sealed { 86 } else { 8 }).copied();
+                let key_available = sealed
+                    && session_key.as_ref().is_some_and(|key| {
+                        DeviceCrypto::unwrap_file_key(key, &payload[24..70], &payload[70..86])
+                            .is_some()
+                    });
+                BlePayload::FileHead {
+                    file_id: read_u32_le(payload, 0),
+                    file_size: read_u32_le(payload, 4),
+                    flag,
+                    sealed,
+                    key_available,
+                }
+            }
+            (0x1A | 0x1B, 0x08 | 0x12) => {
+                // Match TransportSliceProcessor's stride and its optional final separator.
+                let slices = packet.raw[9..]
+                    .chunks(SLICE_RECORD_BYTES)
+                    .take_while(|slice| slice.len() >= 5 + OPUS_FRAME_BYTES)
+                    .map(|slice| (read_u32_le(slice, 0), slice[4]))
+                    .collect();
+                BlePayload::Audio(slices)
+            }
+            _ => scrub_ble_metadata(cmd, sub, payload)
+                .map_or(BlePayload::Ignored, BlePayload::Metadata),
+        };
+        Self {
+            status: packet.status_byte,
+            cmd,
+            sub,
+            payload,
+        }
+    }
+
+    const fn header(&self) -> [u8; 3] {
+        [self.status, self.cmd, self.sub]
+    }
+
+    fn audio_slices(&self) -> &[(u32, u8)] {
+        match &self.payload {
+            BlePayload::Audio(slices) => slices,
+            _ => &[],
+        }
+    }
+
+    fn redacted(&self) -> Self {
+        let mut frame = self.clone();
+        if let BlePayload::Metadata(bytes) = &self.payload {
+            frame.payload = scrub_ble_metadata(self.cmd, self.sub, bytes)
+                .map_or(BlePayload::Ignored, BlePayload::Metadata);
+        }
+        frame
+    }
+}
+
+fn scrub_ble_metadata(cmd: u8, sub: u8, payload: &[u8]) -> Option<Vec<u8>> {
+    let len = match (cmd, sub) {
+        (0x01, 0x01) => {
+            // DeviceInfoModel layout, PROTOCOL.md §6.1. Keep partial fields the parser accepts.
+            let mut telemetry = payload[..payload.len().min(56)].to_vec();
+            let serial_present = telemetry.get(8..24).is_some_and(|serial| {
+                let end = serial
+                    .iter()
+                    .position(|&byte| byte == 0)
+                    .unwrap_or(serial.len());
+                !serial[..end].iter().all(u8::is_ascii_whitespace)
+            });
+            if let Some(serial) = telemetry.get_mut(8..) {
+                let len = serial.len().min(16);
+                serial[..len].fill(0);
+            }
+            if serial_present {
+                telemetry[8..24].copy_from_slice(b"D3200-REDACTED00");
+            }
+            let len = telemetry.len();
+            telemetry[39.min(len)..45.min(len)].fill(0);
+            if let Some(mac) = telemetry.get_mut(39..45) {
+                mac.copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+            }
+            for range in [3..8, 33..38, 51..56] {
+                let field = &mut telemetry[range.start.min(len)..range.end.min(len)];
+                if !is_firmware_version(field) {
+                    field.fill(0);
+                }
+            }
+            return Some(telemetry);
+        }
+        (0x1A, 0x01 | 0x0D | 0x0E) | (0x1B, 0x0E) if payload.len() >= 2 => {
+            // OfflineFileList consumes only complete numeric records and an optional numeric trailer.
+            let stride = if matches!((cmd, sub), (0x1A, 0x0D) | (0x1B, 0x0E)) {
+                12
+            } else {
+                8
+            };
+            let count = usize::from(read_u16_le(payload, 0));
+            let end = 2 + count.min((payload.len() - 2) / stride) * stride;
+            end + 8 * usize::from(payload.len() - end >= 8)
+        }
+        (0x1A, 0x01 | 0x0D | 0x0E) | (0x1B, 0x0E) => 0,
+        (0x18, 0x81) if payload.len() >= 5 && read_u32_le(payload, 0) > 2 && payload[4] <= 2 => 5,
+        (0x18, 0x81) if payload.len() == 4 => 4,
+        (0x18, 0x81 | 0x82) => payload.len().min(1),
+        (0x1A, 0x06) if payload.len() == 5 => 5,
+        (0x1A, 0x06) if payload.len() >= 4 => 4,
+        (0x1A, 0x06) if payload.len() == 1 => 1,
+        (0x1A | 0x1B, 0x10) if payload.len() >= 4 => 4,
+        (0x1A, 0x06) | (0x1A | 0x1B, 0x09 | 0x0A | 0x10) => 0,
+        _ => return None,
+    };
+    Some(payload[..len].to_vec())
+}
+
+fn is_firmware_version(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_digit() || matches!(b, b'.' | b' ' | 0))
+}
+
+fn derive_session_key(shared: &[u8; 32]) -> [u8; 32] {
+    let mut key = [0; 32];
+    key.copy_from_slice(&DeviceCrypto::hkdf_sha256(
+        shared,
+        &[1, 2, 3],
+        &[1, 2, 3],
+        32,
+    ));
+    key
+}
+
 /// Single recorded boundary event in a [`FlightRecorder`] ring buffer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -177,16 +438,15 @@ pub struct FlightRecorderEntry {
 pub struct FlightRecorderSnapshot {
     /// Configured ring-buffer capacity (`2048`).
     pub max_entries: usize,
-    /// Count of oldest entries evicted after reaching capacity.
+    /// Count of entries evicted at capacity or replaced with a truncation marker.
     pub dropped_count: u64,
-    /// Total boundary inputs observed by the session.
+    /// Total entries recorded before eviction, counting a coalesced run once.
     pub total_recorded: u64,
     /// Retained entries in chronological order.
     pub entries: Vec<FlightRecorderEntry>,
 }
 
 /// Bounded in-memory recorder attached to each [`KoeRuntime`] session.
-#[derive(Debug)]
 pub(crate) struct FlightRecorder {
     max_entries: usize,
     max_bytes: usize,
@@ -194,7 +454,10 @@ pub(crate) struct FlightRecorder {
     next_seq: u64,
     dropped_count: u64,
     pending_poll_elapsed_ms: u64,
-    entries: VecDeque<(FlightRecorderEntry, usize)>,
+    entries: VecDeque<(FlightRecorderEntry, usize, bool)>,
+    ble_framer: FrameReassembler,
+    replay_discarded_bytes: Option<usize>,
+    session_key_epoch: SessionKeyEpoch,
 }
 
 impl Default for FlightRecorder {
@@ -214,6 +477,9 @@ impl FlightRecorder {
             dropped_count: 0,
             pending_poll_elapsed_ms: 0,
             entries: VecDeque::with_capacity(cap.min(64)),
+            ble_framer: FrameReassembler::new(),
+            replay_discarded_bytes: None,
+            session_key_epoch: SessionKeyEpoch::default(),
         }
     }
 
@@ -229,30 +495,180 @@ impl FlightRecorder {
     }
 
     pub(crate) fn record(&mut self, input: RuntimeInput, generation_after: u64) {
+        self.record_redacted(input.redacted(), generation_after);
+    }
+
+    pub(crate) fn prepare_ble_chunk(
+        &mut self,
+        bytes: &[u8],
+        session: &TransportSession,
+        disconnected: bool,
+    ) -> (Vec<ScrubbedBleFrame>, usize) {
+        if disconnected {
+            self.ble_framer.reset();
+            return (Vec::new(), bytes.len());
+        }
+        // The live session can reset its framer on link transitions between notifications.
+        if self.ble_framer.buffered_len() != session.reassembler.buffered_len() {
+            self.ble_framer = session.reassembler.clone();
+        }
+        let incoming = self.ble_framer.buffered_len() + bytes.len();
+        let packets = self.ble_framer.ingest(bytes);
+        let mut discarded = incoming - self.ble_framer.buffered_len();
+        let mut session_key = session.session_key;
+        let mut frames: Vec<ScrubbedBleFrame> = Vec::new();
+        for packet in packets {
+            discarded -= packet.raw.len();
+            let frame = ScrubbedBleFrame::from_packet(
+                packet,
+                session,
+                &mut session_key,
+                &mut self.session_key_epoch,
+            );
+            if matches!(frame.payload, BlePayload::Ignored) {
+                if let Some(previous) = frames.last_mut() {
+                    match &mut previous.payload {
+                        BlePayload::Ignored => {
+                            previous.payload = BlePayload::IgnoredRun(2);
+                            continue;
+                        }
+                        BlePayload::IgnoredRun(count) => {
+                            *count = count.saturating_add(1);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            frames.push(frame);
+        }
+        (frames, discarded)
+    }
+
+    pub(crate) fn record_ble_chunk(
+        &mut self,
+        prepared: (Vec<ScrubbedBleFrame>, usize),
+        now: u64,
+        generation_before: u64,
+        generation_after: u64,
+        initializes_clock: bool,
+    ) {
+        self.pending_poll_elapsed_ms = 0;
+        let (frames, discarded) = prepared;
+        let discarded_bytes = self.replay_discarded_bytes.take().unwrap_or(discarded);
+        if frames.is_empty()
+            && discarded_bytes == 0
+            && generation_before == generation_after
+            && !initializes_clock
+        {
+            return;
+        }
+        if discarded_bytes == 0 {
+            if let Some((header, start, count)) = contiguous_audio(&frames) {
+                self.record_ble_run(&frames, header, start, count, now, generation_after);
+                return;
+            }
+        }
+        self.record_redacted(
+            RuntimeInput::IngestScrubbedBle {
+                frames,
+                discarded_bytes,
+                now,
+            },
+            generation_after,
+        );
+    }
+
+    fn record_ble_run(
+        &mut self,
+        frames: &[ScrubbedBleFrame],
+        header: [u8; 3],
+        start: u32,
+        slice_count: u64,
+        now: u64,
+        generation_after: u64,
+    ) {
+        if let Some((entry, bytes, _)) = self.entries.back_mut() {
+            if let RuntimeInput::BleAudioRun {
+                packet,
+                start_sequence,
+                count,
+                slices_per_frame,
+                timeline,
+            } = &mut entry.input
+            {
+                let combined = *count + slice_count;
+                if *packet == header
+                    && combined <= MAX_BLE_RUN_SLICES
+                    && u64::from(*start_sequence) + *count == u64::from(start)
+                    && slices_per_frame.len() == frames.len()
+                    && slices_per_frame
+                        .iter()
+                        .zip(frames)
+                        .all(|(&count, frame)| usize::from(count) == frame.audio_slices().len())
+                    && extend_audio_timeline(timeline, *count / slice_count, now)
+                {
+                    *count = combined;
+                    entry.generation_after = generation_after;
+                    let size = audio_run_budget(combined, slices_per_frame.len(), timeline.len());
+                    self.total_bytes += size - *bytes;
+                    *bytes = size;
+                    self.evict_to_fit(0, 0);
+                    return;
+                }
+            }
+        }
+        self.record_redacted(
+            RuntimeInput::BleAudioRun {
+                packet: header,
+                start_sequence: start,
+                count: slice_count,
+                slices_per_frame: frames
+                    .iter()
+                    .map(|frame| frame.audio_slices().len() as u16)
+                    .collect(),
+                timeline: vec![(0, now, 0)],
+            },
+            generation_after,
+        );
+    }
+
+    fn record_redacted(&mut self, input: RuntimeInput, generation_after: u64) {
         self.pending_poll_elapsed_ms = 0;
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let mut entry = FlightRecorderEntry {
             seq,
             generation_after,
-            input: input.redacted(),
+            input,
         };
         let mut entry_bytes = estimate_entry_bytes(&entry);
+        let mut truncated = false;
         if entry_bytes > MAX_SINGLE_ENTRY_BYTES {
-            entry.input = truncate_oversized_input(entry.input, entry_bytes);
-            entry_bytes = estimate_entry_bytes(&entry);
+            if let Some(marker) = truncate_oversized_input(&entry.input, entry_bytes) {
+                entry.input = marker;
+                entry_bytes = estimate_entry_bytes(&entry);
+                self.dropped_count = self.dropped_count.saturating_add(1);
+                truncated = true;
+            }
         }
-        while self.entries.len() >= self.max_entries
-            || (self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
-                && !self.entries.is_empty())
+        self.evict_to_fit(1, entry_bytes);
+        self.total_bytes += entry_bytes;
+        self.entries.push_back((entry, entry_bytes, truncated));
+    }
+
+    fn evict_to_fit(&mut self, entries: usize, bytes: usize) {
+        while self.entries.len() + entries > self.max_entries
+            || self.total_bytes + bytes > self.max_bytes
         {
-            if let Some((_, dropped_bytes)) = self.entries.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(dropped_bytes);
+            let Some((_, dropped_bytes, truncated)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes -= dropped_bytes;
+            if !truncated {
                 self.dropped_count = self.dropped_count.saturating_add(1);
             }
         }
-        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
-        self.entries.push_back((entry, entry_bytes));
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -271,7 +687,7 @@ impl FlightRecorder {
             entries: self
                 .entries
                 .iter()
-                .map(|(entry, _)| FlightRecorderEntry {
+                .map(|(entry, _, _)| FlightRecorderEntry {
                     seq: entry.seq,
                     generation_after: entry.generation_after,
                     input: entry.input.redacted(),
@@ -281,25 +697,100 @@ impl FlightRecorder {
     }
 }
 
-fn estimate_entry_bytes(entry: &FlightRecorderEntry) -> usize {
-    serde_json::to_string(entry).map_or(256, |encoded| encoded.len().saturating_add(1))
+fn contiguous_audio(frames: &[ScrubbedBleFrame]) -> Option<([u8; 3], u32, u64)> {
+    let first = frames.first()?;
+    let header = first.header();
+    let &(start, _) = first.audio_slices().first()?;
+    let mut next = u64::from(start);
+    for frame in frames {
+        let slices = frame.audio_slices();
+        if frame.header() != header || slices.is_empty() {
+            return None;
+        }
+        for &(sequence, mark) in slices {
+            if mark != 0 || u64::from(sequence) != next {
+                return None;
+            }
+            next += 1;
+        }
+    }
+    let count = next - u64::from(start);
+    (count <= MAX_BLE_RUN_SLICES).then_some((header, start, count))
 }
 
-fn truncate_oversized_input(input: RuntimeInput, byte_len: usize) -> RuntimeInput {
+fn audio_run_budget(count: u64, frames: usize, clock_segments: usize) -> usize {
+    // Upper bound on the JSON header, u16 frame sizes and three u64 values per clock segment.
+    256 + 6 * frames + 65 * clock_segments + BLE_SLICE_BUDGET_BYTES * count as usize
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn estimate_entry_bytes(entry: &FlightRecorderEntry) -> usize {
+    match &entry.input {
+        RuntimeInput::BleAudioRun {
+            count,
+            slices_per_frame,
+            timeline,
+            ..
+        } => audio_run_budget(*count, slices_per_frame.len(), timeline.len()),
+        RuntimeInput::IngestScrubbedBle {
+            frames,
+            discarded_bytes,
+            ..
+        } => {
+            // Keep malformed-input floods subject to the legacy wire-size budget.
+            let discarded_budget = discarded_bytes
+                .saturating_mul(2)
+                .min(MAX_SINGLE_ENTRY_BYTES / 2);
+            // Bound integer arrays and fixed field names without serializing on the BLE hot path.
+            256 + discarded_budget
+                + frames
+                    .iter()
+                    .map(|frame| {
+                        256 + match &frame.payload {
+                            BlePayload::Metadata(bytes) => 4 * bytes.len(),
+                            BlePayload::Audio(slices) => 20 * slices.len(),
+                            // Charge the replay expansion, even though the count serializes compactly.
+                            BlePayload::IgnoredRun(count) => {
+                                10_usize.saturating_mul(*count as usize)
+                            }
+                            _ => 0,
+                        }
+                    })
+                    .sum::<usize>()
+        }
+        _ => serde_json::to_string(entry).map_or(256, |encoded| encoded.len().saturating_add(1)),
+    }
+}
+
+fn truncate_oversized_input(input: &RuntimeInput, byte_len: usize) -> Option<RuntimeInput> {
     match input {
-        RuntimeInput::DispatchJson { command, now } => RuntimeInput::DispatchJson {
-            command: json!({
-                "type": OVERSIZED_ENTRY_SENTINEL,
-                "originalType": command.get("type").cloned().unwrap_or(Value::Null),
-                "byteLen": byte_len,
-            }),
+        RuntimeInput::DispatchJson { command, now } => {
+            let original_type = command
+                .get("type")
+                .and_then(Value::as_str)
+                .filter(|kind| kind.len() <= MAX_RECORDED_COMMAND_TYPE_BYTES);
+            Some(RuntimeInput::DispatchJson {
+                command: json!({
+                    "type": OVERSIZED_ENTRY_SENTINEL,
+                    "originalType": original_type,
+                    "byteLen": byte_len,
+                }),
+                now: *now,
+            })
+        }
+        RuntimeInput::IngestScrubbedBle {
+            discarded_bytes,
             now,
-        },
-        RuntimeInput::IngestBleChunk { now, .. } => RuntimeInput::IngestBleChunk {
-            bytes_hex: String::new(),
-            now,
-        },
-        other => other,
+            ..
+        } => Some(RuntimeInput::IngestScrubbedBle {
+            frames: Vec::new(),
+            discarded_bytes: *discarded_bytes,
+            now: *now,
+        }),
+        _ => None,
     }
 }
 
@@ -359,11 +850,11 @@ pub struct ReplayReport {
     pub entries_replayed: usize,
     /// Final view generation after replaying all entries.
     pub final_generation: u64,
-    /// Whether earlier flight-recorder entries were evicted before export.
+    /// Whether earlier entries were evicted or replaced with truncation markers.
     pub truncated: bool,
-    /// Count of flight-recorder entries evicted before export.
+    /// Count of flight-recorder entries evicted or truncated before export.
     pub dropped_count: u64,
-    /// Whether BLE chunks were recorded under system entropy without a deterministic RNG seed.
+    /// Whether legacy raw BLE inputs were recorded under system entropy without a replayable seed.
     pub non_deterministic_ble_crypto: bool,
     /// Explicit fidelity caveats discovered while preparing replay.
     pub warnings: Vec<String>,
@@ -373,14 +864,309 @@ pub struct ReplayReport {
     pub snapshot_summary: ReplaySnapshotSummary,
 }
 
-pub(crate) fn bytes_to_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
+const REPLAY_BEAN_KEY: [u8; 32] = [0x24; 32];
+const REPLAY_FILE_KEY: [u8; 32] = [0x42; 32];
+const REPLAY_FILE_NONCE: [u8; 16] = [0x19; 16];
+const REPLAY_SESSION_NONCE: [u8; 16] = [0x33; 16];
+
+struct BleReplay {
+    client_public_key: Option<[u8; 65]>,
+    audio_cipher: AesCtrStreamDecrypt,
+    preview_opus_bytes: usize,
+}
+
+impl BleReplay {
+    fn new() -> Result<Self, String> {
+        Ok(Self {
+            client_public_key: None,
+            audio_cipher: AesCtrStreamDecrypt::new(&REPLAY_FILE_KEY, &REPLAY_FILE_NONCE)
+                .ok_or("无法初始化回放音频密码")?,
+            preview_opus_bytes: 0,
+        })
     }
-    out
+
+    fn drain_outbound(&mut self, runtime: &mut KoeRuntime) {
+        if runtime.device.session.ecdh_private_key.is_none() {
+            self.client_public_key = None;
+        }
+        for frame in runtime.drain_outbound_ble_frames() {
+            if frame.get(5..7) == Some(&[0x2E, 0x01]) {
+                self.client_public_key = frame.get(9..74).and_then(|key| key.try_into().ok());
+            }
+        }
+    }
+
+    fn ingest_notification(
+        &mut self,
+        runtime: &mut KoeRuntime,
+        frames: &[ScrubbedBleFrame],
+        discarded_bytes: usize,
+        now: u64,
+    ) -> Result<(), String> {
+        let session = &runtime.device.session;
+        // Preview the prefix with the real transport rules, then commit one notification.
+        let preview_until = frames
+            .iter()
+            .rposition(|frame| {
+                matches!(
+                    frame.payload,
+                    BlePayload::Audio(_) | BlePayload::FileHead { sealed: true, .. }
+                )
+            })
+            .filter(|&end| {
+                frames[..end].iter().any(|frame| {
+                    !matches!(
+                        frame.payload,
+                        BlePayload::Audio(_) | BlePayload::Ignored | BlePayload::IgnoredRun(_)
+                    )
+                })
+            })
+            .unwrap_or(0);
+        let mut preview = if preview_until > 0 {
+            self.preview_opus_bytes += session.opus_buffer.len();
+            if self.preview_opus_bytes > MAX_REPLAY_PREVIEW_OPUS_BYTES {
+                return Err("诊断包的 BLE 混合通知预演超过回放上限".into());
+            }
+            Some(session.clone())
+        } else {
+            None
+        };
+        let mut notification = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            let state = preview.as_ref().unwrap_or(session);
+            let mut payload = Vec::new();
+            match &frame.payload {
+                BlePayload::Ignored => {
+                    append_rx_frame(&mut notification, frame.status, 0, 0, &[])?;
+                    continue;
+                }
+                BlePayload::IgnoredRun(count) => {
+                    for _ in 0..*count {
+                        append_rx_frame(&mut notification, frame.status, 0, 0, &[])?;
+                    }
+                    continue;
+                }
+                BlePayload::Metadata(bytes) => {
+                    payload = scrub_ble_metadata(frame.cmd, frame.sub, bytes).unwrap_or_default();
+                }
+                BlePayload::Handshake {
+                    accepted,
+                    key_epoch,
+                } => {
+                    if let Some(client) = self.client_public_key.filter(|_| *accepted) {
+                        // Give each epoch a distinct valid scalar while keeping the v1 default.
+                        let mut private = REPLAY_BEAN_KEY;
+                        for (byte, epoch_byte) in
+                            private[28..].iter_mut().zip(key_epoch.to_le_bytes())
+                        {
+                            *byte ^= epoch_byte;
+                        }
+                        let public = DeviceCrypto::p256_public_key(&private)
+                            .ok_or("无法生成回放设备公钥")?;
+                        let shared = DeviceCrypto::p256_ecdh_shared_secret(&private, &client)
+                            .ok_or("无法建立回放设备会话密钥")?;
+                        payload.extend_from_slice(&public);
+                        payload.extend_from_slice(&shared);
+                    }
+                }
+                BlePayload::FileHead {
+                    file_id,
+                    file_size,
+                    flag,
+                    sealed,
+                    key_available,
+                } => {
+                    if *key_available && state.session_key.is_none() {
+                        return Err("BLE 文件头需要已建立的回放会话密钥".into());
+                    }
+                    payload.extend_from_slice(&file_id.to_le_bytes());
+                    payload.extend_from_slice(&file_size.to_le_bytes());
+                    if *sealed {
+                        payload.extend_from_slice(&REPLAY_FILE_NONCE);
+                        // Encrypt even the invalid synthetic wrapper so it cannot open successfully.
+                        let mut material = [0; 46];
+                        if *key_available {
+                            material[..14].copy_from_slice(FILE_KEY_MAGIC);
+                            material[14..].copy_from_slice(&REPLAY_FILE_KEY);
+                        }
+                        let wrapped = state.session_key.as_ref().and_then(|key| {
+                            DeviceCrypto::aes_ctr_decrypt(&material, key, &REPLAY_SESSION_NONCE)
+                        });
+                        payload.extend_from_slice(wrapped.as_deref().unwrap_or(&[0; 46]));
+                        payload.extend_from_slice(&REPLAY_SESSION_NONCE);
+                        payload.push(flag.unwrap_or(0));
+                    } else {
+                        payload.extend(flag);
+                    }
+                }
+                BlePayload::Audio(slices) => {
+                    for &(sequence, mark) in slices {
+                        payload.extend_from_slice(&self.audio_payload(
+                            sequence,
+                            mark,
+                            state.active_file_key.is_some() && state.active_nonce.is_some(),
+                        ));
+                    }
+                }
+            }
+            let start = notification.len();
+            append_rx_frame(
+                &mut notification,
+                frame.status,
+                frame.cmd,
+                frame.sub,
+                &payload,
+            )?;
+            if index < preview_until {
+                if let Some(preview) = &mut preview {
+                    let packet = DecodedPacket::from_bytes(&notification[start..]);
+                    preview.ingest_ble_frame(&packet, now);
+                }
+            }
+        }
+        // Preserve recorder accounting without regenerating malformed wire bytes.
+        runtime.flight_recorder.replay_discarded_bytes = Some(discarded_bytes);
+        runtime.ingest_ble_chunk(&notification, now);
+        Ok(())
+    }
+
+    fn audio_payload(&self, sequence: u32, mark: u8, encrypted: bool) -> [u8; SLICE_RECORD_BYTES] {
+        let mut payload = [0; SLICE_RECORD_BYTES];
+        payload[..4].copy_from_slice(&sequence.to_le_bytes());
+        payload[4] = mark;
+        let opus = &mut payload[5..5 + OPUS_FRAME_BYTES];
+        opus[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+        if encrypted {
+            self.audio_cipher
+                .decrypt_contiguous_in_place(opus, sequence);
+        }
+        payload
+    }
+
+    fn ingest_audio_run(
+        &mut self,
+        runtime: &mut KoeRuntime,
+        packet: [u8; 3],
+        start_sequence: u32,
+        count: u64,
+        slices_per_frame: &[u16],
+        timeline: &[(u64, u64, u64)],
+    ) -> Result<(), String> {
+        let [status, cmd, sub] = packet;
+        let mut notification = Vec::new();
+        let mut payload = Vec::new();
+        let mut times = timeline.iter().peekable();
+        let mut clock = (0, 0, 0);
+        let mut sequence = u64::from(start_sequence);
+        let mut offset = 0;
+        while sequence < u64::from(start_sequence) + count {
+            if let Some(next) = times.next_if(|point| point.0 == offset) {
+                clock = *next;
+            }
+            let (start, now, step) = clock;
+            let encrypted = runtime.device.session.active_file_key.is_some();
+            notification.clear();
+            for &slices in slices_per_frame {
+                payload.clear();
+                for _ in 0..slices {
+                    payload.extend_from_slice(&self.audio_payload(sequence as u32, 0, encrypted));
+                    sequence += 1;
+                }
+                append_rx_frame(&mut notification, status, cmd, sub, &payload)?;
+            }
+            runtime.ingest_ble_chunk(&notification, now + (offset - start) * step);
+            self.drain_outbound(runtime);
+            offset += 1;
+        }
+        Ok(())
+    }
+}
+
+fn append_rx_frame(
+    out: &mut Vec<u8>,
+    status: u8,
+    cmd: u8,
+    sub: u8,
+    payload: &[u8],
+) -> Result<(), String> {
+    let len = u16::try_from(10 + payload.len()).map_err(|_| "BLE 回放帧过长")?;
+    let start = out.len();
+    out.extend_from_slice(&RX_MAGIC);
+    out.extend_from_slice(&[status, cmd, sub]);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(payload);
+    out.push(ProtocolFrame::checksum(&out[start..]));
+    Ok(())
+}
+
+fn extend_audio_timeline(timeline: &mut Vec<(u64, u64, u64)>, offset: u64, now: u64) -> bool {
+    let Some((start, first, step)) = timeline.last_mut() else {
+        return false;
+    };
+    let delta = offset - *start;
+    if let Some(elapsed) = now.checked_sub(*first) {
+        if delta == 1 {
+            *step = elapsed;
+            return true;
+        }
+        if step.checked_mul(delta) == Some(elapsed) {
+            return true;
+        }
+    }
+    if timeline.len() == MAX_BLE_CLOCK_SEGMENTS {
+        return false;
+    }
+    timeline.push((offset, now, 0));
+    true
+}
+
+fn validate_audio_run(
+    start: u32,
+    count: u64,
+    slices_per_frame: &[u16],
+    timeline: &[(u64, u64, u64)],
+) -> Result<u64, String> {
+    if !(1..=MAX_BLE_RUN_SLICES).contains(&count)
+        || u64::from(start) + count - 1 > u64::from(u32::MAX)
+    {
+        return Err(format!("无效的 BLE 音频片段计数或序号：{count}"));
+    }
+    let frame_slice_limit = (usize::from(u16::MAX) - 10) / SLICE_RECORD_BYTES;
+    if slices_per_frame.is_empty()
+        || slices_per_frame.len() as u64 > count
+        || slices_per_frame
+            .iter()
+            .any(|&slices| !(1..=frame_slice_limit).contains(&usize::from(slices)))
+    {
+        return Err("无效的 BLE 音频帧布局".into());
+    }
+    let notification_size = slices_per_frame
+        .iter()
+        .map(|&slices| u64::from(slices))
+        .sum::<u64>();
+    if !count.is_multiple_of(notification_size) {
+        return Err("BLE 音频帧布局与片段计数不一致".into());
+    }
+    let notifications = count / notification_size;
+    if timeline.len() > MAX_BLE_CLOCK_SEGMENTS || timeline.first().is_none_or(|point| point.0 != 0)
+    {
+        return Err("无效的 BLE 音频时间轴".into());
+    }
+    for (index, &(start, now, step)) in timeline.iter().enumerate() {
+        let end = timeline
+            .get(index + 1)
+            .map_or(notifications, |point| point.0);
+        if end <= start
+            || end > notifications
+            || step
+                .checked_mul(end - start - 1)
+                .and_then(|span| now.checked_add(span))
+                .is_none()
+        {
+            return Err("无效的 BLE 音频时间轴".into());
+        }
+    }
+    Ok(notifications)
 }
 
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
@@ -457,6 +1243,10 @@ fn is_private_text_key(key: &str) -> bool {
             | "devicename"
             | "message"
             | "minutesvocabulary"
+            | "serialnumber"
+            | "blemac"
+            | "macaddress"
+            | "boxmac"
     )
 }
 
@@ -554,6 +1344,23 @@ pub(crate) fn redact_secret_patterns(input: &str) -> String {
             rest = next_rest;
             continue;
         }
+        if let Some(mac) = rest.as_bytes().get(..17) {
+            let separator = mac[2];
+            if matches!(separator, b':' | b'-')
+                && mac.iter().enumerate().all(|(i, b)| {
+                    if i % 3 == 2 {
+                        *b == separator
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                })
+            {
+                // Android prefixes its opaque connection ID with the BLE address.
+                result.push_str("[REDACTED_MAC]");
+                rest = &rest[17..];
+                continue;
+            }
+        }
         if rest.starts_with("sk-") {
             let after_prefix = &rest[3..];
             let token_len = after_prefix
@@ -585,7 +1392,9 @@ fn match_auth_prefix(rest: &str) -> Option<&str> {
         {
             let tail = &rest[len..];
             let token_end = tail
-                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}' | ']'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '}' | ']')
+                })
                 .unwrap_or(tail.len());
             if token_end > 0 {
                 return Some(&tail[token_end..]);
@@ -607,7 +1416,19 @@ pub fn redact_json_value(value: &Value) -> Value {
                 } else if is_endpoint_key(k) {
                     redact_endpoint_field(v)
                 } else if is_private_text_key(k) {
-                    redact_private_text_field(v)
+                    if matches!(
+                        normalize_key(k).as_str(),
+                        "serialnumber" | "blemac" | "macaddress" | "boxmac"
+                    ) {
+                        redact_secret_field(v)
+                    } else {
+                        redact_private_text_field(v)
+                    }
+                } else if k == "firmwareVersion"
+                    && v.as_str()
+                        .is_some_and(|text| !is_firmware_version(text.as_bytes()))
+                {
+                    Value::String(String::new())
                 } else {
                     redact_json_value(v)
                 };
@@ -748,6 +1569,13 @@ impl KoeRuntime {
                 return Err(format!("无效的时区偏移量：{offset}"));
             }
         }
+        let mut ble_slices = 0u64;
+        let mut ble_frames = 0u64;
+        let mut other_ble_frames = 0u64;
+        let mut handshakes = 0u64;
+        let mut metadata_bytes = 0usize;
+        let mut legacy_hex_bytes = 0usize;
+        let mut legacy_tail = Vec::new();
         for entry in &bundle.flight_recorder.entries {
             match &entry.input {
                 RuntimeInput::IngestMicrophonePcm { sample_count, .. }
@@ -757,21 +1585,116 @@ impl KoeRuntime {
                         "音频片段采样数 {sample_count} 超过回放上限 {MAX_REPLAY_PCM_SAMPLES}"
                     ));
                 }
-                RuntimeInput::IngestBleChunk { bytes_hex, .. }
-                    if bytes_hex.len() > MAX_REPLAY_BLE_HEX_BYTES =>
-                {
-                    return Err(format!(
-                        "BLE 十六进制长度 {} 超过回放上限 {MAX_REPLAY_BLE_HEX_BYTES}",
-                        bytes_hex.len()
-                    ));
+                RuntimeInput::IngestBleChunk { bytes_hex, .. } => {
+                    if bytes_hex.len() > MAX_REPLAY_BLE_HEX_BYTES {
+                        return Err(format!(
+                            "BLE 十六进制长度 {} 超过回放上限 {MAX_REPLAY_BLE_HEX_BYTES}",
+                            bytes_hex.len(),
+                        ));
+                    }
+                    legacy_hex_bytes = legacy_hex_bytes.saturating_add(bytes_hex.len());
+                    if legacy_hex_bytes > 2 * MAX_REPLAY_BLE_HEX_BYTES {
+                        return Err("诊断包的旧版 BLE 数据超过回放上限".into());
+                    }
+                    // Count candidate headers even across MTU boundaries and resyncs.
+                    legacy_tail.extend(hex_to_bytes(bytes_hex)?);
+                    for header in legacy_tail
+                        .windows(7)
+                        .filter(|header| header.starts_with(&RX_MAGIC))
+                    {
+                        ble_frames += 1;
+                        other_ble_frames += u64::from(!matches!(
+                            (header[5], header[6]),
+                            (0x1A | 0x1B, 0x08 | 0x12)
+                        ));
+                        handshakes += u64::from(header[5..7] == [0x2E, 0x01]);
+                    }
+                    legacy_tail.drain(..legacy_tail.len().saturating_sub(6));
+                }
+                RuntimeInput::IngestScrubbedBle { frames, .. } => {
+                    if frames.len() as u64 > MAX_NOTIFICATION_FRAMES {
+                        return Err("单条 BLE 通知的帧数超过回放上限".into());
+                    }
+                    let mut notification_frames = 0u64;
+                    for frame in frames {
+                        let (count, audio) = match &frame.payload {
+                            BlePayload::Audio(slices) => {
+                                if !matches!((frame.cmd, frame.sub), (0x1A | 0x1B, 0x08 | 0x12)) {
+                                    return Err("无效的 BLE 音频命令".into());
+                                }
+                                if slices.len() > (usize::from(u16::MAX) - 10) / SLICE_RECORD_BYTES
+                                {
+                                    return Err("单个 BLE 帧的音频片段数超过回放上限".into());
+                                }
+                                ble_slices += slices.len() as u64;
+                                (1, !slices.is_empty())
+                            }
+                            BlePayload::IgnoredRun(count) if *count > 0 => {
+                                (u64::from(*count), false)
+                            }
+                            BlePayload::IgnoredRun(_) => return Err("无效的 BLE 忽略帧计数".into()),
+                            BlePayload::Metadata(bytes) => {
+                                if bytes.len() > MAX_REPLAY_BLE_METADATA_BYTES {
+                                    return Err("单个 BLE 帧的元数据超过回放上限".into());
+                                }
+                                metadata_bytes += bytes.len();
+                                if metadata_bytes > MAX_REPLAY_TOTAL_METADATA_BYTES {
+                                    return Err("诊断包的 BLE 元数据总量超过回放上限".into());
+                                }
+                                (1, false)
+                            }
+                            BlePayload::Handshake { accepted, .. } => {
+                                if (frame.cmd, frame.sub) != (0x2E, 0x01) {
+                                    return Err("无效的 BLE 握手命令".into());
+                                }
+                                handshakes += u64::from(*accepted);
+                                (1, false)
+                            }
+                            _ => (1, false),
+                        };
+                        notification_frames += count;
+                        if notification_frames > MAX_NOTIFICATION_FRAMES {
+                            return Err("单条 BLE 通知的帧数超过回放上限".into());
+                        }
+                        if !audio {
+                            other_ble_frames += count;
+                        }
+                    }
+                    ble_frames += notification_frames;
+                }
+                RuntimeInput::BleAudioRun {
+                    packet,
+                    start_sequence,
+                    count,
+                    slices_per_frame,
+                    timeline,
+                } => {
+                    if !matches!(packet, [_, 0x1A | 0x1B, 0x08 | 0x12]) {
+                        return Err("无效的 BLE 音频命令".into());
+                    }
+                    let notifications =
+                        validate_audio_run(*start_sequence, *count, slices_per_frame, timeline)?;
+                    ble_slices += *count;
+                    ble_frames += notifications * slices_per_frame.len() as u64;
                 }
                 _ => {}
+            }
+            if ble_slices > MAX_REPLAY_BLE_SLICES {
+                return Err("诊断包的 BLE 音频片段总数超过回放上限".into());
+            }
+            if ble_frames > MAX_REPLAY_BLE_FRAMES || other_ble_frames > MAX_REPLAY_BLE_OTHER_FRAMES
+            {
+                return Err("诊断包的 BLE 帧数超过回放上限".into());
+            }
+            if handshakes > MAX_REPLAY_BLE_HANDSHAKES {
+                return Err("诊断包的 BLE 握手帧数超过回放上限".into());
             }
         }
 
         let env = RuntimeEnv::for_replay(&bundle.env);
         let credentials = Box::new(IsolatedCredentials::deterministic(bundle.env.replay_seed()));
         let mut runtime = Self::open_with_env(workspace_dir, credentials, env)?;
+        let mut ble = BleReplay::new()?;
 
         for entry in &bundle.flight_recorder.entries {
             match &entry.input {
@@ -788,14 +1711,31 @@ impl KoeRuntime {
                     let _ = runtime.dispatch_json(&payload, *now);
                 }
                 RuntimeInput::IngestBleChunk { bytes_hex, now } => {
-                    if bytes_hex.len() > MAX_REPLAY_BLE_HEX_BYTES {
-                        return Err(format!(
-                            "BLE 十六进制长度 {} 超过回放上限 {MAX_REPLAY_BLE_HEX_BYTES}",
-                            bytes_hex.len()
-                        ));
-                    }
                     let bytes = hex_to_bytes(bytes_hex)?;
                     runtime.ingest_ble_chunk(&bytes, *now);
+                }
+                RuntimeInput::IngestScrubbedBle {
+                    frames,
+                    discarded_bytes,
+                    now,
+                } => {
+                    ble.ingest_notification(&mut runtime, frames, *discarded_bytes, *now)?;
+                }
+                RuntimeInput::BleAudioRun {
+                    packet,
+                    start_sequence,
+                    count,
+                    slices_per_frame,
+                    timeline,
+                } => {
+                    ble.ingest_audio_run(
+                        &mut runtime,
+                        *packet,
+                        *start_sequence,
+                        *count,
+                        slices_per_frame,
+                        timeline,
+                    )?;
                 }
                 RuntimeInput::IngestMicrophonePcm {
                     record_id,
@@ -806,11 +1746,6 @@ impl KoeRuntime {
                     timing,
                     now,
                 } => {
-                    if *sample_count > MAX_REPLAY_PCM_SAMPLES {
-                        return Err(format!(
-                            "音频片段采样数 {sample_count} 超过回放上限 {MAX_REPLAY_PCM_SAMPLES}"
-                        ));
-                    }
                     let synthesized: Vec<i16> = (0..*sample_count)
                         .map(|idx| ((idx % 64) as i16).wrapping_mul(16))
                         .collect();
@@ -845,7 +1780,7 @@ impl KoeRuntime {
                     runtime.poll_timers(*elapsed_ms, *now);
                 }
             }
-            let _ = runtime.drain_outbound_ble_frames();
+            ble.drain_outbound(&mut runtime);
             let _ = runtime.drain_local_asr_effects();
         }
 
@@ -860,7 +1795,7 @@ impl KoeRuntime {
         let mut warnings = Vec::new();
         if truncated {
             warnings.push(format!(
-                "flight_recorder_truncated: {dropped_count} earlier entries were evicted before export"
+                "flight_recorder_truncated: {dropped_count} entries were evicted or truncated before export"
             ));
         }
         if non_deterministic_ble_crypto {

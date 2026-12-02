@@ -691,10 +691,13 @@ impl KoeRuntime {
     /// Feeds real platform notifications into the existing protocol engine.
     pub fn ingest_ble_chunk(&mut self, bytes: &[u8], now: u64) {
         self.env.note_now_sec(now);
-        let recorded_input = RuntimeInput::IngestBleChunk {
-            bytes_hex: observability::flight_recorder::bytes_to_hex_lower(bytes),
-            now,
-        };
+        let generation_before = self.generation;
+        let initializes_clock = self.last_now_sec == 0 && now > 0;
+        let recorded_ble = self.flight_recorder.prepare_ble_chunk(
+            bytes,
+            &self.device.session,
+            self.device.explicitly_disconnected,
+        );
         let entry = self.enter_runtime_step(now);
         let mut changed = if self.active_capture.all_day_is_bean() {
             self.ingest_all_day_bean_ble(bytes, now)
@@ -707,7 +710,13 @@ impl KoeRuntime {
         };
         changed |= self.maybe_start_auto_offline_pull();
         self.finish_runtime_step(entry, changed);
-        self.flight_recorder.record(recorded_input, self.generation);
+        self.flight_recorder.record_ble_chunk(
+            recorded_ble,
+            now,
+            generation_before,
+            self.generation,
+            initializes_clock,
+        );
     }
     /// Advances protocol deadlines and consumes completed provider work.
     pub fn poll_timers(&mut self, elapsed_ms: u64, now: u64) {

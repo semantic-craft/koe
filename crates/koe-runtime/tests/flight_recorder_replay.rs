@@ -857,3 +857,619 @@ fn export_diagnostics_is_side_effect_free_skips_noop_polls_and_reports_replay_ca
     assert!(report.non_deterministic_ble_crypto);
     assert!(report.warnings.len() >= 2);
 }
+
+#[test]
+fn ble_diagnostics_scrub_private_fields_in_full_and_split_notifications() {
+    let now = 1_800_100_000;
+    let mut failures = Vec::new();
+    for (mtu, seed) in [(usize::MAX, Some(17)), (20, None), (185, Some(17))] {
+        let live = TempWorkspace::new("ble-privacy");
+        let env = seed.map_or_else(
+            || RuntimeEnv::system().with_tz_offset(Some(0)),
+            |seed| RuntimeEnv::deterministic(now, seed, Some(0)),
+        );
+        let mut runtime = KoeRuntime::open_with_env(
+            &live.0,
+            Box::new(IsolatedCredentials::deterministic(17)),
+            env,
+        )
+        .unwrap();
+        for event in ["connecting", "ready"] {
+            let result = dispatch(
+                &mut runtime,
+                json!({"type": "device_event", "event": event, "connectionId": "AA:BB:CC:DD:EE:FF:fixture"}),
+                now,
+            );
+            assert!(result["error"].is_null(), "{result}");
+        }
+        let outbound = runtime.drain_outbound_ble_frames();
+        let client_pub = &outbound.iter().find(|f| f[5..7] == [0x2E, 1]).unwrap()[9..74];
+        let bean_private = [0x37; 32];
+        let bean_pub = DeviceCrypto::p256_public_key(&bean_private).unwrap();
+        let shared = DeviceCrypto::p256_ecdh_shared_secret(&bean_private, client_pub).unwrap();
+        let session_key = DeviceCrypto::hkdf_sha256(&shared, &[1, 2, 3], &[1, 2, 3], 32);
+        let handshake = build_rx_frame(0x2E, 1, &[bean_pub.as_slice(), &shared].concat());
+        let mut telemetry = build_telemetry_rx(0, 8);
+        let serial = b"SN-SECRET-99887766";
+        telemetry[17..33].copy_from_slice(&serial[..16]);
+        telemetry[48..54].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        let checksum = telemetry.len() - 1;
+        telemetry[checksum] = ProtocolFrame::checksum(&telemetry[..checksum]);
+        let catalog = build_rx_frame(0x1B, 0x0E, &[0, 0]);
+        for notification in [&handshake, &telemetry, &catalog] {
+            for chunk in notification.chunks(mtu) {
+                runtime.ingest_ble_chunk(chunk, now);
+            }
+        }
+        assert!(
+            dispatch(&mut runtime, json!({"type": "device_start"}), now + 1)["error"].is_null()
+        );
+        let _ = runtime.drain_outbound_ble_frames();
+
+        let file_key = [0xB9; 32];
+        let file_nonce = [0xC7; 16];
+        let head = build_file_head_rx(
+            &session_key.try_into().unwrap(),
+            901,
+            0,
+            &file_key,
+            &file_nonce,
+        );
+        let audio = build_encrypted_audio_rx(0, &file_key, &file_nonce);
+        let mut realtime = build_encrypted_audio_rx(1, &file_key, &file_nonce);
+        realtime[6] = 0x12;
+        realtime[13] = 1;
+        let checksum = realtime.len() - 1;
+        realtime[checksum] = ProtocolFrame::checksum(&realtime[..checksum]);
+        let unknown = build_rx_frame(0xFF, 0x01, b"unknown-private-payload");
+        let mut malformed = build_rx_frame(0x1A, 0x08, b"malformed-private-payload");
+        *malformed.last_mut().unwrap() ^= 1;
+        let trailing = b"trailing-private-payload";
+        for notification in [&head, &audio, &realtime, &unknown, &malformed] {
+            for chunk in notification.chunks(mtu) {
+                runtime.ingest_ble_chunk(chunk, now + 2);
+            }
+        }
+        for chunk in trailing.chunks(mtu) {
+            runtime.ingest_ble_chunk(chunk, now + 2);
+        }
+        assert!(dispatch(&mut runtime, json!({"type": "device_stop"}), now + 3)["error"].is_null());
+        let bundle_json = runtime.export_diagnostics_json(now + 3);
+        let bundle: DiagnosticsBundle = serde_json::from_str(&bundle_json).unwrap();
+        assert_eq!(bundle.doctor["device"]["audioDecryptReady"], true);
+        assert_eq!(bundle.doctor["device"]["liveBytes"], 332);
+        assert_eq!(bundle.doctor["device"]["batteryPercent"], 90);
+
+        // Look for each contiguous piece present in a notification, even when the field straddles MTUs.
+        for (field, frame, start, end) in [
+            ("bean_pub", handshake.as_slice(), 9, 74),
+            ("shared_secret", handshake.as_slice(), 74, 106),
+            ("serial", telemetry.as_slice(), 17, 33),
+            ("MAC", telemetry.as_slice(), 48, 54),
+            ("file_nonce", head.as_slice(), 17, 33),
+            ("wrapped_key", head.as_slice(), 33, 79),
+            ("session_nonce", head.as_slice(), 79, 95),
+            ("audio_ciphertext", audio.as_slice(), 14, 174),
+            ("realtime_ciphertext", realtime.as_slice(), 14, 174),
+            ("unknown", unknown.as_slice(), 9, unknown.len() - 1),
+            ("malformed", malformed.as_slice(), 9, malformed.len() - 1),
+            ("trailing", trailing.as_slice(), 0, trailing.len()),
+        ] {
+            let leaked = frame.chunks(mtu).enumerate().any(|(index, chunk)| {
+                let offset = index * mtu;
+                let from = start.max(offset);
+                let to = end.min(offset + chunk.len());
+                if to < from + 6 {
+                    return false;
+                }
+                let bytes = &frame[from..to];
+                let numbers = bytes
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                bundle_json.contains(&test_hex(bytes)) || bundle_json.contains(&numbers)
+            });
+            if leaked {
+                failures.push((mtu, field));
+            }
+        }
+        for (field, forbidden) in [
+            ("plaintext_file_key", test_hex(&file_key)),
+            (
+                "doctor_serial",
+                String::from_utf8_lossy(&serial[..16]).to_ascii_lowercase(),
+            ),
+            ("android_connection_mac", "AA:BB:CC:DD:EE:FF".into()),
+        ] {
+            if bundle_json.contains(&forbidden) {
+                failures.push((mtu, field));
+            }
+        }
+        if failures.is_empty() {
+            assert_eq!(bundle.doctor["device"]["serialNumber"], "[REDACTED]");
+            let replay = TempWorkspace::new("ble-privacy-replay");
+            assert_ble_replay_parity(&replay, &bundle);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "leaked fixture fields (MTU, field): {failures:?}"
+    );
+}
+
+fn test_hex(bytes: &[u8]) -> String {
+    koe_engine::prng::to_hex_upper(bytes).to_ascii_lowercase()
+}
+
+fn assert_ble_replay_parity(replay: &TempWorkspace, bundle: &DiagnosticsBundle) {
+    let report = KoeRuntime::replay_bundle(&replay.0, bundle).unwrap();
+    assert_eq!(
+        report.final_generation,
+        bundle.doctor["generation"].as_u64().unwrap()
+    );
+    assert_eq!(report.doctor["runtimeState"], bundle.doctor["runtimeState"]);
+    assert_eq!(report.doctor["device"], bundle.doctor["device"]);
+    assert_eq!(report.snapshot_summary.device_phase, "connected");
+    assert!(report.snapshot_summary.device_busy);
+    assert!(report.snapshot_summary.device_stopping);
+    assert!(!report.non_deterministic_ble_crypto);
+}
+
+#[test]
+fn consecutive_ble_audio_preserves_recorder_context_and_replay_budget() {
+    let now = 1_800_110_000;
+    let live = TempWorkspace::new("ble-run");
+    let mut runtime = KoeRuntime::open_with_env(
+        &live.0,
+        Box::new(IsolatedCredentials::deterministic(23)),
+        RuntimeEnv::deterministic(now, 23, Some(0)),
+    )
+    .unwrap();
+    let session_key = connect_deterministic_bean(&mut runtime, "ble-run", now);
+    assert!(dispatch(&mut runtime, json!({"type": "device_start"}), now + 1)["error"].is_null());
+    let _ = runtime.drain_outbound_ble_frames();
+    let file_key = [0xBA; 32];
+    let file_nonce = [0xC8; 16];
+    runtime.ingest_ble_chunk(
+        &build_file_head_rx(&session_key, 914, 0, &file_key, &file_nonce),
+        now + 1,
+    );
+    for sequence in 0..1500 {
+        let audio = build_encrypted_audio_rx(sequence, &file_key, &file_nonce);
+        for chunk in audio.chunks(20) {
+            runtime.ingest_ble_chunk(chunk, now + 2 + u64::from(sequence / 50));
+        }
+    }
+    for sequence in (1500..3000).step_by(3) {
+        let batch = (sequence..sequence + 3)
+            .flat_map(|seq| build_encrypted_audio_rx(seq, &file_key, &file_nonce))
+            .collect::<Vec<_>>();
+        runtime.ingest_ble_chunk(&batch, now + 2 + u64::from(sequence / 50));
+    }
+    assert!(dispatch(&mut runtime, json!({"type": "device_stop"}), now + 63)["error"].is_null());
+    let bundle = runtime.export_diagnostics_bundle(now + 63);
+    assert_eq!(bundle.doctor["device"]["liveBytes"], 3000 * 166);
+    assert_eq!(bundle.flight_recorder.dropped_count, 0);
+    assert!(bundle.flight_recorder.entries.len() <= 12);
+    let value = serde_json::to_value(&bundle).unwrap();
+    let entries = value["flightRecorder"]["entries"].as_array().unwrap();
+    assert!(entries
+        .iter()
+        .any(|e| e["input"]["command"]["event"] == "ready"));
+    assert!(entries
+        .iter()
+        .any(|e| e["input"]["command"]["type"] == "device_start"));
+    let replay = TempWorkspace::new("ble-run-replay");
+    assert_ble_replay_parity(&replay, &bundle);
+
+    let mut run = entries
+        .iter()
+        .find(|e| e["input"]["kind"] == "ble_audio_run")
+        .unwrap()
+        .clone();
+    let rejected = TempWorkspace::new("ble-run-rejected");
+    for (count, runs) in [(u64::MAX, 1), (16_384, 37)] {
+        run["input"]["count"] = json!(count);
+        let mut malicious = value.clone();
+        malicious["flightRecorder"]["entries"] = json!(vec![&run; runs]);
+        let crafted: DiagnosticsBundle = serde_json::from_value(malicious).unwrap();
+        assert!(KoeRuntime::replay_bundle(&rejected.0, &crafted).is_err());
+        assert_eq!(fs::read_dir(&rejected.0).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn legacy_ble_redaction_discards_unframed_bytes() {
+    let legacy = koe_runtime::RuntimeInput::IngestBleChunk {
+        bytes_hex: test_hex(b"fixture continuation with no header"),
+        now: 1_800_110_000,
+    };
+    let scrubbed = legacy.redacted();
+    assert!(!serde_json::to_string(&scrubbed)
+        .unwrap()
+        .contains(&test_hex(b"fixture continuation")));
+}
+
+fn open_replay_fixture(workspace: &TempWorkspace, now: u64) -> KoeRuntime {
+    KoeRuntime::open_with_env(
+        &workspace.0,
+        Box::new(IsolatedCredentials::deterministic(23)),
+        RuntimeEnv::deterministic(now, 23, Some(0)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn review_ble_first_fragment_preserves_midnight_rollover() {
+    let midnight = 20_840 * 86_400;
+    let live = TempWorkspace::new("midnight");
+    let mut runtime = open_replay_fixture(&live, midnight - 1);
+    let telemetry = build_telemetry_rx(0, 8);
+    let initial = runtime.generation();
+    runtime.ingest_ble_chunk(&telemetry[..1], midnight - 1);
+    assert_eq!(runtime.generation(), initial);
+    runtime.ingest_ble_chunk(&telemetry[1..2], midnight);
+    assert_eq!(runtime.generation(), initial + 1);
+    for byte in &telemetry[2..] {
+        runtime.ingest_ble_chunk(std::slice::from_ref(byte), midnight);
+    }
+    let bundle = runtime.export_diagnostics_bundle(midnight);
+    let replay = TempWorkspace::new("midnight-replay");
+    let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+    assert_eq!(report.final_generation, initial + 2);
+    assert_eq!(report.doctor["runtimeState"], bundle.doctor["runtimeState"]);
+    assert_eq!(report.doctor["device"], bundle.doctor["device"]);
+}
+
+#[test]
+fn review_ble_duplicate_peer_keeps_key_and_rotated_peer_clears_it() {
+    let now = 1_800_120_000;
+    let live = TempWorkspace::new("rekey");
+    let mut runtime = open_replay_fixture(&live, now);
+    for event in ["connecting", "ready"] {
+        assert!(dispatch(
+            &mut runtime,
+            json!({"type": "device_event", "event": event, "connectionId": "rekey"}),
+            now
+        )["error"]
+            .is_null());
+    }
+    let frames = runtime.drain_outbound_ble_frames();
+    let client_pub = &frames
+        .iter()
+        .find(|frame| frame[5..7] == [0x2E, 1])
+        .unwrap()[9..74];
+    let reply = |peer: [u8; 32]| {
+        let public = DeviceCrypto::p256_public_key(&peer).unwrap();
+        let shared = DeviceCrypto::p256_ecdh_shared_secret(&peer, client_pub).unwrap();
+        (
+            build_rx_frame(0x2E, 1, &[public.as_slice(), &shared].concat()),
+            shared,
+        )
+    };
+    let (initial, shared) = reply([0x37; 32]);
+    let session_key = DeviceCrypto::hkdf_sha256(&shared, &[1, 2, 3], &[1, 2, 3], 32)
+        .try_into()
+        .unwrap();
+    runtime.ingest_ble_chunk(&initial, now);
+    runtime.ingest_ble_chunk(&build_telemetry_rx(0, 8), now);
+    runtime.ingest_ble_chunk(&build_rx_frame(0x1B, 0x0E, &[0, 0]), now);
+    runtime.ingest_ble_chunk(
+        &build_file_head_rx(&session_key, 901, 166, &[0xB9; 32], &[0xC7; 16]),
+        now,
+    );
+
+    // The scalar n - k produces -P and the same ECDH shared X as k.
+    let mut negative = [
+        0xffu8, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63,
+        0x25, 0x51,
+    ];
+    let mut borrow = 0i16;
+    for byte in negative.iter_mut().rev() {
+        let difference = i16::from(*byte) - 0x37 - borrow;
+        *byte = difference as u8;
+        borrow = i16::from(difference < 0);
+    }
+    let (opposite, opposite_shared) = reply(negative);
+    assert_ne!(opposite[9..74], initial[9..74]);
+    assert_eq!(opposite_shared, shared);
+
+    for (frame, key_ready) in [
+        (&initial, true),
+        (&opposite, true),
+        (&reply([0x38; 32]).0, false),
+    ] {
+        runtime.ingest_ble_chunk(frame, now + 1);
+        let bundle: DiagnosticsBundle =
+            serde_json::from_str(&runtime.export_diagnostics_json(now + 1)).unwrap();
+        assert_eq!(bundle.doctor["device"]["audioDecryptReady"], key_ready);
+        let replay = TempWorkspace::new("rekey-replay");
+        let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+        assert_eq!(report.doctor["device"]["audioDecryptReady"], key_ready);
+        assert_eq!(report.doctor["device"], bundle.doctor["device"]);
+        assert_eq!(report.doctor["runtimeState"], bundle.doctor["runtimeState"]);
+    }
+}
+
+#[test]
+fn review_ble_ignored_frame_run_preserves_following_telemetry() {
+    let now = 1_800_120_000;
+    let live = TempWorkspace::new("ignored-frames");
+    let mut runtime = open_replay_fixture(&live, now);
+    let mut notification = build_rx_frame(0xFF, 0x01, &[]).repeat(511);
+    notification.extend(build_telemetry_rx(0, 8));
+    runtime.ingest_ble_chunk(&notification, now);
+    let bundle = runtime.export_diagnostics_bundle(now);
+    assert_eq!(bundle.flight_recorder.dropped_count, 0);
+    assert!(serde_json::to_vec(&bundle.flight_recorder).unwrap().len() < 1024);
+    let replay = TempWorkspace::new("ignored-frames-replay");
+    let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+    assert!(!report.truncated);
+    assert_eq!(report.doctor["device"]["batteryPercent"], 90);
+    assert_eq!(report.doctor["runtimeState"], bundle.doctor["runtimeState"]);
+}
+
+#[test]
+fn review_ble_oversized_inputs_report_content_loss_and_fit_the_budget() {
+    let now = 1_800_120_000;
+    let live = TempWorkspace::new("oversized-entries");
+    let mut runtime = open_replay_fixture(&live, now);
+    runtime.ingest_ble_chunk(&build_telemetry_rx(0, 8).repeat(511), now);
+    let ble = runtime.export_diagnostics_bundle(now);
+    let replay = TempWorkspace::new("oversized-ble-replay");
+    let mut failures = Vec::new();
+    if !KoeRuntime::replay_bundle(&replay.0, &ble)
+        .unwrap()
+        .truncated
+        || ble.flight_recorder.dropped_count != 1
+    {
+        failures.push("oversized BLE content loss was not reported");
+    }
+
+    dispatch(
+        &mut runtime,
+        json!({"type": "x".repeat(1_300_000)}),
+        now + 1,
+    );
+    let bundle = runtime.export_diagnostics_bundle(now + 1);
+    if bundle.flight_recorder.dropped_count != 2 {
+        failures.push("oversized dispatch content loss was not reported");
+    }
+    if serde_json::to_vec(&bundle.flight_recorder).unwrap().len() > 1_200_000 {
+        failures.push("oversized type exceeded the ring byte budget");
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+    for _ in 0..MAX_FLIGHT_RECORDER_ENTRIES {
+        dispatch(
+            &mut runtime,
+            json!({"type": "navigate", "page": "today"}),
+            now + 2,
+        );
+    }
+    assert_eq!(
+        runtime
+            .export_diagnostics_bundle(now + 2)
+            .flight_recorder
+            .dropped_count,
+        2
+    );
+}
+
+#[test]
+fn review_ble_coalesced_file_end_switches_to_plaintext_audio() {
+    let now = 1_800_120_000;
+    let live = TempWorkspace::new("file-switch");
+    let mut runtime = open_replay_fixture(&live, now);
+    let session_key = connect_deterministic_bean(&mut runtime, "file-switch", now);
+    let file_key = [0xB9; 32];
+    let file_nonce = [0xC7; 16];
+    runtime.ingest_ble_chunk(
+        &build_file_head_rx(&session_key, 901, 166, &file_key, &file_nonce),
+        now,
+    );
+    runtime.ingest_ble_chunk(&build_encrypted_audio_rx(0, &file_key, &file_nonce), now);
+    assert_eq!(
+        runtime.export_diagnostics_bundle(now).doctor["device"]["audioDecryptReady"],
+        true
+    );
+    let done = build_rx_frame(0x1A, 0x0A, &[]);
+    let short_head = build_rx_frame(
+        0x1A,
+        0x07,
+        &[902u32.to_le_bytes(), 166u32.to_le_bytes()].concat(),
+    );
+    let mut audio = [0; 166];
+    audio[5..5 + REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+    let plain = build_rx_frame(0x1A, 0x08, &audio);
+    runtime.ingest_ble_chunk(&[&done[..], &short_head, &plain, &done].concat(), now + 1);
+    let bundle = runtime.export_diagnostics_bundle(now + 1);
+    let replay = TempWorkspace::new("file-switch-replay");
+    let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+    assert_eq!(report.snapshot_summary.record_count, 2);
+    assert_eq!(opus_digest(&replay, 902), opus_digest(&live, 902));
+}
+
+fn opus_digest(workspace: &TempWorkspace, file_id: u32) -> String {
+    let prefix = format!("bean-{file_id}-");
+    let path = fs::read_dir(workspace.0.join("audio"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&prefix)
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "opus")
+        })
+        .expect("recording must have a persisted Opus asset");
+    koe_engine::sha256_hex(&fs::read(path).unwrap())
+}
+
+#[test]
+fn review_ble_premature_done_keeps_encrypted_audio_within_notification() {
+    let now = 1_800_120_000;
+    let live = TempWorkspace::new("premature-done");
+    let mut runtime = open_replay_fixture(&live, now);
+    let session_key = connect_deterministic_bean(&mut runtime, "premature-done", now);
+    let key = [0xB9; 32];
+    let nonce = [0xC7; 16];
+    runtime.ingest_ble_chunk(
+        &build_file_head_rx(&session_key, 901, 332, &key, &nonce),
+        now,
+    );
+    runtime.ingest_ble_chunk(&build_encrypted_audio_rx(0, &key, &nonce), now);
+    let done = build_rx_frame(0x1A, 0x0A, &[]);
+    let audio = build_encrypted_audio_rx(1, &key, &nonce);
+    runtime.ingest_ble_chunk(&[&done[..], &audio, &done].concat(), now + 1);
+    let bundle = runtime.export_diagnostics_bundle(now + 1);
+    let replay = TempWorkspace::new("premature-done-replay");
+    let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+    assert_eq!(report.doctor["runtimeState"], bundle.doctor["runtimeState"]);
+    assert_eq!(report.snapshot_summary.record_count, 1);
+    assert_eq!(opus_digest(&replay, 901), opus_digest(&live, 901));
+}
+
+#[test]
+fn review_ble_replays_65_reconnects_within_recorder_capacity() {
+    let now = 1_800_120_000;
+    let live = TempWorkspace::new("many-reconnects");
+    let mut runtime = open_replay_fixture(&live, now);
+    for i in 0..=65 {
+        if i > 0 {
+            dispatch(
+                &mut runtime,
+                json!({"type": "device_event", "event": "disconnected", "connectionId": "reconnect"}),
+                now + i,
+            );
+        }
+        connect_deterministic_bean(&mut runtime, "reconnect", now + i);
+    }
+    let bundle = runtime.export_diagnostics_bundle(now + 65);
+    assert_eq!(bundle.flight_recorder.dropped_count, 0);
+    let replay = TempWorkspace::new("many-reconnects-replay");
+    let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+    assert_eq!(report.doctor["runtimeState"], bundle.doctor["runtimeState"]);
+    assert_eq!(report.doctor["device"], bundle.doctor["device"]);
+
+    let rejected_reply = json!({"cmd": 46, "sub": 1, "status": 1, "payload": {"type": "handshake", "data": {"accepted": false}}});
+    let rejected_only = bundle_with_ble_frames(now, &[vec![rejected_reply; 513]]);
+    let rejected_replay = TempWorkspace::new("rejected-replies-replay");
+    assert!(KoeRuntime::replay_bundle(&rejected_replay.0, &rejected_only).is_ok());
+}
+
+#[test]
+fn review_ble_preflight_rejects_total_catalog_metadata_before_open() {
+    let now = 1_800_120_000;
+    let page = json!({"cmd": 27, "sub": 14, "status": 1, "payload": {"type": "metadata", "data": vec![0u8; 32_768]}});
+    let groups = vec![vec![page]; 9];
+    let bundle = bundle_with_ble_frames(now, &groups);
+    let replay = TempWorkspace::new("total-catalog-metadata");
+    let error = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap_err();
+    assert!(error.contains("元数据总量"), "{error}");
+    assert_eq!(fs::read_dir(&replay.0).unwrap().count(), 0);
+}
+
+fn bundle_with_ble_frames(now: u64, frame_groups: &[Vec<Value>]) -> DiagnosticsBundle {
+    let live = TempWorkspace::new("crafted-source");
+    let runtime = open_replay_fixture(&live, now);
+    let mut bundle = serde_json::to_value(runtime.export_diagnostics_bundle(now)).unwrap();
+    bundle["flightRecorder"]["entries"] = Value::Array(
+        frame_groups
+            .iter()
+            .enumerate()
+            .map(|(index, frames)| {
+                json!({
+                    "seq": index + 1, "generationAfter": index + 2,
+                    "input": {"kind": "ingest_scrubbed_ble", "frames": frames, "now": now}
+                })
+            })
+            .collect(),
+    );
+    serde_json::from_value(bundle).unwrap()
+}
+
+#[test]
+fn review_ble_preflight_rejects_handshake_and_metadata_work_before_open() {
+    let now = 1_800_120_000;
+    let handshake = json!({"cmd": 46, "sub": 1, "status": 1, "payload": {"type": "handshake", "data": {"accepted": true}}});
+    let metadata = json!({"cmd": 1, "sub": 1, "status": 1, "payload": {"type": "metadata", "data": vec![0u8; 65_536]}});
+    let mut failures = Vec::new();
+    for (name, frames) in [
+        ("handshakes", vec![handshake; 10_000]),
+        ("metadata", vec![metadata]),
+    ] {
+        let bundle = bundle_with_ble_frames(now, &[frames]);
+        let replay = TempWorkspace::new(name);
+        if KoeRuntime::replay_bundle(&replay.0, &bundle).is_ok()
+            || fs::read_dir(&replay.0).unwrap().count() != 0
+        {
+            failures.push(name);
+        }
+    }
+    let ignored = json!({"cmd": 255, "sub": 1, "status": 1, "payload": {"type": "ignored_run", "data": 13_000}});
+    let groups = vec![vec![ignored.clone()]; 11];
+    let bundle = bundle_with_ble_frames(now, &groups);
+    let replay = TempWorkspace::new("total-ignored-frames");
+    let error = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap_err();
+    assert!(error.contains("帧数"), "{error}");
+    assert_eq!(fs::read_dir(&replay.0).unwrap().count(), 0);
+
+    let mut bundle = bundle_with_ble_frames(now, &[vec![ignored]]);
+    let run = koe_runtime::FlightRecorderEntry {
+        seq: 2,
+        generation_after: 3,
+        input: koe_runtime::RuntimeInput::BleAudioRun {
+            packet: [1, 0x1A, 0x08],
+            start_sequence: 0,
+            count: 16_384,
+            slices_per_frame: vec![1],
+            timeline: vec![(0, now, 0)],
+        },
+    };
+    bundle.flight_recorder.entries.extend(vec![run; 36]);
+    let error = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap_err();
+    assert!(error.contains("帧数"), "{error}");
+    assert_eq!(fs::read_dir(&replay.0).unwrap().count(), 0);
+
+    let mut legacy = bundle_with_ble_frames(now, &[]);
+    let wire = build_rx_frame(0x2E, 1, &[0; 97]).repeat(513);
+    let (prefix, rest) = wire.split_at(3);
+    for (index, chunk) in std::iter::once(prefix).chain(rest.chunks(185)).enumerate() {
+        legacy
+            .flight_recorder
+            .entries
+            .push(koe_runtime::FlightRecorderEntry {
+                seq: index as u64 + 1,
+                generation_after: 1,
+                input: koe_runtime::RuntimeInput::IngestBleChunk {
+                    bytes_hex: test_hex(chunk),
+                    now,
+                },
+            });
+    }
+    let error = KoeRuntime::replay_bundle(&replay.0, &legacy).unwrap_err();
+    assert!(error.contains("握手帧数"), "{error}");
+    assert_eq!(fs::read_dir(&replay.0).unwrap().count(), 0);
+    assert!(
+        failures.is_empty(),
+        "accepted or opened workspace for {failures:?}"
+    );
+}
+
+#[test]
+fn review_ble_file_key_requires_established_session() {
+    let now = 1_800_120_000;
+    let head = json!({"cmd": 26, "sub": 7, "status": 1, "payload": {"type": "file_head", "data": {
+        "file_id": 901, "file_size": 166, "flag": 0, "sealed": true,
+        "key_available": true, "realtime_flag": null
+    }}});
+    let bundle = bundle_with_ble_frames(now, &[vec![head]]);
+    let replay = TempWorkspace::new("no-session-key");
+    let error = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap_err();
+    assert!(error.contains("会话密钥"), "{error}");
+}
