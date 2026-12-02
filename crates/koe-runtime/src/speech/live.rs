@@ -183,6 +183,7 @@ impl KoeRuntime {
                         | ProductError::UnknownRecord
                         | ProductError::RecordTrashed,
                     )) => {
+                        changed = true;
                         s.clear_live_draft();
                         s.phase = SpeechPhase::Cancelled;
                         s.drop_cloud_stream();
@@ -202,8 +203,7 @@ impl KoeRuntime {
             }
             if s.saved && s.phase == SpeechPhase::DeferredReady {
                 if recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.exists()) {
-                    self.auto_transcribe.insert(id.clone());
-                    changed = true;
+                    changed |= self.auto_transcribe.insert(id.clone());
                 }
             } else if s.saved && s.phase == (SpeechPhase::Completed { succeeded: true }) {
                 self.auto_summarize.insert(id.clone());
@@ -211,6 +211,10 @@ impl KoeRuntime {
         }
         sessions.retain(|_, s| !(s.saved && s.phase.is_terminal() && s.results.is_empty()));
         self.captures.sessions = sessions;
+        // BLE audio can consume these events from feed_speech inside a runtime step.
+        if changed {
+            self.captures.caption_revision = self.captures.caption_revision.wrapping_add(1);
+        }
         changed
     }
 }

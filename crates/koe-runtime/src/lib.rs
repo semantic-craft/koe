@@ -24,8 +24,9 @@ pub use observability::bridge_path::resolve_bridge_socket_path;
 pub(crate) use observability::bridge_path::resolve_bridge_socket_path_with_env;
 pub use observability::env::{RuntimeClock, RuntimeEnv, RuntimeEnvMetadata, RuntimeRng};
 pub use observability::flight_recorder::{
-    DiagnosticsBundle, FlightRecorderEntry, FlightRecorderSnapshot, ReplayReport,
-    ReplaySnapshotSummary, RuntimeInput, DIAGNOSTICS_BUNDLE_VERSION, MAX_FLIGHT_RECORDER_ENTRIES,
+    BleGenerationPolicy, DiagnosticsBundle, FlightRecorderEntry, FlightRecorderSnapshot,
+    ReplayReport, ReplaySnapshotSummary, RuntimeInput, DIAGNOSTICS_BUNDLE_VERSION,
+    MAX_FLIGHT_RECORDER_ENTRIES,
 };
 /// Secure platform I/O; credential values never enter product snapshots.
 pub use processing::credentials;
@@ -37,7 +38,9 @@ use koe_client_providers::{ProviderLane, ProviderPool};
 use koe_client_services::{product_store::ProductStore, recording_assets};
 use koe_engine::{domain::SegmentId, product::*};
 use processing::provider_settings::ProviderSettings;
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -153,6 +156,7 @@ pub(crate) struct RuntimeStepEntry {
     day_changed: bool,
     trash_reconciled: bool,
     revision: u64,
+    caption_revision: u64,
     error: Option<RuntimeError>,
     lifecycle: observability::lifecycle::LifecycleState,
     capture_state: (u8, bool, Option<capture::SingleShotMode>),
@@ -662,6 +666,7 @@ impl KoeRuntime {
             day_changed,
             trash_reconciled,
             revision,
+            caption_revision: self.captures.caption_revision,
             error,
             lifecycle,
             capture_state,
@@ -680,6 +685,7 @@ impl KoeRuntime {
             || session_reconciled
             || entry.capture_state != self.active_capture.state_fingerprint()
             || entry.revision != self.workspace().revision()
+            || entry.caption_revision != self.captures.caption_revision
             || entry.error != self.error
             || entry.lifecycle != self.lifecycle_state();
         if changed {
@@ -699,7 +705,10 @@ impl KoeRuntime {
             self.device.explicitly_disconnected,
         );
         let entry = self.enter_runtime_step(now);
-        let mut changed = if self.active_capture.all_day_is_bean() {
+        let transfer_before = self.device.begin_ble_step();
+        let notice_before = self.notice.clone();
+        let changed = if self.active_capture.all_day_is_bean() {
+            self.flight_recorder.begin_bean_checkpoints();
             self.ingest_all_day_bean_ble(bytes, now)
         } else {
             let changed = self.device.ingest(bytes, now);
@@ -708,8 +717,18 @@ impl KoeRuntime {
             }
             changed
         };
-        changed |= self.maybe_start_auto_offline_pull();
-        self.finish_runtime_step(entry, changed);
+        let progress_changed = self.device.ble_progress_changed(
+            &transfer_before,
+            changed,
+            recorded_ble.0.iter().any(|frame| frame.is_file_head()),
+        );
+        let auto_pull_started = self.maybe_start_auto_offline_pull();
+        self.finish_runtime_step(
+            entry,
+            progress_changed
+                || auto_pull_started
+                || (self.device.throttle_ble_progress && self.notice != notice_before),
+        );
         self.flight_recorder.record_ble_chunk(
             recorded_ble,
             now,
@@ -722,6 +741,7 @@ impl KoeRuntime {
     pub fn poll_timers(&mut self, elapsed_ms: u64, now: u64) {
         self.env.note_now_sec(now);
         let gen_before = self.generation;
+        let transfer_before = self.device.transfer_state();
         let entry = self.enter_runtime_step(now);
         self.drain_error = None;
         let undo_expired = self.tick_undo_trash(elapsed_ms);
@@ -753,10 +773,19 @@ impl KoeRuntime {
         self.drive_analysis_queue();
         self.drive_live_minutes(elapsed_ms);
         completed |= self.maybe_start_auto_offline_pull();
-        self.finish_runtime_step(entry, changed || completed || undo_expired);
+        self.finish_runtime_step(
+            entry,
+            changed
+                || completed
+                || undo_expired
+                || (self.device.throttle_ble_progress
+                    && transfer_before != self.device.transfer_state()),
+        );
         if self.generation != gen_before {
             let carried_ms = self.flight_recorder.take_pending_poll_elapsed_ms();
-            let total_elapsed = carried_ms.saturating_add(elapsed_ms.min(60_000)).min(60_000);
+            let total_elapsed = carried_ms
+                .saturating_add(elapsed_ms.min(60_000))
+                .min(60_000);
             self.flight_recorder.record(
                 RuntimeInput::PollTimers {
                     elapsed_ms: total_elapsed,
@@ -765,7 +794,8 @@ impl KoeRuntime {
                 self.generation,
             );
         } else {
-            self.flight_recorder.accumulate_noop_poll(elapsed_ms.min(60_000));
+            self.flight_recorder
+                .accumulate_noop_poll(elapsed_ms.min(60_000));
         }
     }
 
@@ -801,11 +831,11 @@ impl KoeRuntime {
     }
     /// Serializes an immutable projection without changing domain state.
     pub fn snapshot_json(&self, now: u64) -> String {
-        self.snapshot(now).to_string()
+        serde_json::to_string(&self.project_dto(now)).unwrap_or_else(|_| "null".to_owned())
     }
     /// Structured read-only projection for native and CLI clients.
     pub fn snapshot(&self, now: u64) -> Value {
-        self.project(now)
+        serde_json::to_value(self.project_dto(now)).unwrap_or(Value::Null)
     }
     /// Advances timers and returns the diagnostic projection shared by CLI and local bridge.
     pub fn doctor_snapshot(&mut self, now: u64) -> Value {

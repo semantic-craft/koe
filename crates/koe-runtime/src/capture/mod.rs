@@ -274,6 +274,7 @@ impl ActiveCaptureSession {
 
 #[derive(Default)]
 pub(crate) struct Captures {
+    pub(crate) caption_revision: u64,
     pub(crate) active: BTreeMap<u32, String>,
     pub(crate) sessions: BTreeMap<String, crate::speech::SpeechSession>,
     pub(crate) targets: VecDeque<(u32, String)>,
@@ -409,6 +410,7 @@ impl KoeRuntime {
                         if let Some(recording) =
                             self.device.session.checkpoint_realtime_prefix(slices, now)
                         {
+                            let wire_end = self.device.session.total_slice_offset();
                             self.stage_bean_checkpoint(file_id, id, recording);
                             // A failed disk write retries the finalized recording, never its PCM.
                             self.device.captures.pop_front();
@@ -417,6 +419,10 @@ impl KoeRuntime {
                                     file_id,
                                     pcm16: tail,
                                 });
+                            }
+                            if slices < BEAN_HARD_CAP_SLICES {
+                                self.flight_recorder
+                                    .record_bean_checkpoint(file_id, wire_end, slices);
                             }
                             self.save_device_recordings(now)?;
                             continue;
@@ -609,6 +615,21 @@ impl KoeRuntime {
         }
         const SAMPLES_PER_SLICE: u64 = ASR_SAMPLE_RATE as u64 * SliceMark::SLICE_DURATION_MS / 1000;
         let slices = self.device.session.received_slice_count();
+        if let Some(cut) = self.flight_recorder.replay_bean_cut(
+            file_id,
+            self.device.session.total_slice_offset(),
+            slices,
+            (pcm16.len() / (2 * SAMPLES_PER_SLICE as usize)) as u32,
+        ) {
+            // The recorded prefix is authoritative for replay's synthetic audio.
+            // A stream without a recorded silence cut still uses the wire hard cap.
+            let cut =
+                cut.or_else(|| (slices >= BEAN_HARD_CAP_SLICES).then_some(BEAN_HARD_CAP_SLICES));
+            return Ok(cut.map(|prefix| {
+                let tail_bytes = self.device.session.realtime_suffix_pcm_bytes(slices - prefix);
+                (prefix, pcm16.len().saturating_sub(tail_bytes))
+            }));
+        }
         let samples: Vec<_> = pcm16
             .as_chunks::<2>()
             .0

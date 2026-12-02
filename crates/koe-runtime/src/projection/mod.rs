@@ -2,16 +2,44 @@ pub(crate) mod all_day;
 pub(crate) mod live_minutes;
 pub(crate) mod mode_workspaces;
 
-use std::borrow::Cow;
+use std::{
+    collections::{BTreeSet, HashMap},
+    rc::Rc,
+};
 
-use crate::capture::live_minutes::{SourceView, TranscriptLine};
+use crate::capture::{
+    live_minutes::{SourceView, SummarySection, TranscriptLine},
+    microphone::MicrophoneStatus,
+    studio::CaptureSelection,
+};
 use crate::*;
 use koe_engine::{
     context::{AskRole, AskStatus},
     session::TransferPhaseTag,
     transport::OPUS_FRAME_BYTES,
 };
-use serde::Serialize;
+use serde::{ser::SerializeSeq, Serialize, Serializer};
+
+// A projection can own a row or section once and serialize it into several views.
+struct Shared<T>(Rc<T>);
+
+impl<T> Shared<T> {
+    fn new(value: T) -> Self {
+        Self(Rc::new(value))
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0))
+    }
+}
+
+impl<T: Serialize> Serialize for Shared<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,6 +153,59 @@ struct SourcedItemRowDto<'a> {
     sources: Vec<SourceView<'a>>,
 }
 
+#[derive(Clone, Serialize)]
+struct WorkspaceItemDto<'a> {
+    kind: &'static str,
+    #[serde(flatten)]
+    row: Shared<SourcedItemRowDto<'a>>,
+}
+
+#[derive(Default)]
+struct SourcedItems<'a> {
+    tasks: Vec<Shared<SourcedItemRowDto<'a>>>,
+    memories: Vec<Shared<SourcedItemRowDto<'a>>>,
+    workspace_rows: Vec<WorkspaceItemDto<'a>>,
+    by_record: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> SourcedItems<'a> {
+    fn for_record(&self, id: &str) -> Vec<WorkspaceItemDto<'a>> {
+        self.by_record
+            .get(id)
+            .into_iter()
+            .flatten()
+            .map(|&index| self.workspace_rows[index].clone())
+            .collect()
+    }
+
+    fn for_day(
+        &self,
+        records: &[&ProductRecord],
+    ) -> impl Iterator<Item = WorkspaceItemDto<'a>> + '_ {
+        // Indices retain workspace item order while merging and deduplicating records' matches.
+        let indices: BTreeSet<_> = records
+            .iter()
+            .filter_map(|record| self.by_record.get(record.aggregate.recording_id.as_str()))
+            .flatten()
+            .copied()
+            .collect();
+        indices
+            .into_iter()
+            .map(|index| self.workspace_rows[index].clone())
+    }
+}
+
+struct WorkspaceProjection<'a, 'p> {
+    records: &'p [&'a ProductRecord],
+    items: &'p SourcedItems<'a>,
+    live_record_id: Option<&'a str>,
+    live_duration_ms: u64,
+    microphone: Option<&'p MicrophoneStatus<'a>>,
+    capture_selection: &'p CaptureSelection,
+}
+
+type MinutesSections<'a> = Shared<Vec<SummarySection<'a>>>;
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AskMessageDto<'a> {
@@ -204,10 +285,28 @@ struct SpeakerSummaryDto {
 }
 
 #[derive(Serialize)]
-struct DetailSummarySectionDto<'a> {
-    title: Cow<'a, str>,
+struct ImportedSummaryDto<'a> {
+    title: String,
     text: &'a str,
-    sources: Vec<SourceView<'a>>,
+    sources: [SourceView<'a>; 0],
+}
+
+struct DetailSummaryDto<'a> {
+    imported: Vec<ImportedSummaryDto<'a>>,
+    minutes: MinutesSections<'a>,
+}
+
+impl Serialize for DetailSummaryDto<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.imported.len() + self.minutes.0.len()))?;
+        for section in &self.imported {
+            seq.serialize_element(section)?;
+        }
+        for section in self.minutes.0.iter() {
+            seq.serialize_element(section)?;
+        }
+        seq.end()
+    }
 }
 
 #[derive(Serialize)]
@@ -249,7 +348,7 @@ struct RecordDetailDto<'a> {
     minutes_stale: bool,
     can_edit_transcript: bool,
     capture_lanes: Vec<CaptureLaneDto<'a>>,
-    summary: Vec<DetailSummarySectionDto<'a>>,
+    summary: DetailSummaryDto<'a>,
     highlights: Vec<SourceView<'a>>,
     audio_path: Option<String>,
     can_retranscribe: bool,
@@ -259,7 +358,7 @@ struct RecordDetailDto<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SnapshotDto<'a> {
+pub(crate) struct SnapshotDto<'a> {
     platform: Value,
     speech: Value,
     lifecycle: Value,
@@ -276,12 +375,12 @@ struct SnapshotDto<'a> {
     trash_records: Vec<TrashRecordRowDto<'a>>,
     undo_trash: Option<UndoTrashDto<'a>>,
     detail: Option<RecordDetailDto<'a>>,
-    tasks: Vec<SourcedItemRowDto<'a>>,
-    memories: Vec<SourcedItemRowDto<'a>>,
+    tasks: Vec<Shared<SourcedItemRowDto<'a>>>,
+    memories: Vec<Shared<SourcedItemRowDto<'a>>>,
     review_counts: ReviewCountsDto,
-    workspaces: Value,
+    workspaces: mode_workspaces::ModeWorkspacesDto<'a>,
     ask: AskSnapshotDto<'a>,
-    device: Value,
+    device: device::DeviceDto<'a>,
     live_caption: Value,
     app_update: Value,
     provider: ProviderSnapshotDto<'a>,
@@ -378,9 +477,8 @@ impl KoeRuntime {
         serialize_value(self.live_record_row_dto(record, live_record_id, live_duration_ms))
     }
 
-    fn tasks_and_memories_dtos(&self) -> (Vec<SourcedItemRowDto<'_>>, Vec<SourcedItemRowDto<'_>>) {
-        let mut tasks = Vec::new();
-        let mut memories = Vec::new();
+    fn sourced_items(&self) -> SourcedItems<'_> {
+        let mut projected = SourcedItems::default();
         for item in self.workspace().items().values() {
             let sources: Vec<_> = item
                 .sources
@@ -395,28 +493,44 @@ impl KoeRuntime {
                 ReviewState::Accepted => "accepted",
                 ReviewState::Dismissed => "dismissed",
             };
-            let row = SourcedItemRowDto {
+            let row = Shared::new(SourcedItemRowDto {
                 id: &item.id,
                 text: &item.text,
                 state,
                 completed: item.completed,
                 due: item.due.as_deref(),
                 sources,
+            });
+            let (rows, kind) = match item.kind {
+                ItemKind::Task => (&mut projected.tasks, "task"),
+                ItemKind::Memory => (&mut projected.memories, "memory"),
             };
-            if item.kind == ItemKind::Task {
-                tasks.push(row);
-            } else {
-                memories.push(row);
+            rows.push(row.clone());
+            if item.review != ReviewState::Dismissed {
+                let index = projected.workspace_rows.len();
+                projected
+                    .workspace_rows
+                    .push(WorkspaceItemDto { kind, row });
+                // Membership uses the original references even if a particular source no longer resolves.
+                for source in &item.sources {
+                    let indices = projected
+                        .by_record
+                        .entry(source.record_id.as_str())
+                        .or_default();
+                    if indices.last() != Some(&index) {
+                        indices.push(index);
+                    }
+                }
             }
         }
-        (tasks, memories)
+        projected
     }
 
     pub(crate) fn tasks_and_memories_json(&self) -> (Vec<Value>, Vec<Value>) {
-        let (tasks, memories) = self.tasks_and_memories_dtos();
+        let items = self.sourced_items();
         (
-            tasks.into_iter().map(serialize_value).collect(),
-            memories.into_iter().map(serialize_value).collect(),
+            items.tasks.into_iter().map(serialize_value).collect(),
+            items.memories.into_iter().map(serialize_value).collect(),
         )
     }
 
@@ -521,7 +635,7 @@ impl KoeRuntime {
         serialize_value(self.provider_dto())
     }
 
-    pub(crate) fn project(&self, now: u64) -> Value {
+    pub(crate) fn project_dto(&self, now: u64) -> SnapshotDto<'_> {
         let records = self.sorted_records();
         let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
         let now = if now > 0 { now } else { self.last_now_sec };
@@ -580,18 +694,22 @@ impl KoeRuntime {
             title: &b.title,
             record_ids: (b.record_ids.len() > 1).then_some(b.record_ids.as_slice()),
         });
-        let detail = self
-            .selection
-            .location
-            .record
-            .as_deref()
-            .and_then(|id| self.workspace().record(id))
-            .filter(|r| r.is_live())
-            .map(|r| self.detail_dto(r, live_record_id, live_duration_ms));
-        let (tasks, memories) = self.tasks_and_memories_dtos();
-        let proposed_task_count = tasks.iter().filter(|t| t.state == "proposed").count();
-        let proposed_memory_count = memories.iter().filter(|m| m.state == "proposed").count();
-        let active_memory_count = memories.iter().filter(|m| m.state != "dismissed").count();
+        let items = self.sourced_items();
+        let proposed_task_count = items
+            .tasks
+            .iter()
+            .filter(|t| t.0.state == "proposed")
+            .count();
+        let proposed_memory_count = items
+            .memories
+            .iter()
+            .filter(|m| m.0.state == "proposed")
+            .count();
+        let active_memory_count = items
+            .memories
+            .iter()
+            .filter(|m| m.0.state != "dismissed")
+            .count();
         let review_counts = ReviewCountsDto {
             proposed_task_count,
             proposed_memory_count,
@@ -599,18 +717,39 @@ impl KoeRuntime {
             active_memory_count,
         };
         let ask = self.ask_dto();
-        let device = self.device_json_with_live(live_record_id, live_duration_ms);
+        let device = self.device_dto(live_record_id, live_duration_ms);
         let microphone = self.microphone_status();
         let capture_selection = self.capture_selection();
-        let workspaces = self.mode_workspaces_json(
+        let workspaces = self.mode_workspaces_dto(
             now,
-            &records,
-            live_record_id,
-            live_duration_ms,
-            microphone.as_ref(),
-            &capture_selection,
+            &WorkspaceProjection {
+                records: &records,
+                items: &items,
+                live_record_id,
+                live_duration_ms,
+                microphone: microphone.as_ref(),
+                capture_selection: &capture_selection,
+            },
         );
-        serialize_value(SnapshotDto {
+        let detail = self
+            .selection
+            .location
+            .record
+            .as_deref()
+            .and_then(|id| self.workspace().record(id))
+            .filter(|r| r.is_live())
+            .map(|r| {
+                let meeting = &workspaces.live_minutes;
+                let minutes = if r.mode == RecordMode::Meeting
+                    && meeting.selected_record_id == Some(r.aggregate.recording_id.as_str())
+                {
+                    meeting.live_sections.clone()
+                } else {
+                    Shared::new(self.minutes_sections(r))
+                };
+                self.detail_dto(r, live_record_id, live_duration_ms, minutes)
+            });
+        SnapshotDto {
             platform: self.platform.to_json(),
             speech: self.speech_json(),
             lifecycle: self.lifecycle_json(),
@@ -627,8 +766,8 @@ impl KoeRuntime {
             trash_records: trash_rows,
             undo_trash,
             detail,
-            tasks,
-            memories,
+            tasks: items.tasks,
+            memories: items.memories,
             review_counts,
             workspaces,
             ask,
@@ -639,7 +778,7 @@ impl KoeRuntime {
             playback: self.playback_json(),
             error: self.error_str(),
             notice: self.notice.as_deref(),
-        })
+        }
     }
 
     fn detail_dto<'a>(
@@ -647,6 +786,7 @@ impl KoeRuntime {
         record: &'a ProductRecord,
         live_record_id: Option<&str>,
         live_duration_ms: u64,
+        minutes: MinutesSections<'a>,
     ) -> RecordDetailDto<'a> {
         let aggregate = &record.aggregate;
         let duration_ms = if Some(aggregate.recording_id.as_str()) == live_record_id {
@@ -669,27 +809,18 @@ impl KoeRuntime {
                 first_segment_id: sp.first_segment_id.to_string(),
             })
             .collect();
-        let mut summary = Vec::new();
-        for imported in self
+        let imported = self
             .workspace()
             .migrations()
             .iter()
-            .flat_map(|m| &m.summaries)
-            .filter(|s| s.record_id == aggregate.recording_id)
-        {
-            summary.push(DetailSummarySectionDto {
-                title: Cow::Owned(format!("旧版纪要（未验证来源） {}", imported.slot)),
-                text: &imported.text,
-                sources: Vec::new(),
-            });
-        }
-        summary.extend(self.minutes_sections(record).into_iter().map(|section| {
-            DetailSummarySectionDto {
-                title: Cow::Borrowed(section.title),
-                text: section.text,
-                sources: section.sources,
-            }
-        }));
+            .flat_map(|migration| &migration.summaries)
+            .filter(|summary| summary.record_id == aggregate.recording_id)
+            .map(|summary| ImportedSummaryDto {
+                title: format!("旧版纪要（未验证来源） {}", summary.slot),
+                text: &summary.text,
+                sources: [],
+            })
+            .collect();
         let mut highlighted = record.highlighted_segments.clone();
         for mark in &aggregate.bookmarks {
             if let Some(segment) = aggregate
@@ -758,7 +889,7 @@ impl KoeRuntime {
             minutes_stale: record.is_minutes_stale(),
             can_edit_transcript: self.can_edit_record(&aggregate.recording_id),
             capture_lanes,
-            summary,
+            summary: DetailSummaryDto { imported, minutes },
             highlights,
             audio_path: audio.map(|p| p.to_string_lossy().to_string()),
             can_retranscribe,
@@ -809,6 +940,7 @@ impl KoeRuntime {
             record,
             live_record_id,
             live_duration_ms,
+            Shared::new(self.minutes_sections(record)),
         )))
     }
 

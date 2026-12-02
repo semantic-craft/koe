@@ -2,6 +2,12 @@ use crate::*;
 use koe_engine::hash::sha256_hex;
 use koe_engine::session::{CustodyReceipt, TransferPhaseTag};
 use koe_engine::wav::{OpusWave, WAV_SAMPLE_RATE};
+use std::collections::HashMap;
+
+pub(super) struct CatalogRecord<'a> {
+    pub(super) synced: bool,
+    pub(super) latest_record: Option<&'a ProductRecord>,
+}
 
 impl KoeRuntime {
     fn has_saved_audio(&self, record: &ProductRecord) -> bool {
@@ -55,6 +61,45 @@ impl KoeRuntime {
                 && record.aggregate.file_id == file_id
                 && self.has_saved_audio(record)
         })
+    }
+
+    pub(super) fn catalog_record_index(&self) -> HashMap<u32, CatalogRecord<'_>> {
+        let session = &self.device.session;
+        let mut index: HashMap<_, _> = session
+            .catalog
+            .iter()
+            .filter(|file| file.file_id != 0)
+            .map(|file| {
+                (
+                    file.file_id,
+                    CatalogRecord {
+                        synced: session.has_disk_custody(file.file_id),
+                        latest_record: None,
+                    },
+                )
+            })
+            .collect();
+        if index.is_empty() {
+            return index;
+        }
+        for record in self.workspace().records().values() {
+            if record.origin != RecordOrigin::Bean || record.all_day.is_some() {
+                continue;
+            }
+            let Some(entry) = index.get_mut(&record.aggregate.file_id) else {
+                continue;
+            };
+            entry.synced = entry.synced || self.has_saved_audio(record);
+            // Equal timestamps favor the last record in workspace order, as max_by_key did.
+            if record.is_live()
+                && entry.latest_record.is_none_or(|latest: &ProductRecord| {
+                    latest.aggregate.created_at_epoch_sec <= record.aggregate.created_at_epoch_sec
+                })
+            {
+                entry.latest_record = Some(record);
+            }
+        }
+        index
     }
 
     pub(crate) fn maybe_start_auto_offline_pull(&mut self) -> bool {

@@ -1,23 +1,73 @@
 use crate::{
-    capture::{
-        live_minutes::TranscriptLine,
-        microphone::{MicrophoneStatus, Phase},
-        studio::CaptureSelection,
-        SingleShotMode,
-    },
-    projection::status,
+    capture::{live_minutes::TranscriptLine, microphone::Phase, SingleShotMode},
+    projection::{status, MinutesSections, Shared, WorkspaceItemDto, WorkspaceProjection},
     *,
 };
 
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LiveMinutesWorkspaceDto<'a> {
+    is_active: bool,
+    can_start: bool,
+    phase: &'static str,
+    configured: bool,
+    source_label: String,
+    active_record_id: Option<&'a str>,
+    pub(super) selected_record_id: Option<&'a str>,
+    selected_title: Option<&'a str>,
+    minutes_stale: bool,
+    can_summarize: bool,
+    error: Option<&'a str>,
+    coverage: Option<CoverageDto>,
+    segments: Vec<TranscriptLine<'a>>,
+    drafts: Vec<&'a str>,
+    pub(super) live_sections: MinutesSections<'a>,
+    final_sections: MinutesSections<'a>,
+    action_items: Vec<WorkspaceItemDto<'a>>,
+    pub(super) past_meetings: Vec<PastMeetingDto<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CoverageDto {
+    audio_duration_ms: u64,
+    transcribed_duration_ms: u64,
+    transcript_percent: u8,
+    total_segments: usize,
+    grounded_segments: usize,
+    minutes_percent: u8,
+    consolidation_stage: &'static str,
+    consolidation_label: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PastMeetingDto<'a> {
+    id: &'a str,
+    title: &'a str,
+    created_at_epoch_sec: u64,
+    duration_ms: u64,
+    source: String,
+    status: &'static str,
+    segment_count: usize,
+    decision_count: usize,
+}
+
 impl KoeRuntime {
-    pub(super) fn live_minutes_workspace_json(
-        &self,
-        records: &[&ProductRecord],
-        live_record_id: Option<&str>,
-        live_duration_ms: u64,
-        microphone: Option<&MicrophoneStatus<'_>>,
-        capture_selection: &CaptureSelection,
-    ) -> Value {
+    pub(super) fn live_minutes_workspace_dto<'a>(
+        &'a self,
+        context: &WorkspaceProjection<'a, '_>,
+    ) -> LiveMinutesWorkspaceDto<'a> {
+        let WorkspaceProjection {
+            records,
+            items,
+            live_record_id,
+            live_duration_ms,
+            microphone,
+            capture_selection,
+        } = *context;
         let meeting_mic = (self.active_capture.single_shot_mic_mode()
             == Some(SingleShotMode::Meeting))
         .then(|| self.active_capture.microphone())
@@ -28,11 +78,9 @@ impl KoeRuntime {
         let is_active = meeting_mic.is_some() || meeting_bean_active;
 
         let active_record_id = if let Some(m) = meeting_mic {
-            Some(m.current_record_id().to_owned())
+            Some(m.current_record_id())
         } else if meeting_bean_active {
-            live_record_id
-                .map(str::to_owned)
-                .or_else(|| self.captures.active.values().next().cloned())
+            live_record_id.or_else(|| self.captures.active.values().next().map(String::as_str))
         } else {
             None
         };
@@ -43,9 +91,9 @@ impl KoeRuntime {
             .filter(|r| r.is_live() && r.mode == RecordMode::Meeting)
             .collect();
 
-        let past_meetings: Vec<Value> = meeting_records
+        let past_meetings: Vec<_> = meeting_records
             .iter()
-            .filter(|r| Some(r.aggregate.recording_id.as_str()) != active_record_id.as_deref())
+            .filter(|r| Some(r.aggregate.recording_id.as_str()) != active_record_id)
             .map(|r| {
                 let rec_id = r.aggregate.recording_id.as_str();
                 let duration_ms = if Some(rec_id) == live_record_id {
@@ -53,21 +101,25 @@ impl KoeRuntime {
                 } else {
                     r.aggregate.duration_ms
                 };
-                json!({
-                    "id": rec_id,
-                    "title": r.title,
-                    "createdAtEpochSec": r.aggregate.created_at_epoch_sec,
-                    "durationMs": duration_ms,
-                    "source": self.origin_label(r.origin),
-                    "status": status(r),
-                    "segmentCount": r.aggregate.spine.len(),
-                    "decisionCount": r.aggregate.minutes.as_ref().map_or(0, |m| m.decisions.len()),
-                })
+                PastMeetingDto {
+                    id: rec_id,
+                    title: &r.title,
+                    created_at_epoch_sec: r.aggregate.created_at_epoch_sec,
+                    duration_ms,
+                    source: self.origin_label(r.origin),
+                    status: status(r),
+                    segment_count: r.aggregate.spine.len(),
+                    decision_count: r
+                        .aggregate
+                        .minutes
+                        .as_ref()
+                        .map_or(0, |m| m.decisions.len()),
+                }
             })
             .collect();
 
         let selected_record_id = if is_active {
-            active_record_id.clone()
+            active_record_id
         } else {
             self.selection
                 .selected_live_minutes_record
@@ -77,16 +129,14 @@ impl KoeRuntime {
                         .record(id)
                         .is_some_and(|r| r.is_live() && r.mode == RecordMode::Meeting)
                 })
-                .map(str::to_owned)
                 .or_else(|| {
                     meeting_records
                         .first()
-                        .map(|r| r.aggregate.recording_id.clone())
+                        .map(|r| r.aggregate.recording_id.as_str())
                 })
         };
 
         let selected_record = selected_record_id
-            .as_deref()
             .and_then(|id| self.workspace().record(id))
             .filter(|r| r.is_live() && r.mode == RecordMode::Meeting);
 
@@ -121,7 +171,10 @@ impl KoeRuntime {
         let configured = self.text_provider_configured();
         let source_label = if is_active {
             if meeting_mic.is_some() {
-                microphone.map_or_else(|| capture_selection.label.clone(), |m| m.input_label.clone())
+                microphone.map_or_else(
+                    || capture_selection.label.clone(),
+                    |m| m.input_label.clone(),
+                )
             } else {
                 self.device
                     .device_name
@@ -152,20 +205,18 @@ impl KoeRuntime {
                 0
             };
             let rec_active =
-                is_active && active_record_id.as_deref() == Some(r.aggregate.recording_id.as_str());
+                is_active && active_record_id == Some(r.aggregate.recording_id.as_str());
             compute_meeting_coverage(r, eff_live_ms, rec_active)
         });
-        let coverage = cov_data.as_ref().map(|cov| {
-            json!({
-                "audioDurationMs": cov.audio_duration_ms,
-                "transcribedDurationMs": cov.transcribed_duration_ms,
-                "transcriptPercent": cov.transcript_percent,
-                "totalSegments": cov.total_segments,
-                "groundedSegments": cov.grounded_segments,
-                "minutesPercent": cov.minutes_percent,
-                "consolidationStage": cov.consolidation.as_str(),
-                "consolidationLabel": cov.consolidation.label_zh(),
-            })
+        let coverage = cov_data.as_ref().map(|cov| CoverageDto {
+            audio_duration_ms: cov.audio_duration_ms,
+            transcribed_duration_ms: cov.transcribed_duration_ms,
+            transcript_percent: cov.transcript_percent,
+            total_segments: cov.total_segments,
+            grounded_segments: cov.grounded_segments,
+            minutes_percent: cov.minutes_percent,
+            consolidation_stage: cov.consolidation.as_str(),
+            consolidation_label: cov.consolidation.label_zh(),
         });
 
         let segments: Vec<_> = selected_record
@@ -181,26 +232,19 @@ impl KoeRuntime {
         let drafts: Vec<&str> = selected_record
             .and_then(|r| self.capture_speech(r))
             .map_or_else(Vec::new, |s| s.drafts().collect());
-        let live_sections = selected_record.map_or_else(Vec::new, |r| self.minutes_sections(r));
+        let live_sections =
+            Shared::new(selected_record.map_or_else(Vec::new, |r| self.minutes_sections(r)));
         let final_sections = if !is_active
             && cov_data
                 .as_ref()
                 .is_some_and(|cov| cov.consolidation == ConsolidationStage::Ready)
         {
-            selected_record.map_or_else(Vec::new, |r| self.minutes_sections(r))
+            live_sections.clone()
         } else {
-            Vec::new()
+            Shared::new(Vec::new())
         };
-        let action_items: Vec<Value> = selected_record_id
-            .as_deref()
-            .map(|id| {
-                self.workspace()
-                    .items()
-                    .values()
-                    .filter(|item| item.sources.iter().any(|s| s.record_id == id))
-                    .filter_map(|item| self.sourced_item_json(item))
-                    .collect()
-            })
+        let action_items = selected_record_id
+            .map(|id| items.for_record(id))
             .unwrap_or_default();
         let can_summarize = selected_record.is_some_and(|r| {
             !r.aggregate.spine.is_empty()
@@ -209,25 +253,25 @@ impl KoeRuntime {
         });
         let can_start = self.can_start_capture_mode(capture_selection);
 
-        json!({
-            "isActive": is_active,
-            "canStart": can_start,
-            "phase": phase,
-            "configured": configured,
-            "sourceLabel": source_label,
-            "activeRecordId": active_record_id,
-            "selectedRecordId": selected_record_id,
-            "selectedTitle": selected_record.map(|r| &r.title),
-            "minutesStale": selected_record.is_some_and(ProductRecord::is_minutes_stale),
-            "canSummarize": can_summarize,
-            "error": error,
-            "coverage": coverage,
-            "segments": segments,
-            "drafts": drafts,
-            "liveSections": live_sections,
-            "finalSections": final_sections,
-            "actionItems": action_items,
-            "pastMeetings": past_meetings,
-        })
+        LiveMinutesWorkspaceDto {
+            is_active,
+            can_start,
+            phase,
+            configured,
+            source_label,
+            active_record_id,
+            selected_record_id,
+            selected_title: selected_record.map(|r| r.title.as_str()),
+            minutes_stale: selected_record.is_some_and(ProductRecord::is_minutes_stale),
+            can_summarize,
+            error,
+            coverage,
+            segments,
+            drafts,
+            live_sections,
+            final_sections,
+            action_items,
+            past_meetings,
+        }
     }
 }
