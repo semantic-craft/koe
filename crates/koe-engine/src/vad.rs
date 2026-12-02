@@ -104,10 +104,15 @@ impl AllDayVadSegmenter {
             .checked_mul(sample_rate)
             .ok_or("VAD timing exceeds sample counter")?
             .div_ceil(1000);
+        let frame_ticks = config
+            .frame_ms
+            .checked_mul(sample_rate)
+            .filter(|&ticks| ticks <= u64::MAX - 1000)
+            .ok_or("VAD frame exceeds sample clock")?;
         Ok(Self {
             config,
             sample_rate,
-            frame_ticks: config.frame_ms * sample_rate,
+            frame_ticks,
             hard_cap_samples,
             soft_min_samples: (config.soft_min_ms * sample_rate).div_ceil(1000),
             segment_samples: 0,
@@ -339,6 +344,21 @@ mod tests {
                 ((f64::from(state >> 16) / 32768.0 - 1.0) * peak) as i16
             })
             .collect()
+    }
+
+    #[test]
+    fn rejects_frame_ticks_without_room_for_a_full_sample_step() {
+        let rate = 8004;
+        let frame_ms = u64::MAX / u64::from(rate);
+        assert!(AllDayVadSegmenter::new(
+            rate,
+            VadSegmenterConfig {
+                hard_max_ms: frame_ms,
+                frame_ms,
+                ..CONFIG
+            }
+        )
+        .is_err());
     }
 
     #[test]

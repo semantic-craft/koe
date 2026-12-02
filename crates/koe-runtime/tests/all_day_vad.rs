@@ -62,25 +62,32 @@ struct Mic {
     rate: u32,
     sequence: u64,
     clock: u64,
+    timed: bool,
     epoch: u64,
     epoch_samples: u64,
 }
 
 impl Mic {
     fn start(root: &Path, rate: u32) -> Self {
+        Self::start_with_clock(root, rate, true)
+    }
+
+    fn start_with_clock(root: &Path, rate: u32, timed: bool) -> Self {
         let mut runtime = open(root);
         let ticket = command(
             &mut runtime,
             json!({"type":"start_all_day","source":"microphone"}),
         )["microphone"]
             .clone();
-        command(
-            &mut runtime,
-            json!({
-                "type":"microphone_prepared","recordId":ticket["recordId"],
-                "sessionId":ticket["sessionId"],"epoch":0,"clockNs":CLOCK
-            }),
-        );
+        if timed {
+            command(
+                &mut runtime,
+                json!({
+                    "type":"microphone_prepared","recordId":ticket["recordId"],
+                    "sessionId":ticket["sessionId"],"epoch":0,"clockNs":CLOCK
+                }),
+            );
+        }
         command(
             &mut runtime,
             json!({
@@ -95,6 +102,7 @@ impl Mic {
             sequence: 0,
             epoch: 0,
             clock: CLOCK,
+            timed,
             epoch_samples: 0,
         }
     }
@@ -106,7 +114,7 @@ impl Mic {
             lane: "microphone",
             sequence: self.sequence,
             samples,
-            timing: Some((
+            timing: self.timed.then_some((
                 self.epoch,
                 self.clock + self.epoch_samples * 1_000_000_000 / u64::from(self.rate),
             )),
@@ -267,9 +275,10 @@ fn early_pause_and_steady_high_noise_wait_for_a_post_speech_valley() {
     const RATE: u32 = 16_000;
     let dir = Sandbox::new();
     let mut mic = Mic::start(&dir.0, RATE);
-    let samples = corpus(RATE, 136, 1700, |sec| {
-        (30..40).contains(&sec) || (126..132).contains(&sec)
-    });
+    let samples = corpus(RATE, 136, 1700, |ms| (30_000..40_000).contains(&ms));
+    assert!(samples[30 * RATE as usize..40 * RATE as usize]
+        .iter()
+        .any(|&sample| sample > 3000));
     let early_end = 45 * RATE as usize;
     mic.feed(&samples[..early_end], 8000);
     assert!(
@@ -403,6 +412,123 @@ fn failed_rollover_retries_the_boundary_without_duplicating_the_callback_prefix(
     assert_eq!(assert_saved_pcm(&dir.0, &samples), [132_000, 2_000]);
 }
 
+fn mic_crossing() -> Vec<i16> {
+    corpus(16_000, 133, 0, |ms| ms < 130_000)
+}
+
+fn assert_tail_retry(timed: bool) {
+    let dir = Sandbox::new();
+    let mut mic = Mic::start_with_clock(&dir.0, 16_000, timed);
+    let audio = mic_crossing();
+    let start = 132 * 16_000 - 160;
+    mic.feed(&audio[..start], 8192);
+    let callback = &audio[start..start + 320];
+    let fault = arm_fs_fault(FsFaultPoint::CaptureAssetAppend, 1, "new WAV append");
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Rejected);
+    assert_eq!(mic.sealed(), [132_000]);
+    drop(fault);
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Accepted);
+    mic.feed(&audio[start + 320..], 8192);
+    mic.stop();
+    assert_eq!(assert_saved_pcm(&dir.0, &audio), [132_000, 1_000]);
+}
+
+#[test]
+fn timed_callback_retries_after_new_wav_append_fails() {
+    assert_tail_retry(true);
+}
+
+#[test]
+fn untimed_callback_retries_without_duplicating_the_sealed_prefix() {
+    assert_tail_retry(false);
+}
+
+#[test]
+fn rollover_retry_rejects_a_changed_callback_length() {
+    let dir = Sandbox::new();
+    let mut mic = Mic::start(&dir.0, 16_000);
+    let audio = mic_crossing();
+    let start = 132 * 16_000 - 160;
+    mic.feed(&audio[..start], 8192);
+    let callback = &audio[start..start + 320];
+    let fault = arm_fs_fault(FsFaultPoint::CaptureAssetPublish, 0, "seal failed");
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Rejected);
+    drop(fault);
+    assert_eq!(mic.try_chunk(&callback[..160]), PcmIngestStatus::Rejected);
+    assert!(mic.sealed().is_empty());
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Accepted);
+    mic.stop();
+}
+
+#[test]
+fn rollover_retry_rejects_a_changed_callback_clock() {
+    let dir = Sandbox::new();
+    let mut mic = Mic::start(&dir.0, 16_000);
+    let audio = mic_crossing();
+    let start = 132 * 16_000 - 160;
+    mic.feed(&audio[..start], 8192);
+    let callback = &audio[start..start + 320];
+    let fault = arm_fs_fault(FsFaultPoint::CaptureAssetPublish, 0, "seal failed");
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Rejected);
+    drop(fault);
+    mic.clock += 1;
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Rejected);
+    assert!(mic.sealed().is_empty());
+    mic.clock -= 1;
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Accepted);
+    mic.stop();
+}
+
+#[test]
+fn cancellation_drains_a_pending_rollover_without_publishing() {
+    let dir = Sandbox::new();
+    let mut mic = Mic::start(&dir.0, 16_000);
+    let audio = mic_crossing();
+    let start = 132 * 16_000 - 160;
+    mic.feed(&audio[..start], 8192);
+    let callback = &audio[start..start + 320];
+    let old_id = mic.ticket["recordId"].as_str().unwrap_or_default();
+    let old_wav = ok(recording_assets::audio_path(&dir.0, old_id));
+    let fault = arm_fs_fault(FsFaultPoint::CaptureAssetPublish, 0, "seal failed");
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Rejected);
+    drop(fault);
+    command(&mut mic.runtime, json!({"type":"cancel_microphone"}));
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Accepted);
+    assert!(!old_wav.exists(), "cancelled prefix was published");
+    mic.stop();
+    assert!(!old_wav.with_extension("capture").exists());
+    assert!(ok(KoeRuntime::open(&dir.0))
+        .workspace()
+        .records()
+        .is_empty());
+}
+
+#[test]
+fn first_record_in_the_next_segment_is_registered_before_acking_pcm() {
+    let dir = Sandbox::new();
+    let mut mic = Mic::start(&dir.0, 16_000);
+    let audio = mic_crossing();
+    let start = 132 * 16_000 - 160;
+    mic.feed(&audio[..start], 8192);
+    let callback = &audio[start..start + 320];
+    let fault = arm_fs_fault(FsFaultPoint::AtomicRename, 1, "new segment registration");
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Rejected);
+    let pending = mic.runtime.snapshot(NOW);
+    assert!(pending["microphone"]["lanes"]["microphone"]["error"].is_string());
+    assert_eq!(mic.sealed(), [132_000]);
+    drop(fault);
+    let no_rewrite = arm_fs_fault(
+        FsFaultPoint::CaptureAssetAppend,
+        0,
+        "PCM was already written",
+    );
+    assert_eq!(mic.try_chunk(callback), PcmIngestStatus::Accepted);
+    drop(no_rewrite);
+    mic.feed(&audio[start + 320..], 8192);
+    mic.stop();
+    assert_eq!(assert_saved_pcm(&dir.0, &audio), [132_000, 1_000]);
+}
+
 fn rx(group: u8, command: u8, payload: &[u8]) -> Vec<u8> {
     let mut frame = RX_MAGIC.to_vec();
     frame.extend_from_slice(&[1, group, command]);
@@ -423,14 +549,13 @@ fn bean_telemetry() -> Vec<u8> {
     rx(1, 1, &payload)
 }
 
-#[test]
-fn bean_checkpoints_real_encrypted_opus_and_receives_the_next_segment() {
-    const FILE: u32 = 950;
+const BEAN_FILE: u32 = 950;
+const OPUS_SILENCE: &[u8] = &[0xf8, 0xff, 0xfe];
+
+fn start_bean(root: &Path) -> (KoeRuntime, AesCtrStreamDecrypt) {
     const FILE_KEY: [u8; 32] = [0x22; 32];
     const FILE_NONCE: [u8; 16] = [0x23; 16];
-    const OPUS_SILENCE: &[u8] = &[0xf8, 0xff, 0xfe];
-    let dir = Sandbox::new();
-    let mut runtime = open(&dir.0);
+    let mut runtime = open(root);
     for event in ["connecting", "ready"] {
         command(
             &mut runtime,
@@ -456,7 +581,7 @@ fn bean_checkpoints_real_encrypted_opus_and_receives_the_next_segment() {
         &mut runtime,
         json!({"type":"start_all_day","source":"bean"}),
     );
-    runtime.ingest_ble_chunk(&rx(0x1a, 6, &FILE.to_le_bytes()), NOW);
+    runtime.ingest_ble_chunk(&rx(0x1a, 6, &BEAN_FILE.to_le_bytes()), NOW);
 
     let session_key = DeviceCrypto::hkdf_sha256(&shared, &[1, 2, 3], &[1, 2, 3], 32);
     let nonce = [0x33; 16];
@@ -466,7 +591,7 @@ fn bean_checkpoints_real_encrypted_opus_and_receives_the_next_segment() {
         &nonce,
     )
     .unwrap_or_else(|| panic!("fixture file key"));
-    let mut head = FILE.to_le_bytes().to_vec();
+    let mut head = BEAN_FILE.to_le_bytes().to_vec();
     head.extend_from_slice(&u32::MAX.to_le_bytes());
     head.extend_from_slice(&FILE_NONCE);
     head.extend_from_slice(&wrapped);
@@ -476,19 +601,48 @@ fn bean_checkpoints_real_encrypted_opus_and_receives_the_next_segment() {
 
     let cipher = AesCtrStreamDecrypt::new(&FILE_KEY, &FILE_NONCE)
         .unwrap_or_else(|| panic!("fixture file cipher"));
-    let packet_batch = |start: u32, count: u32, packet: &[u8]| {
-        let mut payload = Vec::new();
-        for seq in start..start + count {
-            payload.extend_from_slice(&seq.to_le_bytes());
-            payload.push(u8::from(seq == 6615));
-            let mut opus = [0; OPUS_FRAME_BYTES];
-            opus[..packet.len()].copy_from_slice(packet);
-            cipher.decrypt_contiguous_in_place(&mut opus, seq);
-            payload.extend_from_slice(&opus);
-            payload.push(0);
-        }
-        rx(0x1a, 8, &payload)
-    };
+    (runtime, cipher)
+}
+
+fn bean_audio(
+    cipher: &AesCtrStreamDecrypt,
+    start: u32,
+    count: u32,
+    packet: &[u8],
+    marks: &[u32],
+) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for seq in start..start + count {
+        payload.extend_from_slice(&seq.to_le_bytes());
+        payload.push(u8::from(marks.contains(&seq)));
+        let mut opus = [0; OPUS_FRAME_BYTES];
+        opus[..packet.len()].copy_from_slice(packet);
+        cipher.decrypt_contiguous_in_place(&mut opus, seq);
+        payload.extend_from_slice(&opus);
+        payload.push(0);
+    }
+    rx(0x1a, 8, &payload)
+}
+
+fn bean_voice(runtime: &mut KoeRuntime, cipher: &AesCtrStreamDecrypt) {
+    for start in (0..6500).step_by(100) {
+        runtime.ingest_ble_chunk(
+            &bean_audio(cipher, start, 100, &REAL_OPUS_20MS_440HZ_PACKET, &[]),
+            NOW,
+        );
+    }
+}
+
+fn bean_done() -> Vec<u8> {
+    rx(0x1a, 0x0a, &BEAN_FILE.to_le_bytes())
+}
+
+#[test]
+fn bean_checkpoints_real_encrypted_opus_and_receives_the_next_segment() {
+    let dir = Sandbox::new();
+    let (mut runtime, cipher) = start_bean(&dir.0);
+    let packet_batch =
+        |start, count, packet: &[u8]| bean_audio(&cipher, start, count, packet, &[6615]);
     for start in (0..6500).step_by(50) {
         runtime.ingest_ble_chunk(&packet_batch(start, 50, &REAL_OPUS_20MS_440HZ_PACKET), NOW);
     }
@@ -506,7 +660,7 @@ fn bean_checkpoints_real_encrypted_opus_and_receives_the_next_segment() {
     .concat();
     runtime.ingest_ble_chunk(&coalesced, NOW);
     command(&mut runtime, json!({"type":"stop_all_day"}));
-    runtime.ingest_ble_chunk(&rx(0x1a, 0x0a, &FILE.to_le_bytes()), NOW);
+    runtime.ingest_ble_chunk(&rx(0x1a, 0x0a, &BEAN_FILE.to_le_bytes()), NOW);
     drop(runtime);
 
     let reopened = ok(KoeRuntime::open(&dir.0));
@@ -529,4 +683,127 @@ fn bean_checkpoints_real_encrypted_opus_and_receives_the_next_segment() {
         );
         assert!(ok(recording_assets::opus_path(&dir.0, id)).is_file());
     }
+}
+
+#[test]
+fn undecodable_bean_audio_checkpoint_uses_exact_wire_cap_and_moves_marks() {
+    let dir = Sandbox::new();
+    let (mut runtime, cipher) = start_bean(&dir.0);
+    for start in (0..14_900).step_by(100) {
+        runtime.ingest_ble_chunk(&bean_audio(&cipher, start, 100, &[], &[]), NOW);
+    }
+    runtime.ingest_ble_chunk(
+        &bean_audio(&cipher, 14_900, 105, &[], &[14_999, 15_001]),
+        NOW,
+    );
+    let first = runtime
+        .workspace()
+        .records()
+        .values()
+        .next()
+        .unwrap_or_else(|| panic!("missing checkpoint"));
+    assert_eq!(first.aggregate.duration_ms, 300_000);
+    assert_eq!(first.aggregate.bookmarks, [299_980]);
+    let id = &first.aggregate.recording_id;
+    assert!(ok(recording_assets::opus_path(&dir.0, id)).is_file());
+    assert!(!ok(recording_assets::audio_path(&dir.0, id)).exists());
+
+    runtime.ingest_ble_chunk(&bean_done(), NOW);
+    drop(runtime);
+    let reopened = ok(KoeRuntime::open(&dir.0));
+    let mut records = reopened.workspace().records().values().collect::<Vec<_>>();
+    records.sort_by_key(|r| r.all_day.as_ref().map(|group| group.ordinal));
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[1].aggregate.duration_ms, 400);
+    assert_eq!(records[1].aggregate.bookmarks, [20]);
+}
+
+#[derive(PartialEq, Eq)]
+struct BeanSegment {
+    duration_ms: u64,
+    marks_ms: Vec<u64>,
+    wav: Vec<u8>,
+    opus: Vec<u8>,
+}
+
+fn finished_bean_segments(coalesced: bool) -> Vec<BeanSegment> {
+    let dir = Sandbox::new();
+    let (mut runtime, cipher) = start_bean(&dir.0);
+    bean_voice(&mut runtime, &cipher);
+    let audio = bean_audio(&cipher, 6500, 125, OPUS_SILENCE, &[6598, 6615]);
+    if coalesced {
+        let notification = [audio, bean_done()].concat();
+        // Leave a partial packet in the stream before the coalesced notification.
+        runtime.ingest_ble_chunk(&notification[..7], NOW);
+        runtime.ingest_ble_chunk(&notification[7..], NOW);
+    } else {
+        runtime.ingest_ble_chunk(&audio, NOW);
+        runtime.ingest_ble_chunk(&bean_done(), NOW);
+    }
+    drop(runtime);
+    let reopened = ok(KoeRuntime::open(&dir.0));
+    let mut records = reopened.workspace().records().values().collect::<Vec<_>>();
+    records.sort_by_key(|r| r.all_day.as_ref().map(|group| group.ordinal));
+    records
+        .into_iter()
+        .map(|r| {
+            let id = &r.aggregate.recording_id;
+            BeanSegment {
+                duration_ms: r.aggregate.duration_ms,
+                marks_ms: r.aggregate.bookmarks.clone(),
+                wav: ok(std::fs::read(ok(recording_assets::audio_path(&dir.0, id)))),
+                opus: ok(std::fs::read(ok(recording_assets::opus_path(&dir.0, id)))),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn coalesced_audio_and_file_done_preserve_the_same_segments() {
+    let split = finished_bean_segments(false);
+    let coalesced = finished_bean_segments(true);
+    assert!(
+        split == coalesced,
+        "split produced {} segments, coalesced {}",
+        split.len(),
+        coalesced.len()
+    );
+    assert_eq!(split.len(), 2);
+    assert_eq!(split[0].duration_ms, 132_020);
+    assert_eq!(split[0].marks_ms, [131_960]);
+    assert_eq!(split[1].duration_ms, 480);
+    assert_eq!(split[1].marks_ms, [280]);
+}
+
+#[test]
+fn bean_pause_acknowledgements_break_the_quiet_streak() {
+    let dir = Sandbox::new();
+    let (mut runtime, cipher) = start_bean(&dir.0);
+    bean_voice(&mut runtime, &cipher);
+    // The first decoded slice still has the end of the preceding voiced packet.
+    runtime.ingest_ble_chunk(&bean_audio(&cipher, 6500, 51, OPUS_SILENCE, &[]), NOW);
+    command(
+        &mut runtime,
+        json!({"type":"capture_action","action":"pause"}),
+    );
+    runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[2]), NOW);
+    assert_eq!(runtime.snapshot(NOW)["activeCapture"]["phase"], "paused");
+    command(
+        &mut runtime,
+        json!({"type":"capture_action","action":"resume"}),
+    );
+    runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[1]), NOW);
+    assert_eq!(runtime.snapshot(NOW)["activeCapture"]["phase"], "recording");
+    runtime.ingest_ble_chunk(&bean_audio(&cipher, 6551, 50, OPUS_SILENCE, &[]), NOW);
+    assert!(runtime
+        .workspace()
+        .records()
+        .values()
+        .all(|r| r.aggregate.duration_ms == 0));
+    runtime.ingest_ble_chunk(&bean_audio(&cipher, 6601, 50, OPUS_SILENCE, &[]), NOW);
+    assert!(runtime
+        .workspace()
+        .records()
+        .values()
+        .any(|r| r.aggregate.duration_ms == 133_020));
 }

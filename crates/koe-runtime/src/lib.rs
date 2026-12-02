@@ -676,7 +676,11 @@ impl KoeRuntime {
             now,
         };
         let entry = self.enter_runtime_step(now);
-        let mut changed = self.device.ingest(bytes, now);
+        let mut changed = if self.active_capture.all_day_is_bean() {
+            self.ingest_all_day_bean_ble(bytes, now)
+        } else {
+            self.device.ingest(bytes, now)
+        };
         if let Err(error) = self.save_captures(now) {
             self.set_error(error);
         }

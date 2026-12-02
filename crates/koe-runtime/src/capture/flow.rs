@@ -119,6 +119,38 @@ impl KoeRuntime {
         Ok(())
     }
 
+    pub(crate) fn ingest_all_day_bean_ble(&mut self, bytes: &[u8], now: u64) -> bool {
+        if self.device.explicitly_disconnected {
+            return false;
+        }
+        let mut frames = self
+            .device
+            .session
+            .reassemble_ble_frames(bytes)
+            .into_iter()
+            .peekable();
+        let mut changed = false;
+        while let Some(frame) = frames.next() {
+            let was_paused = self.device.session.realtime_paused();
+            let outcome = self.device.session.ingest_ble_frame(&frame, now);
+            changed |= self.device.accept(outcome);
+            if was_paused != self.device.session.realtime_paused() {
+                if let Some(vad) = &mut self.captures.all_day_vad {
+                    vad.on_pause_resume();
+                }
+            }
+
+            // The outer BLE step drains the final frame. Earlier frames must be
+            // drained here while their realtime buffer still belongs to them.
+            if frames.peek().is_some() {
+                if let Err(error) = self.save_captures(now) {
+                    self.set_error(error);
+                }
+            }
+        }
+        changed
+    }
+
     pub(crate) fn capture_action(
         &mut self,
         action: CaptureAction,

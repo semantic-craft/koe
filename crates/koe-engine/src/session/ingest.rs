@@ -6,6 +6,74 @@ use crate::transport::{OPUS_FRAME_BYTES, SLICE_RECORD_BYTES, TransportSliceProce
 use crate::wav::OpusWave;
 
 impl TransportSession {
+    /// Extracts verified BLE frames in order and retains any incomplete notification tail.
+    pub fn reassemble_ble_frames(&mut self, chunk: &[u8]) -> Vec<DecodedPacket> {
+        self.reassembler.ingest(chunk)
+    }
+
+    /// Applies one frame returned by `reassemble_ble_frames`.
+    /// Callers can checkpoint a capture before applying the next frame.
+    pub fn ingest_ble_frame(
+        &mut self,
+        packet: &DecodedPacket,
+        now_epoch_sec: u64,
+    ) -> SessionIngestOutcome {
+        let mut outcome = SessionIngestOutcome {
+            frames_decoded: 1,
+            ..SessionIngestOutcome::default()
+        };
+        self.handle_ble_frame(packet, now_epoch_sec, &mut outcome);
+        outcome
+    }
+
+    pub(super) fn handle_ble_frame(
+        &mut self,
+        pkt: &DecodedPacket,
+        now_epoch_sec: u64,
+        outcome: &mut SessionIngestOutcome,
+    ) {
+        match (pkt.cmd_type, pkt.cmd_id) {
+            (RxCmd::ENCRYPT_TYPE, RxCmd::ENCRYPT_HANDSHAKE_ID) => {
+                self.handle_handshake_packet(pkt, outcome);
+            }
+            (RxCmd::DEVICE_INFO_TYPE, RxCmd::DEVICE_INFO_ID) => {
+                self.handle_device_info_packet(pkt, now_epoch_sec, outcome);
+            }
+            (RxCmd::AUDIO_TYPE, RxCmd::AUDIO_REALTIME_START_ID)
+            | (RxCmd::AUDIO_TYPE, RxCmd::AUDIO_CONTROL_ID) => {
+                self.handle_audio_control_packet(pkt, now_epoch_sec, outcome);
+            }
+            (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_LIST_LEGACY_ID)
+            | (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_LIST_NO_END_ID)
+            | (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_LIST_ID)
+            | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_LIST_ID) => {
+                self.handle_catalog_page_packet(pkt, now_epoch_sec, outcome);
+            }
+            (RxCmd::TRANSPORT_TYPE, RxCmd::RECORD_STATUS_ID) => {
+                self.handle_record_status_packet(pkt, now_epoch_sec, outcome);
+            }
+            (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_HEAD_ID)
+            | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_HEAD_ID) => {
+                self.handle_file_head_packet(pkt, now_epoch_sec, outcome);
+            }
+            (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_SLICE_ID)
+            | (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_SLICE_MARK_ID)
+            | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_SLICE_ID)
+            | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_SLICE_MARK_ID) => {
+                self.handle_file_slice_packet(pkt, outcome);
+            }
+            (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_DONE_ID)
+            | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_DONE_ID) => {
+                self.handle_file_done_packet(now_epoch_sec, outcome);
+            }
+            (RxCmd::TRANSPORT_TYPE, RxCmd::DELETE_ID)
+            | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::DELETE_ID) => {
+                self.handle_delete_packet(pkt, outcome);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn handle_audio_control_packet(
         &mut self,
         pkt: &DecodedPacket,

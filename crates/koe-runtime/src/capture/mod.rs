@@ -10,9 +10,8 @@ use crate::command::CaptureMode;
 use crate::speech::CaptureOrigin;
 use crate::*;
 use koe_client_providers::ProviderLane;
-use koe_engine::session::{CaptureEvent, FinalizedRecording, TransportSession};
+use koe_engine::session::{CaptureEvent, FinalizedRecording};
 use koe_engine::slice_marks::SliceMark;
-use koe_engine::transport::OPUS_FRAME_BYTES;
 use koe_engine::wav::ASR_SAMPLE_RATE;
 use koe_engine::{AllDayVadSegmenter, SegmentDecision};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -279,30 +278,7 @@ pub(crate) struct Captures {
     pub(super) all_day_vad: Option<AllDayVadSegmenter>,
 }
 
-fn checkpoint_bean_prefix(
-    session: &mut TransportSession,
-    slices: u32,
-    now: u64,
-) -> Option<FinalizedRecording> {
-    if slices == session.received_slice_count() {
-        return session.checkpoint_realtime_segment(now);
-    }
-    let boundary_ms = SliceMark::position_ms(slices);
-    let tail = session
-        .opus_buffer
-        .split_off(slices as usize * OPUS_FRAME_BYTES);
-    let marks = session.marks_ms.partition_point(|&ms| ms < boundary_ms);
-    let mut tail_marks = session.marks_ms.split_off(marks);
-    let recording = session.checkpoint_realtime_segment(now);
-    if recording.is_some() {
-        for mark in &mut tail_marks {
-            *mark -= boundary_ms;
-        }
-    }
-    session.opus_buffer.extend(tail);
-    session.marks_ms.extend(tail_marks);
-    recording
-}
+const BEAN_HARD_CAP_SLICES: u32 = (all_day::SEGMENT_MS / SliceMark::SLICE_DURATION_MS) as u32;
 
 fn has_recording_asset(root: &Path, id: &str) -> Result<bool, String> {
     Ok(recording_assets::audio_path(root, id)?.exists()
@@ -413,15 +389,9 @@ impl KoeRuntime {
                     self.feed_speech(&id, &pcm16, Some(CaptureOrigin::Bean))?;
                     if let Some((slices, _)) = rollover {
                         if let Some(recording) =
-                            checkpoint_bean_prefix(&mut self.device.session, slices, now)
+                            self.device.session.checkpoint_realtime_prefix(slices, now)
                         {
-                            if let Some(vad) = &mut self.captures.all_day_vad {
-                                vad.reset_segment();
-                            }
-                            self.finish_speech(&id);
-                            self.captures.active.remove(&file_id);
-                            self.captures.targets.push_back((file_id, id));
-                            self.device.finalized.push(recording);
+                            self.stage_bean_checkpoint(file_id, id, recording);
                             // A failed disk write retries the finalized recording, never its PCM.
                             self.device.captures.pop_front();
                             if !tail.is_empty() {
@@ -492,8 +462,32 @@ impl KoeRuntime {
             }
             self.device.captures.pop_front();
         }
+        // Raw Opus may advance without emitting a decoded audio event.
+        while self.active_capture.all_day_is_bean()
+            && self.device.session.active_is_realtime
+            && self.device.session.received_slice_count() >= BEAN_HARD_CAP_SLICES
+        {
+            let file_id = self.device.session.active_file_id.ok_or("录音豆缺少实时文件")?;
+            let id = self.ensure_capture(file_id, now)?;
+            let recording = self
+                .device
+                .session
+                .checkpoint_realtime_prefix(BEAN_HARD_CAP_SLICES, now)
+                .ok_or("录音豆封段失败")?;
+            self.stage_bean_checkpoint(file_id, id, recording);
+        }
         Ok(())
     }
+    fn stage_bean_checkpoint(&mut self, file_id: u32, id: String, recording: FinalizedRecording) {
+        if let Some(vad) = &mut self.captures.all_day_vad {
+            vad.reset_segment();
+        }
+        self.finish_speech(&id);
+        self.captures.active.remove(&file_id);
+        self.captures.targets.push_back((file_id, id));
+        self.device.finalized.push(recording);
+    }
+
     fn bean_rollover(
         &mut self,
         file_id: u32,
@@ -507,7 +501,6 @@ impl KoeRuntime {
         }
         const SAMPLES_PER_SLICE: u64 = ASR_SAMPLE_RATE as u64 * SliceMark::SLICE_DURATION_MS / 1000;
         let slices = self.device.session.received_slice_count();
-        let duration_ms = SliceMark::position_ms(slices);
         let samples: Vec<_> = pcm16
             .as_chunks::<2>()
             .0
@@ -533,22 +526,23 @@ impl KoeRuntime {
                 } if *queued == file_id => Some(pcm16.len() as u64 / 2),
                 _ => None,
             });
-        if decision != SegmentDecision::Continue
-            && boundary != 0
+        let hard_cap = slices >= BEAN_HARD_CAP_SLICES;
+        if boundary != 0
             && boundary.is_multiple_of(SAMPLES_PER_SLICE)
             && boundary + (samples.len() - used) as u64 + queued_samples.sum::<u64>()
                 == u64::from(slices) * SAMPLES_PER_SLICE
         {
-            return Ok(Some(((boundary / SAMPLES_PER_SLICE) as u32, used * 2)));
+            let boundary_slices = (boundary / SAMPLES_PER_SLICE) as u32;
+            if decision == SegmentDecision::RotateOnSilence
+                || (hard_cap && boundary_slices == BEAN_HARD_CAP_SLICES)
+            {
+                return Ok(Some((boundary_slices, used * 2)));
+            }
         }
-        // A failed Opus decode can break the sample-to-slice mapping. The wire clock
-        // still bounds the segment at the next complete buffered batch.
-        let vad = self.all_day_vad(ASR_SAMPLE_RATE)?;
-        let decision = vad.feed_pcm16(&samples[used..], duration_ms);
-        Ok(
-            (is_last && decision != SegmentDecision::Continue && slices != 0)
-                .then_some((slices, pcm16.len())),
-        )
+        // Decoding gaps can invalidate PCM alignment. The raw slice clock still seals the prefix.
+        self.all_day_vad(ASR_SAMPLE_RATE)?
+            .feed_pcm16(&samples[used..], SliceMark::position_ms(slices));
+        Ok((is_last && hard_cap).then_some((BEAN_HARD_CAP_SLICES, pcm16.len())))
     }
 
     fn ensure_capture(&mut self, file_id: u32, now: u64) -> Result<String, String> {
