@@ -16,40 +16,22 @@ const QWEN_FLASH_MAX_BYTES: usize = 300 * BYTES_PER_SEC;
 const FRAME_BYTES: usize = (SAMPLE_RATE / 50) * 2;
 const SILENCE_WINDOW_FRAMES: usize = 10;
 
-/// Splits 16 kHz mono PCM16 into DeepSeek-compatible chunks.
-///
-/// Recordings <= 120s (and <= 8 MiB WAV) are returned as one chunk. Longer recordings
-/// are split at low-energy silence points so every chunk is <= 110s.
-pub(crate) fn split_pcm16_for_deepseek(pcm16: &[u8]) -> Vec<(u64, u64, &[u8])> {
-    if pcm16.len() < 2 {
-        return Vec::new();
-    }
-    let aligned_len = pcm16.len() - (pcm16.len() % 2);
-    let pcm = &pcm16[..aligned_len];
+// Preserve the direct-upload and silence-cut policy while finding only the next boundary.
+fn deepseek_chunk_end(pcm: &[u8], offset: usize) -> usize {
     let direct_limit = DEEPSEEK_DIRECT_MAX_BYTES.min(DEEPSEEK_MAX_WAV_BYTES - 44);
-    if pcm.len() <= direct_limit {
-        let dur_ms = (pcm.len() as u64 * 1000) / BYTES_PER_SEC as u64;
-        return vec![(0, dur_ms, pcm)];
-    }
-
     let chunk_limit = DEEPSEEK_CHUNK_MAX_BYTES.min(DEEPSEEK_MAX_WAV_BYTES - 44);
-    let mut chunks = Vec::new();
-    let mut offset = 0usize;
-    while offset < pcm.len() {
-        let remaining = pcm.len() - offset;
-        let end = if remaining <= chunk_limit {
-            pcm.len()
-        } else {
-            let search_start = offset + DEEPSEEK_SEARCH_MIN_BYTES.min(chunk_limit);
-            let search_end = offset + chunk_limit;
-            find_quietest_cut(pcm, search_start, search_end)
-        };
-        let start_ms = (offset as u64 * 1000) / BYTES_PER_SEC as u64;
-        let end_ms = (end as u64 * 1000) / BYTES_PER_SEC as u64;
-        chunks.push((start_ms, end_ms, &pcm[offset..end]));
-        offset = end;
+    if pcm.len() <= direct_limit || pcm.len() - offset <= chunk_limit {
+        return pcm.len();
     }
-    chunks
+    find_quietest_cut(
+        pcm,
+        offset + DEEPSEEK_SEARCH_MIN_BYTES.min(chunk_limit),
+        offset + chunk_limit,
+    )
+}
+
+fn pcm_byte_ms(offset: usize) -> u64 {
+    offset as u64 * 1000 / BYTES_PER_SEC as u64
 }
 
 fn find_quietest_cut(pcm: &[u8], search_start: usize, search_end: usize) -> usize {
@@ -100,24 +82,27 @@ fn build_http_client() -> Result<reqwest::Client, String> {
     crate::http_client::cloud_api_client().map_err(|_| "无法初始化 HTTPS 客户端".to_string())
 }
 
+fn pcm16_wav_header(pcm_len: usize) -> Result<[u8; 44], String> {
+    let pcm_len = u32::try_from(pcm_len).map_err(|_| "音频超过 WAV 大小限制")?;
+    Ok(OpusWave::wav_header_with_rate(pcm_len, SAMPLE_RATE as u32))
+}
+
 fn pcm16_to_wav(pcm16: &[u8]) -> Result<Vec<u8>, String> {
-    let pcm_len = u32::try_from(pcm16.len()).map_err(|_| "音频超过 WAV 大小限制")?;
-    let header = OpusWave::wav_header_with_rate(pcm_len, SAMPLE_RATE as u32);
+    let header = pcm16_wav_header(pcm16.len())?;
     let mut wav = Vec::with_capacity(44 + pcm16.len());
     wav.extend_from_slice(&header);
     wav.extend_from_slice(pcm16);
     Ok(wav)
 }
 
-fn build_multipart(
+fn build_wav_multipart(
     boundary: &str,
     fields: &[(&str, &str)],
-    file_field: &str,
     filename: &str,
-    content_type: &str,
-    file_bytes: &[u8],
-) -> Vec<u8> {
-    let mut body = Vec::with_capacity(file_bytes.len() + 1024);
+    pcm16: &[u8],
+) -> Result<Vec<u8>, String> {
+    let header = pcm16_wav_header(pcm16.len())?;
+    let mut body = Vec::new();
     for (name, value) in fields {
         body.extend_from_slice(b"--");
         body.extend_from_slice(boundary.as_bytes());
@@ -129,18 +114,16 @@ fn build_multipart(
     }
     body.extend_from_slice(b"--");
     body.extend_from_slice(boundary.as_bytes());
-    body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"");
-    body.extend_from_slice(file_field.as_bytes());
-    body.extend_from_slice(b"\"; filename=\"");
+    body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"file\"; filename=\"");
     body.extend_from_slice(filename.as_bytes());
-    body.extend_from_slice(b"\"\r\nContent-Type: ");
-    body.extend_from_slice(content_type.as_bytes());
-    body.extend_from_slice(b"\r\n\r\n");
-    body.extend_from_slice(file_bytes);
-    body.extend_from_slice(b"\r\n--");
-    body.extend_from_slice(boundary.as_bytes());
-    body.extend_from_slice(b"--\r\n");
-    body
+    body.extend_from_slice(b"\"\r\nContent-Type: audio/wav\r\n\r\n");
+    let tail = format!("\r\n--{boundary}--\r\n");
+    // Reserve once before adding audio; never materialize a separate WAV.
+    body.reserve_exact(header.len() + pcm16.len() + tail.len());
+    body.extend_from_slice(&header);
+    body.extend_from_slice(pcm16);
+    body.extend_from_slice(tail.as_bytes());
+    Ok(body)
 }
 
 pub(crate) fn encode_base64(input: &[u8]) -> String {
@@ -321,13 +304,6 @@ fn parse_sentence_array(sentences: &[Value]) -> Vec<TranscriptSegment> {
     out
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct PreparedDeepSeekChunk {
-    start_ms: u64,
-    end_ms: u64,
-    wav: Vec<u8>,
-}
-
 fn map_blocking_result<T>(
     outcome: Result<Result<T, String>, tokio::task::JoinError>,
 ) -> Result<T, String> {
@@ -338,19 +314,16 @@ fn map_blocking_result<T>(
     }
 }
 
-async fn prepare_deepseek_chunks(pcm16: Vec<u8>) -> Result<Vec<PreparedDeepSeekChunk>, String> {
+async fn prepare_deepseek_chunk(
+    pcm16: Vec<u8>,
+    offset: usize,
+    boundary: String,
+    filename: String,
+) -> Result<(Vec<u8>, usize, Vec<u8>), String> {
     let outcome = tokio::task::spawn_blocking(move || {
-        let chunks = split_pcm16_for_deepseek(&pcm16);
-        let mut prepared = Vec::with_capacity(chunks.len());
-        for (start_ms, end_ms, chunk_pcm) in chunks {
-            let wav = pcm16_to_wav(chunk_pcm)?;
-            prepared.push(PreparedDeepSeekChunk {
-                start_ms,
-                end_ms,
-                wav,
-            });
-        }
-        Ok(prepared)
+        let end = deepseek_chunk_end(&pcm16, offset);
+        let body = build_wav_multipart(&boundary, &[], &filename, &pcm16[offset..end])?;
+        Ok((pcm16, end, body))
     })
     .await;
     map_blocking_result(outcome)
@@ -397,24 +370,10 @@ async fn prepare_oss_upload(
     ];
     let boundary_for_worker = boundary.clone();
     let outcome = tokio::task::spawn_blocking(move || {
-        let wav = pcm16_to_wav(&pcm16)?;
-        let field_refs: [(&str, &str); 7] = [
-            (fields[0].0, fields[0].1.as_str()),
-            (fields[1].0, fields[1].1.as_str()),
-            (fields[2].0, fields[2].1.as_str()),
-            (fields[3].0, fields[3].1.as_str()),
-            (fields[4].0, fields[4].1.as_str()),
-            (fields[5].0, fields[5].1.as_str()),
-            (fields[6].0, fields[6].1.as_str()),
-        ];
-        Ok(build_multipart(
-            &boundary_for_worker,
-            &field_refs,
-            "file",
-            &filename,
-            "audio/wav",
-            &wav,
-        ))
+        let field_refs = fields
+            .each_ref()
+            .map(|(name, value)| (*name, value.as_str()));
+        build_wav_multipart(&boundary_for_worker, &field_refs, &filename, &pcm16)
     })
     .await;
     let body = map_blocking_result(outcome)?;
@@ -427,15 +386,20 @@ async fn prepare_oss_upload(
 
 pub(super) async fn transcribe_deepseek(
     config: &ProviderConfig,
-    pcm16: Vec<u8>,
+    mut pcm16: Vec<u8>,
 ) -> Result<ProviderOutput, String> {
     let client = build_http_client()?;
-    let chunks = prepare_deepseek_chunks(pcm16).await?;
     let mut segments = Vec::new();
-    for (index, chunk) in chunks.into_iter().enumerate() {
+    let mut transcript_bytes = 0usize;
+    let mut offset = 0;
+    let mut index = 0;
+    while offset < pcm16.len() {
         let boundary = format!("----KoeDeepSeekAsr{}", uuid::Uuid::new_v4().simple());
         let filename = format!("chunk-{index}.wav");
-        let body = build_multipart(&boundary, &[], "file", &filename, "audio/wav", &chunk.wav);
+        let end;
+        let body;
+        (pcm16, end, body) =
+            prepare_deepseek_chunk(pcm16, offset, boundary.clone(), filename).await?;
         let mut req = client
             .post(&config.endpoint)
             .header(
@@ -468,13 +432,19 @@ pub(super) async fn transcribe_deepseek(
             .map(str::trim)
             .filter(|t| !t.is_empty())
         {
+            transcript_bytes = transcript_bytes.saturating_add(text.len());
+            if transcript_bytes > MAX_RESPONSE_BYTES {
+                return Err("DeepSeek 转写累计文字超过 4 MiB 限制".into());
+            }
             segments.push(TranscriptSegment {
-                start_ms: chunk.start_ms,
-                end_ms: chunk.end_ms.max(chunk.start_ms),
+                start_ms: pcm_byte_ms(offset),
+                end_ms: pcm_byte_ms(end),
                 text: text.to_owned(),
                 speaker: None,
             });
         }
+        offset = end;
+        index += 1;
     }
     Ok(ProviderOutput::Transcript { segments })
 }
@@ -682,7 +652,6 @@ async fn submit_filetrans_task(
             "model": config.model,
             "input": { "file_url": oss_url },
             "parameters": {
-                "enable_words": true,
                 "diarization_enabled": true
             }
         }));
@@ -897,11 +866,9 @@ mod tests {
     #[test]
     fn deepseek_splitter_keeps_short_audio_single_chunk() {
         let pcm = vec![0u8; 60 * BYTES_PER_SEC];
-        let chunks = split_pcm16_for_deepseek(&pcm);
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].0, 0);
-        assert_eq!(chunks[0].1, 60_000);
-        assert_eq!(chunks[0].2.len(), pcm.len());
+        let end = deepseek_chunk_end(&pcm, 0);
+        assert_eq!(end, pcm.len());
+        assert_eq!(pcm_byte_ms(end), 60_000);
     }
 
     #[test]
@@ -913,17 +880,13 @@ mod tests {
             let sample: i16 = if sec == 95 { 0 } else { 12_000 };
             pcm.extend_from_slice(&sample.to_le_bytes());
         }
-        let chunks = split_pcm16_for_deepseek(&pcm);
-        assert_eq!(chunks.len(), 2);
+        let cut = deepseek_chunk_end(&pcm, 0);
         assert!(
-            chunks[0].1 >= 95_000 && chunks[0].1 <= 96_000,
+            (95_000..=96_000).contains(&pcm_byte_ms(cut)),
             "expected cut inside 95..96s silence, got {}ms",
-            chunks[0].1
+            pcm_byte_ms(cut)
         );
-        assert!(chunks[0].1 <= 110_000);
-        assert_eq!(chunks[1].0, chunks[0].1);
-        assert_eq!(chunks[1].1, 150_000);
-        assert_eq!(chunks[0].2.len() + chunks[1].2.len(), pcm.len());
+        assert_eq!(deepseek_chunk_end(&pcm, cut), pcm.len());
     }
 
     #[test]
@@ -988,15 +951,8 @@ mod tests {
             let sample: i16 = if sec == 95 { 0 } else { 12_000 };
             long_pcm.extend_from_slice(&sample.to_le_bytes());
         }
-        let expected_chunks: Vec<PreparedDeepSeekChunk> = split_pcm16_for_deepseek(&long_pcm)
-            .into_iter()
-            .map(|(start_ms, end_ms, slice)| PreparedDeepSeekChunk {
-                start_ms,
-                end_ms,
-                wav: pcm16_to_wav(slice).expect("sync wav"),
-            })
-            .collect();
-
+        let pcm_address = long_pcm.as_ptr() as usize;
+        let boundary = "fixture-boundary";
         let short_pcm = vec![0x34u8; 4 * BYTES_PER_SEC];
         let expected_flash_uri = format!(
             "data:audio/wav;base64,{}",
@@ -1008,7 +964,7 @@ mod tests {
             let sibling_ran_during_deepseek = AtomicBool::new(false);
             let (chunks_res, ()) = tokio::join!(
                 async {
-                    let res = prepare_deepseek_chunks(long_pcm).await;
+                    let res = prepare_deepseek_chunk(long_pcm, 0, boundary.into(), "chunk-0.wav".into()).await;
                     prep_done.store(true, Ordering::SeqCst);
                     res
                 },
@@ -1017,8 +973,12 @@ mod tests {
                         .store(!prep_done.load(Ordering::SeqCst), Ordering::SeqCst);
                 }
             );
-            let prepared = chunks_res.expect("offloaded deepseek prep succeeds");
-            assert_eq!(prepared, expected_chunks);
+            let (pcm, end, prepared) = chunks_res.expect("offloaded deepseek prep succeeds");
+            assert_eq!(pcm.as_ptr() as usize, pcm_address, "reuse the original input buffer");
+            assert!((95_000..=96_000).contains(&pcm_byte_ms(end)));
+            let start = prepared.windows(4).position(|w| w == b"RIFF").expect("WAV payload");
+            assert_eq!(&prepared[start..start + 44 + end], pcm16_to_wav(&pcm[..end]).expect("sync WAV"));
+            assert_eq!(&prepared[start + 44 + end..], b"\r\n--fixture-boundary--\r\n");
             assert!(
                 sibling_ran_during_deepseek.load(Ordering::SeqCst),
                 "sibling task on current_thread reactor must run while deepseek preparation is offloaded"
@@ -1045,14 +1005,6 @@ mod tests {
                 "sibling task on current_thread reactor must run while flash base64 preparation is offloaded"
             );
 
-            assert!(prepare_deepseek_chunks(Vec::new())
-                .await
-                .expect("empty deepseek input")
-                .is_empty());
-            assert!(prepare_deepseek_chunks(vec![0x01])
-                .await
-                .expect("single-byte deepseek input")
-                .is_empty());
             let (empty_dur, empty_uri) = prepare_qwen_flash_data_uri(Vec::new())
                 .await
                 .expect("empty flash input");

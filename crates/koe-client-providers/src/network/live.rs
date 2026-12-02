@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use super::{asr, ProviderConfig, TranscriptSegment};
 const AUDIO_QUEUE_CAPACITY: usize = 256;
 const EVENT_QUEUE_CAPACITY: usize = 64;
 const MAX_CHUNK_BYTES: usize = 64 * 1024;
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
@@ -60,7 +62,7 @@ impl LiveTranscription {
             .map_err(|_| "无法创建实时转写线程".to_string())?;
         let (audio, input) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
         let (output, events) = mpsc::channel(EVENT_QUEUE_CAPACITY);
-        let (finishing, finish) = watch::channel(false);
+        let (finishing, mut finish) = watch::channel(false);
         let (cancel, mut cancellation) = watch::channel(false);
         let thread = std::thread::Builder::new().name("koe-live-asr".into()).spawn(move || {
             runtime.block_on(async {
@@ -69,11 +71,13 @@ impl LiveTranscription {
                     _ = cancellation.changed() => None,
                     result = tokio::time::timeout(
                         SESSION_TIMEOUT,
-                        stream(config, input, finish, output.clone()),
+                        stream(config, input, &mut finish, output.clone()),
                     ) => {
                         Some(result.unwrap_or_else(|_| Err("实时转写已达到四小时会话上限".into())))
                     }
                 };
+                // Keep the finish receiver open until the terminal event is enqueued.
+                // A failed finish request then cannot overtake the actual server failure.
                 if let Some(result) = result {
                     let terminal = result.map_or_else(LiveEvent::Failed, |()| LiveEvent::Finished);
                     if !*cancellation.borrow() {
@@ -126,8 +130,16 @@ impl LiveTranscription {
 
     /// Drains available sentences, then delivers the terminal result once.
     pub fn poll(&mut self) -> Vec<LiveEvent> {
+        self.poll_up_to(EVENT_QUEUE_CAPACITY)
+    }
+
+    /// Drains at most `limit` events in order, leaving later events in the bounded channel.
+    pub fn poll_up_to(&mut self, limit: usize) -> Vec<LiveEvent> {
         let mut result = Vec::new();
-        while let Ok(event) = self.events.try_recv() {
+        for _ in 0..limit.min(EVENT_QUEUE_CAPACITY) {
+            let Ok(event) = self.events.try_recv() else {
+                break;
+            };
             if matches!(event, LiveEvent::Finished | LiveEvent::Failed(_)) {
                 self.accepting.store(false, Ordering::Release);
             }
@@ -149,15 +161,17 @@ impl Drop for LiveTranscription {
 async fn stream(
     config: ProviderConfig,
     mut audio: mpsc::Receiver<Vec<u8>>,
-    mut finish: watch::Receiver<bool>,
+    finish: &mut watch::Receiver<bool>,
     output: mpsc::Sender<LiveEvent>,
 ) -> Result<(), String> {
-    let ready = tokio::time::timeout(CONNECT_TIMEOUT, asr::connect(&config))
+    let ready = tokio::time::timeout(CONNECT_TIMEOUT, asr::connect(&config, true))
         .await
         .map_err(|_| "实时转写连接或任务启动超时")??;
     let task_id = ready.task_id;
-    let (mut sink, mut source) = ready.socket.split();
+    let (sink, mut source) = ready.socket.split();
+    let sink = tokio::sync::Mutex::new(sink);
     let finished_sending = AtomicBool::new(false);
+    let finish_started = Cell::new(None::<tokio::time::Instant>);
     let upload = async {
         let mut closing = *finish.borrow_and_update();
         if closing {
@@ -171,65 +185,115 @@ async fn stream(
                     audio.close();
                     continue;
                 }
-                chunk = tokio::time::timeout(IDLE_TIMEOUT, audio.recv()) => {
-                    chunk.map_err(|_| "实时转写超过一分钟未收到音频")?
-                }
+                chunk = audio.recv() => chunk,
             };
             let Some(chunk) = chunk else {
                 break;
             };
             for bytes in chunk.chunks(3_200) {
-                tokio::time::timeout(
-                    IDLE_TIMEOUT,
-                    sink.send(Message::Binary(bytes.to_vec().into())),
-                )
+                tokio::time::timeout(IDLE_TIMEOUT, async {
+                    sink.lock()
+                        .await
+                        .send(Message::Binary(bytes.to_vec().into()))
+                        .await
+                })
                 .await
                 .map_err(|_| "实时音频发送超时")?
                 .map_err(|_| "实时音频发送中断，原始录音需要保留")?;
             }
         }
         finished_sending.store(true, Ordering::Release);
-        tokio::time::timeout(IDLE_TIMEOUT, sink.send(asr::finish_message(&task_id)))
-            .await
-            .map_err(|_| "实时转写收尾发送超时")?
-            .map_err(|_| "实时转写收尾发送失败")?;
+        tokio::time::timeout(IDLE_TIMEOUT, async {
+            sink.lock().await.send(asr::finish_message(&task_id)).await
+        })
+        .await
+        .map_err(|_| "实时转写收尾发送超时")?
+        .map_err(|_| "实时转写收尾发送失败")?;
+        finish_started.set(Some(tokio::time::Instant::now()));
         Ok::<_, String>(())
     };
     let receive = async {
+        let mut keepalive = tokio::time::interval_at(
+            tokio::time::Instant::now() + KEEPALIVE_INTERVAL,
+            KEEPALIVE_INTERVAL,
+        );
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let message = tokio::time::timeout(IDLE_TIMEOUT, source.next())
+            // Reserve before reading: once decoded, a Final is already guaranteed a slot.
+            // Local backpressure is not evidence that the server stopped responding.
+            let blocked_since = (output.capacity() == 0).then(tokio::time::Instant::now);
+            let permit = output
+                .reserve()
                 .await
-                .map_err(|_| "实时转写超过一分钟未收到服务端响应")?
-                .ok_or("实时转写连接提前断开")?
-                .map_err(|_| "实时转写读取中断或响应超过限制")?;
+                .map_err(|_| "实时转写结果接收者已关闭")?;
+            let now = tokio::time::Instant::now();
+            let finish_remaining = finish_started.get().map(|mut started| {
+                if let Some(blocked_since) = blocked_since {
+                    started += now.saturating_duration_since(blocked_since.max(started));
+                    finish_started.set(Some(started));
+                }
+                IDLE_TIMEOUT.saturating_sub(now.saturating_duration_since(started))
+            });
+            let read_timeout = finish_remaining.unwrap_or(IDLE_TIMEOUT);
+            if read_timeout.is_zero() {
+                return Err("实时转写超过一分钟未收到任务结束响应".into());
+            }
+            // Only an incoming frame refreshes the read deadline, not sending a probe.
+            let message = tokio::time::timeout(read_timeout, async {
+                loop {
+                    tokio::select! {
+                        biased;
+                        message = source.next() => break Ok::<_, String>(message),
+                        _ = keepalive.tick() => {
+                            sink.lock().await.send(Message::Ping(Vec::new().into())).await
+                                .map_err(|_| "实时转写保活发送失败")?;
+                        }
+                    }
+                }
+            })
+            .await
+            .map_err(|_| {
+                if finish_remaining.is_some() {
+                    "实时转写超过一分钟未收到任务结束响应"
+                } else {
+                    "实时转写超过一分钟未收到服务端响应"
+                }
+            })??
+            .ok_or("实时转写连接提前断开")?
+            .map_err(|error| asr::read_error(error, "实时转写读取中断"))?;
             match message {
                 Message::Text(text) => {
-                    let live_event = match asr::decode_event(&text, &task_id)? {
+                    match asr::decode_event(&text, &task_id)? {
                         asr::Event::Interim(Some((sequence, segment))) => {
-                            Some(LiveEvent::Interim { sequence, segment })
+                            drop(permit);
+                            // At most one draft can occupy the queue; finals never wait for draft spam.
+                            if output.capacity() == EVENT_QUEUE_CAPACITY {
+                                let _ = output.try_send(LiveEvent::Interim { sequence, segment });
+                            }
                         }
                         asr::Event::Final { sequence, segment } => {
-                            Some(LiveEvent::Final { sequence, segment })
+                            permit.send(LiveEvent::Final { sequence, segment });
                         }
-                        asr::Event::Interim(None) => None,
+                        asr::Event::Interim(None) => {}
                         asr::Event::Finished if finished_sending.load(Ordering::Acquire) => {
                             return Ok::<_, String>(())
                         }
                         _ => return Err("实时转写服务返回了不符合当前阶段的事件".into()),
-                    };
-                    if let Some(live_event) = live_event {
-                        tokio::time::timeout(IDLE_TIMEOUT, output.send(live_event))
-                            .await
-                            .map_err(|_| "实时转写结果超过一分钟未被接收")?
-                            .map_err(|_| "实时转写结果接收者已关闭")?;
                     }
                 }
-                Message::Ping(_) | Message::Pong(_) => {}
+                // Reading a Ping queued its Pong; flush even with no outbound audio.
+                Message::Ping(_) => {
+                    tokio::time::timeout(IDLE_TIMEOUT, async { sink.lock().await.flush().await })
+                        .await
+                        .map_err(|_| "实时转写保活发送超时")?
+                        .map_err(|_| "实时转写保活发送失败")?
+                }
+                Message::Pong(_) => {}
                 _ => return Err("实时转写连接提前断开或返回无效数据".into()),
             }
         }
     };
     tokio::try_join!(upload, receive)?;
-    let _ = sink.close().now_or_never();
+    let _ = sink.into_inner().close().now_or_never();
     Ok(())
 }

@@ -364,6 +364,85 @@ fn quit_salvages_zero_live_audio_without_starting_unrelated_catalog_work() {
     assert!(runtime.device.session.active_file_id.is_none());
 }
 
+fn stop_empty_live_before_catalog(runtime: &mut KoeRuntime, file_id: u32) -> String {
+    runtime.device.session.set_session_key(SESSION_KEY);
+    dispatch(runtime, json!({"type":"device_start"}));
+    runtime.ingest_ble_chunk(&file_head(file_id, 0), NOW);
+    let id = runtime.workspace().records().keys().next().unwrap().clone();
+    dispatch(runtime, json!({"type":"request_quit"}));
+    runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW);
+    id
+}
+
+fn reply_to_pending_catalog(runtime: &mut KoeRuntime, response: &[u8]) {
+    // Stop notifications may coalesce one follow-up catalog refresh.
+    for _ in 0..2 {
+        if runtime.device.session.is_catalog_loading() {
+            runtime.ingest_ble_chunk(response, NOW + 2);
+        }
+    }
+    assert!(!runtime.device.session.is_catalog_loading());
+}
+
+#[test]
+fn quiet_drain_before_catalog_reply_waits_for_salvage_and_preserves_record_identity() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let id = stop_empty_live_before_catalog(&mut runtime, 913);
+    runtime.poll_timers(2_000, NOW + 2);
+    assert!(runtime.device.session.active_file_id.is_none());
+    assert!(
+        runtime.captures.sessions.is_empty(),
+        "fixture must rely on catalog custody, not an ASR session"
+    );
+    assert_eq!(
+        quit_phase(&runtime),
+        "draining",
+        "the OS must not quit while the matching catalog is still pending"
+    );
+    assert!(runtime.quit_blocker_codes().contains(&"pending_captures"));
+    assert!(runtime.device.session.is_catalog_loading());
+
+    reply_to_pending_catalog(&mut runtime, &catalog(913));
+    assert_eq!(runtime.device.session.active_file_id, Some(913));
+    assert_eq!(quit_phase(&runtime), "draining");
+    runtime.ingest_ble_chunk(&file_head(913, 166), NOW + 2);
+    runtime.ingest_ble_chunk(&encrypted_audio(0), NOW + 2);
+    runtime.ingest_ble_chunk(&rx(0x1a, 0x0a, &913u32.to_le_bytes()), NOW + 2);
+    assert!(recording_assets::audio_path(&dir.0, &id).unwrap().exists());
+    assert_eq!(quit_phase(&runtime), "ready");
+}
+
+#[test]
+fn fresh_catalog_without_match_reaps_empty_record_despite_stale_matching_entry() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let id = stop_empty_live_before_catalog(&mut runtime, 913);
+    runtime.device.refresh();
+    assert!(runtime.device.session.is_catalog_loading());
+    runtime
+        .device
+        .session
+        .catalog
+        .push(koe_engine::models::OfflineFileEntry {
+            file_id: 913,
+            duration_ms: 40,
+            end_time: Some(NOW as u32 - 1),
+        });
+    runtime.poll_timers(2_000, NOW + 2);
+    assert!(runtime.device.session.is_catalog_loading());
+    assert!(runtime.workspace().record(&id).is_some());
+
+    reply_to_pending_catalog(&mut runtime, &rx(0x1b, 0x0e, &[0, 0]));
+    assert!(runtime.device.session.active_file_id.is_none());
+    assert!(
+        runtime.workspace().record(&id).is_none(),
+        "fresh catalog excludes the old placeholder"
+    );
+    assert!(!runtime.workspace().is_bean_file_purged(913));
+    assert_eq!(quit_phase(&runtime), "ready");
+}
+
 #[test]
 fn disconnected_offline_pull_blocks_quit_until_reconnected_and_saved() {
     let dir = Sandbox::new();

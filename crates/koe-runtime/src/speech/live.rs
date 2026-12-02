@@ -4,6 +4,8 @@ use koe_client_services::product_store::StoreError;
 use serde_json::json;
 use std::collections::BTreeSet;
 
+const MAX_PENDING_CLOUD_RESULTS: usize = 64;
+
 impl KoeRuntime {
     pub(crate) fn live_caption_json(&self) -> Value {
         let Some((id, s)) = self
@@ -37,6 +39,7 @@ impl KoeRuntime {
         json!({"recordId":id,"text":text.chars().rev().take(120).collect::<Vec<_>>().into_iter().rev().collect::<String>(),"status":status})
     }
     pub(crate) fn capture_saved(&mut self, id: &str) -> bool {
+        self.captures.clear_unsaved_bean_cleanup(id);
         if let Some(s) = self.captures.sessions.get_mut(id) {
             s.saved = true;
             true
@@ -99,7 +102,14 @@ impl KoeRuntime {
                 ..
             } = &mut s.backend
             {
-                s.results.extend(stream.poll());
+                let backed_up = !s.results.is_empty();
+                let available = MAX_PENDING_CLOUD_RESULTS.saturating_sub(s.results.len());
+                s.results.extend(
+                    stream
+                        .poll_up_to(available)
+                        .into_iter()
+                        .filter(|event| !backed_up || !matches!(event, LiveEvent::Interim { .. })),
+                );
             }
             while let Some(event) = s.results.front() {
                 let result = match event {

@@ -10,6 +10,7 @@ use crate::command::CaptureMode;
 use crate::speech::CaptureOrigin;
 use crate::*;
 use koe_client_providers::ProviderLane;
+use koe_engine::commands::DeviceCommands;
 use koe_engine::frame::DecodedPacket;
 use koe_engine::session::{CaptureEvent, FinalizedRecording};
 use koe_engine::slice_marks::SliceMark;
@@ -276,11 +277,19 @@ pub(crate) struct Captures {
     pub(crate) active: BTreeMap<u32, String>,
     pub(crate) sessions: BTreeMap<String, crate::speech::SpeechSession>,
     pub(crate) targets: VecDeque<(u32, String)>,
+    // Unsaved Bean records whose speech or possible catalog recovery is still draining.
+    unsaved_cleanup: BTreeMap<String, u32>,
     pub(super) all_day_vad: Option<AllDayVadSegmenter>,
     pub(super) bean_frames: VecDeque<DecodedPacket>,
     bean_backpressured: bool,
     // The prefix of capture events whose wire boundaries were sealed without storage.
     bean_sealed_events: usize,
+}
+
+impl Captures {
+    pub(crate) fn clear_unsaved_bean_cleanup(&mut self, id: &str) {
+        self.unsaved_cleanup.remove(id);
+    }
 }
 
 const BEAN_HARD_CAP_SLICES: u32 = (all_day::SEGMENT_MS / SliceMark::SLICE_DURATION_MS) as u32;
@@ -440,42 +449,20 @@ impl KoeRuntime {
                         if let Some(id) = id {
                             self.captures.targets.push_back((file_id, id));
                         }
-                    } else {
-                        let salvageable_from_catalog = id.as_ref().is_some_and(|rid| {
-                            self.device.is_connected()
-                                && self
-                                    .workspace()
-                                    .record(rid)
-                                    .is_some_and(|r| r.all_day.is_none())
-                                && self.device.session.catalog.iter().any(|e| {
-                                    e.file_id == file_id
-                                        && e.has_duration()
-                                        && e.end_time != Some(0)
-                                })
-                        });
-                        if !salvageable_from_catalog {
-                            if let Some(id) = id {
-                                if !self.captures.sessions.contains_key(&id)
-                                    && !has_recording_asset(&self.root, &id).unwrap_or(true)
-                                    && self.workspace().record(&id).is_some_and(|r| {
-                                        r.aggregate.duration_ms == 0
-                                            && r.aggregate.spine.is_empty()
-                                    })
-                                {
-                                    let now_ms = now.max(1).saturating_mul(1000);
-                                    self.commit(|w| {
-                                        let was_purged = w.is_bean_file_purged(file_id);
-                                        w.trash_record(&id, now_ms)?;
-                                        let _ = w.purge_record(&id)?;
-                                        if !was_purged {
-                                            w.clear_purged_bean_file_id(file_id);
-                                        }
-                                        Ok(())
-                                    })?;
-                                    self.detach_records_from_session(&BTreeSet::from([id]));
-                                }
-                            }
+                    } else if let Some(id) = id {
+                        // The quiet-drain timer can queue a catalog query without entering the
+                        // catalog load phase. Adopt it for this unresolved recording, not twice on wire.
+                        if self.can_salvage_bean(&id)
+                            && !self.device.session.is_catalog_loading()
+                            && !self.catalog_can_salvage_bean(file_id)
+                            && self
+                                .device
+                                .outbound
+                                .contains(&DeviceCommands::list_files_with_end_time(0))
+                        {
+                            self.device.session.request_full_catalog();
                         }
+                        self.captures.unsaved_cleanup.insert(id, file_id);
                     }
                 }
             }
@@ -495,6 +482,73 @@ impl KoeRuntime {
                 .checkpoint_realtime_prefix(BEAN_HARD_CAP_SLICES, now)
                 .ok_or("录音豆封段失败")?;
             self.stage_bean_checkpoint(file_id, id, recording);
+        }
+        self.clean_unsaved_bean_records(now)
+    }
+
+    fn can_salvage_bean(&self, id: &str) -> bool {
+        self.device.is_connected()
+            && self
+                .workspace()
+                .record(id)
+                .is_some_and(|r| r.is_live() && r.all_day.is_none())
+    }
+
+    fn catalog_can_salvage_bean(&self, file_id: u32) -> bool {
+        self.device.session.catalog.iter().any(|entry| {
+            entry.file_id == file_id && entry.has_duration() && entry.end_time != Some(0)
+        })
+    }
+
+    pub(crate) fn has_pending_bean_salvage(&self) -> bool {
+        self.captures
+            .unsaved_cleanup
+            .keys()
+            .any(|id| self.can_salvage_bean(id))
+    }
+
+    fn clean_unsaved_bean_records(&mut self, now: u64) -> Result<(), String> {
+        for (id, file_id) in self.captures.unsaved_cleanup.clone() {
+            if self.device.session.is_file_in_flight(file_id)
+                || self
+                    .device
+                    .finalized
+                    .iter()
+                    .any(|recording| recording.entry.id == file_id)
+                || (self.can_salvage_bean(&id)
+                    && (self.device.session.is_catalog_loading()
+                        || self.catalog_can_salvage_bean(file_id)))
+            {
+                // Do not use a stale catalog during refresh. Actual disk custody clears the marker.
+                continue;
+            }
+            if let Some(session) = self.captures.sessions.get_mut(&id) {
+                if !session.saved {
+                    session.saved = true;
+                    self.poll_captures();
+                }
+            }
+            if self.captures.sessions.contains_key(&id) {
+                continue;
+            }
+            if !has_recording_asset(&self.root, &id).unwrap_or(true)
+                && self.workspace().record(&id).is_some_and(|r| {
+                    r.is_live() && r.aggregate.duration_ms == 0 && r.aggregate.spine.is_empty()
+                })
+            {
+                let now_ms = now.max(1).saturating_mul(1000);
+                self.commit(|w| {
+                    let was_purged = w.is_bean_file_purged(file_id);
+                    w.trash_record(&id, now_ms)?;
+                    let _ = w.purge_record(&id)?;
+                    if !was_purged {
+                        w.clear_purged_bean_file_id(file_id);
+                    }
+                    Ok(())
+                })?;
+                self.detach_records_from_session(&BTreeSet::from([id.clone()]));
+            }
+            self.captures.unsaved_cleanup.remove(&id);
         }
         Ok(())
     }

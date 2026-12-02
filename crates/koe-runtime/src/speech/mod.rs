@@ -14,6 +14,8 @@ use std::collections::VecDeque;
 
 const WINDOW_SAMPLES: usize = 16_000 * 15;
 const MAX_PENDING_WINDOWS: usize = 4;
+const LOCAL_SESSION_TIMEOUT_MS: u64 = 15_000;
+const LOCAL_PCM_BACKLOG_FULL: &str = "本机识别队列已满，音频已保留，可稍后补转写";
 
 /// Read-only view of an active on-device speech transcription session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,8 +190,8 @@ impl SpeechSession {
 
     pub(in crate::speech) fn clear_local_pcm(&mut self) {
         match &mut self.backend {
-            SpeechBackend::AppleLocal { pcm, .. }
-            | SpeechBackend::DownloadedLocal { pcm, .. } => pcm.clear(),
+            SpeechBackend::AppleLocal { pcm, .. } => pcm.clear(),
+            SpeechBackend::DownloadedLocal { pcm, .. } => *pcm = Vec::new(),
             SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
         }
     }
@@ -605,7 +607,22 @@ impl KoeRuntime {
         }
         changed
     }
-    pub(crate) fn feed_speech(&mut self, id: &str, pcm16: &[u8], source: Option<CaptureOrigin>) -> Result<(), String> {
+    fn queued_downloaded_samples(&self) -> usize {
+        self.captures
+            .sessions
+            .values()
+            .filter_map(|session| match &session.backend {
+                SpeechBackend::DownloadedLocal { pcm, .. } => Some(pcm.len()),
+                _ => None,
+            })
+            .sum()
+    }
+    pub(crate) fn feed_speech(
+        &mut self,
+        id: &str,
+        pcm16: &[u8],
+        source: Option<CaptureOrigin>,
+    ) -> Result<(), String> {
         if let Err(error) = self.ensure_speech_session(id, source) {
             self.notice = Some(error);
             return Ok(());
@@ -617,6 +634,7 @@ impl KoeRuntime {
             .captured_pcm_bytes
             .saturating_add(pcm16.len() as u64);
         if session.phase == SpeechPhase::Accepting {
+            let downloaded = session.is_downloaded();
             match &mut session.backend {
                 SpeechBackend::CloudLive { stream, .. } => {
                     if let Some(active) = stream.as_mut() {
@@ -638,13 +656,28 @@ impl KoeRuntime {
                         .iter()
                         .any(|e| matches!(e, LiveEvent::Failed(_)))
                     {
-                        for bytes in pcm16.chunks(2) {
-                            if bytes.len() == 2 {
-                                pcm.push(i16::from_le_bytes([bytes[0], bytes[1]]));
+                        if downloaded
+                            && self
+                                .queued_downloaded_samples()
+                                .saturating_add(pcm.len())
+                                .saturating_add(pcm16.len() / 2)
+                                > MAX_PENDING_WINDOWS * WINDOW_SAMPLES
+                        {
+                            session
+                                .results
+                                .push_back(LiveEvent::Failed(LOCAL_PCM_BACKLOG_FULL.into()));
+                        } else {
+                            pcm.extend(
+                                pcm16
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .copied()
+                                    .map(i16::from_le_bytes),
+                            );
+                            if let Err(error) = self.flush_speech_window(&mut session, false) {
+                                session.results.push_back(LiveEvent::Failed(error));
                             }
-                        }
-                        if let Err(error) = self.flush_speech_window(&mut session, false) {
-                            session.results.push_back(LiveEvent::Failed(error));
                         }
                     }
                 }
@@ -663,7 +696,7 @@ impl KoeRuntime {
                 consumed_samples,
             } => {
                 if pcm.len() > WINDOW_SAMPLES * MAX_PENDING_WINDOWS {
-                    return Err("本机识别队列已满，音频已保留，可稍后补转写".into());
+                    return Err(LOCAL_PCM_BACKLOG_FULL.into());
                 }
                 if active_operation.is_none() && self.speech.apple_owner.is_some() {
                     return Ok(());
@@ -718,10 +751,14 @@ impl KoeRuntime {
                     let occupied = (other_tracked_ops + operations.len())
                         .max(self.downloaded_worker_outstanding());
                     if occupied >= MAX_PENDING_WINDOWS {
-                        return Err("本机识别队列已满，音频已保留，可稍后补转写".into());
+                        break;
                     }
                     let n = pcm.len().min(WINDOW_SAMPLES);
-                    let window: Vec<_> = pcm.drain(..n).collect();
+                    let window = if n == pcm.len() {
+                        std::mem::take(pcm)
+                    } else {
+                        pcm.drain(..n).collect()
+                    };
                     let op = self.next_job;
                     self.next_job += 1;
                     self.speech
@@ -742,11 +779,102 @@ impl KoeRuntime {
                     );
                     *consumed_samples += n as u64;
                 }
+                // A short tail must not retain a full window allocation across rollovers.
+                if pcm.capacity() > pcm.len().saturating_mul(2) {
+                    pcm.shrink_to_fit();
+                }
             }
             SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
         }
         Ok(())
     }
+    pub(crate) fn reap_stopped_downloaded_worker(&mut self) -> bool {
+        let worker_missing = self.speech.worker.is_none();
+        #[cfg(feature = "offline-speech")]
+        let worker_missing = worker_missing
+            || self
+                .speech
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_alive());
+        // A live CPU worker only reports completion, not per-window progress.
+        if !worker_missing {
+            return false;
+        }
+        let preparing = self.speech.preparation.is_some();
+        if self.speech.worker.is_none()
+            && !preparing
+            && !self
+                .captures
+                .sessions
+                .values()
+                .any(|s| s.is_downloaded() && !s.is_terminal())
+        {
+            return false;
+        }
+
+        let error = "本机识别工作线程已停止，请重新打开 Koe，音频已保留";
+        let mut changed = self.speech.worker.take().is_some() || preparing;
+        self.speech.worker_error = Some(error.into());
+        self.speech.loaded_model_id = None;
+        self.speech.preparation = None;
+        for model in self
+            .speech
+            .models
+            .values_mut()
+            .filter(|m| matches!(m.state.as_str(), "ready" | "preparing"))
+        {
+            model.state = "failed".into();
+            model.message = Some(error.into());
+        }
+        for s in self
+            .captures
+            .sessions
+            .values_mut()
+            .filter(|s| s.is_downloaded() && !s.is_terminal())
+        {
+            if let Some(ops) = s.local_operations_mut() {
+                ops.clear();
+            }
+            s.clear_local_pcm();
+            if !s
+                .results
+                .iter()
+                .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+            {
+                s.results.push_back(LiveEvent::Failed(error.into()));
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn drive_downloaded_speech(&mut self) -> bool {
+        let mut changed = false;
+        while self.active_downloaded_operation_count() < MAX_PENDING_WINDOWS {
+            let id = self.captures.sessions.iter()
+                .filter(|(_, s)| {
+                    !s.is_terminal()
+                        && matches!(&s.backend, SpeechBackend::DownloadedLocal { pcm, .. }
+                            if pcm.len() >= WINDOW_SAMPLES || (s.phase == SpeechPhase::Draining && !pcm.is_empty()))
+                        && !s.results.iter().any(|e| matches!(e, LiveEvent::Failed(_)))
+                })
+                .min_by_key(|(_, s)| s.key.attempt)
+                .map(|(id, _)| id.clone());
+            let Some((id, mut s)) = id.and_then(|id| self.captures.sessions.remove_entry(&id))
+            else {
+                break;
+            };
+            let finish = s.phase == SpeechPhase::Draining;
+            if let Err(error) = self.flush_speech_window(&mut s, finish) {
+                s.results.push_back(LiveEvent::Failed(error));
+            }
+            self.captures.sessions.insert(id, s);
+            changed = true;
+        }
+        changed
+    }
+
     pub(crate) fn finish_speech(&mut self, id: &str) {
         if let Some(mut s) = self.captures.sessions.remove(id) {
             if !s.phase.is_terminal() {
@@ -754,17 +882,34 @@ impl KoeRuntime {
                     s.phase = SpeechPhase::DeferredReady;
                 } else {
                     s.phase = SpeechPhase::Draining;
-                    let result = match &s.backend {
+                    match &mut s.backend {
                         SpeechBackend::CloudLive {
                             stream: Some(stream),
                             ..
-                        } => stream.finish(),
-                        _ => self.flush_speech_window(&mut s, true),
-                    };
-                    if let Err(error) = result {
-                        s.results.push_back(LiveEvent::Failed(error));
+                        } => {
+                            s.results.extend(stream.poll());
+                            if let Err(error) = stream.finish() {
+                                s.results.extend(stream.poll());
+                                if !s.results.iter().any(|event| {
+                                    matches!(event, LiveEvent::Finished | LiveEvent::Failed(_))
+                                }) {
+                                    s.results.push_back(LiveEvent::Failed(error));
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Err(error) = self.flush_speech_window(&mut s, true) {
+                                s.results.push_back(LiveEvent::Failed(error));
+                            }
+                        }
                     }
-                    if !s.has_inflight_work() && s.results.is_empty() && !s.phase.is_terminal() {
+                    if !s.has_inflight_work()
+                        && !s.phase.is_terminal()
+                        && !s
+                            .results
+                            .iter()
+                            .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+                    {
                         s.results.push_back(LiveEvent::Finished);
                     }
                 }

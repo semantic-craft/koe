@@ -83,6 +83,7 @@ impl Events {
 enum Task {
     Prepare(String),
     Transcribe(u64, Vec<i16>),
+    Stop,
 }
 
 struct Command {
@@ -95,6 +96,7 @@ struct Command {
 /// The thread owns the model and session. Dropping the worker requests cancellation
 /// and detaches the thread, so native model loading never blocks the caller's drop.
 pub struct OfflineSpeechWorker {
+    thread: thread::JoinHandle<()>,
     commands: mpsc::SyncSender<Command>,
     control: Arc<Control>,
     events: Arc<Mutex<Events>>,
@@ -120,7 +122,7 @@ impl OfflineSpeechWorker {
         let events = Arc::new(Mutex::new(Events::default()));
         let worker_control = Arc::clone(&control);
         let worker_events = Arc::clone(&events);
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("koe-offline-speech".into())
             .spawn(move || {
                 let mut loaded: Option<Session> = None;
@@ -129,6 +131,7 @@ impl OfflineSpeechWorker {
                         break;
                     }
                     let event = match command.task {
+                        Task::Stop => break,
                         Task::Prepare(model_id) => handle_prepare(
                             &mut loaded,
                             &worker_control,
@@ -171,6 +174,7 @@ impl OfflineSpeechWorker {
             })
             .map_err(|error| format!("start offline speech worker: {error}"))?;
         Ok(Self {
+            thread,
             commands,
             control,
             events,
@@ -192,6 +196,9 @@ impl OfflineSpeechWorker {
     }
 
     fn submit(&self, task: Task) -> Result<(), String> {
+        if self.control.stopped.load(Ordering::Acquire) {
+            return Err("offline speech worker stopped".into());
+        }
         let mut events = lock_unpoisoned(&self.events);
         if events.outstanding >= MAX_OUTSTANDING {
             return Err(
@@ -212,6 +219,12 @@ impl OfflineSpeechWorker {
         Ok(())
     }
 
+    /// Reports whether the worker thread has not exited.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        !self.thread.is_finished()
+    }
+
     /// Returns the number of operations currently occupying worker queue slots.
     #[must_use]
     pub fn outstanding(&self) -> usize {
@@ -222,6 +235,18 @@ impl OfflineSpeechWorker {
     /// The loaded model remains available for subsequently submitted audio.
     pub fn cancel(&self) {
         self.control.cancel();
+    }
+
+    /// Requests shutdown without joining the worker.
+    pub fn request_stop(&self) {
+        if !self.control.stopped.swap(true, Ordering::AcqRel) {
+            self.cancel();
+            // Wake an idle receiver. If the queue is full, its next command wakes it.
+            let _ = self.commands.try_send(Command {
+                epoch: *self.control.epoch.borrow(),
+                task: Task::Stop,
+            });
+        }
     }
 
     /// Takes current progress and terminal events and releases their queue slots.
@@ -240,8 +265,7 @@ impl OfflineSpeechWorker {
 
 impl Drop for OfflineSpeechWorker {
     fn drop(&mut self) {
-        self.control.stopped.store(true, Ordering::Release);
-        self.cancel();
+        self.request_stop();
     }
 }
 

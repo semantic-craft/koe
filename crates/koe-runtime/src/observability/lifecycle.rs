@@ -47,6 +47,7 @@ impl KoeRuntime {
             || !self.device.finalized.is_empty()
             || !self.device.captures.is_empty()
             || !self.captures.sessions.is_empty()
+            || self.has_pending_bean_salvage()
             || !self.pending.is_empty()
             || !self.completed.is_empty()
             || (self.is_quitting() && session.transfer.phase == TransferPhaseTag::Failed);
@@ -137,6 +138,7 @@ impl KoeRuntime {
         if !self.device.finalized.is_empty()
             || !self.device.captures.is_empty()
             || !self.captures.sessions.is_empty()
+            || self.has_pending_bean_salvage()
         {
             blockers.push("pending_captures");
         }

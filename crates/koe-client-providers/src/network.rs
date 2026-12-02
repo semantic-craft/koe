@@ -29,7 +29,8 @@ pub const PROVIDER_CONTROL_CHANNEL_CAPACITY: usize = 32;
 /// Maximum buffered completion events retained by [`ProviderPool`] awaiting [`ProviderPool::poll`].
 pub const PROVIDER_EVENT_CHANNEL_CAPACITY: usize = 32;
 
-const MAX_PCM_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PCM_BYTES: usize = 256 * 1024 * 1024;
+const MAX_WS_PCM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -439,8 +440,15 @@ fn validate(request: &ProviderRequest) -> Result<(), String> {
     }
     let (secure, local, require_model) = match &request.task {
         ProviderTask::TranscribePcm16 { pcm16 } => {
-            if pcm16.is_empty() || pcm16.len() % 2 != 0 || pcm16.len() > MAX_PCM_BYTES {
-                return Err("音频必须为非空 16 位 PCM，且不能超过 64 MiB".into());
+            let max_pcm_bytes = match request.config.asr_mode {
+                AsrTransportMode::DashScopeWebSocket => MAX_WS_PCM_BYTES,
+                _ => MAX_PCM_BYTES,
+            };
+            if pcm16.is_empty() || pcm16.len() % 2 != 0 || pcm16.len() > max_pcm_bytes {
+                return Err(format!(
+                    "音频必须为非空 16 位 PCM，且不能超过 {} MiB",
+                    max_pcm_bytes / (1024 * 1024)
+                ));
             }
             match request.config.asr_mode {
                 AsrTransportMode::DashScopeWebSocket => ("wss", "ws", true),

@@ -1081,6 +1081,25 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
     (head, raw[header_end..header_end + content_length].to_vec())
 }
 
+fn read_streamed_http_head(reader: &mut impl std::io::BufRead) -> (String, usize) {
+    let mut head = String::new();
+    loop {
+        assert!(reader.read_line(&mut head).unwrap() > 0);
+        if head.ends_with("\r\n\r\n") {
+            break;
+        }
+    }
+    let length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().unwrap())
+        })
+        .unwrap();
+    (head, length)
+}
+
 #[test]
 fn deepseek_asr_auto_splits_over_120s_at_silence_and_stitches_segments() {
     use std::io::Write;
@@ -1150,7 +1169,8 @@ fn deepseek_asr_auto_splits_over_120s_at_silence_and_stitches_segments() {
 
 #[test]
 fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
-    use std::io::Write;
+    use std::io::{BufRead, BufReader, Read, Write};
+    const OSS_PCM_BYTES: usize = 60 * 1024 * 1024;
     let flash_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let flash_url = format!(
         "http://{}/api/v1/services/aigc/multimodal-generation/generation",
@@ -1242,10 +1262,60 @@ fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
         .unwrap();
 
         let (mut s2, _) = ft_listener.accept().unwrap();
-        let (h2, b2) = read_http_request(&mut s2);
+        let mut upload = BufReader::new(&mut s2);
+        let (h2, body_len) = read_streamed_http_head(&mut upload);
         assert!(h2.starts_with("POST /oss-upload"));
-        assert!(b2.windows(4).any(|w| w == b"RIFF"));
-        write!(s2, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        let boundary = h2
+            .lines()
+            .find_map(|line| line.split_once("boundary="))
+            .unwrap()
+            .1;
+        let mut prefix = String::new();
+        loop {
+            assert!(upload.read_line(&mut prefix).unwrap() > 0);
+            if prefix.ends_with("Content-Type: audio/wav\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(prefix.contains("name=\"file\"; filename=\"koe-"));
+        let mut wav = [0; 44];
+        upload.read_exact(&mut wav).unwrap();
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize,
+            OSS_PCM_BYTES + 36
+        );
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(
+            u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize,
+            OSS_PCM_BYTES
+        );
+        let mut pcm = [0; 8192];
+        for _ in 0..OSS_PCM_BYTES / pcm.len() {
+            upload.read_exact(&mut pcm).unwrap();
+            assert!(pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|sample| *sample == [0xA5, 0x5A]));
+        }
+        let expected_tail = format!("\r\n--{boundary}--\r\n");
+        let mut tail = vec![0; expected_tail.len()];
+        upload.read_exact(&mut tail).unwrap();
+        assert_eq!(tail, expected_tail.as_bytes());
+        assert_eq!(
+            body_len,
+            prefix.len() + wav.len() + OSS_PCM_BYTES + tail.len()
+        );
+        write!(
+            s2,
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
 
         let (mut s3, _) = ft_listener.accept().unwrap();
         let (h3, b3) = read_http_request(&mut s3);
@@ -1254,7 +1324,13 @@ fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
         let req3: serde_json::Value = serde_json::from_slice(&b3).unwrap();
         assert!(req3["input"]["file_url"].as_str().unwrap().starts_with("oss://dashscope-instant/test/"));
         assert_eq!(req3["parameters"]["diarization_enabled"], true);
-        let sub = serde_json::json!({"output": {"task_id": "task-ft-1", "task_status": "PENDING"}}).to_string();
+        assert!(
+            req3["parameters"].get("enable_words").is_none(),
+            "unused word timings grow the bounded response"
+        );
+
+        let sub = serde_json::json!({"output": {"task_id": "task-ft-1", "task_status": "PENDING"}})
+            .to_string();
         write!(
             s3,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1319,7 +1395,7 @@ fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
             )
             .with_asr_mode(koe_client_providers::AsrTransportMode::DashScopeFiletransHttp),
             task: ProviderTask::TranscribePcm16 {
-                pcm16: vec![0u8; 32_000],
+                pcm16: [0xA5, 0x5A].repeat(OSS_PCM_BYTES / 2),
             },
             timeout: Duration::from_secs(10),
         },
@@ -1602,4 +1678,300 @@ fn remote_http_url_validator_blocks_loopback_aliases_and_non_global_ips() {
         );
         srv.join().unwrap();
     }
+}
+
+type BatchSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+fn batch_ws_fixture<F, Fut>(serve: F) -> (String, std::thread::JoinHandle<()>)
+where
+    F: FnOnce(BatchSocket, String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    let run: Value =
+                        serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap())
+                            .unwrap();
+                    let id = run["header"]["task_id"].as_str().unwrap().to_owned();
+                    ws.send(Message::Text(
+                        json!({"header":{"event":"task-started","task_id":id}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    // Upload is done; control frames can no longer piggyback on outbound audio.
+                    while let Message::Binary(_) = ws.next().await.unwrap().unwrap() {}
+                    serve(ws, id).await;
+                })
+                .await
+                .unwrap();
+            });
+    });
+    (endpoint, server)
+}
+
+fn batch_sentence(
+    id: &str,
+    seq: u64,
+    final_result: bool,
+    text: &str,
+) -> tokio_tungstenite::tungstenite::Message {
+    tokio_tungstenite::tungstenite::Message::Text(
+        serde_json::json!({
+            "header":{"event":"result-generated","task_id":id},
+            "payload":{"output":{"sentence":{"sentence_id":seq,"sentence_end":final_result,
+                "begin_time":seq*100,"end_time":seq*100+80,"text":text}}}
+        })
+        .to_string()
+        .into(),
+    )
+}
+
+#[test]
+fn batch_ws_discards_interim_bytes_and_replaced_finals_and_flushes_ping_after_upload() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (endpoint, server) = batch_ws_fixture(|mut ws, id| async move {
+        ws.send(Message::Ping(vec![9, 7, 3].into())).await.unwrap();
+        assert_eq!(
+            ws.next().await.unwrap().unwrap(),
+            Message::Pong(vec![9, 7, 3].into())
+        );
+        let interim = batch_sentence(&id, 1, false, &"x".repeat(2048));
+        for _ in 0..2400 {
+            if ws.send(interim.clone()).await.is_err() {
+                return;
+            }
+        }
+        let corrected = batch_sentence(&id, 1, true, &"y".repeat(64 * 1024));
+        for _ in 0..70 {
+            if ws.send(corrected.clone()).await.is_err() {
+                return;
+            }
+        }
+        let _ = ws
+            .send(batch_sentence(&id, 1, true, "retained final"))
+            .await;
+        let _ = ws
+            .send(Message::Text(
+                serde_json::json!({
+                    "header":{"event":"task-finished","task_id":id}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+    });
+    let mut pool = ProviderPool::new().unwrap();
+    pool.submit(ProviderLane::Audio, asr_request(endpoint))
+        .unwrap();
+    let result = wait_result(&mut pool).result;
+    server.join().unwrap();
+    let ProviderOutput::Transcript { segments } = result.unwrap() else {
+        panic!("expected transcript");
+    };
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].text, "retained final");
+}
+
+#[test]
+fn batch_ws_rejects_a_frame_over_four_mib() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (endpoint, server) = batch_ws_fixture(|mut ws, _| async move {
+        let _ = ws
+            .send(Message::Binary(vec![0; 4 * 1024 * 1024 + 1].into()))
+            .await;
+    });
+    let mut pool = ProviderPool::new().unwrap();
+    pool.submit(ProviderLane::Audio, asr_request(endpoint))
+        .unwrap();
+    let error = wait_result(&mut pool).result.unwrap_err();
+    server.join().unwrap();
+    assert!(error.contains("4 MiB"), "{error}");
+}
+
+#[test]
+fn batch_ws_rejects_retained_finals_over_four_mib() {
+    use futures_util::SinkExt;
+
+    let (endpoint, server) = batch_ws_fixture(|mut ws, id| async move {
+        let text = "z".repeat(64 * 1024);
+        for seq in 0..65 {
+            if ws
+                .send(batch_sentence(&id, seq, true, &text))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let mut pool = ProviderPool::new().unwrap();
+    pool.submit(ProviderLane::Audio, asr_request(endpoint))
+        .unwrap();
+    let error = wait_result(&mut pool).result.unwrap_err();
+    server.join().unwrap();
+    assert!(error.contains("4 MiB"), "{error}");
+}
+
+#[test]
+fn chunked_and_filetrans_batch_admit_more_than_64_mib_of_pcm() {
+    use koe_client_providers::AsrTransportMode;
+
+    // Hold an unused loopback port; dropping the pool must cancel any local pending work.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/asr", listener.local_addr().unwrap());
+    for mode in [
+        AsrTransportMode::DeepSeekHttp,
+        AsrTransportMode::DashScopeFiletransHttp,
+    ] {
+        let mut pool = ProviderPool::new().unwrap();
+        let mut request = asr_request(endpoint.clone());
+        request.config = request.config.with_asr_mode(mode);
+        request.task = ProviderTask::TranscribePcm16 {
+            pcm16: vec![0; 64 * 1024 * 1024 + 2],
+        };
+        pool.submit(ProviderLane::Audio, request).unwrap();
+    }
+}
+
+#[test]
+fn deepseek_long_upload_stops_at_first_failed_chunk_without_retry() {
+    use koe_client_providers::AsrTransportMode;
+    use std::io::{BufReader, Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/asr", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&mut tcp);
+        let (_, length) = read_streamed_http_head(&mut reader);
+        let length = length as u64;
+        // Inspect the first complete multipart chunk, without a second copy of the input in the server.
+        assert!((2_500_000..3_600_000).contains(&length));
+        let mut header = [0u8; 512];
+        reader.read_exact(&mut header).unwrap();
+        assert!(header.windows(4).any(|w| w == b"RIFF"));
+        assert_eq!(
+            std::io::copy(&mut reader.take(length - 512), &mut std::io::sink()).unwrap(),
+            length - 512
+        );
+        write!(
+            tcp,
+            "HTTP/1.1 503 Down\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        listener
+    });
+    let mut pool = ProviderPool::new().unwrap();
+    let mut request = asr_request(endpoint);
+    request.config = request.config.with_asr_mode(AsrTransportMode::DeepSeekHttp);
+    request.task = ProviderTask::TranscribePcm16 {
+        pcm16: vec![42; 60 * 1024 * 1024],
+    };
+    request.timeout = Duration::from_secs(4);
+    pool.submit(ProviderLane::Audio, request).unwrap();
+    let error = wait_result(&mut pool).result.unwrap_err();
+    assert!(error.contains("HTTP 503"), "{error}");
+    let listener = server.join().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn batch_ws_caps_total_wire_bytes_even_for_discarded_interims() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (endpoint, server) = batch_ws_fixture(|mut ws, id| async move {
+        let draft = batch_sentence(&id, 1, false, &"x".repeat(64 * 1024));
+        for _ in 0..530 {
+            if ws.send(draft.clone()).await.is_err() {
+                return;
+            }
+        }
+        let _ = ws
+            .send(batch_sentence(&id, 1, true, "tiny retained final"))
+            .await;
+        let _ = ws
+            .send(Message::Text(
+                serde_json::json!({
+                    "header":{"event":"task-finished","task_id":id}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+    });
+    let mut request = asr_request(endpoint);
+    request.timeout = Duration::from_secs(5);
+    let mut pool = ProviderPool::new().unwrap();
+    pool.submit(ProviderLane::Audio, request).unwrap();
+    let result = wait_result(&mut pool).result;
+    server.join().unwrap();
+    assert!(
+        matches!(result, Err(ref error) if error.contains("累计接收字节")),
+        "oversized interim flood was not rejected: {result:?}"
+    );
+}
+
+#[test]
+fn deepseek_caps_total_transcript_text_across_chunks() {
+    use koe_client_providers::AsrTransportMode;
+    use std::io::{BufReader, Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/asr", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let body = serde_json::json!({"text": "x".repeat(2 * 1024 * 1024 + 1)}).to_string();
+        for _ in 0..2 {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut tcp);
+            let (_, len) = read_streamed_http_head(&mut reader);
+            assert_eq!(
+                std::io::copy(&mut reader.take(len as u64), &mut std::io::sink()).unwrap(),
+                len as u64
+            );
+            write!(tcp, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        }
+    });
+    let mut request = asr_request(endpoint);
+    request.config = request.config.with_asr_mode(AsrTransportMode::DeepSeekHttp);
+    request.task = ProviderTask::TranscribePcm16 {
+        pcm16: vec![1; 140 * 32_000],
+    };
+    request.timeout = Duration::from_secs(5);
+    let mut pool = ProviderPool::new().unwrap();
+    pool.submit(ProviderLane::Audio, request).unwrap();
+    let result = wait_result(&mut pool).result;
+    server.join().unwrap();
+    let outcome = result.map(|_| "transcript unexpectedly exceeded the cumulative limit");
+    assert!(
+        matches!(outcome, Err(ref error) if error.contains("4 MiB")),
+        "{outcome:?}"
+    );
 }
