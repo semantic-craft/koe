@@ -1,6 +1,7 @@
 use crate::capture::{ActiveCaptureSession, AllDayActiveSource, AllDayRun};
 use crate::speech::CaptureOrigin;
 use crate::*;
+use koe_engine::{AllDayVadSegmenter, VadSegmenterConfig};
 
 pub(crate) const SEGMENT_MS: u64 = 5 * 60 * 1000;
 
@@ -39,7 +40,25 @@ impl KoeRuntime {
             }
             _ => return Err(format!("请选择 {}或录音豆", self.platform.mic_label())),
         }
+        self.captures.all_day_vad = None;
         Ok(())
+    }
+
+    pub(super) fn all_day_vad(
+        &mut self,
+        sample_rate: u32,
+    ) -> Result<&mut AllDayVadSegmenter, String> {
+        let vad = &mut self.captures.all_day_vad;
+        match vad {
+            Some(segmenter) => Ok(segmenter),
+            None => {
+                let config = VadSegmenterConfig {
+                    hard_max_ms: SEGMENT_MS,
+                    ..VadSegmenterConfig::default()
+                };
+                Ok(vad.insert(AllDayVadSegmenter::new(sample_rate, config)?))
+            }
+        }
     }
 
     pub(crate) fn stop_all_day(&mut self) -> Result<(), String> {
@@ -121,6 +140,7 @@ impl KoeRuntime {
                     _ => false,
                 };
                 if done {
+                    self.captures.all_day_vad = None;
                     self.active_capture = ActiveCaptureSession::Idle;
                 }
                 done

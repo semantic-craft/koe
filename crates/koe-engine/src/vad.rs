@@ -1,0 +1,504 @@
+//! Streaming voice activity detection and rollover for all-day mono PCM capture.
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+/// Timing thresholds for all-day capture, in milliseconds.
+#[derive(Clone, Copy, Debug)]
+pub struct VadSegmenterConfig {
+    /// Earliest point at which a quiet valley can end the segment.
+    pub soft_min_ms: u64,
+    /// Unconditional maximum duration of a segment.
+    pub hard_max_ms: u64,
+    /// Recorded quiet time required after confirmed speech.
+    pub min_silence_ms: u64,
+    /// Analysis frame duration.
+    pub frame_ms: u64,
+    /// Consecutive voice-like input required to confirm speech.
+    pub speech_onset_ms: u64,
+    /// Quiet time before leaving the voice retention state.
+    pub hangover_ms: u64,
+}
+
+impl Default for VadSegmenterConfig {
+    fn default() -> Self {
+        Self {
+            soft_min_ms: 120_000,
+            hard_max_ms: 300_000,
+            min_silence_ms: 2_000,
+            frame_ms: 20,
+            speech_onset_ms: 160,
+            hangover_ms: 400,
+        }
+    }
+}
+
+/// Current state of the voice detector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VadPhase {
+    /// No confirmed speech is active.
+    Silence,
+    /// Voice activity passed onset confirmation.
+    Speech,
+    /// Recent speech may resume during this quiet transition.
+    Hangover,
+}
+
+/// Rollover requested by the current segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentDecision {
+    /// Keep recording the current segment.
+    Continue,
+    /// The soft window is open and a post-speech quiet valley was reached.
+    RotateOnSilence,
+    /// The segment reached its maximum duration.
+    RotateOnHardCap,
+}
+
+const NOISE_MIN: f64 = 0.001;
+const NOISE_MAX: f64 = 0.05;
+
+/// Stateful mono PCM16 analyzer with no I/O or external dependencies.
+#[derive(Clone)]
+pub struct AllDayVadSegmenter {
+    config: VadSegmenterConfig,
+    sample_rate: u64,
+    frame_ticks: u64,
+    hard_cap_samples: u64,
+    soft_min_samples: u64,
+    segment_samples: u64,
+    high_pass_pole: f64,
+    previous_input: Option<f64>,
+    high_pass: f64,
+    frame_clock: u64,
+    frame_samples: u64,
+    energy: f64,
+    crossings: u64,
+    sign: i8,
+    noise_floor: f64,
+    phase: VadPhase,
+    onset_ms: u64,
+    seen_speech: bool,
+    trailing_silence_ms: u64,
+}
+
+impl AllDayVadSegmenter {
+    /// Creates an analyzer for a native sample rate from 8 through 96 kHz.
+    /// Invalid rates, zero thresholds and an inverted rollover window are rejected.
+    pub fn new(sample_rate: u32, config: VadSegmenterConfig) -> Result<Self, &'static str> {
+        if !(8000..=96000).contains(&sample_rate) {
+            return Err("VAD sample rate must be between 8 and 96 kHz");
+        }
+        if config.soft_min_ms == 0
+            || config.soft_min_ms > config.hard_max_ms
+            || config.frame_ms == 0
+            || config.frame_ms > config.hard_max_ms
+            || config.min_silence_ms == 0
+            || config.speech_onset_ms == 0
+            || config.hangover_ms == 0
+        {
+            return Err("invalid VAD timing");
+        }
+        let sample_rate = u64::from(sample_rate);
+        let hard_cap_samples = config
+            .hard_max_ms
+            .checked_mul(sample_rate)
+            .ok_or("VAD timing exceeds sample counter")?
+            .div_ceil(1000);
+        Ok(Self {
+            config,
+            sample_rate,
+            frame_ticks: config.frame_ms * sample_rate,
+            hard_cap_samples,
+            soft_min_samples: (config.soft_min_ms * sample_rate).div_ceil(1000),
+            segment_samples: 0,
+            high_pass_pole: 0.995_f64.powf(16_000.0 / sample_rate as f64),
+            previous_input: None,
+            high_pass: 0.0,
+            frame_clock: 0,
+            frame_samples: 0,
+            energy: 0.0,
+            crossings: 0,
+            sign: 0,
+            noise_floor: NOISE_MIN,
+            phase: VadPhase::Silence,
+            onset_ms: 0,
+            seen_speech: false,
+            trailing_silence_ms: 0,
+        })
+    }
+
+    /// Analyzes all samples, then decides using the caller's segment duration.
+    /// Incomplete analysis frames are retained across calls.
+    pub fn feed_pcm16(&mut self, samples: &[i16], segment_duration_ms: u64) -> SegmentDecision {
+        self.analyze(samples);
+        self.decision(
+            segment_duration_ms >= self.config.soft_min_ms,
+            segment_duration_ms >= self.config.hard_max_ms,
+        )
+    }
+
+    /// Analyzes the prefix through the first rollover boundary, or the entire input.
+    ///
+    /// Use this when a producer callback can straddle a segment boundary. After
+    /// successfully sealing the prefix, reset the segment and feed the remainder.
+    /// The sample clock counts audio supplied since construction or the last reset.
+    pub fn feed_until_rotation(&mut self, samples: &[i16]) -> (usize, SegmentDecision) {
+        let mut consumed = 0;
+        loop {
+            let decision = self.decision(
+                self.segment_samples >= self.soft_min_samples,
+                self.segment_samples >= self.hard_cap_samples,
+            );
+            if decision != SegmentDecision::Continue || consumed == samples.len() {
+                return (consumed, decision);
+            }
+            let mut count = (self.frame_ticks - self.frame_clock)
+                .div_ceil(1000)
+                .min(self.hard_cap_samples.saturating_sub(self.segment_samples));
+            if self.segment_samples < self.soft_min_samples {
+                count = count.min(self.soft_min_samples - self.segment_samples);
+            }
+            let end = consumed + count.min((samples.len() - consumed) as u64) as usize;
+            self.analyze(&samples[consumed..end]);
+            consumed = end;
+        }
+    }
+
+    fn decision(&self, soft_window_open: bool, at_hard_cap: bool) -> SegmentDecision {
+        if at_hard_cap {
+            SegmentDecision::RotateOnHardCap
+        } else if soft_window_open
+            && self.seen_speech
+            && self.phase == VadPhase::Silence
+            && self.trailing_silence_ms >= self.config.min_silence_ms
+        {
+            SegmentDecision::RotateOnSilence
+        } else {
+            SegmentDecision::Continue
+        }
+    }
+
+    fn analyze(&mut self, samples: &[i16]) {
+        self.segment_samples = self.segment_samples.saturating_add(samples.len() as u64);
+        for &sample in samples {
+            let input = f64::from(sample) / 32768.0;
+            let delta = input - self.previous_input.unwrap_or(input);
+            self.previous_input = Some(input);
+            let filtered = delta + self.high_pass_pole * self.high_pass;
+            self.high_pass = if filtered.abs() < 1e-12 {
+                0.0
+            } else {
+                filtered
+            };
+            let sign = i8::from(self.high_pass > 0.0) - i8::from(self.high_pass < 0.0);
+            if sign != 0 {
+                self.crossings += u64::from(self.sign != 0 && sign != self.sign);
+                self.sign = sign;
+            }
+            self.energy += self.high_pass * self.high_pass;
+            self.frame_samples += 1;
+            self.frame_clock += 1000;
+            if self.frame_clock >= self.frame_ticks {
+                let rms = (self.energy / self.frame_samples as f64).sqrt();
+                let crossings_hz =
+                    self.crossings as f64 * self.sample_rate as f64 / self.frame_samples as f64;
+                self.observe_frame(rms, crossings_hz);
+                // Carry fractional samples so rates such as 11.025 kHz stay on the frame clock.
+                self.frame_clock -= self.frame_ticks;
+                self.clear_frame();
+            }
+        }
+    }
+
+    fn observe_frame(&mut self, rms: f64, crossings_hz: f64) {
+        let (ratio, minimum) = match self.phase {
+            VadPhase::Silence => (1.8, 0.004),
+            VadPhase::Speech | VadPhase::Hangover => (1.3, 0.003),
+        };
+        let voice_like = (80.0..=3400.0).contains(&crossings_hz)
+            && rms >= (ratio * self.noise_floor).max(minimum);
+        if voice_like {
+            self.trailing_silence_ms = 0;
+            self.onset_ms = self.onset_ms.saturating_add(self.config.frame_ms);
+            if self.phase != VadPhase::Silence || self.onset_ms >= self.config.speech_onset_ms {
+                self.phase = VadPhase::Speech;
+                self.seen_speech = true;
+            }
+        } else {
+            self.onset_ms = 0;
+            self.trailing_silence_ms = self
+                .trailing_silence_ms
+                .saturating_add(self.config.frame_ms);
+            self.phase = match self.phase {
+                VadPhase::Speech | VadPhase::Hangover
+                    if self.trailing_silence_ms < self.config.hangover_ms =>
+                {
+                    VadPhase::Hangover
+                }
+                _ => VadPhase::Silence,
+            };
+            if self.phase == VadPhase::Silence {
+                let target = rms.clamp(NOISE_MIN, NOISE_MAX);
+                let weight = if target < self.noise_floor {
+                    0.15
+                } else {
+                    0.02
+                };
+                self.noise_floor += weight * (target - self.noise_floor);
+            }
+        }
+    }
+
+    /// Clears segment evidence after successful rollover while preserving the noise floor
+    /// and the high-pass history of the continuous input.
+    pub fn reset_segment(&mut self) {
+        self.clear_short_term_state();
+        self.segment_samples = 0;
+        self.seen_speech = false;
+        self.phase = VadPhase::Silence;
+    }
+
+    /// Discards partial frames and short-term timing across a capture discontinuity.
+    /// Confirmed speech and the learned noise floor survive the gap.
+    pub fn on_pause_resume(&mut self) {
+        self.clear_short_term_state();
+        self.previous_input = None;
+        self.high_pass = 0.0;
+    }
+
+    fn clear_short_term_state(&mut self) {
+        self.frame_clock = 0;
+        self.clear_frame();
+        self.onset_ms = 0;
+        self.trailing_silence_ms = 0;
+    }
+
+    fn clear_frame(&mut self) {
+        self.frame_samples = 0;
+        self.energy = 0.0;
+        self.crossings = 0;
+        self.sign = 0;
+    }
+
+    /// Returns the number of PCM samples analyzed in the current segment.
+    pub fn segment_samples(&self) -> u64 {
+        self.segment_samples
+    }
+
+    /// Returns the current detector phase.
+    pub fn phase(&self) -> VadPhase {
+        self.phase
+    }
+
+    /// Returns whether confirmed speech was observed in the current segment.
+    pub fn seen_speech(&self) -> bool {
+        self.seen_speech
+    }
+
+    /// Returns the duration of the current run of non-voice frames.
+    pub fn trailing_silence_ms(&self) -> u64 {
+        self.trailing_silence_ms
+    }
+
+    /// Returns the learned background RMS, normalized to full-scale PCM16.
+    pub fn noise_floor(&self) -> f64 {
+        self.noise_floor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::TAU;
+
+    const RATE: u32 = 16_000;
+    const CONFIG: VadSegmenterConfig = VadSegmenterConfig {
+        soft_min_ms: 400,
+        hard_max_ms: 1000,
+        min_silence_ms: 120,
+        frame_ms: 20,
+        speech_onset_ms: 160,
+        hangover_ms: 80,
+    };
+
+    fn segmenter(rate: u32) -> AllDayVadSegmenter {
+        AllDayVadSegmenter::new(rate, CONFIG).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    fn tone(rate: u32, ms: u32, peak: f64) -> Vec<i16> {
+        (0..rate * ms / 1000)
+            .map(|i| (peak * (TAU * 400.0 * f64::from(i) / f64::from(rate)).sin()) as i16)
+            .collect()
+    }
+
+    fn noise(len: usize, peak: f64) -> Vec<i16> {
+        let mut state = 123u32;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                ((f64::from(state >> 16) / 32768.0 - 1.0) * peak) as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn validates_supported_rates_and_inverted_or_nonadvancing_windows() {
+        for rate in [0, 7999, 96_001] {
+            assert!(AllDayVadSegmenter::new(rate, CONFIG).is_err());
+        }
+        for config in [
+            VadSegmenterConfig {
+                frame_ms: 0,
+                ..CONFIG
+            },
+            VadSegmenterConfig {
+                soft_min_ms: 0,
+                ..CONFIG
+            },
+            VadSegmenterConfig {
+                hard_max_ms: 100,
+                ..CONFIG
+            },
+            VadSegmenterConfig {
+                hard_max_ms: u64::MAX,
+                ..CONFIG
+            },
+        ] {
+            assert!(AllDayVadSegmenter::new(RATE, config).is_err());
+        }
+        for rate in [8000, 11_025, 44_100, 96_000] {
+            assert!(AllDayVadSegmenter::new(rate, CONFIG).is_ok());
+        }
+    }
+
+    #[test]
+    fn onset_hangover_and_soft_window_are_independent_gates() {
+        let mut vad = segmenter(RATE);
+        assert_eq!(
+            vad.feed_pcm16(&tone(RATE, 140, 5000.0), 140),
+            SegmentDecision::Continue
+        );
+        assert!(!vad.seen_speech());
+        vad.feed_pcm16(&[0; 320], 160);
+        assert!(!vad.seen_speech());
+        vad.feed_pcm16(&tone(RATE, 160, 5000.0), 320);
+        assert_eq!(vad.phase(), VadPhase::Speech);
+        assert!(vad.seen_speech());
+
+        vad.feed_pcm16(&[0; 960], 380);
+        assert_eq!(vad.phase(), VadPhase::Hangover);
+        vad.feed_pcm16(&[0; 320], 400);
+        assert_eq!(vad.phase(), VadPhase::Silence);
+        assert_eq!(vad.trailing_silence_ms(), 80);
+        assert_eq!(vad.feed_pcm16(&[0; 320], 420), SegmentDecision::Continue);
+        assert_eq!(
+            vad.feed_pcm16(&[0; 320], 440),
+            SegmentDecision::RotateOnSilence
+        );
+
+        let mut early = segmenter(RATE);
+        early.feed_pcm16(&tone(RATE, 160, 5500.0), 160);
+        assert_eq!(early.feed_pcm16(&[0; 1920], 280), SegmentDecision::Continue);
+        assert_eq!(early.feed_pcm16(&[], 400), SegmentDecision::RotateOnSilence);
+        assert_eq!(
+            early.feed_pcm16(&[], 1000),
+            SegmentDecision::RotateOnHardCap
+        );
+    }
+
+    #[test]
+    fn dc_steps_and_white_noise_never_arm_a_valley() {
+        for rate in [8000, RATE, 48_000, 96_000] {
+            let mut vad = segmenter(rate);
+            let half = rate as usize / 2;
+            vad.feed_pcm16(&vec![i16::MAX; half], 500);
+            assert_eq!(
+                vad.feed_pcm16(&vec![-1200; half], 999),
+                SegmentDecision::Continue
+            );
+            assert_eq!(
+                vad.feed_pcm16(&noise(half, 5500.0), 999),
+                SegmentDecision::Continue
+            );
+            assert!(!vad.seen_speech(), "{rate}");
+            assert_eq!(vad.feed_pcm16(&[], 1000), SegmentDecision::RotateOnHardCap);
+        }
+    }
+
+    #[test]
+    fn learns_background_freezes_during_speech_and_keeps_the_floor_at_rollover() {
+        let mut vad = segmenter(RATE);
+        let background = noise(32_000, 1800.0);
+        vad.feed_pcm16(&background, 0);
+        assert!(!vad.seen_speech());
+        let floor = vad.noise_floor();
+        assert!((0.025..0.04).contains(&floor), "{floor}");
+        let voice: Vec<_> = tone(RATE, 300, 6000.0)
+            .into_iter()
+            .zip(&background)
+            .map(|(v, n)| v + n)
+            .collect();
+        assert_eq!(vad.feed_pcm16(&voice, 300), SegmentDecision::Continue);
+        assert_eq!(vad.phase(), VadPhase::Speech);
+        assert_eq!(vad.noise_floor(), floor);
+        assert_eq!(
+            vad.feed_pcm16(&background[..3200], 500),
+            SegmentDecision::RotateOnSilence
+        );
+        let learned = vad.noise_floor();
+        vad.reset_segment();
+        assert!(!vad.seen_speech());
+        assert_eq!(vad.trailing_silence_ms(), 0);
+        assert_eq!(vad.noise_floor(), learned);
+        assert_eq!(vad.feed_pcm16(&[0; 3200], 500), SegmentDecision::Continue);
+        assert!(vad.noise_floor() < learned / 3.0);
+    }
+
+    #[test]
+    fn pause_drops_a_partial_onset_and_quiet_streak_but_keeps_confirmed_speech() {
+        let mut vad = segmenter(RATE);
+        vad.feed_pcm16(&tone(RATE, 159, 5000.0), 159);
+        vad.on_pause_resume();
+        vad.feed_pcm16(&tone(RATE, 21, 5000.0), 180);
+        assert!(!vad.seen_speech());
+
+        vad.feed_pcm16(&tone(RATE, 200, 5000.0), 380);
+        vad.feed_pcm16(&[0; 960], 440);
+        let floor = vad.noise_floor();
+        vad.on_pause_resume();
+        assert!(vad.seen_speech());
+        assert_eq!(vad.noise_floor(), floor);
+        assert_eq!(vad.feed_pcm16(&[0; 960], 500), SegmentDecision::Continue);
+        assert_eq!(
+            vad.feed_pcm16(&[0; 960], 560),
+            SegmentDecision::RotateOnSilence
+        );
+    }
+
+    #[test]
+    fn first_cut_is_sample_exact_across_chunk_sizes_and_fractional_frame_rates() {
+        for rate in [8000, 11_025, RATE, 48_000, 96_000] {
+            let mut corpus = tone(rate, 400, 5500.0);
+            corpus.resize(rate as usize, 0);
+            for chunk_size in [1, 320, 1024, 8000, 8192] {
+                let mut vad = segmenter(rate);
+                let mut cut = None;
+                let mut cursor = 0;
+                for input in corpus.chunks(chunk_size) {
+                    let (used, decision) = vad.feed_until_rotation(input);
+                    cursor += used;
+                    if decision != SegmentDecision::Continue {
+                        cut = Some((cursor, decision));
+                        break;
+                    }
+                }
+                let expected = (rate as usize * 520).div_ceil(1000);
+                assert_eq!(
+                    cut,
+                    Some((expected, SegmentDecision::RotateOnSilence)),
+                    "{rate} Hz, chunk {chunk_size}"
+                );
+            }
+        }
+    }
+}
