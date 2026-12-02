@@ -215,16 +215,31 @@ fn opus_packet() -> [u8; OPUS_FRAME_BYTES] {
 }
 
 fn audio(sub: u8, sequence: u32, mark: bool, encrypted: bool) -> Vec<u8> {
-    let mut payload = sequence.to_le_bytes().to_vec();
-    payload.push(u8::from(mark));
-    let mut opus = opus_packet();
-    if encrypted {
-        AesCtrStreamDecrypt::new(&FILE_KEY, &FILE_NONCE)
-            .unwrap()
-            .decrypt_contiguous_in_place(&mut opus, sequence);
+    let opus = opus_packet();
+    let cipher = encrypted.then(|| AesCtrStreamDecrypt::new(&FILE_KEY, &FILE_NONCE).unwrap());
+    audio_frame(sub, sequence, [opus.as_slice()], cipher.as_ref(), mark)
+}
+
+fn audio_frame<'a>(
+    sub: u8,
+    start: u32,
+    packets: impl IntoIterator<Item = &'a [u8]>,
+    cipher: Option<&AesCtrStreamDecrypt>,
+    mark: bool,
+) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for (offset, packet) in packets.into_iter().enumerate() {
+        let sequence = start + offset as u32;
+        payload.extend_from_slice(&sequence.to_le_bytes());
+        payload.push(u8::from(mark));
+        let mut opus = [0; OPUS_FRAME_BYTES];
+        opus[..packet.len()].copy_from_slice(packet);
+        if let Some(cipher) = cipher {
+            cipher.decrypt_contiguous_in_place(&mut opus, sequence);
+        }
+        payload.extend_from_slice(&opus);
+        payload.push(0);
     }
-    payload.extend_from_slice(&opus);
-    payload.push(0);
     build_rx_frame(0x1a, sub, &payload)
 }
 
@@ -308,7 +323,8 @@ fn offline_progress_is_throttled_and_replays_with_original_notification_boundari
             "published {delta} times for {COUNT} offline slices"
         );
         assert_eq!(second, first);
-        assert_eq!(positive_poll, second + 1);
+        // A positive timer tick with no protocol change must also stay quiet.
+        assert_eq!(positive_poll, second);
     }
 }
 
@@ -694,5 +710,426 @@ fn snapshot_json_benchmark() {
         "snapshot_json iterations=50 median_ms={:.3} p95_ms={:.3}",
         (samples[24] + samples[25]) / 2.0,
         samples[47]
+    );
+}
+
+#[test]
+fn host_timer_cadence_preserves_compact_realtime_replay() {
+    const FILE: u32 = 910;
+    let live = TempWorkspace::new("timer-cadence");
+    let mut rt = runtime(&live);
+    let key = connect_deterministic_bean(&mut rt, "timer-cadence", NOW);
+    send(&mut rt, json!({"type":"device_start"}));
+    rt.drain_outbound_ble_frames();
+    rt.ingest_ble_chunk(
+        &build_file_head_rx(&key, FILE, 0, &FILE_KEY, &FILE_NONCE),
+        NOW,
+    );
+    for tick in 0..1100 {
+        let now = NOW + u64::from(tick / 4);
+        for sequence in tick * 12..(tick + 1) * 12 {
+            rt.ingest_ble_chunk(&audio(0x12, sequence, false, true), now);
+        }
+        rt.poll_timers(250, now);
+    }
+    let now = NOW + 275;
+    rt.ingest_ble_chunk(&build_rx_frame(0x1a, 0x0a, &FILE.to_le_bytes()), now);
+    assert_eq!(rt.workspace().records().len(), 1);
+    let bundle = rt.export_diagnostics_bundle(now);
+    let replay = TempWorkspace::new("timer-cadence-replay");
+    let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+    println!("host cadence entries={} dropped={} live_generation={} replay_generation={} replay_records={}",
+        bundle.flight_recorder.entries.len(), bundle.flight_recorder.dropped_count,
+        rt.generation(), report.final_generation, report.snapshot_summary.record_count);
+    assert_eq!(bundle.flight_recorder.dropped_count, 0);
+    assert!(report.warnings.is_empty());
+    assert_eq!(report.final_generation, rt.generation());
+    assert_eq!(report.snapshot_summary.record_count, 1);
+}
+
+#[test]
+fn all_day_bean_silence_checkpoint_replays_in_single_and_coalesced_notifications() {
+    const FILE: u32 = 911;
+    let mut reports = Vec::new();
+    for coalesced in [false, true] {
+        let live = TempWorkspace::new("vad-live");
+        let mut rt = runtime(&live);
+        let key = connect_deterministic_bean(&mut rt, "vad-live", NOW);
+        send(&mut rt, json!({"type":"start_all_day","source":"bean"}));
+        rt.ingest_ble_chunk(&build_rx_frame(0x1a, 6, &FILE.to_le_bytes()), NOW);
+        rt.ingest_ble_chunk(
+            &build_file_head_rx(&key, FILE, u32::MAX, &FILE_KEY, &FILE_NONCE),
+            NOW,
+        );
+        let cipher = AesCtrStreamDecrypt::new(&FILE_KEY, &FILE_NONCE).unwrap();
+        let voice = REAL_OPUS_20MS_440HZ_PACKET.as_slice();
+        let silence = [0xf8, 0xff, 0xfe];
+        let frame = |start, count, packet| {
+            audio_frame(
+                8,
+                start,
+                std::iter::repeat_n(packet, count),
+                Some(&cipher),
+                false,
+            )
+        };
+        for sequence in (0..6500).step_by(50) {
+            rt.ingest_ble_chunk(&frame(sequence, 50, voice), NOW);
+        }
+        if coalesced {
+            // The cut falls inside the first frame. Replay must retain the second
+            // frame in the same host notification and rebase its samples.
+            let tail = [frame(6500, 125, &silence), frame(6625, 35, &silence)].concat();
+            rt.ingest_ble_chunk(&tail, NOW);
+        } else {
+            for sequence in 6500..6660 {
+                rt.ingest_ble_chunk(&frame(sequence, 1, &silence), NOW);
+            }
+        }
+        send(&mut rt, json!({"type":"stop_all_day"}));
+        finish_offline(&mut rt, FILE);
+        assert_eq!(rt.workspace().records().len(), 2);
+        let durations = |rt: &KoeRuntime| {
+            rt.workspace()
+                .records()
+                .values()
+                .map(|record| {
+                    (
+                        record.all_day.as_ref().unwrap().ordinal,
+                        record.aggregate.duration_ms,
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let bundle = rt.export_diagnostics_bundle(NOW);
+        assert_eq!(bundle.flight_recorder.dropped_count, 0);
+        let replay = TempWorkspace::new("vad-replay");
+        let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+        println!(
+            "VAD coalesced={coalesced} recorded={} replay={} records={}/{}",
+            rt.generation(),
+            report.final_generation,
+            rt.workspace().records().len(),
+            report.snapshot_summary.record_count
+        );
+        let replayed = runtime(&replay);
+        reports.push((
+            coalesced,
+            rt.generation(),
+            report,
+            durations(&rt),
+            durations(&replayed),
+            bundle,
+        ));
+    }
+    for (coalesced, generation, report, expected, actual, bundle) in reports {
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        assert_eq!(report.final_generation, generation);
+        assert_eq!(report.snapshot_summary.record_count, 2);
+        assert_eq!(actual, expected);
+        let value = serde_json::to_value(&bundle).unwrap();
+        assert_valid_redacted_checkpoint(&value);
+        let mut malformed = value.clone();
+        first_checkpoint(&mut malformed)["prefix_slices"] = json!(1);
+        let invalid = serde_json::from_value(malformed).unwrap();
+        let rejected = TempWorkspace::new("vad-preflight-rejected");
+        assert!(KoeRuntime::replay_bundle(&rejected.0, &invalid)
+            .unwrap_err()
+            .contains("封段边界"));
+        assert_eq!(fs::read_dir(&rejected.0).unwrap().count(), 0);
+        if coalesced {
+            // A valid segment length cannot cut back into a preceding audio frame.
+            let mut wrong_frame = value;
+            first_checkpoint(&mut wrong_frame)["prefix_slices"] = json!(6000);
+            let invalid = serde_json::from_value(wrong_frame).unwrap();
+            let rejected = TempWorkspace::new("vad-frame-rejected");
+            assert!(KoeRuntime::replay_bundle(&rejected.0, &invalid)
+                .unwrap_err()
+                .contains("通知边界不一致"));
+        }
+    }
+}
+
+fn first_checkpoint(bundle: &mut Value) -> &mut Value {
+    &mut bundle["flightRecorder"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .map(|entry| &mut entry["input"])
+        .find(|input| input["all_day_checkpoints"].is_array())
+        .unwrap()["all_day_checkpoints"][0]
+}
+
+fn assert_valid_redacted_checkpoint(bundle: &Value) {
+    let mut checkpoint_count = 0;
+    for entry in bundle["flightRecorder"]["entries"].as_array().unwrap() {
+        let input = &entry["input"];
+        assert_ne!(input["kind"], "ingest_ble_chunk");
+        if let Some(checkpoints) = input["all_day_checkpoints"].as_array() {
+            checkpoint_count += checkpoints.len();
+            for cut in checkpoints {
+                assert_eq!(cut.as_object().unwrap().len(), 3);
+                assert_eq!(cut["file_id"], 911);
+                assert!(
+                    cut["wire_end"].as_u64().unwrap() >= cut["prefix_slices"].as_u64().unwrap()
+                );
+            }
+        }
+        for frame in input["frames"].as_array().into_iter().flatten() {
+            if frame["payload"]["type"] == "audio" {
+                assert!(frame["payload"]["data"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|slice| {
+                        let pair = slice.as_array().unwrap();
+                        pair.len() == 2 && pair[0].is_u64() && pair[1] == 0
+                    }));
+            }
+        }
+    }
+    assert_eq!(checkpoint_count, 1, "one public segment boundary");
+}
+
+#[test]
+fn legacy_v1_bundle_preserves_per_notification_generation() {
+    let live = TempWorkspace::new("legacy-generation");
+    let mut rt = runtime(&live);
+    connect_deterministic_bean(&mut rt, "legacy-generation", NOW);
+    catalog(&mut rt, [(901, NOW as u32)].into_iter());
+    rt.ingest_ble_chunk(&plain_head(901, 3_000 * WIRE_BYTES), NOW);
+    assert_eq!(rt.generation(), 8);
+    for sequence in 0..2 {
+        rt.ingest_ble_chunk(&audio(8, sequence, false, false), NOW);
+    }
+    let mut v1 = serde_json::to_value(rt.export_diagnostics_bundle(NOW)).unwrap();
+    assert_eq!(v1["bundleVersion"], 1);
+    v1.as_object_mut().unwrap().remove("bleGenerationPolicy");
+    // The legacy per-notification policy charged both audio notifications,
+    // and compaction retained their original [1] layout and final generation.
+    v1["doctor"]["generation"] = json!(10);
+    let run = v1["flightRecorder"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    assert_eq!(run["input"]["kind"], "ble_audio_run");
+    assert_eq!(run["input"]["count"], 2);
+    run["generationAfter"] = json!(10);
+    let old = serde_json::from_str(&v1.to_string()).unwrap();
+    let replay = TempWorkspace::new("legacy-replay");
+    let report = KoeRuntime::replay_bundle(&replay.0, &old).unwrap();
+    assert_eq!(report.final_generation, 10);
+    assert!(report.warnings.is_empty());
+}
+
+#[test]
+fn cloud_interim_publishes_on_a_same_bucket_ble_notification() {
+    use std::{io::ErrorKind, net::TcpListener, sync::mpsc, thread, time::Duration};
+    use tokio_tungstenite::tungstenite::{accept, Message};
+    const TEXT: &str = "interim from websocket";
+    const WAIT: Duration = Duration::from_secs(5);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let (ready, delivered) = mpsc::channel();
+    let (finished, stop) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let deadline = Instant::now() + WAIT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(2))
+                }
+                Err(error) => panic!("fixture accept failed: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.set_write_timeout(Some(WAIT)).unwrap();
+        let mut ws = accept(stream).unwrap();
+        let run: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        let task_id = run["header"]["task_id"].as_str().unwrap();
+        let msg = |v: Value| Message::Text(v.to_string().into());
+        ws.send(msg(
+            json!({"header":{"event":"task-started","task_id":task_id},"payload":{}}),
+        ))
+        .unwrap();
+        assert!(matches!(ws.read().unwrap(), Message::Binary(_)));
+        ws.send(msg(
+            json!({"header":{"event":"result-generated","task_id":task_id},
+            "payload":{"output":{"sentence":{"sentence_id":1,"sentence_end":false,
+                "begin_time":0,"end_time":20,"text":TEXT}}}}),
+        ))
+        .unwrap();
+        ws.send(Message::Ping(vec![42].into())).unwrap();
+        // The receive loop queues Interim before reading the Ping and flushing this Pong.
+        assert_eq!(ws.read().unwrap(), Message::Pong(vec![42].into()));
+        ready.send(()).unwrap();
+        let _ = stop.recv_timeout(WAIT);
+    });
+    let live = TempWorkspace::new("cloud-interim");
+    let mut rt = runtime(&live);
+    let key = connect_deterministic_bean(&mut rt, "cloud-interim", NOW);
+    send(&mut rt, json!({"type":"configure_speech","engine":"cloud"}));
+    send(
+        &mut rt,
+        json!({"type":"set_meeting_audio_policy","policy":"cloud_allowed"}),
+    );
+    send(
+        &mut rt,
+        json!({"type":"configure_provider","apiKey":"fixture","model":"fixture","asrEndpoint":endpoint}),
+    );
+    send(&mut rt, json!({"type":"device_start"}));
+    rt.ingest_ble_chunk(
+        &build_file_head_rx(&key, 912, 0, &FILE_KEY, &FILE_NONCE),
+        NOW,
+    );
+    rt.ingest_ble_chunk(&audio(0x12, 0, false, true), NOW);
+    delivered.recv_timeout(WAIT).unwrap();
+    let before = rt.generation();
+    let revision = rt.workspace().revision();
+    rt.ingest_ble_chunk(&audio(0x12, 1, false, true), NOW);
+    let state = snapshot(&rt);
+    finished.send(()).unwrap();
+    server.join().unwrap();
+    assert_eq!(state["liveCaption"]["text"], TEXT);
+    assert_eq!(rt.workspace().revision(), revision);
+    assert_eq!(rt.generation(), before + 1);
+}
+
+#[test]
+fn offline_size_underreport_reaches_one_hundred_percent_only_once() {
+    let live = TempWorkspace::new("underreported");
+    let mut rt = runtime(&live);
+    rt.ingest_ble_chunk(&plain_head(913, WIRE_BYTES), NOW);
+    let before = rt.generation();
+    rt.ingest_ble_chunk(&audio(8, 0, false, false), NOW);
+    assert_eq!(rt.generation(), before + 1);
+    assert_eq!(snapshot(&rt)["device"]["progress"], 1.0);
+    for sequence in 1..200 {
+        rt.ingest_ble_chunk(&audio(8, sequence, false, false), NOW);
+    }
+    assert_eq!(snapshot(&rt)["device"]["liveBytes"], 200 * WIRE_BYTES);
+    assert_eq!(
+        rt.generation(),
+        before + 1,
+        "only the first arrival publishes 100%"
+    );
+    let before_done = rt.generation();
+    finish_offline(&mut rt, 913);
+    assert_eq!(rt.generation(), before_done + 1);
+}
+
+#[test]
+fn playback_day_rollover_does_not_republish_sub_bucket_progress() {
+    let live = TempWorkspace::new("playback-rollover");
+    let mut rt = runtime(&live);
+    let before_midnight = NOW - 1;
+    rt.ingest_ble_chunk(&plain_head(914, 3_000 * WIRE_BYTES), before_midnight);
+    rt.ingest_ble_chunk(&audio(8, 0, false, false), before_midnight);
+    let first = rt.generation();
+    rt.ingest_ble_chunk(&audio(8, 1, false, false), before_midnight);
+    assert_eq!(rt.generation(), first);
+    let receipt = rt.report_playback_progress("", 0, 0, false, before_midnight, NOW);
+    assert!(receipt.needs_full_snapshot);
+    assert_eq!(receipt.generation, first + 1);
+    rt.poll_timers(1, NOW);
+    assert_eq!(rt.generation(), receipt.generation);
+}
+
+#[test]
+fn snapshot_preserves_item_multiplicity_independent_minutes_and_trashed_bean_custody() {
+    let dir = TempWorkspace::new("schema-edges");
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    store
+        .transact(|w| {
+            w.insert_record("note".into(), "Note".into(), RecordOrigin::Note, 0, NOW, 0)?;
+            w.set_record_mode("note", RecordMode::QuickNote)?;
+            let first = w.append_transcript("note", "first reference", 0, 20, "fixture")?;
+            let second = w.append_transcript("note", "second reference", 20, 40, "fixture")?;
+            w.propose_item(
+                ItemKind::Task,
+                "one item with two references",
+                vec![
+                    SourceRef {
+                        record_id: "note".into(),
+                        segment_id: first,
+                    },
+                    SourceRef {
+                        record_id: "note".into(),
+                        segment_id: second,
+                    },
+                ],
+            )?;
+            for (id, overview) in [
+                ("detail-meeting", "detail overview"),
+                ("selected-meeting", "meeting overview"),
+            ] {
+                w.insert_record(id.into(), id.into(), RecordOrigin::Note, 0, NOW, 80)?;
+                w.set_record_mode(id, RecordMode::Meeting)?;
+                w.append_transcript(id, overview, 0, 80, "fixture")?;
+                let key = w.begin_analysis(id, AnalysisStage::Summarizing)?;
+                let minutes = parse_meeting_minutes_json(
+                    &json!({"schemaVersion":2,"title":id,"overview":overview,
+                    "topics":[{"text":"Review","summary":overview,"sources":["S1"]}],
+                    "decisions":[],"actions":[],"questions":[],"terms":[],"reviewItems":[]})
+                    .to_string(),
+                    &w.record(id).unwrap().aggregate.spine,
+                )
+                .unwrap();
+                w.complete_summary(&key, minutes)?;
+            }
+            w.insert_record(
+                "trashed-bean".into(),
+                "Trashed".into(),
+                RecordOrigin::Bean,
+                915,
+                NOW,
+                20,
+            )?;
+            w.trash_record("trashed-bean", NOW * 1_000)?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    fs::create_dir_all(dir.0.join("audio")).unwrap();
+    fs::write(
+        recording_assets::opus_path(&dir.0, "trashed-bean").unwrap(),
+        OggOpus::mux_raw_frames(&opus_packet()),
+    )
+    .unwrap();
+
+    let mut rt = runtime(&dir);
+    catalog(&mut rt, [(915, 0)].into_iter());
+    send(
+        &mut rt,
+        json!({"type":"select_record","recordId":"detail-meeting"}),
+    );
+    send(
+        &mut rt,
+        json!({"type":"select_live_minutes_record","recordId":"selected-meeting"}),
+    );
+    let state = snapshot(&rt);
+    let steps = state["workspaces"]["quickNote"]["cards"][0]["nextSteps"]
+        .as_array()
+        .unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0]["sources"][0]["segmentId"], "S1");
+    assert_eq!(steps[0]["sources"][1]["segmentId"], "S2");
+    assert_eq!(steps[0]["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(state["detail"]["summary"][0]["text"], "detail overview");
+    let meeting = &state["workspaces"]["liveMinutes"];
+    assert_eq!(meeting["selectedRecordId"], "selected-meeting");
+    assert_eq!(meeting["liveSections"][0]["text"], "meeting overview");
+    assert_eq!(meeting["liveSections"], meeting["finalSections"]);
+    assert_eq!(state["trashRecords"][0]["id"], "trashed-bean");
+    assert_eq!(
+        state["device"]["files"][0],
+        json!({"id":915,"title":"录音 915",
+        "durationMs":60_000,"synced":true,"downloading":false,"recordId":null})
     );
 }

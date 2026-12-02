@@ -52,6 +52,13 @@ pub(crate) struct DeviceTransferState {
 
 impl DeviceTransferState {
     fn same_phase(&self, other: &Self) -> bool {
+        // The engine extends an underreported file size to the received byte count.
+        // An actual file head is handled separately at the notification boundary.
+        let offline_size_grew = self.transfer.phase == TransferPhaseTag::PullingOffline
+            && other.transfer.phase == TransferPhaseTag::PullingOffline
+            && self.transfer.expected_wire_bytes > 0
+            && other.transfer.expected_wire_bytes > self.transfer.expected_wire_bytes
+            && other.transfer.expected_wire_bytes == other.transfer.received_wire_bytes;
         self.connection == other.connection
             && self.active_file_id == other.active_file_id
             && self.suspended == other.suspended
@@ -62,6 +69,11 @@ impl DeviceTransferState {
             && self.transfer
                 == TransferProgress {
                     received_wire_bytes: self.transfer.received_wire_bytes,
+                    expected_wire_bytes: if offline_size_grew {
+                        self.transfer.expected_wire_bytes
+                    } else {
+                        other.transfer.expected_wire_bytes
+                    },
                     ..other.transfer
                 }
     }
@@ -81,7 +93,7 @@ pub(crate) struct DeviceRuntime {
     pub explicit_disconnect_count: u64,
     pub captures: std::collections::VecDeque<CaptureEvent>,
     pub auto_pull_attempted: std::collections::BTreeSet<u32>,
-    pub(crate) unpublished_progress: bool,
+    pub(crate) throttle_ble_progress: bool,
     immediate_ble_change: bool,
     pending_start_ms: u64,
     handshake_retry_ms: u64,
@@ -105,7 +117,7 @@ impl Default for DeviceRuntime {
             explicit_disconnect_count: 0,
             captures: Default::default(),
             auto_pull_attempted: Default::default(),
-            unpublished_progress: false,
+            throttle_ble_progress: true,
             immediate_ble_change: false,
             pending_start_ms: 0,
             handshake_retry_ms: 0,
@@ -309,12 +321,16 @@ impl DeviceRuntime {
     }
 
     pub(crate) fn ble_progress_changed(
-        &mut self,
+        &self,
         before: &DeviceTransferState,
         changed: bool,
+        file_head_received: bool,
     ) -> bool {
+        if !self.throttle_ble_progress {
+            return changed;
+        }
         let after = self.transfer_state();
-        if !before.same_phase(&after) || self.immediate_ble_change {
+        if !before.same_phase(&after) || self.immediate_ble_change || file_head_received {
             return true;
         }
         let previous_bytes = u64::from(before.transfer.received_wire_bytes);
@@ -324,8 +340,10 @@ impl DeviceRuntime {
         }
         let (previous_bucket, bucket) = match after.transfer.phase {
             TransferPhaseTag::PullingOffline if after.transfer.expected_wire_bytes > 0 => {
-                let expected = u64::from(after.transfer.expected_wire_bytes);
-                (previous_bytes * 100 / expected, bytes * 100 / expected)
+                (
+                    previous_bytes * 100 / u64::from(before.transfer.expected_wire_bytes),
+                    bytes * 100 / u64::from(after.transfer.expected_wire_bytes),
+                )
             }
             // A wire slice represents 20 ms. Wire counts remain the same for replay's synthetic Opus.
             TransferPhaseTag::StreamingRealtime => {
@@ -334,11 +352,7 @@ impl DeviceRuntime {
             }
             _ => return changed,
         };
-        if previous_bytes == 0 || previous_bucket != bucket {
-            return true;
-        }
-        self.unpublished_progress = true;
-        false
+        previous_bytes == 0 || previous_bucket != bucket
     }
 
     pub fn ingest(&mut self, bytes: &[u8], now: u64) -> bool {

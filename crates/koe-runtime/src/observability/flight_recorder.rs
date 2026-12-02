@@ -10,6 +10,8 @@ use koe_engine::{
     frame::{read_u16_le, read_u32_le, DecodedPacket, FrameReassembler, ProtocolFrame, RX_MAGIC},
     hash::sha256,
     session::{TransportSession, REAL_OPUS_20MS_440HZ_PACKET},
+    slice_marks::SliceMark,
+    VadSegmenterConfig,
     transport::{OPUS_FRAME_BYTES, SLICE_RECORD_BYTES},
 };
 use serde::{Deserialize, Serialize};
@@ -35,6 +37,7 @@ const MAX_BLE_RUN_SLICES: u64 = 16_384;
 const MAX_BLE_CLOCK_SEGMENTS: usize = 128;
 // Charge each recorded slice to the ring budget, even if its run takes no extra JSON bytes.
 const BLE_SLICE_BUDGET_BYTES: usize = 2;
+const BEAN_CHECKPOINT_BUDGET_BYTES: usize = 96;
 const MAX_REPLAY_BLE_SLICES: u64 = (MAX_FLIGHT_RECORDER_BYTES / BLE_SLICE_BUDGET_BYTES) as u64;
 const MAX_SINGLE_ENTRY_BYTES: usize = 128 * 1024;
 const MAX_REPLAY_BLE_FRAMES: u64 = MAX_REPLAY_BLE_SLICES;
@@ -74,6 +77,9 @@ pub enum RuntimeInput {
         /// Number of bytes the framer discarded and whose contents were omitted.
         #[serde(default, skip_serializing_if = "is_zero")]
         discarded_bytes: usize,
+        /// Published All-Day segment boundaries reached while processing this notification.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        all_day_checkpoints: Vec<BeanCheckpoint>,
         /// Wall-clock timestamp in Unix epoch seconds.
         now: u64,
     },
@@ -144,15 +150,18 @@ impl RuntimeInput {
                 // A legacy entry can start inside a sensitive frame. It has no trusted boundaries.
                 frames: Vec::new(),
                 discarded_bytes: bytes_hex.len() / 2,
+                all_day_checkpoints: Vec::new(),
                 now: *now,
             },
             Self::IngestScrubbedBle {
                 frames,
                 discarded_bytes,
+                all_day_checkpoints,
                 now,
             } => Self::IngestScrubbedBle {
                 frames: frames.iter().map(ScrubbedBleFrame::redacted).collect(),
                 discarded_bytes: *discarded_bytes,
+                all_day_checkpoints: all_day_checkpoints.clone(),
                 now: *now,
             },
             Self::BleAudioRun { .. } => self.clone(),
@@ -211,6 +220,25 @@ impl RuntimeInput {
             }
         };
         Self::DispatchJson { command, now }
+    }
+}
+
+/// The public duration of one early All-Day segment, anchored to its BLE frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BeanCheckpoint {
+    file_id: u32,
+    wire_end: u32,
+    prefix_slices: u32,
+}
+
+impl BeanCheckpoint {
+    fn is_valid(self) -> bool {
+        let duration_ms = SliceMark::position_ms(self.prefix_slices);
+        self.file_id != 0
+            && self.prefix_slices <= self.wire_end
+            && (VadSegmenterConfig::default().soft_min_ms..crate::capture::all_day::SEGMENT_MS)
+                .contains(&duration_ms)
     }
 }
 
@@ -327,6 +355,10 @@ impl ScrubbedBleFrame {
 
     const fn header(&self) -> [u8; 3] {
         [self.status, self.cmd, self.sub]
+    }
+
+    pub(crate) fn is_file_head(&self) -> bool {
+        matches!((self.cmd, self.sub), (0x1A | 0x1B, 0x07))
     }
 
     fn audio_slices(&self) -> &[(u32, u8)] {
@@ -457,6 +489,8 @@ pub(crate) struct FlightRecorder {
     entries: VecDeque<(FlightRecorderEntry, usize, bool)>,
     ble_framer: FrameReassembler,
     replay_discarded_bytes: Option<usize>,
+    pending_bean_checkpoints: Option<Vec<BeanCheckpoint>>,
+    replay_bean_checkpoints: Option<VecDeque<BeanCheckpoint>>,
     session_key_epoch: SessionKeyEpoch,
 }
 
@@ -479,6 +513,8 @@ impl FlightRecorder {
             entries: VecDeque::with_capacity(cap.min(64)),
             ble_framer: FrameReassembler::new(),
             replay_discarded_bytes: None,
+            pending_bean_checkpoints: None,
+            replay_bean_checkpoints: None,
             session_key_epoch: SessionKeyEpoch::default(),
         }
     }
@@ -545,6 +581,42 @@ impl FlightRecorder {
         (frames, discarded)
     }
 
+    pub(crate) fn begin_bean_checkpoints(&mut self) {
+        self.pending_bean_checkpoints = Some(Vec::new());
+    }
+
+    pub(crate) fn record_bean_checkpoint(&mut self, file_id: u32, wire_end: u32, prefix_slices: u32) {
+        if let Some(checkpoints) = &mut self.pending_bean_checkpoints {
+            checkpoints.push(BeanCheckpoint {
+                file_id,
+                wire_end,
+                prefix_slices,
+            });
+        }
+    }
+
+    // The outer option distinguishes authoritative boundary replay from live/legacy VAD.
+    pub(crate) fn replay_bean_cut(
+        &mut self,
+        file_id: u32,
+        wire_end: u32,
+        buffered_slices: u32,
+        frame_slices: u32,
+    ) -> Option<Option<u32>> {
+        let checkpoints = self.replay_bean_checkpoints.as_mut()?;
+        let cut = if checkpoints.front().is_some_and(|cut| {
+            cut.file_id == file_id
+                && cut.wire_end == wire_end
+                && cut.prefix_slices > buffered_slices.saturating_sub(frame_slices)
+                && cut.prefix_slices <= buffered_slices
+        }) {
+            checkpoints.pop_front().map(|cut| cut.prefix_slices)
+        } else {
+            None
+        };
+        Some(cut)
+    }
+
     pub(crate) fn record_ble_chunk(
         &mut self,
         prepared: (Vec<ScrubbedBleFrame>, usize),
@@ -555,15 +627,18 @@ impl FlightRecorder {
     ) {
         self.pending_poll_elapsed_ms = 0;
         let (frames, discarded) = prepared;
+        let all_day_checkpoints = self.pending_bean_checkpoints.take().unwrap_or_default();
         let discarded_bytes = self.replay_discarded_bytes.take().unwrap_or(discarded);
         if frames.is_empty()
+            && all_day_checkpoints.is_empty()
             && discarded_bytes == 0
             && generation_before == generation_after
             && !initializes_clock
         {
             return;
         }
-        if discarded_bytes == 0 {
+        // Break the run at this notification only. Keep every frame in the original batch.
+        if discarded_bytes == 0 && all_day_checkpoints.is_empty() {
             if let Some((header, start, count)) = contiguous_audio(&frames) {
                 self.record_ble_run(&frames, header, start, count, now, generation_after);
                 return;
@@ -573,6 +648,7 @@ impl FlightRecorder {
             RuntimeInput::IngestScrubbedBle {
                 frames,
                 discarded_bytes,
+                all_day_checkpoints,
                 now,
             },
             generation_after,
@@ -738,6 +814,7 @@ fn estimate_entry_bytes(entry: &FlightRecorderEntry) -> usize {
         RuntimeInput::IngestScrubbedBle {
             frames,
             discarded_bytes,
+            all_day_checkpoints,
             ..
         } => {
             // Keep malformed-input floods subject to the legacy wire-size budget.
@@ -746,6 +823,7 @@ fn estimate_entry_bytes(entry: &FlightRecorderEntry) -> usize {
                 .min(MAX_SINGLE_ENTRY_BYTES / 2);
             // Bound integer arrays and fixed field names without serializing on the BLE hot path.
             256 + discarded_budget
+                + BEAN_CHECKPOINT_BUDGET_BYTES * all_day_checkpoints.len()
                 + frames
                     .iter()
                     .map(|frame| {
@@ -788,10 +866,22 @@ fn truncate_oversized_input(input: &RuntimeInput, byte_len: usize) -> Option<Run
         } => Some(RuntimeInput::IngestScrubbedBle {
             frames: Vec::new(),
             discarded_bytes: *discarded_bytes,
+            all_day_checkpoints: Vec::new(),
             now: *now,
         }),
         _ => None,
     }
+}
+
+/// Publication semantics used by the runtime that recorded these BLE notifications.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BleGenerationPolicy {
+    /// Legacy v1 bundles published every recognized notification boundary.
+    #[default]
+    PerNotification,
+    /// Bucket pure progress and replay explicitly recorded All-Day checkpoints.
+    ThrottledV1,
 }
 
 /// Redacted, replayable runtime diagnostics bundle exported across C ABI, JNI, CLI, and native hosts.
@@ -800,6 +890,9 @@ fn truncate_oversized_input(input: &RuntimeInput, byte_len: usize) -> Option<Run
 pub struct DiagnosticsBundle {
     /// Bundle schema version (`1`).
     pub bundle_version: u32,
+    /// Missing in legacy schema-v1 bundles, which use per-notification publication.
+    #[serde(default)]
+    pub ble_generation_policy: BleGenerationPolicy,
     /// Application semantic version string.
     pub app_version: String,
     /// Unix epoch timestamp in seconds when the bundle was exported.
@@ -1529,6 +1622,7 @@ impl KoeRuntime {
         let doctor = redact_json_value(&self.doctor_snapshot_readonly());
         DiagnosticsBundle {
             bundle_version: DIAGNOSTICS_BUNDLE_VERSION,
+            ble_generation_policy: BleGenerationPolicy::ThrottledV1,
             app_version: self.app_update.current_version.to_string(),
             exported_at_epoch_sec: eff_now,
             env: self.env.metadata(),
@@ -1611,11 +1705,16 @@ impl KoeRuntime {
                     }
                     legacy_tail.drain(..legacy_tail.len().saturating_sub(6));
                 }
-                RuntimeInput::IngestScrubbedBle { frames, .. } => {
+                RuntimeInput::IngestScrubbedBle {
+                    frames,
+                    all_day_checkpoints,
+                    ..
+                } => {
                     if frames.len() as u64 > MAX_NOTIFICATION_FRAMES {
                         return Err("单条 BLE 通知的帧数超过回放上限".into());
                     }
                     let mut notification_frames = 0u64;
+                    let mut audio_frames = 0;
                     for frame in frames {
                         let (count, audio) = match &frame.payload {
                             BlePayload::Audio(slices) => {
@@ -1656,9 +1755,22 @@ impl KoeRuntime {
                         if notification_frames > MAX_NOTIFICATION_FRAMES {
                             return Err("单条 BLE 通知的帧数超过回放上限".into());
                         }
-                        if !audio {
+                        if audio {
+                            audio_frames += 1;
+                        } else {
                             other_ble_frames += count;
                         }
+                    }
+                    if !all_day_checkpoints.is_empty()
+                        && (bundle.ble_generation_policy != BleGenerationPolicy::ThrottledV1
+                            || all_day_checkpoints.len() > audio_frames
+                            || all_day_checkpoints.iter().any(|cut| !cut.is_valid()))
+                    {
+                        return Err("无效的全天听记录音豆封段边界".into());
+                    }
+                    metadata_bytes += BEAN_CHECKPOINT_BUDGET_BYTES * all_day_checkpoints.len();
+                    if metadata_bytes > MAX_REPLAY_TOTAL_METADATA_BYTES {
+                        return Err("诊断包的 BLE 元数据总量超过回放上限".into());
                     }
                     ble_frames += notification_frames;
                 }
@@ -1694,6 +1806,11 @@ impl KoeRuntime {
         let env = RuntimeEnv::for_replay(&bundle.env);
         let credentials = Box::new(IsolatedCredentials::deterministic(bundle.env.replay_seed()));
         let mut runtime = Self::open_with_env(workspace_dir, credentials, env)?;
+        runtime.device.throttle_ble_progress =
+            bundle.ble_generation_policy == BleGenerationPolicy::ThrottledV1;
+        if runtime.device.throttle_ble_progress {
+            runtime.flight_recorder.replay_bean_checkpoints = Some(VecDeque::new());
+        }
         let mut ble = BleReplay::new()?;
 
         for entry in &bundle.flight_recorder.entries {
@@ -1717,9 +1834,19 @@ impl KoeRuntime {
                 RuntimeInput::IngestScrubbedBle {
                     frames,
                     discarded_bytes,
+                    all_day_checkpoints,
                     now,
                 } => {
+                    if let Some(queue) = &mut runtime.flight_recorder.replay_bean_checkpoints {
+                        queue.extend(all_day_checkpoints);
+                    }
                     ble.ingest_notification(&mut runtime, frames, *discarded_bytes, *now)?;
+                    if let Some(queue) = &mut runtime.flight_recorder.replay_bean_checkpoints {
+                        if !queue.is_empty() && bundle.flight_recorder.dropped_count == 0 {
+                            return Err("全天听记录音豆封段与通知边界不一致".into());
+                        }
+                        queue.clear();
+                    }
                 }
                 RuntimeInput::BleAudioRun {
                     packet,

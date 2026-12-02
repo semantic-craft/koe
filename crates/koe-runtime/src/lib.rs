@@ -24,8 +24,9 @@ pub use observability::bridge_path::resolve_bridge_socket_path;
 pub(crate) use observability::bridge_path::resolve_bridge_socket_path_with_env;
 pub use observability::env::{RuntimeClock, RuntimeEnv, RuntimeEnvMetadata, RuntimeRng};
 pub use observability::flight_recorder::{
-    DiagnosticsBundle, FlightRecorderEntry, FlightRecorderSnapshot, ReplayReport,
-    ReplaySnapshotSummary, RuntimeInput, DIAGNOSTICS_BUNDLE_VERSION, MAX_FLIGHT_RECORDER_ENTRIES,
+    BleGenerationPolicy, DiagnosticsBundle, FlightRecorderEntry, FlightRecorderSnapshot,
+    ReplayReport, ReplaySnapshotSummary, RuntimeInput, DIAGNOSTICS_BUNDLE_VERSION,
+    MAX_FLIGHT_RECORDER_ENTRIES,
 };
 /// Secure platform I/O; credential values never enter product snapshots.
 pub use processing::credentials;
@@ -155,6 +156,7 @@ pub(crate) struct RuntimeStepEntry {
     day_changed: bool,
     trash_reconciled: bool,
     revision: u64,
+    caption_revision: u64,
     error: Option<RuntimeError>,
     lifecycle: observability::lifecycle::LifecycleState,
     capture_state: (u8, bool, Option<capture::SingleShotMode>),
@@ -336,7 +338,6 @@ impl KoeRuntime {
             self.set_error(error);
         }
         self.generation = self.generation.saturating_add(1);
-        self.device.unpublished_progress = false;
         self.flight_recorder.record(recorded_input, self.generation);
         self.snapshot_json(now)
     }
@@ -665,6 +666,7 @@ impl KoeRuntime {
             day_changed,
             trash_reconciled,
             revision,
+            caption_revision: self.captures.caption_revision,
             error,
             lifecycle,
             capture_state,
@@ -683,10 +685,10 @@ impl KoeRuntime {
             || session_reconciled
             || entry.capture_state != self.active_capture.state_fingerprint()
             || entry.revision != self.workspace().revision()
+            || entry.caption_revision != self.captures.caption_revision
             || entry.error != self.error
             || entry.lifecycle != self.lifecycle_state();
         if changed {
-            self.device.unpublished_progress = false;
             self.generation = self.generation.saturating_add(1);
         }
         changed
@@ -706,6 +708,7 @@ impl KoeRuntime {
         let transfer_before = self.device.begin_ble_step();
         let notice_before = self.notice.clone();
         let changed = if self.active_capture.all_day_is_bean() {
+            self.flight_recorder.begin_bean_checkpoints();
             self.ingest_all_day_bean_ble(bytes, now)
         } else {
             let changed = self.device.ingest(bytes, now);
@@ -714,11 +717,17 @@ impl KoeRuntime {
             }
             changed
         };
-        let progress_changed = self.device.ble_progress_changed(&transfer_before, changed);
+        let progress_changed = self.device.ble_progress_changed(
+            &transfer_before,
+            changed,
+            recorded_ble.0.iter().any(|frame| frame.is_file_head()),
+        );
         let auto_pull_started = self.maybe_start_auto_offline_pull();
         self.finish_runtime_step(
             entry,
-            progress_changed || auto_pull_started || self.notice != notice_before,
+            progress_changed
+                || auto_pull_started
+                || (self.device.throttle_ble_progress && self.notice != notice_before),
         );
         self.flight_recorder.record_ble_chunk(
             recorded_ble,
@@ -764,14 +773,13 @@ impl KoeRuntime {
         self.drive_analysis_queue();
         self.drive_live_minutes(elapsed_ms);
         completed |= self.maybe_start_auto_offline_pull();
-        let flush_progress = elapsed_ms > 0 && self.device.unpublished_progress;
         self.finish_runtime_step(
             entry,
             changed
                 || completed
                 || undo_expired
-                || flush_progress
-                || transfer_before != self.device.transfer_state(),
+                || (self.device.throttle_ble_progress
+                    && transfer_before != self.device.transfer_state()),
         );
         if self.generation != gen_before {
             let carried_ms = self.flight_recorder.take_pending_poll_elapsed_ms();
