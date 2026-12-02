@@ -340,6 +340,23 @@ fn capture_recovery_replaces_a_truncated_or_corrupt_published_wav() {
 }
 
 #[test]
+fn capture_recovery_replaces_a_shorter_valid_wav() {
+    let dir = Sandbox::new();
+    let id = "mic-older-wav";
+    let mut asset = CaptureAsset::create(&dir.0, id, 8_000).unwrap();
+    asset.append(&[31; 8000]).unwrap();
+    let wav = recording_assets::audio_path(&dir.0, id).unwrap();
+    let staging = wav.with_extension("capture");
+    fs::copy(&staging, &wav).unwrap();
+    asset.append(&[32; 8000]).unwrap();
+    drop(asset);
+
+    assert_eq!(CaptureAsset::recover(&dir.0, id).unwrap(), Some(2000));
+    assert_eq!(fs::metadata(&wav).unwrap().len(), 32_044);
+    assert!(fs::read(wav).unwrap() == fs::read(staging).unwrap());
+}
+
+#[test]
 fn startup_removes_crash_temps_and_preserves_capture_spools() {
     let dir = Sandbox::new();
     let mut asset = CaptureAsset::create(&dir.0, "mic-active", 16_000).unwrap();
@@ -348,6 +365,8 @@ fn startup_removes_crash_temps_and_preserves_capture_spools() {
     let wav_tmp = audio.join(".bean-5.wav.999.1.tmp");
     let opus_tmp = audio.join(".bean-5.opus.999.2.tmp");
     let capture_tmp = audio.join("mic-old.publish-tmp");
+    let export_tmp = audio.join("export.tmp");
+    fs::write(&export_tmp, b"user export").unwrap();
     fs::write(&wav_tmp, b"partial wav").unwrap();
     fs::write(&opus_tmp, b"partial opus").unwrap();
     fs::write(&capture_tmp, b"partial capture").unwrap();
@@ -359,6 +378,7 @@ fn startup_removes_crash_temps_and_preserves_capture_spools() {
         !capture_tmp.exists(),
         "startup retains a stale capture publish temp"
     );
+    assert_eq!(fs::read(export_tmp).unwrap(), b"user export");
     assert!(audio.join("mic-active.capture").exists());
     asset.publish().unwrap();
 }
@@ -381,7 +401,9 @@ fn offline_retry_keeps_the_live_record_after_wav_lands_first() {
                     FILE_ID,
                     NOW,
                     0,
-                )
+                )?;
+                w.append_transcript(id, "live caption", 0, 60, "fixture")?;
+                Ok(())
             })
             .unwrap();
         drop(store);
@@ -412,6 +434,13 @@ fn offline_retry_keeps_the_live_record_after_wav_lands_first() {
             runtime.poll_timers(0, NOW);
         }
         assert_eq!(asset_id(&runtime, 3), id);
+        assert!(!runtime
+            .workspace()
+            .record(id)
+            .unwrap()
+            .aggregate
+            .spine
+            .is_empty());
         assert_saved(&dir.0, &runtime, 3, &frame);
     }
 }

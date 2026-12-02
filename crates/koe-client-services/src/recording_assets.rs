@@ -11,7 +11,6 @@ use koe_engine::{
     hash::sha256_hex,
     koepack::decode_koepack,
     minutes::parse_meeting_minutes_json,
-    ogg_opus::OggOpus,
     wav::{
         parse_pcm_wave, pcm_wave_duration, OpusDecoderFactory, OpusWave, WavCapacityExceeded,
         WAV_SAMPLE_RATE,
@@ -118,9 +117,13 @@ pub fn import_recording(root: &Path, path: &Path, now: u64) -> Result<ImportedRe
     Ok(imported)
 }
 
+fn valid_asset_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Resolves only generated asset names, never arbitrary relative paths.
 pub fn audio_path(root: &Path, id: &str) -> Result<PathBuf, String> {
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    if !valid_asset_id(id) {
         return Err("无效的录音标识".into());
     }
     Ok(root.join("audio").join(format!("{id}.wav")))
@@ -128,7 +131,7 @@ pub fn audio_path(root: &Path, id: &str) -> Result<PathBuf, String> {
 
 /// Resolves only generated Ogg Opus asset names, never arbitrary relative paths.
 pub fn opus_path(root: &Path, id: &str) -> Result<PathBuf, String> {
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    if !valid_asset_id(id) {
         return Err("无效的录音标识".into());
     }
     Ok(root.join("audio").join(format!("{id}.opus")))
@@ -219,18 +222,24 @@ pub fn save_opus_decoded_wav(
 }
 
 /// Revalidates the published assets and repeats their durability barriers before reusing them.
-pub fn sync_saved_device_audio(root: &Path, id: &str, check_preview: bool) -> Result<bool, String> {
+pub fn sync_saved_device_audio(
+    root: &Path,
+    id: &str,
+    expected_opus: &[u8],
+    check_preview: bool,
+) -> Result<Option<bool>, String> {
     let opus = opus_path(root, id)?;
-    let sync = || -> io::Result<bool> {
+    let sync = || -> io::Result<Option<bool>> {
         reject_symlink_path(&opus)?;
-        let mut file = File::open(&opus)?;
-        let mut magic = [0; 4];
-        file.read_exact(&mut magic)?;
-        if !OggOpus::is_ogg(&magic) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "原始录音格式无效",
-            ));
+        let mut file = match File::open(&opus) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if file.metadata()?.len() != expected_opus.len() as u64
+            || !matches_audio_bytes(&mut file, expected_opus)?
+        {
+            return Ok(None);
         }
         file.sync_all()?;
         let mut has_audio = false;
@@ -249,7 +258,7 @@ pub fn sync_saved_device_audio(root: &Path, id: &str, check_preview: bool) -> Re
             }
         }
         File::open(root.join("audio"))?.sync_all()?;
-        Ok(has_audio)
+        Ok(Some(has_audio))
     };
     sync().map_err(|e| format!("无法确认原录音已落盘：{e}"))
 }
@@ -344,6 +353,20 @@ impl WavWriter {
     }
 }
 
+fn matches_audio_bytes(file: &mut File, bytes: &[u8]) -> io::Result<bool> {
+    let mut actual = [0; 8192];
+    for expected in bytes.chunks(actual.len()) {
+        let actual = &mut actual[..expected.len()];
+        match file.read_exact(actual) {
+            Ok(()) if actual == expected => {}
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
 fn wav_content_conflict() -> io::Error {
     io::Error::new(
         io::ErrorKind::AlreadyExists,
@@ -364,19 +387,8 @@ impl Write for WavWriter {
             } => {
                 if std::mem::take(skip_placeholder) {
                     file.seek(SeekFrom::Current(bytes.len() as i64))?;
-                } else {
-                    let mut actual = [0; 8192];
-                    for expected in bytes.chunks(actual.len()) {
-                        let actual = &mut actual[..expected.len()];
-                        match file.read_exact(actual) {
-                            Ok(()) if actual == expected => {}
-                            Ok(()) => return Err(wav_content_conflict()),
-                            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                                return Err(wav_content_conflict());
-                            }
-                            Err(e) => return Err(e),
-                        }
-                    }
+                } else if !matches_audio_bytes(file, bytes)? {
+                    return Err(wav_content_conflict());
                 }
                 Ok(bytes.len())
             }
@@ -415,6 +427,19 @@ pub fn transcription_pcm(root: &Path, id: &str) -> Result<Vec<u8>, String> {
     Ok(parse_pcm_wave(&bytes)?.mono_16khz())
 }
 
+fn is_staging_temp(name: &str) -> bool {
+    if let Some(id) = name.strip_suffix(".publish-tmp") {
+        return valid_asset_id(id);
+    }
+    let mut parts = name.split('.');
+    let decimal = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(""), Some(id), Some("wav" | "opus" | "capture"), Some(pid), Some(seq), Some("tmp"), None)
+            if valid_asset_id(id) && decimal(pid) && decimal(seq)
+    )
+}
+
 /// Removes unreferenced audio and abandoned atomic-write temps under the workspace lock.
 pub fn reconcile_audio_directory(
     root: &Path,
@@ -445,11 +470,7 @@ pub fn reconcile_audio_directory(
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !(name.ends_with(".wav")
-            || name.ends_with(".opus")
-            || name.ends_with(".tmp")
-            || name.ends_with(".publish-tmp"))
-        {
+        if !(name.ends_with(".wav") || name.ends_with(".opus") || is_staging_temp(&name)) {
             continue;
         }
         if retained_filenames.contains(&name)

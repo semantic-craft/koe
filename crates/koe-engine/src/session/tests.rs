@@ -1127,6 +1127,30 @@
     }
 
     #[test]
+    fn offline_pull_ignores_truncated_encrypted_heads_and_keeps_short_errors() {
+        let mut session = TransportSession::new();
+        let _ = session.begin_offline_pull(301, 2000);
+        let transfer = session.transfer;
+        let mut payload = 301u32.to_le_bytes().to_vec();
+        payload.extend_from_slice(&2000u32.to_le_bytes());
+        payload.resize(86, 1);
+
+        for len in 20..97 {
+            let head = TransportSession::build_rx_frame(0x1a, 7, &payload[..len - 10]);
+            assert!(
+                !session.ingest_ble_chunk(&head, 1_700_000_300).transfer_updated,
+                "truncated header of {len} bytes changed transfer progress"
+            );
+            assert_eq!(session.transfer, transfer);
+        }
+
+        let short_error = TransportSession::build_rx_frame(0x1a, 7, &payload[..9]);
+        session.ingest_ble_chunk(&short_error, 1_700_000_300);
+        assert_eq!(session.transfer.error_code, 1);
+        assert_eq!(session.transfer.phase, TransferPhaseTag::Failed);
+    }
+
+    #[test]
     fn offline_pull_error_code_clears_active_file_id_and_sets_failed_phase() {
         let mut session = TransportSession::new();
         let sk = [0x61u8; 32];

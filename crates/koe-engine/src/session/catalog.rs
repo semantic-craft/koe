@@ -147,18 +147,13 @@ impl TransportSession {
         if let Some(head) = TransportSliceProcessor::open_file_head(raw, sk_slice) {
             return Some(head);
         }
-        if raw.len() < 18 {
-            return None;
-        }
+        let error_code = match raw.len() {
+            18 => 0,
+            19 => raw[17],
+            _ => return None,
+        };
         let file_id = read_u32_le(raw, 9);
         let file_size = read_u32_le(raw, 13);
-        let error_code = if raw.len() > 95 {
-            raw[95]
-        } else if raw.len() >= 19 {
-            raw[17]
-        } else {
-            0
-        };
         Some(OpenedFileHead {
             secret: AudioFileSecretKey {
                 file_id,

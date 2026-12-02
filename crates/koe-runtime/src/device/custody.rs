@@ -6,11 +6,11 @@ use koe_engine::wav::{OpusWave, WAV_SAMPLE_RATE};
 impl KoeRuntime {
     fn has_saved_audio(&self, record: &ProductRecord) -> bool {
         let id = &record.aggregate.recording_id;
-        // The metadata commit follows both asset writes. An unfinished live record
-        // may already have a preview, but still needs the original Opus for custody.
+        // Live subtitles can set the duration before the original Opus is saved.
         record.aggregate.duration_ms > 0
             && (recording_assets::opus_path(&self.root, id).is_ok_and(|p| p.is_file())
-                || recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.is_file()))
+                || ((!id.starts_with("live-") || record.aggregate.spine.is_empty())
+                    && recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.is_file())))
     }
 
     pub(crate) fn unsaved_bean_capture_record_id(&self, file_id: u32) -> Option<String> {
@@ -113,19 +113,26 @@ impl KoeRuntime {
             let saved_record = self.workspace().record(&id);
             let is_new = saved_record.is_none();
             let byte_count = recording.ogg_opus_bytes.len() as u32;
-            let opus_path = recording_assets::opus_path(&self.root, &id)?;
-            let should_skip_custody = recording.base_slice_offset > 0
-                && saved_record.is_some_and(|r| r.aggregate.duration_ms > 0)
-                && opus_path.is_file();
-
             let factory = self.device.session.decoder_factory();
-            let has_audio = if should_skip_custody {
+            let reused_audio = if recording.base_slice_offset > 0
+                && saved_record.is_some_and(|r| r.aggregate.duration_ms > 0)
+            {
                 let check_preview = OpusWave::has_decodable_raw_frame(
                     &recording.raw_opus_frames,
                     WAV_SAMPLE_RATE,
                     factory,
                 );
-                recording_assets::sync_saved_device_audio(&self.root, &id, check_preview)?
+                recording_assets::sync_saved_device_audio(
+                    &self.root,
+                    &id,
+                    &recording.ogg_opus_bytes,
+                    check_preview,
+                )?
+            } else {
+                None
+            };
+            let has_audio = if let Some(has_audio) = reused_audio {
+                has_audio
             } else {
                 let decoded = recording_assets::save_opus_decoded_wav(
                     &self.root,
@@ -179,7 +186,7 @@ impl KoeRuntime {
             if was_trashed {
                 self.clear_undo_trash_for(&id);
             }
-            if !should_skip_custody
+            if reused_audio.is_none()
                 && self
                     .workspace()
                     .record(&id)
@@ -320,6 +327,26 @@ mod tests {
         );
         assert_eq!(fs::read(path).unwrap(), opus);
         assert!(recording_assets::audio_path(&dir.0, id).unwrap().exists());
+    }
+
+    #[test]
+    fn resumed_capture_replaces_an_opus_file_with_only_the_ogg_magic() {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let id = "live-resumed";
+        runtime
+            .commit(|w| w.insert_record(id.into(), "Bean".into(), RecordOrigin::Bean, 91, 100, 400))
+            .unwrap();
+        runtime.captures.targets.push_back((91, id.into()));
+        let queued = recording(91, vec![0; OPUS_FRAME_BYTES], 7);
+        let opus = queued.ogg_opus_bytes.clone();
+        runtime.device.finalized.push(queued);
+        let path = recording_assets::opus_path(&dir.0, id).unwrap();
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"OggS").unwrap();
+
+        runtime.save_device_recordings(101).unwrap();
+        assert_eq!(fs::read(path).unwrap(), opus);
     }
 
     struct LargePcmDecoder;

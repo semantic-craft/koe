@@ -96,12 +96,12 @@ impl CaptureAsset {
                 let mut existing = File::open(&target).map_err(io_error)?;
                 let len = existing.metadata().map_err(io_error)?.len();
                 match koe_engine::wav::pcm_wave_duration(&mut existing, len) {
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    Ok(existing_ms) if existing_ms == duration && len == file_len => {}
+                    Err(e) if e.kind() != std::io::ErrorKind::InvalidData => return Err(io_error(e)),
+                    _ => {
                         drop(existing);
                         copy_staging_atomically(&staging, &target).map_err(io_error)?;
                     }
-                    Err(e) => return Err(io_error(e)),
                 }
             }
             Ok(_) => return Err("目标录音不是普通文件".into()),
