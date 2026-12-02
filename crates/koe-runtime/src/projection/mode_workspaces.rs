@@ -1,17 +1,21 @@
 use crate::{
     capture::{
         live_minutes::{SourceView, TranscriptLine},
-        microphone::{MicrophoneStatus, Phase},
+        microphone::Phase,
         studio::CaptureSelection,
     },
     command::CaptureMode,
-    projection::status,
+    projection::{
+        all_day::AllDayWorkspaceDto, live_minutes::LiveMinutesWorkspaceDto, status,
+        WorkspaceItemDto, WorkspaceProjection,
+    },
     workspace::platform::HostPlatformKind,
     *,
 };
 use chrono::NaiveDate;
 use koe_client_base::write_atomic;
 use koe_engine::session::{ConnectionPhaseTag, TransferPhaseTag};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const QUICK_NOTE_MCP_READ_NOTE: &str =
@@ -21,6 +25,93 @@ pub(crate) const QUICK_NOTE_MCP_READ_NOTE: &str =
 pub(crate) enum BeanControlOwner {
     ThisDevice,
     Released,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ModeWorkspacesDto<'a> {
+    picker: ModePickerDto,
+    quick_note: QuickNoteDto<'a>,
+    all_day: AllDayWorkspaceDto<'a>,
+    pub(super) live_minutes: LiveMinutesWorkspaceDto<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModePickerDto {
+    source_label: String,
+    source_badge: String,
+    bean_badge: &'static str,
+    bean_badge_tone: &'static str,
+    bean_control_owner: &'static str,
+    bean_control_state: &'static str,
+    guidance_text: String,
+    can_switch_to_bean: bool,
+    can_connect_bean: bool,
+    can_release_to_phone: bool,
+    cards: [ModeCardDto; 3],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModeCardDto {
+    id: &'static str,
+    mode: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    is_session_active: bool,
+    can_toggle_session: bool,
+    status_badge: String,
+    metric_text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickNoteDto<'a> {
+    is_active: bool,
+    can_start: bool,
+    source_label: String,
+    inbox_count: usize,
+    total_count: usize,
+    projects: Vec<ProjectCountDto<'a>>,
+    selected_record_id: Option<&'a str>,
+    mcp_read_note: &'static str,
+    cards: Vec<QuickNoteCardDto<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectCountDto<'a> {
+    name: &'a str,
+    count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickNoteCardDto<'a> {
+    id: &'a str,
+    title: &'a str,
+    created_at_epoch_sec: u64,
+    duration_ms: u64,
+    source: String,
+    status: &'static str,
+    archived: bool,
+    project: Option<&'a str>,
+    is_inbox: bool,
+    minutes_stale: bool,
+    can_summarize: bool,
+    segments: Vec<TranscriptLine<'a>>,
+    gist: Option<&'a str>,
+    topics: Vec<QuickNoteTopicDto<'a>>,
+    next_steps: Vec<WorkspaceItemDto<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QuickNoteTopicDto<'a> {
+    title: &'a str,
+    summary: &'a str,
+    sources: Vec<SourceView<'a>>,
 }
 
 struct ModePickerCounts {
@@ -262,38 +353,6 @@ impl KoeRuntime {
             .collect()
     }
 
-    pub(super) fn sourced_item_json(&self, item: &SourcedItem) -> Option<Value> {
-        if item.review == ReviewState::Dismissed {
-            return None;
-        }
-        let sources: Vec<_> = item
-            .sources
-            .iter()
-            .filter_map(|s| self.source_view(&s.record_id, s.segment_id))
-            .collect();
-        if sources.is_empty() {
-            return None;
-        }
-        let state = match item.review {
-            ReviewState::Proposed => "proposed",
-            ReviewState::Accepted => "accepted",
-            ReviewState::Dismissed => "dismissed",
-        };
-        let kind = match item.kind {
-            ItemKind::Task => "task",
-            ItemKind::Memory => "memory",
-        };
-        Some(json!({
-            "id": item.id,
-            "kind": kind,
-            "text": item.text,
-            "state": state,
-            "completed": item.completed,
-            "due": item.due,
-            "sources": sources,
-        }))
-    }
-
     pub(crate) fn bean_control_owner(&self) -> BeanControlOwner {
         if !self.workspace().ble_auto_connect()
             && !self.device.is_connected()
@@ -308,59 +367,59 @@ impl KoeRuntime {
         }
     }
 
-    pub(super) fn mode_workspaces_json(
-        &self,
+    pub(super) fn mode_workspaces_dto<'a>(
+        &'a self,
         now: u64,
-        records: &[&ProductRecord],
-        live_record_id: Option<&str>,
-        live_duration_ms: u64,
-        microphone: Option<&MicrophoneStatus<'_>>,
-        capture_selection: &CaptureSelection,
-    ) -> Value {
+        context: &WorkspaceProjection<'a, '_>,
+    ) -> ModeWorkspacesDto<'a> {
         let active_mode = self.active_capture_mode_tag();
-        let quick_note = self.quick_note_workspace_json(
-            records,
+        let quick_note = self.quick_note_workspace_dto(active_mode, context);
+        let (all_day, selected_date) = self.all_day_workspace_dto(now, context);
+        let live_minutes = self.live_minutes_workspace_dto(context);
+        let today = self.local_date(now);
+        let (today_events, today_ms) = if selected_date.is_some() && selected_date == today {
+            (all_day.event_count, all_day.total_recorded_ms)
+        } else {
+            let records: Vec<_> = context
+                .records
+                .iter()
+                .copied()
+                .filter(|r| {
+                    r.is_live()
+                        && r.mode == RecordMode::AllDay
+                        && self.local_date(r.aggregate.created_at_epoch_sec) == today
+                })
+                .collect();
+            let timeline = build_day_timeline(&records);
+            (timeline.event_count, timeline.total_recorded_ms)
+        };
+        let picker = self.mode_picker_dto(
             active_mode,
-            live_record_id,
-            live_duration_ms,
-            microphone,
-            capture_selection,
-        );
-        let all_day = self.all_day_workspace_json(now, records, microphone, capture_selection);
-        let live_minutes = self.live_minutes_workspace_json(
-            records,
-            live_record_id,
-            live_duration_ms,
-            microphone,
-            capture_selection,
-        );
-        let picker = self.mode_picker_json(
-            now,
-            records,
-            active_mode,
-            capture_selection,
+            context.capture_selection,
             ModePickerCounts {
-                inbox_count: quick_note["inboxCount"].as_u64().unwrap_or(0) as usize,
-                quick_note_total: quick_note["totalCount"].as_u64().unwrap_or(0) as usize,
-                past_meeting_count: live_minutes["pastMeetings"].as_array().map_or(0, Vec::len),
+                inbox_count: quick_note.inbox_count,
+                quick_note_total: quick_note.total_count,
+                past_meeting_count: live_minutes.past_meetings.len(),
             },
+            today_events,
+            today_ms,
         );
-        json!({
-            "picker": picker,
-            "quickNote": quick_note,
-            "allDay": all_day,
-            "liveMinutes": live_minutes,
-        })
+        ModeWorkspacesDto {
+            picker,
+            quick_note,
+            all_day,
+            live_minutes,
+        }
     }
 
-    fn mode_picker_json(
+    fn mode_picker_dto(
         &self,
-        now: u64,
-        records: &[&ProductRecord],
         active_mode: Option<CaptureMode>,
         capture_selection: &CaptureSelection,
         counts: ModePickerCounts,
-    ) -> Value {
+        today_events: usize,
+        today_ms: u64,
+    ) -> ModePickerDto {
         let ModePickerCounts {
             inbox_count,
             quick_note_total,
@@ -368,18 +427,6 @@ impl KoeRuntime {
         } = counts;
         let can_control = !self.is_quitting() && !self.store.requires_reopen();
         let can_start = self.can_start_capture_mode(capture_selection);
-        let today = self.local_date(now);
-        let today_all_day: Vec<&ProductRecord> = records
-            .iter()
-            .copied()
-            .filter(|r| {
-                r.is_live()
-                    && r.mode == RecordMode::AllDay
-                    && self.local_date(r.aggregate.created_at_epoch_sec) == today
-            })
-            .collect();
-        let today_timeline = build_day_timeline(&today_all_day);
-
         let notes_active = active_mode == Some(CaptureMode::QuickNote);
         let all_day_active =
             self.active_capture.all_day_run().is_some() || active_mode == Some(CaptureMode::AllDay);
@@ -390,8 +437,10 @@ impl KoeRuntime {
                 .is_some_and(|m| m.phase == Phase::Paused);
         let meeting_active = active_mode == Some(CaptureMode::Meeting);
 
-        let is_pulling_offline =
-            matches!(self.device.session.transfer.phase, TransferPhaseTag::PullingOffline);
+        let is_pulling_offline = matches!(
+            self.device.session.transfer.phase,
+            TransferPhaseTag::PullingOffline
+        );
         let device_busy = self.is_device_busy();
         let device_recording = self.device.session.device_recording_active;
         let owner = self.bean_control_owner();
@@ -486,91 +535,95 @@ impl KoeRuntime {
             )
         };
 
-        let cards = json!([
-            {
-                "id": "notes",
-                "mode": "quick_note",
-                "title": "随心闪记",
-                "subtitle": "想到就记，原文优先，收件箱与项目自由归类",
-                "isSessionActive": notes_active,
-                "canToggleSession": can_control && (notes_active || can_start),
-                "statusBadge": if notes_active {
+        let cards = [
+            ModeCardDto {
+                id: "notes",
+                mode: "quick_note",
+                title: "随心闪记",
+                subtitle: "想到就记，原文优先，收件箱与项目自由归类",
+                is_session_active: notes_active,
+                can_toggle_session: can_control && (notes_active || can_start),
+                status_badge: if notes_active {
                     "记录中".to_string()
                 } else if inbox_count > 0 {
                     format!("收件箱 {inbox_count}")
                 } else {
                     "就绪".to_string()
                 },
-                "metricText": format!("共 {quick_note_total} 条闪记，收件箱 {inbox_count} 条"),
+                metric_text: format!("共 {quick_note_total} 条闪记，收件箱 {inbox_count} 条"),
             },
-            {
-                "id": "all_day",
-                "mode": "all_day",
-                "title": "全天听记",
-                "subtitle": "按事件回看全天对话，自动标记暂停与未录音空档",
-                "isSessionActive": all_day_active,
-                "canToggleSession": can_control && (all_day_active || can_start),
-                "statusBadge": if all_day_paused {
+            ModeCardDto {
+                id: "all_day",
+                mode: "all_day",
+                title: "全天听记",
+                subtitle: "按事件回看全天对话，自动标记暂停与未录音空档",
+                is_session_active: all_day_active,
+                can_toggle_session: can_control && (all_day_active || can_start),
+                status_badge: if all_day_paused {
                     "已暂停".to_string()
                 } else if all_day_active {
                     "听记中".to_string()
                 } else {
                     "待开启".to_string()
                 },
-                "metricText": format!(
+                metric_text: format!(
                     "今日 {} 个事件，已录 {} 分钟",
-                    today_timeline.event_count,
-                    today_timeline.total_recorded_ms / 60_000
+                    today_events,
+                    today_ms / 60_000
                 ),
             },
-            {
-                "id": "live_minutes",
-                "mode": "meeting",
-                "title": "实时纪要",
-                "subtitle": "边听边整理议题与待办，会后核对完整纪要",
-                "isSessionActive": meeting_active,
-                "canToggleSession": can_control && (meeting_active || can_start),
-                "statusBadge": if meeting_active {
+            ModeCardDto {
+                id: "live_minutes",
+                mode: "meeting",
+                title: "实时纪要",
+                subtitle: "边听边整理议题与待办，会后核对完整纪要",
+                is_session_active: meeting_active,
+                can_toggle_session: can_control && (meeting_active || can_start),
+                status_badge: if meeting_active {
                     "会议中".to_string()
                 } else if past_meeting_count > 0 {
                     "可回看".to_string()
                 } else {
                     "就绪".to_string()
                 },
-                "metricText": format!("往期会议 {past_meeting_count} 场"),
-            }
-        ]);
+                metric_text: format!("往期会议 {past_meeting_count} 场"),
+            },
+        ];
 
-        json!({
-            "sourceLabel": capture_selection.label,
-            "sourceBadge": capture_selection.badge,
-            "beanBadge": bean_badge,
-            "beanBadgeTone": bean_badge_tone,
-            "beanControlOwner": match owner {
+        ModePickerDto {
+            source_label: capture_selection.label.clone(),
+            source_badge: capture_selection.badge.clone(),
+            bean_badge,
+            bean_badge_tone,
+            bean_control_owner: match owner {
                 BeanControlOwner::ThisDevice => "mac",
                 BeanControlOwner::Released => "phone",
             },
-            "beanControlState": match owner {
+            bean_control_state: match owner {
                 BeanControlOwner::ThisDevice => "this_device",
                 BeanControlOwner::Released => "released",
             },
-            "guidanceText": guidance_text,
-            "canSwitchToBean": can_switch_to_bean,
-            "canConnectBean": can_connect_bean,
-            "canReleaseToPhone": can_release_to_phone,
-            "cards": cards,
-        })
+            guidance_text,
+            can_switch_to_bean,
+            can_connect_bean,
+            can_release_to_phone,
+            cards,
+        }
     }
 
-    fn quick_note_workspace_json(
-        &self,
-        records: &[&ProductRecord],
+    fn quick_note_workspace_dto<'a>(
+        &'a self,
         active_mode: Option<CaptureMode>,
-        live_record_id: Option<&str>,
-        live_duration_ms: u64,
-        microphone: Option<&MicrophoneStatus<'_>>,
-        capture_selection: &CaptureSelection,
-    ) -> Value {
+        context: &WorkspaceProjection<'a, '_>,
+    ) -> QuickNoteDto<'a> {
+        let WorkspaceProjection {
+            records,
+            items,
+            live_record_id,
+            live_duration_ms,
+            microphone,
+            capture_selection,
+        } = *context;
         let is_active = active_mode == Some(CaptureMode::QuickNote);
         let source_label = if is_active {
             if let Some(m) = microphone {
@@ -601,9 +654,9 @@ impl KoeRuntime {
                 *project_counts.entry(proj).or_insert(0) += 1;
             }
         }
-        let projects: Vec<Value> = project_counts
+        let projects: Vec<_> = project_counts
             .into_iter()
-            .map(|(name, count)| json!({ "name": name, "count": count }))
+            .map(|(name, count)| ProjectCountDto { name, count })
             .collect();
 
         let selected_record_id = self
@@ -615,40 +668,14 @@ impl KoeRuntime {
                     .iter()
                     .any(|r| r.aggregate.recording_id == *id)
             })
-            .map(str::to_owned)
             .or_else(|| {
                 quick_records
                     .first()
-                    .map(|r| r.aggregate.recording_id.clone())
+                    .map(|r| r.aggregate.recording_id.as_str())
             });
 
         let configured = self.text_provider_configured();
-        let quick_ids: BTreeSet<&str> = quick_records
-            .iter()
-            .map(|r| r.aggregate.recording_id.as_str())
-            .collect();
-        let mut items_by_record: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-        for item in self.workspace().items().values() {
-            let mut matched_records = BTreeSet::new();
-            for source in &item.sources {
-                let rid = source.record_id.as_str();
-                if quick_ids.contains(rid) {
-                    matched_records.insert(rid);
-                }
-            }
-            if matched_records.is_empty() {
-                continue;
-            }
-            if let Some(item_val) = self.sourced_item_json(item) {
-                for rid in matched_records {
-                    items_by_record
-                        .entry(rid)
-                        .or_default()
-                        .push(item_val.clone());
-                }
-            }
-        }
-        let cards: Vec<Value> = quick_records
+        let cards: Vec<_> = quick_records
             .iter()
             .map(|record| {
                 let rec_id = record.aggregate.recording_id.as_str();
@@ -670,7 +697,7 @@ impl KoeRuntime {
                     .as_ref()
                     .map(|m| m.overview.trim())
                     .filter(|s| !s.is_empty());
-                let topics: Vec<Value> = record
+                let topics: Vec<_> = record
                     .aggregate
                     .minutes
                     .as_ref()
@@ -683,49 +710,49 @@ impl KoeRuntime {
                                     .iter()
                                     .filter_map(|sid| self.source_view(rec_id, *sid))
                                     .collect();
-                                json!({
-                                    "title": topic.title,
-                                    "summary": topic.summary,
-                                    "sources": sources,
-                                })
+                                QuickNoteTopicDto {
+                                    title: &topic.title,
+                                    summary: &topic.summary,
+                                    sources,
+                                }
                             })
                             .collect()
                     })
                     .unwrap_or_default();
-                let next_steps = items_by_record.remove(rec_id).unwrap_or_default();
+                let next_steps = items.for_record(rec_id);
                 let can_summarize = !record.aggregate.spine.is_empty()
                     && configured
                     && !matches!(record.analysis, AnalysisState::Pending { .. });
-                json!({
-                    "id": rec_id,
-                    "title": record.title,
-                    "createdAtEpochSec": record.aggregate.created_at_epoch_sec,
-                    "durationMs": duration_ms,
-                    "source": self.origin_label(record.origin),
-                    "status": status(record),
-                    "archived": record.is_archived(),
-                    "project": record.project,
-                    "isInbox": record.is_quick_note_inbox(),
-                    "minutesStale": record.is_minutes_stale(),
-                    "canSummarize": can_summarize,
-                    "segments": segments,
-                    "gist": gist,
-                    "topics": topics,
-                    "nextSteps": next_steps,
-                })
+                QuickNoteCardDto {
+                    id: rec_id,
+                    title: &record.title,
+                    created_at_epoch_sec: record.aggregate.created_at_epoch_sec,
+                    duration_ms,
+                    source: self.origin_label(record.origin),
+                    status: status(record),
+                    archived: record.is_archived(),
+                    project: record.project.as_deref(),
+                    is_inbox: record.is_quick_note_inbox(),
+                    minutes_stale: record.is_minutes_stale(),
+                    can_summarize,
+                    segments,
+                    gist,
+                    topics,
+                    next_steps,
+                }
             })
             .collect();
 
-        json!({
-            "isActive": is_active,
-            "canStart": self.can_start_capture_mode(capture_selection),
-            "sourceLabel": source_label,
-            "inboxCount": inbox_count,
-            "totalCount": quick_records.len(),
-            "projects": projects,
-            "selectedRecordId": selected_record_id,
-            "mcpReadNote": QUICK_NOTE_MCP_READ_NOTE,
-            "cards": cards,
-        })
+        QuickNoteDto {
+            is_active,
+            can_start: self.can_start_capture_mode(capture_selection),
+            source_label,
+            inbox_count,
+            total_count: quick_records.len(),
+            projects,
+            selected_record_id,
+            mcp_read_note: QUICK_NOTE_MCP_READ_NOTE,
+            cards,
+        }
     }
 }

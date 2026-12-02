@@ -37,7 +37,9 @@ use koe_client_providers::{ProviderLane, ProviderPool};
 use koe_client_services::{product_store::ProductStore, recording_assets};
 use koe_engine::{domain::SegmentId, product::*};
 use processing::provider_settings::ProviderSettings;
-use serde_json::{json, Value};
+#[cfg(test)]
+use serde_json::json;
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -334,6 +336,7 @@ impl KoeRuntime {
             self.set_error(error);
         }
         self.generation = self.generation.saturating_add(1);
+        self.device.unpublished_progress = false;
         self.flight_recorder.record(recorded_input, self.generation);
         self.snapshot_json(now)
     }
@@ -683,6 +686,7 @@ impl KoeRuntime {
             || entry.error != self.error
             || entry.lifecycle != self.lifecycle_state();
         if changed {
+            self.device.unpublished_progress = false;
             self.generation = self.generation.saturating_add(1);
         }
         changed
@@ -699,7 +703,9 @@ impl KoeRuntime {
             self.device.explicitly_disconnected,
         );
         let entry = self.enter_runtime_step(now);
-        let mut changed = if self.active_capture.all_day_is_bean() {
+        let transfer_before = self.device.begin_ble_step();
+        let notice_before = self.notice.clone();
+        let changed = if self.active_capture.all_day_is_bean() {
             self.ingest_all_day_bean_ble(bytes, now)
         } else {
             let changed = self.device.ingest(bytes, now);
@@ -708,8 +714,12 @@ impl KoeRuntime {
             }
             changed
         };
-        changed |= self.maybe_start_auto_offline_pull();
-        self.finish_runtime_step(entry, changed);
+        let progress_changed = self.device.ble_progress_changed(&transfer_before, changed);
+        let auto_pull_started = self.maybe_start_auto_offline_pull();
+        self.finish_runtime_step(
+            entry,
+            progress_changed || auto_pull_started || self.notice != notice_before,
+        );
         self.flight_recorder.record_ble_chunk(
             recorded_ble,
             now,
@@ -722,6 +732,7 @@ impl KoeRuntime {
     pub fn poll_timers(&mut self, elapsed_ms: u64, now: u64) {
         self.env.note_now_sec(now);
         let gen_before = self.generation;
+        let transfer_before = self.device.transfer_state();
         let entry = self.enter_runtime_step(now);
         self.drain_error = None;
         let undo_expired = self.tick_undo_trash(elapsed_ms);
@@ -753,10 +764,20 @@ impl KoeRuntime {
         self.drive_analysis_queue();
         self.drive_live_minutes(elapsed_ms);
         completed |= self.maybe_start_auto_offline_pull();
-        self.finish_runtime_step(entry, changed || completed || undo_expired);
+        let flush_progress = elapsed_ms > 0 && self.device.unpublished_progress;
+        self.finish_runtime_step(
+            entry,
+            changed
+                || completed
+                || undo_expired
+                || flush_progress
+                || transfer_before != self.device.transfer_state(),
+        );
         if self.generation != gen_before {
             let carried_ms = self.flight_recorder.take_pending_poll_elapsed_ms();
-            let total_elapsed = carried_ms.saturating_add(elapsed_ms.min(60_000)).min(60_000);
+            let total_elapsed = carried_ms
+                .saturating_add(elapsed_ms.min(60_000))
+                .min(60_000);
             self.flight_recorder.record(
                 RuntimeInput::PollTimers {
                     elapsed_ms: total_elapsed,
@@ -765,7 +786,8 @@ impl KoeRuntime {
                 self.generation,
             );
         } else {
-            self.flight_recorder.accumulate_noop_poll(elapsed_ms.min(60_000));
+            self.flight_recorder
+                .accumulate_noop_poll(elapsed_ms.min(60_000));
         }
     }
 
@@ -801,11 +823,11 @@ impl KoeRuntime {
     }
     /// Serializes an immutable projection without changing domain state.
     pub fn snapshot_json(&self, now: u64) -> String {
-        self.snapshot(now).to_string()
+        serde_json::to_string(&self.project_dto(now)).unwrap_or_else(|_| "null".to_owned())
     }
     /// Structured read-only projection for native and CLI clients.
     pub fn snapshot(&self, now: u64) -> Value {
-        self.project(now)
+        serde_json::to_value(self.project_dto(now)).unwrap_or(Value::Null)
     }
     /// Advances timers and returns the diagnostic projection shared by CLI and local bridge.
     pub fn doctor_snapshot(&mut self, now: u64) -> Value {
