@@ -84,34 +84,47 @@ pub fn render_source_lines(lines: &[SourceLine]) -> String {
     out.join("\n")
 }
 
-/// Extracts unique `[S<digits>]` citation labels from `text` in order of first appearance.
+fn split_labels(bracket: &str) -> impl Iterator<Item = &str> {
+    bracket.split([',', '、', ';']).map(str::trim)
+}
+
+fn citation_groups(text: &str) -> impl Iterator<Item = (usize, usize, &str)> {
+    let mut start = None;
+    text.match_indices(['[', ']'])
+        .filter_map(move |(idx, token)| {
+            if token == "[" {
+                start = Some(idx);
+                return None;
+            }
+            let open = start.take()?;
+            let group = &text[open + 1..idx];
+            split_labels(group)
+                .all(|label| {
+                    label.strip_prefix('S').is_some_and(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    })
+                })
+                .then_some((open, idx + 1, group))
+        })
+}
+
+fn canonical_label(label: &str) -> String {
+    // Preserve invalid labels so the caller can reject the whole answer.
+    SegmentId::parse_citation(label).map_or_else(|| label.to_owned(), |id| id.to_string())
+}
+
+/// Extracts unique canonical citation labels, including groups like `[S1, S2]`, in appearance order.
 #[must_use]
 pub fn cited_labels(text: &str) -> Vec<String> {
     let mut seen = BTreeSet::new();
-    let mut result = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' && i + 3 < bytes.len() && bytes[i + 1] == b'S' {
-            let mut j = i + 2;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 2 && j < bytes.len() && bytes[j] == b']' {
-                let label = &text[i + 1..j];
-                if seen.insert(label.to_string()) {
-                    result.push(label.to_string());
-                }
-                i = j + 1;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    result
+    citation_groups(text)
+        .flat_map(|(_, _, group)| split_labels(group))
+        .map(canonical_label)
+        .filter(|label| seen.insert(label.clone()))
+        .collect()
 }
 
-/// Rewrites `[S#]` citation labels in `text` from `from` source lines to the matching labels in `to`
+/// Rewrites individual and grouped citation labels in `text` from `from` source lines to the matching labels in `to`
 /// (matched by `recording_key`, `start_ms`, and `segment_id`), stripping citations that have no match in `to`.
 #[must_use]
 pub fn relabel_citations(text: &str, from: &[SourceLine], to: &[SourceLine]) -> String {
@@ -128,36 +141,29 @@ pub fn relabel_citations(text: &str, from: &[SourceLine], to: &[SourceLine]) -> 
     }
     let mut mapping = BTreeMap::new();
     for line in from {
-        mapping.insert(line.label.as_str(), target.get(&key_of(line)).copied());
+        mapping.insert(
+            canonical_label(&line.label),
+            target.get(&key_of(line)).copied(),
+        );
     }
 
     let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
     let mut cursor = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'[' && i + 3 < bytes.len() && bytes[i + 1] == b'S' {
-            let mut j = i + 2;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
+    for (start, end, group) in citation_groups(text) {
+        out.push_str(&text[cursor..start]);
+        let mut labels = split_labels(group)
+            .filter_map(|label| mapping.get(&canonical_label(label)).copied().flatten());
+        if let Some(first) = labels.next() {
+            out.push('[');
+            out.push_str(first);
+            for label in labels {
+                out.push_str(", ");
+                out.push_str(label);
             }
-            if j > i + 2 && j < bytes.len() && bytes[j] == b']' {
-                out.push_str(&text[cursor..i]);
-                let old_label = &text[i + 1..j];
-                if let Some(Some(new_label)) = mapping.get(old_label) {
-                    out.push('[');
-                    out.push_str(new_label);
-                    out.push(']');
-                }
-                i = j + 1;
-                cursor = i;
-                continue;
-            }
+            out.push(']');
         }
-        i += 1;
+        cursor = end;
     }
-    if cursor < text.len() {
-        out.push_str(&text[cursor..]);
-    }
+    out.push_str(&text[cursor..]);
     out
 }

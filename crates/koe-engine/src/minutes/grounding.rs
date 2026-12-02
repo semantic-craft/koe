@@ -34,13 +34,6 @@ pub enum MinutesValidationError {
         /// The missing or invalid citation, if any.
         invalid_id: Option<SegmentId>,
     },
-    /// A chunk/merge node cited a [`SegmentId`] outside its permitted `allowed_sources` subset.
-    NodeCitedDisallowedSource {
-        /// The chunk or merge node identifier.
-        node_id: String,
-        /// The disallowed citation.
-        disallowed_id: SegmentId,
-    },
     /// A `terms[].heard` variant did not appear verbatim in any cited `S{k}` segment.
     UngroundedHeardVariant {
         /// Canonical term name.
@@ -55,7 +48,7 @@ pub enum MinutesValidationError {
         claim: String,
     },
     /// A claim synthesized a calculation ratio (`基数`, `按...计算`, `基于...计算`, `按...比例...缴纳/计算`)
-    /// with a percentage without a single cited sentence containing both `工资`/`基数` and a percentage.
+    /// with a percentage without a single cited sentence supporting that calculation.
     BaselessRatioCalculation {
         /// The rejected calculation ratio claim text.
         claim: String,
@@ -70,110 +63,192 @@ pub enum MinutesValidationError {
     },
 }
 
-fn contains_percentage(text: &str) -> bool {
-    !extract_percentage_tokens(text).is_empty() || text.contains("百分之")
-}
+const CHINESE_PERCENT_PREFIX: &str = "百分之";
 
 fn extract_percentage_tokens(text: &str) -> Vec<String> {
+    const PERCENT: [char; 7] = ['p', 'e', 'r', 'c', 'e', 'n', 't'];
+
     let mut tokens = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    let mut i = 0usize;
-
-    while i < n {
-        if chars[i].is_ascii_digit() {
-            let start = i;
-            while i < n && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i + 1 < n && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
-                i += 1;
-                while i < n && chars[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            let num_end = i;
-            let mut ws = i;
-            while ws < n && (chars[ws] == ' ' || chars[ws] == '\t') {
-                ws += 1;
-            }
-            if ws < n && (chars[ws] == '%' || chars[ws] == '％') {
-                let num_str: String = chars[start..num_end].iter().collect();
-                tokens.push(format!("{num_str}%"));
-                i = ws + 1;
-                continue;
-            }
-            continue;
-        }
-
-        if i + 3 <= n && chars[i] == '百' && chars[i + 1] == '分' && chars[i + 2] == '之' {
-            let start = i;
+    let chars: Vec<char> = text
+        .chars()
+        .map(|ch| match ch {
+            '０'..='９' => char::from_u32(ch as u32 - '０' as u32 + '0' as u32).unwrap_or(ch),
+            '％' => '%',
+            '．' => '.',
+            _ => ch,
+        })
+        .collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let start = i;
+        let chinese_prefix = chars[i..].starts_with(&['百', '分', '之']);
+        if chinese_prefix {
             i += 3;
-            let num_start = i;
-            while i < n
-                && (chars[i].is_ascii_digit()
-                    || matches!(
-                        chars[i],
-                        '.' | '点'
-                            | '零'
-                            | '一'
-                            | '二'
-                            | '两'
-                            | '三'
-                            | '四'
-                            | '五'
-                            | '六'
-                            | '七'
-                            | '八'
-                            | '九'
-                            | '十'
-                            | '百'
-                    ))
+            while chars.get(i).is_some_and(|ch| ch.is_whitespace()) {
+                i += 1;
+            }
+            let number_start = i;
+            while chars
+                .get(i)
+                .is_some_and(|&ch| numeral_digit(ch).is_some() || matches!(ch, '十' | '百'))
             {
                 i += 1;
             }
-            if i > num_start {
-                let tok: String = chars[start..i].iter().collect();
-                tokens.push(tok);
-                continue;
+            if i > number_start {
+                if chars.get(i).is_some_and(|ch| matches!(ch, '.' | '点'))
+                    && chars.get(i + 1).copied().and_then(numeral_digit).is_some()
+                {
+                    i += 1;
+                    while chars.get(i).copied().and_then(numeral_digit).is_some() {
+                        i += 1;
+                    }
+                }
+                tokens.push(chars[start..i].iter().collect());
+            } else {
+                // An incomplete percentage must still trigger formula checks.
+                tokens.push(CHINESE_PERCENT_PREFIX.to_owned());
             }
+            continue;
         }
-        i += 1;
+        if chars[i].is_ascii_digit() {
+            i = ascii_number_end(&chars, i);
+        } else {
+            i += 1;
+        }
+        if !chars[start].is_ascii_digit() {
+            continue;
+        }
+
+        let mut suffix = i;
+        while chars.get(suffix).is_some_and(|ch| matches!(ch, ' ' | '\t')) {
+            suffix += 1;
+        }
+        let end = if chars.get(suffix).is_some_and(|ch| *ch == '%') {
+            suffix + 1
+        } else if suffix > i
+            && chars
+                .get(suffix..suffix + PERCENT.len())
+                .is_some_and(|word| {
+                    word.iter()
+                        .zip(PERCENT)
+                        .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+                })
+            && chars
+                .get(suffix + PERCENT.len())
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+        {
+            suffix + PERCENT.len()
+        } else {
+            continue;
+        };
+        tokens.push(chars[start..end].iter().collect());
+        i = end;
     }
     tokens
 }
 
+fn ascii_number_end(chars: &[char], mut end: usize) -> usize {
+    while chars.get(end).is_some_and(char::is_ascii_digit) {
+        end += 1;
+    }
+    if chars.get(end) == Some(&'.') && chars.get(end + 1).is_some_and(char::is_ascii_digit) {
+        end += 1;
+        while chars.get(end).is_some_and(char::is_ascii_digit) {
+            end += 1;
+        }
+    }
+    end
+}
+
 fn normalize_percentage_value(token: &str) -> String {
-    if let Some(rest) = token.strip_prefix("百分之") {
-        let converted = chinese_num_to_ascii(rest);
-        format!("{converted}%")
+    let number = if let Some(rest) = token.strip_prefix(CHINESE_PERCENT_PREFIX) {
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return token.to_owned();
+        }
+        let Some(converted) = chinese_num_to_ascii(rest) else {
+            return token.to_owned();
+        };
+        converted
     } else {
         token
-            .trim()
-            .trim_end_matches(['%', '％'])
-            .trim()
-            .to_string()
-            + "%"
+            .trim_end_matches(|ch: char| !ch.is_ascii_digit())
+            .to_owned()
+    };
+    let (whole, fractional) = number.split_once('.').unwrap_or((&number, ""));
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let fractional = fractional.trim_end_matches('0');
+    if fractional.is_empty() {
+        whole.to_owned()
+    } else {
+        format!("{whole}.{fractional}")
     }
 }
 
-fn chinese_num_to_ascii(s: &str) -> String {
-    if s.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return s.to_string();
+fn numeral_digit(ch: char) -> Option<char> {
+    match ch {
+        '0'..='9' => Some(ch),
+        '零' | '〇' => Some('0'),
+        '一' => Some('1'),
+        '二' | '两' => Some('2'),
+        '三' => Some('3'),
+        '四' => Some('4'),
+        '五' => Some('5'),
+        '六' => Some('6'),
+        '七' => Some('7'),
+        '八' => Some('8'),
+        '九' => Some('9'),
+        _ => None,
     }
-    match s {
-        "十" => "10".to_string(),
-        "二十" => "20".to_string(),
-        "三十" => "30".to_string(),
-        "四十" => "40".to_string(),
-        "五十" => "50".to_string(),
-        "六十" => "60".to_string(),
-        "七十" => "70".to_string(),
-        "八十" => "80".to_string(),
-        "九十" => "90".to_string(),
-        "一百" => "100".to_string(),
-        _ => s.replace('点', "."),
+}
+
+fn chinese_num_to_ascii(number: &str) -> Option<String> {
+    fn digit(text: &str) -> Option<u32> {
+        let mut chars = text.chars();
+        let value = numeral_digit(chars.next()?)?.to_digit(10)?;
+        chars.next().is_none().then_some(value)
     }
+
+    fn under_hundred(text: &str) -> Option<u32> {
+        let Some((tens, ones)) = text.split_once('十') else {
+            return digit(text);
+        };
+        let tens = if tens.is_empty() { 1 } else { digit(tens)? };
+        let ones = if ones.is_empty() { 0 } else { digit(ones)? };
+        (tens > 0).then_some(tens * 10 + ones)
+    }
+
+    let (whole, fractional) = number.split_once(['点', '.']).unwrap_or((number, ""));
+    let mut normalized = if let Some((hundreds, rest)) = whole.split_once('百') {
+        let hundreds = if whole == "百" {
+            1
+        } else {
+            digit(hundreds).filter(|&value| value > 0)?
+        };
+        let tail = if rest.is_empty() {
+            0
+        } else if let Some(ones) = rest.strip_prefix(['零', '〇']) {
+            digit(ones)?
+        } else {
+            under_hundred(rest).filter(|&value| value >= 10)?
+        };
+        (hundreds * 100 + tail).to_string()
+    } else if whole.contains('十') {
+        under_hundred(whole)?.to_string()
+    } else {
+        whole
+            .chars()
+            .map(numeral_digit)
+            .collect::<Option<String>>()?
+    };
+    if !fractional.is_empty() {
+        normalized.push('.');
+        for ch in fractional.chars() {
+            normalized.push(numeral_digit(ch)?);
+        }
+    }
+    Some(normalized)
 }
 
 fn contains_wage_keyword(text: &str) -> bool {
@@ -181,45 +256,42 @@ fn contains_wage_keyword(text: &str) -> bool {
     WAGE_KEYWORDS.iter().any(|kw| text.contains(kw))
 }
 
+fn contains_percentage(text: &str) -> bool {
+    text.contains(CHINESE_PERCENT_PREFIX) || !extract_percentage_tokens(text).is_empty()
+}
+
 fn contains_ratio_calculation_pattern(text: &str) -> bool {
-    if text.contains("基数") {
-        return true;
-    }
-    for clause in text.split(['。', '；', '\n']) {
-        let chars: Vec<char> = clause.chars().collect();
-        let n = chars.len();
-        for i in 0..n {
-            if i + 1 < n && chars[i] == '基' && chars[i + 1] == '于' {
-                let rest: String = chars[i + 2..(i + 2 + 26).min(n)].iter().collect();
-                if let Some(pos) = rest.find("计算") {
-                    if rest[..pos].chars().count() <= 24 {
-                        return true;
-                    }
-                }
-            }
-            if chars[i] == '按' {
-                let window: String = chars[i + 1..(i + 1 + 48).min(n)].iter().collect();
-                if let Some(pos) = window.find("计算") {
-                    if window[..pos].chars().count() <= 24 {
-                        return true;
-                    }
-                }
-                if let Some(p_pos) = window.find("比例") {
-                    if window[..p_pos].chars().count() <= 24 {
-                        let after_ratio = &window[p_pos + "比例".len()..];
-                        for target in ["缴纳", "计算"] {
-                            if let Some(t_pos) = after_ratio.find(target) {
-                                if after_ratio[..t_pos].chars().count() <= 16 {
-                                    return true;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
+    text.contains("基数")
+        || clauses(text).any(|clause| {
+            // The percentage is the operand of the calculation, before its verb.
+            let calculation = ["按", "基于", "以"].into_iter().any(|marker| {
+                clause.match_indices(marker).any(|(offset, _)| {
+                    let expression = &clause[offset + marker.len()..];
+                    ["计算", "核算", "折算"].into_iter().any(|verb| {
+                        expression.split_once(verb).is_some_and(|(operand, _)| {
+                            operand.chars().count() <= 24 && contains_percentage(operand)
+                        })
+                    })
+                })
+            });
+            let contribution = clause.split_once("比例").is_some_and(|(operand, payment)| {
+                contains_percentage(operand)
+                    && payment
+                        .find("缴纳")
+                        .is_some_and(|offset| payment[..offset].chars().count() <= 16)
+            });
+            calculation || contribution
+        })
+}
+
+fn clauses(text: &str) -> impl Iterator<Item = &str> {
+    // ASCII periods also occur inside decimal numbers.
+    text.split(['。', '；', '！', '？', ';', '!', '?', '\n'])
+        .flat_map(|part| part.split(". "))
+}
+
+fn contains_multiplication(text: &str) -> bool {
+    text.contains("乘以") || text.contains(['×', '*'])
 }
 
 fn validate_claim_grounding_inner(
@@ -243,51 +315,87 @@ fn validate_claim_grounding_inner(
         }
     }
 
-    if !contains_percentage(claim) {
+    let claim_pcts = extract_percentage_tokens(claim);
+    if claim_pcts.is_empty() {
         return Ok(());
     }
 
-    let wage_in_same_clause = claim
-        .split(['。', '；', '！', '？', '\n'])
-        .any(|clause| contains_percentage(clause) && contains_wage_keyword(clause));
-    let wage_with_mult = contains_wage_keyword(claim)
-        && (claim.contains("乘以") || claim.contains('×') || claim.contains('*'));
-    let has_ratio_calc = contains_ratio_calculation_pattern(claim);
-
-    let single_segment_grounds_wage_and_pct = citations.iter().any(|&id| {
-        spine.get(id).is_some_and(|seg| {
-            contains_percentage(&seg.text)
-                && (contains_wage_keyword(&seg.text) || seg.text.contains("基数"))
+    let source_clauses: Vec<_> = citations
+        .iter()
+        .filter_map(|&id| spine.get(id))
+        .flat_map(|seg| clauses(&seg.text))
+        .map(|clause| (clause, extract_percentage_tokens(clause)))
+        .filter(|(_, percentages)| !percentages.is_empty())
+        .map(|(clause, percentages)| {
+            let percentages: Vec<_> = percentages
+                .iter()
+                .filter(|value| value.as_str() != CHINESE_PERCENT_PREFIX)
+                .map(|value| normalize_percentage_value(value))
+                .collect();
+            (clause, percentages)
         })
-    });
+        .collect();
 
-    if (wage_in_same_clause || wage_with_mult) && !single_segment_grounds_wage_and_pct {
+    let grounds = |claim_pcts: &[String], context: fn(&str) -> bool| {
+        source_clauses.iter().any(|(source, source_pcts)| {
+            context(source)
+                && claim_pcts
+                    .iter()
+                    .all(|value| source_pcts.contains(&normalize_percentage_value(value)))
+        })
+    };
+    let has_wage_multiplication = contains_wage_keyword(claim) && contains_multiplication(claim);
+    let has_ratio = contains_ratio_calculation_pattern(claim);
+    let mut checked_wage_multiplication = false;
+    let mut checked_ratio = false;
+    for clause in clauses(claim) {
+        let percentages = extract_percentage_tokens(clause);
+        if percentages.is_empty() {
+            continue;
+        }
+        let wage = contains_wage_keyword(clause)
+            || (has_wage_multiplication && contains_multiplication(clause));
+        if wage {
+            checked_wage_multiplication |= contains_multiplication(clause);
+            if !grounds(&percentages, |source| {
+                contains_wage_keyword(source) || source.contains("基数")
+            }) {
+                return Err(MinutesValidationError::UngroundedWageCalculation {
+                    claim: claim.to_string(),
+                });
+            }
+        }
+        if contains_ratio_calculation_pattern(clause) {
+            checked_ratio = true;
+            let context = if wage || clause.contains("基数") {
+                |source: &str| {
+                    (contains_wage_keyword(source) || source.contains("基数"))
+                        && contains_ratio_calculation_pattern(source)
+                }
+            } else {
+                contains_ratio_calculation_pattern
+            };
+            if !grounds(&percentages, context) {
+                return Err(MinutesValidationError::BaselessRatioCalculation {
+                    claim: claim.to_string(),
+                });
+            }
+        }
+    }
+    if has_wage_multiplication && !checked_wage_multiplication {
         return Err(MinutesValidationError::UngroundedWageCalculation {
             claim: claim.to_string(),
         });
     }
-
-    if has_ratio_calc && !single_segment_grounds_wage_and_pct {
+    if has_ratio && !checked_ratio {
         return Err(MinutesValidationError::BaselessRatioCalculation {
             claim: claim.to_string(),
         });
     }
 
     if check_uncited_percentage_number {
-        let claim_pcts = extract_percentage_tokens(claim);
         for pct in claim_pcts {
-            let norm = normalize_percentage_value(&pct);
-            let found_in_cited = citations.iter().any(|&id| {
-                spine.get(id).is_some_and(|seg| {
-                    if seg.text.contains(&pct) {
-                        return true;
-                    }
-                    extract_percentage_tokens(&seg.text)
-                        .iter()
-                        .any(|s_pct| normalize_percentage_value(s_pct) == norm)
-                })
-            });
-            if !found_in_cited {
+            if !grounds(std::slice::from_ref(&pct), |_| true) {
                 return Err(MinutesValidationError::UncitedPercentageNumber {
                     claim: claim.to_string(),
                     percentage: pct,

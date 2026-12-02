@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::domain::SegmentId;
+use crate::domain::{SegmentId, UtteranceSegment};
 use crate::hash::sha256;
 
 const fn pack_pair(c1: char, c2: char) -> u32 {
@@ -64,63 +65,81 @@ fn is_cjk_ideograph(c: char) -> bool {
     ('\u{4E00}'..='\u{9FFF}').contains(&c)
 }
 
-#[must_use]
-fn stem_latin_token(token: &str) -> &str {
+fn stem_latin_token(token: &str) -> Cow<'_, str> {
     if token.len() < 4 || !token.bytes().all(|b| b.is_ascii_lowercase()) {
-        return token;
+        return Cow::Borrowed(token);
     }
-    for suffix in [
-        "ings", "edly", "tion", "ment", "ing", "ies", "ed", "es", "ly", "s",
-    ] {
-        if let Some(stem) = token.strip_suffix(suffix) {
-            if stem.len() >= 3 {
-                return stem;
-            }
+    if let Some(stem) = token.strip_suffix("ies").filter(|stem| stem.len() >= 2) {
+        return Cow::Owned(format!("{stem}y"));
+    }
+    for suffix in ["ings", "edly", "tion", "ment", "ing", "ed", "es", "ly", "s"] {
+        if let Some(stem) = token.strip_suffix(suffix).filter(|stem| stem.len() >= 3) {
+            return Cow::Borrowed(stem);
         }
     }
-    token
+    Cow::Borrowed(token)
 }
 
-fn for_each_cjk_bigram(text: &str, mut on_bigram: impl FnMut(u32)) -> u32 {
-    let mut char_len = 0u32;
-    let mut prev_han: Option<char> = None;
-    for ch in text.chars() {
-        char_len = char_len.saturating_add(1);
+fn for_each_cjk_term(text: &str, include_unigrams: bool, mut on_term: impl FnMut(u32)) -> u32 {
+    let mut length = 0u32;
+    let mut previous = '\0';
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        length = length.saturating_add(1);
         if is_cjk_ideograph(ch) {
-            if let Some(prev) = prev_han {
-                let key = pack_pair(prev, ch);
+            if include_unigrams {
+                on_term(pack_pair(ch, '\0'));
+            }
+            if is_cjk_ideograph(previous) {
+                let key = pack_pair(previous, ch);
                 if !is_stop_pair_key(key) {
-                    on_bigram(key);
+                    on_term(key);
                 }
             }
-            prev_han = Some(ch);
-        } else {
-            prev_han = None;
+        } else if ch.is_ascii_alphanumeric()
+            && !previous.is_ascii_alphanumeric()
+            && chars
+                .peek()
+                .is_none_or(|next| !next.is_ascii_alphanumeric())
+        {
+            let ascii = ch.to_ascii_lowercase();
+            if is_cjk_ideograph(previous) {
+                on_term(pack_pair(previous, ascii));
+            }
+            if let Some(&next) = chars.peek().filter(|&&next| is_cjk_ideograph(next)) {
+                on_term(pack_pair(ascii, next));
+            }
         }
+        previous = ch;
     }
-    char_len
+    length
 }
 
 fn latin_tokens(text: &str) -> impl Iterator<Item = &str> {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    std::iter::from_fn(move || {
-        while i < bytes.len() {
-            if bytes[i].is_ascii_alphanumeric() {
-                let start = i;
-                i += 1;
-                while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
-                    i += 1;
-                }
-                if i - start >= 2 {
-                    return Some(&text[start..i]);
-                }
-            } else {
-                i += 1;
+    text.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| word.len() >= 2)
+}
+
+fn for_each_camel_part(word: &str, mut on_part: impl FnMut(&str)) {
+    let bytes = word.as_bytes();
+    let mut start = 0;
+    for i in 1..bytes.len() {
+        let current = bytes[i];
+        let previous = bytes[i - 1];
+        if current.is_ascii_uppercase()
+            && (previous.is_ascii_lowercase()
+                || previous.is_ascii_digit()
+                || bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase))
+        {
+            if i - start >= 2 {
+                on_part(&word[start..i]);
             }
+            start = i;
         }
-        None
-    })
+    }
+    if start != 0 && word.len() - start >= 2 {
+        on_part(&word[start..]);
+    }
 }
 
 fn for_each_latin_term_with_scratch(
@@ -128,20 +147,24 @@ fn for_each_latin_term_with_scratch(
     scratch: &mut String,
     mut on_term: impl FnMut(&str),
 ) {
-    for raw in latin_tokens(text) {
-        let tok = if raw.bytes().all(|b| !b.is_ascii_uppercase()) {
-            raw
-        } else {
+    let mut emit = |raw: &str| {
+        let token = if raw.bytes().any(|b| b.is_ascii_uppercase()) {
             scratch.clear();
             scratch.push_str(raw);
             scratch.make_ascii_lowercase();
             scratch.as_str()
+        } else {
+            raw
         };
-        on_term(tok);
-        let stem = stem_latin_token(tok);
-        if stem != tok {
-            on_term(stem);
+        on_term(token);
+        let stem = stem_latin_token(token);
+        if stem != token {
+            on_term(&stem);
         }
+    };
+    for raw in latin_tokens(text) {
+        emit(raw);
+        for_each_camel_part(raw, &mut emit);
     }
 }
 
@@ -151,8 +174,11 @@ fn for_each_latin_term(text: &str, on_term: impl FnMut(&str)) {
 }
 
 fn extract_query_terms(query: &str) -> (BTreeSet<u32>, BTreeSet<String>) {
+    let trimmed = query.trim_matches(|ch: char| !ch.is_alphanumeric());
+    let single_han =
+        trimmed.chars().count() == 1 && trimmed.chars().next().is_some_and(is_cjk_ideograph);
     let mut cjk_keys = BTreeSet::new();
-    let _ = for_each_cjk_bigram(query, |key| {
+    for_each_cjk_term(query, single_han, |key| {
         cjk_keys.insert(key);
     });
     let mut latin_keys = BTreeSet::new();
@@ -166,7 +192,7 @@ fn extract_query_terms(query: &str) -> (BTreeSet<u32>, BTreeSet<String>) {
 
 fn document_terms(text: &str) -> (u32, BTreeMap<u32, u16>, BTreeMap<String, u16>) {
     let mut cjk: BTreeMap<u32, u16> = BTreeMap::new();
-    let char_len = for_each_cjk_bigram(text, |key| {
+    let char_len = for_each_cjk_term(text, true, |key| {
         let count = cjk.entry(key).or_default();
         *count = count.saturating_add(1);
     });
@@ -421,7 +447,7 @@ pub fn rank_texts(query: &str, texts: &[&str], limit: usize) -> Vec<usize> {
 
     for (doc_idx, &text) in texts.iter().enumerate() {
         if !cjk_term_ids.is_empty() {
-            let _ = for_each_cjk_bigram(text, |key| {
+            let _ = for_each_cjk_term(text, true, |key| {
                 if let Some(&tid) = cjk_term_ids.get(&key) {
                     if doc_seen[tid] != doc_idx {
                         doc_seen[tid] = doc_idx;
@@ -477,9 +503,12 @@ enum Term {
 }
 
 type SegmentPostings = Vec<(SegmentId, u16)>;
+type TitlePostings = BTreeMap<Arc<str>, u16>;
+
+const MAX_INDEXED_TITLE_CHARS: usize = 4_096;
 
 const CACHE_MAGIC: &[u8; 8] = b"KOEIDX01";
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 const CACHE_HEADER_BYTES: usize = CACHE_MAGIC.len() + 4 + 32;
 const CACHE_CHECKSUM_BYTES: usize = 32;
 
@@ -507,6 +536,8 @@ struct IndexedRecord {
     lengths: BTreeMap<SegmentId, u32>,
     total_chars: u64,
     terms: Vec<Term>,
+    title_length: u32,
+    title_terms: Vec<Term>,
 }
 
 /// Ranked hit in an incremental workspace search.
@@ -527,6 +558,8 @@ pub struct WorkspaceSearchHit {
 pub struct WorkspaceSearchIndex {
     records: BTreeMap<Arc<str>, IndexedRecord>,
     postings: BTreeMap<Term, PostingList>,
+    title_postings: BTreeMap<Term, TitlePostings>,
+    total_title_chars: u64,
     doc_count: usize,
     total_chars: u64,
 }
@@ -537,6 +570,16 @@ impl WorkspaceSearchIndex {
 
     /// Replaces all indexed segments for a record. An empty slice removes the record.
     pub fn upsert_record(&mut self, record_id: &str, segments: &[(SegmentId, &str)]) {
+        self.upsert_titled_record(record_id, "", segments);
+    }
+
+    /// Indexes the record title once and the transcript segments separately. An empty slice removes the record.
+    pub fn upsert_titled_record(
+        &mut self,
+        record_id: &str,
+        title: &str,
+        segments: &[(SegmentId, &str)],
+    ) {
         self.remove_record(record_id);
         if segments.is_empty() {
             return;
@@ -556,6 +599,78 @@ impl WorkspaceSearchIndex {
             }
         }
         self.insert_record(record_id.into(), lengths, postings);
+        self.update_title(record_id, title);
+    }
+
+    /// Indexes transcript text and its speaker labels, with a separate record title.
+    pub fn upsert_transcript(
+        &mut self,
+        record_id: &str,
+        title: &str,
+        segments: &[UtteranceSegment],
+    ) {
+        let documents: Vec<_> = segments
+            .iter()
+            .map(|segment| {
+                let speaker = segment.speaker.as_deref().unwrap_or_default();
+                let text = if speaker.is_empty() {
+                    Cow::Borrowed(segment.text.as_str())
+                } else {
+                    Cow::Owned(format!("{speaker} {}", segment.text))
+                };
+                (segment.id, text)
+            })
+            .collect();
+        let borrowed: Vec<_> = documents
+            .iter()
+            .map(|(id, text)| (*id, text.as_ref()))
+            .collect();
+        self.upsert_titled_record(record_id, title, &borrowed);
+    }
+
+    /// Updates a record's title index after a rename or after restoring cached segments.
+    pub fn update_title(&mut self, record_id: &str, title: &str) {
+        let Some((key, _)) = self.records.get_key_value(record_id) else {
+            return;
+        };
+        let key = Arc::clone(key);
+        self.remove_title(record_id);
+        let end = title
+            .char_indices()
+            .nth(MAX_INDEXED_TITLE_CHARS)
+            .map_or(title.len(), |(offset, _)| offset);
+        let (length, cjk, latin) = document_terms(&title[..end]);
+        if let Some(record) = self.records.get_mut(record_id) {
+            record.title_length = length;
+            self.total_title_chars += u64::from(length);
+            for (term, tf) in cjk
+                .into_iter()
+                .map(|(term, tf)| (Term::Cjk(term), tf))
+                .chain(latin.into_iter().map(|(term, tf)| (Term::Latin(term), tf)))
+            {
+                self.title_postings
+                    .entry(term.clone())
+                    .or_default()
+                    .insert(Arc::clone(&key), tf);
+                record.title_terms.push(term);
+            }
+        }
+    }
+
+    fn remove_title(&mut self, record_id: &str) {
+        if let Some(record) = self.records.get_mut(record_id) {
+            self.total_title_chars -= u64::from(std::mem::take(&mut record.title_length));
+            for term in record.title_terms.drain(..) {
+                if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                    self.title_postings.entry(term)
+                {
+                    entry.get_mut().remove(record_id);
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
+                }
+            }
+        }
     }
 
     fn insert_record(
@@ -580,12 +695,15 @@ impl WorkspaceSearchIndex {
                 lengths,
                 total_chars,
                 terms,
+                title_length: 0,
+                title_terms: Vec::new(),
             },
         );
     }
 
     /// Removes all postings and corpus statistics for the given record, if present.
     pub fn remove_record(&mut self, record_id: &str) {
+        self.remove_title(record_id);
         let Some(record) = self.records.remove(record_id) else {
             return;
         };
@@ -633,11 +751,29 @@ impl WorkspaceSearchIndex {
         let n = doc_count as f64;
         let avgdl = (total_chars as f64 / n).max(1.0);
         let mut scores = BTreeMap::<(&str, SegmentId), f64>::new();
+        let mut title_scores = BTreeMap::<&str, f64>::new();
+        let title_count = self.records.len() as f64;
+        let avg_title_len = (self.total_title_chars as f64 / title_count).max(1.0);
         for term in cjk
             .into_iter()
             .map(Term::Cjk)
             .chain(latin.into_iter().map(Term::Latin))
         {
+            if let Some(postings) = self.title_postings.get(&term) {
+                if let Some(id) = scope_record_id {
+                    if let Some(&tf) = postings.get(id) {
+                        let length = self.records[id].title_length;
+                        *title_scores.entry(id).or_default() +=
+                            term_score(mode, 2.0_f64.ln(), tf, length, f64::from(length).max(1.0));
+                    }
+                } else {
+                    let idf = (1.0 + title_count / postings.len() as f64).ln();
+                    for (id, &tf) in postings {
+                        *title_scores.entry(id).or_default() +=
+                            term_score(mode, idf, tf, self.records[id].title_length, avg_title_len);
+                    }
+                }
+            }
             let Some(list) = self.postings.get(&term) else {
                 continue;
             };
@@ -661,6 +797,23 @@ impl WorkspaceSearchIndex {
                 for (id, postings) in &list.records {
                     accumulate(id.as_ref(), &self.records[id], postings, idf);
                 }
+            }
+        }
+
+        // A matched title boosts the best transcript hit, or supplies one opening
+        // segment when no segment matched the query.
+        for (id, title_score) in title_scores {
+            if let Some((&first, _)) = self.records[id].lengths.first_key_value() {
+                let mut best = (first, 0.0);
+                for (&(hit_record, segment), &score) in scores.range((id, first)..) {
+                    if hit_record != id {
+                        break;
+                    }
+                    if score > best.1 {
+                        best = (segment, score);
+                    }
+                }
+                *scores.entry((id, best.0)).or_default() += title_score;
             }
         }
 
@@ -712,9 +865,7 @@ impl WorkspaceSearchIndex {
             let expected = segments.map(|(id, speaker, text)| {
                 let (text_len, text_terms) = segment_shape(text);
                 let (speaker_len, speaker_terms) = segment_shape(speaker);
-                let len = text_len
-                    .saturating_add(speaker_len)
-                    .saturating_add(u32::from(!speaker.is_empty()));
+                let len = with_prefix_length(text_len, speaker_len);
                 (id, len, text_terms || speaker_terms)
             });
             if !actual.eq(expected) {
@@ -724,7 +875,7 @@ impl WorkspaceSearchIndex {
         indexed.next().is_none()
     }
 
-    /// Encodes a deterministic snapshot for the corpus. Returns `None` if it exceeds
+    /// Encodes a deterministic snapshot of segment postings. Titles are restored separately. Returns `None` if it exceeds
     /// the decoder's size limits or storage for the encoded snapshot cannot be reserved.
     #[must_use]
     pub fn try_to_bytes(&self, content_digest: &[u8; 32]) -> Option<Vec<u8>> {
@@ -829,9 +980,14 @@ impl WorkspaceSearchIndex {
     }
 }
 
+fn with_prefix_length(text: u32, prefix: u32) -> u32 {
+    text.saturating_add(prefix)
+        .saturating_add(u32::from(prefix != 0))
+}
+
 fn segment_shape(text: &str) -> (u32, bool) {
     let mut cjk = false;
-    let length = for_each_cjk_bigram(text, |_| cjk = true);
+    let length = for_each_cjk_term(text, true, |_| cjk = true);
     (length, cjk || latin_tokens(text).next().is_some())
 }
 
@@ -873,9 +1029,15 @@ impl<'a> CacheReader<'a> {
         match self.take::<1>()?[0] {
             0 => {
                 let key = self.u32()?;
-                let valid = |value| char::from_u32(value).is_some_and(is_cjk_ideograph);
-                (valid(key >> 16) && valid(key & 0xffff) && !is_stop_pair_key(key))
-                    .then_some(Term::Cjk(key))
+                let left = char::from_u32(key >> 16)?;
+                let right = char::from_u32(key & 0xffff)?;
+                let ascii = |ch: char| ch.is_ascii_lowercase() || ch.is_ascii_digit();
+                let valid = if is_cjk_ideograph(left) {
+                    right == '\0' || ascii(right) || is_cjk_ideograph(right)
+                } else {
+                    ascii(left) && is_cjk_ideograph(right)
+                };
+                (valid && !is_stop_pair_key(key)).then_some(Term::Cjk(key))
             }
             1 => {
                 let word = self.string()?;

@@ -258,6 +258,7 @@ fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
                 "Running",
                 "SpeakerAlice",
                 "SpeakerBob",
+                "updated title",
                 "上海",
                 "我们",
                 "",
@@ -554,4 +555,171 @@ fn purge_retries_cache_cleanup_after_refresh_and_unlink_both_fail() {
         .unwrap()
         .windows(b"alpha".len())
         .any(|word| word == b"alpha"));
+}
+
+#[test]
+fn title_search_survives_rename_and_v2_cache_rebuild_without_rewriting_workspace() {
+    let dir = Directory::new();
+    let mut store = seed(&dir);
+    let primary = dir.0.join(PRODUCT_WORKSPACE_FILE);
+    let cache = dir.0.join(CACHE);
+    store
+        .transact(|workspace| workspace.rename_record("a", "A股 OrionQueries"))
+        .unwrap();
+    assert_eq!(
+        store
+            .search(&SearchScope::All, "A股 query", 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    let before_rename = fs::read(&cache).unwrap();
+    store
+        .transact(|workspace| workspace.rename_record("a", "B站 预算税"))
+        .unwrap();
+    assert_text(&store, "alpha", "A股 query");
+    assert_eq!(store.search(&SearchScope::All, "B站", 10).unwrap().len(), 1);
+    drop(store);
+
+    let saved = fs::read(&primary).unwrap();
+    let version_three = fs::read(&cache).unwrap();
+    assert_ne!(before_rename, version_three);
+    // Give v2 framing a valid checksum so reopening must reject the version.
+    let mut v2 = version_three.clone();
+    v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let body_end = v2.len() - 32;
+    let checksum = koe_engine::hash::sha256(&v2[..body_end]);
+    v2[body_end..].copy_from_slice(&checksum);
+    fs::write(&cache, v2).unwrap();
+    let reopened = dir.open();
+    assert_eq!(
+        reopened.search(&SearchScope::All, "税", 10).unwrap()[0].quote,
+        "alpha"
+    );
+    assert_eq!(fs::read(&cache).unwrap(), version_three);
+    assert_eq!(fs::read(&primary).unwrap(), saved);
+    drop(reopened);
+
+    let guard = arm_fs_fault(
+        FsFaultPoint::SearchIndexCacheWrite,
+        0,
+        "valid v3 must be reused",
+    );
+    let reopened = dir.open();
+    assert_eq!(
+        reopened.search(&SearchScope::All, "B站", 10).unwrap().len(),
+        1
+    );
+    assert!(check(FsFaultPoint::SearchIndexCacheWrite).is_err());
+    drop(guard);
+    drop(reopened);
+
+    let mut snapshot: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    snapshot["records"][0]["title"] = "A股 预算税".into();
+    let restored = serde_json::to_vec(&snapshot).unwrap();
+    fs::write(&primary, &restored).unwrap();
+    let reopened = dir.open();
+    assert_eq!(
+        reopened.search(&SearchScope::All, "A股", 10).unwrap().len(),
+        1
+    );
+    assert!(reopened
+        .search(&SearchScope::All, "B站", 10)
+        .unwrap()
+        .is_empty());
+    assert_ne!(fs::read(&cache).unwrap(), version_three);
+    assert_eq!(fs::read(&primary).unwrap(), restored);
+}
+
+#[test]
+fn existing_periodic_wage_ratio_minutes_reopen_byte_exactly() {
+    assert_existing_ratio_minutes_reopen_byte_exactly("按工资的 15% 这一比例逐月缴纳");
+}
+
+#[test]
+fn existing_ticket_reimbursement_minutes_reopen_byte_exactly() {
+    assert_existing_ratio_minutes_reopen_byte_exactly("按票价的80%计算机票报销金额，随工资发放。");
+}
+
+fn assert_existing_ratio_minutes_reopen_byte_exactly(text: &str) {
+    use koe_engine::minutes::parse_meeting_minutes_json;
+    use koe_engine::product::AnalysisStage;
+
+    let dir = Directory::new();
+    let mut store = seed(&dir);
+    store.transact(|workspace| {
+        let key = workspace.begin_analysis("a", AnalysisStage::Summarizing)?;
+        let spine = &workspace.record("a").unwrap().aggregate.spine;
+        let minutes = parse_meeting_minutes_json(
+            r#"{"title":"核对","overview":"缴纳","topics":[{"text":"缴纳","sources":["S1"]}],"decisions":[],"actions":[],"questions":[]}"#,
+            spine,
+        ).unwrap();
+        workspace.complete_summary(&key, minutes)
+    }).unwrap();
+    drop(store);
+
+    let path = dir.0.join(PRODUCT_WORKSPACE_FILE);
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    snapshot["records"][0]["segments"][0]["text"] = text.into();
+    let mut minutes: serde_json::Value =
+        serde_json::from_str(snapshot["records"][0]["minutes"].as_str().unwrap()).unwrap();
+    minutes["topics"][0]["text"] = text.into();
+    snapshot["records"][0]["minutes"] = minutes.to_string().into();
+    let bytes = serde_json::to_vec(&snapshot).unwrap();
+    fs::write(&path, &bytes).unwrap();
+
+    let reopened = dir.open();
+    assert_eq!(
+        reopened
+            .workspace()
+            .record("a")
+            .unwrap()
+            .aggregate
+            .minutes
+            .as_ref()
+            .unwrap()
+            .topics[0]
+            .title,
+        text
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn title_only_match_does_not_fan_out_across_every_segment() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+    store
+        .transact(|workspace| {
+            let title = format!(
+                "needle {}",
+                (0..999)
+                    .map(|n| format!("term{n}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            workspace.insert_record("a".into(), title, RecordOrigin::Note, 0, 100, 0)?;
+            for n in 0..1000 {
+                workspace.append_transcript("a", "same body", n * 100, n * 100 + 100, "manual")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let hits = store.search(&SearchScope::All, "needle", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source.segment_id, SegmentId::new(1).unwrap());
+    assert_eq!(
+        store
+            .workspace()
+            .search(&SearchScope::All, "needle", 10)
+            .unwrap(),
+        hits
+    );
+    assert!(fs::metadata(dir.0.join(CACHE)).unwrap().len() < 100_000);
+    drop(store);
+    assert_eq!(
+        dir.open().search(&SearchScope::All, "needle", 10).unwrap(),
+        hits
+    );
 }

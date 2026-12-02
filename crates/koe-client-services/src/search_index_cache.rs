@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -18,8 +17,8 @@ pub(crate) fn open(directory: &Path, workspace: &ProductWorkspace) -> (Workspace
     let cached = read_private_regular_file(&path, WorkspaceSearchIndex::MAX_CACHE_BYTES)
         .ok()
         .and_then(|bytes| WorkspaceSearchIndex::from_bytes(&bytes, &digest).ok());
-    if let Some(index) = cached.filter(|index| {
-        index.matches_corpus(corpus(workspace).map(|(id, segments)| {
+    if let Some(mut index) = cached.filter(|index| {
+        index.matches_corpus(corpus(workspace).map(|(id, _, segments)| {
             (
                 id,
                 segments
@@ -28,12 +27,15 @@ pub(crate) fn open(directory: &Path, workspace: &ProductWorkspace) -> (Workspace
             )
         }))
     }) {
+        for (id, title, _) in corpus(workspace) {
+            index.update_title(id, title);
+        }
         return (index, true);
     }
 
     let mut index = WorkspaceSearchIndex::default();
-    for (id, segments) in corpus(workspace) {
-        upsert(&mut index, id, segments);
+    for (id, title, segments) in corpus(workspace) {
+        index.upsert_transcript(id, title, segments);
     }
     let clean = write_cache(&path, &digest, &index);
     (index, clean)
@@ -57,55 +59,38 @@ pub(crate) fn update(
     previous: Option<&ProductRecord>,
     current: Option<&ProductRecord>,
 ) -> bool {
-    let previous = live_segments(previous);
-    let current = live_segments(current);
+    let (previous_title, previous) = live_record(previous).unwrap_or_default();
+    let (title, current) = live_record(current).unwrap_or_default();
     if previous.len() == current.len()
         && previous
             .iter()
             .zip(current)
             .all(|(a, b)| a.id == b.id && a.text == b.text && speaker(a) == speaker(b))
     {
-        return false;
+        if previous_title == title {
+            return false;
+        }
+        index.update_title(id, title);
+        return true;
     }
-    upsert(index, id, current);
+    index.upsert_transcript(id, title, current);
     true
 }
 
-fn corpus(workspace: &ProductWorkspace) -> impl Iterator<Item = (&str, &[UtteranceSegment])> {
+fn corpus(workspace: &ProductWorkspace) -> impl Iterator<Item = (&str, &str, &[UtteranceSegment])> {
     workspace.records().iter().filter_map(|(id, record)| {
-        let segments = live_segments(Some(record));
-        (!segments.is_empty()).then_some((id.as_str(), segments))
+        let (title, segments) = live_record(Some(record))?;
+        Some((id.as_str(), title, segments))
     })
 }
 
-fn live_segments(record: Option<&ProductRecord>) -> &[UtteranceSegment] {
-    record
-        .filter(|record| record.is_live())
-        .map_or(&[], |record| record.aggregate.spine.segments())
+fn live_record(record: Option<&ProductRecord>) -> Option<(&str, &[UtteranceSegment])> {
+    let record = record.filter(|record| record.is_live() && !record.aggregate.spine.is_empty())?;
+    Some((&record.title, record.aggregate.spine.segments()))
 }
 
 fn speaker(segment: &UtteranceSegment) -> &str {
     segment.speaker.as_deref().unwrap_or_default()
-}
-
-fn upsert(index: &mut WorkspaceSearchIndex, id: &str, segments: &[UtteranceSegment]) {
-    let segments: Vec<_> = segments
-        .iter()
-        .map(|segment| {
-            let label = speaker(segment);
-            let text = if label.is_empty() {
-                Cow::Borrowed(segment.text.as_str())
-            } else {
-                Cow::Owned(format!("{label} {}", segment.text))
-            };
-            (segment.id, text)
-        })
-        .collect();
-    let borrowed: Vec<_> = segments
-        .iter()
-        .map(|(id, text)| (*id, text.as_ref()))
-        .collect();
-    index.upsert_record(id, &borrowed);
 }
 
 fn content_digest(workspace: &ProductWorkspace) -> [u8; 32] {
@@ -115,8 +100,11 @@ fn content_digest(workspace: &ProductWorkspace) -> [u8; 32] {
     }
 
     let mut hasher = Sha256::new();
-    for (id, segments) in corpus(workspace) {
+    // Earlier v3 snapshots folded title tokens into every segment.
+    hasher.update(b"koe-segment-postings");
+    for (id, title, segments) in corpus(workspace) {
         hash_string(&mut hasher, id);
+        hash_string(&mut hasher, title);
         hasher.update(&(segments.len() as u64).to_le_bytes());
         for segment in segments {
             hasher.update(&segment.id.ordinal().to_le_bytes());

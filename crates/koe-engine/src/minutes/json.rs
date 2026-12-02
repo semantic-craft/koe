@@ -420,28 +420,56 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-/// Strips optional markdown ```json fences and extracts the outermost `{...}` JSON substring.
+/// Extracts the first balanced JSON object outside reasoning blocks and Markdown fences.
 #[must_use]
 pub fn extract_json_object(raw: &str) -> &str {
-    let mut s = raw.trim();
-    if let Some(after_fence) = s.strip_prefix("```") {
-        let after_first_line = if let Some(nl) = after_fence.find('\n') {
-            &after_fence[nl + 1..]
-        } else {
-            after_fence
-        };
-        let without_closing = after_first_line
-            .trim_end()
-            .strip_suffix("```")
-            .unwrap_or(after_first_line);
-        s = without_closing.trim();
-    }
-    if let (Some(start), Some(end)) = (s.find('{'), s.rfind('}')) {
-        if end > start {
-            return &s[start..=end];
+    let mut rest = raw.trim();
+    while let Some(start) = rest.find(['<', '{']) {
+        rest = &rest[start..];
+        if let Some(reasoning) = rest.strip_prefix("<think>") {
+            let Some((_, following)) = reasoning.split_once("</think>") else {
+                return "";
+            };
+            rest = following;
+            continue;
         }
+
+        // A JSON object starts with a quoted key or closes immediately.
+        if let Some(after_open) = rest.strip_prefix('{') {
+            if after_open.trim_start().starts_with(['"', '}']) {
+                let mut depth = 1;
+                let mut quoted = false;
+                let mut escaped = false;
+                for (offset, byte) in after_open.bytes().enumerate() {
+                    if quoted {
+                        if escaped {
+                            escaped = false;
+                        } else if byte == b'\\' {
+                            escaped = true;
+                        } else if byte == b'"' {
+                            quoted = false;
+                        }
+                    } else {
+                        match byte {
+                            b'"' => quoted = true,
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return &rest[..offset + 2];
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // Preserve the malformed candidate for the parser's error.
+                return rest;
+            }
+        }
+        rest = &rest[1..];
     }
-    s
+    raw.trim()
 }
 
 #[cfg(test)]

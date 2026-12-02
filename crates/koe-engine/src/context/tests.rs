@@ -298,3 +298,61 @@ fn decoded_cache_must_cover_the_live_corpus() {
         );
     }
 }
+
+#[test]
+fn search_matches_mixed_boundaries_han_camelcase_and_plural_stems() {
+    for (query, text, distractor) in [
+        ("A股", "今天复盘A股行情", "海外B股行情"),
+        ("B站", "发到b站", "到A站集合"),
+        ("C端", "讨论C端工具", "内部B端工具"),
+        ("B端", "讨论B端工具", "内部C端工具"),
+        ("U盘", "借来U盘", "硬盘已满"),
+        ("X光", "申请X光", "讨论光学"),
+        ("税", "讨论所得税方案", "报销方案"),
+        ("payload", "decodePayload", "decoding"),
+        ("server", "HTTPServer", "HTTPClient"),
+        ("decodePayload", "decodePayload", "unrelated"),
+        ("query", "queries", "question"),
+    ] {
+        let index = ContextSearchIndex::build(&[distractor, text]);
+        let hits = index.search(query, 2, ScoringMode::default());
+        assert_eq!(
+            hits.iter().map(|hit| hit.doc_index).collect::<Vec<_>>(),
+            [1],
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn citation_groups_extract_and_relabel_only_valid_brackets() {
+    let lines: Vec<_> = (1..=3)
+        .map(|n| SourceLine {
+            label: format!("S{n}"),
+            title: "记录".into(),
+            text: "原话".into(),
+            source: SourcePointer {
+                recording_key: "file:1".into(),
+                path: None,
+                start_ms: n as u64,
+                end_ms: None,
+                segment_id: SegmentId::new(n).unwrap(),
+            },
+            at_epoch_sec: None,
+        })
+        .collect();
+    let mut retained = vec![lines[1].clone()];
+    retained[0].label = "S9".into();
+    for group in ["[S1, S2]", "[S1,S2]", "[S1、S2]", "[S1; S2]"] {
+        let answer = format!("得到 {group} [Note] [S1, note] [S3]");
+        assert_eq!(cited_labels(&answer), ["S1", "S2", "S3"]);
+        assert_eq!(
+            relabel_citations(&answer, &lines, &retained),
+            "得到 [S9] [Note] [S1, note] "
+        );
+        let mut reordered = vec![lines[1].clone(), lines[0].clone()];
+        reordered[0].label = "S7".into();
+        reordered[1].label = "S8".into();
+        assert_eq!(relabel_citations(group, &lines, &reordered), "[S8, S7]");
+    }
+}

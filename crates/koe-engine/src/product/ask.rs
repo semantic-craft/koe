@@ -1,6 +1,7 @@
 use super::*;
 use crate::context::{
     cited_labels, AskRole, AskScope, AskStatus, AskStepOutcome, SourceLine, SourcePointer,
+    WorkspaceSearchIndex, ASK_TOP_K_LIMIT,
 };
 use crate::domain::UtteranceSegment;
 
@@ -13,6 +14,23 @@ fn ask_source_text(segment: &UtteranceSegment) -> String {
     {
         Some(spk) => format!("{spk}：{}", segment.text),
         None => segment.text.clone(),
+    }
+}
+
+fn source_line(id: &str, record: &ProductRecord, segment: &UtteranceSegment) -> SourceLine {
+    let created = record.aggregate.created_at_epoch_sec;
+    SourceLine {
+        label: String::new(),
+        title: record.title.clone(),
+        text: ask_source_text(segment),
+        source: SourcePointer {
+            recording_key: id.to_owned(),
+            path: None,
+            start_ms: segment.start_ms,
+            end_ms: Some(segment.end_ms),
+            segment_id: segment.id,
+        },
+        at_epoch_sec: (created != 0).then(|| created.saturating_add(segment.start_ms / 1000)),
     }
 }
 
@@ -52,42 +70,32 @@ impl ProductWorkspace {
         question: &str,
         now: u64,
     ) -> Result<Option<AskRequest>, ProductError> {
+        self.begin_ask_inner(scope, question, now, None)
+    }
+
+    /// Prepares an Ask using the committed workspace's incremental search index.
+    pub fn begin_ask_with_index(
+        &mut self,
+        scope: SearchScope,
+        question: &str,
+        now: u64,
+        index: &WorkspaceSearchIndex,
+    ) -> Result<Option<AskRequest>, ProductError> {
+        self.begin_ask_inner(scope, question, now, Some(index))
+    }
+
+    fn begin_ask_inner(
+        &mut self,
+        scope: SearchScope,
+        question: &str,
+        now: u64,
+        index: Option<&WorkspaceSearchIndex>,
+    ) -> Result<Option<AskRequest>, ProductError> {
         self.validate_scope(&scope)?;
         let question = nonempty(question)?;
         if self.pending_ask.is_some() || self.ask_session.in_flight {
             return Err(ProductError::Busy);
         }
-        let corpus = self.corpus(&scope);
-        let lines: Vec<SourceLine> = corpus
-            .iter()
-            .enumerate()
-            .map(|(index, evidence)| {
-                let record = &self.records[&evidence.source.record_id];
-                let seg = record.aggregate.spine.get(evidence.source.segment_id);
-                SourceLine {
-                    label: format!("S{}", index + 1),
-                    title: evidence.title.clone(),
-                    text: seg.map_or_else(|| evidence.quote.clone(), ask_source_text),
-                    source: SourcePointer {
-                        recording_key: evidence.source.record_id.clone(),
-                        path: None,
-                        start_ms: evidence.start_ms,
-                        end_ms: seg.map(|s| s.end_ms),
-                        segment_id: evidence.source.segment_id,
-                    },
-                    at_epoch_sec: if record.aggregate.created_at_epoch_sec == 0 {
-                        None
-                    } else {
-                        Some(
-                            record
-                                .aggregate
-                                .created_at_epoch_sec
-                                .saturating_add(evidence.start_ms / 1000),
-                        )
-                    },
-                }
-            })
-            .collect();
         let selected: Vec<_> = self
             .records
             .iter()
@@ -114,10 +122,52 @@ impl ProductWorkspace {
                 })
                 .count(),
         };
+        let record_id = match &scope {
+            SearchScope::All => None,
+            SearchScope::Record(id) => Some(id.as_str()),
+        };
+        let rebuilt;
+        let index = if let Some(index) = index {
+            index
+        } else {
+            rebuilt = self.build_search_index(record_id);
+            &rebuilt
+        };
         self.ask_scope = scope.clone();
-        let result = self
-            .ask_session
-            .submit_question(&question, false, now, &lines, stats);
+        let records = &self.records;
+        let result = self.ask_session.submit_question_with_retrieval(
+            &question,
+            false,
+            now,
+            stats,
+            record_id,
+            |question, previous| {
+                AskSession::pack_ranked_sources(
+                    question,
+                    previous,
+                    |query| {
+                        index
+                            .search_scoped(
+                                record_id,
+                                query,
+                                ASK_TOP_K_LIMIT,
+                                ScoringMode::default(),
+                            )
+                            .into_iter()
+                            .map(|hit| (hit.record_id, hit.segment_id))
+                            .collect()
+                    },
+                    |id, segment| {
+                        let record = records.get(id).filter(|record| record.is_live())?;
+                        Some(source_line(
+                            id,
+                            record,
+                            record.aggregate.spine.get(segment)?,
+                        ))
+                    },
+                )
+            },
+        );
         let request = if let AskStepOutcome::DispatchLlm(plan) = result {
             let evidence: Result<Vec<_>, _> = plan
                 .candidate_sources
