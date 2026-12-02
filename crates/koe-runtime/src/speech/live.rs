@@ -4,6 +4,8 @@ use koe_client_services::product_store::StoreError;
 use serde_json::json;
 use std::collections::BTreeSet;
 
+const MAX_PENDING_CLOUD_RESULTS: usize = 64;
+
 impl KoeRuntime {
     pub(crate) fn live_caption_json(&self) -> Value {
         let Some((id, s)) = self
@@ -94,14 +96,19 @@ impl KoeRuntime {
             .count();
         let mut changed = false;
         for (id, s) in &mut sessions {
-            if s.results.is_empty() {
-                if let SpeechBackend::CloudLive {
-                    stream: Some(stream),
-                    ..
-                } = &mut s.backend
-                {
-                    s.results.extend(stream.poll());
-                }
+            if let SpeechBackend::CloudLive {
+                stream: Some(stream),
+                ..
+            } = &mut s.backend
+            {
+                let backed_up = !s.results.is_empty();
+                let available = MAX_PENDING_CLOUD_RESULTS.saturating_sub(s.results.len());
+                s.results.extend(
+                    stream
+                        .poll_up_to(available)
+                        .into_iter()
+                        .filter(|event| !backed_up || !matches!(event, LiveEvent::Interim { .. })),
+                );
             }
             while let Some(event) = s.results.front() {
                 let result = match event {

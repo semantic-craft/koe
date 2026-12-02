@@ -584,3 +584,65 @@ fn live_ws_times_out_when_open_server_stops_responding() {
     release.send(()).unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn final_backpressure_survives_more_than_a_minute_after_finish() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let (sent, received) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (mut socket, id) = ready(tcp).await;
+                assert!(matches!(
+                    socket.next().await.unwrap().unwrap(),
+                    Message::Binary(_)
+                ));
+                let finish = socket.next().await.unwrap().unwrap();
+                let finish: Value = serde_json::from_str(finish.to_text().unwrap()).unwrap();
+                assert_eq!(finish["header"]["action"], "finish-task");
+                for n in 0..80 {
+                    socket
+                        .send(final_sentence(&id, &format!("tail {n}")))
+                        .await
+                        .unwrap();
+                }
+                socket.send(event(&id, "task-finished")).await.unwrap();
+                sent.send(()).unwrap();
+            });
+    });
+    let mut live = LiveTranscription::start(config(endpoint)).unwrap();
+    live.push_audio(vec![1; 3200]).unwrap();
+    live.finish().unwrap();
+    received.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Simulate a store consumer unable to drain more finals than its bounded channel can hold.
+    std::thread::sleep(Duration::from_secs(62));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while !events
+        .iter()
+        .any(|event| matches!(event, LiveEvent::Finished | LiveEvent::Failed(_)))
+    {
+        events.extend(live.poll());
+        assert!(
+            Instant::now() < deadline,
+            "stream did not complete after polling resumed"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(events.pop(), Some(LiveEvent::Finished));
+    assert_eq!(events.len(), 80);
+    for (n, event) in events.into_iter().enumerate() {
+        assert!(
+            matches!(event, LiveEvent::Final { segment, .. } if segment.text == format!("tail {n}"))
+        );
+    }
+    server.join().unwrap();
+}

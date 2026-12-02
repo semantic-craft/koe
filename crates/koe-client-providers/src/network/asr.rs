@@ -15,6 +15,7 @@ type Socket =
 pub(super) struct Ready {
     pub socket: Socket,
     pub task_id: String,
+    pub received_bytes: usize,
 }
 
 pub(super) enum Event {
@@ -67,12 +68,14 @@ pub(super) async fn connect(config: &ProviderConfig, heartbeat: bool) -> Result<
         ))
         .await
         .map_err(|_| "语音任务启动发送失败")?;
+    let mut received_bytes = 0usize;
     loop {
         let message = socket
             .next()
             .await
             .ok_or("语音服务在启动前断开")?
             .map_err(|error| read_error(error, "语音服务启动响应读取失败"))?;
+        charge_received(&mut received_bytes, &message, MAX_RESPONSE_BYTES)?;
         match message {
             Message::Text(text) => match decode_event(&text, &task_id)? {
                 Event::Started => break,
@@ -83,7 +86,11 @@ pub(super) async fn connect(config: &ProviderConfig, heartbeat: bool) -> Result<
             _ => return Err("语音服务在启动前断开或返回无效数据".into()),
         }
     }
-    Ok(Ready { socket, task_id })
+    Ok(Ready {
+        socket,
+        task_id,
+        received_bytes,
+    })
 }
 
 pub(super) fn finish_message(task_id: &str) -> Message {
@@ -101,7 +108,12 @@ pub(super) async fn transcribe(
     config: &ProviderConfig,
     pcm16: &[u8],
 ) -> Result<ProviderOutput, String> {
-    let Ready { socket, task_id } = connect(config, false).await?;
+    let Ready {
+        socket,
+        task_id,
+        mut received_bytes,
+    } = connect(config, false).await?;
+    let wire_limit = pcm16.len().max(16 * 1024 * 1024).saturating_mul(2);
     let (sink, mut source) = socket.split();
     let sink = tokio::sync::Mutex::new(sink);
     let finished_sending = std::sync::atomic::AtomicBool::new(false);
@@ -133,6 +145,7 @@ pub(super) async fn transcribe(
                 .await
                 .ok_or("语音服务提前断开，结果未完成")?
                 .map_err(|error| read_error(error, "语音结果读取中断"))?;
+            charge_received(&mut received_bytes, &message, wire_limit)?;
             match message {
                 Message::Text(text) => match decode_event(&text, &task_id)? {
                     Event::Final { sequence, segment } => {
@@ -174,6 +187,15 @@ pub(super) async fn transcribe(
     // A slow close handshake must not turn a completed transcript into a timeout.
     let _ = sink.into_inner().close().now_or_never();
     Ok(ProviderOutput::Transcript { segments })
+}
+
+fn charge_received(total: &mut usize, message: &Message, limit: usize) -> Result<(), String> {
+    // Include a minimum frame-header charge so empty control frames cannot bypass the budget.
+    *total = total.saturating_add(message.len().saturating_add(2));
+    if *total > limit {
+        return Err("语音响应累计接收字节超过限制".into());
+    }
+    Ok(())
 }
 
 pub(super) fn read_error(error: Error, fallback: &str) -> String {

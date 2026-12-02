@@ -257,7 +257,7 @@ impl KoeRuntime {
             if let SpeechBackend::AppleLocal { operations, .. } = &mut s.backend {
                 for op in operations.values_mut() {
                     op.elapsed_ms = op.elapsed_ms.saturating_add(elapsed_ms);
-                    if op.elapsed_ms >= 15_000 {
+                    if op.elapsed_ms >= LOCAL_SESSION_TIMEOUT_MS {
                         timeout.push(op.operation_id);
                     }
                 }

@@ -276,6 +276,8 @@ pub(crate) struct Captures {
     pub(crate) active: BTreeMap<u32, String>,
     pub(crate) sessions: BTreeMap<String, crate::speech::SpeechSession>,
     pub(crate) targets: VecDeque<(u32, String)>,
+    // Unsaved Bean records whose speech or possible catalog recovery is still draining.
+    unsaved_cleanup: BTreeMap<String, u32>,
     pub(super) all_day_vad: Option<AllDayVadSegmenter>,
     pub(super) bean_frames: VecDeque<DecodedPacket>,
     bean_backpressured: bool,
@@ -440,46 +442,8 @@ impl KoeRuntime {
                         if let Some(id) = id {
                             self.captures.targets.push_back((file_id, id));
                         }
-                    } else {
-                        let salvageable_from_catalog = id.as_ref().is_some_and(|rid| {
-                            self.device.is_connected()
-                                && self
-                                    .workspace()
-                                    .record(rid)
-                                    .is_some_and(|r| r.all_day.is_none())
-                                && self.device.session.catalog.iter().any(|e| {
-                                    e.file_id == file_id
-                                        && e.has_duration()
-                                        && e.end_time != Some(0)
-                                })
-                        });
-                        if !salvageable_from_catalog {
-                            if let Some(id) = id {
-                                // No saved asset or catalog recovery will release this session.
-                                if self.capture_saved(&id) {
-                                    self.poll_captures();
-                                }
-                                if !self.captures.sessions.contains_key(&id)
-                                    && !has_recording_asset(&self.root, &id).unwrap_or(true)
-                                    && self.workspace().record(&id).is_some_and(|r| {
-                                        r.aggregate.duration_ms == 0
-                                            && r.aggregate.spine.is_empty()
-                                    })
-                                {
-                                    let now_ms = now.max(1).saturating_mul(1000);
-                                    self.commit(|w| {
-                                        let was_purged = w.is_bean_file_purged(file_id);
-                                        w.trash_record(&id, now_ms)?;
-                                        let _ = w.purge_record(&id)?;
-                                        if !was_purged {
-                                            w.clear_purged_bean_file_id(file_id);
-                                        }
-                                        Ok(())
-                                    })?;
-                                    self.detach_records_from_session(&BTreeSet::from([id]));
-                                }
-                            }
-                        }
+                    } else if let Some(id) = id {
+                        self.captures.unsaved_cleanup.insert(id, file_id);
                     }
                 }
             }
@@ -499,6 +463,66 @@ impl KoeRuntime {
                 .checkpoint_realtime_prefix(BEAN_HARD_CAP_SLICES, now)
                 .ok_or("录音豆封段失败")?;
             self.stage_bean_checkpoint(file_id, id, recording);
+        }
+        self.clean_unsaved_bean_records(now)
+    }
+
+    fn clean_unsaved_bean_records(&mut self, now: u64) -> Result<(), String> {
+        for (id, file_id) in self.captures.unsaved_cleanup.clone() {
+            let can_salvage = self.device.is_connected()
+                && self
+                    .workspace()
+                    .record(&id)
+                    .is_some_and(|r| r.all_day.is_none());
+            if can_salvage
+                && self.device.session.catalog.iter().any(|entry| {
+                    entry.file_id == file_id && entry.has_duration() && entry.end_time != Some(0)
+                })
+            {
+                // Disk custody will release the existing session, without queuing ASR again.
+                self.captures.unsaved_cleanup.remove(&id);
+                continue;
+            }
+            if (can_salvage && self.device.session.is_catalog_loading())
+                || self.device.session.is_file_in_flight(file_id)
+                || self
+                    .device
+                    .finalized
+                    .iter()
+                    .any(|recording| recording.entry.id == file_id)
+            {
+                continue;
+            }
+            if self
+                .captures
+                .sessions
+                .get(&id)
+                .is_some_and(|session| !session.saved)
+            {
+                self.capture_saved(&id);
+                self.poll_captures();
+            }
+            if self.captures.sessions.contains_key(&id) {
+                continue;
+            }
+            if !has_recording_asset(&self.root, &id).unwrap_or(true)
+                && self.workspace().record(&id).is_some_and(|r| {
+                    r.is_live() && r.aggregate.duration_ms == 0 && r.aggregate.spine.is_empty()
+                })
+            {
+                let now_ms = now.max(1).saturating_mul(1000);
+                self.commit(|w| {
+                    let was_purged = w.is_bean_file_purged(file_id);
+                    w.trash_record(&id, now_ms)?;
+                    let _ = w.purge_record(&id)?;
+                    if !was_purged {
+                        w.clear_purged_bean_file_id(file_id);
+                    }
+                    Ok(())
+                })?;
+                self.detach_records_from_session(&BTreeSet::from([id.clone()]));
+            }
+            self.captures.unsaved_cleanup.remove(&id);
         }
         Ok(())
     }

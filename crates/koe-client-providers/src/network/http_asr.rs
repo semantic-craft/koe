@@ -390,6 +390,7 @@ pub(super) async fn transcribe_deepseek(
 ) -> Result<ProviderOutput, String> {
     let client = build_http_client()?;
     let mut segments = Vec::new();
+    let mut transcript_bytes = 0usize;
     let mut offset = 0;
     let mut index = 0;
     while offset < pcm16.len() {
@@ -431,6 +432,10 @@ pub(super) async fn transcribe_deepseek(
             .map(str::trim)
             .filter(|t| !t.is_empty())
         {
+            transcript_bytes = transcript_bytes.saturating_add(text.len());
+            if transcript_bytes > MAX_RESPONSE_BYTES {
+                return Err("DeepSeek 转写累计文字超过 4 MiB 限制".into());
+            }
             segments.push(TranscriptSegment {
                 start_ms: pcm_byte_ms(offset),
                 end_ms: pcm_byte_ms(end),

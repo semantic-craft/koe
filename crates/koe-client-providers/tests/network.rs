@@ -1900,3 +1900,78 @@ fn deepseek_long_upload_stops_at_first_failed_chunk_without_retry() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[test]
+fn batch_ws_caps_total_wire_bytes_even_for_discarded_interims() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (endpoint, server) = batch_ws_fixture(|mut ws, id| async move {
+        let draft = batch_sentence(&id, 1, false, &"x".repeat(64 * 1024));
+        for _ in 0..530 {
+            if ws.send(draft.clone()).await.is_err() {
+                return;
+            }
+        }
+        let _ = ws
+            .send(batch_sentence(&id, 1, true, "tiny retained final"))
+            .await;
+        let _ = ws
+            .send(Message::Text(
+                serde_json::json!({
+                    "header":{"event":"task-finished","task_id":id}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+    });
+    let mut request = asr_request(endpoint);
+    request.timeout = Duration::from_secs(5);
+    let mut pool = ProviderPool::new().unwrap();
+    pool.submit(ProviderLane::Audio, request).unwrap();
+    let result = wait_result(&mut pool).result;
+    server.join().unwrap();
+    assert!(
+        matches!(result, Err(ref error) if error.contains("累计接收字节")),
+        "oversized interim flood was not rejected: {result:?}"
+    );
+}
+
+#[test]
+fn deepseek_caps_total_transcript_text_across_chunks() {
+    use koe_client_providers::AsrTransportMode;
+    use std::io::{BufReader, Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/asr", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let body = serde_json::json!({"text": "x".repeat(2 * 1024 * 1024 + 1)}).to_string();
+        for _ in 0..2 {
+            let (mut tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(&mut tcp);
+            let (_, len) = read_streamed_http_head(&mut reader);
+            assert_eq!(
+                std::io::copy(&mut reader.take(len as u64), &mut std::io::sink()).unwrap(),
+                len as u64
+            );
+            write!(tcp, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        }
+    });
+    let mut request = asr_request(endpoint);
+    request.config = request.config.with_asr_mode(AsrTransportMode::DeepSeekHttp);
+    request.task = ProviderTask::TranscribePcm16 {
+        pcm16: vec![1; 140 * 32_000],
+    };
+    request.timeout = Duration::from_secs(5);
+    let mut pool = ProviderPool::new().unwrap();
+    pool.submit(ProviderLane::Audio, request).unwrap();
+    let result = wait_result(&mut pool).result;
+    server.join().unwrap();
+    let outcome = result.map(|_| "transcript unexpectedly exceeded the cumulative limit");
+    assert!(
+        matches!(outcome, Err(ref error) if error.contains("4 MiB")),
+        "{outcome:?}"
+    );
+}

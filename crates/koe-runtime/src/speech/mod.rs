@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 
 const WINDOW_SAMPLES: usize = 16_000 * 15;
 const MAX_PENDING_WINDOWS: usize = 4;
+const LOCAL_SESSION_TIMEOUT_MS: u64 = 15_000;
 const LOCAL_PCM_BACKLOG_FULL: &str = "本机识别队列已满，音频已保留，可稍后补转写";
 
 /// Read-only view of an active on-device speech transcription session.
@@ -189,8 +190,8 @@ impl SpeechSession {
 
     pub(in crate::speech) fn clear_local_pcm(&mut self) {
         match &mut self.backend {
-            SpeechBackend::AppleLocal { pcm, .. }
-            | SpeechBackend::DownloadedLocal { pcm, .. } => pcm.clear(),
+            SpeechBackend::AppleLocal { pcm, .. } => pcm.clear(),
+            SpeechBackend::DownloadedLocal { pcm, .. } => *pcm = Vec::new(),
             SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
         }
     }
@@ -254,6 +255,7 @@ pub(in crate::speech) struct ModelPreparation {
 pub(crate) struct SpeechState {
     pub(in crate::speech) worker: Option<OfflineSpeechWorker>,
     pub(in crate::speech) worker_error: Option<String>,
+    downloaded_stall_ms: u64,
     pub(in crate::speech) loaded_model_id: Option<String>,
     pub(in crate::speech) preparation: Option<ModelPreparation>,
     pub(in crate::speech) apple_owner: Option<u64>,
@@ -268,6 +270,7 @@ impl SpeechState {
         Self {
             worker,
             worker_error,
+            downloaded_stall_ms: 0,
             loaded_model_id: None,
             preparation: None,
             apple_owner: None,
@@ -606,7 +609,22 @@ impl KoeRuntime {
         }
         changed
     }
-    pub(crate) fn feed_speech(&mut self, id: &str, pcm16: &[u8], source: Option<CaptureOrigin>) -> Result<(), String> {
+    fn queued_downloaded_samples(&self) -> usize {
+        self.captures
+            .sessions
+            .values()
+            .filter_map(|session| match &session.backend {
+                SpeechBackend::DownloadedLocal { pcm, .. } => Some(pcm.len()),
+                _ => None,
+            })
+            .sum()
+    }
+    pub(crate) fn feed_speech(
+        &mut self,
+        id: &str,
+        pcm16: &[u8],
+        source: Option<CaptureOrigin>,
+    ) -> Result<(), String> {
         if let Err(error) = self.ensure_speech_session(id, source) {
             self.notice = Some(error);
             return Ok(());
@@ -641,7 +659,10 @@ impl KoeRuntime {
                         .any(|e| matches!(e, LiveEvent::Failed(_)))
                     {
                         if downloaded
-                            && pcm.len().saturating_add(pcm16.len() / 2)
+                            && self
+                                .queued_downloaded_samples()
+                                .saturating_add(pcm.len())
+                                .saturating_add(pcm16.len() / 2)
                                 > MAX_PENDING_WINDOWS * WINDOW_SAMPLES
                         {
                             session
@@ -735,7 +756,11 @@ impl KoeRuntime {
                         break;
                     }
                     let n = pcm.len().min(WINDOW_SAMPLES);
-                    let window: Vec<_> = pcm.drain(..n).collect();
+                    let window = if n == pcm.len() {
+                        std::mem::take(pcm)
+                    } else {
+                        pcm.drain(..n).collect()
+                    };
                     let op = self.next_job;
                     self.next_job += 1;
                     self.speech
@@ -756,11 +781,86 @@ impl KoeRuntime {
                     );
                     *consumed_samples += n as u64;
                 }
+                // A short tail must not retain a full window allocation across rollovers.
+                if pcm.capacity() > pcm.len().saturating_mul(2) {
+                    pcm.shrink_to_fit();
+                }
             }
             SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
         }
         Ok(())
     }
+    pub(crate) fn tick_downloaded_speech(&mut self, elapsed_ms: u64, progressed: bool) -> bool {
+        let worker_missing = self.speech.worker.is_none();
+        #[cfg(feature = "offline-speech")]
+        let worker_missing = worker_missing
+            || self
+                .speech
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_alive());
+        let preparing = self.speech.preparation.is_some();
+        if preparing || progressed || self.active_downloaded_operation_count() == 0 {
+            self.speech.downloaded_stall_ms = 0;
+        } else {
+            self.speech.downloaded_stall_ms =
+                self.speech.downloaded_stall_ms.saturating_add(elapsed_ms);
+        }
+        let error = if worker_missing {
+            "本机识别工作线程已停止，请重新打开 Koe，音频已保留"
+        } else if self.speech.downloaded_stall_ms >= LOCAL_SESSION_TIMEOUT_MS {
+            "本机识别响应超时，请重新打开 Koe，音频已保留"
+        } else {
+            return false;
+        };
+        if !preparing
+            && !self
+                .captures
+                .sessions
+                .values()
+                .any(|s| s.is_downloaded() && !s.is_terminal())
+            && self.speech.downloaded_stall_ms < LOCAL_SESSION_TIMEOUT_MS
+        {
+            return false;
+        }
+
+        // Drop only requests cancellation; joining stuck native inference would block quit.
+        let mut changed = self.speech.worker.take().is_some() || preparing;
+        self.speech.worker_error = Some(error.into());
+        self.speech.loaded_model_id = None;
+        self.speech.preparation = None;
+        self.speech.downloaded_stall_ms = 0;
+        for model in self
+            .speech
+            .models
+            .values_mut()
+            .filter(|m| matches!(m.state.as_str(), "ready" | "preparing"))
+        {
+            model.state = "failed".into();
+            model.message = Some(error.into());
+        }
+        for s in self
+            .captures
+            .sessions
+            .values_mut()
+            .filter(|s| s.is_downloaded() && !s.is_terminal())
+        {
+            if let Some(ops) = s.local_operations_mut() {
+                ops.clear();
+            }
+            s.clear_local_pcm();
+            if !s
+                .results
+                .iter()
+                .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+            {
+                s.results.push_back(LiveEvent::Failed(error.into()));
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub(crate) fn drive_downloaded_speech(&mut self) -> bool {
         let mut changed = false;
         while self.active_downloaded_operation_count() < MAX_PENDING_WINDOWS {
@@ -815,7 +915,13 @@ impl KoeRuntime {
                             }
                         }
                     }
-                    if !s.has_inflight_work() && s.results.is_empty() && !s.phase.is_terminal() {
+                    if !s.has_inflight_work()
+                        && !s.phase.is_terminal()
+                        && !s
+                            .results
+                            .iter()
+                            .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+                    {
                         s.results.push_back(LiveEvent::Finished);
                     }
                 }

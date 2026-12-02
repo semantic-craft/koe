@@ -95,6 +95,7 @@ struct Command {
 /// The thread owns the model and session. Dropping the worker requests cancellation
 /// and detaches the thread, so native model loading never blocks the caller's drop.
 pub struct OfflineSpeechWorker {
+    thread: thread::JoinHandle<()>,
     commands: mpsc::SyncSender<Command>,
     control: Arc<Control>,
     events: Arc<Mutex<Events>>,
@@ -120,7 +121,7 @@ impl OfflineSpeechWorker {
         let events = Arc::new(Mutex::new(Events::default()));
         let worker_control = Arc::clone(&control);
         let worker_events = Arc::clone(&events);
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("koe-offline-speech".into())
             .spawn(move || {
                 let mut loaded: Option<Session> = None;
@@ -171,6 +172,7 @@ impl OfflineSpeechWorker {
             })
             .map_err(|error| format!("start offline speech worker: {error}"))?;
         Ok(Self {
+            thread,
             commands,
             control,
             events,
@@ -210,6 +212,12 @@ impl OfflineSpeechWorker {
             })?;
         events.outstanding += 1;
         Ok(())
+    }
+
+    /// Reports whether the worker thread can still service commands.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        !self.thread.is_finished()
     }
 
     /// Returns the number of operations currently occupying worker queue slots.

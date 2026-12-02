@@ -207,8 +207,12 @@ use futures_util::{SinkExt, StreamExt};
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
-fn wait_for(mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+fn wait_for(ready: impl FnMut() -> bool) {
+    wait_for_with_timeout(Duration::from_secs(5), ready);
+}
+
+fn wait_for_with_timeout(timeout: Duration, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
     while !ready() {
         assert!(Instant::now() < deadline, "speech test condition timed out");
         std::thread::sleep(Duration::from_millis(2));
@@ -347,8 +351,20 @@ async fn ping_barrier(ws: &mut TestSocket) {
     }
 }
 
+fn block_speech_store(root: &SpeechTestRoot) {
+    let path = root.0.join("product-workspace.json");
+    std::fs::rename(&path, root.0.join("original.json")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+}
+
+fn recover_speech_store(root: &SpeechTestRoot) {
+    let path = root.0.join("product-workspace.json");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(root.0.join("original.json"), path).unwrap();
+}
+
 #[test]
-fn cloud_store_error_does_not_drain_more_results_until_front_persists() {
+fn cloud_interim_flood_does_not_starve_finals_while_store_is_blocked() {
     let (root, mut runtime) = SpeechTestRoot::open("cloud-backpressure");
     let (ready, received) = std::sync::mpsc::channel();
     let (more, release) = tokio::sync::oneshot::channel();
@@ -358,17 +374,26 @@ fn cloud_store_error_does_not_drain_more_results_until_front_persists() {
         ping_barrier(&mut ws).await;
         ready.send(()).unwrap();
         release.await.unwrap();
-        for seq in 2..=9 {
-            send_final(&mut ws, &id, seq, "queued final").await;
+        let interim = Message::Text(
+            json!({
+                "header":{"task_id":id,"event":"result-generated"},
+                "payload":{"output":{"sentence":{"sentence_id":1000,"sentence_end":false,
+                    "begin_time":0,"end_time":10,"text":"replaceable draft"}}}
+            })
+            .to_string()
+            .into(),
+        );
+        for seq in 2..=100 {
+            for _ in 0..8 {
+                ws.send(interim.clone()).await.unwrap();
+            }
+            send_final(&mut ws, &id, seq, &format!("final {seq}")).await;
         }
         ping_barrier(&mut ws).await;
         done.send(()).unwrap();
     });
     received.recv_timeout(Duration::from_secs(5)).unwrap();
-    let path = root.0.join("product-workspace.json");
-    let backup = root.0.join("original.json");
-    std::fs::rename(&path, &backup).unwrap();
-    std::fs::create_dir(&path).unwrap();
+    block_speech_store(&root);
     runtime.poll_captures();
     assert!(
         runtime.drain_error.is_some(),
@@ -377,22 +402,32 @@ fn cloud_store_error_does_not_drain_more_results_until_front_persists() {
     assert_eq!(runtime.captures.sessions[RECORD].results.len(), 1);
 
     more.send(()).unwrap();
-    finished.recv_timeout(Duration::from_secs(5)).unwrap();
-    server.join().unwrap();
-    runtime.poll_captures();
-    assert_eq!(
-        runtime.captures.sessions[RECORD].results.len(),
-        1,
-        "must leave newer events in the bounded provider channel"
-    );
-
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(backup, path).unwrap();
-    wait_for(|| {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
         runtime.poll_captures();
-        let record = runtime.workspace().record(RECORD).unwrap();
-        runtime.captures.sessions[RECORD].is_terminal() && record.aggregate.spine.len() == 9
+        assert!(runtime.captures.sessions[RECORD].results.len() <= 64);
+        if finished.try_recv().is_ok() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "interim flood blocked the wire before all 100 finals arrived"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    server.join().unwrap();
+
+    recover_speech_store(&root);
+    // This recovery performs 100 real workspace commits, including fsyncs under suite load.
+    wait_for_with_timeout(Duration::from_secs(25), || {
+        runtime.poll_captures();
+        runtime.captures.sessions[RECORD].is_terminal()
     });
+    let record = runtime.workspace().record(RECORD).unwrap();
+    assert_eq!(record.aggregate.spine.len(), 100);
+    for (index, segment) in record.aggregate.spine.segments()[1..].iter().enumerate() {
+        assert_eq!(segment.text, format!("final {}", index + 2));
+    }
 }
 
 fn seed_downloaded_operation(runtime: &mut KoeRuntime, operation: u64) {
@@ -550,5 +585,203 @@ fn downloaded_live_backlog_accepts_four_windows_then_rejects_one_more_sample() {
     assert!(
         matches!(&runtime.workspace().record(RECORD).unwrap().analysis,
         AnalysisState::Failed { message, .. } if message.contains("本机识别队列已满"))
+    );
+}
+
+fn start_empty_bean_speech(
+    runtime: &mut KoeRuntime,
+    file_id: u32,
+    pcm_bytes: usize,
+) -> (String, u64) {
+    use koe_engine::session::CaptureEvent;
+
+    runtime.configure_speech("apple_speech", None).unwrap();
+    runtime
+        .local_asr_readiness(Readiness::Ready, String::new())
+        .unwrap();
+    runtime.device.captures.push_back(CaptureEvent::Audio {
+        file_id,
+        pcm16: vec![1; pcm_bytes],
+    });
+    runtime.process_capture_events(NOW).unwrap();
+    let id = runtime.captures.active[&file_id].clone();
+    let operation = runtime.active_local_speech_jobs().remove(0).operation_id;
+    (id, operation)
+}
+
+#[test]
+fn local_stop_completes_after_persisting_a_previously_blocked_final() {
+    let (root, mut runtime) = SpeechTestRoot::open("stop-stalled-final");
+    runtime.configure_speech("apple_speech", None).unwrap();
+    runtime
+        .local_asr_readiness(Readiness::Ready, String::new())
+        .unwrap();
+    seed_record(&mut runtime);
+    runtime
+        .feed_speech(
+            RECORD,
+            &vec![1; 15 * 32_000],
+            Some(CaptureOrigin::Microphone),
+        )
+        .unwrap();
+    let op = runtime.active_local_speech_jobs().remove(0).operation_id;
+    block_speech_store(&root);
+    runtime
+        .local_asr_result(op, "final awaiting storage".into(), 0, 100, true)
+        .unwrap();
+    runtime.local_asr_finished(op);
+    assert!(runtime.drain_error.is_some());
+    runtime.finish_speech(RECORD);
+    runtime.capture_saved(RECORD);
+    runtime.request_quit();
+
+    recover_speech_store(&root);
+    runtime.poll_timers(0, NOW + 1);
+    let record = runtime.workspace().record(RECORD).unwrap();
+    assert_eq!(
+        record.aggregate.spine.segments()[0].text,
+        "final awaiting storage"
+    );
+    assert_eq!(runtime.quit_blocker_codes(), Vec::<&str>::new());
+    assert_eq!(runtime.lifecycle_json()["quitPhase"], "ready");
+}
+
+#[cfg(feature = "offline-speech")]
+#[test]
+fn stalled_downloaded_worker_releases_inflight_and_waiting_drainers() {
+    let (_root, mut runtime) = SpeechTestRoot::open("downloaded-worker-timeout");
+    fill_downloaded_windows(&mut runtime);
+    runtime
+        .feed_speech(RECORD, &[1, 0], Some(CaptureOrigin::Microphone))
+        .unwrap();
+    runtime.capture_saved(RECORD);
+    runtime.finish_speech(RECORD);
+    let waiting = "waiting-session";
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                waiting.into(),
+                "Waiting".into(),
+                RecordOrigin::Microphone,
+                0,
+                NOW,
+                100,
+            )
+        })
+        .unwrap();
+    runtime
+        .feed_speech(waiting, &[1, 0], Some(CaptureOrigin::Microphone))
+        .unwrap();
+    runtime.capture_saved(waiting);
+    runtime.finish_speech(waiting);
+    // Consume the real worker's no-model terminal events without delivering callbacks: the runtime
+    // still owns four jobs, like a worker which has stopped making progress.
+    let mut discarded = 0;
+    wait_for(|| {
+        discarded += runtime.drain_offline_worker_slots_for_test();
+        discarded == 4
+    });
+    runtime.request_quit();
+    runtime.poll_timers(14_999, NOW + 14);
+    assert!(runtime.quit_blocker_codes().contains(&"pending_captures"));
+    runtime.poll_timers(1, NOW + 15);
+    assert_eq!(runtime.quit_blocker_codes(), Vec::<&str>::new());
+    for id in [RECORD, waiting] {
+        assert!(matches!(&runtime.workspace().record(id).unwrap().analysis,
+            AnalysisState::Failed { message, .. } if message.contains("超时")));
+    }
+}
+
+#[cfg(feature = "offline-speech")]
+#[test]
+fn downloaded_runtime_rejects_pcm_over_budget_across_two_recordings() {
+    let (_root, mut runtime) = SpeechTestRoot::open("downloaded-global-limit");
+    fill_downloaded_windows(&mut runtime);
+    let window = vec![1; 15 * 32_000];
+    for _ in 0..4 {
+        runtime
+            .feed_speech(RECORD, &window, Some(CaptureOrigin::Microphone))
+            .unwrap();
+    }
+    let next = "second-recording";
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                next.into(),
+                "Second".into(),
+                RecordOrigin::Microphone,
+                0,
+                NOW,
+                100,
+            )
+        })
+        .unwrap();
+    runtime
+        .feed_speech(next, &[1, 0], Some(CaptureOrigin::Microphone))
+        .unwrap();
+    assert!(
+        matches!(&runtime.workspace().record(next).unwrap().analysis,
+        AnalysisState::Failed { message, .. } if message.contains("本机识别队列已满"))
+    );
+    assert!(
+        runtime.captures.sessions[RECORD]
+            .local_operations()
+            .unwrap()
+            .len()
+            == 4
+    );
+}
+
+#[test]
+fn unsaved_bean_empty_record_is_removed_after_async_speech_completion() {
+    use koe_engine::session::CaptureEvent;
+
+    let (_root, mut runtime) = SpeechTestRoot::open("bean-empty-after-drain");
+    let (id, op) = start_empty_bean_speech(&mut runtime, 45, 3200);
+    runtime.device.captures.push_back(CaptureEvent::Finished {
+        file_id: 45,
+        saved: false,
+    });
+    runtime.process_capture_events(NOW).unwrap();
+    assert!(
+        runtime.workspace().record(&id).is_some(),
+        "speech is still draining"
+    );
+    runtime.local_asr_finished(op);
+    runtime.poll_timers(0, NOW + 1);
+    assert!(
+        runtime.workspace().record(&id).is_none(),
+        "assetless empty Bean record leaked after speech drained"
+    );
+    assert!(
+        !runtime.workspace().is_bean_file_purged(45),
+        "placeholder cleanup must not hide a future device file"
+    );
+}
+
+#[test]
+fn unsaved_bean_record_survives_while_its_catalog_response_is_pending() {
+    use koe_engine::session::CaptureEvent;
+
+    let (_root, mut runtime) = SpeechTestRoot::open("bean-pending-catalog");
+    runtime.device.connection = Some("fixture".into());
+    runtime.device.session.set_session_key([0x42; 32]);
+    assert!(runtime.device.is_connected());
+    let (id, op) = start_empty_bean_speech(&mut runtime, 46, 3200);
+    runtime.device.session.request_full_catalog();
+    runtime.device.captures.push_back(CaptureEvent::Finished {
+        file_id: 46,
+        saved: false,
+    });
+    runtime.process_capture_events(NOW).unwrap();
+    runtime.local_asr_finished(op);
+    runtime.poll_timers(0, NOW + 1);
+    assert!(
+        runtime.workspace().record(&id).is_some(),
+        "catalog may still provide salvageable audio"
+    );
+    assert!(
+        runtime.captures.sessions.contains_key(&id),
+        "keep the existing speech binding while catalog is pending"
     );
 }
