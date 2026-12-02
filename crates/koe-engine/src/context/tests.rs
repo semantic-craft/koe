@@ -172,3 +172,129 @@ fn bm25_tf_length_normalization_stemming_and_tie_breaking() {
     }
     assert_eq!(rank_texts("bindings", &case_docs, 10), vec![1, 0]);
 }
+
+#[test]
+fn incremental_index_matches_full_scores_and_deterministic_encoding() {
+    use std::collections::BTreeMap;
+
+    let mut index = WorkspaceSearchIndex::default();
+    let mut corpus = BTreeMap::new();
+    let mut random = 19u32;
+    for _ in 0..72 {
+        random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let record_id = ["a", "b", "c", "d"][(random >> 15) as usize % 4];
+        if random.is_multiple_of(4) {
+            index.remove_record(record_id);
+            corpus.remove(record_id);
+        } else {
+            let first = ["北京计划 running", "上海计划 RUNS alpha", "alpha alpha", ""]
+                [(random >> 8) as usize % 4];
+            let segments = [
+                (SegmentId::new(3).unwrap(), "alpha"),
+                (SegmentId::new(2).unwrap(), "计划 alpha"),
+                (SegmentId::new(1).unwrap(), first),
+            ];
+            index.upsert_record(record_id, &segments);
+            corpus.insert(record_id, segments.into_iter().rev().collect::<Vec<_>>());
+        }
+
+        let bytes = index.try_to_bytes(&[7; 32]).unwrap();
+        index = WorkspaceSearchIndex::from_bytes(&bytes, &[7; 32]).unwrap();
+        let mut rebuilt = WorkspaceSearchIndex::default();
+        for (id, segments) in corpus.iter().rev() {
+            rebuilt.upsert_record(id, segments);
+        }
+        assert_eq!(bytes, rebuilt.try_to_bytes(&[7; 32]).unwrap());
+
+        for scope in [None, Some(record_id), Some("missing")] {
+            let documents: Vec<_> = corpus
+                .iter()
+                .filter(|(id, _)| scope.is_none_or(|scope| **id == scope))
+                .flat_map(|(&id, segments)| {
+                    segments.iter().map(move |&(seg, text)| (id, seg, text))
+                })
+                .collect();
+            let texts: Vec<_> = documents.iter().map(|&(_, _, text)| text).collect();
+            let full = ContextSearchIndex::build(&texts);
+            for query in ["计划 alpha", "RUNNING", "北京上海", "我们", "alpha", ""] {
+                for mode in [
+                    ScoringMode::IdfSum,
+                    ScoringMode::default(),
+                    ScoringMode::Bm25 { k1: 2.0, b: 0.4 },
+                ] {
+                    for limit in [0, 1, 100] {
+                        let expected = full.search(query, limit, mode);
+                        let actual = index.search_scoped(scope, query, limit, mode);
+                        assert_eq!(actual.len(), expected.len());
+                        for (actual, expected) in actual.iter().zip(expected) {
+                            let (id, segment, _) = documents[expected.doc_index];
+                            assert_eq!(
+                                (actual.record_id.as_str(), actual.segment_id),
+                                (id, segment)
+                            );
+                            assert!((actual.score - expected.score).abs() <= 1e-12);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn index_decoder_rejects_structurally_invalid_payload_with_valid_checksum() {
+    use crate::hash::sha256;
+
+    let index = WorkspaceSearchIndex::default();
+    let valid = index.try_to_bytes(&[0; 32]).unwrap();
+    let mut oversized_count = valid[..valid.len() - 32].to_vec();
+    let last = oversized_count.len() - 4;
+    oversized_count[last..].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut trailing = valid[..valid.len() - 32].to_vec();
+    trailing.push(0);
+    for mut data in [oversized_count, trailing] {
+        data.extend_from_slice(&sha256(&data));
+        assert!(WorkspaceSearchIndex::from_bytes(&data, &[0; 32]).is_err());
+    }
+    assert!(WorkspaceSearchIndex::from_bytes(&valid, &[1; 32]).is_err());
+}
+
+#[test]
+fn encoder_rejects_record_count_above_decoder_limit() {
+    let mut index = WorkspaceSearchIndex::default();
+    let segment = SegmentId::new(1).unwrap();
+    for id in 0..100_000 {
+        index.upsert_record(&format!("{id:06}"), &[(segment, "!")]);
+    }
+    let bytes = index.try_to_bytes(&[0; 32]).unwrap();
+    assert!(WorkspaceSearchIndex::from_bytes(&bytes, &[0; 32]).is_ok());
+    index.upsert_record("100000", &[(segment, "!")]);
+    assert!(index.try_to_bytes(&[0; 32]).is_none());
+}
+
+#[test]
+fn decoded_cache_must_cover_the_live_corpus() {
+    let first = SegmentId::new(1).unwrap();
+    let second = SegmentId::new(2).unwrap();
+    let corpus = [(first, "", "alpha"), (second, "", "second")];
+    let digest = [3; 32];
+
+    for (segments, matches) in [
+        (&[][..], false),
+        (&[(first, "alpha")][..], false),
+        (&[(first, "alpha"), (second, "!")][..], false),
+        (&[(first, "!!!!!"), (second, "!!!!!!")][..], false),
+        (&[(first, "alpha"), (second, "!!!!!!")][..], false),
+        (&[(first, "alpha"), (second, "second")][..], true),
+    ] {
+        let mut index = WorkspaceSearchIndex::default();
+        index.upsert_record("a", segments);
+        let bytes = index.try_to_bytes(&digest).unwrap();
+        let decoded = WorkspaceSearchIndex::from_bytes(&bytes, &digest).unwrap();
+        assert_eq!(
+            decoded.matches_corpus(std::iter::once(("a", corpus.into_iter()))),
+            matches,
+            "{segments:?}"
+        );
+    }
+}

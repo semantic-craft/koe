@@ -6,3 +6,4 @@
 pub mod capture_asset;
 pub mod product_store;
 pub mod recording_assets;
+mod search_index_cache;

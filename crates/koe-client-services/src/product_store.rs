@@ -9,7 +9,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use koe_client_base::atomic_fs::{read_checked_string, write_atomic, WorkspaceLockGuard};
-use koe_engine::product::{ProductError, ProductWorkspace};
+use koe_engine::context::{ScoringMode, WorkspaceSearchIndex};
+use koe_engine::product::{Evidence, ProductError, ProductWorkspace, SearchScope, SourceRef};
+
+use crate::search_index_cache;
 
 /// Filename of the versioned product metadata snapshot.
 pub const PRODUCT_WORKSPACE_FILE: &str = "product-workspace.json";
@@ -60,6 +63,10 @@ impl From<ProductError> for StoreError {
 pub struct ProductStore {
     path: PathBuf,
     workspace: ProductWorkspace,
+    record_json_cache: codec::RecordJsonCache,
+    last_record_encode_misses: usize,
+    search_index: WorkspaceSearchIndex,
+    search_cache_dirty: bool,
     _lock: WorkspaceLockGuard,
     uncertain: bool,
 }
@@ -75,9 +82,14 @@ impl ProductStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => ProductWorkspace::new(),
             Err(error) => return Err(StoreError::Io(error)),
         };
+        let (search_index, search_cache_clean) = search_index_cache::open(directory, &workspace);
         let mut store = Self {
             path,
             workspace,
+            record_json_cache: codec::RecordJsonCache::new(),
+            last_record_encode_misses: 0,
+            search_index,
+            search_cache_dirty: !search_cache_clean,
             _lock: lock,
             uncertain: false,
         };
@@ -102,6 +114,36 @@ impl ProductStore {
         &self.workspace
     }
 
+    /// Number of record JSON fragments encoded by the last confirmed commit in this store.
+    #[must_use]
+    pub const fn last_record_encode_misses(&self) -> usize {
+        self.last_record_encode_misses
+    }
+
+    /// Searches live recording evidence using the committed workspace index.
+    pub fn search(
+        &self,
+        scope: &SearchScope,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Evidence>, ProductError> {
+        self.workspace.validate_scope(scope)?;
+        let record_id = match scope {
+            SearchScope::All => None,
+            SearchScope::Record(id) => Some(id.as_str()),
+        };
+        self.search_index
+            .search_scoped(record_id, query, limit, ScoringMode::default())
+            .into_iter()
+            .map(|hit| {
+                self.workspace.resolve_live_source(&SourceRef {
+                    record_id: hit.record_id,
+                    segment_id: hit.segment_id,
+                })
+            })
+            .collect()
+    }
+
     /// Validates a candidate, commits it atomically, then exposes the new state and result.
     pub fn transact<T>(
         &mut self,
@@ -119,8 +161,9 @@ impl ProductStore {
     }
 
     fn commit(&mut self, candidate: ProductWorkspace) -> Result<(), StoreError> {
-        let raw = codec::encode(&candidate)?;
-        write_atomic(&self.path, raw.as_bytes())?;
+        let (raw, updates) = codec::encode(&candidate, &self.record_json_cache)?;
+        write_atomic(&self.path, &raw)?;
+        drop(raw);
         let parent = self
             .path
             .parent()
@@ -136,7 +179,32 @@ impl ProductStore {
             self.uncertain = true;
             return Err(StoreError::CommitUncertain(error));
         }
+        let mut corpus_changed = false;
+        for (id, record) in self.workspace.records() {
+            if candidate.record_version(id).is_none() {
+                corpus_changed |=
+                    search_index_cache::update(&mut self.search_index, id, Some(record), None);
+            }
+        }
+        for (id, record) in candidate.records() {
+            if self.workspace.record_version(id) != candidate.record_version(id) {
+                corpus_changed |= search_index_cache::update(
+                    &mut self.search_index,
+                    id,
+                    self.workspace.record(id),
+                    Some(record),
+                );
+            }
+        }
+        self.record_json_cache
+            .retain(|id, _| candidate.records().contains_key(id));
+        self.last_record_encode_misses = updates.len();
+        self.record_json_cache.extend(updates);
         self.workspace = candidate;
+        if corpus_changed || self.search_cache_dirty {
+            self.search_cache_dirty =
+                !search_index_cache::refresh(parent, &self.workspace, &self.search_index);
+        }
         Ok(())
     }
 }

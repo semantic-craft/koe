@@ -24,6 +24,10 @@ pub enum FsFaultPoint {
     AtomicRename,
     /// During directory `sync_all` after atomic rename in `ProductStore::commit`.
     StoreDirSync,
+    /// Before refreshing the derived workspace search index.
+    SearchIndexCacheWrite,
+    /// Before removing an obsolete workspace search index cache.
+    SearchIndexCacheRemove,
     /// After writing PCM payload bytes but before checkpointing WAV header in `CaptureAsset::append`.
     CaptureAssetAppend,
     /// Before sealing/publishing a capture asset in `CaptureAsset::publish`.

@@ -2,7 +2,7 @@
 //! lockfile guard preventing concurrent workspace corruption.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +39,48 @@ pub fn reject_symlink_path(path: &Path) -> io::Result<()> {
 pub fn read_checked_string(target: &Path) -> io::Result<String> {
     reject_symlink_path(target)?;
     fs::read_to_string(target)
+}
+
+/// Reads at most `max_bytes` from a regular file opened without following its final symlink on Unix.
+///
+/// On Unix the opened file must deny group and other access. Special files are rejected
+/// using metadata from the same descriptor, with a nonblocking open to avoid waiting on a FIFO.
+pub fn read_private_regular_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid cache file type or size",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cache file is not private",
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cache file exceeds size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 struct TempFileCleanupGuard {

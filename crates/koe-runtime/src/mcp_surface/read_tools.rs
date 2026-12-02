@@ -420,7 +420,7 @@ impl KoeRuntime {
                     return Ok(McpToolCallState::Completed(Err("请输入搜索内容".into())));
                 }
                 let result = self
-                    .workspace()
+                    .store
                     .search(&scope, query, limit)
                     .map(|evidence| {
                         json!({
