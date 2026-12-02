@@ -13,6 +13,14 @@
 //! ```
 
 use crate::ogg_opus::{OggOpus, FRAME_SIZE};
+use std::{
+    io::{self, Read, Seek, SeekFrom, Write},
+    ops::Range,
+};
+
+const WAV_HEADER_BYTES: usize = 44;
+const MAX_WAV_PCM_BYTES: u32 = u32::MAX - 36;
+const WAV_BATCH_FRAMES: usize = 50;
 
 /// Standard output sample rate for decoded D3200 WAV files (`48_000` Hz).
 pub const WAV_SAMPLE_RATE: u32 = 48_000;
@@ -154,76 +162,172 @@ impl PcmWave<'_> {
     }
 }
 
-fn read_le_u16(bytes: &[u8], offset: usize) -> Result<u16, &'static str> {
-    let end = offset.checked_add(2).ok_or("WAV 文件不完整")?;
-    bytes
-        .get(offset..end)
-        .and_then(|slice| slice.try_into().ok())
-        .map(u16::from_le_bytes)
-        .ok_or("WAV 文件不完整")
+struct PcmWaveLayout {
+    data: Range<u64>,
+    sample_rate: u32,
+    channels: u16,
 }
 
-fn read_le_u32(bytes: &[u8], offset: usize) -> Result<u32, &'static str> {
-    let end = offset.checked_add(4).ok_or("WAV 文件不完整")?;
-    bytes
-        .get(offset..end)
-        .and_then(|slice| slice.try_into().ok())
-        .map(u32::from_le_bytes)
-        .ok_or("WAV 文件不完整")
-}
-
-/// Parses RIFF chunks and rejects compressed, truncated, or misaligned audio.
-pub fn parse_pcm_wave(bytes: &[u8]) -> Result<PcmWave<'_>, &'static str> {
-    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err("请选择 PCM16 WAV 音频");
+fn pcm_wave_layout<E>(
+    file_len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+    invalid: fn(&'static str) -> E,
+) -> Result<PcmWaveLayout, E> {
+    let mut header = [0; 12];
+    if file_len < header.len() as u64 {
+        return Err(invalid("请选择 PCM16 WAV 音频"));
     }
-    let riff_size = usize::try_from(read_le_u32(bytes, 4)?)
-        .ok()
-        .and_then(|n| n.checked_add(8))
-        .ok_or("WAV 文件不完整")?;
-    if riff_size > bytes.len() {
-        return Err("WAV 文件不完整");
+    read_at(0, &mut header)?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+        return Err(invalid("请选择 PCM16 WAV 音频"));
     }
-    let mut offset = 12usize;
+    let riff_size = u64::from(u32::from_le_bytes([
+        header[4], header[5], header[6], header[7],
+    ])) + 8;
+    if riff_size > file_len {
+        return Err(invalid("WAV 文件不完整"));
+    }
+    let mut offset = 12;
     let mut format = None;
     let mut data = None;
     while offset + 8 <= riff_size {
-        let length = read_le_u32(bytes, offset + 4)? as usize;
+        let mut chunk = [0; 8];
+        read_at(offset, &mut chunk)?;
+        let length = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
         let start = offset + 8;
-        let end = start
-            .checked_add(length)
-            .filter(|end| *end <= riff_size)
-            .ok_or("WAV 数据块不完整")?;
-        match &bytes[offset..offset + 4] {
+        let end = start + length;
+        if end > riff_size {
+            return Err(invalid("WAV 数据块不完整"));
+        }
+        match &chunk[..4] {
             b"fmt " if length >= 16 => {
-                let encoding = read_le_u16(bytes, start)?;
-                let channels = read_le_u16(bytes, start + 2)?;
-                let rate = read_le_u32(bytes, start + 4)?;
-                let bits = read_le_u16(bytes, start + 14)?;
+                let mut fmt = [0; 16];
+                read_at(start, &mut fmt)?;
+                let encoding = u16::from_le_bytes([fmt[0], fmt[1]]);
+                let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+                let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
                 if encoding != 1
                     || bits != 16
                     || !(1..=2).contains(&channels)
                     || !(8000..=96000).contains(&rate)
                 {
-                    return Err("支持 8–96 kHz、单声道或双声道的 PCM16 WAV");
+                    return Err(invalid("支持 8–96 kHz、单声道或双声道的 PCM16 WAV"));
                 }
                 format = Some((channels, rate));
             }
-            b"data" => data = Some(&bytes[start..end]),
+            b"data" => data = Some(start..end),
             _ => {}
         }
         offset = end + length % 2;
     }
-    let (channels, sample_rate) = format.ok_or("WAV 缺少音频格式")?;
-    let samples = data.ok_or("WAV 缺少音频数据")?;
-    if samples.is_empty() || samples.len() % (usize::from(channels) * 2) != 0 {
-        return Err("WAV 没有完整的音频采样");
+    let (channels, sample_rate) = format.ok_or_else(|| invalid("WAV 缺少音频格式"))?;
+    let data = data.ok_or_else(|| invalid("WAV 缺少音频数据"))?;
+    if data.is_empty() || (data.end - data.start) % (u64::from(channels) * 2) != 0 {
+        return Err(invalid("WAV 没有完整的音频采样"));
     }
-    Ok(PcmWave {
-        samples,
+    Ok(PcmWaveLayout {
+        data,
         sample_rate,
         channels,
     })
+}
+
+/// Parses RIFF chunks and rejects compressed, truncated, or misaligned audio.
+pub fn parse_pcm_wave(bytes: &[u8]) -> Result<PcmWave<'_>, &'static str> {
+    let layout = pcm_wave_layout(
+        bytes.len() as u64,
+        |offset, out| {
+            let start = offset as usize;
+            let source = bytes
+                .get(start..start + out.len())
+                .ok_or("WAV 文件不完整")?;
+            out.copy_from_slice(source);
+            Ok(())
+        },
+        std::convert::identity,
+    )?;
+    Ok(PcmWave {
+        samples: &bytes[layout.data.start as usize..layout.data.end as usize],
+        sample_rate: layout.sample_rate,
+        channels: layout.channels,
+    })
+}
+
+/// Validates the RIFF structure and returns its PCM16 duration without reading the samples.
+pub fn pcm_wave_duration(reader: &mut (impl Read + Seek), file_len: u64) -> io::Result<u64> {
+    let layout = pcm_wave_layout(
+        file_len,
+        |offset, out| {
+            reader.seek(SeekFrom::Start(offset))?;
+            reader.read_exact(out)
+        },
+        |message| io::Error::new(io::ErrorKind::InvalidData, message),
+    )?;
+    Ok((layout.data.end - layout.data.start) * 1000
+        / (u64::from(layout.channels) * 2 * u64::from(layout.sample_rate)))
+}
+
+fn raw_frame_decoder(
+    raw_opus: &[u8],
+    sample_rate: u32,
+    factory: Option<OpusDecoderFactory>,
+) -> Option<Box<dyn OpusStreamDecoder>> {
+    if raw_opus.is_empty() || !OpusWave::is_valid_sample_rate(sample_rate) {
+        return None;
+    }
+    factory?(sample_rate)
+}
+
+fn decode_frames_into(
+    decoder: &mut dyn OpusStreamDecoder,
+    raw_opus: &[u8],
+    pcm: &mut Vec<u8>,
+) -> bool {
+    let mut decoded = false;
+    for frame in raw_opus.chunks(FRAME_SIZE) {
+        decoded |= OpusWave::decode_frame_into(decoder, frame, pcm);
+    }
+    decoded
+}
+
+fn estimated_pcm_bytes(raw_opus: &[u8], sample_rate: u32) -> usize {
+    raw_opus.len().div_ceil(FRAME_SIZE) * (sample_rate as usize / 50) * 2
+}
+
+fn mark_samples(sample_rate: u32, marks_ms: &[u64]) -> Vec<usize> {
+    let mut samples: Vec<_> = marks_ms
+        .iter()
+        .map(|&ms| (ms as usize).saturating_mul(sample_rate as usize) / 1000)
+        .collect();
+    samples.sort_unstable();
+    samples
+}
+
+fn mix_mark_chimes(pcm: &mut [u8], sample_rate: u32, marks: &[usize], sample_offset: usize) {
+    let pairs = pcm.as_chunks_mut::<2>().0;
+    let half_window = (sample_rate as usize / 20).max(1);
+    let end = sample_offset + pairs.len();
+    let first = marks.partition_point(|&mark| mark.saturating_add(half_window) <= sample_offset);
+    let mut next_sample = sample_offset;
+
+    for &mark in &marks[first..] {
+        let start = mark.saturating_sub(half_window - 1).max(next_sample);
+        if start >= end {
+            break;
+        }
+        let stop = mark.saturating_add(half_window).min(end);
+        for i in start..stop {
+            let pair = &mut pairs[i - sample_offset];
+            let phase = 2.0 * core::f64::consts::PI * 880.0 * (i as f64) / f64::from(sample_rate);
+            let chime = (phase.sin() * 3000.0) as i16;
+            *pair = i16::from_le_bytes(*pair)
+                .saturating_add(chime)
+                .to_le_bytes();
+        }
+        // Overlapping marks mix the tone only once, with phase based on the full recording.
+        next_sample = stop;
+    }
 }
 
 /// Stateless WAV header builder and raw Opus frame chunker.
@@ -325,29 +429,25 @@ impl OpusWave {
         sample_rate: u32,
         factory: Option<OpusDecoderFactory>,
     ) -> Option<Vec<u8>> {
-        if raw_opus.is_empty() || !Self::is_valid_sample_rate(sample_rate) {
-            return None;
-        }
-        let make_decoder = factory?;
-        let mut decoder = make_decoder(sample_rate)?;
-        let estimated_frames = raw_opus.len().div_ceil(FRAME_SIZE);
-        let bytes_per_20ms = (sample_rate as usize / 50) * 2;
-        let mut out_pcm = Vec::with_capacity(estimated_frames * bytes_per_20ms);
+        let mut decoder = raw_frame_decoder(raw_opus, sample_rate, factory)?;
+        let mut pcm = Vec::with_capacity(estimated_pcm_bytes(raw_opus, sample_rate));
+        (decode_frames_into(decoder.as_mut(), raw_opus, &mut pcm) && !pcm.is_empty()).then_some(pcm)
+    }
 
-        let (complete, tail) = Self::split_frames(raw_opus);
-        let mut frames_ok = 0usize;
-        for chunk in complete.as_chunks::<FRAME_SIZE>().0 {
-            if Self::decode_frame_into(decoder.as_mut(), chunk, &mut out_pcm) {
-                frames_ok += 1;
-            }
-        }
-        if !tail.is_empty() && Self::decode_frame_into(decoder.as_mut(), tail, &mut out_pcm) {
-            frames_ok += 1;
-        }
-        if frames_ok == 0 || out_pcm.is_empty() {
-            return None;
-        }
-        Some(out_pcm)
+    /// Checks whether the raw Opus stream yields PCM without retaining the decoded audio.
+    #[must_use]
+    pub fn has_decodable_raw_frame(
+        raw_opus: &[u8],
+        sample_rate: u32,
+        factory: Option<OpusDecoderFactory>,
+    ) -> bool {
+        let Some(mut decoder) = raw_frame_decoder(raw_opus, sample_rate, factory) else {
+            return false;
+        };
+        let mut pcm = Vec::new();
+        raw_opus.chunks(FRAME_SIZE).any(|frame| {
+            Self::decode_frame_into(decoder.as_mut(), frame, &mut pcm) && !pcm.is_empty()
+        })
     }
 
     /// Additively mixes an 880 Hz chime (peak amplitude `3000.0`) using saturating `i16`
@@ -360,21 +460,12 @@ impl OpusWave {
         if pcm_le_bytes.len() < 2 || sample_rate == 0 || mark_positions_ms.is_empty() {
             return;
         }
-        let sr = sample_rate as usize;
-        let half_window = (sr / 20).max(1);
-        let mark_samples: Vec<usize> = mark_positions_ms
-            .iter()
-            .map(|&ms| (ms as usize).saturating_mul(sr) / 1000)
-            .collect();
-
-        for (i, pair) in pcm_le_bytes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-            if mark_samples.iter().any(|&m| i.abs_diff(m) < half_window) {
-                let phase = 2.0 * core::f64::consts::PI * 880.0 * (i as f64) / (sr as f64);
-                let chime = (phase.sin() * 3000.0) as i16;
-                let orig = i16::from_le_bytes(*pair);
-                *pair = orig.saturating_add(chime).to_le_bytes();
-            }
-        }
+        mix_mark_chimes(
+            pcm_le_bytes,
+            sample_rate,
+            &mark_samples(sample_rate, mark_positions_ms),
+            0,
+        );
     }
 
     /// Decodes concatenated 160-byte Opus frames into a complete 44-byte RIFF/WAVE
@@ -387,15 +478,65 @@ impl OpusWave {
         mark_positions_ms: &[u64],
         factory: Option<OpusDecoderFactory>,
     ) -> Option<Vec<u8>> {
-        let mut pcm = Self::decode_raw_frames_to_pcm16(raw_opus, sample_rate, factory)?;
-        if !mark_positions_ms.is_empty() {
-            Self::overlay_mark_chimes_in_place(&mut pcm, sample_rate, mark_positions_ms);
+        let mut decoder = raw_frame_decoder(raw_opus, sample_rate, factory)?;
+        let mut wav = vec![0; WAV_HEADER_BYTES];
+        wav.reserve_exact(estimated_pcm_bytes(raw_opus, sample_rate));
+        if !decode_frames_into(decoder.as_mut(), raw_opus, &mut wav)
+            || wav.len() == WAV_HEADER_BYTES
+        {
+            return None;
         }
-        let hdr = Self::wav_header_with_rate(pcm.len() as u32, sample_rate);
-        let mut wav = Vec::with_capacity(44 + pcm.len());
-        wav.extend_from_slice(&hdr);
-        wav.extend_from_slice(&pcm);
+        let (header, pcm) = wav.split_at_mut(WAV_HEADER_BYTES);
+        Self::overlay_mark_chimes_in_place(pcm, sample_rate, mark_positions_ms);
+        header.copy_from_slice(&Self::wav_header_with_rate(pcm.len() as u32, sample_rate));
         Some(wav)
+    }
+
+    /// Writes a marked PCM16 WAV to a fresh output, reusing one batch buffer.
+    /// Returns `Ok(false)` without writing when no frames decode. After an I/O error,
+    /// the caller must discard the partially written output.
+    pub fn decode_raw_frames_to_wav_writer<W: Write + Seek>(
+        raw_opus: &[u8],
+        sample_rate: u32,
+        mark_positions_ms: &[u64],
+        factory: Option<OpusDecoderFactory>,
+        writer: &mut W,
+    ) -> io::Result<bool> {
+        let Some(mut decoder) = raw_frame_decoder(raw_opus, sample_rate, factory) else {
+            return Ok(false);
+        };
+        const RAW_BATCH_BYTES: usize = WAV_BATCH_FRAMES * FRAME_SIZE;
+        let mut pcm = Vec::with_capacity(estimated_pcm_bytes(
+            &raw_opus[..raw_opus.len().min(RAW_BATCH_BYTES)],
+            sample_rate,
+        ));
+        let marks = mark_samples(sample_rate, mark_positions_ms);
+        let mut written = 0;
+        for frames in raw_opus.chunks(RAW_BATCH_BYTES) {
+            pcm.clear();
+            if !decode_frames_into(decoder.as_mut(), frames, &mut pcm) || pcm.is_empty() {
+                continue;
+            }
+            let next = u64::from(written) + pcm.len() as u64;
+            if next > u64::from(MAX_WAV_PCM_BYTES) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WAV 音频超出 RIFF 容量",
+                ));
+            }
+            if written == 0 {
+                writer.write_all(&[0; WAV_HEADER_BYTES])?;
+            }
+            mix_mark_chimes(&mut pcm, sample_rate, &marks, written as usize / 2);
+            writer.write_all(&pcm)?;
+            written = next as u32;
+        }
+        if written == 0 {
+            return Ok(false);
+        }
+        writer.seek(SeekFrom::Start(0))?;
+        writer.write_all(&Self::wav_header_with_rate(written, sample_rate))?;
+        Ok(true)
     }
 
     /// Synthesizes a 48 kHz mono PCM16 RIFF/WAVE preview file of `duration_ms`

@@ -4,7 +4,7 @@
     use crate::frame::{ProtocolFrame, RX_MAGIC};
     use crate::ogg_opus::OggOpus;
     use crate::transport::{OPUS_FRAME_BYTES, SLICE_RECORD_BYTES, UNFINISHED_FILE_SIZE};
-    use crate::wav::OpusWave;
+    use crate::wav::{OpusWave, WAV_SAMPLE_RATE};
 
     struct DeterministicTestDecoder {
         sample_rate: u32,
@@ -48,6 +48,25 @@
         }))
     }
 
+    fn take_finalized(session: &mut TransportSession, file_id: Option<u32>) -> FinalizedRecording {
+        let recording = session
+            .take_next_finalized()
+            .expect("recording queued for custody");
+        assert_eq!(Some(recording.entry.id), file_id);
+        recording
+    }
+
+    impl FinalizedRecording {
+        fn decode_preview_wav(&self, factory: Option<OpusDecoderFactory>) -> Option<Vec<u8>> {
+            OpusWave::decode_raw_frames_to_wav(
+                &self.raw_opus_frames,
+                WAV_SAMPLE_RATE,
+                &self.entry.marks_ms,
+                factory,
+            )
+        }
+    }
+
     fn feed_realtime_60_slice_capture(
         session: &mut TransportSession,
         now_epoch_sec: u64,
@@ -83,9 +102,8 @@
         let slices_rx = build_test_slice_frame(&fk, &fn_iv, &seqs);
         let _ = session.ingest_ble_chunk(&slices_rx, now_epoch_sec);
 
-        session
-            .finalize_active_transfer(now_epoch_sec)
-            .expect("60-slice stream must produce a FinalizedRecording")
+        let file_id = session.finalize_active_transfer(now_epoch_sec);
+        take_finalized(session, file_id)
     }
 
     #[test]
@@ -98,7 +116,11 @@
         assert_eq!(fin.entry.duration_ms, 1200);
         assert_eq!(fin.entry.marks_ms, vec![300, 900]);
         assert!(fin.ogg_opus_bytes.starts_with(b"OggS"));
-        assert!(fin.preview_wav_bytes.is_empty());
+        assert_eq!(fin.raw_opus_frames.len(), 60 * OPUS_FRAME_BYTES);
+        assert_eq!(
+            &fin.raw_opus_frames[..REAL_OPUS_20MS_440HZ_PACKET.len()],
+            &REAL_OPUS_20MS_440HZ_PACKET,
+        );
     }
 
     fn drain_audio_pcm(session: &mut TransportSession) -> Vec<u8> {
@@ -117,7 +139,12 @@
     fn session_with_decoder_factory_streams_16khz_pcm_and_finalizes_48khz_wav() {
         let mut session = TransportSession::with_decoder_factory(Some(test_decoder_factory));
         let fin = feed_realtime_60_slice_capture(&mut session, 1_700_000_000);
-        assert_eq!(fin.preview_wav_bytes.len(), 44 + 60 * 960 * 2);
+        assert_eq!(
+            fin.decode_preview_wav(Some(test_decoder_factory))
+                .unwrap()
+                .len(),
+            44 + 60 * 960 * 2
+        );
         let events: Vec<_> = session.take_capture_events().into_iter().collect();
         assert!(matches!(
             events.first(),
@@ -160,8 +187,9 @@
         let step = session.ingest_ble_chunk(&slices, 1_700_000_100);
         assert_eq!(step.slices_unpacked_count, 2);
         assert!(drain_audio_pcm(&mut session).is_empty());
-        let fin = session.finalize_active_transfer(1_700_000_101).unwrap();
-        assert!(!fin.preview_wav_bytes.is_empty());
+        let file_id = session.finalize_active_transfer(1_700_000_101);
+        let fin = take_finalized(&mut session, file_id);
+        assert!(fin.decode_preview_wav(Some(test_decoder_factory)).is_some());
         let events: Vec<_> = session.take_capture_events().into_iter().collect();
         assert!(!events
             .iter()
@@ -261,10 +289,8 @@
             assert_eq!(session.opus_buffer, expected_opus.repeat(2));
             assert_eq!(first_pcm.len(), 2 * 320 * 2);
             session.stop_realtime_recording();
-            let first = session
-                .poll_timers(REALTIME_QUIET_DRAIN_MS, 1_700_000_003)
-                .finalized
-                .unwrap();
+            let outcome = session.poll_timers(REALTIME_QUIET_DRAIN_MS, 1_700_000_003);
+            let first = take_finalized(&mut session, outcome.finalized_file_id);
 
             session.start_realtime_recording(Some(4001), 1_700_000_004_000);
             match repeat_head_kind {
@@ -298,12 +324,13 @@
             );
             assert_eq!(second_pcm, first_pcm);
             session.stop_realtime_recording();
-            let second = session
-                .poll_timers(REALTIME_QUIET_DRAIN_MS, 1_700_000_007)
-                .finalized
-                .unwrap();
+            let outcome = session.poll_timers(REALTIME_QUIET_DRAIN_MS, 1_700_000_007);
+            let second = take_finalized(&mut session, outcome.finalized_file_id);
             assert_eq!(second.ogg_opus_bytes, first.ogg_opus_bytes);
-            assert_eq!(second.preview_wav_bytes, first.preview_wav_bytes);
+            assert_eq!(
+                second.decode_preview_wav(Some(test_decoder_factory)),
+                first.decode_preview_wav(Some(test_decoder_factory))
+            );
         }
     }
 
@@ -336,7 +363,7 @@
         assert!(
             session
                 .poll_timers(REALTIME_QUIET_DRAIN_MS, 1_700_000_005)
-                .finalized
+                .finalized_file_id
                 .is_some()
         );
     }
@@ -438,9 +465,7 @@
 
         let done = TransportSession::build_rx_frame(0x1A, 0x0A, &555u32.to_le_bytes());
         let fin_step = session.ingest_ble_chunk(&done, 1_700_000_107);
-        let fin = fin_step
-            .finalized
-            .expect("offline pull must finalize on 1A/0A");
+        let fin = take_finalized(&mut session, fin_step.finalized_file_id);
         assert_eq!(fin.entry.id, 555);
         assert_eq!(fin.entry.marks_ms, vec![20, 60]);
     }
@@ -489,19 +514,17 @@
         assert!(session.transfer.quiet_draining);
 
         let t1 = session.poll_timers(1_500, 1_700_000_201);
-        assert!(t1.finalized.is_none());
+        assert!(t1.finalized_file_id.is_none());
 
         let late_slice = build_test_slice_frame(&fk, &fn_iv, &[(2, 0x01)]);
         let _ = session.ingest_ble_chunk(&late_slice, 1_700_000_201);
         assert!(session.is_realtime_quiet_draining());
 
         let t2 = session.poll_timers(1_500, 1_700_000_203);
-        assert!(t2.finalized.is_none());
+        assert!(t2.finalized_file_id.is_none());
 
         let t3 = session.poll_timers(500, 1_700_000_204);
-        let fin = t3
-            .finalized
-            .expect("2,000 ms quiet drain after late slice must finalize");
+        let fin = take_finalized(&mut session, t3.finalized_file_id);
         assert_eq!(fin.entry.id, 9001);
         assert_eq!(fin.entry.marks_ms, vec![20, 40]);
         assert!(!session.is_realtime_quiet_draining());
@@ -726,7 +749,7 @@
             assert!(
                 session
                     .poll_timers(1_500, 1_700_000_721)
-                    .finalized
+                    .finalized_file_id
                     .is_none()
             );
         }
@@ -749,10 +772,8 @@
             session.stop_realtime_recording();
         }
         let remaining = if after_stop { 500 } else { 2_000 };
-        let finalized = session
-            .poll_timers(remaining, 1_700_000_723)
-            .finalized
-            .expect("a transfer error must not lose buffered audio or the stop deadline");
+        let outcome = session.poll_timers(remaining, 1_700_000_723);
+        let finalized = take_finalized(&mut session, outcome.finalized_file_id);
         assert_eq!(finalized.entry.id, 4001);
         assert_eq!(finalized.entry.marks_ms, vec![20]);
         assert_eq!(
@@ -973,9 +994,8 @@
         let outcome = session.ingest_ble_chunk(&slices_rx, 1_775_000_001);
         assert_eq!(outcome.new_marks_ms, vec![1000]);
 
-        let finalized = session
-            .finalize_active_transfer(1_775_000_002)
-            .expect("must produce finalized recording");
+        let file_id = session.finalize_active_transfer(1_775_000_002);
+        let finalized = take_finalized(&mut session, file_id);
         assert_eq!(finalized.entry.duration_ms, 400);
         assert_eq!(finalized.entry.marks_ms, vec![60]);
     }

@@ -1,6 +1,7 @@
 use crate::*;
 use koe_engine::hash::sha256_hex;
 use koe_engine::session::{CustodyReceipt, TransferPhaseTag};
+use koe_engine::wav::{OpusWave, WAV_SAMPLE_RATE};
 
 impl KoeRuntime {
     fn has_saved_audio(&self, id: &str) -> bool {
@@ -100,20 +101,31 @@ impl KoeRuntime {
                 .clone()
                 .unwrap_or_else(|| format!("bean-{}-{}", entry.id, &digest[..16]));
             let is_new = self.workspace().record(&id).is_none();
-            let has_audio = !recording.preview_wav_bytes.is_empty();
             let byte_count = recording.ogg_opus_bytes.len() as u32;
             let opus_path = recording_assets::opus_path(&self.root, &id)?;
             let should_skip_custody = recording.base_slice_offset > 0 && opus_path.exists();
 
-            if !should_skip_custody {
-                if has_audio {
-                    recording_assets::save_audio(&self.root, &id, &recording.preview_wav_bytes)?;
-                }
+            let factory = self.device.session.decoder_factory();
+            let has_audio = if should_skip_custody {
+                OpusWave::has_decodable_raw_frame(
+                    &recording.raw_opus_frames,
+                    WAV_SAMPLE_RATE,
+                    factory,
+                )
+            } else {
+                let decoded = recording_assets::save_opus_decoded_wav(
+                    &self.root,
+                    &id,
+                    &recording.raw_opus_frames,
+                    &entry.marks_ms,
+                    factory,
+                )?;
                 let opus_result = recording_assets::save_opus(&self.root, &id, &recording.ogg_opus_bytes)
                     .map_err(|e| format!("原始录音保存失败：{e}"));
                 self.refresh_audio_storage_summary();
                 opus_result?;
-            }
+                decoded
+            };
             let receipt = CustodyReceipt {
                 file_id: entry.id,
                 byte_count,

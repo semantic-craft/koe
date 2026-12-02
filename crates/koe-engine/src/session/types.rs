@@ -165,8 +165,8 @@ pub struct FinalizedRecording {
     pub entry: RecordingEntry,
     /// Complete Ogg Opus container bytes (`OggS...`).
     pub ogg_opus_bytes: Vec<u8>,
-    /// Complete 48 kHz mono PCM16 preview WAV bytes (`RIFF...`) with 880 Hz mark chimes.
-    pub preview_wav_bytes: Vec<u8>,
+    /// Raw D3200 Opus slices for incremental WAV decoding with the recording's marks.
+    pub raw_opus_frames: Vec<u8>,
     /// Whether the transfer was a realtime stream (`true`) or an offline pull (`false`).
     pub is_realtime: bool,
     /// Base slice offset when resuming an open stream mid-file.
@@ -250,8 +250,8 @@ pub struct SessionIngestOutcome {
     pub slices_unpacked_count: u32,
     /// Newly observed mark positions in milliseconds during this step.
     pub new_marks_ms: Vec<u64>,
-    /// Finalized recording if `1A/0A` completed during this step.
-    pub finalized: Option<FinalizedRecording>,
+    /// File ID of the last recording queued for custody during this step.
+    pub finalized_file_id: Option<u32>,
     /// Outbound TX command frames queued by protocol transitions.
     pub outbound_tx_frames: Vec<Vec<u8>>,
 }

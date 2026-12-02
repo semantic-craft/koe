@@ -3,7 +3,6 @@ use crate::*;
 use koe_engine::{
     ogg_opus::OggOpus,
     session::{FinalizedRecording, RecordingEntry},
-    wav::{OpusWave, WAV_SAMPLE_RATE},
 };
 
 fn telemetry_rx_with_recording_status(recording_status: u8) -> Vec<u8> {
@@ -207,13 +206,6 @@ fn queued_offline_pull_not_hijacked_by_aborted_live_capture() {
     let mut raw_opus = [0u8; OPUS_FRAME_BYTES];
     raw_opus[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
     let ogg_opus_bytes = OggOpus::mux_raw_frames(&raw_opus);
-    let preview_wav_bytes = OpusWave::decode_raw_frames_to_wav(
-        &raw_opus,
-        WAV_SAMPLE_RATE,
-        &[],
-        Some(koe_opus::create_libopus_decoder),
-    )
-    .unwrap();
     runtime.device.finalized.push(FinalizedRecording {
         entry: RecordingEntry {
             id: 100,
@@ -224,7 +216,7 @@ fn queued_offline_pull_not_hijacked_by_aborted_live_capture() {
             marks_ms: vec![],
         },
         ogg_opus_bytes,
-        preview_wav_bytes,
+        raw_opus_frames: raw_opus.to_vec(),
         is_realtime: false,
         base_slice_offset: 0,
     });

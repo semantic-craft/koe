@@ -1,14 +1,24 @@
 //! Validated import and immutable audio assets. Product decisions stay in the engine.
 
-use koe_client_base::write_atomic;
+use koe_client_base::{
+    atomic_fs::reject_symlink_path,
+    fault_injection::{check, FsFaultPoint},
+    write_atomic,
+};
 use koe_engine::{
-    domain::MeetingMinutes, domain::UtteranceSpine, hash::sha256_hex, koepack::decode_koepack,
-    minutes::parse_meeting_minutes_json, wav::parse_pcm_wave,
+    domain::MeetingMinutes,
+    domain::UtteranceSpine,
+    hash::sha256_hex,
+    koepack::decode_koepack,
+    minutes::parse_meeting_minutes_json,
+    wav::{parse_pcm_wave, OpusDecoderFactory, OpusWave, WAV_SAMPLE_RATE},
 };
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::UNIX_EPOCH,
 };
 
@@ -149,6 +159,167 @@ pub fn save_audio(root: &Path, id: &str, bytes: &[u8]) -> Result<PathBuf, String
             .map_err(|e| format!("录音落盘未完成：{e}"))?;
     }
     Ok(path)
+}
+
+/// Decodes and atomically publishes a D3200 preview. Undecodable Opus produces no WAV.
+pub fn save_opus_decoded_wav(
+    root: &Path,
+    id: &str,
+    raw_opus_frames: &[u8],
+    marks_ms: &[u64],
+    factory: Option<OpusDecoderFactory>,
+) -> Result<bool, String> {
+    let path = audio_path(root, id)?;
+    let audio_dir = path.parent().ok_or("无效音频目录")?;
+    let save_error = |e| format!("录音保存失败：{e}");
+    reject_symlink_path(&path).map_err(save_error)?;
+    // The workspace lock serializes writers. If WAV publication already succeeded,
+    // compare against that file during decoding without staging another copy.
+    let mut writer = match File::open(&path) {
+        Ok(file) => WavWriter::Existing {
+            file,
+            skip_placeholder: true,
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(audio_dir).map_err(save_error)?;
+            let (staging, file) = StagedWav::create(&path).map_err(save_error)?;
+            WavWriter::Staged { file, staging }
+        }
+        Err(e) => return Err(format!("无法核对原录音：{e}")),
+    };
+    let decoded = OpusWave::decode_raw_frames_to_wav_writer(
+        raw_opus_frames,
+        WAV_SAMPLE_RATE,
+        marks_ms,
+        factory,
+        &mut writer,
+    )
+    .map_err(|e| match writer {
+        WavWriter::Existing { .. } if e.kind() == io::ErrorKind::AlreadyExists => e.to_string(),
+        WavWriter::Existing { .. } => format!("无法核对原录音：{e}"),
+        WavWriter::Staged { .. } => save_error(e),
+    })?;
+    if !decoded {
+        return Ok(false);
+    }
+    if let WavWriter::Staged { file, staging } = writer {
+        check(FsFaultPoint::AtomicSync).map_err(save_error)?;
+        file.sync_all().map_err(save_error)?;
+        drop(file);
+        check(FsFaultPoint::AtomicRename).map_err(save_error)?;
+        fs::rename(&staging.0, &path).map_err(save_error)?;
+    }
+    File::open(audio_dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("录音落盘未完成：{e}"))?;
+    Ok(true)
+}
+
+struct StagedWav(PathBuf);
+
+impl StagedWav {
+    fn create(path: &Path) -> io::Result<(Self, File)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let name = path
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_string_lossy();
+        for _ in 0..64 {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+            match options.open(&tmp) {
+                Ok(file) => return Ok((Self(tmp), file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "无法分配音频临时文件",
+        ))
+    }
+}
+
+impl Drop for StagedWav {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+enum WavWriter {
+    Staged { file: File, staging: StagedWav },
+    Existing { file: File, skip_placeholder: bool },
+}
+
+fn wav_content_conflict() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "录音内容已存在，不能覆盖原文所引用的音频",
+    )
+}
+
+impl Write for WavWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Staged { file, .. } => {
+                check(FsFaultPoint::AtomicWrite)?;
+                file.write(bytes)
+            }
+            Self::Existing {
+                file,
+                skip_placeholder,
+            } => {
+                if std::mem::take(skip_placeholder) {
+                    file.seek(SeekFrom::Current(bytes.len() as i64))?;
+                } else {
+                    let mut actual = [0; 8192];
+                    for expected in bytes.chunks(actual.len()) {
+                        let actual = &mut actual[..expected.len()];
+                        match file.read_exact(actual) {
+                            Ok(()) if actual == expected => {}
+                            Ok(()) => return Err(wav_content_conflict()),
+                            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                                return Err(wav_content_conflict());
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Ok(bytes.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Staged { file, .. } => file.flush(),
+            Self::Existing { .. } => Ok(()),
+        }
+    }
+}
+
+impl Seek for WavWriter {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Staged { file, .. } => file.seek(position),
+            Self::Existing { file, .. } => {
+                // The decoder rewinds for the final header after writing the PCM payload.
+                if matches!(position, SeekFrom::Start(0))
+                    && file.stream_position()? != file.metadata()?.len()
+                {
+                    return Err(wav_content_conflict());
+                }
+                file.seek(position)
+            }
+        }
+    }
 }
 
 /// Reads an owned audio asset and converts it to the provider's PCM format.

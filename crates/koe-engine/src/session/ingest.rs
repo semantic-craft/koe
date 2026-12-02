@@ -374,8 +374,8 @@ impl TransportSession {
                         && self.active_file_id.is_some()
                         && self.active_file_id != Some(head.secret.file_id)
                     {
-                        if let Some(fin) = self.finalize_active_transfer(now_epoch_sec) {
-                            outcome.finalized = Some(fin);
+                        if let Some(file_id) = self.finalize_active_transfer(now_epoch_sec) {
+                            outcome.finalized_file_id = Some(file_id);
                         }
                     }
                     self.opus_buffer.clear();
@@ -654,8 +654,8 @@ impl TransportSession {
             {
                 return;
             }
-            if let Some(fin) = self.finalize_active_transfer(now_epoch_sec) {
-                outcome.finalized = Some(fin);
+            if let Some(file_id) = self.finalize_active_transfer(now_epoch_sec) {
+                outcome.finalized_file_id = Some(file_id);
                 outcome.transfer_updated = true;
             }
 
@@ -858,7 +858,7 @@ mod tests {
         s_quiet.stop_realtime_recording();
         assert!(s_quiet.is_realtime_quiet_draining());
         let drain_out = s_quiet.poll_timers(REALTIME_QUIET_DRAIN_MS, 2_200);
-        assert!(drain_out.finalized.is_some());
+        assert!(drain_out.finalized_file_id.is_some());
         assert!(s_quiet.active_file_decryptor.is_none());
 
         let mut cached = CachedStreamDecryptor::new(file_key, file_nonce).unwrap();

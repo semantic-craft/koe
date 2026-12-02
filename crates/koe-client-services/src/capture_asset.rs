@@ -78,14 +78,20 @@ impl CaptureAsset {
     pub fn recover(root: &Path, id: &str) -> Result<Option<u64>, String> {
         let target = audio_path(root, id)?;
         let staging = target.with_extension("capture");
-        let bytes = match fs::read(&staging) {
-            Ok(bytes) => bytes,
+        let mut file = match File::open(&staging) {
+            Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(io_error(e)),
         };
-        let wave = koe_engine::wav::parse_pcm_wave(&bytes)
-            .map_err(|e| format!("未完成录音格式无效：{e:?}"))?;
-        let duration = wave.duration_ms();
+        let file_len = file.metadata().map_err(io_error)?.len();
+        let duration = koe_engine::wav::pcm_wave_duration(&mut file, file_len)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    format!("未完成录音格式无效：{:?}", e.to_string())
+                } else {
+                    io_error(e)
+                }
+            })?;
         if !target.exists() {
             publish_staging_file(&staging, &target).map_err(io_error)?;
         }

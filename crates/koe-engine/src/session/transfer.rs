@@ -2,7 +2,7 @@ use super::*;
 use crate::commands::DeviceCommands;
 use crate::ogg_opus::OggOpus;
 use crate::transport::{OPUS_FRAME_BYTES, SLICE_RECORD_BYTES};
-use crate::wav::{OpusWave, WAV_SAMPLE_RATE};
+use crate::wav::OpusWave;
 
 impl TransportSession {
     /// Resets any active file transfer and clears partial buffers.
@@ -316,6 +316,12 @@ impl TransportSession {
         .map_or(0, |pcm| pcm.len())
     }
 
+    /// Decoder factory for previewing this session's finalized recordings.
+    #[must_use]
+    pub const fn decoder_factory(&self) -> Option<OpusDecoderFactory> {
+        self.decoder_factory
+    }
+
     /// Seals exactly the requested number of buffered realtime slices.
     /// Retains the decoder and the remaining slices, rebasing their bookmarks.
     pub fn checkpoint_realtime_prefix(
@@ -329,7 +335,7 @@ impl TransportSession {
         let file_id = self.active_file_id?;
         let duration_ms = crate::slice_marks::SliceMark::position_ms(slices);
         let suffix = self.opus_buffer.split_off(slices as usize * OPUS_FRAME_BYTES);
-        let opus = std::mem::replace(&mut self.opus_buffer, suffix);
+        let raw_opus_frames = std::mem::replace(&mut self.opus_buffer, suffix);
         let mark_boundary = self.marks_ms.partition_point(|&mark| mark < duration_ms);
         let suffix_marks = self.marks_ms.split_off(mark_boundary);
         let marks_ms = std::mem::replace(&mut self.marks_ms, suffix_marks);
@@ -337,14 +343,7 @@ impl TransportSession {
             *mark -= duration_ms;
         }
         self.transfer.mark_count = self.marks_ms.len() as u32;
-        let ogg_opus_bytes = OggOpus::mux_raw_frames(&opus);
-        let preview_wav_bytes = OpusWave::decode_raw_frames_to_wav(
-            &opus,
-            WAV_SAMPLE_RATE,
-            &marks_ms,
-            self.decoder_factory,
-        )
-        .unwrap_or_default();
+        let ogg_opus_bytes = OggOpus::mux_raw_frames(&raw_opus_frames);
         let recording = FinalizedRecording {
             entry: RecordingEntry {
                 id: file_id,
@@ -355,7 +354,7 @@ impl TransportSession {
                 marks_ms,
             },
             ogg_opus_bytes,
-            preview_wav_bytes,
+            raw_opus_frames,
             is_realtime: true,
             base_slice_offset: self.stream_base_slices,
         };
@@ -363,10 +362,9 @@ impl TransportSession {
         Some(recording)
     }
 
-    /// Finalizes the active Opus stream into an Ogg Opus container and 48 kHz mono
-    /// preview WAV with 880 Hz mark chimes, appends it to `finalized_queue`,
-    /// and resets the active transfer state to `Idle`.
-    pub fn finalize_active_transfer(&mut self, now_epoch_sec: u64) -> Option<FinalizedRecording> {
+    /// Queues the active Opus stream for disk custody, resets the transfer to
+    /// `Idle`, and returns the file ID when there was audio to queue.
+    pub fn finalize_active_transfer(&mut self, now_epoch_sec: u64) -> Option<u32> {
         let fid = self.active_file_id?;
         self.clear_active_file_decryptor();
         if self.opus_buffer.is_empty() {
@@ -377,8 +375,9 @@ impl TransportSession {
             self.reset_active_transfer();
             return None;
         }
-        let ogg_opus_bytes = OggOpus::mux_raw_frames(&self.opus_buffer);
-        let slice_count = (self.opus_buffer.len() / OPUS_FRAME_BYTES) as u64;
+        let raw_opus_frames = std::mem::take(&mut self.opus_buffer);
+        let ogg_opus_bytes = OggOpus::mux_raw_frames(&raw_opus_frames);
+        let slice_count = (raw_opus_frames.len() / OPUS_FRAME_BYTES) as u64;
         let pcm_duration_ms = slice_count * 20;
         let duration_ms = pcm_duration_ms.max(400);
         let mut marks_ms: Vec<u64> = self
@@ -388,14 +387,6 @@ impl TransportSession {
             .collect();
         marks_ms.sort_unstable();
         marks_ms.dedup();
-        let preview_wav_bytes = OpusWave::decode_raw_frames_to_wav(
-            &self.opus_buffer,
-            WAV_SAMPLE_RATE,
-            &marks_ms,
-            self.decoder_factory,
-        )
-        .unwrap_or_default();
-
         let entry = RecordingEntry {
             id: fid,
             bean_file_id: fid,
@@ -404,20 +395,19 @@ impl TransportSession {
             byte_count: ogg_opus_bytes.len() as u32,
             marks_ms,
         };
-        let finalized = FinalizedRecording {
+        self.finalized_queue.push_back(FinalizedRecording {
             entry,
             ogg_opus_bytes,
-            preview_wav_bytes,
+            raw_opus_frames,
             is_realtime: self.active_is_realtime,
             base_slice_offset: self.stream_base_slices,
-        };
-        self.finalized_queue.push_back(finalized.clone());
+        });
         self.capture_events.push_back(CaptureEvent::Finished {
             file_id: fid,
             saved: true,
         });
         self.reset_active_transfer();
-        Some(finalized)
+        Some(fid)
     }
 
     /// Returns `true` when `file_id` is currently active, suspended, or streaming in this session.
