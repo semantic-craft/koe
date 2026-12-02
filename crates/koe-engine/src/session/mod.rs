@@ -15,7 +15,7 @@ pub use types::*;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use crate::commands::{DeviceCommands, RxCmd};
+use crate::commands::DeviceCommands;
 use crate::crypto::AesCtrStreamDecrypt;
 use crate::frame::FrameReassembler;
 use crate::models::{DeviceInfoModel, OfflineFileEntry};
@@ -485,53 +485,13 @@ impl TransportSession {
     /// Ingests a raw BLE notification chunk, reassembles verified frames, and advances
     /// the `01/01`, `1A/01`–`1B/0E`, `1A/06`, `1A/07`, `1A/08`, and `1A/0A` state machines.
     pub fn ingest_ble_chunk(&mut self, chunk: &[u8], now_epoch_sec: u64) -> SessionIngestOutcome {
-        let packets = self.reassembler.ingest(chunk);
+        let packets = self.reassemble_ble_frames(chunk);
         let mut outcome = SessionIngestOutcome {
             frames_decoded: packets.len() as u32,
             ..SessionIngestOutcome::default()
         };
-
-        for pkt in packets {
-            match (pkt.cmd_type, pkt.cmd_id) {
-                (RxCmd::ENCRYPT_TYPE, RxCmd::ENCRYPT_HANDSHAKE_ID) => {
-                    self.handle_handshake_packet(&pkt, &mut outcome);
-                }
-                (RxCmd::DEVICE_INFO_TYPE, RxCmd::DEVICE_INFO_ID) => {
-                    self.handle_device_info_packet(&pkt, now_epoch_sec, &mut outcome);
-                }
-                (RxCmd::AUDIO_TYPE, RxCmd::AUDIO_REALTIME_START_ID)
-                | (RxCmd::AUDIO_TYPE, RxCmd::AUDIO_CONTROL_ID) => {
-                    self.handle_audio_control_packet(&pkt, now_epoch_sec, &mut outcome);
-                }
-                (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_LIST_LEGACY_ID)
-                | (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_LIST_NO_END_ID)
-                | (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_LIST_ID)
-                | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_LIST_ID) => {
-                    self.handle_catalog_page_packet(&pkt, now_epoch_sec, &mut outcome);
-                }
-                (RxCmd::TRANSPORT_TYPE, RxCmd::RECORD_STATUS_ID) => {
-                    self.handle_record_status_packet(&pkt, now_epoch_sec, &mut outcome);
-                }
-                (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_HEAD_ID)
-                | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_HEAD_ID) => {
-                    self.handle_file_head_packet(&pkt, now_epoch_sec, &mut outcome);
-                }
-                (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_SLICE_ID)
-                | (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_SLICE_MARK_ID)
-                | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_SLICE_ID)
-                | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_SLICE_MARK_ID) => {
-                    self.handle_file_slice_packet(&pkt, &mut outcome);
-                }
-                (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_DONE_ID)
-                | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_DONE_ID) => {
-                    self.handle_file_done_packet(now_epoch_sec, &mut outcome);
-                }
-                (RxCmd::TRANSPORT_TYPE, RxCmd::DELETE_ID)
-                | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::DELETE_ID) => {
-                    self.handle_delete_packet(&pkt, &mut outcome);
-                }
-                _ => {}
-            }
+        for packet in &packets {
+            self.handle_ble_frame(packet, now_epoch_sec, &mut outcome);
         }
 
         outcome

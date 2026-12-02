@@ -4,6 +4,7 @@ use crate::speech::CaptureOrigin;
 use crate::*;
 use koe_client_services::capture_asset::{AppendOutcome, CaptureAsset};
 use koe_engine::product::{place_capture_span, CaptureLaneRecord, CaptureSpan};
+use koe_engine::SegmentDecision;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -18,11 +19,22 @@ pub(crate) enum Phase {
     Cancelling,
     Saving,
 }
+#[derive(Clone, Copy)]
+struct CallbackProgress {
+    written_samples: usize,
+    delivered_samples: usize,
+    pending_rollover: bool,
+    detect_rollover: bool,
+    expected_len: usize,
+    clock: Option<(u64, u64)>,
+}
+
 struct Lane {
     timeline: Vec<CaptureSpan>,
     paused: bool,
     asset_id: String,
     next_sequence: u64,
+    callback: Option<CallbackProgress>,
     asset: Option<CaptureAsset>,
     sample_rate: Option<u32>,
     producer_stopped: bool,
@@ -155,6 +167,7 @@ impl KoeRuntime {
                         format!("{id}-system")
                     },
                     next_sequence: 0,
+                    callback: None,
                     asset: None,
                     sample_rate: None,
                     producer_stopped: false,
@@ -228,6 +241,9 @@ impl KoeRuntime {
         }
         m.phase = Phase::Pausing;
         m.level = 0.0;
+        if let Some(vad) = &mut self.captures.all_day_vad {
+            vad.on_pause_resume();
+        }
         Ok(())
     }
     pub(crate) fn microphone_paused(
@@ -288,6 +304,9 @@ impl KoeRuntime {
         m.phase = Phase::Recording;
         for l in m.lanes.values_mut().filter(|l| !l.producer_stopped) {
             l.paused = false;
+        }
+        if let Some(vad) = &mut self.captures.all_day_vad {
+            vad.on_pause_resume();
         }
         Ok(())
     }
@@ -360,160 +379,273 @@ impl KoeRuntime {
         timing: Option<CaptureTiming>,
     ) -> Result<(), String> {
         let (record, session, lane) = identity;
-        let mic_mode = self.active_capture.single_shot_mic_mode();
-        let is_active_all_day_mic = self.active_capture.is_active_all_day_microphone();
-        let last_now = self.last_now_sec;
-        let (id, rate, created, written, rotate) = {
-            let Some(m) = self.active_capture.microphone_mut() else {
-                return Ok(());
-            };
-            if !m.matches(record, session, lane) {
-                return Ok(());
+        let Some(m) = self.active_capture.microphone() else {
+            return Ok(());
+        };
+        if !m.matches(record, session, lane) {
+            return Ok(());
+        }
+        let l = m.lanes.get(lane).ok_or("缺少音源")?;
+        if l.paused || timing.is_some_and(|t| t.epoch != m.epoch) {
+            return Err("采集代次已结束".into());
+        }
+        if l.producer_stopped {
+            return Err("采集会话已经结束".into());
+        }
+        if sequence != l.next_sequence {
+            return Err("音频块顺序不连续".into());
+        }
+        if samples.is_empty() || samples.len() > 8192 {
+            return Err("音频块无效或过大".into());
+        }
+        let rate = l.sample_rate.unwrap_or(koe_engine::wav::ASR_SAMPLE_RATE);
+        let clock = timing.map(|t| (t.epoch, t.captured_start_ns));
+        let mut progress = l.callback.unwrap_or(CallbackProgress {
+            written_samples: 0,
+            delivered_samples: 0,
+            pending_rollover: false,
+            detect_rollover: lane == "microphone"
+                && self.active_capture.is_active_all_day_microphone()
+                && matches!(m.phase, Phase::Recording | Phase::Pausing),
+            expected_len: samples.len(),
+            clock,
+        });
+        if progress.expected_len != samples.len() || progress.clock != clock {
+            return Err("重试的音频块长度或采样时钟已改变".into());
+        }
+        let next_sequence = sequence.checked_add(1).ok_or("采集序号耗尽")?;
+
+        loop {
+            let m = self.active_capture.microphone().ok_or("没有活动录音")?;
+            if matches!(m.phase, Phase::Cancelling | Phase::CapacityReached) {
+                break;
             }
-            let Some(l) = m.lanes.get_mut(lane) else {
-                return Ok(());
-            };
-            if l.paused || timing.is_some_and(|t| t.epoch != m.epoch) {
-                return Err("采集代次已结束".into());
-            }
-            if l.producer_stopped {
-                return Err("采集会话已经结束".into());
-            }
-            if sequence != l.next_sequence {
-                return Err("音频块顺序不连续".into());
-            }
-            if samples.is_empty() || samples.len() > 8192 {
-                return Err("音频块无效或过大".into());
-            }
-            if !matches!(m.phase, Phase::Cancelling | Phase::CapacityReached) {
-                let placement = match (m.clock_ns, timing.map(|t| t.captured_start_ns)) {
-                    (Some(base), Some(at)) => {
-                        let start = at
-                            .checked_sub(base)
-                            .and_then(|n| n.checked_add(m.epoch_offset_ns))
-                            .and_then(|n| n.checked_sub(m.segment_offset_ns))
-                            .ok_or("采样时钟无效")?;
-                        Some(
-                            place_capture_span(
-                                &l.timeline,
-                                l.sample_rate.ok_or("音频尚未就绪")?,
-                                m.epoch,
-                                start,
-                                samples.len(),
-                            )
-                            .map_err(|_| "采样时间重叠、间隔过大或时间轴已满")?,
-                        )
-                    }
-                    (None, None) => None,
-                    _ => return Err("采样时钟缺失或未初始化".into()),
-                };
-                let result = l.asset.as_mut().ok_or("音频尚未就绪")?.append(samples);
-                match result {
-                    Ok(AppendOutcome::Written) => {
-                        if let Some((span, merge)) = placement {
-                            if merge {
-                                if let Some(last) = l.timeline.last_mut() {
-                                    *last = span;
-                                } else {
-                                    l.timeline.push(span);
-                                }
-                            } else {
-                                l.timeline.push(span);
-                            }
-                        }
-                        if lane == "microphone" {
-                            let sum_sq: f64 = samples
-                                .iter()
-                                .map(|&s| {
-                                    let v = f64::from(s) / 32768.0;
-                                    v * v
-                                })
-                                .sum();
-                            let rms = if samples.is_empty() {
-                                0.0
-                            } else {
-                                (sum_sq / samples.len() as f64).sqrt()
-                            };
-                            m.level = (rms * 4.0).clamp(0.0, 1.0);
-                        }
-                    }
-                    Ok(AppendOutcome::CapacityReached) => {
-                        m.level = 0.0;
-                        l.interruption = Some(
-                            "录音达到 WAV 长度上限，已保留此前收到的音频。请新建录音继续。".into(),
-                        );
-                        m.phase = Phase::CapacityReached;
-                        for other in m.lanes.values_mut() {
-                            other
-                                .interruption
-                                .get_or_insert_with(|| "另一路达到 WAV 长度上限，会话已中断".into());
-                        }
-                    }
-                    Err(error) => {
-                        m.level = 0.0;
-                        l.interruption
-                            .get_or_insert_with(|| error.chars().take(500).collect());
-                        l.save_error = Some(error.clone());
+            if progress.delivered_samples < progress.written_samples {
+                if lane == "microphone" {
+                    let pending = &samples[progress.delivered_samples..progress.written_samples];
+                    if let Err(error) = self.deliver_microphone_pcm(rate, pending) {
+                        let m = self.active_capture.microphone_mut().ok_or("没有活动录音")?;
+                        m.lanes.get_mut(lane).ok_or("缺少音源")?.save_error = Some(error.clone());
                         m.refresh_error();
                         m.phase = Phase::Stopping;
                         return Err(error);
                     }
                 }
+                progress.delivered_samples = progress.written_samples;
+                self.active_capture
+                    .microphone_mut()
+                    .and_then(|m| m.lanes.get_mut(lane))
+                    .ok_or("缺少音源")?
+                    .callback = Some(progress);
             }
-            let Some(l) = m.lanes.get_mut(lane) else {
-                return Ok(());
-            };
-            l.next_sequence += 1;
-            l.save_error = None;
-            let rate = l.sample_rate.unwrap_or(koe_engine::wav::ASR_SAMPLE_RATE);
-            m.refresh_error();
-            let id = m.current_record_id.clone();
-            let created = *m.segment_started_at.get_or_insert(last_now);
-            let written = lane == "microphone"
-                && !matches!(m.phase, Phase::Cancelling | Phase::CapacityReached);
-            let rotate = is_active_all_day_mic
-                && m.lanes
-                    .get("microphone")
-                    .and_then(|l| l.asset.as_ref())
-                    .is_some_and(|a| a.duration_ms() >= super::all_day::SEGMENT_MS);
-            (id, rate, created, written, rotate)
-        };
-        if written {
-            if self.workspace().record(&id).is_none() {
-                let group = self.all_day_group(CaptureOrigin::Microphone);
-                let record_title = self.platform.mic_recording_label();
-                self.commit(|w| {
-                    w.insert_record(
-                        id.clone(),
-                        record_title,
-                        RecordOrigin::Microphone,
-                        0,
-                        created,
-                        0,
-                    )?;
-                    if let Some(group) = group {
-                        if w.record(&id).is_some_and(|r| r.all_day.is_none()) {
-                            w.group_all_day(&id, group)?;
-                        }
-                    } else if let Some(cm) = mic_mode {
-                        w.set_record_mode(&id, cm.to_record_mode())?;
+            if progress.pending_rollover {
+                self.rotate_microphone_segment()?;
+                progress.pending_rollover = false;
+                self.active_capture
+                    .microphone_mut()
+                    .ok_or("没有活动录音")?
+                    .lanes
+                    .get_mut(lane)
+                    .ok_or("缺少音源")?
+                    .callback = Some(progress);
+            }
+            if progress.written_samples == samples.len() {
+                break;
+            }
+            let part_timing = timing
+                .map(|mut timing| {
+                    let offset_ns =
+                        progress.written_samples as u64 * 1_000_000_000 / u64::from(rate);
+                    timing.captured_start_ns = timing
+                        .captured_start_ns
+                        .checked_add(offset_ns)
+                        .ok_or("采样时钟无效")?;
+                    Ok::<_, &str>(timing)
+                })
+                .transpose()?;
+            let result = self.append_microphone_pcm(
+                lane,
+                rate,
+                &samples[progress.written_samples..],
+                part_timing,
+                progress.detect_rollover,
+            );
+            let l = self
+                .active_capture
+                .microphone_mut()
+                .ok_or("没有活动录音")?
+                .lanes
+                .get_mut(lane)
+                .ok_or("缺少音源")?;
+            let (count, rotate) = match result {
+                Ok(write) => write,
+                Err(error) => {
+                    if l.save_error.is_some() {
+                        l.callback = Some(progress);
                     }
-                    Ok(())
-                })?;
-            }
-            let pcm: Vec<u8> = if rate == koe_engine::wav::ASR_SAMPLE_RATE {
-                samples.iter().flat_map(|s| s.to_le_bytes()).collect()
-            } else {
-                koe_engine::wav::resample_mono_to_16khz(samples, rate)
-                    .into_iter()
-                    .flat_map(i16::to_le_bytes)
-                    .collect()
+                    return Err(error);
+                }
             };
-            self.feed_speech(&id, &pcm, Some(CaptureOrigin::Microphone))?;
+            progress.written_samples += count;
+            progress.pending_rollover = rotate;
+            l.callback = Some(progress);
         }
-        if rotate {
-            self.rotate_microphone_segment()?;
+        let m = self.active_capture.microphone_mut().ok_or("没有活动录音")?;
+        let l = m.lanes.get_mut(lane).ok_or("缺少音源")?;
+        l.next_sequence = next_sequence;
+        l.callback = None;
+        l.save_error = None;
+        m.refresh_error();
+        Ok(())
+    }
+
+    fn append_microphone_pcm(
+        &mut self,
+        lane: &str,
+        rate: u32,
+        samples: &[i16],
+        timing: Option<CaptureTiming>,
+        detect_rollover: bool,
+    ) -> Result<(usize, bool), String> {
+        let mut vad = if detect_rollover {
+            Some(self.all_day_vad(rate)?.clone())
+        } else {
+            None
+        };
+        let (count, decision) = vad
+            .as_mut()
+            .map_or((samples.len(), SegmentDecision::Continue), |vad| {
+                vad.feed_until_rotation(samples)
+            });
+        let rotate = decision != SegmentDecision::Continue;
+        if count == 0 {
+            return Ok((0, rotate));
         }
+        let samples = &samples[..count];
+        let m = self.active_capture.microphone_mut().ok_or("没有活动录音")?;
+        let l = m.lanes.get_mut(lane).ok_or("缺少音源")?;
+        let placement = match (m.clock_ns, timing.map(|t| t.captured_start_ns)) {
+            (Some(base), Some(at)) => {
+                let start = at
+                    .checked_sub(base)
+                    .and_then(|n| n.checked_add(m.epoch_offset_ns))
+                    .ok_or("采样时钟无效")?;
+                let tolerance_ns = 1_000_000_000u64.div_ceil(u64::from(rate));
+                if start.saturating_add(tolerance_ns) < m.segment_offset_ns {
+                    return Err("采样时钟无效".into());
+                }
+                let start = start.saturating_sub(m.segment_offset_ns);
+                Some(
+                    place_capture_span(
+                        &l.timeline,
+                        l.sample_rate.ok_or("音频尚未就绪")?,
+                        m.epoch,
+                        start,
+                        samples.len(),
+                    )
+                    .map_err(|_| "采样时间重叠、间隔过大或时间轴已满")?,
+                )
+            }
+            (None, None) => None,
+            _ => return Err("采样时钟缺失或未初始化".into()),
+        };
+        let result = l.asset.as_mut().ok_or("音频尚未就绪")?.append(samples);
+        match result {
+            Ok(AppendOutcome::Written) => {
+                if let Some((span, merge)) = placement {
+                    if merge {
+                        if let Some(last) = l.timeline.last_mut() {
+                            *last = span;
+                        } else {
+                            l.timeline.push(span);
+                        }
+                    } else {
+                        l.timeline.push(span);
+                    }
+                }
+                if lane == "microphone" {
+                    let sum_sq: f64 = samples
+                        .iter()
+                        .map(|&s| {
+                            let v = f64::from(s) / 32768.0;
+                            v * v
+                        })
+                        .sum();
+                    let rms = if samples.is_empty() {
+                        0.0
+                    } else {
+                        (sum_sq / samples.len() as f64).sqrt()
+                    };
+                    m.level = (rms * 4.0).clamp(0.0, 1.0);
+                }
+            }
+            Ok(AppendOutcome::CapacityReached) => {
+                m.level = 0.0;
+                l.interruption =
+                    Some("录音达到 WAV 长度上限，已保留此前收到的音频。请新建录音继续。".into());
+                m.phase = Phase::CapacityReached;
+                for other in m.lanes.values_mut() {
+                    other
+                        .interruption
+                        .get_or_insert_with(|| "另一路达到 WAV 长度上限，会话已中断".into());
+                }
+                return Ok((0, false));
+            }
+            Err(error) => {
+                m.level = 0.0;
+                l.interruption
+                    .get_or_insert_with(|| error.chars().take(500).collect());
+                l.save_error = Some(error.clone());
+                m.refresh_error();
+                m.phase = Phase::Stopping;
+                return Err(error);
+            }
+        }
+        let duration_ms = l.asset.as_ref().map_or(0, CaptureAsset::duration_ms);
+        if let Some(mut vad) = vad {
+            let decision = vad.feed_pcm16(&[], duration_ms);
+            self.captures.all_day_vad = Some(vad);
+            return Ok((count, decision != SegmentDecision::Continue));
+        }
+        Ok((count, false))
+    }
+
+    fn deliver_microphone_pcm(&mut self, rate: u32, samples: &[i16]) -> Result<(), String> {
+        let mic_mode = self.active_capture.single_shot_mic_mode();
+        let m = self.active_capture.microphone_mut().ok_or("没有活动录音")?;
+        let id = m.current_record_id.clone();
+        let created = *m.segment_started_at.get_or_insert(self.last_now_sec);
+        if self.workspace().record(&id).is_none() {
+            let group = self.all_day_group(CaptureOrigin::Microphone);
+            let record_title = self.platform.mic_recording_label();
+            self.commit(|w| {
+                w.insert_record(
+                    id.clone(),
+                    record_title,
+                    RecordOrigin::Microphone,
+                    0,
+                    created,
+                    0,
+                )?;
+                if let Some(group) = group {
+                    if w.record(&id).is_some_and(|r| r.all_day.is_none()) {
+                        w.group_all_day(&id, group)?;
+                    }
+                } else if let Some(cm) = mic_mode {
+                    w.set_record_mode(&id, cm.to_record_mode())?;
+                }
+                Ok(())
+            })?;
+        }
+        let pcm: Vec<u8> = if rate == koe_engine::wav::ASR_SAMPLE_RATE {
+            samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+        } else {
+            koe_engine::wav::resample_mono_to_16khz(samples, rate)
+                .into_iter()
+                .flat_map(i16::to_le_bytes)
+                .collect()
+        };
+        self.feed_speech(&id, &pcm, Some(CaptureOrigin::Microphone))?;
         Ok(())
     }
     pub(crate) fn microphone_failed(
@@ -607,7 +739,7 @@ impl KoeRuntime {
             TakenMicSlot::SingleShot(mode) => mode,
             TakenMicSlot::AllDay => None,
         };
-        let mut published_any_audio = false;
+        let mut audio_storage_changed = false;
         let mut open_committed_record = None;
         let result: Result<(), String> = (|| {
             if !m.lanes.values().all(|l| l.producer_stopped) {
@@ -635,21 +767,41 @@ impl KoeRuntime {
                     .values()
                     .all(|l| l.asset.as_ref().is_none_or(|a| a.is_empty()))
             {
-                if m.phase == Phase::Cancelling {
-                    let purged_id = m.current_record_id.clone();
-                    self.cancel_capture_speech(&purged_id);
-                    if self.workspace().record(&purged_id).is_some() {
-                        self.commit(|w| {
-                            w.trash_record(&purged_id, 1)?;
-                            w.purge_record(&purged_id).map(|_| ())
-                        })?;
+                let cancelling = m.phase == Phase::Cancelling;
+                let mut committed = false;
+                if cancelling {
+                    if self.store.requires_reopen() {
+                        return Err("无法确认录音保存结果，请重新打开工作区".into());
                     }
-                    self.detach_records_from_session(&std::collections::BTreeSet::from([
-                        purged_id,
-                    ]));
+                    let id = &m.current_record_id;
+                    // Rollover may have committed the old segment before opening the next spool.
+                    committed = self.workspace().record(id).is_some_and(|record| {
+                        record.capture_lanes.iter().any(|lane| lane.asset_id.is_some())
+                    });
+                    if committed {
+                        self.finish_speech(id);
+                        self.capture_saved(id);
+                        self.poll_captures();
+                    } else {
+                        self.cancel_capture_speech(id);
+                        if self.workspace().record(id).is_some() {
+                            self.commit(|w| {
+                                w.trash_record(id, 1)?;
+                                w.purge_record(id).map(|_| ())
+                            })?;
+                        }
+                        self.detach_records_from_session(&std::collections::BTreeSet::from([
+                            id.clone(),
+                        ]));
+                    }
                 }
-                for l in m.lanes.values_mut() {
-                    if let Some(asset) = &mut l.asset {
+                for asset in m.lanes.values_mut().filter_map(|lane| lane.asset.as_mut()) {
+                    if committed {
+                        asset.release_staging();
+                    } else if cancelling {
+                        audio_storage_changed = true;
+                        asset.discard_uncommitted()?;
+                    } else {
                         asset.discard()?;
                     }
                 }
@@ -675,7 +827,7 @@ impl KoeRuntime {
                 if let Some(asset) = &mut l.asset {
                     if nonempty {
                         asset.publish()?;
-                        published_any_audio = true;
+                        audio_storage_changed = true;
                     } else {
                         asset.discard()?;
                     }
@@ -755,7 +907,7 @@ impl KoeRuntime {
             });
             Ok(())
         })();
-        if published_any_audio {
+        if audio_storage_changed {
             self.refresh_audio_storage_summary();
         }
         if result.is_err() || !m.lanes.values().all(|l| l.producer_stopped) {
@@ -775,7 +927,7 @@ impl KoeRuntime {
             return Ok(());
         };
         let mut published_audio = false;
-        let result = (|| {
+        let result: Result<(), String> = (|| {
             let lane = m.lanes.get_mut("microphone").ok_or("缺少麦克风音源")?;
             let asset = lane.asset.as_mut().ok_or("音频尚未就绪")?;
             asset.publish()?;
@@ -798,20 +950,21 @@ impl KoeRuntime {
                 w.finish_capture(&m.current_record_id, duration, &[])?;
                 w.set_capture_lanes(&m.current_record_id, vec![outcome])
             })?;
+            let group = self
+                .all_day_group(CaptureOrigin::Microphone)
+                .ok_or("全天听记已停止")?;
+            let next = format!("{}-{}", group.run_id, group.ordinal);
+            let next_asset =
+                CaptureAsset::create(&self.root, &next, lane.sample_rate.ok_or("音频尚未就绪")?)?;
             asset.release_staging();
             self.finish_speech(&m.current_record_id);
             self.capture_saved(&m.current_record_id);
             self.poll_captures();
             m.segment_offset_ns = m.segment_offset_ns.saturating_add(timeline_end);
-            let group = self
-                .all_day_group(CaptureOrigin::Microphone)
-                .ok_or("全天听记已停止")?;
-            let next = format!("{}-{}", group.run_id, group.ordinal);
-            lane.asset = Some(CaptureAsset::create(
-                &self.root,
-                &next,
-                lane.sample_rate.ok_or("音频尚未就绪")?,
-            )?);
+            if let Some(vad) = &mut self.captures.all_day_vad {
+                vad.reset_segment();
+            }
+            lane.asset = Some(next_asset);
             lane.asset_id = next.clone();
             lane.timeline.clear();
             m.current_record_id = next;
@@ -821,6 +974,14 @@ impl KoeRuntime {
         if published_audio {
             self.refresh_audio_storage_summary();
         }
+        if let Some(lane) = m.lanes.get_mut("microphone") {
+            // A save error keeps the callback queued while the producer fences and drains.
+            lane.save_error = result.as_ref().err().cloned();
+        }
+        if result.is_err() && matches!(m.phase, Phase::Recording | Phase::Pausing) {
+            m.phase = Phase::Stopping;
+        }
+        m.refresh_error();
         self.active_capture.restore_microphone(m, slot);
         result
     }

@@ -10,7 +10,11 @@ use crate::command::CaptureMode;
 use crate::speech::CaptureOrigin;
 use crate::*;
 use koe_client_providers::ProviderLane;
-use koe_engine::session::CaptureEvent;
+use koe_engine::frame::DecodedPacket;
+use koe_engine::session::{CaptureEvent, FinalizedRecording};
+use koe_engine::slice_marks::SliceMark;
+use koe_engine::wav::ASR_SAMPLE_RATE;
+use koe_engine::{AllDayVadSegmenter, SegmentDecision};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use self::microphone::MicrophoneSession;
@@ -272,7 +276,14 @@ pub(crate) struct Captures {
     pub(crate) active: BTreeMap<u32, String>,
     pub(crate) sessions: BTreeMap<String, crate::speech::SpeechSession>,
     pub(crate) targets: VecDeque<(u32, String)>,
+    pub(super) all_day_vad: Option<AllDayVadSegmenter>,
+    pub(super) bean_frames: VecDeque<DecodedPacket>,
+    bean_backpressured: bool,
+    // The prefix of capture events whose wire boundaries were sealed without storage.
+    bean_sealed_events: usize,
 }
+
+const BEAN_HARD_CAP_SLICES: u32 = (all_day::SEGMENT_MS / SliceMark::SLICE_DURATION_MS) as u32;
 
 fn has_recording_asset(root: &Path, id: &str) -> Result<bool, String> {
     Ok(recording_assets::audio_path(root, id)?.exists()
@@ -374,28 +385,56 @@ impl KoeRuntime {
                 CaptureEvent::Started { file_id } => {
                     self.ensure_capture(file_id, now)?;
                 }
-                CaptureEvent::Audio { file_id, pcm16 } => {
+                CaptureEvent::Audio { file_id, mut pcm16 } => {
                     let id = self.ensure_capture(file_id, now)?;
+                    let rollover = if self.captures.bean_sealed_events == 0 {
+                        self.bean_rollover(file_id, &pcm16)?
+                    } else {
+                        None
+                    };
+                    let tail = rollover
+                        .map(|(_, prefix_bytes)| pcm16.split_off(prefix_bytes))
+                        .unwrap_or_default();
                     self.feed_speech(&id, &pcm16, Some(CaptureOrigin::Bean))?;
-                    if self.all_day_group(CaptureOrigin::Bean).is_some()
-                        && self.device.session.received_slice_count() as u64 * 20
-                            >= self::all_day::SEGMENT_MS
-                    {
+                    if let Some((slices, _)) = rollover {
                         if let Some(recording) =
-                            self.device.session.checkpoint_realtime_segment(now)
+                            self.device.session.checkpoint_realtime_prefix(slices, now)
                         {
-                            self.finish_speech(&id);
-                            self.captures.active.remove(&file_id);
-                            self.captures.targets.push_back((file_id, id));
-                            self.device.finalized.push(recording);
+                            self.stage_bean_checkpoint(file_id, id, recording);
+                            // A failed disk write retries the finalized recording, never its PCM.
+                            self.device.captures.pop_front();
+                            if !tail.is_empty() {
+                                self.device.captures.push_front(CaptureEvent::Audio {
+                                    file_id,
+                                    pcm16: tail,
+                                });
+                            }
                             self.save_device_recordings(now)?;
+                            continue;
                         }
+                        self.feed_speech(&id, &tail, Some(CaptureOrigin::Bean))?;
                     }
                 }
                 CaptureEvent::Finished { file_id, saved } => {
+                    if saved
+                        && self.active_capture.all_day_is_bean()
+                        && !self.captures.active.contains_key(&file_id)
+                        && self.device.finalized.iter().any(|recording| {
+                            recording.is_realtime && recording.entry.id == file_id
+                        })
+                    {
+                        // Zero-only segments may have neither a Started nor an Audio event.
+                        self.ensure_capture(file_id, now)?;
+                    }
                     let id = self.captures.active.remove(&file_id);
                     if let Some(id) = &id {
                         self.finish_speech(id);
+                        if self.active_capture.all_day_is_bean() {
+                            if let Some(vad) = &mut self.captures.all_day_vad {
+                                vad.reset_segment();
+                                vad.on_pause_resume();
+                            }
+                        }
                     }
                     if saved {
                         if let Some(id) = id {
@@ -441,9 +480,135 @@ impl KoeRuntime {
                 }
             }
             self.device.captures.pop_front();
+            self.captures.bean_sealed_events = self.captures.bean_sealed_events.saturating_sub(1);
+        }
+        // Raw Opus may advance without emitting a decoded audio event.
+        while self.active_capture.all_day_is_bean()
+            && self.device.session.active_is_realtime
+            && self.device.session.received_slice_count() >= BEAN_HARD_CAP_SLICES
+        {
+            let file_id = self.device.session.active_file_id.ok_or("录音豆缺少实时文件")?;
+            let id = self.ensure_capture(file_id, now)?;
+            let recording = self
+                .device
+                .session
+                .checkpoint_realtime_prefix(BEAN_HARD_CAP_SLICES, now)
+                .ok_or("录音豆封段失败")?;
+            self.stage_bean_checkpoint(file_id, id, recording);
         }
         Ok(())
     }
+
+    fn checkpoint_deferred_bean(&mut self, now: u64) {
+        let session = &mut self.device.session;
+        let slices = session.received_slice_count();
+        if let Some(file_id) = session.active_file_id {
+            if session.active_is_realtime && slices >= BEAN_HARD_CAP_SLICES {
+                let suffix_bytes = session.realtime_suffix_pcm_bytes(slices - BEAN_HARD_CAP_SLICES);
+                if let Some(recording) = session.checkpoint_realtime_prefix(BEAN_HARD_CAP_SLICES, now)
+                {
+                    // One protocol frame emits at most one PCM event. Keep its suffix in
+                    // the same event queue, after the boundary that will bind the saved prefix.
+                    let tail = if self.device.captures.len() > self.captures.bean_sealed_events {
+                        match self.device.captures.back_mut() {
+                            Some(CaptureEvent::Audio { file_id: queued, pcm16 })
+                                if *queued == file_id =>
+                            {
+                                pcm16.split_off(pcm16.len().saturating_sub(suffix_bytes))
+                            }
+                            _ => Vec::new(),
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    self.device.finalized.push(recording);
+                    self.device.captures.push_back(CaptureEvent::Finished { file_id, saved: true });
+                    if !tail.is_empty() {
+                        self.device.captures.push_back(CaptureEvent::Audio { file_id, pcm16: tail });
+                    }
+                }
+            }
+        }
+        self.captures.bean_sealed_events = self.device.captures.len();
+    }
+
+    fn stage_bean_checkpoint(&mut self, file_id: u32, id: String, recording: FinalizedRecording) {
+        if let Some(vad) = &mut self.captures.all_day_vad {
+            vad.reset_segment();
+        }
+        self.finish_speech(&id);
+        self.captures.active.remove(&file_id);
+        self.captures.targets.push_back((file_id, id));
+        self.device.finalized.push(recording);
+    }
+
+    fn bean_rollover(
+        &mut self,
+        file_id: u32,
+        pcm16: &[u8],
+    ) -> Result<Option<(u32, usize)>, String> {
+        if !self.active_capture.all_day_is_bean()
+            || self.device.session.active_file_id != Some(file_id)
+            || !self.device.session.active_is_realtime
+        {
+            return Ok(None);
+        }
+        const SAMPLES_PER_SLICE: u64 = ASR_SAMPLE_RATE as u64 * SliceMark::SLICE_DURATION_MS / 1000;
+        let slices = self.device.session.received_slice_count();
+        let samples: Vec<_> = pcm16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&bytes| i16::from_le_bytes(bytes))
+            .collect();
+
+        let vad = self.all_day_vad(ASR_SAMPLE_RATE)?;
+        let (used, decision) = vad.feed_until_rotation(&samples);
+        let boundary = vad.segment_samples();
+        let is_last = !matches!(self.device.captures.get(1),
+            Some(CaptureEvent::Audio { file_id: queued, .. }) if *queued == file_id
+        );
+        let queued_samples = self
+            .device
+            .captures
+            .iter()
+            .skip(1)
+            .map_while(|event| match event {
+                CaptureEvent::Audio {
+                    file_id: queued,
+                    pcm16,
+                } if *queued == file_id => Some(pcm16.len() as u64 / 2),
+                _ => None,
+            });
+        let hard_cap = slices >= BEAN_HARD_CAP_SLICES;
+        if boundary != 0
+            && boundary.is_multiple_of(SAMPLES_PER_SLICE)
+            && boundary + (samples.len() - used) as u64 + queued_samples.sum::<u64>()
+                == u64::from(slices) * SAMPLES_PER_SLICE
+        {
+            let boundary_slices = (boundary / SAMPLES_PER_SLICE) as u32;
+            if decision == SegmentDecision::RotateOnSilence
+                || (hard_cap && boundary_slices == BEAN_HARD_CAP_SLICES)
+            {
+                return Ok(Some((boundary_slices, used * 2)));
+            }
+        }
+        // Decoding gaps can invalidate PCM alignment. The raw slice clock still seals the prefix.
+        if is_last && hard_cap {
+            let overflow_slices = slices - BEAN_HARD_CAP_SLICES;
+            let tail_bytes = self
+                .device
+                .session
+                .realtime_suffix_pcm_bytes(overflow_slices)
+                .min(overflow_slices as usize * SAMPLES_PER_SLICE as usize * 2)
+                .min(pcm16.len());
+            return Ok(Some((BEAN_HARD_CAP_SLICES, pcm16.len() - tail_bytes)));
+        }
+        self.all_day_vad(ASR_SAMPLE_RATE)?
+            .feed_pcm16(&samples[used..], SliceMark::position_ms(slices));
+        Ok(None)
+    }
+
     fn ensure_capture(&mut self, file_id: u32, now: u64) -> Result<String, String> {
         if let Some(id) = self.captures.active.get(&file_id) {
             return Ok(id.clone());

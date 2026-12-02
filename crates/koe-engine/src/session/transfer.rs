@@ -301,14 +301,42 @@ impl TransportSession {
         &mut self,
         now_epoch_sec: u64,
     ) -> Option<FinalizedRecording> {
-        if !self.active_is_realtime || self.opus_buffer.is_empty() {
+        self.checkpoint_realtime_prefix(self.received_slice_count(), now_epoch_sec)
+    }
+
+    /// Returns the decoded PCM byte count of a buffered realtime suffix.
+    /// Unreadable slices contribute no PCM; the live decoder remains untouched.
+    pub fn realtime_suffix_pcm_bytes(&self, slices: u32) -> usize {
+        let start = self.received_slice_count().saturating_sub(slices) as usize;
+        OpusWave::decode_raw_frames_to_pcm16(
+            &self.opus_buffer[start * OPUS_FRAME_BYTES..],
+            ASR_SAMPLE_RATE,
+            self.decoder_factory,
+        )
+        .map_or(0, |pcm| pcm.len())
+    }
+
+    /// Seals exactly the requested number of buffered realtime slices.
+    /// Retains the decoder and the remaining slices, rebasing their bookmarks.
+    pub fn checkpoint_realtime_prefix(
+        &mut self,
+        slices: u32,
+        now_epoch_sec: u64,
+    ) -> Option<FinalizedRecording> {
+        if !self.active_is_realtime || slices == 0 || slices > self.received_slice_count() {
             return None;
         }
         let file_id = self.active_file_id?;
-        let slice_count = self.received_slice_count();
-        let duration_ms = u64::from(slice_count) * 20;
-        let marks_ms = std::mem::take(&mut self.marks_ms);
-        let opus = std::mem::take(&mut self.opus_buffer);
+        let duration_ms = crate::slice_marks::SliceMark::position_ms(slices);
+        let suffix = self.opus_buffer.split_off(slices as usize * OPUS_FRAME_BYTES);
+        let opus = std::mem::replace(&mut self.opus_buffer, suffix);
+        let mark_boundary = self.marks_ms.partition_point(|&mark| mark < duration_ms);
+        let suffix_marks = self.marks_ms.split_off(mark_boundary);
+        let marks_ms = std::mem::replace(&mut self.marks_ms, suffix_marks);
+        for mark in &mut self.marks_ms {
+            *mark -= duration_ms;
+        }
+        self.transfer.mark_count = self.marks_ms.len() as u32;
         let ogg_opus_bytes = OggOpus::mux_raw_frames(&opus);
         let preview_wav_bytes = OpusWave::decode_raw_frames_to_wav(
             &opus,
@@ -331,7 +359,7 @@ impl TransportSession {
             is_realtime: true,
             base_slice_offset: self.stream_base_slices,
         };
-        self.stream_base_slices = self.stream_base_slices.saturating_add(slice_count);
+        self.stream_base_slices = self.stream_base_slices.saturating_add(slices);
         Some(recording)
     }
 
