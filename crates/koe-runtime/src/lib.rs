@@ -692,6 +692,7 @@ impl KoeRuntime {
     pub fn ingest_ble_chunk(&mut self, bytes: &[u8], now: u64) {
         self.env.note_now_sec(now);
         let generation_before = self.generation;
+        let initializes_clock = self.last_now_sec == 0 && now > 0;
         let recorded_ble = self.flight_recorder.prepare_ble_chunk(
             bytes,
             &self.device.session,
@@ -709,8 +710,13 @@ impl KoeRuntime {
         };
         changed |= self.maybe_start_auto_offline_pull();
         self.finish_runtime_step(entry, changed);
-        self.flight_recorder
-            .record_ble_chunk(recorded_ble, now, generation_before, self.generation);
+        self.flight_recorder.record_ble_chunk(
+            recorded_ble,
+            now,
+            generation_before,
+            self.generation,
+            initializes_clock,
+        );
     }
     /// Advances protocol deadlines and consumes completed provider work.
     pub fn poll_timers(&mut self, elapsed_ms: u64, now: u64) {
