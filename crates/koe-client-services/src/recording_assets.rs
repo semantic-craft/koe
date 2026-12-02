@@ -1,14 +1,27 @@
 //! Validated import and immutable audio assets. Product decisions stay in the engine.
 
-use koe_client_base::write_atomic;
+use koe_client_base::{
+    atomic_fs::reject_symlink_path,
+    fault_injection::{check, FsFaultPoint},
+    write_atomic,
+};
 use koe_engine::{
-    domain::MeetingMinutes, domain::UtteranceSpine, hash::sha256_hex, koepack::decode_koepack,
-    minutes::parse_meeting_minutes_json, wav::parse_pcm_wave,
+    domain::MeetingMinutes,
+    domain::UtteranceSpine,
+    hash::sha256_hex,
+    koepack::decode_koepack,
+    minutes::parse_meeting_minutes_json,
+    wav::{
+        parse_pcm_wave, pcm_wave_duration, OpusDecoderFactory, OpusWave, WavCapacityExceeded,
+        WAV_SAMPLE_RATE,
+    },
 };
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::UNIX_EPOCH,
 };
 
@@ -104,9 +117,13 @@ pub fn import_recording(root: &Path, path: &Path, now: u64) -> Result<ImportedRe
     Ok(imported)
 }
 
+fn valid_asset_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
 /// Resolves only generated asset names, never arbitrary relative paths.
 pub fn audio_path(root: &Path, id: &str) -> Result<PathBuf, String> {
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    if !valid_asset_id(id) {
         return Err("无效的录音标识".into());
     }
     Ok(root.join("audio").join(format!("{id}.wav")))
@@ -114,7 +131,7 @@ pub fn audio_path(root: &Path, id: &str) -> Result<PathBuf, String> {
 
 /// Resolves only generated Ogg Opus asset names, never arbitrary relative paths.
 pub fn opus_path(root: &Path, id: &str) -> Result<PathBuf, String> {
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    if !valid_asset_id(id) {
         return Err("无效的录音标识".into());
     }
     Ok(root.join("audio").join(format!("{id}.opus")))
@@ -151,6 +168,258 @@ pub fn save_audio(root: &Path, id: &str, bytes: &[u8]) -> Result<PathBuf, String
     Ok(path)
 }
 
+/// Decodes and atomically publishes a D3200 preview. Undecodable or oversized Opus produces no WAV.
+pub fn save_opus_decoded_wav(
+    root: &Path,
+    id: &str,
+    raw_opus_frames: &[u8],
+    marks_ms: &[u64],
+    factory: Option<OpusDecoderFactory>,
+) -> Result<bool, String> {
+    let path = audio_path(root, id)?;
+    let audio_dir = path.parent().ok_or("无效音频目录")?;
+    let save_error = |e| format!("录音保存失败：{e}");
+    let mut writer = DeferredWav {
+        path: &path,
+        output: None,
+    };
+    match OpusWave::decode_raw_frames_to_wav_writer(
+        raw_opus_frames,
+        WAV_SAMPLE_RATE,
+        marks_ms,
+        factory,
+        &mut writer,
+    ) {
+        Ok(false) => return Ok(false),
+        Ok(true) => {}
+        Err(e)
+            if e.get_ref()
+                .is_some_and(|inner| inner.is::<WavCapacityExceeded>()) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => {
+            return Err(match writer.output {
+                Some(WavWriter::Existing { .. }) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    e.to_string()
+                }
+                Some(WavWriter::Existing { .. }) => format!("无法核对原录音：{e}"),
+                _ => save_error(e),
+            })
+        }
+    }
+    if let Some(WavWriter::Staged { file, staging }) = writer.output {
+        check(FsFaultPoint::AtomicSync).map_err(save_error)?;
+        file.sync_all().map_err(save_error)?;
+        drop(file);
+        check(FsFaultPoint::AtomicRename).map_err(save_error)?;
+        fs::rename(&staging.0, &path).map_err(save_error)?;
+    }
+    File::open(audio_dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("录音落盘未完成：{e}"))?;
+    Ok(true)
+}
+
+/// Revalidates the published assets and repeats their durability barriers before reusing them.
+pub fn sync_saved_device_audio(
+    root: &Path,
+    id: &str,
+    expected_opus: &[u8],
+    check_preview: bool,
+) -> Result<Option<bool>, String> {
+    let opus = opus_path(root, id)?;
+    let sync = || -> io::Result<Option<bool>> {
+        reject_symlink_path(&opus)?;
+        let mut file = match File::open(&opus) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if file.metadata()?.len() != expected_opus.len() as u64
+            || !matches_audio_bytes(&mut file, expected_opus)?
+        {
+            return Ok(None);
+        }
+        file.sync_all()?;
+        let mut has_audio = false;
+        if check_preview {
+            let path = opus.with_extension("wav");
+            reject_symlink_path(&path)?;
+            match File::open(path) {
+                Ok(mut wav) => {
+                    let len = wav.metadata()?.len();
+                    pcm_wave_duration(&mut wav, len)?;
+                    wav.sync_all()?;
+                    has_audio = true;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        File::open(root.join("audio"))?.sync_all()?;
+        Ok(Some(has_audio))
+    };
+    sync().map_err(|e| format!("无法确认原录音已落盘：{e}"))
+}
+
+struct DeferredWav<'a> {
+    path: &'a Path,
+    output: Option<WavWriter>,
+}
+
+impl Write for DeferredWav<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let output = match self.output.as_mut() {
+            Some(output) => output,
+            None => self.output.insert(WavWriter::open(self.path)?),
+        };
+        output.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.as_mut().map_or(Ok(()), Write::flush)
+    }
+}
+
+impl Seek for DeferredWav<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.output
+            .as_mut()
+            .ok_or(io::ErrorKind::NotConnected)?
+            .seek(position)
+    }
+}
+
+struct StagedWav(PathBuf);
+
+impl StagedWav {
+    fn create(path: &Path) -> io::Result<(Self, File)> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let name = path
+            .file_name()
+            .ok_or(io::ErrorKind::InvalidInput)?
+            .to_string_lossy();
+        for _ in 0..64 {
+            let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+            match options.open(&tmp) {
+                Ok(file) => return Ok((Self(tmp), file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "无法分配音频临时文件",
+        ))
+    }
+}
+
+impl Drop for StagedWav {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+enum WavWriter {
+    Staged { file: File, staging: StagedWav },
+    Existing { file: File, skip_placeholder: bool },
+}
+
+impl WavWriter {
+    fn open(path: &Path) -> io::Result<Self> {
+        reject_symlink_path(path)?;
+        // Decode retries compare with the immutable WAV without staging another copy.
+        match File::open(path) {
+            Ok(file) => Ok(Self::Existing {
+                file,
+                skip_placeholder: true,
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+                let (staging, file) = StagedWav::create(path)?;
+                Ok(Self::Staged { file, staging })
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn matches_audio_bytes(file: &mut File, bytes: &[u8]) -> io::Result<bool> {
+    let mut actual = [0; 8192];
+    for expected in bytes.chunks(actual.len()) {
+        let actual = &mut actual[..expected.len()];
+        match file.read_exact(actual) {
+            Ok(()) if actual == expected => {}
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn wav_content_conflict() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "录音内容已存在，不能覆盖原文所引用的音频",
+    )
+}
+
+impl Write for WavWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Staged { file, .. } => {
+                check(FsFaultPoint::AtomicWrite)?;
+                file.write(bytes)
+            }
+            Self::Existing {
+                file,
+                skip_placeholder,
+            } => {
+                if std::mem::take(skip_placeholder) {
+                    file.seek(SeekFrom::Current(bytes.len() as i64))?;
+                } else if !matches_audio_bytes(file, bytes)? {
+                    return Err(wav_content_conflict());
+                }
+                Ok(bytes.len())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Staged { file, .. } => file.flush(),
+            Self::Existing { .. } => Ok(()),
+        }
+    }
+}
+
+impl Seek for WavWriter {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Staged { file, .. } => file.seek(position),
+            Self::Existing { file, .. } => {
+                // The decoder rewinds for the final header after writing the PCM payload.
+                if matches!(position, SeekFrom::Start(0))
+                    && file.stream_position()? != file.metadata()?.len()
+                {
+                    return Err(wav_content_conflict());
+                }
+                file.seek(position)
+            }
+        }
+    }
+}
+
 /// Reads an owned audio asset and converts it to the provider's PCM format.
 pub fn transcription_pcm(root: &Path, id: &str) -> Result<Vec<u8>, String> {
     let path = audio_path(root, id)?;
@@ -158,7 +427,20 @@ pub fn transcription_pcm(root: &Path, id: &str) -> Result<Vec<u8>, String> {
     Ok(parse_pcm_wave(&bytes)?.mono_16khz())
 }
 
-/// Convergently removes unreferenced `.wav` and `.opus` regular files in `<root>/audio/`.
+fn is_staging_temp(name: &str) -> bool {
+    if let Some(id) = name.strip_suffix(".publish-tmp") {
+        return valid_asset_id(id);
+    }
+    let mut parts = name.split('.');
+    let decimal = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(""), Some(id), Some("wav" | "opus" | "capture"), Some(pid), Some(seq), Some("tmp"), None)
+            if valid_asset_id(id) && decimal(pid) && decimal(seq)
+    )
+}
+
+/// Removes unreferenced audio and abandoned atomic-write temps under the workspace lock.
 pub fn reconcile_audio_directory(
     root: &Path,
     retained_filenames: &BTreeSet<String>,
@@ -188,7 +470,7 @@ pub fn reconcile_audio_directory(
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if !(name.ends_with(".wav") || name.ends_with(".opus")) {
+        if !(name.ends_with(".wav") || name.ends_with(".opus") || is_staging_temp(&name)) {
             continue;
         }
         if retained_filenames.contains(&name)

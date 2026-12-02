@@ -209,8 +209,8 @@ impl TransportSession {
             } => {
                 *waited = waited.saturating_add(elapsed_ms);
                 if *waited >= REALTIME_QUIET_DRAIN_MS {
-                    if let Some(fin) = self.finalize_active_transfer(now_epoch_sec) {
-                        outcome.finalized = Some(fin);
+                    if let Some(file_id) = self.finalize_active_transfer(now_epoch_sec) {
+                        outcome.finalized_file_id = Some(file_id);
                     }
                     outcome.transfer_updated = true;
                     outcome
