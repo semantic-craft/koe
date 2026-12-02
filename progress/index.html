@@ -3,8 +3,8 @@
 <title>Koe · Rust 与三端原生产品进度</title>
 <style>body{font:16px system-ui;max-width:960px;margin:3rem auto;padding:0 1rem;color:#202936;background:#f7f8fb}article,section{padding:1rem;margin:1rem 0;background:white;border-radius:12px}a{color:#1555ac}.badge{padding:.25rem .6rem;border-radius:20px;background:#e9edf5}small{color:#566}</style>
 <h1>Koe · Rust 与三端原生产品进度</h1>
-<p>Observed: 2026-11-27T22:39:58.967694Z</p>
-<p>Main: <code>main: 8b5f8d7dcf726f55fda946cc8cf9170be4850a6b</code></p>
+<p>Observed: 2026-12-02T20:08:27.844903Z</p>
+<p>Main: <code>main: 6c3e86d9b68ab54942d25f71740b09be9b037515</code></p>
 <section id="mode-workspaces-definition"><h2>三模式工作区业务定义</h2>
 <article id="mode-workspaces-spec"><h3>三种业务与界面方案</h3><span class="badge">done</span><p>随心闪记保留原话并梳理事项/项目；全天听记整理事件与全天上下文；实时纪要并排原文和纪要。本项交付业务定义文档，正式页面已由 PR #712 实现并收敛为三模式工作区。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/688">pull 688: 业务定义文档已squash合并dec5813，受验head与远端合并tree相同；正式业务页面仍待实现。</a></li>
@@ -184,6 +184,18 @@
 <li><a href="https://github.com/semantic-craft/koe/blob/main/platforms/apple-shared/Sources/KoeAppleCore/BluetoothBridge%2BReconnect.swift">file platforms/apple-shared/Sources/KoeAppleCore/BluetoothBridge+Reconnect.swift: macOS BLE 退避自动重连状态机与扫描窗口定时管理。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/crates/koe-runtime/src/mcp_surface/definitions.rs">file crates/koe-runtime/src/mcp_surface/definitions.rs: 17 项 MCP 工具单一声明真相源（含 manage_vocabulary）。</a></li>
 </ul><p>Next: 按 #834 完成实体 D3200 自动重连、真实 pmset 休眠唤醒与签名版跨进程断开抑制真机验收，随后推进 ADR 0004 第二阶段外置薄调度层接入。</p></article>
+<article id="rust-backend-perf-vad-and-streaming"><h3>纯 Rust 内核三波深度优化（存储检索、自适应 VAD、语音纪要、流式 WAV 与快照投影）</h3><span class="badge">done</span><p>Wave 1 至 Wave 3 共六项纯 Rust 后端优化经独立只读红队审查、宿主全量 check 与托管 CI 后全部 squash 合入 main：PR #841（300f999）落地按记录 JSON 片段缓存与 0600 自愈增量 BM25 索引 search-index.cache，保持 product-workspace.json 字节等价；PR #842（fabfb0b）落地纯 Rust 零 unsafe 自适应 AllDayVadSegmenter（120 秒软窗 + 2 秒静音谷 + 300 秒硬上限）及形式状态模型；PR #843（892c91b）拆分纪要系统提示词与转写正文消除双倍传参、修复 &lt;think&gt;/中文占比校验误拒并升级问答至增量 BM25 + ±1 邻段与单记录隔离；PR #844（fe4392e）修复僵尸 SpeechSession 阻塞退出/编辑、CloudLive 停录尾句丢失与长音频 256 MiB 上限及 4 窗口有界背压；PR #845（f754842）实现 D3200 零拷贝移交与 StreamingWavWriter 流式写盘（30 分钟峰值 RSS 377.05 MiB -&gt; 40.17 MiB，-89.35%）及 RIFF 块头流式 CaptureAsset::recover（1 小时 336.73 MiB -&gt; 7.13 MiB，-97.88%），并收紧 1A/07 短错帧与保管重试边界；PR #847（6c3e86d）改为借用 DTO 直接序列化、单遍投影聚合与零墙钟确定性 BLE 进度节流（200 记录大工作区 release snapshot_json 中位数 10.094 ms -&gt; 1.241 ms 提速 8.13x，3,000 离线切片代次 2,998 -&gt; 102，1,100 次宿主轮询零淘汰）。实机 D3200、真实云端账号与移动端内存/帧率验收仍分别归入既有真机工单独立核验。</p><ul>
+<li><a href="https://github.com/semantic-craft/koe/pull/841">pull 841: squash 300f999：按记录 JSON 片段缓存与增量 BM25 索引（0600 自愈 search-index.cache）。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/842">pull 842: squash fabfb0b：纯 Rust 零 unsafe 自适应全天听记 AllDayVadSegmenter 与形式状态模型。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/843">pull 843: squash 892c91b：消除纪要双倍转写传输、修复引用校验误拒并升级问答 BM25 与邻段检索。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/844">pull 844: squash fe4392e：修复实时语音生命周期死锁与尾句丢失，落地 4 窗口有界背压与长音频 ASR 上限。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/845">pull 845: squash f754842：D3200 流式 WAV 落盘（-89.35% 峰值 RSS）、流式头部恢复（-97.88%）与保管/短帧收紧。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/847">pull 847: squash 6c3e86d：借用 DTO 快照直接序列化（8.13x 提速）、单遍聚合与确定性 BLE 进度节流。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/issues/834">issue 834: 实体 D3200 长录音传输、断链重连与休眠唤醒真机验收工单。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/issues/757">issue 757: macOS 签名版真实录音豆与 DeepSeek/千问实网验收工单。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/blob/main/crates/koe-runtime/tests/d3200_streaming_wav.rs">file crates/koe-runtime/tests/d3200_streaming_wav.rs: D3200 流式 WAV 写盘、RIFF 上限降级、恢复与保管一致性回归套件。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/blob/main/crates/koe-runtime/tests/projection_perf.rs">file crates/koe-runtime/tests/projection_perf.rs: 多模式快照等价性、BLE 节流与跨版本回放、云端 Interim 零延迟与大工作区基准套件。</a></li>
+</ul><p>Next: 安装新版签名应用后，结合 #834、#757、#775、#777 在实体 D3200、三端真机与真实云端账号上核验长录音内存、帧率与全天 VAD 切段体验。</p></article>
 </section>
 <section id="validation"><h2>验收与交付</h2>
 <article id="automated-check"><h3>自动化与独立代码评审</h3><span class="badge">done</span><p>该阶段的全量 scripts/check 通过 48 项 Python 契约测试、89 文件 verify-ui-principles 零违规、check_swiftui_perf 零告警、391 项离线 Rust 工作区测试（Clippy 零警告）与 Swift apple-shared（29 项）及 macos（38 项 Swift Testing + 57 项 XCTest）测试；PR #712、#714、#715、#721、#724、#726 均经独立审查与远端 CI 通过后 squash 合并。</p><ul>
@@ -482,9 +494,12 @@
 <li><a href="https://github.com/semantic-craft/koe/pull/831">pull 831: macOS UI 改名为 KoeMacUI，修复 iOS trace 队列竞争。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/scripts/test_host_contracts.py">file scripts/test_host_contracts.py: CI 和本地共用的宿主契约测试。</a></li>
 </ul><p>Next: 物理设备上的蓝牙、音频与生命周期继续跟踪 iOS #775、Android #777。</p></article>
-<article id="diagnostic-flight-replay"><h3>脱敏飞行记录与确定性回放</h3><span class="badge">done</span><p>RuntimeEnv 可注入时钟、时区与随机源，FlightRecorder 保存有界事件。macOS、iOS、Android 可导出脱敏包，CLI 可用 koe doctor --bundle 导出，并以 --replay 在隔离工作区重放。诊断包保留协议回放需要的 BLE 通知，用采样元数据重建合成 PCM。</p><ul>
+<article id="diagnostic-flight-replay"><h3>脱敏飞行记录与确定性回放</h3><span class="badge">done</span><p>RuntimeEnv 可注入时钟、时区与随机源，FlightRecorder 保存有界事件并由三端与 CLI 导出脱敏诊断包，以 koe doctor --replay 在隔离工作区确定性回放。PR #846（83a8f11）移除诊断包中的原始 BLE 十六进制载荷（杜绝 2E/01 共享密钥、1A/07 封装密钥、1A/08 与 1A/12 Opus 音频密文及设备序列号泄露），按通知边界压缩连续音频切片（3,000 切片零淘汰）并前置回放反 DoS 预检；PR #847（6c3e86d）新增 BleGenerationPolicy 兼容旧版 v1 与节流版回放，并在全天听记 Bean 提前静音封段时仅记录粗粒度边界以维持回放一致。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/830">pull 830: 诊断、回放、故障注入与三端导出合入主线。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/SECURITY.md">file SECURITY.md: 诊断包隐私、导出权限与资料包读取边界。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/846">pull 846: squash 83a8f11：全面脱敏诊断包 BLE 密钥/音频/序列号、压缩连续音频切片并补全回放反 DoS 预检。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/847">pull 847: squash 6c3e86d：兼容 v1/v2 节流回放策略、消除 250 ms 轮询淘汰并补齐全天听记粗粒度封段边界校界。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/issues/829">issue 829: 三端真机诊断包导出交互与系统分享面板核验工单。</a></li>
 </ul><p>Next: 物理设备诊断与共享流程按各平台真机工单验收。</p></article>
 <article id="docs-and-review-standards"><h3>三端文档同步与代码审查门禁（PR-12）</h3><span class="badge">done</span><p>PR #832（e788088）已合并主线，同步全部核心文档至三端原生架构，新增 docs/agents/code-review-standards.md、.github/CODEOWNERS 以及 scripts/check_docs.py（含 6 项回归单测），并接入 scripts/verify-local.sh 与 CI 的纯文档分流检查。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/832">pull 832: squash e788088 已合并主线，同步三端文档真相、新增 CODEOWNERS 与审查标准，并将 check_docs.py 与 6 项单测接入本地门禁及 CI 纯文档分流。</a></li>

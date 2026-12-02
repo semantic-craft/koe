@@ -44,13 +44,14 @@ flowchart TD
 - `SourceRef` 必须同时包含 `record_id` 和 `segment_id`。S1 只在一条记录内唯一，不能单独作为跨记录引用。
 - 首页、详情、待办和记忆页是工作区的投影，不各自维护可写副本。
 
-`ProductStore` 是持久状态的所有者。调用方通过 `transact` 对候选状态执行领域操作，序列化和原子保存成功后才发布新状态。音频是独立的不可变资产，不嵌入工作区 JSON，也不随页面投影复制。
+`ProductStore` 是持久状态的所有者。调用方通过 `transact` 对候选状态执行领域操作，序列化和原子保存成功后才发布新状态；写入路径按记录缓存已序列化 JSON 片段，避免每次保存全量重序列化未改动的历史记录。增量维护的 `WorkspaceSearchIndex`（BM25，含 CJK/ASCII 混合分词）同步持久化为属主私有（`0600`）自愈缓存 `search-index.cache`，缺失或校验不匹配时由工作区正文重建。音频是独立的不可变资产，不嵌入工作区 JSON，也不随页面投影复制。
 
 默认数据布局：
 
 ```text
 ~/Library/Containers/com.anker.ankerRecorder/Data/Library/Application Support/KoeWorkspace/
   product-workspace.json
+  search-index.cache
   audio/
     <record-id>.wav
     <record-id>.opus
@@ -66,7 +67,7 @@ flowchart TD
 
 Apple CoreBluetooth 与 Android BLE GATT 将连接、订阅完成、断开和通知字节交给 Rust，并排空 Rust 输出的发送队列。系统回调与发送背压属于宿主。帧解码、ECDH/AES、离线传输和落盘托管由 Rust 管理。
 
-`DeviceRuntime` 把设备结果交给 Runtime。实时录音先建立自己的记录，逐句保存定稿；最终音频写入并完成持久化后，才确认磁盘托管。`recording_assets` 校验导入文件，WAV 按实际 PCM 计算时长，文字使用无时码来源，同内容使用稳定身份。无音频资料包的边界见 [资料包格式](material-pack.md)。
+`DeviceRuntime` 把设备结果交给 Runtime。实时录音先建立自己的记录，逐句保存定稿；最终音频经零拷贝移交原始 Opus 并通过 `StreamingWavWriter` 按帧流式解码与混音落盘（触及 RIFF 4 GiB 上限时自动降级为仅保留 Opus 与元数据，不阻塞后续队列），落盘持久化完成后才确认磁盘托管。`CaptureAsset::recover` 通过 RIFF 块头流式校验与精确时长/长度核对完成崩溃恢复，避免全文件读入内存。`recording_assets` 校验导入文件，WAV 按实际 PCM 计算时长，文字使用无时码来源，同内容使用稳定身份。无音频资料包的边界见 [资料包格式](material-pack.md)。
 
 ### Mac 单路麦克风
 
@@ -96,17 +97,17 @@ Rust 把各路 WAV 的 `sample_offset/sample_count` 映射到共同活动时间 
 
 ### 转写、整理与重试
 
-云端 ASR 默认使用 DashScope 的 `qwen-audio-3.1-asr-flash-streaming`。流式任务通过 `LiveTranscription` 的有界队列传输音频，非实时任务走选定的千问文件接口或 DeepSeek ASR。最终句子与对应时间进入目标记录。文字整理与问答默认使用 DeepSeek `deepseek-flash`，审核候选项来自通过 Rust 校验的纪要。模型目录与默认值以 [Rust provider 目录](../crates/koe-engine/src/product/provider.rs) 为准。
+云端 ASR 默认使用 DashScope 的 `qwen-audio-3.1-asr-flash-streaming`。流式任务通过 `LiveTranscription` 的有界队列传输音频（含 `Interim` 背压、停录尾句排空与长静默保活），非实时任务走选定的千问文件接口或 DeepSeek ASR（含 256 MiB 批处理 PCM 上限与有界峰值内存）。最终句子与对应时间进入目标记录。文字整理与问答默认使用 DeepSeek `deepseek-flash`，纪要请求将指令系统提示词与转写原文拆分传输以避免重复计费并利用前缀缓存，审核候选项来自通过 Rust 原文引用与数值校验的纪要。模型目录与默认值以 [Rust provider 目录](../crates/koe-engine/src/product/provider.rs) 为准。
 
 `ProviderConfiguration.meeting_audio_policy` 在同一工作区中保存会议音频策略，默认 `LocalOnly`。Rust 在实时与文件转写入口守门，文字任务不受影响。切换为本机策略时先取消音频并等待传输线程停止，再原子保存策略与失效请求状态；保存失败继续暂停音频，未知提交只能重开。已开始或明确撤销的实时转写不会在取回时自动重新上传；未收到实时音频的云端会话仍可通过取回完整文件补转写。Swift 只展示快照并发送策略意图。
 
-`SpeechSession` 统一绑定录音豆、原生麦克风及文件的记录和请求身份。Apple PCM 经有界 effect 队列与专用 C ABI 交给 macOS 26+ 或 iOS 26+ 的 `SpeechAnalyzer`，macOS 下载模型由 `OfflineSpeechWorker` 在 Rust 进程内运行。Android 提供云端语音引擎。最终文字沿同一事务队列持久化，临时字幕只保留在 Runtime。停止等待末句，取消撤销操作身份，迟到结果不能改写其他请求。全局 `liveCaption` 快照驱动字幕条。
+`SpeechSession` 统一绑定录音豆、原生麦克风及文件的记录和请求身份。Apple PCM 经有界 effect 队列与专用 C ABI 交给 macOS 26+ 或 iOS 26+ 的 `SpeechAnalyzer`，macOS 下载模型由 `OfflineSpeechWorker` 在 Rust 进程内运行（含 4 窗口有界背压与已停 worker 及时回收，避免残留会话阻塞退出或编辑）。Android 提供云端语音引擎。最终文字沿同一事务队列持久化，临时字幕只保留在 Runtime。停止等待末句，取消撤销操作身份，迟到结果不能改写其他请求。全局 `liveCaption` 快照驱动字幕条。
 
 下载模型配置与音频上传策略独立。固定版本文件下载至临时路径，大小及 SHA-256 验证通过后原子发布；后台实际加载成功后才可识别。一个 worker 只持有一个模型，运行中的会话绑定实际加载身份。原生链接 CPU 后端、C++ 与 Accelerate，没有外部进程推理或 Swift 转发本机模型请求。
 
 ### 全天听记
 
-全天听记使用同一采集和识别管线，每五分钟封成普通记录，以 run ID 和序号关联。麦克风原生采集身份和 D3200 输入序列不因封段重启。当前实现按固定时长分段，尚未加入涛声的 VAD 静音切段。
+全天听记使用同一采集和识别管线，接入纯 Rust 零 `unsafe` 的自适应 `AllDayVadSegmenter`（120 秒软窗后在持续 ≥ 2 秒静音谷处切段，最长 300 秒硬上限封段），按 run ID 和序号关联为普通记录。麦克风原生采集身份和 D3200 输入序列不因封段重启。
 
 封段音频与最终文字持久完成后，配置了文字服务的记录排入增量整理；下一段继续采集。纪要、待办和记忆复用普通记录的来源校验与审核。具体决策见 [ADR 0003](adr/0003-shared-speech-and-all-day.md)（其中所述的听写与外部 IME 桥接部分后续已移除）。
 
@@ -128,7 +129,7 @@ Rust 把各路 WAV 的 `sample_offset/sample_count` 映射到共同活动时间 
 
 ### 问答和证据
 
-问答先按 `SearchScope::All` 或指定记录检索，固定本次请求允许使用的证据集合。没有配置模型时直接返回明确标注的原文检索结果；配置后才发出生成式请求。
+问答先按 `SearchScope::All` 或指定记录通过增量 BM25 索引（`WorkspaceSearchIndex`）与邻段扩展（`±1` 上下文）检索，固定本次请求允许使用的证据集合，单记录问答严格隔离该记录范围。没有配置模型时直接返回明确标注的原文检索结果；配置后才发出生成式请求。
 
 返回内容检查引用是否存在、是否属于该请求的证据、证据是否仍有效。纪要也要通过结构与原文引用校验。这里保证的是引用关系和版本一致性；引用存在不等于模型每个结论都已被自动证明。UI 保留来源跳转，让用户直接核对原话。
 
@@ -137,7 +138,7 @@ Rust 把各路 WAV 的 `sample_offset/sample_count` 映射到共同活动时间 
 `koe-host-api` 的接口版本和快照版本均为 **2**。它导出 16 个 `extern "C"` 函数，头文件还声明 `KoePcmReceipt`、`KoePlaybackReceipt`、`KoeOwnedBytes` 三个 `#[repr(C)]` 结构。以 [C 头文件](../platforms/apple-shared/Sources/CKoeHostApi/include/koe_host_api.h) 与 [宿主契约测试](../scripts/test_host_contracts.py) 核对：
 
 - **会话与生命周期**：`koe_host_api_version`、`koe_host_session_create`、`koe_host_session_create_with_credentials`（注入同步不可重入凭据回调；上下文须存活到会话销毁，临时字符串仅在调用期间借用）、`koe_host_session_destroy`、`koe_host_session_poll_timers`。
-- **强类型意图与快照**：Swift 和 Kotlin 的 `HostCommand` 与 `HostAdapterEvent` 经 `koe_host_session_dispatch_json` 对应 Rust 的 `HostIntent` 和 `AdapterEvent`。通过 `koe_host_session_generation` 与 `koe_host_session_snapshot_json` 获取不可变快照，经 `koe_host_string_free` 释放返回字符串。
+- **强类型意图与快照**：Swift 和 Kotlin 的 `HostCommand` 与 `HostAdapterEvent` 经 `koe_host_session_dispatch_json` 对应 Rust 的 `HostIntent` 和 `AdapterEvent`。通过 `koe_host_session_generation` 与 `koe_host_session_snapshot_json` 获取不可变快照（由借用 `SnapshotDto` 单遍聚合直接序列化，无双重 `Value` DOM 分配；BLE 纯音频切片进度按确定性百分比/时长桶节流推进代次，阶段切换、标记、字幕与错误仍立即推进），经 `koe_host_string_free` 释放返回字符串。
 - **诊断导出**：`koe_host_session_export_diagnostics_json` 返回脱敏 JSON，由调用方经 `koe_host_string_free` 释放。
 - **高频二进制热路径与出站排空**：
   - 音频与回放：`koe_host_session_ingest_pcm`（返回 `KoePcmReceipt`）、`koe_host_session_report_playback_progress`（返回 `KoePlaybackReceipt`）。
@@ -150,7 +151,7 @@ CLI 与 MCP 在 macOS 宿主运行期间经 `koe-host-api::local_bridge`（`koe.
 
 ## 飞行记录与确定性回放
 
-`RuntimeEnv` 提供时钟、时区、随机源和 nonce。Rust 的 `FlightRecorder` 记录有界输入序列与处理后代次，三端经 C ABI 导出，macOS CLI 也可经本地 RPC 读取活体飞行记录。`koe doctor --replay` 在临时工作区用包内环境元数据与隔离凭据回放，按样本数生成合成 PCM，输出持久版本、记录计数与关键状态的摘要。有界历史及脱敏后的输入决定可重放范围。数据边界见 [安全策略](../SECURITY.md#诊断包与资料包)。
+`RuntimeEnv` 提供时钟、时区、随机源和 nonce。Rust 的 `FlightRecorder` 记录有界输入序列与处理后代次，三端经 C ABI 导出，macOS CLI 也可经本地 RPC 读取活体飞行记录。BLE 输入经校验脱敏后仅保留协议元数据、通知边界、合并音频切片计数与全天听记粗粒度封段边界，绝不导出 `2E/01` 握手密钥、`1A/07` 封装密钥、`1A/08`/`1A/12` Opus 密文或设备序列号。`koe doctor --replay` 在打开临时工作区前执行反 DoS 预检，按 `BleGenerationPolicy` 兼容旧版 v1 与节流版回放，用确定性合成握手材料、合成 Opus 与合成 PCM 重放，输出持久版本、记录计数与关键状态摘要。数据边界见 [安全策略](../SECURITY.md#诊断包与资料包)。
 
 ## 构建约束与当前边界
 

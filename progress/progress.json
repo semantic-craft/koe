@@ -327,13 +327,19 @@
         "updated_at": "2026-11-21T07:09:20Z"
       },
       {
+        "number": 829,
+        "reason": null,
+        "state": "open",
+        "updated_at": "2026-11-23T05:12:31Z"
+      },
+      {
         "number": 834,
         "reason": null,
         "state": "open",
         "updated_at": "2026-11-27T15:37:30Z"
       }
     ],
-    "main": "8b5f8d7dcf726f55fda946cc8cf9170be4850a6b",
+    "main": "6c3e86d9b68ab54942d25f71740b09be9b037515",
     "open_pulls": [],
     "pulls": [
       {
@@ -1359,6 +1365,70 @@
         "merged": true,
         "number": 839,
         "state": "closed"
+      },
+      {
+        "base": "8b5f8d7dcf726f55fda946cc8cf9170be4850a6b",
+        "head": "777a3705ce72fe1a6875bdfb75a6a8de99b06bcc",
+        "merge_commit": "1a188352914df3c54d7a3db8531e8f17b42e7e6f",
+        "merged": true,
+        "number": 840,
+        "state": "closed"
+      },
+      {
+        "base": "1a188352914df3c54d7a3db8531e8f17b42e7e6f",
+        "head": "e824984b656964c72497fbe003e9d2200432728e",
+        "merge_commit": "300f999c155c5c5aad510ff5fb77c74883051e67",
+        "merged": true,
+        "number": 841,
+        "state": "closed"
+      },
+      {
+        "base": "300f999c155c5c5aad510ff5fb77c74883051e67",
+        "head": "cdd1c5cafb03cbde3f226c6c17fbf1724377b475",
+        "merge_commit": "fabfb0bea91397a9b71d0c3e3af835360c842c76",
+        "merged": true,
+        "number": 842,
+        "state": "closed"
+      },
+      {
+        "base": "fabfb0bea91397a9b71d0c3e3af835360c842c76",
+        "head": "1871ec1a0af316e3332f0b3671121927d07403da",
+        "merge_commit": "892c91b1a0b7b076c4d4057df5039c5a1683331f",
+        "merged": true,
+        "number": 843,
+        "state": "closed"
+      },
+      {
+        "base": "fabfb0bea91397a9b71d0c3e3af835360c842c76",
+        "head": "1485ded3ff9bdfb6f644c23ff2fcfb21261a24ec",
+        "merge_commit": "fe4392e24f29a5e05d32e14ec9d0c0e800a3028c",
+        "merged": true,
+        "number": 844,
+        "state": "closed"
+      },
+      {
+        "base": "fe4392e24f29a5e05d32e14ec9d0c0e800a3028c",
+        "head": "2546049ab15cc5e56f3af7f9c4634c419a491f72",
+        "merge_commit": "f754842745735331d2fd4799493cddb4361afb91",
+        "merged": true,
+        "number": 845,
+        "state": "closed"
+      },
+      {
+        "base": "fe4392e24f29a5e05d32e14ec9d0c0e800a3028c",
+        "head": "2967c8b641bb254c559e55bb9d79d16989c76371",
+        "merge_commit": "83a8f11a18f6245bc802cf5f98fd38b151714bf4",
+        "merged": true,
+        "number": 846,
+        "state": "closed"
+      },
+      {
+        "base": "83a8f11a18f6245bc802cf5f98fd38b151714bf4",
+        "head": "30aa9ca0cae303405e9eb3fa0b708cfe052586b4",
+        "merge_commit": "6c3e86d9b68ab54942d25f71740b09be9b037515",
+        "merged": true,
+        "number": 847,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -1428,7 +1498,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-11-27T22:39:58.967694Z",
+  "observed_at": "2026-12-02T20:08:27.844903Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -2307,6 +2377,65 @@
           "status": "done",
           "summary": "ADR 0004（#833，c761df0）第一阶段 Koe 四项核心里程碑及跨进程主动断开对齐已全部通过自动化测试、独立 Pro 盲审与托管 CI 并合并进 main。PR #835（26284dc）落地 macOS BLE 意外断链、蓝牙重置与 NSWorkspace 休眠唤醒退避重连状态机，PR #839（326f896）将 explicitDisconnectCount 上移至 Rust DeviceSnapshot 实现跨进程 koe.sock MCP 主动断开抑制一致；PR #836（7109866）实现本机离线批量转写单飞准入与基于持久化 AnalysisStage 的免费本机队列幂等恢复，严守零云端 Interrupted 静默重扣费；PR #837（3c8b0c8）新增零抢锁 --bridge-only、<= 1.2 MB 预算的 get_record 分段分页、poll_updates 重启代次归零与活跃本机任务暴露，以及幂等 manage_record（set_project / if_idle）与 device_control（download_all）；PR #838（8b5f8d7）持久化 200 词规范化 minutes_vocabulary 注入纪要提示词并纳入 FlightRecorder 脱敏，新增第 17 项 MCP 工具 manage_vocabulary。物理 D3200 自动重连与休眠唤醒实测另归入 #834 独立验收。",
           "title": "无人值守采集底座、自动重连与 17 工具外部代理契约（ADR 0004 第一阶段）"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "pull",
+              "note": "squash 300f999：按记录 JSON 片段缓存与增量 BM25 索引（0600 自愈 search-index.cache）。",
+              "ref": 841
+            },
+            {
+              "kind": "pull",
+              "note": "squash fabfb0b：纯 Rust 零 unsafe 自适应全天听记 AllDayVadSegmenter 与形式状态模型。",
+              "ref": 842
+            },
+            {
+              "kind": "pull",
+              "note": "squash 892c91b：消除纪要双倍转写传输、修复引用校验误拒并升级问答 BM25 与邻段检索。",
+              "ref": 843
+            },
+            {
+              "kind": "pull",
+              "note": "squash fe4392e：修复实时语音生命周期死锁与尾句丢失，落地 4 窗口有界背压与长音频 ASR 上限。",
+              "ref": 844
+            },
+            {
+              "kind": "pull",
+              "note": "squash f754842：D3200 流式 WAV 落盘（-89.35% 峰值 RSS）、流式头部恢复（-97.88%）与保管/短帧收紧。",
+              "ref": 845
+            },
+            {
+              "kind": "pull",
+              "note": "squash 6c3e86d：借用 DTO 快照直接序列化（8.13x 提速）、单遍聚合与确定性 BLE 进度节流。",
+              "ref": 847
+            },
+            {
+              "kind": "issue",
+              "note": "实体 D3200 长录音传输、断链重连与休眠唤醒真机验收工单。",
+              "ref": 834
+            },
+            {
+              "kind": "issue",
+              "note": "macOS 签名版真实录音豆与 DeepSeek/千问实网验收工单。",
+              "ref": 757
+            },
+            {
+              "kind": "file",
+              "note": "D3200 流式 WAV 写盘、RIFF 上限降级、恢复与保管一致性回归套件。",
+              "ref": "crates/koe-runtime/tests/d3200_streaming_wav.rs"
+            },
+            {
+              "kind": "file",
+              "note": "多模式快照等价性、BLE 节流与跨版本回放、云端 Interim 零延迟与大工作区基准套件。",
+              "ref": "crates/koe-runtime/tests/projection_perf.rs"
+            }
+          ],
+          "id": "rust-backend-perf-vad-and-streaming",
+          "next": "安装新版签名应用后，结合 #834、#757、#775、#777 在实体 D3200、三端真机与真实云端账号上核验长录音内存、帧率与全天 VAD 切段体验。",
+          "status": "done",
+          "summary": "Wave 1 至 Wave 3 共六项纯 Rust 后端优化经独立只读红队审查、宿主全量 check 与托管 CI 后全部 squash 合入 main：PR #841（300f999）落地按记录 JSON 片段缓存与 0600 自愈增量 BM25 索引 search-index.cache，保持 product-workspace.json 字节等价；PR #842（fabfb0b）落地纯 Rust 零 unsafe 自适应 AllDayVadSegmenter（120 秒软窗 + 2 秒静音谷 + 300 秒硬上限）及形式状态模型；PR #843（892c91b）拆分纪要系统提示词与转写正文消除双倍传参、修复 <think>/中文占比校验误拒并升级问答至增量 BM25 + ±1 邻段与单记录隔离；PR #844（fe4392e）修复僵尸 SpeechSession 阻塞退出/编辑、CloudLive 停录尾句丢失与长音频 256 MiB 上限及 4 窗口有界背压；PR #845（f754842）实现 D3200 零拷贝移交与 StreamingWavWriter 流式写盘（30 分钟峰值 RSS 377.05 MiB -> 40.17 MiB，-89.35%）及 RIFF 块头流式 CaptureAsset::recover（1 小时 336.73 MiB -> 7.13 MiB，-97.88%），并收紧 1A/07 短错帧与保管重试边界；PR #847（6c3e86d）改为借用 DTO 直接序列化、单遍投影聚合与零墙钟确定性 BLE 进度节流（200 记录大工作区 release snapshot_json 中位数 10.094 ms -> 1.241 ms 提速 8.13x，3,000 离线切片代次 2,998 -> 102，1,100 次宿主轮询零淘汰）。实机 D3200、真实云端账号与移动端内存/帧率验收仍分别归入既有真机工单独立核验。",
+          "title": "纯 Rust 内核三波深度优化（存储检索、自适应 VAD、语音纪要、流式 WAV 与快照投影）"
         }
       ],
       "title": "当前产品实现"
@@ -3755,12 +3884,27 @@
               "kind": "file",
               "note": "诊断包隐私、导出权限与资料包读取边界。",
               "ref": "SECURITY.md"
+            },
+            {
+              "kind": "pull",
+              "note": "squash 83a8f11：全面脱敏诊断包 BLE 密钥/音频/序列号、压缩连续音频切片并补全回放反 DoS 预检。",
+              "ref": 846
+            },
+            {
+              "kind": "pull",
+              "note": "squash 6c3e86d：兼容 v1/v2 节流回放策略、消除 250 ms 轮询淘汰并补齐全天听记粗粒度封段边界校界。",
+              "ref": 847
+            },
+            {
+              "kind": "issue",
+              "note": "三端真机诊断包导出交互与系统分享面板核验工单。",
+              "ref": 829
             }
           ],
           "id": "diagnostic-flight-replay",
           "next": "物理设备诊断与共享流程按各平台真机工单验收。",
           "status": "done",
-          "summary": "RuntimeEnv 可注入时钟、时区与随机源，FlightRecorder 保存有界事件。macOS、iOS、Android 可导出脱敏包，CLI 可用 koe doctor --bundle 导出，并以 --replay 在隔离工作区重放。诊断包保留协议回放需要的 BLE 通知，用采样元数据重建合成 PCM。",
+          "summary": "RuntimeEnv 可注入时钟、时区与随机源，FlightRecorder 保存有界事件并由三端与 CLI 导出脱敏诊断包，以 koe doctor --replay 在隔离工作区确定性回放。PR #846（83a8f11）移除诊断包中的原始 BLE 十六进制载荷（杜绝 2E/01 共享密钥、1A/07 封装密钥、1A/08 与 1A/12 Opus 音频密文及设备序列号泄露），按通知边界压缩连续音频切片（3,000 切片零淘汰）并前置回放反 DoS 预检；PR #847（6c3e86d）新增 BleGenerationPolicy 兼容旧版 v1 与节流版回放，并在全天听记 Bean 提前静音封段时仅记录粗粒度边界以维持回放一致。",
           "title": "脱敏飞行记录与确定性回放"
         },
         {
@@ -3868,6 +4012,7 @@
       757,
       775,
       777,
+      829,
       834
     ],
     "pulls": [
@@ -3998,7 +4143,15 @@
       836,
       837,
       838,
-      839
+      839,
+      840,
+      841,
+      842,
+      843,
+      844,
+      845,
+      846,
+      847
     ]
   },
   "visibility": "PUBLIC"
