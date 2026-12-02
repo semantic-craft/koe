@@ -16,7 +16,10 @@ use koe_engine::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::{collections::VecDeque, path::Path};
+use std::{
+    collections::{HashSet, VecDeque},
+    path::Path,
+};
 
 /// Maximum number of boundary inputs retained in memory by [`FlightRecorder`].
 pub const MAX_FLIGHT_RECORDER_ENTRIES: usize = 2048;
@@ -358,7 +361,7 @@ impl ScrubbedBleFrame {
     }
 
     pub(crate) fn is_file_head(&self) -> bool {
-        matches!((self.cmd, self.sub), (0x1A | 0x1B, 0x07))
+        matches!(self.payload, BlePayload::FileHead { .. })
     }
 
     fn audio_slices(&self) -> &[(u32, u8)] {
@@ -491,6 +494,7 @@ pub(crate) struct FlightRecorder {
     replay_discarded_bytes: Option<usize>,
     pending_bean_checkpoints: Option<Vec<BeanCheckpoint>>,
     replay_bean_checkpoints: Option<VecDeque<BeanCheckpoint>>,
+    replay_bean_streams: HashSet<u32>,
     session_key_epoch: SessionKeyEpoch,
 }
 
@@ -515,6 +519,7 @@ impl FlightRecorder {
             replay_discarded_bytes: None,
             pending_bean_checkpoints: None,
             replay_bean_checkpoints: None,
+            replay_bean_streams: HashSet::new(),
             session_key_epoch: SessionKeyEpoch::default(),
         }
     }
@@ -604,6 +609,10 @@ impl FlightRecorder {
         frame_slices: u32,
     ) -> Option<Option<u32>> {
         let checkpoints = self.replay_bean_checkpoints.as_mut()?;
+        if !checkpoints.is_empty() {
+            // A coalesced notification may open and finish this stream in one step.
+            self.replay_bean_streams.insert(file_id);
+        }
         let cut = if checkpoints.front().is_some_and(|cut| {
             cut.file_id == file_id
                 && cut.wire_end == wire_end
@@ -1837,15 +1846,30 @@ impl KoeRuntime {
                     all_day_checkpoints,
                     now,
                 } => {
+                    let active_bean_file = |runtime: &Self| {
+                        let session = &runtime.device.session;
+                        session.active_file_id.filter(|_| {
+                            runtime.active_capture.all_day_is_bean() && session.active_is_realtime
+                        })
+                    };
+                    let file_before = active_bean_file(&runtime);
                     if let Some(queue) = &mut runtime.flight_recorder.replay_bean_checkpoints {
                         queue.extend(all_day_checkpoints);
                     }
                     ble.ingest_notification(&mut runtime, frames, *discarded_bytes, *now)?;
-                    if let Some(queue) = &mut runtime.flight_recorder.replay_bean_checkpoints {
-                        if !queue.is_empty() && bundle.flight_recorder.dropped_count == 0 {
+                    let file_after = active_bean_file(&runtime);
+                    let recorder = &mut runtime.flight_recorder;
+                    if let Some(queue) = &mut recorder.replay_bean_checkpoints {
+                        if queue.iter().any(|cut| {
+                            bundle.flight_recorder.dropped_count == 0
+                                || Some(cut.file_id) == file_before
+                                || Some(cut.file_id) == file_after
+                                || recorder.replay_bean_streams.contains(&cut.file_id)
+                        }) {
                             return Err("全天听记录音豆封段与通知边界不一致".into());
                         }
                         queue.clear();
+                        recorder.replay_bean_streams.clear();
                     }
                 }
                 RuntimeInput::BleAudioRun {

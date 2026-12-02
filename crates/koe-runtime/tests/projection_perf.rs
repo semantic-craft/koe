@@ -747,21 +747,28 @@ fn host_timer_cadence_preserves_compact_realtime_replay() {
     assert_eq!(report.snapshot_summary.record_count, 1);
 }
 
+fn start_vad_bean(workspace: &TempWorkspace, file_id: u32) -> (KoeRuntime, AesCtrStreamDecrypt) {
+    let mut rt = runtime(workspace);
+    let key = connect_deterministic_bean(&mut rt, "vad-live", NOW);
+    send(&mut rt, json!({"type":"start_all_day","source":"bean"}));
+    rt.ingest_ble_chunk(&build_rx_frame(0x1a, 6, &file_id.to_le_bytes()), NOW);
+    rt.ingest_ble_chunk(
+        &build_file_head_rx(&key, file_id, u32::MAX, &FILE_KEY, &FILE_NONCE),
+        NOW,
+    );
+    (
+        rt,
+        AesCtrStreamDecrypt::new(&FILE_KEY, &FILE_NONCE).unwrap(),
+    )
+}
+
 #[test]
 fn all_day_bean_silence_checkpoint_replays_in_single_and_coalesced_notifications() {
     const FILE: u32 = 911;
     let mut reports = Vec::new();
     for coalesced in [false, true] {
         let live = TempWorkspace::new("vad-live");
-        let mut rt = runtime(&live);
-        let key = connect_deterministic_bean(&mut rt, "vad-live", NOW);
-        send(&mut rt, json!({"type":"start_all_day","source":"bean"}));
-        rt.ingest_ble_chunk(&build_rx_frame(0x1a, 6, &FILE.to_le_bytes()), NOW);
-        rt.ingest_ble_chunk(
-            &build_file_head_rx(&key, FILE, u32::MAX, &FILE_KEY, &FILE_NONCE),
-            NOW,
-        );
-        let cipher = AesCtrStreamDecrypt::new(&FILE_KEY, &FILE_NONCE).unwrap();
+        let (mut rt, cipher) = start_vad_bean(&live, FILE);
         let voice = REAL_OPUS_20MS_440HZ_PACKET.as_slice();
         let silence = [0xf8, 0xff, 0xfe];
         let frame = |start, count, packet| {
@@ -841,11 +848,28 @@ fn all_day_bean_silence_checkpoint_replays_in_single_and_coalesced_notifications
             // A valid segment length cannot cut back into a preceding audio frame.
             let mut wrong_frame = value;
             first_checkpoint(&mut wrong_frame)["prefix_slices"] = json!(6000);
-            let invalid = serde_json::from_value(wrong_frame).unwrap();
+            let invalid = serde_json::from_value(wrong_frame.clone()).unwrap();
             let rejected = TempWorkspace::new("vad-frame-rejected");
             assert!(KoeRuntime::replay_bundle(&rejected.0, &invalid)
                 .unwrap_err()
                 .contains("通知边界不一致"));
+
+            wrong_frame["flightRecorder"]["droppedCount"] = json!(1);
+            let invalid = serde_json::from_value(wrong_frame.clone()).unwrap();
+            let rejected = TempWorkspace::new("vad-truncated-frame-rejected");
+            assert!(KoeRuntime::replay_bundle(&rejected.0, &invalid)
+                .unwrap_err()
+                .contains("通知边界不一致"));
+
+            // A genuinely missing start command leaves no All-Day stream to validate.
+            wrong_frame["flightRecorder"]["entries"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|entry| entry["input"]["command"]["type"] != "start_all_day");
+            let truncated = serde_json::from_value(wrong_frame).unwrap();
+            let replay = TempWorkspace::new("vad-truncated-no-context");
+            let report = KoeRuntime::replay_bundle(&replay.0, &truncated).unwrap();
+            assert!(report.truncated);
         }
     }
 }
@@ -1132,4 +1156,91 @@ fn snapshot_preserves_item_multiplicity_independent_minutes_and_trashed_bean_cus
         json!({"id":915,"title":"录音 915",
         "durationMs":60_000,"synced":true,"downloading":false,"recordId":null})
     );
+}
+
+#[test]
+fn all_day_bean_checkpoint_survives_initial_save_failure_and_replays() {
+    use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
+
+    const FILE: u32 = 911;
+    let live = TempWorkspace::new("vad-save-retry");
+    let (mut rt, cipher) = start_vad_bean(&live, FILE);
+    let frame = |start, count, packet| {
+        audio_frame(
+            8,
+            start,
+            std::iter::repeat_n(packet, count),
+            Some(&cipher),
+            false,
+        )
+    };
+    for sequence in (0..6500).step_by(50) {
+        rt.ingest_ble_chunk(&frame(sequence, 50, &REAL_OPUS_20MS_440HZ_PACKET), NOW);
+    }
+    let silence = [0xf8, 0xff, 0xfe];
+    let fault = arm_fs_fault(FsFaultPoint::AtomicRename, 0, "VAD checkpoint save retry");
+    rt.ingest_ble_chunk(&frame(6500, 125, &silence), NOW);
+    assert!(snapshot(&rt)["error"]
+        .as_str()
+        .unwrap()
+        .contains("VAD checkpoint save retry"));
+    assert_eq!(rt.workspace().records().len(), 1);
+    assert_eq!(
+        rt.workspace()
+            .records()
+            .values()
+            .next()
+            .unwrap()
+            .aggregate
+            .duration_ms,
+        0
+    );
+    drop(fault);
+
+    rt.ingest_ble_chunk(&frame(6625, 35, &silence), NOW);
+    assert!(snapshot(&rt)["error"].is_null());
+    assert!(rt
+        .workspace()
+        .records()
+        .values()
+        .any(|record| record.aggregate.duration_ms >= 120_000));
+    send(&mut rt, json!({"type":"stop_all_day"}));
+    finish_offline(&mut rt, FILE);
+    assert_eq!(rt.workspace().records().len(), 2);
+    let bundle = rt.export_diagnostics_bundle(NOW);
+    let replay = TempWorkspace::new("vad-save-replay");
+    let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+    assert!(report.warnings.is_empty());
+    assert_eq!(report.snapshot_summary.record_count, 2);
+    assert_eq!(report.final_generation, rt.generation());
+    assert_valid_redacted_checkpoint(&serde_json::to_value(&bundle).unwrap());
+}
+
+#[test]
+fn malformed_file_head_does_not_publish_mixed_same_bucket_audio() {
+    const FILE: u32 = 916;
+    let live = TempWorkspace::new("invalid-file-head");
+    let mut rt = runtime(&live);
+    rt.ingest_ble_chunk(&plain_head(FILE, 3_000 * WIRE_BYTES), NOW);
+    rt.ingest_ble_chunk(&audio(8, 0, false, false), NOW);
+    let before = rt.generation();
+    let malformed = build_rx_frame(0x1a, 7, &[0; 10]);
+    rt.ingest_ble_chunk(&[audio(8, 1, false, false), malformed].concat(), NOW);
+    assert_eq!(snapshot(&rt)["device"]["liveBytes"], 2 * WIRE_BYTES);
+    let after_malformed = rt.generation();
+
+    let valid = plain_head(FILE, 3_000 * WIRE_BYTES);
+    rt.ingest_ble_chunk(&[audio(8, 2, false, false), valid].concat(), NOW);
+    assert_eq!(rt.generation(), after_malformed + 1);
+    let short_error = [FILE.to_le_bytes().as_slice(), &[0; 4], &[2]].concat();
+    let error_head = build_rx_frame(0x1a, 7, &short_error);
+    rt.ingest_ble_chunk(&error_head, NOW);
+    assert_eq!(snapshot(&rt)["device"]["transferErrorCode"], 2);
+    assert_eq!(rt.generation(), after_malformed + 2);
+
+    let bundle = rt.export_diagnostics_bundle(NOW);
+    let replay = TempWorkspace::new("invalid-file-head-replay");
+    let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+    assert_eq!(report.final_generation, rt.generation());
+    assert_eq!(after_malformed, before);
 }

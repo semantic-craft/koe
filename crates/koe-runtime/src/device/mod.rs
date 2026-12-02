@@ -324,13 +324,13 @@ impl DeviceRuntime {
         &self,
         before: &DeviceTransferState,
         changed: bool,
-        file_head_received: bool,
+        file_head_parsed: bool,
     ) -> bool {
         if !self.throttle_ble_progress {
             return changed;
         }
         let after = self.transfer_state();
-        if !before.same_phase(&after) || self.immediate_ble_change || file_head_received {
+        if !before.same_phase(&after) || self.immediate_ble_change || file_head_parsed {
             return true;
         }
         let previous_bytes = u64::from(before.transfer.received_wire_bytes);

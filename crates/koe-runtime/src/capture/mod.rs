@@ -420,11 +420,11 @@ impl KoeRuntime {
                                     pcm16: tail,
                                 });
                             }
-                            self.save_device_recordings(now)?;
                             if slices < BEAN_HARD_CAP_SLICES {
                                 self.flight_recorder
                                     .record_bean_checkpoint(file_id, wire_end, slices);
                             }
+                            self.save_device_recordings(now)?;
                             continue;
                         }
                         self.feed_speech(&id, &tail, Some(CaptureOrigin::Bean))?;
