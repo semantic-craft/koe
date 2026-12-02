@@ -1,5 +1,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use crate::domain::SegmentId;
+use crate::hash::sha256;
 
 const fn pack_pair(c1: char, c2: char) -> u32 {
     ((c1 as u32) << 16) | (c2 as u32)
@@ -152,6 +156,35 @@ fn extract_query_terms(query: &str) -> (BTreeSet<u32>, BTreeSet<String>) {
     (cjk_keys, latin_keys)
 }
 
+fn document_terms(text: &str) -> (u32, BTreeMap<u32, u16>, BTreeMap<String, u16>) {
+    let mut cjk: BTreeMap<u32, u16> = BTreeMap::new();
+    let char_len = for_each_cjk_bigram(text, |key| {
+        let count = cjk.entry(key).or_default();
+        *count = count.saturating_add(1);
+    });
+    let mut latin: BTreeMap<String, u16> = BTreeMap::new();
+    for_each_latin_term(text, |term| {
+        if let Some(count) = latin.get_mut(term) {
+            *count = count.saturating_add(1);
+        } else {
+            latin.insert(term.to_owned(), 1);
+        }
+    });
+    (char_len, cjk, latin)
+}
+
+fn term_score(mode: ScoringMode, idf: f64, tf: u16, char_len: u32, avgdl: f64) -> f64 {
+    match mode {
+        ScoringMode::IdfSum => idf,
+        ScoringMode::Bm25 { k1, b } => {
+            let tf = f64::from(tf);
+            let dl = f64::from(char_len.max(1));
+            let norm = tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * (dl / avgdl)));
+            idf * norm
+        }
+    }
+}
+
 fn collect_ranked_hits(scores: &[f64], touched: Vec<usize>, limit: usize) -> Vec<SearchHit> {
     let mut hits: Vec<SearchHit> = touched
         .into_iter()
@@ -250,28 +283,13 @@ impl ContextSearchIndex {
         let doc_id = self.doc_count as u32;
         self.doc_count += 1;
 
-        let mut cjk_tf: BTreeMap<u32, u16> = BTreeMap::new();
-        let char_len = for_each_cjk_bigram(text, |key| {
-            let count = cjk_tf.entry(key).or_insert(0);
-            *count = count.saturating_add(1);
-        });
-
+        let (char_len, cjk_tf, latin_tf) = document_terms(text);
         self.total_chars = self.total_chars.saturating_add(char_len as usize);
         self.doc_char_lens.push(char_len.max(1));
 
         for (key, tf) in cjk_tf {
             self.cjk_postings.entry(key).or_default().push((doc_id, tf));
         }
-
-        let mut latin_tf: BTreeMap<String, u16> = BTreeMap::new();
-        for_each_latin_term(text, |term| {
-            if let Some(count) = latin_tf.get_mut(term) {
-                *count = count.saturating_add(1);
-            } else {
-                latin_tf.insert(term.to_owned(), 1);
-            }
-        });
-
         for (term, tf) in latin_tf {
             self.latin_postings
                 .entry(term)
@@ -335,16 +353,7 @@ impl ContextSearchIndex {
                 if scores[idx] == 0.0 {
                     touched.push(idx);
                 }
-                let term_score = match mode {
-                    ScoringMode::IdfSum => idf,
-                    ScoringMode::Bm25 { k1, b } => {
-                        let tf_f = f64::from(tf);
-                        let dl = f64::from(self.doc_char_lens[idx]);
-                        let norm = tf_f * (k1 + 1.0) / (tf_f + k1 * (1.0 - b + b * (dl / avgdl)));
-                        idf * norm
-                    }
-                };
-                scores[idx] += term_score;
+                scores[idx] += term_score(mode, idf, tf, self.doc_char_lens[idx], avgdl);
             }
         };
 
@@ -451,4 +460,397 @@ pub fn rank_texts(query: &str, texts: &[&str], limit: usize) -> Vec<usize> {
         .into_iter()
         .map(|hit| hit.doc_index)
         .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Term {
+    Cjk(u32),
+    Latin(String),
+}
+
+type SegmentPostings = Vec<(SegmentId, u16)>;
+
+const MAX_CACHE_RECORDS: usize = 100_000;
+const MAX_CACHE_SEGMENTS: usize = 1_000_000;
+
+#[derive(Debug, Clone, Default)]
+struct PostingList {
+    doc_freq: usize,
+    records: BTreeMap<Arc<str>, SegmentPostings>,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedRecord {
+    lengths: BTreeMap<SegmentId, u32>,
+    total_chars: u64,
+    terms: Vec<Term>,
+}
+
+/// Ranked hit in an incremental workspace search.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorkspaceSearchHit {
+    /// Owning record's stable identity.
+    pub record_id: String,
+    /// Matching segment within the record.
+    pub segment_id: SegmentId,
+    /// Relevance score, greater than zero.
+    pub score: f64,
+}
+
+/// Incremental Chinese bigram and Latin stem index over live recording segments.
+///
+/// Postings are grouped by record and removed immediately with the record.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceSearchIndex {
+    records: BTreeMap<Arc<str>, IndexedRecord>,
+    postings: BTreeMap<Term, PostingList>,
+    doc_count: usize,
+    total_chars: u64,
+}
+
+impl WorkspaceSearchIndex {
+    /// Maximum size of a supported encoded snapshot, including its header and checksum.
+    pub const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+    /// Replaces all indexed segments for a record. An empty slice removes the record.
+    pub fn upsert_record(&mut self, record_id: &str, segments: &[(SegmentId, &str)]) {
+        self.remove_record(record_id);
+        if segments.is_empty() {
+            return;
+        }
+        let mut lengths = BTreeMap::new();
+        let mut postings: BTreeMap<Term, SegmentPostings> = BTreeMap::new();
+        let sorted: BTreeMap<_, _> = segments.iter().copied().collect();
+        for (id, text) in sorted {
+            let (length, cjk, latin) = document_terms(text);
+            lengths.insert(id, length);
+            for (term, frequency) in cjk
+                .into_iter()
+                .map(|(key, tf)| (Term::Cjk(key), tf))
+                .chain(latin.into_iter().map(|(word, tf)| (Term::Latin(word), tf)))
+            {
+                postings.entry(term).or_default().push((id, frequency));
+            }
+        }
+        self.insert_record(record_id.into(), lengths, postings);
+    }
+
+    fn insert_record(
+        &mut self,
+        id: Arc<str>,
+        lengths: BTreeMap<SegmentId, u32>,
+        postings: BTreeMap<Term, SegmentPostings>,
+    ) {
+        let total_chars = lengths.values().map(|&length| u64::from(length)).sum();
+        self.doc_count += lengths.len();
+        self.total_chars += total_chars;
+        let mut terms = Vec::with_capacity(postings.len());
+        for (term, record_postings) in postings {
+            let list = self.postings.entry(term.clone()).or_default();
+            list.doc_freq += record_postings.len();
+            list.records.insert(Arc::clone(&id), record_postings);
+            terms.push(term);
+        }
+        self.records.insert(
+            id,
+            IndexedRecord {
+                lengths,
+                total_chars,
+                terms,
+            },
+        );
+    }
+
+    /// Removes all postings and corpus statistics for the given record, if present.
+    pub fn remove_record(&mut self, record_id: &str) {
+        let Some(record) = self.records.remove(record_id) else {
+            return;
+        };
+        self.doc_count -= record.lengths.len();
+        self.total_chars -= record.total_chars;
+        for term in record.terms {
+            if let std::collections::btree_map::Entry::Occupied(mut entry) =
+                self.postings.entry(term)
+            {
+                let list = entry.get_mut();
+                if let Some(removed) = list.records.remove(record_id) {
+                    list.doc_freq -= removed.len();
+                }
+                if list.doc_freq == 0 {
+                    entry.remove();
+                }
+            }
+        }
+    }
+
+    /// Searches the whole workspace or one record with corpus-local BM25 statistics.
+    ///
+    /// Results are ordered by descending score and ascending record and segment ID.
+    #[must_use]
+    pub fn search_scoped(
+        &self,
+        scope_record_id: Option<&str>,
+        query: &str,
+        limit: usize,
+        mode: ScoringMode,
+    ) -> Vec<WorkspaceSearchHit> {
+        let (doc_count, total_chars) = if let Some(id) = scope_record_id {
+            let Some(record) = self.records.get(id) else {
+                return Vec::new();
+            };
+            (record.lengths.len(), record.total_chars)
+        } else {
+            (self.doc_count, self.total_chars)
+        };
+        if doc_count == 0 || limit == 0 {
+            return Vec::new();
+        }
+
+        let (cjk, latin) = extract_query_terms(query);
+        let n = doc_count as f64;
+        let avgdl = (total_chars as f64 / n).max(1.0);
+        let mut scores = BTreeMap::<(&str, SegmentId), f64>::new();
+        for term in cjk
+            .into_iter()
+            .map(Term::Cjk)
+            .chain(latin.into_iter().map(Term::Latin))
+        {
+            let Some(list) = self.postings.get(&term) else {
+                continue;
+            };
+            let mut accumulate = |id, record: &IndexedRecord, postings: &SegmentPostings, idf| {
+                for &(segment, tf) in postings {
+                    let score = term_score(mode, idf, tf, record.lengths[&segment], avgdl);
+                    *scores.entry((id, segment)).or_default() += score;
+                }
+            };
+            if let Some(id) = scope_record_id {
+                if let Some(postings) = list.records.get(id) {
+                    accumulate(
+                        id,
+                        &self.records[id],
+                        postings,
+                        (1.0 + n / postings.len() as f64).ln(),
+                    );
+                }
+            } else {
+                let idf = (1.0 + n / list.doc_freq as f64).ln();
+                for (id, postings) in &list.records {
+                    accumulate(id.as_ref(), &self.records[id], postings, idf);
+                }
+            }
+        }
+
+        let mut hits: Vec<_> = scores
+            .into_iter()
+            .filter(|(_, score)| *score > 0.0)
+            .collect();
+        hits.sort_unstable_by(|(a_key, a_score), (b_key, b_score)| {
+            b_score
+                .partial_cmp(a_score)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a_key.cmp(b_key))
+        });
+        hits.truncate(limit);
+        hits.into_iter()
+            .map(|((id, segment_id), score)| WorkspaceSearchHit {
+                record_id: id.to_owned(),
+                segment_id,
+                score,
+            })
+            .collect()
+    }
+
+    /// Encodes a deterministic cache bound to the given workspace revision and corpus digest.
+    #[must_use]
+    pub fn to_bytes(&self, workspace_revision: u64, content_digest: &[u8; 32]) -> Vec<u8> {
+        let mut bytes = cache_header(workspace_revision, content_digest);
+        put_u32(&mut bytes, self.records.len() as u32);
+        for (id, record) in &self.records {
+            put_string(&mut bytes, id);
+            put_u32(&mut bytes, record.lengths.len() as u32);
+            for (segment, length) in &record.lengths {
+                put_u32(&mut bytes, segment.ordinal());
+                put_u32(&mut bytes, *length);
+            }
+            put_u32(&mut bytes, record.terms.len() as u32);
+            for term in &record.terms {
+                match term {
+                    Term::Cjk(key) => {
+                        bytes.push(0);
+                        put_u32(&mut bytes, *key);
+                    }
+                    Term::Latin(word) => {
+                        bytes.push(1);
+                        put_string(&mut bytes, word);
+                    }
+                }
+                let postings = &self.postings[term].records[id];
+                put_u32(&mut bytes, postings.len() as u32);
+                for (segment, tf) in postings {
+                    put_u32(&mut bytes, segment.ordinal());
+                    bytes.extend_from_slice(&tf.to_le_bytes());
+                }
+            }
+        }
+        let checksum = sha256(&bytes);
+        bytes.extend_from_slice(&checksum);
+        bytes
+    }
+
+    /// Decodes the cache if its format, checksum, corpus digest and revision are valid.
+    ///
+    /// Returns an error for malformed, oversized, truncated or mismatched caches.
+    pub fn from_bytes(
+        bytes: &[u8],
+        expected_revision: u64,
+        expected_digest: &[u8; 32],
+    ) -> Result<Self, String> {
+        let header = cache_header(expected_revision, expected_digest);
+        if bytes.len() > Self::MAX_CACHE_BYTES || !bytes.starts_with(&header) {
+            return Err("search index cache header mismatch".into());
+        }
+        let Some((data, checksum)) = bytes.split_last_chunk::<32>() else {
+            return Err("truncated search index cache".into());
+        };
+        if sha256(data) != *checksum {
+            return Err("search index cache checksum mismatch".into());
+        }
+        data.get(header.len()..)
+            .and_then(decode_records)
+            .ok_or_else(|| "invalid search index cache payload".into())
+    }
+}
+
+fn cache_header(revision: u64, digest: &[u8; 32]) -> Vec<u8> {
+    let mut header = b"KOEIDX01".to_vec();
+    put_u32(&mut header, 1);
+    header.extend_from_slice(&revision.to_le_bytes());
+    header.extend_from_slice(digest);
+    header
+}
+
+fn put_u32(bytes: &mut Vec<u8>, value: u32) {
+    bytes.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_string(bytes: &mut Vec<u8>, value: &str) {
+    put_u32(bytes, value.len() as u32);
+    bytes.extend_from_slice(value.as_bytes());
+}
+
+struct CacheReader<'a>(&'a [u8]);
+
+impl<'a> CacheReader<'a> {
+    fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (value, rest) = self.0.split_first_chunk::<N>()?;
+        self.0 = rest;
+        Some(*value)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take()?))
+    }
+
+    fn count(&mut self, min_entry_size: usize) -> Option<usize> {
+        let value = self.u32()? as usize;
+        (value <= self.0.len() / min_entry_size).then_some(value)
+    }
+
+    fn string(&mut self) -> Option<&'a str> {
+        let size = self.u32()? as usize;
+        let (value, rest) = self.0.split_at_checked(size)?;
+        self.0 = rest;
+        std::str::from_utf8(value).ok()
+    }
+
+    fn term(&mut self) -> Option<Term> {
+        match self.take::<1>()?[0] {
+            0 => {
+                let key = self.u32()?;
+                let valid = |value| char::from_u32(value).is_some_and(is_cjk_ideograph);
+                (valid(key >> 16) && valid(key & 0xffff) && !is_stop_pair_key(key))
+                    .then_some(Term::Cjk(key))
+            }
+            1 => {
+                let word = self.string()?;
+                (word.len() >= 2
+                    && word
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+                .then(|| Term::Latin(word.into()))
+            }
+            _ => None,
+        }
+    }
+
+    fn segments(&mut self, remaining: usize) -> Option<BTreeMap<SegmentId, u32>> {
+        let count = self.count(8)?;
+        if count == 0 || count > remaining {
+            return None;
+        }
+        let mut lengths = BTreeMap::new();
+        for _ in 0..count {
+            let id = SegmentId::new(self.u32()?)?;
+            if lengths
+                .last_key_value()
+                .is_some_and(|(last, _)| *last >= id)
+            {
+                return None;
+            }
+            lengths.insert(id, self.u32()?);
+        }
+        Some(lengths)
+    }
+
+    fn postings(&mut self, lengths: &BTreeMap<SegmentId, u32>) -> Option<SegmentPostings> {
+        let count = self.count(6)?;
+        if count == 0 || count > lengths.len() {
+            return None;
+        }
+        let mut postings = Vec::new();
+        for _ in 0..count {
+            let id = SegmentId::new(self.u32()?)?;
+            let tf = u16::from_le_bytes(self.take()?);
+            if postings.last().is_some_and(|(last, _)| *last >= id)
+                || tf == 0
+                || u32::from(tf) > *lengths.get(&id)?
+            {
+                return None;
+            }
+            postings.push((id, tf));
+        }
+        Some(postings)
+    }
+}
+
+fn decode_records(bytes: &[u8]) -> Option<WorkspaceSearchIndex> {
+    let mut reader = CacheReader(bytes);
+    let mut index = WorkspaceSearchIndex::default();
+    let count = reader.count(20)?;
+    if count > MAX_CACHE_RECORDS {
+        return None;
+    }
+    let mut last_id = None;
+    for _ in 0..count {
+        let id = reader.string()?;
+        if last_id.is_some_and(|last| last >= id) {
+            return None;
+        }
+        last_id = Some(id);
+        let lengths = reader.segments(MAX_CACHE_SEGMENTS - index.doc_count)?;
+        let mut postings = BTreeMap::new();
+        for _ in 0..reader.count(15)? {
+            let term = reader.term()?;
+            if postings
+                .last_key_value()
+                .is_some_and(|(last, _)| *last >= term)
+            {
+                return None;
+            }
+            postings.insert(term, reader.postings(&lengths)?);
+        }
+        index.insert_record(id.into(), lengths, postings);
+    }
+    reader.0.is_empty().then_some(index)
 }

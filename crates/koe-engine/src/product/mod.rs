@@ -22,7 +22,11 @@ pub use capture::CaptureLaneRecord;
 pub use record::{PersistedProductRecord, RestoredProductRecord, TranscriptFinal};
 mod capture_timeline;
 pub use capture_timeline::{CaptureSpan, place_capture_span};
-mod state;
+// Restored records enter the same versioned catalog as newly created records.
+mod state {
+    use super::WorkspaceMap as BTreeMap;
+    include!("state.rs");
+}
 pub use state::PersistedWorkspaceState;
 mod transcript_edit;
 pub use transcript_edit::{
@@ -43,6 +47,8 @@ pub use markdown_export::{MarkdownExportOptions, format_day_markdown, format_rec
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::context::{AskSession, ContextSearchIndex, ScoringMode};
 use crate::domain::{RecordingAggregate, SegmentId};
@@ -416,6 +422,86 @@ pub struct WorkspaceState {
     pub last_ask_operation: Option<u64>,
 }
 
+#[derive(Debug, Clone)]
+struct WorkspaceMap<K, V> {
+    values: BTreeMap<K, V>,
+    versions: BTreeMap<K, u64>,
+}
+
+impl<K, V> WorkspaceMap<K, V> {
+    const fn new() -> Self {
+        Self {
+            values: BTreeMap::new(),
+            versions: BTreeMap::new(),
+        }
+    }
+}
+
+impl<K, V> Deref for WorkspaceMap<K, V> {
+    type Target = BTreeMap<K, V>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl<K: Ord, V: PartialEq> PartialEq for WorkspaceMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
+impl<K: Ord, V: Eq> Eq for WorkspaceMap<K, V> {}
+
+impl DerefMut for WorkspaceMap<String, SourcedItem> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.values
+    }
+}
+
+impl<'a> IntoIterator for &'a WorkspaceMap<RecordId, ProductRecord> {
+    type Item = (&'a RecordId, &'a ProductRecord);
+    type IntoIter = std::collections::btree_map::Iter<'a, RecordId, ProductRecord>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.values.iter()
+    }
+}
+
+impl WorkspaceMap<RecordId, ProductRecord> {
+    fn insert(&mut self, id: RecordId, record: ProductRecord) -> Option<ProductRecord> {
+        self.versions.insert(id.clone(), next_record_version());
+        self.values.insert(id, record)
+    }
+
+    fn get_mut(&mut self, id: &str) -> Option<&mut ProductRecord> {
+        let version = self.versions.get_mut(id)?;
+        let record = self.values.get_mut(id)?;
+        *version = next_record_version();
+        Some(record)
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut ProductRecord> {
+        self.values.iter_mut().map(|(id, record)| {
+            if let Some(version) = self.versions.get_mut(id) {
+                *version = next_record_version();
+            }
+            record
+        })
+    }
+
+    fn remove(&mut self, id: &str) -> Option<ProductRecord> {
+        self.versions.remove(id);
+        self.values.remove(id)
+    }
+}
+
+fn next_record_version() -> u64 {
+    // Transactions can replace the workspace with a restored or independently edited clone.
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Single owner of recording content, sourced review items, and conversation state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductWorkspace {
@@ -425,8 +511,8 @@ pub struct ProductWorkspace {
     purged_bean_file_ids: BTreeSet<u32>,
     revision: u64,
     next_operation: u64,
-    records: BTreeMap<RecordId, ProductRecord>,
-    items: BTreeMap<String, SourcedItem>,
+    records: WorkspaceMap<RecordId, ProductRecord>,
+    items: WorkspaceMap<String, SourcedItem>,
     ask_session: AskSession,
     ask_scope: SearchScope,
     pending_ask: Option<AskRequest>,
@@ -450,8 +536,8 @@ impl ProductWorkspace {
             purged_bean_file_ids: BTreeSet::new(),
             revision: 0,
             next_operation: 1,
-            records: BTreeMap::new(),
-            items: BTreeMap::new(),
+            records: WorkspaceMap::new(),
+            items: WorkspaceMap::new(),
             ask_session: AskSession::new("product-ask", 0),
             ask_scope: SearchScope::All,
             pending_ask: None,
@@ -483,6 +569,16 @@ impl ProductWorkspace {
     #[must_use]
     pub fn records(&self) -> &BTreeMap<RecordId, ProductRecord> {
         &self.records
+    }
+
+    /// Returns the process-local mutation version of an existing recording.
+    ///
+    /// Clones share their current versions until a recording is accessed mutably.
+    /// Inserting or restoring a recording assigns a fresh version. Purged and
+    /// unknown recordings return `None`. Versions are never persisted.
+    #[must_use]
+    pub fn record_version(&self, id: &str) -> Option<u64> {
+        self.records.versions.get(id).copied()
     }
 
     /// One immutable recording.
@@ -694,7 +790,8 @@ impl ProductWorkspace {
             .collect()
     }
 
-    fn validate_scope(&self, scope: &SearchScope) -> Result<(), ProductError> {
+    /// Checks that a record-scoped search addresses an existing live recording.
+    pub fn validate_scope(&self, scope: &SearchScope) -> Result<(), ProductError> {
         if let SearchScope::Record(id) = scope {
             let record = self.records.get(id).ok_or(ProductError::UnknownRecord)?;
             record.ensure_live()?;

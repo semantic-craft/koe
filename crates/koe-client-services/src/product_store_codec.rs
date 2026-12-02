@@ -402,7 +402,7 @@ struct EvidenceDto {
 }
 
 #[derive(Serialize)]
-struct PersistedWorkspaceRef<'a> {
+struct WorkspaceHeadRef<'a> {
     provider: Option<ProviderRef<'a>>,
     ble_auto_connect: bool,
     migrations: MigrationsSeq<'a>,
@@ -410,7 +410,10 @@ struct PersistedWorkspaceRef<'a> {
     version: u32,
     revision: u64,
     next_operation: u64,
-    records: RecordsSeq<'a>,
+}
+
+#[derive(Serialize)]
+struct WorkspaceTailRef<'a> {
     items: ItemsSeq<'a>,
     ask: AskRef<'a>,
 }
@@ -534,17 +537,6 @@ struct ImportedSummaryRef<'a> {
     record_id: &'a str,
     slot: &'a str,
     text: &'a str,
-}
-
-struct RecordsSeq<'a>(&'a BTreeMap<RecordId, ProductRecord>);
-impl Serialize for RecordsSeq<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for record in self.0.values() {
-            seq.serialize_element(&RecordRef::from_record(record))?;
-        }
-        seq.end()
-    }
 }
 
 #[derive(Serialize)]
@@ -1023,9 +1015,13 @@ struct EvidenceRef<'a> {
     start_ms: u64,
 }
 
-pub(super) fn encode(workspace: &ProductWorkspace) -> Result<String, StoreError> {
-    let ask_session = workspace.ask_session();
-    let dto = PersistedWorkspaceRef {
+pub(super) type RecordJsonCache = BTreeMap<RecordId, (u64, Box<[u8]>)>;
+
+pub(super) fn encode(
+    workspace: &ProductWorkspace,
+    cache: &RecordJsonCache,
+) -> Result<(Vec<u8>, RecordJsonCache), StoreError> {
+    let mut bytes = serde_json::to_vec(&WorkspaceHeadRef {
         provider: Some(ProviderRef::from_config(workspace.provider_configuration())),
         ble_auto_connect: workspace.ble_auto_connect(),
         migrations: MigrationsSeq(workspace.migrations()),
@@ -1033,7 +1029,33 @@ pub(super) fn encode(workspace: &ProductWorkspace) -> Result<String, StoreError>
         version: 1,
         revision: workspace.revision(),
         next_operation: workspace.next_operation(),
-        records: RecordsSeq(workspace.records()),
+    })
+    .map_err(|e| invalid(e.to_string()))?;
+    // Splice compact objects so unchanged records keep their exact serialized bytes.
+    bytes.pop();
+    bytes.extend_from_slice(b",\"records\":[");
+
+    let mut updates = RecordJsonCache::new();
+    for (i, (id, record)) in workspace.records().iter().enumerate() {
+        if i != 0 {
+            bytes.push(b',');
+        }
+        let version = workspace
+            .record_version(id)
+            .ok_or_else(|| invalid("录音缺少内存版本"))?;
+        if let Some((_, raw)) = cache.get(id).filter(|(cached, _)| *cached == version) {
+            bytes.extend_from_slice(raw);
+        } else {
+            let raw = serde_json::to_vec(&RecordRef::from_record(record))
+                .map_err(|e| invalid(e.to_string()))?;
+            bytes.extend_from_slice(&raw);
+            updates.insert(id.clone(), (version, raw.into_boxed_slice()));
+        }
+    }
+    bytes.extend_from_slice(b"],");
+
+    let ask_session = workspace.ask_session();
+    let tail = serde_json::to_vec(&WorkspaceTailRef {
         items: ItemsSeq(workspace.items()),
         ask: AskRef {
             id: ask_session.id.as_str(),
@@ -1045,8 +1067,10 @@ pub(super) fn encode(workspace: &ProductWorkspace) -> Result<String, StoreError>
             pending: workspace.pending_ask().map(RequestRef::from_request),
             last_operation: workspace.last_ask_operation(),
         },
-    };
-    serde_json::to_string(&dto).map_err(|e| invalid(e.to_string()))
+    })
+    .map_err(|e| invalid(e.to_string()))?;
+    bytes.extend_from_slice(&tail[1..]);
+    Ok((bytes, updates))
 }
 
 pub(super) fn decode(raw: &str) -> Result<ProductWorkspace, StoreError> {

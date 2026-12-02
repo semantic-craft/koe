@@ -18,4 +18,7 @@ pub use ask::{
 pub use citations::{
     cited_labels, relabel_citations, render_source_lines, SourceLine, SourcePointer,
 };
-pub use index::{rank_texts, ContextSearchIndex, ScoringMode, SearchHit};
+pub use index::{
+    rank_texts, ContextSearchIndex, ScoringMode, SearchHit, WorkspaceSearchHit,
+    WorkspaceSearchIndex,
+};
