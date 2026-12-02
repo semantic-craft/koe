@@ -734,9 +734,8 @@ impl KoeRuntime {
             }
         }
         self.tick_local_asr(elapsed_ms);
-        let offline_progress = self.poll_offline_speech();
-        let mut completed = offline_progress
-            | self.tick_downloaded_speech(elapsed_ms, offline_progress)
+        let mut completed = self.poll_offline_speech()
+            | self.reap_stopped_downloaded_worker()
             | self.drive_downloaded_speech()
             | self.drive_speech_files()
             | self.drive_apple_speech()

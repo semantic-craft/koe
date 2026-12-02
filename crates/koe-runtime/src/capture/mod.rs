@@ -10,6 +10,7 @@ use crate::command::CaptureMode;
 use crate::speech::CaptureOrigin;
 use crate::*;
 use koe_client_providers::ProviderLane;
+use koe_engine::commands::DeviceCommands;
 use koe_engine::frame::DecodedPacket;
 use koe_engine::session::{CaptureEvent, FinalizedRecording};
 use koe_engine::slice_marks::SliceMark;
@@ -285,6 +286,12 @@ pub(crate) struct Captures {
     bean_sealed_events: usize,
 }
 
+impl Captures {
+    pub(crate) fn clear_unsaved_bean_cleanup(&mut self, id: &str) {
+        self.unsaved_cleanup.remove(id);
+    }
+}
+
 const BEAN_HARD_CAP_SLICES: u32 = (all_day::SEGMENT_MS / SliceMark::SLICE_DURATION_MS) as u32;
 
 fn has_recording_asset(root: &Path, id: &str) -> Result<bool, String> {
@@ -443,6 +450,18 @@ impl KoeRuntime {
                             self.captures.targets.push_back((file_id, id));
                         }
                     } else if let Some(id) = id {
+                        // The quiet-drain timer can queue a catalog query without entering the
+                        // catalog load phase. Adopt it for this unresolved recording, not twice on wire.
+                        if self.can_salvage_bean(&id)
+                            && !self.device.session.is_catalog_loading()
+                            && !self.catalog_can_salvage_bean(file_id)
+                            && self
+                                .device
+                                .outbound
+                                .contains(&DeviceCommands::list_files_with_end_time(0))
+                        {
+                            self.device.session.request_full_catalog();
+                        }
                         self.captures.unsaved_cleanup.insert(id, file_id);
                     }
                 }
@@ -467,40 +486,47 @@ impl KoeRuntime {
         self.clean_unsaved_bean_records(now)
     }
 
+    fn can_salvage_bean(&self, id: &str) -> bool {
+        self.device.is_connected()
+            && self
+                .workspace()
+                .record(id)
+                .is_some_and(|r| r.is_live() && r.all_day.is_none())
+    }
+
+    fn catalog_can_salvage_bean(&self, file_id: u32) -> bool {
+        self.device.session.catalog.iter().any(|entry| {
+            entry.file_id == file_id && entry.has_duration() && entry.end_time != Some(0)
+        })
+    }
+
+    pub(crate) fn has_pending_bean_salvage(&self) -> bool {
+        self.captures
+            .unsaved_cleanup
+            .keys()
+            .any(|id| self.can_salvage_bean(id))
+    }
+
     fn clean_unsaved_bean_records(&mut self, now: u64) -> Result<(), String> {
         for (id, file_id) in self.captures.unsaved_cleanup.clone() {
-            let can_salvage = self.device.is_connected()
-                && self
-                    .workspace()
-                    .record(&id)
-                    .is_some_and(|r| r.all_day.is_none());
-            if can_salvage
-                && self.device.session.catalog.iter().any(|entry| {
-                    entry.file_id == file_id && entry.has_duration() && entry.end_time != Some(0)
-                })
-            {
-                // Disk custody will release the existing session, without queuing ASR again.
-                self.captures.unsaved_cleanup.remove(&id);
-                continue;
-            }
-            if (can_salvage && self.device.session.is_catalog_loading())
-                || self.device.session.is_file_in_flight(file_id)
+            if self.device.session.is_file_in_flight(file_id)
                 || self
                     .device
                     .finalized
                     .iter()
                     .any(|recording| recording.entry.id == file_id)
+                || (self.can_salvage_bean(&id)
+                    && (self.device.session.is_catalog_loading()
+                        || self.catalog_can_salvage_bean(file_id)))
             {
+                // Do not use a stale catalog during refresh. Actual disk custody clears the marker.
                 continue;
             }
-            if self
-                .captures
-                .sessions
-                .get(&id)
-                .is_some_and(|session| !session.saved)
-            {
-                self.capture_saved(&id);
-                self.poll_captures();
+            if let Some(session) = self.captures.sessions.get_mut(&id) {
+                if !session.saved {
+                    session.saved = true;
+                    self.poll_captures();
+                }
             }
             if self.captures.sessions.contains_key(&id) {
                 continue;

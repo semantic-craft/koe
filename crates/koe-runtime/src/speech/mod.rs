@@ -255,7 +255,6 @@ pub(in crate::speech) struct ModelPreparation {
 pub(crate) struct SpeechState {
     pub(in crate::speech) worker: Option<OfflineSpeechWorker>,
     pub(in crate::speech) worker_error: Option<String>,
-    downloaded_stall_ms: u64,
     pub(in crate::speech) loaded_model_id: Option<String>,
     pub(in crate::speech) preparation: Option<ModelPreparation>,
     pub(in crate::speech) apple_owner: Option<u64>,
@@ -270,7 +269,6 @@ impl SpeechState {
         Self {
             worker,
             worker_error,
-            downloaded_stall_ms: 0,
             loaded_model_id: None,
             preparation: None,
             apple_owner: None,
@@ -790,7 +788,7 @@ impl KoeRuntime {
         }
         Ok(())
     }
-    pub(crate) fn tick_downloaded_speech(&mut self, elapsed_ms: u64, progressed: bool) -> bool {
+    pub(crate) fn reap_stopped_downloaded_worker(&mut self) -> bool {
         let worker_missing = self.speech.worker.is_none();
         #[cfg(feature = "offline-speech")]
         let worker_missing = worker_missing
@@ -799,37 +797,27 @@ impl KoeRuntime {
                 .worker
                 .as_ref()
                 .is_some_and(|worker| !worker.is_alive());
-        let preparing = self.speech.preparation.is_some();
-        if preparing || progressed || self.active_downloaded_operation_count() == 0 {
-            self.speech.downloaded_stall_ms = 0;
-        } else {
-            self.speech.downloaded_stall_ms =
-                self.speech.downloaded_stall_ms.saturating_add(elapsed_ms);
-        }
-        let error = if worker_missing {
-            "本机识别工作线程已停止，请重新打开 Koe，音频已保留"
-        } else if self.speech.downloaded_stall_ms >= LOCAL_SESSION_TIMEOUT_MS {
-            "本机识别响应超时，请重新打开 Koe，音频已保留"
-        } else {
+        // A live CPU worker only reports completion, not per-window progress.
+        if !worker_missing {
             return false;
-        };
-        if !preparing
+        }
+        let preparing = self.speech.preparation.is_some();
+        if self.speech.worker.is_none()
+            && !preparing
             && !self
                 .captures
                 .sessions
                 .values()
                 .any(|s| s.is_downloaded() && !s.is_terminal())
-            && self.speech.downloaded_stall_ms < LOCAL_SESSION_TIMEOUT_MS
         {
             return false;
         }
 
-        // Drop only requests cancellation; joining stuck native inference would block quit.
+        let error = "本机识别工作线程已停止，请重新打开 Koe，音频已保留";
         let mut changed = self.speech.worker.take().is_some() || preparing;
         self.speech.worker_error = Some(error.into());
         self.speech.loaded_model_id = None;
         self.speech.preparation = None;
-        self.speech.downloaded_stall_ms = 0;
         for model in self
             .speech
             .models

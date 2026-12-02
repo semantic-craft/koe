@@ -648,8 +648,8 @@ fn local_stop_completes_after_persisting_a_previously_blocked_final() {
 
 #[cfg(feature = "offline-speech")]
 #[test]
-fn stalled_downloaded_worker_releases_inflight_and_waiting_drainers() {
-    let (_root, mut runtime) = SpeechTestRoot::open("downloaded-worker-timeout");
+fn exited_downloaded_worker_releases_inflight_and_waiting_drainers() {
+    let (_root, mut runtime) = SpeechTestRoot::open("downloaded-worker-exit");
     fill_downloaded_windows(&mut runtime);
     runtime
         .feed_speech(RECORD, &[1, 0], Some(CaptureOrigin::Microphone))
@@ -674,21 +674,22 @@ fn stalled_downloaded_worker_releases_inflight_and_waiting_drainers() {
         .unwrap();
     runtime.capture_saved(waiting);
     runtime.finish_speech(waiting);
-    // Consume the real worker's no-model terminal events without delivering callbacks: the runtime
-    // still owns four jobs, like a worker which has stopped making progress.
+    // Keep four runtime operations outstanding while shutting down the actual worker thread.
     let mut discarded = 0;
     wait_for(|| {
         discarded += runtime.drain_offline_worker_slots_for_test();
         discarded == 4
     });
     runtime.request_quit();
-    runtime.poll_timers(14_999, NOW + 14);
     assert!(runtime.quit_blocker_codes().contains(&"pending_captures"));
-    runtime.poll_timers(1, NOW + 15);
+    let worker = runtime.speech.worker.as_ref().unwrap();
+    worker.request_stop();
+    wait_for(|| !worker.is_alive());
+    runtime.poll_timers(0, NOW);
     assert_eq!(runtime.quit_blocker_codes(), Vec::<&str>::new());
     for id in [RECORD, waiting] {
         assert!(matches!(&runtime.workspace().record(id).unwrap().analysis,
-            AnalysisState::Failed { message, .. } if message.contains("超时")));
+            AnalysisState::Failed { message, .. } if message.contains("工作线程已停止")));
     }
 }
 
@@ -784,4 +785,47 @@ fn unsaved_bean_record_survives_while_its_catalog_response_is_pending() {
         runtime.captures.sessions.contains_key(&id),
         "keep the existing speech binding while catalog is pending"
     );
+}
+
+#[cfg(feature = "offline-speech")]
+#[test]
+fn slow_live_downloaded_worker_keeps_its_model_and_finishes_after_twenty_seconds() {
+    let (_root, mut runtime) = SpeechTestRoot::open("downloaded-slow-inference");
+    let ops = fill_downloaded_windows(&mut runtime);
+    runtime.capture_saved(RECORD);
+    runtime.finish_speech(RECORD);
+
+    // Hold the outcomes at the adapter boundary while the real worker thread stays alive.
+    let mut released = 0;
+    wait_for(|| {
+        released += runtime.drain_offline_worker_slots_for_test();
+        released == 4
+    });
+    assert!(runtime
+        .speech
+        .worker
+        .as_ref()
+        .is_some_and(OfflineSpeechWorker::is_alive));
+    runtime.request_quit();
+    runtime.poll_timers(20_000, NOW + 20);
+    assert_eq!(
+        runtime.lifecycle_json()["quitPhase"],
+        "draining",
+        "{:?}",
+        runtime.error_str()
+    );
+    assert!(runtime.speech_ready(&SpeechEngine::Downloaded("sensevoice-small".into())));
+
+    for (index, operation_id) in ops.into_iter().enumerate() {
+        runtime.accept_offline_speech_event(OfflineSpeechEvent::Transcribed {
+            operation_id,
+            text: format!("slow result {index}"),
+            segments: Vec::new(),
+        });
+    }
+    assert_eq!(runtime.lifecycle_json()["quitPhase"], "ready");
+    let record = runtime.workspace().record(RECORD).unwrap();
+    assert_eq!(record.aggregate.spine.len(), 4);
+    assert_eq!(record.aggregate.spine.segments()[3].text, "slow result 3");
+    assert!(matches!(record.analysis, AnalysisState::Idle));
 }

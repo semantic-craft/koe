@@ -39,6 +39,7 @@ impl KoeRuntime {
         json!({"recordId":id,"text":text.chars().rev().take(120).collect::<Vec<_>>().into_iter().rev().collect::<String>(),"status":status})
     }
     pub(crate) fn capture_saved(&mut self, id: &str) -> bool {
+        self.captures.clear_unsaved_bean_cleanup(id);
         if let Some(s) = self.captures.sessions.get_mut(id) {
             s.saved = true;
             true
