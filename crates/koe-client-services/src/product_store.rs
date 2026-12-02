@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 
 use koe_client_base::atomic_fs::{read_checked_string, write_atomic, WorkspaceLockGuard};
 use koe_engine::context::{ScoringMode, WorkspaceSearchIndex};
-use koe_engine::product::{Evidence, ProductError, ProductWorkspace, SearchScope, SourceRef};
+use koe_engine::product::{
+    AskRequest, Evidence, ProductError, ProductWorkspace, SearchScope, SourceRef,
+};
 
 use crate::search_index_cache;
 
@@ -144,16 +146,45 @@ impl ProductStore {
             .collect()
     }
 
+    /// Starts a durable Ask using the incremental index. Local retrieval is completed
+    /// in the same transaction and returns no provider request.
+    pub fn begin_ask(
+        &mut self,
+        scope: SearchScope,
+        question: &str,
+        now: u64,
+        local: bool,
+    ) -> Result<Option<AskRequest>, StoreError> {
+        self.transact_with_index(|workspace, index| {
+            let request = workspace.begin_ask_with_index(scope, question, now, index)?;
+            if local {
+                if let Some(request) = request {
+                    workspace.complete_retrieval(request.operation)?;
+                }
+                Ok(None)
+            } else {
+                Ok(request)
+            }
+        })
+    }
+
     /// Validates a candidate, commits it atomically, then exposes the new state and result.
     pub fn transact<T>(
         &mut self,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, StoreError> {
+        self.transact_with_index(|workspace, _| change(workspace))
+    }
+
+    fn transact_with_index<T>(
+        &mut self,
+        change: impl FnOnce(&mut ProductWorkspace, &WorkspaceSearchIndex) -> Result<T, ProductError>,
+    ) -> Result<T, StoreError> {
         if self.uncertain {
             return Err(StoreError::Unavailable);
         }
         let mut candidate = self.workspace.clone();
-        let output = change(&mut candidate)?;
+        let output = change(&mut candidate, &self.search_index)?;
         if candidate.revision() != self.workspace.revision() || candidate != self.workspace {
             self.commit(candidate)?;
         }

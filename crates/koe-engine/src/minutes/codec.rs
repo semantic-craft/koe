@@ -9,6 +9,29 @@ use crate::domain::{
     MinuteTermAdoption, MinuteTopic, SegmentId, UtteranceSpine,
 };
 
+// Keep the actual source substring when the model only changed ASCII capitalization.
+fn heard_in_sources<'a>(
+    heard: &str,
+    citations: &[SegmentId],
+    spine: &'a UtteranceSpine,
+) -> Option<&'a str> {
+    let mut texts = citations
+        .iter()
+        .filter_map(|&id| spine.get(id))
+        .map(|seg| seg.text.as_str());
+    if let Some(exact) = texts
+        .clone()
+        .find_map(|text| text.find(heard).map(|i| &text[i..i + heard.len()]))
+    {
+        return Some(exact);
+    }
+    let folded = heard.to_ascii_lowercase();
+    texts.find_map(|text| {
+        let i = text.to_ascii_lowercase().find(&folded)?;
+        text.get(i..i + heard.len())
+    })
+}
+
 /// Parses persisted [`MeetingMinutes`] JSON against `spine`, enforcing full lexical grounding
 /// when `require_lexical_grounding` is `true` and citation totality when `false`.
 pub fn parse_persisted_meeting_minutes_json(
@@ -116,12 +139,6 @@ fn parse_meeting_minutes_json_inner(
                 });
             };
             let trimmed = s.trim();
-            if !trimmed.starts_with('S') {
-                return Err(MinutesValidationError::InvalidCitation {
-                    claim: claim_label.to_string(),
-                    invalid_id: None,
-                });
-            }
             let Some(seg_id) = SegmentId::parse_citation(trimmed) else {
                 return Err(MinutesValidationError::InvalidCitation {
                     claim: claim_label.to_string(),
@@ -159,24 +176,15 @@ fn parse_meeting_minutes_json_inner(
         })
     };
 
-    let parse_point_list =
-        |key: &str, required: bool| -> Result<Vec<MinutePoint>, MinutesValidationError> {
-            let Some(v) = map.get(key) else {
-                if required {
-                    return Err(MinutesValidationError::InvalidJson(format!(
-                        "missing required array '{key}'"
-                    )));
-                }
-                return Ok(Vec::new());
-            };
-            if matches!(v, JsonValue::Null) && !required {
-                return Ok(Vec::new());
-            }
-            let arr = v.as_array().ok_or_else(|| {
-                MinutesValidationError::InvalidJson(format!("field '{key}' must be an array"))
-            })?;
-            arr.iter().map(parse_point).collect()
-        };
+    let parse_point_list = |key: &str| -> Result<Vec<MinutePoint>, MinutesValidationError> {
+        match map.get(key) {
+            None | Some(JsonValue::Null) => Ok(Vec::new()),
+            Some(JsonValue::Array(items)) => items.iter().map(parse_point).collect(),
+            _ => Err(MinutesValidationError::InvalidJson(format!(
+                "field '{key}' must be an array"
+            ))),
+        }
+    };
 
     let parse_fishbone = |val: &JsonValue| -> Result<MinuteFishbone, MinutesValidationError> {
         let obj = val.as_object().ok_or_else(|| {
@@ -246,11 +254,21 @@ fn parse_meeting_minutes_json_inner(
         let t_fishbone = match t_obj.get("fishbone") {
             None | Some(JsonValue::Null) => None,
             Some(fb_val) => {
-                let fb = parse_fishbone(fb_val)?;
-                top_fishbones.push(fb.clone());
-                Some(fb)
+                let branches = fb_val.as_object().and_then(|obj| obj.get("branches"));
+                if matches!(branches, Some(JsonValue::Null))
+                    || branches
+                        .and_then(JsonValue::as_array)
+                        .is_some_and(<[_]>::is_empty)
+                {
+                    None
+                } else {
+                    let fb = parse_fishbone(fb_val)?;
+                    top_fishbones.push(fb.clone());
+                    Some(fb)
+                }
             }
         };
+
         topics.push(MinuteTopic {
             title: t_title,
             summary: t_summary,
@@ -273,9 +291,9 @@ fn parse_meeting_minutes_json_inner(
         }
     }
 
-    let decisions = parse_point_list("decisions", true)?;
-    let actions = parse_point_list("actions", true)?;
-    let questions = parse_point_list("questions", true)?;
+    let decisions = parse_point_list("decisions")?;
+    let actions = parse_point_list("actions")?;
+    let questions = parse_point_list("questions")?;
 
     let mut custom_sections = Vec::new();
     if let Some(custom_val) = map.get("custom") {
@@ -373,17 +391,16 @@ fn parse_meeting_minutes_json_inner(
                                     "empty or oversized term.heard item".to_string(),
                                 ));
                             }
-                            if require_lexical_grounding {
-                                let grounded = citations.iter().any(|&cid| {
-                                    spine.get(cid).is_some_and(|seg| seg.text.contains(ht))
-                                });
-                                if !grounded {
-                                    return Err(MinutesValidationError::UngroundedHeardVariant {
-                                        term: name,
+                            let ht = if require_lexical_grounding {
+                                heard_in_sources(ht, &citations, spine).ok_or_else(|| {
+                                    MinutesValidationError::UngroundedHeardVariant {
+                                        term: name.clone(),
                                         heard: ht.to_string(),
-                                    });
-                                }
-                            }
+                                    }
+                                })?
+                            } else {
+                                ht
+                            };
                             if seen_h.insert(ht.to_string()) {
                                 heard.push(ht.to_string());
                             }

@@ -1,7 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::domain::SegmentId;
 
 use super::citations::{cited_labels, render_source_lines, SourceLine};
-use super::index::rank_texts;
+use super::index::{ContextSearchIndex, ScoringMode};
 
 /// System prompt for Koe personal-context Q&A (`#141`).
 pub const ASK_SYSTEM_PROMPT: &str =
@@ -233,6 +235,23 @@ impl AskSession {
         corpus_candidates: &[SourceLine],
         scope: AskScope,
     ) -> AskStepOutcome {
+        self.submit_question_with_retrieval(
+            question,
+            via_voice,
+            now_epoch_sec,
+            scope,
+            |question, previous| Self::retrieve_from_corpus(corpus_candidates, question, previous),
+        )
+    }
+
+    pub(crate) fn submit_question_with_retrieval(
+        &mut self,
+        question: &str,
+        via_voice: bool,
+        now_epoch_sec: u64,
+        scope: AskScope,
+        retrieve: impl FnOnce(&str, Option<&str>) -> Vec<SourceLine>,
+    ) -> AskStepOutcome {
         let trimmed = question.trim();
         if trimmed.is_empty() || self.in_flight {
             return AskStepOutcome::Ignored;
@@ -258,7 +277,7 @@ impl AskSession {
             return AskStepOutcome::NoticeReplyEmitted;
         }
 
-        self.plan_answer_for_last_question(now_epoch_sec, corpus_candidates, scope)
+        self.plan_answer_for_last_question(now_epoch_sec, scope, retrieve)
     }
 
     /// Appends a completed local Koe notice message without dispatching an LLM call.
@@ -299,39 +318,145 @@ impl AskSession {
             return AskStepOutcome::Ignored;
         }
         self.messages.pop();
-        self.plan_answer_for_last_question(now_epoch_sec, corpus_candidates, scope)
+        self.plan_answer_for_last_question(now_epoch_sec, scope, |question, previous| {
+            Self::retrieve_from_corpus(corpus_candidates, question, previous)
+        })
+    }
+
+    fn retrieve_from_corpus(
+        corpus: &[SourceLine],
+        question: &str,
+        previous: Option<&str>,
+    ) -> Vec<SourceLine> {
+        let texts: Vec<_> = corpus
+            .iter()
+            .map(|line| format!("{} {}", line.title, line.text))
+            .collect();
+        let index =
+            ContextSearchIndex::build(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+        let by_source: BTreeMap<_, _> = corpus
+            .iter()
+            .map(|line| {
+                (
+                    (line.source.recording_key.as_str(), line.source.segment_id),
+                    line,
+                )
+            })
+            .collect();
+        Self::pack_ranked_sources(
+            question,
+            previous,
+            |query| {
+                index
+                    .search(query, ASK_TOP_K_LIMIT, ScoringMode::default())
+                    .into_iter()
+                    .map(|hit| {
+                        let source = &corpus[hit.doc_index].source;
+                        (source.recording_key.clone(), source.segment_id)
+                    })
+                    .collect()
+            },
+            |record, id| by_source.get(&(record, id)).map(|&line| line.clone()),
+        )
+    }
+
+    pub(crate) fn pack_ranked_sources(
+        question: &str,
+        previous: Option<&str>,
+        mut rank: impl FnMut(&str) -> Vec<(String, SegmentId)>,
+        mut resolve: impl FnMut(&str, SegmentId) -> Option<SourceLine>,
+    ) -> Vec<SourceLine> {
+        let mut direct = rank(question).into_iter();
+        // Keep the best direct hit even when previous questions add many competing matches.
+        let best_direct = direct.next();
+        let expanded = previous.map(|history| rank(&format!("{question} {history}")));
+        let hits = best_direct
+            .into_iter()
+            .chain(expanded.into_iter().flatten())
+            .chain(direct);
+
+        let mut selected = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut remaining = ASK_MAX_CORPUS_CHARS;
+        'hits: for (record, hit) in hits {
+            let ordinal = hit.ordinal();
+            let adjacent = [ordinal.checked_add(1), ordinal.checked_sub(1)];
+            let segments = std::iter::once(hit)
+                .chain(adjacent.into_iter().flatten().filter_map(SegmentId::new));
+            for id in segments {
+                if selected.len() == ASK_TOP_K_LIMIT {
+                    break 'hits;
+                }
+                let key = (record.clone(), id);
+                if seen.contains(&key) {
+                    continue;
+                }
+                let Some(mut line) = resolve(&record, id) else {
+                    if id == hit {
+                        break;
+                    }
+                    continue;
+                };
+                // Budget against the longest possible label and include the interline separator.
+                line.label = format!("S{ASK_TOP_K_LIMIT}");
+                let size = render_source_lines(std::slice::from_ref(&line))
+                    .chars()
+                    .count()
+                    + 1;
+                if size <= remaining {
+                    remaining -= size;
+                    seen.insert(key);
+                    selected.push(line);
+                } else if id == hit {
+                    // An omitted hit cannot give an unrelated neighbor its relevance.
+                    break;
+                }
+            }
+        }
+        selected.sort_by(|a, b| {
+            (
+                &a.source.recording_key,
+                a.source.start_ms,
+                a.source.segment_id,
+            )
+                .cmp(&(
+                    &b.source.recording_key,
+                    b.source.start_ms,
+                    b.source.segment_id,
+                ))
+        });
+        for (index, line) in selected.iter_mut().enumerate() {
+            line.label = format!("S{}", index + 1);
+        }
+        selected
     }
 
     fn plan_answer_for_last_question(
         &mut self,
         now_epoch_sec: u64,
-        corpus_candidates: &[SourceLine],
         scope: AskScope,
+        retrieve: impl FnOnce(&str, Option<&str>) -> Vec<SourceLine>,
     ) -> AskStepOutcome {
         let Some(last_user) = self.messages.last() else {
             return AskStepOutcome::Ignored;
         };
         let question = last_user.text.clone();
-        let previous: String = self
-            .messages
-            .iter()
-            .rev()
-            .skip(1)
-            .filter(|m| m.role == AskRole::User)
-            .take(2)
-            .map(|m| m.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        let texts: Vec<&str> = corpus_candidates.iter().map(|l| l.text.as_str()).collect();
-        let mut hits = rank_texts(&question, &texts, ASK_TOP_K_LIMIT);
-        if hits.is_empty() && !previous.is_empty() && is_followup_question(&question) {
-            let expanded = format!("{question} {previous}");
-            hits = rank_texts(&expanded, &texts, ASK_TOP_K_LIMIT);
-        }
+        let previous = is_followup_question(&question).then(|| {
+            self.messages
+                .iter()
+                .rev()
+                .skip(1)
+                .filter(|m| m.role == AskRole::User)
+                .take(2)
+                .map(|m| m.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        let previous = previous.as_deref().filter(|text| !text.is_empty());
+        let candidate_sources = retrieve(&question, previous);
 
         let gaps = scope.gap_notices();
-        if hits.is_empty() {
+        if candidate_sources.is_empty() {
             let suffix = if gaps.is_empty() {
                 String::new()
             } else {
@@ -344,22 +469,6 @@ impl AskSession {
             );
             return AskStepOutcome::UngroundedShortCircuit;
         }
-
-        hits.sort_unstable();
-        let candidate_sources: Vec<SourceLine> = hits
-            .into_iter()
-            .enumerate()
-            .map(|(idx, hit_idx)| {
-                let line = &corpus_candidates[hit_idx];
-                SourceLine {
-                    label: format!("S{}", idx + 1),
-                    title: line.title.clone(),
-                    text: line.text.clone(),
-                    source: line.source.clone(),
-                    at_epoch_sec: line.at_epoch_sec,
-                }
-            })
-            .collect();
 
         let earlier_len = self.messages.len().saturating_sub(1);
         let skip_count = earlier_len.saturating_sub(6);

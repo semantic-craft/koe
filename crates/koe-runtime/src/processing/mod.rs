@@ -8,7 +8,9 @@ use koe_client_providers::{
     ThinkingMode,
 };
 use koe_client_services::product_store::StoreError;
-use koe_engine::minutes::{build_meeting_minutes_prompt, parse_meeting_minutes_json};
+use koe_engine::minutes::{
+    build_meeting_minutes_system_prompt, parse_meeting_minutes_json, MinutesValidationError,
+};
 use std::time::Duration;
 
 enum CompletionError {
@@ -19,6 +21,22 @@ impl From<StoreError> for CompletionError {
     fn from(error: StoreError) -> Self {
         Self::Save(error)
     }
+}
+
+const MINUTES_INSTRUCTIONS: &str =
+    "只写有来源的结论、行动和记忆。没有信息的栏目留空。若用户消息开头标明录音仍在继续，保留未决事项，不推测后续内容。";
+
+fn invalid_minutes(error: MinutesValidationError) -> CompletionError {
+    let category = match error {
+        MinutesValidationError::InvalidJson(_) => "JSON 格式或字段无效",
+        MinutesValidationError::UnsupportedSchemaVersion(_) => "纪要格式版本不受支持",
+        MinutesValidationError::InvalidCitation { .. } => "原句编号无效",
+        MinutesValidationError::UngroundedHeardVariant { .. } => "术语听写缺少来源",
+        MinutesValidationError::UngroundedWageCalculation { .. } => "工资计算缺少同一句来源",
+        MinutesValidationError::BaselessRatioCalculation { .. } => "比例计算缺少同一句来源",
+        MinutesValidationError::UncitedPercentageNumber { .. } => "百分比缺少来源",
+    };
+    CompletionError::Invalid(format!("模型返回的纪要校验失败（{category}）"))
 }
 
 pub(crate) enum StartError {
@@ -217,6 +235,15 @@ impl KoeRuntime {
         result.map_err(StartError::Other)
     }
 
+    fn minutes_system_prompt(&self) -> String {
+        build_meeting_minutes_system_prompt(
+            "zh",
+            &[],
+            Some(MINUTES_INSTRUCTIONS),
+            &self.workspace().provider_configuration().minutes_vocabulary,
+        )
+    }
+
     pub(crate) fn start_summary(&mut self, id: &str) -> Result<(), String> {
         self.try_start_summary(id).map_err(|e| e.message())
     }
@@ -243,13 +270,6 @@ impl KoeRuntime {
         if self.has_pending_in_lane(ProviderLane::Summary) {
             return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
         }
-        let prompt = build_meeting_minutes_prompt(
-            &sources,
-            "zh",
-            &[],
-            Some("只写有来源的结论、行动和记忆。没有信息的栏目留空，不补全六个栏目。"),
-            &self.workspace().provider_configuration().minutes_vocabulary,
-        );
         let key = self
             .store
             .transact(|w| w.begin_analysis(id, AnalysisStage::Summarizing))?;
@@ -258,8 +278,8 @@ impl KoeRuntime {
             id,
             config,
             ProviderTask::Chat {
-                system: prompt,
-                user: sources,
+                system: self.minutes_system_prompt(),
+                user: format!("带编号原话：\n{sources}"),
             },
             Duration::from_secs(180),
             PendingWork::Summary(key.clone()),
@@ -286,13 +306,6 @@ impl KoeRuntime {
         }
         let sources = record.aggregate.spine.clone();
         let source_text = sources.format_cited_sources().join("\n");
-        let prompt = build_meeting_minutes_prompt(
-            &source_text,
-            "zh",
-            &[],
-            Some("录音仍在继续。只整理本次提供原文中有来源的结论，保留未决事项，不推测后续内容。"),
-            &self.workspace().provider_configuration().minutes_vocabulary,
-        );
         let key = self.store.transact(|w| w.begin_live_summary(id))?;
         if let Some(session) = self.captures.sessions.get_mut(id) {
             session.minutes_schedule.requested(key.input_revision);
@@ -303,8 +316,8 @@ impl KoeRuntime {
             id,
             config,
             ProviderTask::Chat {
-                system: prompt,
-                user: source_text,
+                system: self.minutes_system_prompt(),
+                user: format!("录音仍在继续。\n\n带编号原话：\n{source_text}"),
             },
             Duration::from_secs(180),
             pending.clone(),
@@ -321,18 +334,19 @@ impl KoeRuntime {
         question: &str,
         now: u64,
     ) -> Result<(), String> {
-        if !self.text_provider_configured() || self.env.is_replay_mode() {
-            return self.commit(|w| {
-                if let Some(request) = w.begin_ask(scope, question, now)? {
-                    w.complete_retrieval(request.operation)?;
-                }
-                Ok(())
-            });
-        }
-        if self.has_pending_in_lane(ProviderLane::Ask) {
+        let local = !self.text_provider_configured() || self.env.is_replay_mode();
+        if !local && self.has_pending_in_lane(ProviderLane::Ask) {
             return Err("已有云端问答正在处理，请稍后重试".into());
         }
-        let request = self.commit(|w| w.begin_ask(scope, question, now))?;
+        let request = self
+            .store
+            .begin_ask(scope, question, now, local)
+            .map_err(|error| {
+                if self.store.requires_reopen() {
+                    self.settings.mark_all_reopen_required();
+                }
+                error.to_string()
+            })?;
         let Some(request) = request else {
             return Ok(());
         };
@@ -595,21 +609,16 @@ impl KoeRuntime {
                         ProductError::StaleRequest,
                     )));
                 }
-                let minutes =
-                    parse_meeting_minutes_json(&text, &record.aggregate.spine).map_err(|_| {
-                        CompletionError::Invalid(
-                            "模型返回的纪要没有通过来源校验，原文保持不变".into(),
-                        )
-                    })?;
+                let minutes = parse_meeting_minutes_json(&text, &record.aggregate.spine)
+                    .map_err(invalid_minutes)?;
                 self.store.transact(|w| w.complete_summary(key, minutes))?;
                 self.notice = Some("整理完成，待办与记忆等待你的确认".into());
             }
             (PendingWork::LiveSummary { key, sources }, ProviderOutput::Chat { text })
                 if id == key.record_id =>
             {
-                let minutes = parse_meeting_minutes_json(&text, sources).map_err(|_| {
-                    CompletionError::Invalid("模型返回的纪要没有通过来源校验，原文保持不变".into())
-                })?;
+                let minutes =
+                    parse_meeting_minutes_json(&text, sources).map_err(invalid_minutes)?;
                 self.store
                     .transact(|w| w.complete_live_summary(key, sources, minutes))?;
                 self.notice = Some("实时纪要已更新".into());

@@ -134,3 +134,139 @@ use crate::domain::*;
         assert!(with_sections.contains("\"custom\":"));
         assert!(with_sections.contains("\n- 仅输出高置信结论。"));
     }
+
+fn source_spine(lines: &[&str]) -> UtteranceSpine {
+    let mut spine = UtteranceSpine::new("quality");
+    for (idx, line) in lines.iter().enumerate() {
+        let start = idx as u64 * 100;
+        spine
+            .append_segment(*line, start, start + 100, "zh", "manual")
+            .unwrap();
+    }
+    spine
+}
+
+#[test]
+fn extracts_minutes_from_reasoning_and_braced_prose() {
+    let raw = r#"<think>忽略 {"title":"推理用"} 和未闭合的 {</think>
+前言 {说明} 还有 } {
+```json
+{"title":"报价 {draft}","overview":"引号 \"} 和反斜杠 \\，保留 <think>字面量</think>","topics":[],"decisions":[],"actions":[],"questions":[]}
+```
+后记 {更多}"#;
+    let parsed = parse_meeting_minutes_json(raw, &source_spine(&[])).unwrap();
+    assert_eq!(parsed.title, "报价 {draft}");
+    assert_eq!(
+        parsed.overview,
+        "引号 \"} 和反斜杠 \\，保留 <think>字面量</think>"
+    );
+}
+
+#[test]
+fn minutes_accepts_bracketed_and_lowercase_segment_ids() {
+    let raw = r#"{"title":"报价","overview":"复核","topics":[{"text":"报价","sources":["[S1]","s1"]}],"decisions":[],"actions":[],"questions":[]}"#;
+    let spine = source_spine(&["复核报价"]);
+    let parsed = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert_eq!(parsed.topics[0].citations, vec![SegmentId::new(1).unwrap()]);
+    assert!(matches!(
+        parse_meeting_minutes_json(&raw.replace("[S1]", "Note"), &spine),
+        Err(MinutesValidationError::InvalidCitation { .. })
+    ));
+}
+
+#[test]
+fn minutes_accepts_omitted_and_null_point_lists() {
+    for fields in ["", r#","decisions":null,"actions":null,"questions":null"#] {
+        let raw = format!(r#"{{"title":"报价","overview":"复核","topics":[]{fields}}}"#);
+        let parsed = parse_meeting_minutes_json(&raw, &source_spine(&[])).unwrap();
+        assert!(
+            parsed.decisions.is_empty() && parsed.actions.is_empty() && parsed.questions.is_empty()
+        );
+    }
+}
+
+#[test]
+fn minutes_omits_empty_topic_fishbones() {
+    for branches in ["[]", "null"] {
+        let raw = format!(
+            r#"{{"title":"报价","overview":"复核","topics":[{{"text":"复核报价","sources":["S1"],"fishbone":{{"question":"原因","branches":{branches}}}}}],"decisions":[],"actions":[],"questions":[]}}"#
+        );
+        let parsed = parse_meeting_minutes_json(&raw, &source_spine(&["复核报价"])).unwrap();
+        assert!(parsed.topics[0].fishbone.is_none() && parsed.fishbones.is_empty());
+    }
+}
+
+#[test]
+fn minutes_keeps_the_cited_spelling_of_case_only_heard_variants() {
+    let raw = r#"{"schemaVersion":2,"title":"报价","overview":"复核","topics":[],"decisions":[],"actions":[],"questions":[],"terms":[{"name":"GraphQL","note":"接口协议","heard":["GRAPH QL"],"sources":["S1"]}]}"#;
+    let spine = source_spine(&["讨论了 Graph QL 接口"]);
+    let parsed = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert_eq!(parsed.terms[0].heard, ["Graph QL"]);
+    assert!(matches!(
+        parse_meeting_minutes_json(&raw.replace("GRAPH QL", "Imagined"), &spine),
+        Err(MinutesValidationError::UngroundedHeardVariant { .. })
+    ));
+}
+
+#[test]
+fn minutes_grounds_equivalent_percentages_across_notations() {
+    for (source, claim) in [
+        ("百分之零", "0%"),
+        ("百分之〇点五", "0.5%"),
+        ("百分之十", "10%"),
+        ("百分之十五", "15%"),
+        ("百分之二十五", "25%"),
+        ("百分之三点五", "3.50%"),
+        ("百分之0.5", "0.50%"),
+        ("百分之百", "100%"),
+        ("百分之一百零五", "105%"),
+        ("百分之九百九十九", "999%"),
+        ("80 percent", "80.0%"),
+        ("80.0％", "80%"),
+        ("180%", "80 percent"),
+    ] {
+        let spine = source_spine(&[source]);
+        let result = validate_minutes_grounding(
+            &minutes_with_claim(claim, vec![SegmentId::new(1).unwrap()], spine.revision()),
+            &spine,
+        );
+        if source == "180%" {
+            assert!(matches!(
+                result,
+                Err(MinutesValidationError::UncitedPercentageNumber { .. })
+            ));
+        } else {
+            assert_eq!(result, Ok(()), "{source} vs {claim}");
+        }
+    }
+}
+
+#[test]
+fn minutes_requires_the_same_ratio_and_calculation_in_a_single_source() {
+    let cases = [
+        ("基于95%分位计算延迟", "基于百分之九十五分位计算延迟"),
+        ("按15%税率计算成本", "按15%税率计算成本"),
+    ];
+    for (claim, source) in cases {
+        let spine = source_spine(&[
+            source,
+            "此前讨论了95%和15%的参考值。基于其他假设计算成本",
+            "按25%税率计算其他成本",
+        ]);
+        let validate = |ids: &[u32]| {
+            validate_minutes_grounding(
+                &minutes_with_claim(
+                    claim,
+                    ids.iter().map(|&id| SegmentId::new(id).unwrap()).collect(),
+                    spine.revision(),
+                ),
+                &spine,
+            )
+        };
+        assert_eq!(validate(&[1]), Ok(()));
+        assert!(matches!(
+            validate(&[2, 3]),
+            Err(MinutesValidationError::BaselessRatioCalculation { .. })
+        ));
+    }
+}

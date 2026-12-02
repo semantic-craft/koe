@@ -7,8 +7,11 @@ use std::time::Instant;
 
 use koe_client_base::fault_injection::{arm_fs_fault, check, FsFaultPoint};
 use koe_client_services::product_store::{ProductStore, StoreError, PRODUCT_WORKSPACE_FILE};
+use koe_engine::context::{ContextSearchIndex, ScoringMode};
 use koe_engine::domain::SegmentId;
-use koe_engine::product::{ProductError, ProductWorkspace, RecordOrigin, SearchScope, SourceRef};
+use koe_engine::product::{
+    Evidence, ProductError, ProductWorkspace, RecordOrigin, SearchScope, SourceRef,
+};
 
 const CACHE: &str = "search-index.cache";
 
@@ -196,6 +199,41 @@ fn primary_and_derived_faults_preserve_commit_boundaries() {
     assert_ne!(fs::read(&cache).unwrap(), repaired_cache);
 }
 
+fn rebuild_search(
+    workspace: &ProductWorkspace,
+    scope: &SearchScope,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Evidence>, ProductError> {
+    workspace.validate_scope(scope)?;
+    let mut evidence = Vec::new();
+    let mut documents = Vec::new();
+    for (id, record) in workspace.records() {
+        if !record.is_live() || matches!(scope, SearchScope::Record(wanted) if wanted != id) {
+            continue;
+        }
+        for segment in record.aggregate.spine.segments() {
+            let mut doc = format!("{} ", record.title);
+            if let Some(speaker) = segment.speaker.as_deref().filter(|s| !s.is_empty()) {
+                doc.push_str(speaker);
+                doc.push(' ');
+            }
+            doc.push_str(&segment.text);
+            documents.push(doc);
+            evidence.push(workspace.resolve_live_source(&SourceRef {
+                record_id: id.clone(),
+                segment_id: segment.id,
+            })?);
+        }
+    }
+    let texts: Vec<_> = documents.iter().map(String::as_str).collect();
+    Ok(ContextSearchIndex::build(&texts)
+        .search(query, limit, ScoringMode::default())
+        .into_iter()
+        .map(|hit| evidence[hit.doc_index].clone())
+        .collect())
+}
+
 #[test]
 fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
     let dir = Directory::new();
@@ -258,6 +296,7 @@ fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
                 "Running",
                 "SpeakerAlice",
                 "SpeakerBob",
+                "updated title",
                 "上海",
                 "我们",
                 "",
@@ -265,7 +304,7 @@ fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
                 for limit in [0, 1, 8] {
                     assert_eq!(
                         store.search(&scope, query, limit),
-                        store.workspace().search(&scope, query, limit),
+                        rebuild_search(store.workspace(), &scope, query, limit),
                         "step={step} scope={scope:?} query={query} limit={limit}"
                     );
                 }
@@ -554,4 +593,78 @@ fn purge_retries_cache_cleanup_after_refresh_and_unlink_both_fail() {
         .unwrap()
         .windows(b"alpha".len())
         .any(|word| word == b"alpha"));
+}
+
+#[test]
+fn title_search_survives_rename_and_v2_cache_rebuild_without_rewriting_workspace() {
+    let dir = Directory::new();
+    let mut store = seed(&dir);
+    let primary = dir.0.join(PRODUCT_WORKSPACE_FILE);
+    let cache = dir.0.join(CACHE);
+    store
+        .transact(|workspace| workspace.rename_record("a", "A股 OrionQueries"))
+        .unwrap();
+    assert_eq!(
+        store
+            .search(&SearchScope::All, "A股 query", 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    let before_rename = fs::read(&cache).unwrap();
+    store
+        .transact(|workspace| workspace.rename_record("a", "B站 预算税"))
+        .unwrap();
+    assert_text(&store, "alpha", "A股 query");
+    assert_eq!(store.search(&SearchScope::All, "B站", 10).unwrap().len(), 1);
+    drop(store);
+
+    let saved = fs::read(&primary).unwrap();
+    let version_three = fs::read(&cache).unwrap();
+    assert_ne!(before_rename, version_three);
+    // Give v2 framing a valid checksum so reopening must reject the version.
+    let mut v2 = version_three.clone();
+    v2[8..12].copy_from_slice(&2u32.to_le_bytes());
+    let body_end = v2.len() - 32;
+    let checksum = koe_engine::hash::sha256(&v2[..body_end]);
+    v2[body_end..].copy_from_slice(&checksum);
+    fs::write(&cache, v2).unwrap();
+    let reopened = dir.open();
+    assert_eq!(
+        reopened.search(&SearchScope::All, "税", 10).unwrap()[0].quote,
+        "alpha"
+    );
+    assert_eq!(fs::read(&cache).unwrap(), version_three);
+    assert_eq!(fs::read(&primary).unwrap(), saved);
+    drop(reopened);
+
+    let guard = arm_fs_fault(
+        FsFaultPoint::SearchIndexCacheWrite,
+        0,
+        "valid v3 must be reused",
+    );
+    let reopened = dir.open();
+    assert_eq!(
+        reopened.search(&SearchScope::All, "B站", 10).unwrap().len(),
+        1
+    );
+    assert!(check(FsFaultPoint::SearchIndexCacheWrite).is_err());
+    drop(guard);
+    drop(reopened);
+
+    let mut snapshot: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    snapshot["records"][0]["title"] = "A股 预算税".into();
+    let restored = serde_json::to_vec(&snapshot).unwrap();
+    fs::write(&primary, &restored).unwrap();
+    let reopened = dir.open();
+    assert_eq!(
+        reopened.search(&SearchScope::All, "A股", 10).unwrap().len(),
+        1
+    );
+    assert!(reopened
+        .search(&SearchScope::All, "B站", 10)
+        .unwrap()
+        .is_empty());
+    assert_ne!(fs::read(&cache).unwrap(), version_three);
+    assert_eq!(fs::read(&primary).unwrap(), restored);
 }

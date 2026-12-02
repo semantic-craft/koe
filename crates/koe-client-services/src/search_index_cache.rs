@@ -19,9 +19,10 @@ pub(crate) fn open(directory: &Path, workspace: &ProductWorkspace) -> (Workspace
         .ok()
         .and_then(|bytes| WorkspaceSearchIndex::from_bytes(&bytes, &digest).ok());
     if let Some(index) = cached.filter(|index| {
-        index.matches_corpus(corpus(workspace).map(|(id, segments)| {
+        index.matches_titled_corpus(corpus(workspace).map(|(id, title, segments)| {
             (
                 id,
+                title,
                 segments
                     .iter()
                     .map(|segment| (segment.id, speaker(segment), segment.text.as_str())),
@@ -32,8 +33,8 @@ pub(crate) fn open(directory: &Path, workspace: &ProductWorkspace) -> (Workspace
     }
 
     let mut index = WorkspaceSearchIndex::default();
-    for (id, segments) in corpus(workspace) {
-        upsert(&mut index, id, segments);
+    for (id, title, segments) in corpus(workspace) {
+        upsert(&mut index, id, title, segments);
     }
     let clean = write_cache(&path, &digest, &index);
     (index, clean)
@@ -57,9 +58,10 @@ pub(crate) fn update(
     previous: Option<&ProductRecord>,
     current: Option<&ProductRecord>,
 ) -> bool {
-    let previous = live_segments(previous);
-    let current = live_segments(current);
-    if previous.len() == current.len()
+    let (previous_title, previous) = live_record(previous).unwrap_or_default();
+    let (title, current) = live_record(current).unwrap_or_default();
+    if previous_title == title
+        && previous.len() == current.len()
         && previous
             .iter()
             .zip(current)
@@ -67,28 +69,27 @@ pub(crate) fn update(
     {
         return false;
     }
-    upsert(index, id, current);
+    upsert(index, id, title, current);
     true
 }
 
-fn corpus(workspace: &ProductWorkspace) -> impl Iterator<Item = (&str, &[UtteranceSegment])> {
+fn corpus(workspace: &ProductWorkspace) -> impl Iterator<Item = (&str, &str, &[UtteranceSegment])> {
     workspace.records().iter().filter_map(|(id, record)| {
-        let segments = live_segments(Some(record));
-        (!segments.is_empty()).then_some((id.as_str(), segments))
+        let (title, segments) = live_record(Some(record))?;
+        Some((id.as_str(), title, segments))
     })
 }
 
-fn live_segments(record: Option<&ProductRecord>) -> &[UtteranceSegment] {
-    record
-        .filter(|record| record.is_live())
-        .map_or(&[], |record| record.aggregate.spine.segments())
+fn live_record(record: Option<&ProductRecord>) -> Option<(&str, &[UtteranceSegment])> {
+    let record = record.filter(|record| record.is_live() && !record.aggregate.spine.is_empty())?;
+    Some((&record.title, record.aggregate.spine.segments()))
 }
 
 fn speaker(segment: &UtteranceSegment) -> &str {
     segment.speaker.as_deref().unwrap_or_default()
 }
 
-fn upsert(index: &mut WorkspaceSearchIndex, id: &str, segments: &[UtteranceSegment]) {
+fn upsert(index: &mut WorkspaceSearchIndex, id: &str, title: &str, segments: &[UtteranceSegment]) {
     let segments: Vec<_> = segments
         .iter()
         .map(|segment| {
@@ -105,7 +106,7 @@ fn upsert(index: &mut WorkspaceSearchIndex, id: &str, segments: &[UtteranceSegme
         .iter()
         .map(|(id, text)| (*id, text.as_ref()))
         .collect();
-    index.upsert_record(id, &borrowed);
+    index.upsert_titled_record(id, title, &borrowed);
 }
 
 fn content_digest(workspace: &ProductWorkspace) -> [u8; 32] {
@@ -115,8 +116,9 @@ fn content_digest(workspace: &ProductWorkspace) -> [u8; 32] {
     }
 
     let mut hasher = Sha256::new();
-    for (id, segments) in corpus(workspace) {
+    for (id, title, segments) in corpus(workspace) {
         hash_string(&mut hasher, id);
+        hash_string(&mut hasher, title);
         hasher.update(&(segments.len() as u64).to_le_bytes());
         for segment in segments {
             hasher.update(&segment.id.ordinal().to_le_bytes());
