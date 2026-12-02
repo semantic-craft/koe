@@ -735,6 +735,7 @@ impl KoeRuntime {
         }
         self.tick_local_asr(elapsed_ms);
         let mut completed = self.poll_offline_speech()
+            | self.drive_downloaded_speech()
             | self.drive_speech_files()
             | self.drive_apple_speech()
             | self.poll_provider()

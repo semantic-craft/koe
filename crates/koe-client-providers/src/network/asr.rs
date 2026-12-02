@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::{
-    client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig, Message,
+    client::IntoClientRequest, error::CapacityError, http::HeaderValue, protocol::WebSocketConfig,
+    Error, Message,
 };
 
 use super::{ProviderConfig, ProviderOutput, TranscriptSegment, MAX_RESPONSE_BYTES};
@@ -14,7 +15,6 @@ type Socket =
 pub(super) struct Ready {
     pub socket: Socket,
     pub task_id: String,
-    pub response_bytes: usize,
 }
 
 pub(super) enum Event {
@@ -27,7 +27,7 @@ pub(super) enum Event {
     Finished,
 }
 
-pub(super) async fn connect(config: &ProviderConfig) -> Result<Ready, String> {
+pub(super) async fn connect(config: &ProviderConfig, heartbeat: bool) -> Result<Ready, String> {
     let mut request = config
         .endpoint
         .as_str()
@@ -50,21 +50,31 @@ pub(super) async fn connect(config: &ProviderConfig) -> Result<Ready, String> {
                 _ => "无法建立语音服务连接".into(),
             })?;
     let task_id = uuid::Uuid::new_v4().to_string();
-    socket.send(Message::Text(json!({
-        "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
-        "payload": {"task_group": "audio", "task": "asr", "function": "recognition",
-                    "model": config.model, "parameters": {"format": "pcm", "sample_rate": 16000},
-                    "input": {}}
-    }).to_string().into())).await.map_err(|_| "语音任务启动发送失败")?;
-    let mut response_bytes = 0usize;
+    let mut parameters = json!({"format": "pcm", "sample_rate": 16000});
+    if heartbeat {
+        parameters["heartbeat"] = Value::Bool(true);
+    }
+    socket
+        .send(Message::Text(
+            json!({
+                "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
+                "payload": {"task_group": "audio", "task": "asr", "function": "recognition",
+                            "model": config.model, "parameters": parameters,
+                            "input": {}}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .map_err(|_| "语音任务启动发送失败")?;
     loop {
         let message = socket
             .next()
             .await
             .ok_or("语音服务在启动前断开")?
-            .map_err(|_| "语音服务启动响应读取失败")?;
+            .map_err(|error| read_error(error, "语音服务启动响应读取失败"))?;
         match message {
-            Message::Text(text) => match decode_event_bounded(&text, &task_id, &mut response_bytes)? {
+            Message::Text(text) => match decode_event(&text, &task_id)? {
                 Event::Started => break,
                 _ => return Err("语音服务未按协议启动任务".into()),
             },
@@ -73,11 +83,7 @@ pub(super) async fn connect(config: &ProviderConfig) -> Result<Ready, String> {
             _ => return Err("语音服务在启动前断开或返回无效数据".into()),
         }
     }
-    Ok(Ready {
-        socket,
-        task_id,
-        response_bytes,
-    })
+    Ok(Ready { socket, task_id })
 }
 
 pub(super) fn finish_message(task_id: &str) -> Message {
@@ -95,71 +101,86 @@ pub(super) async fn transcribe(
     config: &ProviderConfig,
     pcm16: &[u8],
 ) -> Result<ProviderOutput, String> {
-    let Ready {
-        socket,
-        task_id,
-        mut response_bytes,
-    } = connect(config).await?;
-    let (mut sink, mut source) = socket.split();
+    let Ready { socket, task_id } = connect(config, false).await?;
+    let (sink, mut source) = socket.split();
+    let sink = tokio::sync::Mutex::new(sink);
     let finished_sending = std::sync::atomic::AtomicBool::new(false);
     let upload = async {
         let mut pacing = tokio::time::interval(std::time::Duration::from_millis(50));
         pacing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         for chunk in pcm16.chunks(3_200) {
             pacing.tick().await;
-            sink.send(Message::Binary(chunk.to_vec().into()))
+            sink.lock()
+                .await
+                .send(Message::Binary(chunk.to_vec().into()))
                 .await
                 .map_err(|_| "音频发送中断，结果未知；未自动重试".to_string())?;
         }
         finished_sending.store(true, std::sync::atomic::Ordering::Release);
-        sink.send(finish_message(&task_id))
+        sink.lock()
+            .await
+            .send(finish_message(&task_id))
             .await
             .map_err(|_| "语音任务收尾发送失败".to_string())?;
         Ok::<(), String>(())
     };
     let receive = async {
         let mut segments = BTreeMap::new();
+        let mut retained_bytes = 0usize;
         loop {
             let message = source
                 .next()
                 .await
                 .ok_or("语音服务提前断开，结果未完成")?
-                .map_err(|_| "语音结果读取中断或超过大小限制")?;
+                .map_err(|error| read_error(error, "语音结果读取中断"))?;
             match message {
-                Message::Text(text) => match decode_event_bounded(&text, &task_id, &mut response_bytes)? {
+                Message::Text(text) => match decode_event(&text, &task_id)? {
                     Event::Final { sequence, segment } => {
-                        segments.insert(sequence, segment);
+                        // Only finals still retained in the transcript spend the batch budget.
+                        if let Some((old_bytes, _)) =
+                            segments.insert(sequence, (text.len(), segment))
+                        {
+                            retained_bytes -= old_bytes;
+                        }
+                        retained_bytes += text.len();
+                        if retained_bytes > MAX_RESPONSE_BYTES {
+                            return Err("语音响应超过 4 MiB 限制".into());
+                        }
                     }
                     Event::Interim(_) => {}
                     Event::Finished => {
                         if !finished_sending.load(std::sync::atomic::Ordering::Acquire) {
                             return Err("语音服务在音频发送完成前结束任务".into());
                         }
-                        return Ok::<_, String>(segments.into_values().collect::<Vec<_>>());
+                        return Ok::<_, String>(
+                            segments.into_values().map(|(_, segment)| segment).collect(),
+                        );
                     }
                     _ => return Err("语音服务返回未知任务事件".into()),
                 },
-                Message::Ping(_) | Message::Pong(_) => {}
+                // Tungstenite already queued the matching Pong on read.
+                Message::Ping(_) => sink
+                    .lock()
+                    .await
+                    .flush()
+                    .await
+                    .map_err(|_| "语音服务保活失败")?,
+                Message::Pong(_) => {}
                 _ => return Err("语音服务提前断开或返回无效数据".into()),
             }
         }
     };
     let (_, segments) = tokio::try_join!(upload, receive)?;
     // A slow close handshake must not turn a completed transcript into a timeout.
-    let _ = sink.close().now_or_never();
+    let _ = sink.into_inner().close().now_or_never();
     Ok(ProviderOutput::Transcript { segments })
 }
 
-pub(super) fn decode_event_bounded(
-    text: &str,
-    task_id: &str,
-    bytes: &mut usize,
-) -> Result<Event, String> {
-    *bytes = bytes.saturating_add(text.len());
-    if *bytes > MAX_RESPONSE_BYTES {
-        return Err("语音响应超过 4 MiB 限制".into());
+pub(super) fn read_error(error: Error, fallback: &str) -> String {
+    match error {
+        Error::Capacity(CapacityError::MessageTooLong { .. }) => "语音响应超过 4 MiB 限制".into(),
+        _ => fallback.into(),
     }
-    decode_event(text, task_id)
 }
 
 pub(super) fn decode_event(text: &str, task_id: &str) -> Result<Event, String> {

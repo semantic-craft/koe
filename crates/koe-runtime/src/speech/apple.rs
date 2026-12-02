@@ -191,6 +191,7 @@ impl KoeRuntime {
         }
         self.poll_captures();
         self.drive_apple_speech();
+        self.drive_downloaded_speech();
     }
     pub(crate) fn local_asr_failed(&mut self, operation_id: u64, message: String) {
         if self.speech.apple_owner == Some(operation_id) {
@@ -210,13 +211,13 @@ impl KoeRuntime {
                     if *active_operation == Some(operation_id) {
                         *active_operation = None;
                     }
+                    self.local_asr.cancel(operation_id);
                 }
                 SpeechBackend::DownloadedLocal { operations, .. } => {
                     operations.remove(&operation_id);
                 }
                 SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
             }
-            self.local_asr.cancel(operation_id);
             s.results.push_back(LiveEvent::Failed(
                 message.chars().take(MAX_MESSAGE_BYTES).collect(),
             ));

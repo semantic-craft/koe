@@ -94,12 +94,14 @@ impl KoeRuntime {
             .count();
         let mut changed = false;
         for (id, s) in &mut sessions {
-            if let SpeechBackend::CloudLive {
-                stream: Some(stream),
-                ..
-            } = &mut s.backend
-            {
-                s.results.extend(stream.poll());
+            if s.results.is_empty() {
+                if let SpeechBackend::CloudLive {
+                    stream: Some(stream),
+                    ..
+                } = &mut s.backend
+                {
+                    s.results.extend(stream.poll());
+                }
             }
             while let Some(event) = s.results.front() {
                 let result = match event {

@@ -27,6 +27,11 @@ fn wait_event(live: &mut LiveTranscription) -> LiveEvent {
 type ServerSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
 async fn ready(stream: tokio::net::TcpStream) -> (ServerSocket, String) {
+    let (socket, id, _) = ready_with_request(stream).await;
+    (socket, id)
+}
+
+async fn ready_with_request(stream: tokio::net::TcpStream) -> (ServerSocket, String, Value) {
     let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
     let run: Value =
         serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
@@ -40,7 +45,7 @@ async fn ready(stream: tokio::net::TcpStream) -> (ServerSocket, String) {
         ))
         .await
         .unwrap();
-    (socket, id)
+    (socket, id, run)
 }
 
 fn event(id: &str, name: &str) -> Message {
@@ -445,4 +450,137 @@ fn unpolled_server_flood_applies_backpressure() {
         (64..256).contains(&total_sent),
         "unexpected total_sent={total_sent}"
     );
+}
+
+#[test]
+fn live_ws_keeps_healthy_connection_without_audio_for_over_a_minute() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (pause_tx, pause_rx) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (mut socket, id, request) = ready_with_request(tcp).await;
+                assert!(matches!(socket.next().await.unwrap().unwrap(), Message::Binary(_)));
+                let mut probes = 0;
+                let mut saw_pong = false;
+                socket.send(Message::Ping(vec![6, 1].into())).await.unwrap();
+                ready_tx.send(()).unwrap();
+                let pause = tokio::time::sleep(Duration::from_secs(61));
+                tokio::pin!(pause);
+                let paused = loop {
+                    tokio::select! {
+                        _ = &mut pause => break true,
+                        frame = socket.next() => match frame {
+                            Some(Ok(Message::Ping(_))) => {
+                                probes += 1;
+                                socket.flush().await.unwrap();
+                            }
+                            Some(Ok(Message::Pong(data))) if data.as_ref() == [6, 1] => saw_pong = true,
+                            _ => break false,
+                        },
+                    }
+                };
+                pause_tx.send(paused).unwrap();
+                if !paused {
+                    return;
+                }
+                assert!(saw_pong && probes >= 2, "keepalives must work in both directions");
+                assert_eq!(request["payload"]["parameters"]["heartbeat"], true);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        match socket.next().await.unwrap().unwrap() {
+                            Message::Ping(_) => socket.flush().await.unwrap(),
+                            Message::Text(text) => {
+                                let command: Value = serde_json::from_str(&text).unwrap();
+                                assert_eq!(command["header"]["action"], "finish-task");
+                                break;
+                            }
+                            other => panic!("unexpected frame after pause: {other:?}"),
+                        }
+                    }
+                    socket.send(final_sentence(&id, "after pause")).await.unwrap();
+                    socket.send(event(&id, "task-finished")).await.unwrap();
+                }).await.unwrap();
+            });
+    });
+    let mut live = LiveTranscription::start(config(endpoint)).unwrap();
+    live.push_audio(vec![1; 3200]).unwrap();
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        pause_rx.recv_timeout(Duration::from_secs(66)).unwrap(),
+        "healthy socket closed during the audio pause: {:?}",
+        live.poll()
+    );
+    live.finish().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    while !events
+        .iter()
+        .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+    {
+        events.extend(live.poll());
+        assert!(
+            Instant::now() < deadline,
+            "missing final/terminal after pause"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        matches!(&events[..], [LiveEvent::Final { segment, .. }, LiveEvent::Finished] if segment.text == "after pause"),
+        "{events:?}"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn live_ws_times_out_when_open_server_stops_responding() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release, hold) = tokio::sync::oneshot::channel();
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (tcp, _) = listener.accept().await.unwrap();
+                let (mut socket, _) = ready(tcp).await;
+                assert!(matches!(
+                    socket.next().await.unwrap().unwrap(),
+                    Message::Binary(_)
+                ));
+                ready_tx.send(()).unwrap();
+                // A TCP socket that stays open but never reads or answers keepalive probes.
+                let _ = hold.await;
+                drop(socket);
+            });
+    });
+    let mut live = LiveTranscription::start(config(endpoint)).unwrap();
+    live.push_audio(vec![1; 3200]).unwrap();
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(65);
+    let event = loop {
+        if let Some(event) = live.poll().pop() {
+            break event;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sending probes must not reset the receive timeout"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(matches!(event, LiveEvent::Failed(message) if message.contains("未收到服务端响应")));
+    release.send(()).unwrap();
+    server.join().unwrap();
 }

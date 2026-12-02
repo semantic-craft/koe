@@ -455,6 +455,10 @@ impl KoeRuntime {
                         });
                         if !salvageable_from_catalog {
                             if let Some(id) = id {
+                                // No saved asset or catalog recovery will release this session.
+                                if self.capture_saved(&id) {
+                                    self.poll_captures();
+                                }
                                 if !self.captures.sessions.contains_key(&id)
                                     && !has_recording_asset(&self.root, &id).unwrap_or(true)
                                     && self.workspace().record(&id).is_some_and(|r| {
