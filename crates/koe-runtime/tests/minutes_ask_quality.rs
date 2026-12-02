@@ -555,3 +555,85 @@ fn workspace_ask_orders_cross_record_evidence_by_time() {
         ["z", "a"]
     );
 }
+
+#[test]
+fn scoped_cloud_ask_does_not_send_purged_quotes_from_local_all_history() {
+    let dir = Directory::new();
+    let private = "delivery cinnabar secret";
+    let retained = "delivery Friday afternoon";
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    store
+        .transact(|workspace| {
+            for (id, text) in [("a", private), ("b", retained)] {
+                workspace.insert_record(id.into(), id.into(), RecordOrigin::Note, 0, 100, 0)?;
+                workspace.append_transcript(id, text, 0, 100, "manual")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    send(
+        &mut runtime,
+        json!({"type":"ask","scope":"all","question":"delivery"}),
+    );
+    let original = runtime.workspace().ask_session().messages.last().unwrap();
+    assert_eq!(original.sources.len(), 2);
+    assert!(original.text.contains(private) && original.text.contains(retained));
+    send(&mut runtime, json!({"type":"trash_record","recordId":"a"}));
+    send(&mut runtime, json!({"type":"purge_record","recordId":"a"}));
+    assert!(runtime.workspace().record("a").is_none());
+    assert_eq!(
+        runtime.workspace().ask_session().messages[1].sources[0]
+            .source
+            .recording_key,
+        "b"
+    );
+    drop(runtime);
+
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let (endpoint, requests, worker) = chat_fixture(vec!["Friday [S1]".into()]);
+    send(
+        &mut runtime,
+        json!({"type":"configure_provider","model":"fixture","chatEndpoint":endpoint}),
+    );
+    send(
+        &mut runtime,
+        json!({"type":"ask","scope":"record","recordId":"b","question":"那 Friday 呢"}),
+    );
+    let request = requests.recv_timeout(WAIT).unwrap();
+    wait_for(&mut runtime, |runtime| {
+        runtime.snapshot(NOW)["ask"]["phase"] == "ready"
+    });
+    worker.join().unwrap();
+    let prompt = request["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.contains(retained));
+    assert!(prompt.contains("用户：delivery"));
+    assert!(!prompt.contains(private), "purged quote was sent to cloud");
+}
+
+#[test]
+fn workspace_ask_orders_cross_record_evidence_within_the_same_second() {
+    let mut workspace = ProductWorkspace::default();
+    for (id, offset) in [("a", 900), ("z", 100)] {
+        workspace
+            .insert_record(id.into(), "Delivery".into(), RecordOrigin::Note, 0, 100, 0)
+            .unwrap();
+        workspace
+            .append_transcript(id, "delivery Friday", offset, offset + 50, "manual")
+            .unwrap();
+    }
+    let request = workspace
+        .begin_ask(SearchScope::All, "delivery", NOW)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        request
+            .evidence
+            .iter()
+            .map(|ev| ev.source.record_id.as_str())
+            .collect::<Vec<_>>(),
+        ["z", "a"]
+    );
+}

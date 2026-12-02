@@ -633,6 +633,15 @@ fn title_search_survives_rename_and_v2_cache_rebuild_without_rewriting_workspace
 
 #[test]
 fn existing_periodic_wage_ratio_minutes_reopen_byte_exactly() {
+    assert_existing_ratio_minutes_reopen_byte_exactly("按工资的 15% 这一比例逐月缴纳");
+}
+
+#[test]
+fn existing_ticket_reimbursement_minutes_reopen_byte_exactly() {
+    assert_existing_ratio_minutes_reopen_byte_exactly("按票价的80%计算机票报销金额，随工资发放。");
+}
+
+fn assert_existing_ratio_minutes_reopen_byte_exactly(text: &str) {
     use koe_engine::minutes::parse_meeting_minutes_json;
     use koe_engine::product::AnalysisStage;
 
@@ -650,7 +659,6 @@ fn existing_periodic_wage_ratio_minutes_reopen_byte_exactly() {
     drop(store);
 
     let path = dir.0.join(PRODUCT_WORKSPACE_FILE);
-    let text = "按工资的 15% 这一比例逐月缴纳";
     let mut snapshot: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     snapshot["records"][0]["segments"][0]["text"] = text.into();

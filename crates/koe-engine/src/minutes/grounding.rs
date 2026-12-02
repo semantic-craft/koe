@@ -63,6 +63,8 @@ pub enum MinutesValidationError {
     },
 }
 
+const CHINESE_PERCENT_PREFIX: &str = "百分之";
+
 fn extract_percentage_tokens(text: &str) -> Vec<String> {
     const PERCENT: [char; 7] = ['p', 'e', 'r', 'c', 'e', 'n', 't'];
 
@@ -82,9 +84,10 @@ fn extract_percentage_tokens(text: &str) -> Vec<String> {
         let chinese_prefix = chars[i..].starts_with(&['百', '分', '之']);
         if chinese_prefix {
             i += 3;
-        }
-        let number_start = i;
-        if chinese_prefix {
+            while chars.get(i).is_some_and(|ch| ch.is_whitespace()) {
+                i += 1;
+            }
+            let number_start = i;
             while chars
                 .get(i)
                 .is_some_and(|&ch| numeral_digit(ch).is_some() || matches!(ch, '十' | '百'))
@@ -101,6 +104,9 @@ fn extract_percentage_tokens(text: &str) -> Vec<String> {
                     }
                 }
                 tokens.push(chars[start..i].iter().collect());
+            } else {
+                // An incomplete percentage must still trigger formula checks.
+                tokens.push(CHINESE_PERCENT_PREFIX.to_owned());
             }
             continue;
         }
@@ -155,7 +161,11 @@ fn ascii_number_end(chars: &[char], mut end: usize) -> usize {
 }
 
 fn normalize_percentage_value(token: &str) -> String {
-    let number = if let Some(rest) = token.strip_prefix("百分之") {
+    let number = if let Some(rest) = token.strip_prefix(CHINESE_PERCENT_PREFIX) {
+        let rest = rest.trim_start();
+        if rest.is_empty() {
+            return token.to_owned();
+        }
         let Some(converted) = chinese_num_to_ascii(rest) else {
             return token.to_owned();
         };
@@ -246,56 +256,32 @@ fn contains_wage_keyword(text: &str) -> bool {
     WAGE_KEYWORDS.iter().any(|kw| text.contains(kw))
 }
 
-fn calculation_verb_positions(text: &str) -> impl Iterator<Item = usize> + '_ {
-    text.match_indices("计算").filter_map(|(offset, verb)| {
-        (!text[..offset].ends_with('云') && !text[offset + verb.len()..].starts_with(['机', '器']))
-            .then_some(offset)
-    })
+fn contains_percentage(text: &str) -> bool {
+    text.contains(CHINESE_PERCENT_PREFIX) || !extract_percentage_tokens(text).is_empty()
 }
 
 fn contains_ratio_calculation_pattern(text: &str) -> bool {
-    // Keep claim detection broad. An ambiguous term may still introduce a formula.
-    ratio_calculation_pattern(text, |text| text.find("计算"))
-}
-
-fn ratio_calculation_pattern(text: &str, calculation: fn(&str) -> Option<usize>) -> bool {
-    if text.contains("基数") {
-        return true;
-    }
-    for clause in clauses(text) {
-        let chars: Vec<char> = clause.chars().collect();
-        let n = chars.len();
-        for i in 0..n {
-            if i + 1 < n && chars[i] == '基' && chars[i + 1] == '于' {
-                let rest: String = chars[i + 2..(i + 2 + 26).min(n)].iter().collect();
-                if calculation(&rest).is_some_and(|pos| rest[..pos].chars().count() <= 24) {
-                    return true;
-                }
-            }
-            if chars[i] == '按' {
-                let window: String = chars[i + 1..(i + 1 + 48).min(n)].iter().collect();
-                if let Some(pos) = calculation(&window) {
-                    if window[..pos].chars().count() <= 24 {
-                        return true;
-                    }
-                }
-                if let Some(p_pos) = window.find("比例") {
-                    if window[..p_pos].chars().count() <= 24 {
-                        let after_ratio = &window[p_pos + "比例".len()..];
-                        if after_ratio
-                            .find("缴纳")
-                            .into_iter()
-                            .chain(calculation(after_ratio))
-                            .any(|offset| after_ratio[..offset].chars().count() <= 16)
-                        {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
+    text.contains("基数")
+        || clauses(text).any(|clause| {
+            // The percentage is the operand of the calculation, before its verb.
+            let calculation = ["按", "基于", "以"].into_iter().any(|marker| {
+                clause.match_indices(marker).any(|(offset, _)| {
+                    let expression = &clause[offset + marker.len()..];
+                    ["计算", "核算", "折算"].into_iter().any(|verb| {
+                        expression.split_once(verb).is_some_and(|(operand, _)| {
+                            operand.chars().count() <= 24 && contains_percentage(operand)
+                        })
+                    })
+                })
+            });
+            let contribution = clause.split_once("比例").is_some_and(|(operand, payment)| {
+                contains_percentage(operand)
+                    && payment
+                        .find("缴纳")
+                        .is_some_and(|offset| payment[..offset].chars().count() <= 16)
+            });
+            calculation || contribution
+        })
 }
 
 fn clauses(text: &str) -> impl Iterator<Item = &str> {
@@ -306,15 +292,6 @@ fn clauses(text: &str) -> impl Iterator<Item = &str> {
 
 fn contains_multiplication(text: &str) -> bool {
     text.contains("乘以") || text.contains(['×', '*'])
-}
-
-fn contains_calculation_context(text: &str) -> bool {
-    ratio_calculation_pattern(text, |text| calculation_verb_positions(text).next())
-        || contains_multiplication(text)
-        || calculation_verb_positions(text).next().is_some()
-        || ["核算", "折算", "比例缴纳", "calculate", "computed"]
-            .iter()
-            .any(|keyword| text.contains(keyword))
 }
 
 fn validate_claim_grounding_inner(
@@ -352,6 +329,7 @@ fn validate_claim_grounding_inner(
         .map(|(clause, percentages)| {
             let percentages: Vec<_> = percentages
                 .iter()
+                .filter(|value| value.as_str() != CHINESE_PERCENT_PREFIX)
                 .map(|value| normalize_percentage_value(value))
                 .collect();
             (clause, percentages)
@@ -392,10 +370,10 @@ fn validate_claim_grounding_inner(
             let context = if wage || clause.contains("基数") {
                 |source: &str| {
                     (contains_wage_keyword(source) || source.contains("基数"))
-                        && contains_calculation_context(source)
+                        && contains_ratio_calculation_pattern(source)
                 }
             } else {
-                contains_calculation_context
+                contains_ratio_calculation_pattern
             };
             if !grounds(&percentages, context) {
                 return Err(MinutesValidationError::BaselessRatioCalculation {

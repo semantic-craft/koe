@@ -412,15 +412,19 @@ impl AskSession {
                 }
             }
         }
+        let timestamp = |line: &SourceLine| {
+            line.at_epoch_sec
+                .map(|seconds| (seconds, line.source.start_ms % 1000))
+        };
         selected.sort_by(|a, b| {
             (
-                a.at_epoch_sec,
+                timestamp(a),
                 &a.source.recording_key,
                 a.source.start_ms,
                 a.source.segment_id,
             )
                 .cmp(&(
-                    b.at_epoch_sec,
+                    timestamp(b),
                     &b.source.recording_key,
                     b.source.start_ms,
                     b.source.segment_id,
@@ -500,12 +504,14 @@ impl AskSession {
         let conversation: Vec<String> = history
             .iter()
             .skip(skip_count)
-            .map(|m| {
+            .filter_map(|m| {
                 let who = match m.role {
                     AskRole::User => "用户",
-                    AskRole::Koe => "Koe",
+                    AskRole::Koe if record_scope.is_none() => "Koe",
+                    // A purge can remove citations without removing the quoted text.
+                    AskRole::Koe => return None,
                 };
-                format!("{who}：{}", m.text)
+                Some(format!("{who}：{}", m.text))
             })
             .collect();
 
