@@ -93,7 +93,7 @@ impl ProductWorkspace {
         if state.purged_bean_file_ids.contains(&0) {
             return Err(ProductError::InvalidPersistedState);
         }
-        let mut records = BTreeMap::new();
+        let mut records = VersionedRecords::default();
         for record in state.records {
             let id = record.aggregate.recording_id.clone();
             let mode = record.mode;
@@ -153,7 +153,7 @@ impl ProductWorkspace {
         if state.purged_bean_file_ids.contains(&0) {
             return Err(ProductError::InvalidPersistedState);
         }
-        let mut records = BTreeMap::new();
+        let mut records = VersionedRecords::default();
         for input in state.records {
             let id = input.aggregate.recording_id.clone();
             let record = ProductRecord::restore_persisted_record(input)?;
@@ -180,7 +180,7 @@ impl ProductWorkspace {
     }
 
     fn restore_from_validated_records(
-        records: BTreeMap<RecordId, ProductRecord>,
+        records: VersionedRecords,
         tail: WorkspaceTail,
     ) -> Result<Self, ProductError> {
         let mut workspace = Self {
@@ -303,7 +303,16 @@ impl ProductWorkspace {
     /// Marks requests interrupted on process restart; it never silently repeats paid work.
     pub fn interrupt_pending(&mut self) -> bool {
         let mut changed = false;
-        for record in self.records.values_mut() {
+        let pending_ids: Vec<_> = self
+            .records
+            .iter()
+            .filter(|(_, record)| record.has_pending_analysis())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in pending_ids {
+            let Some(record) = self.records.get_mut(&id) else {
+                continue;
+            };
             for slot in record.analysis_slots_mut() {
                 if let AnalysisState::Pending { key, stage } = slot {
                     *slot = AnalysisState::Interrupted {
@@ -442,4 +451,25 @@ mod tests {
         );
         assert!(ProductWorkspace::restore_persisted(bad_citation).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn interrupt_pending_versions_only_the_record_with_pending_analysis() {
+    use super::{AnalysisStage, ProductWorkspace, RecordOrigin};
+
+    let mut workspace = ProductWorkspace::new();
+    for id in ["pending", "stable"] {
+        workspace
+            .insert_record(id.into(), id.into(), RecordOrigin::Note, 0, 100, 0)
+            .unwrap();
+    }
+    workspace
+        .begin_analysis("pending", AnalysisStage::Transcribing)
+        .unwrap();
+    let pending = workspace.record_version("pending");
+    let stable = workspace.record_version("stable");
+    assert!(workspace.interrupt_pending());
+    assert_ne!(workspace.record_version("pending"), pending);
+    assert_eq!(workspace.record_version("stable"), stable);
 }

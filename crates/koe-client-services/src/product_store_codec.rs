@@ -4,6 +4,7 @@ use koe_engine::context::{AskMessage, AskRole, AskSession, AskStatus, SourceLine
 use koe_engine::domain::{MeetingMinutes, RecordingAggregate, SegmentId, UtteranceSegment};
 use koe_engine::minutes::encode_meeting_minutes_json;
 use koe_engine::product::*;
+use serde::de::IgnoredAny;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 use serde::{Deserialize, Serialize};
 
@@ -1071,6 +1072,51 @@ pub(super) fn encode(
     .map_err(|e| invalid(e.to_string()))?;
     bytes.extend_from_slice(&tail[1..]);
     Ok((bytes, updates))
+}
+
+pub(super) fn recovery_fragments(
+    raw: &str,
+    workspace: &ProductWorkspace,
+) -> Option<RecordJsonCache> {
+    fn value<'a, T: Deserialize<'a>>(input: &mut &'a str) -> Option<(T, &'a str)> {
+        let mut stream = serde_json::Deserializer::from_str(input).into_iter();
+        let parsed = stream.next()?.ok()?;
+        let (raw, rest) = input.split_at(stream.byte_offset());
+        *input = rest.trim_start();
+        Some((parsed, raw))
+    }
+
+    #[derive(Deserialize)]
+    struct RecordIdentity {
+        id: String,
+    }
+
+    // Recovery rewrites only changed records. Use the validated snapshot's fragments
+    // for this commit alone so normal saves still canonicalize legacy encodings.
+    let mut cursor = raw.trim_start().strip_prefix('{')?.trim_start();
+    loop {
+        let (key, _) = value::<String>(&mut cursor)?;
+        cursor = cursor.strip_prefix(':')?.trim_start();
+        if key == "records" {
+            break;
+        }
+        value::<IgnoredAny>(&mut cursor)?;
+        cursor = cursor.strip_prefix(',')?.trim_start();
+    }
+
+    cursor = cursor.strip_prefix('[')?.trim_start();
+    let mut fragments = RecordJsonCache::new();
+    while !cursor.starts_with(']') {
+        let (RecordIdentity { id }, raw) = value(&mut cursor)?;
+        let version = workspace.record_version(&id)?;
+        fragments.insert(id, (version, raw.as_bytes().into()));
+        if let Some(rest) = cursor.strip_prefix(',') {
+            cursor = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    (fragments.len() == workspace.records().len() && cursor.starts_with(']')).then_some(fragments)
 }
 
 pub(super) fn decode(raw: &str) -> Result<ProductWorkspace, StoreError> {

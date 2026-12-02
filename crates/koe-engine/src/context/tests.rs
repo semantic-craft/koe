@@ -180,7 +180,7 @@ fn incremental_index_matches_full_scores_and_deterministic_encoding() {
     let mut index = WorkspaceSearchIndex::default();
     let mut corpus = BTreeMap::new();
     let mut random = 19u32;
-    for step in 0..72 {
+    for _ in 0..72 {
         random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let record_id = ["a", "b", "c", "d"][(random >> 15) as usize % 4];
         if random.is_multiple_of(4) {
@@ -198,13 +198,13 @@ fn incremental_index_matches_full_scores_and_deterministic_encoding() {
             corpus.insert(record_id, segments.into_iter().rev().collect::<Vec<_>>());
         }
 
-        let bytes = index.to_bytes(step, &[7; 32]);
-        index = WorkspaceSearchIndex::from_bytes(&bytes, step, &[7; 32]).unwrap();
+        let bytes = index.try_to_bytes(&[7; 32]).unwrap();
+        index = WorkspaceSearchIndex::from_bytes(&bytes, &[7; 32]).unwrap();
         let mut rebuilt = WorkspaceSearchIndex::default();
         for (id, segments) in corpus.iter().rev() {
             rebuilt.upsert_record(id, segments);
         }
-        assert_eq!(bytes, rebuilt.to_bytes(step, &[7; 32]));
+        assert_eq!(bytes, rebuilt.try_to_bytes(&[7; 32]).unwrap());
 
         for scope in [None, Some(record_id), Some("missing")] {
             let documents: Vec<_> = corpus
@@ -246,7 +246,7 @@ fn index_decoder_rejects_structurally_invalid_payload_with_valid_checksum() {
     use crate::hash::sha256;
 
     let index = WorkspaceSearchIndex::default();
-    let valid = index.to_bytes(1, &[0; 32]);
+    let valid = index.try_to_bytes(&[0; 32]).unwrap();
     let mut oversized_count = valid[..valid.len() - 32].to_vec();
     let last = oversized_count.len() - 4;
     oversized_count[last..].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -254,8 +254,20 @@ fn index_decoder_rejects_structurally_invalid_payload_with_valid_checksum() {
     trailing.push(0);
     for mut data in [oversized_count, trailing] {
         data.extend_from_slice(&sha256(&data));
-        assert!(WorkspaceSearchIndex::from_bytes(&data, 1, &[0; 32]).is_err());
+        assert!(WorkspaceSearchIndex::from_bytes(&data, &[0; 32]).is_err());
     }
-    assert!(WorkspaceSearchIndex::from_bytes(&valid, 0, &[0; 32]).is_err());
-    assert!(WorkspaceSearchIndex::from_bytes(&valid, 1, &[1; 32]).is_err());
+    assert!(WorkspaceSearchIndex::from_bytes(&valid, &[1; 32]).is_err());
+}
+
+#[test]
+fn encoder_rejects_record_count_above_decoder_limit() {
+    let mut index = WorkspaceSearchIndex::default();
+    let segment = SegmentId::new(1).unwrap();
+    for id in 0..100_000 {
+        index.upsert_record(&format!("{id:06}"), &[(segment, "!")]);
+    }
+    let bytes = index.try_to_bytes(&[0; 32]).unwrap();
+    assert!(WorkspaceSearchIndex::from_bytes(&bytes, &[0; 32]).is_ok());
+    index.upsert_record("100000", &[(segment, "!")]);
+    assert!(index.try_to_bytes(&[0; 32]).is_none());
 }

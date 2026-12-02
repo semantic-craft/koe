@@ -87,27 +87,13 @@ impl Workspace {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct CachedIndex {
-    revision: u8,
-    digest: Option<Text>,
-    postings: Option<Text>,
-}
-
-impl CachedIndex {
-    fn from_workspace(workspace: Workspace, postings: Option<Text>) -> Self {
-        Self {
-            revision: workspace.revision,
-            digest: workspace.record.indexed(),
-            postings,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CacheFile {
     Missing,
     Corrupt,
-    Snapshot(CachedIndex),
+    Snapshot {
+        digest: Option<Text>,
+        postings: Option<Text>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -124,10 +110,11 @@ struct State {
 
 impl State {
     fn expected_cache(self) -> CacheFile {
-        CacheFile::Snapshot(CachedIndex::from_workspace(
-            self.disk,
-            self.disk.record.indexed(),
-        ))
+        let corpus = self.disk.record.indexed();
+        CacheFile::Snapshot {
+            digest: corpus,
+            postings: corpus,
+        }
     }
 }
 
@@ -154,6 +141,7 @@ enum Commit {
 enum Action {
     Transact(Change, Commit),
     Corrupt,
+    OmitPostings,
     RemoveCache,
     Reopen { can_write_cache: bool },
 }
@@ -162,7 +150,8 @@ enum Action {
 enum Mutant {
     Clean,
     KeepTrashedPostings,
-    AcceptWrongCacheRevision,
+    AcceptMissingPostings,
+    KeepStaleCacheAfterWriteFailure,
 }
 
 struct StoreIndexModel(Mutant);
@@ -204,6 +193,9 @@ impl ProtocolModel for StoreIndexModel {
                 can_write_cache: true,
             },
         ];
+        if state.cache == state.expected_cache() && state.disk.record.indexed().is_some() {
+            actions.push(Action::OmitPostings);
+        }
         if !state.uncertain && state.disk.revision < REVISION_BOUND {
             let changes: &[_] = match state.published.record {
                 Record::Absent => &[Change::Insert, Change::Preference],
@@ -252,12 +244,24 @@ impl ProtocolModel for StoreIndexModel {
                 if self.0 != Mutant::KeepTrashedPostings || change != Change::Trash {
                     next.index = candidate.record.indexed();
                 }
-                if commit == Commit::Success {
-                    next.cache =
-                        CacheFile::Snapshot(CachedIndex::from_workspace(candidate, next.index));
+                if candidate.record.indexed() != state.published.record.indexed() {
+                    if commit == Commit::Success {
+                        next.cache = CacheFile::Snapshot {
+                            digest: candidate.record.indexed(),
+                            postings: next.index,
+                        };
+                    } else if self.0 != Mutant::KeepStaleCacheAfterWriteFailure {
+                        next.cache = CacheFile::Missing;
+                    }
                 }
             }
             Action::Corrupt => next.cache = CacheFile::Corrupt,
+            Action::OmitPostings => {
+                next.cache = CacheFile::Snapshot {
+                    digest: state.disk.record.indexed(),
+                    postings: None,
+                };
+            }
             Action::RemoveCache => next.cache = CacheFile::Missing,
             Action::Reopen { can_write_cache } => {
                 next.uncertain = false;
@@ -267,18 +271,19 @@ impl ProtocolModel for StoreIndexModel {
                 next.encode_misses = 0;
                 let corpus = state.disk.record.indexed();
                 match state.cache {
-                    CacheFile::Snapshot(cache)
-                        if (cache.revision == state.disk.revision
-                            || self.0 == Mutant::AcceptWrongCacheRevision)
-                            && cache.digest == corpus =>
+                    CacheFile::Snapshot { digest, postings }
+                        if digest == corpus
+                            && (postings == corpus || self.0 == Mutant::AcceptMissingPostings) =>
                     {
-                        next.index = cache.postings;
+                        next.index = postings;
                     }
                     _ => {
                         next.index = corpus;
-                        if can_write_cache {
-                            next.cache = next.expected_cache();
-                        }
+                        next.cache = if can_write_cache {
+                            next.expected_cache()
+                        } else {
+                            CacheFile::Missing
+                        };
                     }
                 }
             }
@@ -321,12 +326,26 @@ impl ProtocolModel for StoreIndexModel {
             {
                 Err("uncertain commit published derived state".into())
             }
-            (Some(previous), Some(Action::Transact(change, Commit::CacheIo)))
-                if next.uncertain
-                    || next.published != previous.published.next(*change)
-                    || next.cache != previous.cache =>
-            {
-                Err("derived I/O failure disturbed a confirmed commit".into())
+            (
+                Some(previous),
+                Some(Action::Transact(change, commit @ (Commit::Success | Commit::CacheIo))),
+            ) => {
+                if next.uncertain || next.published != previous.published.next(*change) {
+                    return Err("derived I/O affected a confirmed primary commit".into());
+                }
+                let expected =
+                    if next.published.record.indexed() == previous.published.record.indexed() {
+                        previous.cache
+                    } else if *commit == Commit::Success {
+                        next.expected_cache()
+                    } else {
+                        CacheFile::Missing
+                    };
+                if next.cache == expected {
+                    Ok(())
+                } else {
+                    Err("incorrect cache retention after transaction".into())
+                }
             }
             (
                 _,
@@ -334,7 +353,7 @@ impl ProtocolModel for StoreIndexModel {
                     can_write_cache: true,
                 }),
             ) if next.cache != next.expected_cache() => {
-                Err("reopen accepted a stale cache revision instead of healing".into())
+                Err("reopen did not heal the rejected cache".into())
             }
             _ => Ok(()),
         }
@@ -369,7 +388,8 @@ fn store_index_safety_liveness_and_mutants() {
     );
     for (mutant, expected) in [
         (Mutant::KeepTrashedPostings, "live corpus"),
-        (Mutant::AcceptWrongCacheRevision, "stale cache revision"),
+        (Mutant::AcceptMissingPostings, "live corpus"),
+        (Mutant::KeepStaleCacheAfterWriteFailure, "cache retention"),
     ] {
         let outcome = explore_bfs(&StoreIndexModel(mutant), MAX_STATES);
         let ModelOutcome::InvariantViolation {
@@ -461,6 +481,10 @@ fn product_store_refines_index_model_through_failures_and_restart() {
         Action::Transact(Change::Trash, Commit::Success),
         Action::Transact(Change::Purge, Commit::Success),
         Action::Transact(Change::Insert, Commit::Success),
+        Action::OmitPostings,
+        Action::Reopen {
+            can_write_cache: true,
+        },
         Action::RemoveCache,
         Action::Reopen {
             can_write_cache: true,
@@ -505,6 +529,19 @@ fn product_store_refines_index_model_through_failures_and_restart() {
                     store = ProductStore::open(&path).unwrap();
                 }
                 Action::Corrupt => fs::write(&cache_path, b"corrupt").unwrap(),
+                Action::OmitPostings => {
+                    use koe_engine::{context::WorkspaceSearchIndex, hash::sha256};
+
+                    let mut empty = WorkspaceSearchIndex::default()
+                        .try_to_bytes(&[0; 32])
+                        .unwrap();
+                    let header = empty.len() - 36;
+                    empty[..header].copy_from_slice(&cache_before.as_ref().unwrap()[..header]);
+                    let body = empty.len() - 32;
+                    let checksum = sha256(&empty[..body]);
+                    empty[body..].copy_from_slice(&checksum);
+                    fs::write(&cache_path, empty).unwrap();
+                }
                 Action::RemoveCache => fs::remove_file(&cache_path).unwrap(),
                 Action::Transact(..) => unreachable!(),
             }
@@ -555,15 +592,13 @@ fn product_store_refines_index_model_through_failures_and_restart() {
         match next.cache {
             CacheFile::Missing => assert!(cache_after.is_none()),
             CacheFile::Corrupt => assert_eq!(cache_after.as_deref(), Some(b"corrupt".as_slice())),
-            CacheFile::Snapshot(cache) => {
+            CacheFile::Snapshot { .. } => {
+                let bytes = cache_after.as_ref().unwrap();
+                assert!(!bytes.is_empty());
                 if next.cache == state.cache {
                     assert_eq!(cache_after, cache_before, "{action:?}");
-                }
-                let bytes = cache_after.unwrap();
-                assert_eq!(&bytes[..8], b"KOEIDX01");
-                if cache.revision == next.published.revision {
-                    let revision = u64::from_le_bytes(bytes[12..20].try_into().unwrap());
-                    assert_eq!(revision, store.workspace().revision(), "{action:?}");
+                } else {
+                    assert_ne!(cache_after, cache_before, "{action:?}");
                 }
             }
         }

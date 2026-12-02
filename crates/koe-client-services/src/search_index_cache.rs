@@ -1,11 +1,11 @@
 use std::borrow::Cow;
 use std::fs::{self, File};
-use std::io::Read;
 use std::path::Path;
 
-use koe_client_base::atomic_fs::{reject_symlink_path, write_atomic};
+use koe_client_base::atomic_fs::{read_private_regular_file, write_atomic_private};
 use koe_client_base::fault_injection::{check, FsFaultPoint};
 use koe_engine::context::WorkspaceSearchIndex;
+use koe_engine::domain::UtteranceSegment;
 use koe_engine::hash::Sha256;
 use koe_engine::product::{ProductRecord, ProductWorkspace};
 
@@ -14,17 +14,27 @@ const CACHE_FILE: &str = "search-index.cache";
 pub(crate) fn open(directory: &Path, workspace: &ProductWorkspace) -> WorkspaceSearchIndex {
     let path = directory.join(CACHE_FILE);
     let digest = content_digest(workspace);
-    if let Some(index) = read_cache(&path).and_then(|bytes| {
-        WorkspaceSearchIndex::from_bytes(&bytes, workspace.revision(), &digest).ok()
+    let cached = read_private_regular_file(&path, WorkspaceSearchIndex::MAX_CACHE_BYTES)
+        .ok()
+        .and_then(|bytes| WorkspaceSearchIndex::from_bytes(&bytes, &digest).ok());
+    if let Some(index) = cached.filter(|index| {
+        index.matches_corpus(corpus(workspace).map(|(id, segments)| {
+            (
+                id,
+                segments
+                    .iter()
+                    .map(|segment| (segment.id, speaker(segment), segment.text.as_str())),
+            )
+        }))
     }) {
         return index;
     }
 
     let mut index = WorkspaceSearchIndex::default();
-    for (id, record) in workspace.records() {
-        update(&mut index, id, record);
+    for (id, segments) in corpus(workspace) {
+        upsert(&mut index, id, segments);
     }
-    write_cache(&path, workspace.revision(), &digest, &index);
+    write_cache(&path, &digest, &index);
     index
 }
 
@@ -35,27 +45,57 @@ pub(crate) fn refresh(
 ) {
     write_cache(
         &directory.join(CACHE_FILE),
-        workspace.revision(),
         &content_digest(workspace),
         index,
     );
 }
 
-pub(crate) fn update(index: &mut WorkspaceSearchIndex, id: &str, record: &ProductRecord) {
-    if !record.is_live() {
-        index.remove_record(id);
-        return;
+pub(crate) fn update(
+    index: &mut WorkspaceSearchIndex,
+    id: &str,
+    previous: Option<&ProductRecord>,
+    current: Option<&ProductRecord>,
+) -> bool {
+    let previous = live_segments(previous);
+    let current = live_segments(current);
+    if previous.len() == current.len()
+        && previous
+            .iter()
+            .zip(current)
+            .all(|(a, b)| a.id == b.id && a.text == b.text && speaker(a) == speaker(b))
+    {
+        return false;
     }
+    upsert(index, id, current);
+    true
+}
 
-    let segments: Vec<_> = record
-        .aggregate
-        .spine
-        .segments()
+fn corpus(workspace: &ProductWorkspace) -> impl Iterator<Item = (&str, &[UtteranceSegment])> {
+    workspace.records().iter().filter_map(|(id, record)| {
+        let segments = live_segments(Some(record));
+        (!segments.is_empty()).then_some((id.as_str(), segments))
+    })
+}
+
+fn live_segments(record: Option<&ProductRecord>) -> &[UtteranceSegment] {
+    record
+        .filter(|record| record.is_live())
+        .map_or(&[], |record| record.aggregate.spine.segments())
+}
+
+fn speaker(segment: &UtteranceSegment) -> &str {
+    segment.speaker.as_deref().unwrap_or_default()
+}
+
+fn upsert(index: &mut WorkspaceSearchIndex, id: &str, segments: &[UtteranceSegment]) {
+    let segments: Vec<_> = segments
         .iter()
         .map(|segment| {
-            let text = match segment.speaker.as_deref().filter(|name| !name.is_empty()) {
-                Some(speaker) => Cow::Owned(format!("{speaker} {}", segment.text)),
-                None => Cow::Borrowed(segment.text.as_str()),
+            let label = speaker(segment);
+            let text = if label.is_empty() {
+                Cow::Borrowed(segment.text.as_str())
+            } else {
+                Cow::Owned(format!("{label} {}", segment.text))
             };
             (segment.id, text)
         })
@@ -74,44 +114,32 @@ fn content_digest(workspace: &ProductWorkspace) -> [u8; 32] {
     }
 
     let mut hasher = Sha256::new();
-    for (id, record) in workspace.records() {
-        let segments = record.aggregate.spine.segments();
-        if !record.is_live() || segments.is_empty() {
-            continue;
-        }
-
+    for (id, segments) in corpus(workspace) {
         hash_string(&mut hasher, id);
         hasher.update(&(segments.len() as u64).to_le_bytes());
         for segment in segments {
             hasher.update(&segment.id.ordinal().to_le_bytes());
-            hash_string(&mut hasher, segment.speaker.as_deref().unwrap_or_default());
+            hash_string(&mut hasher, speaker(segment));
             hash_string(&mut hasher, &segment.text);
         }
     }
     hasher.finalize()
 }
 
-fn read_cache(path: &Path) -> Option<Vec<u8>> {
-    reject_symlink_path(path).ok()?;
-    let metadata = fs::symlink_metadata(path).ok()?;
-    let max = WorkspaceSearchIndex::MAX_CACHE_BYTES as u64;
-    if !metadata.is_file() || metadata.len() > max {
-        return None;
+fn write_cache(path: &Path, digest: &[u8; 32], index: &WorkspaceSearchIndex) {
+    let saved = check(FsFaultPoint::SearchIndexCacheWrite)
+        .ok()
+        .and_then(|()| index.try_to_bytes(digest))
+        .is_some_and(|bytes| write_atomic_private(path, &bytes).is_ok() && sync_parent(path));
+    if !saved && fs::remove_file(path).is_ok() {
+        sync_parent(path);
     }
-    let mut bytes = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(max + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= max).then_some(bytes)
 }
 
-fn write_cache(path: &Path, revision: u64, digest: &[u8; 32], index: &WorkspaceSearchIndex) {
-    if check(FsFaultPoint::SearchIndexCacheWrite).is_ok() {
-        let bytes = index.to_bytes(revision, digest);
-        if bytes.len() <= WorkspaceSearchIndex::MAX_CACHE_BYTES {
-            let _ = write_atomic(path, &bytes);
-        }
-    }
+fn sync_parent(path: &Path) -> bool {
+    path.parent().is_some_and(|parent| {
+        File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .is_ok()
+    })
 }

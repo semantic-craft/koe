@@ -101,38 +101,46 @@ fn for_each_cjk_bigram(text: &str, mut on_bigram: impl FnMut(u32)) -> u32 {
     char_len
 }
 
+fn latin_tokens(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphanumeric() {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                if i - start >= 2 {
+                    return Some(&text[start..i]);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        None
+    })
+}
+
 fn for_each_latin_term_with_scratch(
     text: &str,
     scratch: &mut String,
     mut on_term: impl FnMut(&str),
 ) {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphanumeric() {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
-                i += 1;
-            }
-            if i - start >= 2 {
-                let raw = &text[start..i];
-                let tok = if raw.bytes().all(|b| !b.is_ascii_uppercase()) {
-                    raw
-                } else {
-                    scratch.clear();
-                    scratch.push_str(raw);
-                    scratch.make_ascii_lowercase();
-                    scratch.as_str()
-                };
-                on_term(tok);
-                let stem = stem_latin_token(tok);
-                if stem != tok {
-                    on_term(stem);
-                }
-            }
+    for raw in latin_tokens(text) {
+        let tok = if raw.bytes().all(|b| !b.is_ascii_uppercase()) {
+            raw
         } else {
-            i += 1;
+            scratch.clear();
+            scratch.push_str(raw);
+            scratch.make_ascii_lowercase();
+            scratch.as_str()
+        };
+        on_term(tok);
+        let stem = stem_latin_token(tok);
+        if stem != tok {
+            on_term(stem);
         }
     }
 }
@@ -470,8 +478,23 @@ enum Term {
 
 type SegmentPostings = Vec<(SegmentId, u16)>;
 
-const MAX_CACHE_RECORDS: usize = 100_000;
-const MAX_CACHE_SEGMENTS: usize = 1_000_000;
+const CACHE_MAGIC: &[u8; 8] = b"KOEIDX01";
+const CACHE_VERSION: u32 = 2;
+const CACHE_HEADER_BYTES: usize = CACHE_MAGIC.len() + 4 + 32;
+const CACHE_CHECKSUM_BYTES: usize = 32;
+
+#[derive(Clone, Copy)]
+struct CacheLimits {
+    records: usize,
+    segments: usize,
+    bytes: usize,
+}
+
+const CACHE_LIMITS: CacheLimits = CacheLimits {
+    records: 100_000,
+    segments: 1_000_000,
+    bytes: 256 * 1024 * 1024,
+};
 
 #[derive(Debug, Clone, Default)]
 struct PostingList {
@@ -510,7 +533,7 @@ pub struct WorkspaceSearchIndex {
 
 impl WorkspaceSearchIndex {
     /// Maximum size of a supported encoded snapshot, including its header and checksum.
-    pub const MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
+    pub const MAX_CACHE_BYTES: usize = CACHE_LIMITS.bytes;
 
     /// Replaces all indexed segments for a record. An empty slice removes the record.
     pub fn upsert_record(&mut self, record_id: &str, segments: &[(SegmentId, &str)]) {
@@ -661,10 +684,85 @@ impl WorkspaceSearchIndex {
             .collect()
     }
 
-    /// Encodes a deterministic cache bound to the given workspace revision and corpus digest.
+    /// Verifies the ordered nonempty records, segment lengths and presence of indexable
+    /// terms against the source corpus. Segment inputs are ID, speaker label and text.
     #[must_use]
-    pub fn to_bytes(&self, workspace_revision: u64, content_digest: &[u8; 32]) -> Vec<u8> {
-        let mut bytes = cache_header(workspace_revision, content_digest);
+    pub fn matches_corpus<'a, S>(&self, records: impl Iterator<Item = (&'a str, S)>) -> bool
+    where
+        S: Iterator<Item = (SegmentId, &'a str, &'a str)>,
+    {
+        let mut indexed = self.records.iter();
+        for (record_id, segments) in records {
+            let Some((id, record)) = indexed.next() else {
+                return false;
+            };
+            if id.as_ref() != record_id {
+                return false;
+            }
+
+            let covered: BTreeSet<_> = record
+                .terms
+                .iter()
+                .flat_map(|term| self.postings[term].records[id].iter().map(|(id, _)| *id))
+                .collect();
+            let actual = record
+                .lengths
+                .iter()
+                .map(|(&id, &len)| (id, len, covered.contains(&id)));
+            let expected = segments.map(|(id, speaker, text)| {
+                let (text_len, text_terms) = segment_shape(text);
+                let (speaker_len, speaker_terms) = segment_shape(speaker);
+                let len = text_len
+                    .saturating_add(speaker_len)
+                    .saturating_add(u32::from(!speaker.is_empty()));
+                (id, len, text_terms || speaker_terms)
+            });
+            if !actual.eq(expected) {
+                return false;
+            }
+        }
+        indexed.next().is_none()
+    }
+
+    /// Encodes a deterministic snapshot for the corpus. Returns `None` if it exceeds
+    /// the decoder's size limits or storage for the encoded snapshot cannot be reserved.
+    #[must_use]
+    pub fn try_to_bytes(&self, content_digest: &[u8; 32]) -> Option<Vec<u8>> {
+        self.encode_cache(content_digest, CACHE_LIMITS)
+    }
+
+    fn cache_size(&self, limits: CacheLimits) -> Option<usize> {
+        if self.records.len() > limits.records || self.doc_count > limits.segments {
+            return None;
+        }
+        let mut size = CACHE_HEADER_BYTES + 4 + CACHE_CHECKSUM_BYTES;
+        for (id, record) in &self.records {
+            size = size.checked_add(12 + id.len() + 8 * record.lengths.len())?;
+            if size > limits.bytes {
+                return None;
+            }
+            for term in &record.terms {
+                let term_bytes = match term {
+                    Term::Cjk(_) => 5,
+                    Term::Latin(word) => 5 + word.len(),
+                };
+                let posting_count = self.postings[term].records[id].len();
+                size = size.checked_add(term_bytes + 4 + 6 * posting_count)?;
+                if size > limits.bytes {
+                    return None;
+                }
+            }
+        }
+        (size <= limits.bytes).then_some(size)
+    }
+
+    fn encode_cache(&self, content_digest: &[u8; 32], limits: CacheLimits) -> Option<Vec<u8>> {
+        let size = self.cache_size(limits)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).ok()?;
+        bytes.extend_from_slice(CACHE_MAGIC);
+        put_u32(&mut bytes, CACHE_VERSION);
+        bytes.extend_from_slice(content_digest);
         put_u32(&mut bytes, self.records.len() as u32);
         for (id, record) in &self.records {
             put_string(&mut bytes, id);
@@ -695,39 +793,46 @@ impl WorkspaceSearchIndex {
         }
         let checksum = sha256(&bytes);
         bytes.extend_from_slice(&checksum);
-        bytes
+        debug_assert_eq!(size, bytes.len());
+        Some(bytes)
     }
 
-    /// Decodes the cache if its format, checksum, corpus digest and revision are valid.
+    /// Decodes a cache with the expected format and corpus digest.
     ///
     /// Returns an error for malformed, oversized, truncated or mismatched caches.
-    pub fn from_bytes(
+    pub fn from_bytes(bytes: &[u8], expected_digest: &[u8; 32]) -> Result<Self, String> {
+        Self::decode_cache(bytes, expected_digest, CACHE_LIMITS)
+    }
+
+    fn decode_cache(
         bytes: &[u8],
-        expected_revision: u64,
         expected_digest: &[u8; 32],
+        limits: CacheLimits,
     ) -> Result<Self, String> {
-        let header = cache_header(expected_revision, expected_digest);
-        if bytes.len() > Self::MAX_CACHE_BYTES || !bytes.starts_with(&header) {
+        if bytes.len() > limits.bytes
+            || !bytes.starts_with(CACHE_MAGIC)
+            || bytes.get(CACHE_MAGIC.len()..CACHE_MAGIC.len() + 4)
+                != Some(&CACHE_VERSION.to_le_bytes())
+            || bytes.get(CACHE_HEADER_BYTES - 32..CACHE_HEADER_BYTES) != Some(expected_digest)
+        {
             return Err("search index cache header mismatch".into());
         }
-        let Some((data, checksum)) = bytes.split_last_chunk::<32>() else {
+        let Some((data, checksum)) = bytes.split_last_chunk::<CACHE_CHECKSUM_BYTES>() else {
             return Err("truncated search index cache".into());
         };
         if sha256(data) != *checksum {
             return Err("search index cache checksum mismatch".into());
         }
-        data.get(header.len()..)
-            .and_then(decode_records)
+        data.get(CACHE_HEADER_BYTES..)
+            .and_then(|data| decode_records(data, limits))
             .ok_or_else(|| "invalid search index cache payload".into())
     }
 }
 
-fn cache_header(revision: u64, digest: &[u8; 32]) -> Vec<u8> {
-    let mut header = b"KOEIDX01".to_vec();
-    put_u32(&mut header, 1);
-    header.extend_from_slice(&revision.to_le_bytes());
-    header.extend_from_slice(digest);
-    header
+fn segment_shape(text: &str) -> (u32, bool) {
+    let mut cjk = false;
+    let length = for_each_cjk_bigram(text, |_| cjk = true);
+    (length, cjk || latin_tokens(text).next().is_some())
 }
 
 fn put_u32(bytes: &mut Vec<u8>, value: u32) {
@@ -824,11 +929,11 @@ impl<'a> CacheReader<'a> {
     }
 }
 
-fn decode_records(bytes: &[u8]) -> Option<WorkspaceSearchIndex> {
+fn decode_records(bytes: &[u8], limits: CacheLimits) -> Option<WorkspaceSearchIndex> {
     let mut reader = CacheReader(bytes);
     let mut index = WorkspaceSearchIndex::default();
     let count = reader.count(20)?;
-    if count > MAX_CACHE_RECORDS {
+    if count > limits.records {
         return None;
     }
     let mut last_id = None;
@@ -838,7 +943,7 @@ fn decode_records(bytes: &[u8]) -> Option<WorkspaceSearchIndex> {
             return None;
         }
         last_id = Some(id);
-        let lengths = reader.segments(MAX_CACHE_SEGMENTS - index.doc_count)?;
+        let lengths = reader.segments(limits.segments - index.doc_count)?;
         let mut postings = BTreeMap::new();
         for _ in 0..reader.count(15)? {
             let term = reader.term()?;
@@ -853,4 +958,45 @@ fn decode_records(bytes: &[u8]) -> Option<WorkspaceSearchIndex> {
         index.insert_record(id.into(), lengths, postings);
     }
     reader.0.is_empty().then_some(index)
+}
+
+#[cfg(test)]
+mod cache_limit_tests {
+    use super::*;
+
+    #[test]
+    fn identical_encode_and_decode_budgets_accept_boundaries_and_reject_one_over() {
+        let mut index = WorkspaceSearchIndex::default();
+        let first = SegmentId::new(1).unwrap();
+        let second = SegmentId::new(2).unwrap();
+        index.upsert_record("a", &[(first, "会议 alpha"), (second, "ALPHA")]);
+        index.upsert_record("b", &[(first, "beta")]);
+        let digest = [3; 32];
+        let serialized = index.try_to_bytes(&digest).unwrap();
+        let limits = CacheLimits {
+            records: 2,
+            segments: 3,
+            bytes: serialized.len(),
+        };
+        assert_eq!(index.encode_cache(&digest, limits).unwrap(), serialized);
+        assert!(WorkspaceSearchIndex::decode_cache(&serialized, &digest, limits).is_ok());
+
+        for smaller in [
+            CacheLimits {
+                records: limits.records - 1,
+                ..limits
+            },
+            CacheLimits {
+                segments: limits.segments - 1,
+                ..limits
+            },
+            CacheLimits {
+                bytes: limits.bytes - 1,
+                ..limits
+            },
+        ] {
+            assert!(index.encode_cache(&digest, smaller).is_none());
+            assert!(WorkspaceSearchIndex::decode_cache(&serialized, &digest, smaller).is_err());
+        }
+    }
 }

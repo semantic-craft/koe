@@ -21,12 +21,8 @@ mod record;
 pub use capture::CaptureLaneRecord;
 pub use record::{PersistedProductRecord, RestoredProductRecord, TranscriptFinal};
 mod capture_timeline;
-pub use capture_timeline::{CaptureSpan, place_capture_span};
-// Restored records enter the same versioned catalog as newly created records.
-mod state {
-    use super::WorkspaceMap as BTreeMap;
-    include!("state.rs");
-}
+pub use capture_timeline::{place_capture_span, CaptureSpan};
+mod state;
 pub use state::PersistedWorkspaceState;
 mod transcript_edit;
 pub use transcript_edit::{
@@ -47,7 +43,7 @@ pub use markdown_export::{MarkdownExportOptions, format_day_markdown, format_rec
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::context::{AskSession, ContextSearchIndex, ScoringMode};
@@ -422,44 +418,29 @@ pub struct WorkspaceState {
     pub last_ask_operation: Option<u64>,
 }
 
-#[derive(Debug, Clone)]
-struct WorkspaceMap<K, V> {
-    values: BTreeMap<K, V>,
-    versions: BTreeMap<K, u64>,
+#[derive(Debug, Clone, Default)]
+struct VersionedRecords {
+    values: BTreeMap<RecordId, ProductRecord>,
+    versions: BTreeMap<RecordId, u64>,
 }
 
-impl<K, V> WorkspaceMap<K, V> {
-    const fn new() -> Self {
-        Self {
-            values: BTreeMap::new(),
-            versions: BTreeMap::new(),
-        }
-    }
-}
-
-impl<K, V> Deref for WorkspaceMap<K, V> {
-    type Target = BTreeMap<K, V>;
+impl Deref for VersionedRecords {
+    type Target = BTreeMap<RecordId, ProductRecord>;
 
     fn deref(&self) -> &Self::Target {
         &self.values
     }
 }
 
-impl<K: Ord, V: PartialEq> PartialEq for WorkspaceMap<K, V> {
+impl PartialEq for VersionedRecords {
     fn eq(&self, other: &Self) -> bool {
         self.values == other.values
     }
 }
 
-impl<K: Ord, V: Eq> Eq for WorkspaceMap<K, V> {}
+impl Eq for VersionedRecords {}
 
-impl DerefMut for WorkspaceMap<String, SourcedItem> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.values
-    }
-}
-
-impl<'a> IntoIterator for &'a WorkspaceMap<RecordId, ProductRecord> {
+impl<'a> IntoIterator for &'a VersionedRecords {
     type Item = (&'a RecordId, &'a ProductRecord);
     type IntoIter = std::collections::btree_map::Iter<'a, RecordId, ProductRecord>;
 
@@ -468,7 +449,7 @@ impl<'a> IntoIterator for &'a WorkspaceMap<RecordId, ProductRecord> {
     }
 }
 
-impl WorkspaceMap<RecordId, ProductRecord> {
+impl VersionedRecords {
     fn insert(&mut self, id: RecordId, record: ProductRecord) -> Option<ProductRecord> {
         self.versions.insert(id.clone(), next_record_version());
         self.values.insert(id, record)
@@ -479,15 +460,6 @@ impl WorkspaceMap<RecordId, ProductRecord> {
         let record = self.values.get_mut(id)?;
         *version = next_record_version();
         Some(record)
-    }
-
-    fn values_mut(&mut self) -> impl Iterator<Item = &mut ProductRecord> {
-        self.values.iter_mut().map(|(id, record)| {
-            if let Some(version) = self.versions.get_mut(id) {
-                *version = next_record_version();
-            }
-            record
-        })
     }
 
     fn remove(&mut self, id: &str) -> Option<ProductRecord> {
@@ -511,8 +483,8 @@ pub struct ProductWorkspace {
     purged_bean_file_ids: BTreeSet<u32>,
     revision: u64,
     next_operation: u64,
-    records: WorkspaceMap<RecordId, ProductRecord>,
-    items: WorkspaceMap<String, SourcedItem>,
+    records: VersionedRecords,
+    items: BTreeMap<String, SourcedItem>,
     ask_session: AskSession,
     ask_scope: SearchScope,
     pending_ask: Option<AskRequest>,
@@ -536,8 +508,8 @@ impl ProductWorkspace {
             purged_bean_file_ids: BTreeSet::new(),
             revision: 0,
             next_operation: 1,
-            records: WorkspaceMap::new(),
-            items: WorkspaceMap::new(),
+            records: VersionedRecords::default(),
+            items: BTreeMap::new(),
             ask_session: AskSession::new("product-ask", 0),
             ask_scope: SearchScope::All,
             pending_ask: None,
