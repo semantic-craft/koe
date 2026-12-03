@@ -218,6 +218,7 @@ fn queued_offline_pull_not_hijacked_by_aborted_live_capture() {
         ogg_opus_bytes,
         raw_opus_frames: raw_opus.to_vec(),
         is_realtime: false,
+        is_complete: true,
         base_slice_offset: 0,
     });
 

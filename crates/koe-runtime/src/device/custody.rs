@@ -1,19 +1,25 @@
 use crate::*;
 use koe_engine::hash::sha256_hex;
-use koe_engine::session::{CustodyReceipt, TransferPhaseTag};
+use koe_engine::models::OfflineFileEntry;
+use koe_engine::session::{CustodyReceipt, TransferPhaseTag, TRANSFER_ERR_BUFFER_LIMIT};
 use koe_engine::wav::{OpusWave, WAV_SAMPLE_RATE};
 use std::collections::HashMap;
 
 pub(super) struct CatalogRecord<'a> {
+    file: &'a OfflineFileEntry,
     pub(super) synced: bool,
     pub(super) latest_record: Option<&'a ProductRecord>,
 }
 
 impl KoeRuntime {
-    fn has_saved_audio(&self, record: &ProductRecord) -> bool {
+    fn has_saved_audio(&self, record: &ProductRecord, file: Option<&OfflineFileEntry>) -> bool {
         let id = &record.aggregate.recording_id;
         // Live subtitles can set the duration before the original Opus is saved.
         record.aggregate.duration_ms > 0
+            && (!id.starts_with("live-") || file.is_none_or(|file| {
+                file.end_time == Some(0) || !file.has_duration()
+                    || record.aggregate.duration_ms >= u64::from(file.duration_ms)
+            }))
             && (recording_assets::opus_path(&self.root, id).is_ok_and(|p| p.is_file())
                 || ((!id.starts_with("live-") || record.aggregate.spine.is_empty())
                     && recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.is_file())))
@@ -34,6 +40,7 @@ impl KoeRuntime {
         {
             return Some(id.clone());
         }
+        let file = self.device.session.catalog.iter().find(|file| file.file_id == file_id);
         self.workspace()
             .records()
             .values()
@@ -42,7 +49,7 @@ impl KoeRuntime {
                     && record.origin == RecordOrigin::Bean
                     && record.all_day.is_none()
                     && record.aggregate.file_id == file_id
-                    && !self.has_saved_audio(record)
+                    && !self.has_saved_audio(record, file)
             })
             .max_by_key(|record| record.aggregate.created_at_epoch_sec)
             .map(|record| record.aggregate.recording_id.clone())
@@ -55,11 +62,12 @@ impl KoeRuntime {
         if self.device.session.has_disk_custody(file_id) {
             return true;
         }
+        let file = self.device.session.catalog.iter().find(|file| file.file_id == file_id);
         self.workspace().records().values().any(|record| {
             record.origin == RecordOrigin::Bean
                 && record.all_day.is_none()
                 && record.aggregate.file_id == file_id
-                && self.has_saved_audio(record)
+                && self.has_saved_audio(record, file)
         })
     }
 
@@ -73,6 +81,7 @@ impl KoeRuntime {
                 (
                     file.file_id,
                     CatalogRecord {
+                        file,
                         synced: session.has_disk_custody(file.file_id),
                         latest_record: None,
                     },
@@ -89,7 +98,7 @@ impl KoeRuntime {
             let Some(entry) = index.get_mut(&record.aggregate.file_id) else {
                 continue;
             };
-            entry.synced = entry.synced || self.has_saved_audio(record);
+            entry.synced = entry.synced || self.has_saved_audio(record, Some(entry.file));
             // Equal timestamps favor the last record in workspace order, as max_by_key did.
             if record.is_live()
                 && entry.latest_record.is_none_or(|latest: &ProductRecord| {
@@ -103,11 +112,16 @@ impl KoeRuntime {
     }
 
     pub(crate) fn maybe_start_auto_offline_pull(&mut self) -> bool {
+        let transfer = self.device.session.transfer;
+        let skip_oversized = !self.is_quitting() && transfer.phase == TransferPhaseTag::Failed
+            && transfer.error_code == TRANSFER_ERR_BUFFER_LIMIT
+            && self.device.auto_pull_attempted.contains(&transfer.file_id);
         if !self.device.is_connected()
             || self.is_device_busy()
             || self.device.session.pending_realtime_subscribe
             || self.device.session.active_file_id.is_some()
-            || !matches!(self.device.session.transfer.phase, TransferPhaseTag::Idle)
+            || (transfer.phase != TransferPhaseTag::Idle && !skip_oversized)
+            || !self.device.finalized.is_empty()
             || self.device.session.is_catalog_loading()
         {
             return false;
@@ -128,6 +142,9 @@ impl KoeRuntime {
             })
             .map(|entry| (entry.file_id, entry.duration_ms));
         if let Some((file_id, duration_ms)) = next {
+            if skip_oversized {
+                self.set_error(format!("录音豆文件 {} 超过单档缓冲上限，已跳过", transfer.file_id));
+            }
             self.device.auto_pull_attempted.insert(file_id);
             let frame = self.device.session.begin_offline_pull(file_id, duration_ms);
             self.device.outbound.push(frame);
@@ -179,9 +196,13 @@ impl KoeRuntime {
             let has_audio = if let Some(has_audio) = reused_audio {
                 has_audio
             } else {
+                let repairing = !is_realtime && saved_record.is_some_and(|r| {
+                    r.aggregate.duration_ms < entry.duration_ms && self.has_saved_audio(r, None)
+                });
+                let preview_id = if repairing { format!("{id}-{}", &digest[..16]) } else { id.clone() };
                 let decoded = recording_assets::save_opus_decoded_wav(
                     &self.root,
-                    &id,
+                    &preview_id,
                     &recording.raw_opus_frames,
                     &entry.marks_ms,
                     factory,
@@ -189,6 +210,20 @@ impl KoeRuntime {
                 let opus_result =
                     recording_assets::save_opus(&self.root, &id, &recording.ogg_opus_bytes)
                         .map_err(|e| format!("原始录音保存失败：{e}"));
+                if repairing && opus_result.is_ok() {
+                    let path = recording_assets::audio_path(&self.root, &id)?;
+                    koe_client_base::atomic_fs::reject_symlink_path(&path).map_err(|e| e.to_string())?;
+                    let result = if decoded {
+                        std::fs::rename(recording_assets::audio_path(&self.root, &preview_id)?, &path)
+                    } else if path.exists() {
+                        std::fs::remove_file(&path)
+                    } else { Ok(()) };
+                    result.and_then(|()| std::fs::File::open(self.root.join("audio"))?.sync_all())
+                        .map_err(|e| format!("补齐录音保存失败：{e}"))?;
+                }
+                if repairing && decoded && opus_result.is_err() {
+                    let _ = std::fs::remove_file(recording_assets::audio_path(&self.root, &preview_id)?);
+                }
                 self.refresh_audio_storage_summary();
                 opus_result?;
                 decoded
@@ -231,7 +266,8 @@ impl KoeRuntime {
             if was_trashed {
                 self.clear_undo_trash_for(&id);
             }
-            if reused_audio.is_none()
+            if self.device.finalized[0].is_complete
+                && reused_audio.is_none()
                 && self
                     .workspace()
                     .record(&id)
@@ -324,8 +360,207 @@ mod tests {
             ogg_opus_bytes,
             raw_opus_frames,
             is_realtime: base_slice_offset != 0,
+            is_complete: true,
             base_slice_offset,
         }
+    }
+
+    fn rx(command: u8, payload: &[u8]) -> Vec<u8> {
+        use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
+        let mut bytes = RX_MAGIC.to_vec();
+        bytes.extend_from_slice(&[1, 0x1a, command]);
+        bytes.extend_from_slice(&u16::try_from(payload.len() + 10).unwrap().to_le_bytes());
+        bytes.extend_from_slice(payload);
+        bytes.push(ProtocolFrame::checksum(&bytes));
+        bytes
+    }
+
+    fn closed_file(file_id: u32, duration_ms: u32) -> koe_engine::models::OfflineFileEntry {
+        koe_engine::models::OfflineFileEntry {
+            file_id,
+            duration_ms,
+            end_time: Some(200),
+        }
+    }
+
+    fn file_head(runtime: &mut KoeRuntime, file_id: u32, size: u32) {
+        let mut head = file_id.to_le_bytes().to_vec();
+        head.extend_from_slice(&size.to_le_bytes());
+        runtime.ingest_ble_chunk(&rx(7, &head), 100);
+    }
+
+    fn plain_slices(runtime: &mut KoeRuntime, start: u32, count: u32) {
+        let mut raw = [0; OPUS_FRAME_BYTES];
+        raw[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+        let mut payload = Vec::new();
+        for seq in start..start + count {
+            payload.extend_from_slice(&seq.to_le_bytes());
+            payload.push(0);
+            payload.extend_from_slice(&raw);
+            payload.push(0);
+        }
+        runtime.ingest_ble_chunk(&rx(8, &payload), 100);
+    }
+
+    fn interrupted_prefix(runtime: &mut KoeRuntime) -> String {
+        runtime.device.session.set_session_key([1; 32]);
+        file_head(runtime, 90, u32::MAX);
+        plain_slices(runtime, 0, 25);
+        let id = runtime.workspace().records().keys().next().unwrap().clone();
+        assert!(id.starts_with("live-"));
+        runtime.device.session.on_transport_interrupted();
+        runtime.device.collect_finalized();
+        runtime.save_captures(101).unwrap();
+        assert_eq!(runtime.workspace().record(&id).unwrap().aggregate.duration_ms, 500);
+        assert!(recording_assets::opus_path(&runtime.root, &id).unwrap().is_file());
+        id
+    }
+
+    #[test]
+    fn a2_interrupted_prefix_cannot_authorize_hardware_reclaim() {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        interrupted_prefix(&mut runtime);
+        assert!(runtime.device.session.request_reclaim_bean_file(90).is_err());
+    }
+
+    #[test]
+    fn a2_closed_catalog_repairs_saved_live_prefix_after_reopen() {
+        use koe_engine::{commands::DeviceCommands, transport::SLICE_RECORD_BYTES};
+
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let id = interrupted_prefix(&mut runtime);
+        drop(runtime);
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.device.session.set_session_key([1; 32]);
+        runtime.device.session.catalog = vec![closed_file(90, 2_000)];
+        assert!(!runtime.is_device_file_synced(90));
+        assert!(!runtime.catalog_record_index()[&90].synced);
+
+        runtime.poll_timers(0, 200);
+        assert!(runtime.drain_outbound_ble_frames().contains(
+            &DeviceCommands::start_transport_audio_file(90, 0, 0)
+        ));
+        file_head(&mut runtime, 90, 100 * SLICE_RECORD_BYTES as u32);
+        plain_slices(&mut runtime, 0, 100);
+        let opus_path = recording_assets::opus_path(&dir.0, &id).unwrap();
+        let wav_path = recording_assets::audio_path(&dir.0, &id).unwrap();
+        let old_opus = fs::read(&opus_path).unwrap();
+        let old_wav = fs::read(&wav_path).unwrap();
+        let fault = arm_fs_fault(FsFaultPoint::AtomicRename, 1, "fixture repair full");
+        runtime.ingest_ble_chunk(&rx(0x0a, &90u32.to_le_bytes()), 200);
+        assert!(runtime.error_str().is_some_and(|message| message.contains("fixture repair full")));
+        assert_eq!(fs::read(&opus_path).unwrap(), old_opus);
+        assert_eq!(fs::read(&wav_path).unwrap(), old_wav);
+        assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 2);
+        assert!(runtime.device.session.request_reclaim_bean_file(90).is_err());
+        drop(fault);
+        runtime.poll_timers(0, 201);
+        assert_eq!(runtime.workspace().records().len(), 1);
+        assert_eq!(
+            runtime.workspace().record(&id).unwrap().aggregate.duration_ms,
+            2_000,
+            "save error: {:?}",
+            runtime.error_str(),
+        );
+        let mut raw = [0; OPUS_FRAME_BYTES];
+        raw[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+        assert_eq!(fs::read(opus_path).unwrap(), OggOpus::mux_raw_frames(&raw.repeat(100)));
+        assert_eq!(fs::metadata(wav_path).unwrap().len(), 44 + 100 * 1920);
+        assert!(runtime.device.session.request_reclaim_bean_file(90).is_ok());
+        assert!(runtime.catalog_record_index()[&90].synced);
+        drop(runtime);
+        let mut reopened = KoeRuntime::open(&dir.0).unwrap();
+        reopened.device.session.catalog = vec![closed_file(90, 2_000)];
+        assert!(reopened.is_device_file_synced(90));
+        assert!(reopened.catalog_record_index()[&90].synced);
+    }
+
+    #[test]
+    fn a2_catalog_duration_rounding_does_not_repull_saved_offline_audio() {
+        use koe_engine::{commands::DeviceCommands, transport::SLICE_RECORD_BYTES};
+
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        file_head(&mut runtime, 90, 97 * SLICE_RECORD_BYTES as u32);
+        plain_slices(&mut runtime, 0, 97);
+        runtime.ingest_ble_chunk(&rx(0x0a, &90u32.to_le_bytes()), 100);
+        let id = runtime.workspace().records().keys().next().unwrap().clone();
+        assert!(id.starts_with("bean-"));
+        assert_eq!(runtime.workspace().record(&id).unwrap().aggregate.duration_ms, 1_940);
+        let path = recording_assets::opus_path(&dir.0, &id).unwrap();
+        let old = fs::read(&path).unwrap();
+        drop(runtime);
+
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.device.session.set_session_key([1; 32]);
+        runtime.device.session.catalog = vec![closed_file(90, 2_000)];
+        assert!(runtime.is_device_file_synced(90));
+        assert!(runtime.catalog_record_index()[&90].synced);
+        runtime.poll_timers(0, 200);
+        assert!(!runtime.drain_outbound_ble_frames().contains(
+            &DeviceCommands::start_transport_audio_file(90, 0, 0)
+        ));
+        assert_eq!(runtime.workspace().records().len(), 1);
+        assert_eq!(fs::read(path).unwrap(), old);
+    }
+
+    #[test]
+    fn a2_oversized_auto_pull_does_not_block_next_file() {
+        use koe_engine::{commands::DeviceCommands, transport::SLICE_RECORD_BYTES};
+
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.device.session.set_session_key([1; 32]);
+        runtime.device.session.catalog = vec![closed_file(90, 40_000_000), closed_file(91, 400)];
+        runtime.poll_timers(0, 100);
+        assert!(runtime.drain_outbound_ble_frames().contains(
+            &DeviceCommands::start_transport_audio_file(90, 0, 0)
+        ));
+        let slices = (256 * 1024 * 1024) / OPUS_FRAME_BYTES;
+        file_head(&mut runtime, 90, (slices as u32 + 1) * SLICE_RECORD_BYTES as u32);
+        runtime.device.session.opus_buffer = vec![0; slices * OPUS_FRAME_BYTES];
+        plain_slices(&mut runtime, slices as u32, 1);
+        assert!(runtime.drain_outbound_ble_frames().contains(
+            &DeviceCommands::start_transport_audio_file(91, 0, 0)
+        ));
+        assert!(runtime.device.session.request_reclaim_bean_file(90).is_err());
+        assert!(runtime.error_str().is_some_and(|message| message.contains("90")));
+        file_head(&mut runtime, 91, 20 * SLICE_RECORD_BYTES as u32);
+        plain_slices(&mut runtime, 0, 20);
+        runtime.ingest_ble_chunk(&rx(0x0a, &91u32.to_le_bytes()), 100);
+        assert!(runtime.device.session.request_reclaim_bean_file(91).is_ok());
+        assert!(!runtime.is_device_file_synced(90));
+    }
+
+    #[test]
+    fn a2_disk_write_failure_backpressures_next_offline_pull() {
+        use koe_engine::{commands::DeviceCommands, transport::SLICE_RECORD_BYTES};
+
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.device.session.set_session_key([1; 32]);
+        runtime.device.session.catalog = vec![closed_file(90, 400), closed_file(91, 400)];
+        runtime.poll_timers(0, 100);
+        assert!(runtime.drain_outbound_ble_frames().contains(
+            &DeviceCommands::start_transport_audio_file(90, 0, 0)
+        ));
+        file_head(&mut runtime, 90, 20 * SLICE_RECORD_BYTES as u32);
+        plain_slices(&mut runtime, 0, 20);
+        let fault = arm_fs_fault(FsFaultPoint::AtomicWrite, 2, "fixture disk full");
+        runtime.ingest_ble_chunk(&rx(0x0a, &90u32.to_le_bytes()), 100);
+        assert!(runtime.error_str().is_some_and(|message| message.contains("fixture disk full")));
+        assert_eq!(runtime.device.finalized.len(), 1);
+        let next = DeviceCommands::start_transport_audio_file(91, 0, 0);
+        assert!(!runtime.drain_outbound_ble_frames().contains(&next));
+        assert_eq!(runtime.device.session.active_file_id, None);
+        drop(fault);
+
+        runtime.poll_timers(0, 101);
+        assert!(runtime.device.finalized.is_empty());
+        assert!(runtime.device.session.request_reclaim_bean_file(90).is_ok());
+        assert!(runtime.drain_outbound_ble_frames().contains(&next));
     }
 
     #[test]

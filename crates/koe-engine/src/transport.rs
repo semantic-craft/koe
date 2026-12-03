@@ -92,16 +92,17 @@ impl TransportSliceProcessor {
         frame: &[u8],
         decryptor: Option<&AesCtrStreamDecrypt>,
     ) -> UnpackedSliceBatch {
-        Self::unpack_frame_from(frame, decryptor, 0)
+        Self::unpack_frame_from(frame, decryptor, 0, false)
     }
 
     /// Unpacks all 166-byte slice records starting at packet offset 9 whose sequence number is
-    /// strictly monotonic and `>= min_sequence`, skipping retransmitted or duplicate records.
+    /// monotonic and `>= min_sequence`, skipping duplicates and optionally stopping at gaps.
     #[must_use]
     pub fn unpack_frame_from(
         frame: &[u8],
         decryptor: Option<&AesCtrStreamDecrypt>,
         min_sequence: u32,
+        require_contiguous: bool,
     ) -> UnpackedSliceBatch {
         if frame.len() < 9 + 165 {
             return UnpackedSliceBatch::default();
@@ -128,6 +129,9 @@ impl TransportSliceProcessor {
                     i += 1;
                 }
                 continue;
+            }
+            if require_contiguous && seq > next_min_seq {
+                break;
             }
             next_min_seq = seq.saturating_add(1);
             if SliceMark::is_mark(flags) {
@@ -250,7 +254,7 @@ mod tests {
         }
         frame.push(0x00);
 
-        let batch = TransportSliceProcessor::unpack_frame_from(&frame, Some(&dec), 10);
+        let batch = TransportSliceProcessor::unpack_frame_from(&frame, Some(&dec), 10, false);
         assert_eq!(batch.slice_count, 2);
         assert_eq!(batch.wire_record_bytes(), 332);
         assert_eq!(batch.marked_sequences, vec![10]);

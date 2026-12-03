@@ -358,7 +358,7 @@ impl TransportSession {
                 {
                     self.stream_base_slices = 0;
                 }
-                let retries_used = if is_resuming_same_file {
+                let retries_used = if self.active_file_id == Some(head.secret.file_id) {
                     match self.runtime_state {
                         TransferRuntimeState::PullingOffline { retries_used, .. }
                         | TransferRuntimeState::Suspended { retries_used, .. } => {
@@ -497,11 +497,6 @@ impl TransportSession {
             ) {
                 return;
             }
-            if let TransferRuntimeState::PullingOffline { inactivity_ms, .. } =
-                &mut self.runtime_state
-            {
-                *inactivity_ms = 0;
-            }
             if let TransferRuntimeState::StreamingRealtime {
                 quiet_drain_elapsed_ms: Some(waited),
                 ..
@@ -514,11 +509,13 @@ impl TransportSession {
             } else {
                 self.received_slice_count()
             };
+            let require_contiguous = !self.active_is_realtime;
             let dec = self.resolve_active_file_decryptor();
             let batch = TransportSliceProcessor::unpack_frame_from(
                 &pkt.raw,
                 dec,
                 min_seq,
+                require_contiguous,
             );
             if batch.slice_count > 0 {
                 if self
@@ -537,7 +534,7 @@ impl TransportSession {
                     self.active_file_key = None;
                     self.active_nonce = None;
                     self.clear_active_file_decryptor();
-                    self.opus_buffer.clear();
+                    self.opus_buffer = Vec::new();
                     self.marks_ms.clear();
                     self.stream_base_slices = 0;
                     self.transfer.phase = TransferPhaseTag::Failed;
@@ -890,6 +887,23 @@ mod tests {
     }
 
     #[test]
+    fn opus_buffer_accepts_recording_beyond_previous_64_mib_limit() {
+        let mut session = TransportSession::new();
+        let _ = session.begin_offline_pull(300, 10_000_000);
+        let old_cap_slices = (64 * 1024 * 1024) / OPUS_FRAME_BYTES;
+        session.opus_buffer = vec![0; old_cap_slices * OPUS_FRAME_BYTES];
+        let mut payload = (old_cap_slices as u32).to_le_bytes().to_vec();
+        payload.push(0);
+        payload.extend_from_slice(&make_plain_frame(5));
+        payload.push(0);
+        let pkt = TransportSession::build_rx_frame(0x1A, 0x08, &payload);
+        let out = session.ingest_ble_chunk(&pkt, 3_001);
+        assert_eq!(out.slices_unpacked_count, 1);
+        assert_eq!(session.transfer.phase, TransferPhaseTag::PullingOffline);
+        assert_eq!(session.received_slice_count(), old_cap_slices as u32 + 1);
+    }
+
+    #[test]
     fn opus_buffer_enforces_upper_bound_and_fails_transfer_on_overflow() {
         let session_key = [0x11u8; 32];
         let file_key = [0x22u8; 32];
@@ -904,8 +918,18 @@ mod tests {
             &file_nonce,
         );
         session.ingest_ble_chunk(&head, 3_000);
-        let cap_slices = (64 * 1024 * 1024) / OPUS_FRAME_BYTES;
+        let cap_slices = (256 * 1024 * 1024) / OPUS_FRAME_BYTES;
         session.opus_buffer = vec![0u8; cap_slices * OPUS_FRAME_BYTES];
+        session.opus_buffer.truncate((cap_slices - 1) * OPUS_FRAME_BYTES);
+        let last_fitting = build_encrypted_slice_frame(
+            &file_key,
+            &file_nonce,
+            cap_slices as u32 - 1,
+            &make_plain_frame(4),
+        );
+        let accepted = session.ingest_ble_chunk(&last_fitting, 3_001);
+        assert_eq!(accepted.slices_unpacked_count, 1);
+        assert_eq!(session.received_slice_count(), cap_slices as u32);
         let pkt = build_encrypted_slice_frame(
             &file_key,
             &file_nonce,
@@ -914,7 +938,7 @@ mod tests {
         );
         let out = session.ingest_ble_chunk(&pkt, 3_001);
         assert_eq!(out.slices_unpacked_count, 0);
-        assert!(session.opus_buffer.len() <= 64 * 1024 * 1024);
+        assert!(session.opus_buffer.len() <= 256 * 1024 * 1024);
         assert_eq!(session.transfer.phase, TransferPhaseTag::Failed);
     }
 

@@ -55,7 +55,7 @@ impl TransportSession {
         self.catalog_refresh_queued = false;
         self.catalog_started_for_subscribe = false;
         if self.active_is_realtime {
-            let _ = self.finalize_active_transfer(0);
+            let _ = self.finalize_transfer(0, false);
         } else {
             self.reset_active_transfer();
         }
@@ -113,7 +113,7 @@ impl TransportSession {
                 self.transfer.quiet_draining = false;
             }
             _ if self.active_is_realtime => {
-                let _ = self.finalize_active_transfer(0);
+                let _ = self.finalize_transfer(0, false);
             }
             _ => {
                 self.reset_active_transfer();

@@ -356,6 +356,7 @@ impl TransportSession {
             ogg_opus_bytes,
             raw_opus_frames,
             is_realtime: true,
+            is_complete: false,
             base_slice_offset: self.stream_base_slices,
         };
         self.stream_base_slices = self.stream_base_slices.saturating_add(slices);
@@ -365,6 +366,10 @@ impl TransportSession {
     /// Queues the active Opus stream for disk custody, resets the transfer to
     /// `Idle`, and returns the file ID when there was audio to queue.
     pub fn finalize_active_transfer(&mut self, now_epoch_sec: u64) -> Option<u32> {
+        self.finalize_transfer(now_epoch_sec, true)
+    }
+
+    pub(super) fn finalize_transfer(&mut self, now_epoch_sec: u64, is_complete: bool) -> Option<u32> {
         let fid = self.active_file_id?;
         self.clear_active_file_decryptor();
         if self.opus_buffer.is_empty() {
@@ -400,6 +405,7 @@ impl TransportSession {
             ogg_opus_bytes,
             raw_opus_frames,
             is_realtime: self.active_is_realtime,
+            is_complete,
             base_slice_offset: self.stream_base_slices,
         });
         self.capture_events.push_back(CaptureEvent::Finished {
