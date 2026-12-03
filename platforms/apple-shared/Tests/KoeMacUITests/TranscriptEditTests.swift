@@ -4,6 +4,7 @@ import AppKit
 import Foundation
 import SwiftUI
 import Testing
+@testable import KoeAppleCore
 @testable import KoeMacUI
 
 @Suite("Transcript segment editing and speaker merge over C ABI v2")
@@ -217,3 +218,115 @@ struct TranscriptEditTests {
         #endif
     }
 }
+
+#if canImport(AppKit)
+@Suite("Long transcript virtualization and source focus")
+struct LongTranscriptScrollTests {
+    @Test("The detail view mounts only a viewport of selectable segments and centers distant source links")
+    @MainActor
+    func distantSourceFocus() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+
+        let segments = (0..<1_200).map { index in
+            SegmentSnapshot(
+                id: "segment-\(index)", text: "Transcript paragraph \(index): " + String(repeating: "Meeting discussion. ", count: index % 4 + 1),
+                startMs: UInt64(index * 1_000), endMs: UInt64((index + 1) * 1_000), speaker: "Speaker"
+            )
+        }
+        let detail = RecordDetailSnapshot(
+            id: "long-record", title: "Long meeting", createdAtEpochSec: 1_800_000_000, durationMs: 1_200_000,
+            source: "录音豆", status: "已保存", segments: segments, summary: [], highlights: [], canEditTranscript: true
+        )
+        var fixture = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(HostSnapshot.empty)) as? [String: Any])
+        fixture["detail"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(detail))
+        fixture["selectedRecordId"] = detail.id
+        fixture["section"] = "records"
+
+        func focus(_ segment: SegmentSnapshot) throws {
+            fixture["generation"] = store.snapshot.generation + 1
+            fixture["focusSegmentId"] = segment.id
+            let json = try JSONSerialization.data(withJSONObject: fixture)
+            let text = try #require(String(data: json, encoding: .utf8))
+            #expect(store.applySnapshotJSON(text) == nil)
+        }
+
+        try focus(segments[950])
+        let host = NSHostingView(rootView: RecordDetailView(store: store))
+        host.sizingOptions = []
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_040, height: 680),
+            styleMask: [.titled], backing: .buffered, defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderFront(nil)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+            window.close()
+        }
+
+        try await expectCentered(segments[950], host: host)
+        let mounted = selectableParagraphs(in: host).count
+        print("Long transcript: \(mounted) / \(segments.count) selectable paragraphs mounted after distant jump")
+        #expect(mounted < segments.count / 4)
+
+        try focus(segments[120])
+        try await expectCentered(segments[120], host: host)
+        #expect(selectableParagraphs(in: host).count < segments.count / 4)
+
+        // Segment IDs are scoped to a record; a different record can use the same focus ID.
+        var secondSegments = segments
+        secondSegments[120] = SegmentSnapshot(
+            id: "second-record-120", text: "Transcript paragraph second record 120",
+            startMs: 120_000, endMs: 121_000, speaker: "Speaker"
+        )
+        secondSegments[750] = SegmentSnapshot(
+            id: segments[120].id, text: "Transcript paragraph second record source",
+            startMs: 750_000, endMs: 751_000, speaker: "Speaker"
+        )
+        let secondDetail = RecordDetailSnapshot(
+            id: "second-record", title: "Another meeting", createdAtEpochSec: 1_800_000_001, durationMs: 1_200_000,
+            source: "录音豆", status: "已保存", segments: secondSegments, summary: [], highlights: [], canEditTranscript: true
+        )
+        fixture["detail"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(secondDetail))
+        fixture["selectedRecordId"] = secondDetail.id
+        try focus(secondSegments[750])
+        try await expectCentered(secondSegments[750], host: host)
+        #expect(selectableParagraphs(in: host).count < secondSegments.count / 4)
+    }
+
+    @MainActor
+    private func selectableParagraphs(in view: NSView) -> [NSView] {
+        var result: [NSView] = []
+        if view.accessibilityRole() == .staticText,
+           let text = view.accessibilityValue() as? String, text.hasPrefix("Transcript paragraph ") {
+            result.append(view)
+        }
+        for child in view.subviews { result.append(contentsOf: selectableParagraphs(in: child)) }
+        return result
+    }
+
+    @MainActor
+    private func expectCentered(_ segment: SegmentSnapshot, host: NSView) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            if let rowText = selectableParagraphs(in: host).first(where: { $0.accessibilityValue() as? String == segment.text }),
+               let clip = rowText.enclosingScrollView?.contentView {
+                let rect = rowText.convert(rowText.bounds, to: clip)
+                let centerOffset = abs(rect.midY - clip.bounds.midY)
+                if centerOffset < 100 {
+                    print("Source focus \(segment.id): text center is \(centerOffset) pt from viewport center")
+                    return
+                }
+            }
+            try await Task.sleep(for: .milliseconds(30))
+        } while ContinuousClock.now < deadline
+        Issue.record("Source focus did not center paragraph \(segment.id)")
+    }
+}
+#endif

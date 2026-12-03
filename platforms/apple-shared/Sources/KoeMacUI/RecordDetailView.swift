@@ -20,24 +20,27 @@ struct RecordDetailView: View {
                 HStack(alignment: .top, spacing: 0) {
                     ScrollViewReader { proxy in
                         ScrollView {
-                            VStack(alignment: .leading, spacing: 24) {
+                            Group {
                                 switch tab {
                                 case "transcript":
                                     TranscriptDetailView(detail: detail, store: store) { segmentId in
                                         proxy.scrollTo(segmentId, anchor: .center)
                                     }
-                                case "highlights": highlights(detail)
-                                default: summary(detail)
+                                    .task(id: [detail.id, slice.focusSegmentId]) {
+                                        guard let focus = slice.focusSegmentId else { return }
+                                        await Task.yield()
+                                        guard !Task.isCancelled else { return }
+                                        proxy.scrollTo(focus, anchor: .center)
+                                    }
+                                case "highlights":
+                                    VStack(alignment: .leading, spacing: 24) { highlights(detail) }
+                                default:
+                                    VStack(alignment: .leading, spacing: 24) { summary(detail) }
                                 }
                             }.padding(28).frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .onChange(of: slice.focusSegmentId, initial: true) { _, focus in
-                            guard let focus else { return }
-                            tab = "transcript"
-                            Task { @MainActor in
-                                await Task.yield()
-                                proxy.scrollTo(focus, anchor: .center)
-                            }
+                            if focus != nil { tab = "transcript" }
                         }
                     }
                     Rectangle().fill(AppColors.border).frame(width: 1)
