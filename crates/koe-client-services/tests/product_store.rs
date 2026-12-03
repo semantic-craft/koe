@@ -1642,3 +1642,137 @@ fn a1_preparsed_historical_minutes_restore_without_current_lexical_validation() 
         .citations = vec![SegmentId::new(99).unwrap()];
     assert!(ProductWorkspace::restore(state).is_err());
 }
+
+#[test]
+fn workspace_transaction_shares_untouched_records_and_preserves_snapshots() {
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    seed(&mut store);
+    let before = store.workspace().clone();
+    let a_version = before.record_version("a");
+    let b_version = before.record_version("b");
+
+    store.transact(|_| Ok(())).unwrap();
+    assert_eq!(store.workspace(), &before);
+    assert!(std::ptr::eq(
+        before.record("a").unwrap(),
+        store.workspace().record("a").unwrap()
+    ));
+    // A mutable access with no content change must still compare equal.
+    let mut unchanged = before.clone();
+    unchanged.rename_record("a", "a").unwrap();
+    assert_ne!(unchanged.record_version("a"), a_version);
+    assert_eq!(unchanged, before);
+    store.transact(|w| w.rename_record("a", "a")).unwrap();
+    assert_eq!(store.workspace().record_version("a"), a_version);
+
+    store.transact(|w| w.rename_record("a", "renamed")).unwrap();
+    let after = store.workspace();
+    // Compare the pointees exposed by the read-only API, without exposing Arc.
+    assert!(std::ptr::eq(
+        before.record("b").unwrap(),
+        after.record("b").unwrap()
+    ));
+    assert!(!std::ptr::eq(
+        before.record("a").unwrap(),
+        after.record("a").unwrap()
+    ));
+    assert_eq!(before.record("a").unwrap().title, "a");
+    assert_eq!(after.record("a").unwrap().title, "renamed");
+    assert_ne!(after.record_version("a"), a_version);
+    assert_eq!(after.record_version("b"), b_version);
+    assert_eq!(before.record_version("a"), a_version);
+
+    drop(store);
+    assert_eq!(
+        ProductStore::open(&dir.0)
+            .unwrap()
+            .workspace()
+            .record("a")
+            .unwrap()
+            .title,
+        "renamed"
+    );
+}
+
+#[test]
+#[ignore = "release benchmark: 3000 records x 100 segments, writes a large disposable workspace"]
+fn wave_b1_workspace_benchmark() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    store
+        .transact(|w| {
+            for i in 0..3000 {
+                let id = format!("record-{i:04}");
+                w.insert_record(
+                    id.clone(),
+                    id.clone(),
+                    RecordOrigin::Note,
+                    0,
+                    1_800_000_000,
+                    100_000,
+                )?;
+                for j in 0..100 {
+                    w.append_transcript(
+                        &id,
+                        &format!(
+                            "Record {i} segment {j}: meeting transcript and decision evidence"
+                        ),
+                        j * 1000,
+                        (j + 1) * 1000,
+                        "manual",
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.workspace().records().len(), 3000);
+    assert_eq!(
+        store
+            .workspace()
+            .records()
+            .values()
+            .map(|r| r.aggregate.spine.len())
+            .sum::<usize>(),
+        300_000
+    );
+
+    fn measure(case: &str, iterations: usize, mut action: impl FnMut(usize)) {
+        let mut samples = Vec::with_capacity(iterations);
+        for i in 0..iterations {
+            let start = Instant::now();
+            action(i);
+            samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "{case} n={iterations} p50_ms={:.3} p95_ms={:.3} samples_ms={samples:?}",
+            samples[(iterations * 50).div_ceil(100) - 1],
+            samples[(iterations * 95).div_ceil(100) - 1]
+        );
+    }
+
+    measure("clone_rename_eq", 50, |i| {
+        let original = store.workspace();
+        let mut candidate = black_box(original).clone();
+        candidate
+            .rename_record("record-1500", &format!("memory {i}"))
+            .unwrap();
+        assert_ne!(black_box(&candidate), black_box(original));
+        black_box(candidate);
+    });
+    measure("store_rename", 30, |i| {
+        store
+            .transact(|w| w.rename_record("record-1500", &format!("disk {i}")))
+            .unwrap();
+    });
+    let revision = store.workspace().revision();
+    measure("store_noop", 30, |_| {
+        black_box(&mut store).transact(|_| Ok(())).unwrap();
+    });
+    assert_eq!(store.workspace().revision(), revision);
+}

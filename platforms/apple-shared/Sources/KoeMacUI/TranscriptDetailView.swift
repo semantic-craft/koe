@@ -35,7 +35,7 @@ struct TranscriptDetailView: View {
     @State private var batchSpeakerDraft = ""
 
     var body: some View {
-        Group {
+        LazyVStack(alignment: .leading, spacing: 24) {
             if detail.segments.isEmpty {
                 EmptyState(
                     icon: "text.bubble",

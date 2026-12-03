@@ -23,7 +23,8 @@ struct IOSRecordDetailView: View {
     var body: some View {
         let slice = store.recordDetail
         let detail = slice.detail?.id == recordId ? slice.detail : nil
-        let fallbackRecord = store.records.first(where: { $0.id == recordId })
+        let fallbackRecord = detail == nil ? store.records.first(where: { $0.id == recordId }) : nil
+        let focus = focusTarget
 
         VStack(spacing: 0) {
             Picker("内容视图", selection: $selectedTab) {
@@ -38,19 +39,14 @@ struct IOSRecordDetailView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
+                    LazyVStack(alignment: .leading, spacing: 14) {
                         if let detail {
                             headerCard(detail)
                             switch selectedTab {
                             case .summary:
                                 summarySection(detail, slice: slice)
                             case .transcript:
-                                VStack(alignment: .leading, spacing: 14) {
-                                    transcriptSection(detail, focusSegmentId: focusTarget)
-                                }
-                                .onChange(of: focusTarget, initial: true) {
-                                    if let focusTarget { proxy.scrollTo(focusTarget, anchor: .center) }
-                                }
+                                transcriptSection(detail, focusSegmentId: focus)
                             case .highlights:
                                 highlightsSection(detail)
                             }
@@ -77,6 +73,18 @@ struct IOSRecordDetailView: View {
                     .padding(16)
                 }
                 .background(IOSColors.bgPanel)
+                .task(id: [recordId, selectedTab == .transcript ? focus : nil]) {
+                    guard selectedTab == .transcript, let focus else { return }
+                    for pass in 0..<2 {
+                        if pass == 0 {
+                            await Task.yield()
+                        } else {
+                            try? await Task.sleep(for: .milliseconds(20))
+                        }
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo(focus, anchor: .center)
+                    }
+                }
             }
 
             IOSPlayerBarView(store: store, recordId: recordId)
@@ -84,11 +92,11 @@ struct IOSRecordDetailView: View {
         .sheet(item: $edit) { IOSRecordEditorSheet(store: store, edit: $0) }
         .navigationTitle(detail?.title ?? fallbackRecord?.title ?? "记录详情")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: focusTarget) {
-            if focusTarget != nil { selectedTab = .transcript }
+        .onChange(of: [recordId, focus]) {
+            if focus != nil { selectedTab = .transcript }
         }
         .onAppear {
-            if focusTarget != nil { selectedTab = .transcript }
+            if focus != nil { selectedTab = .transcript }
             if store.recordDetail.detail?.id != recordId {
                 store.send(.selectRecord(recordId: recordId))
             }

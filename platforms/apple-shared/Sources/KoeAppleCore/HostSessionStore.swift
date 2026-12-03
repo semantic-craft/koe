@@ -162,38 +162,27 @@ public final class HostSessionStore {
     }
 
     public func sendReturningError(_ command: HostCommand, nowEpochSec: UInt64 = 0) -> String? {
-        guard handle != 0 else { return "工作区未打开。" }
-        do {
-            let data = try Self.encoder.encode(command)
-            return dispatchEncodedJSON(data, traceKind: "command", commandType: command.commandType, nowEpochSec: nowEpochSec)
-        } catch {
-            let entry = diagnostics.error(
-                category: "session",
-                event: "encode_command_failed",
-                detailPrefix: "command=\(command.commandType) ",
-                error: error
-            )
-            let message = "无法发送这次操作，请重试。"
-            nativeError = message
-            recordTrace(kind: "command", name: command.commandType, errorDetail: entry.detail)
-            return message
-        }
+        encodeAndDispatch(command, traceKind: "command", commandType: command.commandType, nowEpochSec: nowEpochSec)
     }
 
     public func send(_ event: HostAdapterEvent, nowEpochSec: UInt64 = 0) {
-        guard handle != 0 else { return }
+        _ = encodeAndDispatch(event, traceKind: "event", commandType: event.eventType, nowEpochSec: nowEpochSec)
+    }
+
+    private func encodeAndDispatch<T: Encodable>(_ value: T, traceKind: String, commandType: String, nowEpochSec: UInt64) -> String? {
+        guard handle != 0 else { return "工作区未打开。" }
         do {
-            let data = try Self.encoder.encode(event)
-            dispatchEncodedJSON(data, traceKind: "event", commandType: event.eventType, nowEpochSec: nowEpochSec)
+            let data = try Self.encoder.encode(value)
+            return dispatchEncodedJSON(data, traceKind: traceKind, commandType: commandType, nowEpochSec: nowEpochSec)
         } catch {
             let entry = diagnostics.error(
-                category: "session",
-                event: "encode_event_failed",
-                detailPrefix: "event=\(event.eventType) ",
-                error: error
+                category: "session", event: "encode_\(traceKind)_failed",
+                detailPrefix: "\(traceKind)=\(commandType) ", error: error
             )
-            nativeError = "无法发送这次操作，请重试。"
-            recordTrace(kind: "event", name: event.eventType, errorDetail: entry.detail)
+            let message = "无法发送这次操作，请重试。"
+            nativeError = message
+            recordTrace(kind: traceKind, name: commandType, errorDetail: entry.detail)
+            return message
         }
     }
 
@@ -211,33 +200,22 @@ public final class HostSessionStore {
         if !preservesNativeError, nativeError != nil {
             nativeError = nil
         }
-        guard let command = String(bytes: data, encoding: .utf8) else {
+        func dispatchFailure(_ event: String, _ detail: String, _ errorCode: String) -> String? {
             traceErrorDetail = diagnostics.error(
-                category: "session",
-                event: "command_utf8_failed",
-                detail: "\(traceKind)=\(commandType) invalid UTF-8 payload",
-                errorCode: "utf8_decode_failed"
+                category: "session", event: event, detail: "\(traceKind)=\(commandType) \(detail)", errorCode: errorCode
             ).detail
             nativeError = "操作未能完成，请重试。工作区数据仍然保留。"
             return nativeError
+        }
+        guard let command = String(bytes: data, encoding: .utf8) else {
+            return dispatchFailure("command_utf8_failed", "invalid UTF-8 payload", "utf8_decode_failed")
         }
         let effectiveNow = nowEpochSec > 0 ? nowEpochSec : UInt64(Date().timeIntervalSince1970)
-        let result: String? = command.withCString { ptr in
-            guard let response = koe_host_session_dispatch_json(handle, ptr, effectiveNow) else { return nil }
-            defer { koe_host_string_free(response) }
-            return String(cString: response)
+        guard let response = command.withCString({ koe_host_session_dispatch_json(handle, $0, effectiveNow) }) else {
+            return dispatchFailure("dispatch_null_response", "bridge returned null", "ffi_dispatch_null")
         }
-        guard let result else {
-            traceErrorDetail = diagnostics.error(
-                category: "session",
-                event: "dispatch_null_response",
-                detail: "\(traceKind)=\(commandType) bridge returned null",
-                errorCode: "ffi_dispatch_null"
-            ).detail
-            nativeError = "操作未能完成，请重试。工作区数据仍然保留。"
-            return nativeError
-        }
-        let outcome = decodeAndApplySnapshot(result, projectedNowSec: effectiveNow, isFixture: false, resumeLiveOnCommand: false)
+        defer { koe_host_string_free(response) }
+        let outcome = decodeAndApplySnapshot(try Self.decodeSnapshot(response), projectedNowSec: effectiveNow)
         traceErrorDetail = outcome.errorDetail
         return outcome.error
     }
@@ -258,12 +236,7 @@ public final class HostSessionStore {
             return
         }
         defer { koe_host_string_free(pointer) }
-        let outcome = decodeAndApplySnapshot(
-            String(cString: pointer),
-            projectedNowSec: effectiveNow,
-            isFixture: false,
-            resumeLiveOnCommand: false
-        )
+        let outcome = decodeAndApplySnapshot(try Self.decodeSnapshot(pointer), projectedNowSec: effectiveNow)
         traceErrorDetail = outcome.errorDetail
     }
 
@@ -416,7 +389,10 @@ public final class HostSessionStore {
 #if DEBUG
     @discardableResult
     public func loadDebugSnapshotFixtureJSON(_ json: String, resumeLiveOnCommand: Bool = false) -> Bool {
-        let outcome = decodeAndApplySnapshot(json, projectedNowSec: 0, isFixture: true, resumeLiveOnCommand: resumeLiveOnCommand)
+        let outcome = decodeAndApplySnapshot(
+            try Self.decoder.decode(HostSnapshot.self, from: Data(json.utf8)),
+            isFixture: true, resumeLiveOnCommand: resumeLiveOnCommand
+        )
         recordTrace(kind: "fixture", name: "fixture", errorDetail: outcome.errorDetail)
         return outcome.accepted
     }
@@ -424,17 +400,23 @@ public final class HostSessionStore {
 
     @discardableResult
     func applySnapshotJSON(_ json: String, projectedNowSec: UInt64 = 0) -> String? {
-        decodeAndApplySnapshot(json, projectedNowSec: projectedNowSec, isFixture: false, resumeLiveOnCommand: false).error
+        decodeAndApplySnapshot(try Self.decoder.decode(HostSnapshot.self, from: Data(json.utf8)), projectedNowSec: projectedNowSec).error
+    }
+
+    // The caller keeps the C buffer alive until this synchronous decode returns.
+    static func decodeSnapshot(_ response: UnsafeMutablePointer<CChar>) throws -> HostSnapshot {
+        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(response), count: strlen(response), deallocator: .none)
+        return try decoder.decode(HostSnapshot.self, from: data)
     }
 
     private func decodeAndApplySnapshot(
-        _ json: String,
-        projectedNowSec: UInt64,
-        isFixture: Bool,
-        resumeLiveOnCommand: Bool
+        _ decode: @autoclosure () throws -> HostSnapshot,
+        projectedNowSec: UInt64 = 0,
+        isFixture: Bool = false,
+        resumeLiveOnCommand: Bool = false
     ) -> (accepted: Bool, error: String?, errorDetail: String?) {
         do {
-            let decoded = try Self.decoder.decode(HostSnapshot.self, from: Data(json.utf8))
+            let decoded = try decode()
             guard decoded.version == 2 else {
                 let entry = diagnostics.error(
                     category: "session",

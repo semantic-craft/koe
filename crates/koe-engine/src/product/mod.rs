@@ -43,8 +43,9 @@ pub use markdown_export::{MarkdownExportOptions, format_day_markdown, format_rec
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::Deref;
+use std::ops::Index;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::context::{AskSession, ScoringMode, WorkspaceSearchIndex};
 use crate::domain::{RecordingAggregate, SegmentId};
@@ -418,23 +419,26 @@ pub struct WorkspaceState {
     pub last_ask_operation: Option<u64>,
 }
 
+/// Recording catalog with independently copy-on-write records.
 #[derive(Debug, Clone, Default)]
-struct VersionedRecords {
-    values: BTreeMap<RecordId, ProductRecord>,
+pub struct VersionedRecords {
+    values: BTreeMap<RecordId, Arc<ProductRecord>>,
     versions: BTreeMap<RecordId, u64>,
 }
 
-impl Deref for VersionedRecords {
-    type Target = BTreeMap<RecordId, ProductRecord>;
+impl Index<&str> for VersionedRecords {
+    type Output = ProductRecord;
 
-    fn deref(&self) -> &Self::Target {
-        &self.values
+    fn index(&self, id: &str) -> &Self::Output {
+        self.values[id].as_ref()
     }
 }
 
 impl PartialEq for VersionedRecords {
     fn eq(&self, other: &Self) -> bool {
-        self.values == other.values
+        let mut pairs = self.values.iter().zip(&other.values);
+        self.values.len() == other.values.len()
+            && pairs.all(|((ka, va), (kb, vb))| ka == kb && (Arc::ptr_eq(va, vb) || va == vb))
     }
 }
 
@@ -442,27 +446,64 @@ impl Eq for VersionedRecords {}
 
 impl<'a> IntoIterator for &'a VersionedRecords {
     type Item = (&'a RecordId, &'a ProductRecord);
-    type IntoIter = std::collections::btree_map::Iter<'a, RecordId, ProductRecord>;
+    type IntoIter = std::iter::Map<
+        std::collections::btree_map::Iter<'a, RecordId, Arc<ProductRecord>>,
+        fn((&'a RecordId, &'a Arc<ProductRecord>)) -> Self::Item,
+    >;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.values.iter()
+        self.values.iter().map(|(id, record)| (id, record.as_ref()))
     }
 }
 
 impl VersionedRecords {
-    fn insert(&mut self, id: RecordId, record: ProductRecord) -> Option<ProductRecord> {
+    /// Number of recordings.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+    /// Whether there are no recordings.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+    /// Whether the given recording exists.
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.values.contains_key(id)
+    }
+    /// Recording identities in key order.
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &RecordId> + ExactSizeIterator {
+        self.values.keys()
+    }
+    /// The addressed recording.
+    pub fn get(&self, id: &str) -> Option<&ProductRecord> {
+        self.values.get(id).map(Arc::as_ref)
+    }
+    /// The stored identity and its recording.
+    pub fn get_key_value(&self, id: &str) -> Option<(&RecordId, &ProductRecord)> {
+        let (id, record) = self.values.get_key_value(id)?;
+        Some((id, record.as_ref()))
+    }
+    /// Recording entries in key order.
+    pub fn iter(&self) -> <&Self as IntoIterator>::IntoIter {
+        self.into_iter()
+    }
+    /// Recordings in key order.
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &ProductRecord> + ExactSizeIterator {
+        self.values.values().map(Arc::as_ref)
+    }
+
+    fn insert(&mut self, id: RecordId, record: ProductRecord) -> Option<Arc<ProductRecord>> {
         self.versions.insert(id.clone(), next_record_version());
-        self.values.insert(id, record)
+        self.values.insert(id, Arc::new(record))
     }
 
     fn get_mut(&mut self, id: &str) -> Option<&mut ProductRecord> {
         let version = self.versions.get_mut(id)?;
         let record = self.values.get_mut(id)?;
         *version = next_record_version();
-        Some(record)
+        Some(Arc::make_mut(record))
     }
 
-    fn remove(&mut self, id: &str) -> Option<ProductRecord> {
+    fn remove(&mut self, id: &str) -> Option<Arc<ProductRecord>> {
         self.versions.remove(id);
         self.values.remove(id)
     }
@@ -539,7 +580,7 @@ impl ProductWorkspace {
 
     /// Immutable recording catalog.
     #[must_use]
-    pub fn records(&self) -> &BTreeMap<RecordId, ProductRecord> {
+    pub fn records(&self) -> &VersionedRecords {
         &self.records
     }
 

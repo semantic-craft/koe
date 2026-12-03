@@ -225,3 +225,75 @@ struct HostDiagnosticsTests {
         #expect(keyTrace.errorDetail?.contains("records[0].title") == true)
     }
 }
+
+@Suite("Long snapshot decoding")
+struct SnapshotDecodeBenchmarkTests {
+    @Test("Decode 2,000 records and 3,000 segments from a NUL-terminated snapshot")
+    @MainActor
+    func decodeLongSnapshot() throws {
+        let text = String(repeating: "会议记录：需要同步 Unicode 数据与原文。🎙️ ", count: 9)
+        let records: [RecordSnapshot] = (0..<2_000).map { (index: Int) -> RecordSnapshot in
+            let id = "record-\(index)"
+            let title = "会议 \(index)"
+            return RecordSnapshot(
+                id: id, title: title, createdAtEpochSec: 1_800_000_000,
+                durationMs: 3_000_000, source: "录音豆", status: "已保存",
+                segmentCount: 3_000, preview: text, archived: false
+            )
+        }
+        let segments: [SegmentSnapshot] = (0..<3_000).map { (index: Int) -> SegmentSnapshot in
+            let id = "segment-\(index)"
+            let line = "\(index) \(text)"
+            let startMs = UInt64(index) * 1_000
+            let endMs = UInt64(index + 1) * 1_000
+            return SegmentSnapshot(id: id, text: line, startMs: startMs, endMs: endMs, speaker: "发言人")
+        }
+        let detail = RecordDetailSnapshot(
+            id: records[0].id, title: records[0].title, createdAtEpochSec: records[0].createdAtEpochSec,
+            durationMs: 3_000_000, source: "录音豆", status: "已保存", segments: segments, summary: [], highlights: []
+        )
+        var fixture = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(HostSnapshot.empty)) as? [String: Any])
+        fixture["records"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(records))
+        fixture["detail"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(detail))
+        let json = try JSONSerialization.data(withJSONObject: fixture)
+        // Own the C buffer outside the measured interval, like a Rust ABI response.
+        let response = UnsafeMutablePointer<CChar>.allocate(capacity: json.count + 1)
+        defer { response.deallocate() }
+        json.copyBytes(to: UnsafeMutableRawBufferPointer(start: response, count: json.count))
+        response[json.count] = 0
+
+        let decoder = JSONDecoder()
+        func copied() throws -> HostSnapshot {
+            try decoder.decode(HostSnapshot.self, from: Data(String(cString: response).utf8))
+        }
+        func borrowed() throws -> HostSnapshot {
+            try HostSessionStore.decodeSnapshot(response)
+        }
+
+        let baseline = try copied()
+        let decoded = try borrowed()
+        #expect(decoded == baseline)
+        #expect(baseline.records.count == 2_000)
+        #expect(baseline.detail?.segments.count == 3_000)
+
+        let clock = ContinuousClock()
+        var copiedTimes: [Duration] = []
+        var borrowedTimes: [Duration] = []
+        for index in 0..<9 {
+            if index.isMultiple(of: 2) {
+                copiedTimes.append(try clock.measure { _ = try copied() })
+                borrowedTimes.append(try clock.measure { _ = try borrowed() })
+            } else {
+                borrowedTimes.append(try clock.measure { _ = try borrowed() })
+                copiedTimes.append(try clock.measure { _ = try copied() })
+            }
+        }
+        let before = copiedTimes.sorted()[4]
+        let after = borrowedTimes.sorted()[4]
+        print("Long snapshot decode (\(json.count) bytes, median of 9): String/Data \(before), borrowed Data \(after)")
+
+        // Simulate freeing/reusing the ABI buffer: decoded Strings and slices must own their contents.
+        memset(response, 0, json.count)
+        #expect(decoded == baseline)
+    }
+}
