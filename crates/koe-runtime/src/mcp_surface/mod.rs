@@ -32,8 +32,8 @@ impl McpToolError {
 pub enum McpToolCallState {
     /// Synchronous tool completion (`Ok(payload)` or `Err(domain_error)` mapped to `isError: true`).
     Completed(Result<Value, String>),
-    /// Asynchronous `ask` job submitted; poll with [`KoeRuntime::poll_mcp_ask`] until `Some`.
-    PendingAsk,
+    /// Asynchronous `ask` job: assistant message identity and the submitted scope.
+    PendingAsk(String, crate::SearchScope),
 }
 
 

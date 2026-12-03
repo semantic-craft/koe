@@ -421,9 +421,9 @@ impl KoeRuntime {
                 break;
             }
             if progress.delivered_samples < progress.written_samples {
-                if lane == "microphone" {
+                if lane == "microphone" || self.workspace().record(m.current_record_id()).is_none() {
                     let pending = &samples[progress.delivered_samples..progress.written_samples];
-                    if let Err(error) = self.deliver_microphone_pcm(rate, pending) {
+                    if let Err(error) = self.deliver_microphone_pcm(lane, rate, pending) {
                         let m = self.active_capture.microphone_mut().ok_or("没有活动录音")?;
                         m.lanes.get_mut(lane).ok_or("缺少音源")?.save_error = Some(error.clone());
                         m.refresh_error();
@@ -610,14 +610,19 @@ impl KoeRuntime {
         Ok((count, false))
     }
 
-    fn deliver_microphone_pcm(&mut self, rate: u32, samples: &[i16]) -> Result<(), String> {
+    fn deliver_microphone_pcm(&mut self, lane: &str, rate: u32, samples: &[i16]) -> Result<(), String> {
         let mic_mode = self.active_capture.single_shot_mic_mode();
         let m = self.active_capture.microphone_mut().ok_or("没有活动录音")?;
         let id = m.current_record_id.clone();
         let created = *m.segment_started_at.get_or_insert(self.last_now_sec);
+        let dual = m.lanes.len() > 1;
         if self.workspace().record(&id).is_none() {
             let group = self.all_day_group(CaptureOrigin::Microphone);
-            let record_title = self.platform.mic_recording_label();
+            let record_title = if dual {
+                self.platform.dual_recording_label()
+            } else {
+                self.platform.mic_recording_label()
+            };
             self.commit(|w| {
                 w.insert_record(
                     id.clone(),
@@ -636,6 +641,9 @@ impl KoeRuntime {
                 }
                 Ok(())
             })?;
+        }
+        if lane != "microphone" {
+            return Ok(());
         }
         let pcm: Vec<u8> = if rate == koe_engine::wav::ASR_SAMPLE_RATE {
             samples.iter().flat_map(|s| s.to_le_bytes()).collect()

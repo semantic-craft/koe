@@ -344,11 +344,11 @@ fn handle_mcp_tool_call(
                     message: "Koe 会话已关闭".to_string(),
                 })?
         },
-        |(), _elapsed_ms| {
+        |(), _elapsed_ms, message_id, scope| {
             if shutdown.load(Ordering::Acquire) {
                 return Ok(Some(Err("Koe 会话正在关闭".into())));
             }
-            Ok(with_session(handle, |rt| rt.poll_mcp_ask(0, now(0)))
+            Ok(with_session(handle, |rt| rt.poll_mcp_ask_for(message_id, scope, 0, now(0)))
                 .unwrap_or_else(|| Some(Err("Koe 会话已关闭".into()))))
         },
     );
