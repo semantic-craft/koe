@@ -3,8 +3,8 @@
 <title>Koe · Rust 与三端原生产品进度</title>
 <style>body{font:16px system-ui;max-width:960px;margin:3rem auto;padding:0 1rem;color:#202936;background:#f7f8fb}article,section{padding:1rem;margin:1rem 0;background:white;border-radius:12px}a{color:#1555ac}.badge{padding:.25rem .6rem;border-radius:20px;background:#e9edf5}small{color:#566}</style>
 <h1>Koe · Rust 与三端原生产品进度</h1>
-<p>Observed: 2026-12-02T20:20:08.105313Z</p>
-<p>Main: <code>main: 09e863ce49715fa775024757c8d1c18f9d604035</code></p>
+<p>Observed: 2026-12-03T12:57:29.368557Z</p>
+<p>Main: <code>main: 8af281147485226583dde983dabd2b239543f6a7</code></p>
 <section id="mode-workspaces-definition"><h2>三模式工作区业务定义</h2>
 <article id="mode-workspaces-spec"><h3>三种业务与界面方案</h3><span class="badge">done</span><p>随心闪记保留原话并梳理事项/项目；全天听记整理事件与全天上下文；实时纪要并排原文和纪要。本项交付业务定义文档，正式页面已由 PR #712 实现并收敛为三模式工作区。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/688">pull 688: 业务定义文档已squash合并dec5813，受验head与远端合并tree相同；正式业务页面仍待实现。</a></li>
@@ -381,6 +381,11 @@
 <li><a href="https://github.com/semantic-craft/koe/pull/839">pull 839: squash 326f896 已合并：真实 koe.sock 跨进程 MCP 主动断开抑制回归通过，但未在签名版 /Applications/Koe.app 与实体 D3200 上实测。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/docs/adr/0004-autonomous-ingest-and-agent-boundary.md">file docs/adr/0004-autonomous-ingest-and-agent-boundary.md: ADR 0004 明确自动化门禁与实体硬件真机验收分离原则。</a></li>
 </ul><p>Next: 安装合入 #835 与 #839 后的签名版 /Applications/Koe.app，按 #834 搭配实体 D3200 完成离身回连、蓝牙重置、pmset sleepnow 休眠唤醒及跨进程 MCP 主动断开抑制四项真机核验。</p></article>
+<article id="wave-abc-hardware-acceptance"><h3>D3200 半途补齐/超长拉取、macOS 仅系统音断电恢复与千段长会真机验收（#850）</h3><span class="badge">unverified</span><p>PR #851 与 PR #852 的全部协议、持久化、崩溃恢复与原生宿主渲染行为已通过离线回归测试、50 项形式状态模型及 NSHostingView 离屏渲染验证，但物理硬件与真机触控尚未实测（保持 unverified）。</p><ul>
+<li><a href="https://github.com/semantic-craft/koe/issues/850">issue 850: 开放 ready-for-human 真机验收单：覆盖实体 D3200 半途断连补齐与 &gt;2.3h 拉取、签名版 Koe.app 仅系统音恢复及 iPhone/Mac 千段长会触控滚动。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/851">pull 851: squash 7f17115 已合并后端稳定性与保管修复。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/852">pull 852: squash 9c8f60e 已合并大工作区性能与 LazyVStack 虚拟化优化。</a></li>
+</ul><p>Next: 搭配实体 D3200、签名版 /Applications/Koe.app 与 iPhone 真机逐项执行 #850 并回填实测证据。</p></article>
 </section>
 <section id="mobile-platforms"><h2>移动端原生宿主（iOS 与 Android）</h2>
 <article id="mobile-core-foundation"><h3>移动端 Rust 跨端底座与 C++17 JNI 桥接（Phase 0）</h3><span class="badge">done</span><p>PR #774（2fdc49f）已合并主线，完成移动端 Rust 与原生桥接实现。本次拆分 offline-speech 与 local-bridge 特性，在 koe-host-api 增加 cdylib 产物，引入 HostPlatformProfile 并泛化 BeanControlOwner，新增 C++17 JniCallbacks 与 client_jni 桥接。产物构建与静态门禁均已本地验证。iOS device 与 simulator 静态库产出 arm64、15 个 C ABI 符号且 minos 为 17.0。Android NDK 28.2 的 arm64-v8a 与 x86_64 产物通过 16 KB LOAD 对齐、ANDROID_RELR 与 NEEDED 白名单校验。桌面 OpenJDK 17 HotSpot JNI 跨线程回调与真实 KoeRuntime 生命周期测试已接入 scripts/verify-local.sh，全量离线测试与托管 macos-26 CI 通过。本项仅含原生库、JNI 与构建校验，不含移动端 App 壳与真机验收。</p><ul>
@@ -506,6 +511,12 @@
 <li><a href="https://github.com/semantic-craft/koe/blob/main/docs/agents/code-review-standards.md">file docs/agents/code-review-standards.md: 四阶段审查流程和六维验收标准。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/scripts/check_docs.py">file scripts/check_docs.py: Markdown 相对路径与活跃文档的退役符号门禁。</a></li>
 </ul><p>Next: 后续文档与契约改动持续通过 scripts/check_docs.py 与代码审查标准门禁校验。</p></article>
+<article id="backend-hardening-perf-and-deslop-ratchet"><h3>后端稳定性硬化、大工作区性能优化与 Rust 结构解耦门禁（#851–#853）</h3><span class="badge">done</span><p>PR #851（7f17115）解耦历史持久化纪要恢复校验（RestoreMinutes）与在线词法接地规则、保留负百分比极性、阻断回收站/部分清除记录外泄至云端问答历史、擦除诊断端点路径、阻止未完成 BLE 前缀提前删除设备源文件（256 MiB Opus 上限与连续切片校验）、补齐仅系统音崩溃恢复并绑定 MCP PendingAsk(message_id, scope) 令牌。PR #852（9c8f60e）为 VersionedRecords 引入单记录 Arc&lt;ProductRecord&gt; 写时复制（30 万分段内存事务 p50 提速 205.6x、空事务 114.9x）、重转写 clone_audio 零缓冲克隆（192 MiB WAV 峰值 RSS 降低 98.32%）、导航快照 RawValue 预序列化片段缓存（2500 条记录切换 p50 提速 2.76x–3.14x）以及 macOS/iOS 长转写 LazyVStack 按需挂载（1200 段挂载节点从 1200 降至 9）与 C ABI 零拷贝解码。PR #853（8af2811）消除 5 处 Rust 模块环、1 处 9 节点桥接缠结与 2 处 CLI 字段泄露（deslop-please 原始诊断从 53 降至 39），净减 40 行 Rust 胶水代码，并在 scripts/verify-local.sh 接入 .deslop-please.allow 自动门禁。</p><ul>
+<li><a href="https://github.com/semantic-craft/koe/pull/851">pull 851: squash 7f17115：纪要恢复校验解耦、BLE 未完成保管保护、双路恢复与 MCP 问答隔离（24 项先红后绿回归）。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/852">pull 852: squash 9c8f60e：Arc 写时复制、clone_audio 零缓冲克隆、RawValue 片段缓存与 LazyVStack 按需挂载。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/853">pull 853: squash 8af2811：消除 5 处模块环与宿主桥接缠结、净减 40 行 Rust 代码并接入 .deslop-please.allow。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/blob/main/.deslop-please.allow">file .deslop-please.allow: 冻结存量 39 项结构基线，拦截新增模块环与字段泄露。</a></li>
+</ul><p>Next: 代码与自动化契约门禁已合入 main 并通过 verify-koe 全链路验证；涉及实体 D3200、macOS 权限隔离与移动端千段长会触控的步骤按 #850 独立验收。</p></article>
 </section>
 <section id="scope"><h2>后续范围</h2>
 <article id="later-platforms"><h3>移动端与尚未接入能力</h3><span class="badge">planned</span><p>iOS 与 Android 的 Phase 0 至 Phase 2 跨端底座与原生骨架、双端 Phase 3A–3E 核心适配层、M1–M8 全功能齐平与后台/自适应能力（含 iOS Apple 本机语音识别、iPad 分栏、CoreBluetooth 后台状态恢复、锁屏媒控与 Android 宽屏双栏）、M9–M10 双端轻量九旅程模拟/仿真器 E2E 闭环以及 v2.7.0/v2.7.1（构建 16/17）三端发布交付（Android 签名 APK 已发布并统一官方自适应图标、iOS TestFlight App ID 6837671016 Internal Team 已上传 Build 16 与 Build 17）均已转入对应分组追踪。移动端尚未完成项为物理真机硬件验收（#775/#777）以及明确延后的 iOS ActivityKit 灵动岛。屏幕采集、Mac 与移动端直传互通（#14/#149/#150）、Google 写回与 ACP 仍未实现（planned）。</p><ul>
