@@ -232,14 +232,21 @@ struct SnapshotDecodeBenchmarkTests {
     @MainActor
     func decodeLongSnapshot() throws {
         let text = String(repeating: "会议记录：需要同步 Unicode 数据与原文。🎙️ ", count: 9)
-        let records = (0..<2_000).map { index in
-            RecordSnapshot(id: "record-\(index)", title: "会议 \(index)", createdAtEpochSec: 1_800_000_000,
-                           durationMs: 3_000_000, source: "录音豆", status: "已保存", segmentCount: 3_000,
-                           preview: text, archived: false)
+        let records: [RecordSnapshot] = (0..<2_000).map { (index: Int) -> RecordSnapshot in
+            let id = "record-\(index)"
+            let title = "会议 \(index)"
+            return RecordSnapshot(
+                id: id, title: title, createdAtEpochSec: 1_800_000_000,
+                durationMs: 3_000_000, source: "录音豆", status: "已保存",
+                segmentCount: 3_000, preview: text, archived: false
+            )
         }
-        let segments = (0..<3_000).map { index in
-            SegmentSnapshot(id: "segment-\(index)", text: "\(index) \(text)", startMs: UInt64(index * 1_000),
-                            endMs: UInt64((index + 1) * 1_000), speaker: "发言人")
+        let segments: [SegmentSnapshot] = (0..<3_000).map { (index: Int) -> SegmentSnapshot in
+            let id = "segment-\(index)"
+            let line = "\(index) \(text)"
+            let startMs = UInt64(index) * 1_000
+            let endMs = UInt64(index + 1) * 1_000
+            return SegmentSnapshot(id: id, text: line, startMs: startMs, endMs: endMs, speaker: "发言人")
         }
         let detail = RecordDetailSnapshot(
             id: records[0].id, title: records[0].title, createdAtEpochSec: records[0].createdAtEpochSec,

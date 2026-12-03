@@ -230,11 +230,13 @@ struct LongTranscriptScrollTests {
         let store = HostSessionStore(workspacePath: directory.path)
         defer { store.shutdown() }
 
-        let segments = (0..<1_200).map { index in
-            SegmentSnapshot(
-                id: "segment-\(index)", text: "Transcript paragraph \(index): " + String(repeating: "Meeting discussion. ", count: index % 4 + 1),
-                startMs: UInt64(index * 1_000), endMs: UInt64((index + 1) * 1_000), speaker: "Speaker"
-            )
+        let segments: [SegmentSnapshot] = (0..<1_200).map { (index: Int) -> SegmentSnapshot in
+            let id = "segment-\(index)"
+            let body = String(repeating: "Meeting discussion. ", count: index % 4 + 1)
+            let line = "Transcript paragraph \(index): " + body
+            let startMs = UInt64(index) * 1_000
+            let endMs = UInt64(index + 1) * 1_000
+            return SegmentSnapshot(id: id, text: line, startMs: startMs, endMs: endMs, speaker: "Speaker")
         }
         let detail = RecordDetailSnapshot(
             id: "long-record", title: "Long meeting", createdAtEpochSec: 1_800_000_000, durationMs: 1_200_000,
