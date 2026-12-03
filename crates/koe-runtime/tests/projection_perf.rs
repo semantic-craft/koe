@@ -617,13 +617,55 @@ fn catalog_custody_and_latest_live_record_match_disk_and_detail_stays_fresh() {
 }
 
 #[test]
+fn snapshot_fragments_follow_runtime_selection_and_trash_time_without_revision_change() {
+    let dir = TempWorkspace::new("fragment-keys");
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    store
+        .transact(|w| {
+            for id in ["note-a", "note-b", "trash"] {
+                w.insert_record(id.into(), id.into(), RecordOrigin::Note, 0, NOW, 20)?;
+                w.set_record_mode(id, RecordMode::QuickNote)?;
+                w.append_transcript(id, id, 0, 20, "fixture")?;
+            }
+            w.trash_record("trash", (NOW - 3_600) * 1_000)?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let mut rt = runtime(&dir);
+    let revision = rt.workspace().revision();
+    let first = snapshot(&rt);
+    assert_eq!(first["trashRecords"][0]["remainingDays"], 30);
+    assert_eq!(first["workspaces"]["quickNote"]["selectedRecordId"], "note-b");
+    let selected = send(
+        &mut rt,
+        json!({"type":"select_quick_note_record","recordId":"note-a"}),
+    );
+    assert_eq!(selected["workspaces"]["quickNote"]["selectedRecordId"], "note-a");
+    assert_eq!(rt.workspace().revision(), revision);
+    let before_threshold = NOW + 82_799;
+    let after_threshold = before_threshold + 1;
+    let before: Value = serde_json::from_str(&rt.snapshot_json(before_threshold)).unwrap();
+    let after: Value = serde_json::from_str(&rt.snapshot_json(after_threshold)).unwrap();
+    assert_eq!(before["trashRecords"][0]["remainingDays"], 30);
+    assert_eq!(after["trashRecords"][0]["remainingDays"], 29);
+    assert_eq!(before["workspaces"], after["workspaces"]);
+    assert_eq!(rt.workspace().revision(), revision);
+    let next_day: Value = serde_json::from_str(&rt.snapshot_json(NOW + 86_400)).unwrap();
+    assert_ne!(
+        next_day["workspaces"]["allDay"]["selectedDate"],
+        after["workspaces"]["allDay"]["selectedDate"]
+    );
+}
+
+#[test]
 #[ignore = "run in release mode with --ignored --nocapture"]
 fn snapshot_json_benchmark() {
     let dir = TempWorkspace::new("benchmark");
     let mut store = ProductStore::open(&dir.0).unwrap();
     store
         .transact(|w| {
-            for index in 0..200 {
+            for index in 0..2_500 {
                 let id = format!("bench-{index:03}");
                 let mode = match index % 10 {
                     0 | 1 => RecordMode::AllDay,
@@ -648,7 +690,7 @@ fn snapshot_json_benchmark() {
                         },
                     )?;
                 }
-                for segment in 0..50 {
+                for segment in 0..40 {
                     let text = format!(
                         "Fixture {index} segment {segment} records a decision and the next step."
                     );
@@ -659,7 +701,7 @@ fn snapshot_json_benchmark() {
                         (segment + 1) * 1_000,
                         "fixture",
                     )?;
-                    if segment < if index < 100 { 3 } else { 2 } {
+                    if index < 500 && segment < 2 {
                         w.propose_item(
                             if segment % 2 == 0 {
                                 ItemKind::Task
@@ -683,34 +725,49 @@ fn snapshot_json_benchmark() {
     catalog(&mut rt, (1..101).map(|id| (id, 0)));
     let state = snapshot(&rt);
     assert_eq!(state["device"]["files"].as_array().unwrap().len(), 100);
-    assert_eq!(state["records"].as_array().unwrap().len(), 200);
-    assert_eq!(rt.workspace().items().len(), 500);
+    assert_eq!(state["records"].as_array().unwrap().len(), 2_500);
+    assert_eq!(rt.workspace().items().len(), 1_000);
     assert_eq!(
         rt.workspace()
             .records()
             .values()
             .map(|r| r.aggregate.spine.len())
             .sum::<usize>(),
-        10_000
+        100_000
     );
-    for _ in 0..5 {
-        black_box(rt.snapshot_json(NOW));
+    let revision = rt.workspace().revision();
+    let mut samples = Vec::new();
+    let mut navigation = Vec::new();
+    let mut sizes = Vec::new();
+    for round in 0..55 {
+        let section = if round % 2 == 0 { "tasks" } else { "memory" };
+        let cmd = json!({"type":"navigate","section":section}).to_string();
+        let start = Instant::now();
+        let response = black_box(rt.dispatch_json(&cmd, NOW));
+        let navigation_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(rt.workspace().revision(), revision);
+        let start = Instant::now();
+        let snapshot = black_box(rt.snapshot_json(NOW));
+        let snapshot_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(response, snapshot);
+        if round >= 5 {
+            samples.push(snapshot_ms);
+            navigation.push(navigation_ms);
+            sizes.push(snapshot.len());
+        }
     }
-    let mut samples: Vec<_> = (0..50)
-        .map(|_| {
-            let start = Instant::now();
-            let json = black_box(rt.snapshot_json(NOW));
-            let elapsed = start.elapsed().as_secs_f64() * 1_000.0;
-            drop(json);
-            elapsed
-        })
-        .collect();
-    samples.sort_by(f64::total_cmp);
-    println!(
-        "snapshot_json iterations=50 median_ms={:.3} p95_ms={:.3}",
-        (samples[24] + samples[25]) / 2.0,
-        samples[47]
-    );
+    for (label, samples) in [("snapshot_json", &mut samples), ("navigate", &mut navigation)] {
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "{label} records=2500 segments=100000 items=1000 iterations=50 median_ms={:.3} p95_ms={:.3} min_ms={:.3} max_ms={:.3} bytes={}..{}",
+            (samples[24] + samples[25]) / 2.0,
+            samples[47],
+            samples[0],
+            samples[49],
+            sizes.iter().min().unwrap(),
+            sizes.iter().max().unwrap()
+        );
+    }
 }
 
 #[test]

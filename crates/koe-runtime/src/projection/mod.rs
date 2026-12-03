@@ -3,8 +3,9 @@ pub(crate) mod live_minutes;
 pub(crate) mod mode_workspaces;
 
 use std::{
+    cell::RefCell,
     collections::{BTreeSet, HashMap},
-    rc::Rc,
+    sync::Arc,
 };
 
 use crate::capture::{
@@ -19,19 +20,20 @@ use koe_engine::{
     transport::OPUS_FRAME_BYTES,
 };
 use serde::{ser::SerializeSeq, Serialize, Serializer};
+use serde_json::value::{to_raw_value, RawValue};
 
 // A projection can own a row or section once and serialize it into several views.
-struct Shared<T>(Rc<T>);
+struct Shared<T>(Arc<T>);
 
 impl<T> Shared<T> {
     fn new(value: T) -> Self {
-        Self(Rc::new(value))
+        Self(Arc::new(value))
     }
 }
 
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {
-        Self(Rc::clone(&self.0))
+        Self(Arc::clone(&self.0))
     }
 }
 
@@ -371,14 +373,10 @@ pub(crate) struct SnapshotDto<'a> {
     can_go_back: bool,
     selected_record_id: Option<&'a str>,
     focus_segment_id: Option<&'a str>,
-    records: Vec<LiveRecordRowDto<'a>>,
-    trash_records: Vec<TrashRecordRowDto<'a>>,
+    #[serde(flatten, serialize_with = "serialize_fragments")]
+    fragments: FragmentResult,
     undo_trash: Option<UndoTrashDto<'a>>,
     detail: Option<RecordDetailDto<'a>>,
-    tasks: Vec<Shared<SourcedItemRowDto<'a>>>,
-    memories: Vec<Shared<SourcedItemRowDto<'a>>>,
-    review_counts: ReviewCountsDto,
-    workspaces: mode_workspaces::ModeWorkspacesDto<'a>,
     ask: AskSnapshotDto<'a>,
     device: device::DeviceDto<'a>,
     live_caption: Value,
@@ -387,6 +385,29 @@ pub(crate) struct SnapshotDto<'a> {
     playback: Value,
     error: Option<&'a str>,
     notice: Option<&'a str>,
+}
+
+// Each field must remain a raw JSON value (not a JSON-encoded string).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectionFragments {
+    records: Box<RawValue>,
+    trash_records: Box<RawValue>,
+    tasks: Box<RawValue>,
+    memories: Box<RawValue>,
+    review_counts: Box<RawValue>,
+    workspaces: Box<RawValue>,
+}
+
+#[derive(Default)]
+pub(crate) struct ProjectionCache(RefCell<Option<(ProjectionKey, Shared<ProjectionFragments>)>>);
+
+type ProjectionKey = (Value, Vec<(Option<u64>, bool, Option<chrono::NaiveDate>)>);
+
+type FragmentResult = Result<Shared<ProjectionFragments>, serde_json::Error>;
+
+fn serialize_fragments<S: Serializer>(value: &FragmentResult, serializer: S) -> Result<S::Ok, S::Error> {
+    value.as_ref().map_err(serde::ser::Error::custom)?.serialize(serializer)
 }
 
 fn serialize_value<T: Serialize>(value: T) -> Value {
@@ -635,10 +656,58 @@ impl KoeRuntime {
         serialize_value(self.provider_dto())
     }
 
-    pub(crate) fn project_dto(&self, now: u64) -> SnapshotDto<'_> {
+    // Compare the actual volatile row fields: revision alone cannot cover custody,
+    // drafts, selection, timezone changes or trash expiry within a calendar day.
+    // isTranscribing and record status are persisted and covered by revision.
+    fn projection_key(
+        &self,
+        now: u64,
+        live: (Option<&str>, u64),
+        mic: Option<&MicrophoneStatus>,
+        selection: &CaptureSelection,
+    ) -> ProjectionKey {
+        let device = &self.device.session;
+        let rows = self.workspace().records().values().map(|r| {
+            let date = (self.env.tz_offset_secs().is_none() && r.is_live() && r.mode == RecordMode::AllDay)
+                .then(|| self.local_date(r.aggregate.created_at_epoch_sec)).flatten();
+            (trash_remaining_days(r, now), r.is_live() && self.record_can_trash(r), date)
+        }).collect();
+        let drafts: Vec<_> = self.captures.sessions.iter().map(|(id, s)| (
+            id, s.capture_source().map(|source| source as u8), s.is_terminal(),
+            s.drafts().collect::<Vec<_>>(),
+        )).collect();
+        let active_mic = self.active_capture.microphone().zip(mic).map(|(m, status)| (
+            m.current_record_id(), m.can_pause(), status.phase, status.duration_ms, &status.input_label
+        ));
+        let active_captures: Vec<_> = self.captures.active.iter().collect();
+        let state = serde_json::json!([
+            [self.workspace().revision(), now == 0, self.env.tz_offset_secs(), self.local_date(now).map(|d| d.to_string())],
+            live, self.selection.selected_quick_note_record,
+            self.selection.selected_all_day_date, self.selection.selected_live_minutes_record,
+            [self.is_quitting(), self.store.requires_reopen(), self.text_provider_configured()],
+            [self.platform.kind.as_str(), self.platform.host_display_name],
+            self.active_capture.tag(), self.active_capture_mode_tag(), active_mic, drafts, active_captures,
+            self.active_capture.bean_single_shot_mode().is_some() && self.bean_capture_pending(),
+            self.device.device_name, device.connection_phase as u8, device.transfer.phase as u8,
+            [device.transfer.quiet_draining, self.device.awaiting_stop, device.device_recording_active],
+            [self.device.is_connected(), self.is_device_busy(), self.can_release_to_phone()],
+            [selection.source, selection.label, selection.badge], selection.active_source,
+            selection.can_start,
+        ]);
+        (state, rows)
+    }
+
+    fn projection_fragments(
+        &self, now: u64, (live_record_id, live_duration_ms): (Option<&str>, u64),
+        microphone: Option<&MicrophoneStatus>, capture_selection: &CaptureSelection,
+    ) -> FragmentResult {
+        let key = self.projection_key(now, (live_record_id, live_duration_ms), microphone, capture_selection);
+        if let Some((old, cached)) = self.projection_cache.0.borrow().as_ref() {
+            if self.workspace().revision() != u64::MAX && *old == key {
+                return Ok(cached.clone());
+            }
+        }
         let records = self.sorted_records();
-        let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
-        let now = if now > 0 { now } else { self.last_now_sec };
         let rows: Vec<_> = records
             .iter()
             .copied()
@@ -689,11 +758,6 @@ impl KoeRuntime {
                 })
             })
             .collect();
-        let undo_trash = self.undo_trash.as_ref().map(|b| UndoTrashDto {
-            record_id: &b.record_id,
-            title: &b.title,
-            record_ids: (b.record_ids.len() > 1).then_some(b.record_ids.as_slice()),
-        });
         let items = self.sourced_items();
         let proposed_task_count = items
             .tasks
@@ -716,10 +780,6 @@ impl KoeRuntime {
             proposed_action_count: proposed_task_count + proposed_memory_count,
             active_memory_count,
         };
-        let ask = self.ask_dto();
-        let device = self.device_dto(live_record_id, live_duration_ms);
-        let microphone = self.microphone_status();
-        let capture_selection = self.capture_selection();
         let workspaces = self.mode_workspaces_dto(
             now,
             &WorkspaceProjection {
@@ -727,10 +787,35 @@ impl KoeRuntime {
                 items: &items,
                 live_record_id,
                 live_duration_ms,
-                microphone: microphone.as_ref(),
-                capture_selection: &capture_selection,
+                microphone,
+                capture_selection,
             },
         );
+        let fragments = Shared::new(ProjectionFragments {
+            records: to_raw_value(&rows)?,
+            trash_records: to_raw_value(&trash_rows)?,
+            tasks: to_raw_value(&items.tasks)?,
+            memories: to_raw_value(&items.memories)?,
+            review_counts: to_raw_value(&review_counts)?,
+            workspaces: to_raw_value(&workspaces)?,
+        });
+        *self.projection_cache.0.borrow_mut() = Some((key, fragments.clone()));
+        Ok(fragments)
+    }
+
+    pub(crate) fn project_dto(&self, now: u64) -> SnapshotDto<'_> {
+        let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
+        let now = if now > 0 { now } else { self.last_now_sec };
+        let microphone = self.microphone_status();
+        let capture_selection = self.capture_selection();
+        let fragments = self.projection_fragments(
+            now, (live_record_id, live_duration_ms), microphone.as_ref(), &capture_selection,
+        );
+        let undo_trash = self.undo_trash.as_ref().map(|b| UndoTrashDto {
+            record_id: &b.record_id,
+            title: &b.title,
+            record_ids: (b.record_ids.len() > 1).then_some(b.record_ids.as_slice()),
+        });
         let detail = self
             .selection
             .location
@@ -739,15 +824,12 @@ impl KoeRuntime {
             .and_then(|id| self.workspace().record(id))
             .filter(|r| r.is_live())
             .map(|r| {
-                let meeting = &workspaces.live_minutes;
-                let minutes = if r.mode == RecordMode::Meeting
-                    && meeting.selected_record_id == Some(r.aggregate.recording_id.as_str())
-                {
-                    meeting.live_sections.clone()
-                } else {
-                    Shared::new(self.minutes_sections(r))
-                };
-                self.detail_dto(r, live_record_id, live_duration_ms, minutes)
+                self.detail_dto(
+                    r,
+                    live_record_id,
+                    live_duration_ms,
+                    Shared::new(self.minutes_sections(r)),
+                )
             });
         SnapshotDto {
             platform: self.platform.to_json(),
@@ -762,16 +844,11 @@ impl KoeRuntime {
             can_go_back: !self.selection.back.is_empty(),
             selected_record_id: self.selection.location.record.as_deref(),
             focus_segment_id: self.selection.location.segment.as_deref(),
-            records: rows,
-            trash_records: trash_rows,
+            fragments,
             undo_trash,
             detail,
-            tasks: items.tasks,
-            memories: items.memories,
-            review_counts,
-            workspaces,
-            ask,
-            device,
+            ask: self.ask_dto(),
+            device: self.device_dto(live_record_id, live_duration_ms),
             live_caption: self.live_caption_json(),
             app_update: self.app_update_json(),
             provider: self.provider_dto(),

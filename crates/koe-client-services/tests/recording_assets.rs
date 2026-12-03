@@ -14,21 +14,26 @@ use std::{
 };
 
 #[test]
-#[ignore = "release benchmark: run with KOE_B1_AUDIO_ROOT containing audio/source.wav"]
+#[ignore = "release benchmark: run with --ignored --nocapture"]
 fn wave_b1_audio_benchmark() {
-    let root = PathBuf::from(std::env::var_os("KOE_B1_AUDIO_ROOT").unwrap());
-    let source = audio_path(&root, "source").unwrap();
-    let destination = audio_path(&root, "destination").unwrap();
+    let sandbox = Sandbox::new();
+    let root = &sandbox.0;
+    let source = audio_path(root, "source").unwrap();
+    let destination = audio_path(root, "destination").unwrap();
+    let pcm_len = 192 * 1024 * 1024 - 44;
+    let mut writer = fs::File::create(&source).unwrap();
+    std::io::Write::write_all(&mut writer, &OpusWave::wav_header(pcm_len as u32)).unwrap();
+    writer.set_len(192 * 1024 * 1024).unwrap();
+    drop(writer);
     assert_eq!(fs::metadata(&source).unwrap().len(), 192 * 1024 * 1024);
     assert!(!destination.exists());
     let start = Instant::now();
-    clone_audio(&root, "source", "destination").unwrap();
+    clone_audio(root, "source", "destination").unwrap();
     println!(
         "audio_copy elapsed_ms={:.3}",
         start.elapsed().as_secs_f64() * 1000.0
     );
     assert_eq!(fs::metadata(&destination).unwrap().len(), 192 * 1024 * 1024);
-    fs::remove_file(destination).unwrap();
 }
 
 struct Sandbox(PathBuf);
