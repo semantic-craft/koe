@@ -26,6 +26,7 @@
 pub mod commands;
 pub mod context;
 pub mod crypto;
+pub mod dji;
 pub mod domain;
 pub mod frame;
 pub mod hash;

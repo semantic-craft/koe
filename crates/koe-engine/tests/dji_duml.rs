@@ -1,0 +1,375 @@
+#![allow(clippy::unwrap_used)]
+
+use koe_engine::dji::{duml::*, import::*};
+use std::collections::BTreeSet;
+
+const RX: [u8; 54] = [
+    0x55, 0x36, 4, 0x3d, 0x5a, 2, 0xb4, 0xec, 0, 0x5b, 3, 3, 0x26, 0, 3, 0, 0, 0, 0, 0x20, 0x80,
+    0x31, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0x12, 0,
+    0, 0, 0xd2, 0x90,
+];
+const KEEP: [u8; 14] = [
+    0x55, 0x0e, 4, 0x66, 0x5a, 2, 0xd0, 0xec, 0, 0x5b, 4, 0x0c, 0x39, 0x60,
+];
+
+fn frame(set: u8, id: u8, payload: &[u8]) -> Vec<u8> {
+    let len = (payload.len() + 13) as u16;
+    let mut bytes = vec![
+        0x55,
+        len as u8,
+        ((len >> 8) as u8) | 4,
+        0,
+        0x5a,
+        2,
+        1,
+        0,
+        0,
+        set,
+        id,
+    ];
+    bytes[3] = crc8_duml(&bytes[..3]);
+    bytes.extend(payload);
+    bytes.extend(crc16_duml(&bytes).to_le_bytes());
+    bytes
+}
+
+fn decode(bytes: &[u8]) -> DumlFrame {
+    let mut framer = DumlFramer::default();
+    let mut frames = framer.push(bytes);
+    assert_eq!(frames.len(), 1);
+    frames.remove(0)
+}
+
+fn status(slots: &[(u8, bool, bool)]) -> DumlFrame {
+    let mut payload = RX[11..52].to_vec();
+    for &(mask, charging, rec) in slots {
+        let mut slot = [0; 32];
+        slot[0] = 2;
+        slot[1] = mask;
+        slot[7] = 4 | if charging { 2 } else { 0 };
+        slot[9] = 0x28 | if rec { 0x10 } else { 0 };
+        slot[13] = (-6i8) as u8;
+        slot[14..16].copy_from_slice(&1234u16.to_le_bytes());
+        slot[16..18].copy_from_slice(&456u16.to_le_bytes());
+        payload.extend(slot);
+    }
+    decode(&frame(0x5b, 3, &payload))
+}
+
+#[test]
+fn helios_golden_frames() {
+    assert_eq!(crc8_duml(&RX[..3]), 0x3d);
+    assert_eq!(crc16_duml(&RX[..52]), 0x90d2);
+    assert_eq!(crc8_duml(&KEEP[..3]), 0x66);
+    assert_eq!(crc16_duml(&KEEP[..12]), 0x6039);
+    let mut session = DjiSession::default();
+    session.set_connected(true);
+    assert!(session.ingest(&decode(&RX)).projection_changed());
+    let rx = session.rx().unwrap();
+    assert_eq!(rx.battery_level(), 1);
+    assert!(rx.charging() && rx.auto_off() && rx.camera_power());
+    assert_eq!(rx.gain_db(), 12);
+    assert!(rx.clipping_control() && rx.plug_free_external_speaker());
+    assert!(!rx.stereo() && !rx.quadraphonic() && !rx.safety_track());
+    assert_eq!(session.tx_count(), 0);
+    assert!(!session.is_audio_ready());
+    assert!(!session.ingest(&decode(&KEEP)).projection_changed());
+}
+
+#[test]
+fn framing_split_coalesced_corrupt_and_bounded() {
+    let mut framer = DumlFramer::default();
+    for b in &RX[..53] {
+        assert!(framer.push(&[*b]).is_empty());
+    }
+    assert_eq!(framer.push(&RX[53..])[0].raw(), RX);
+    let mut bad_header = RX;
+    bad_header[3] ^= 1;
+    let mut bad_body = RX;
+    bad_body[22] ^= 1;
+    let mut data = vec![0xaa; 12_000];
+    data.extend(bad_header);
+    data.extend(bad_body);
+    data.extend(KEEP);
+    data.extend(RX);
+    data.extend(KEEP);
+    let frames = framer.push(&data);
+    assert_eq!(
+        frames.iter().map(DumlFrame::raw).collect::<Vec<_>>(),
+        [&KEEP[..], &RX[..], &KEEP[..]]
+    );
+    assert_eq!(frames[0].src(), 0x5a);
+    assert_eq!(frames[0].dst(), 2);
+    assert_eq!(frames[0].seq(), 0xecd0);
+    assert_eq!(frames[0].packet_type(), 0);
+    assert_eq!(frames[0].cmd_set(), 0x5b);
+    assert_eq!(frames[0].cmd_id(), 4);
+    assert_eq!(frames[0].payload(), [0x0c]);
+}
+
+fn identity(with_tx: bool) -> Vec<u8> {
+    let mut payload = vec![0; 45];
+    payload[3] = 1;
+    payload[9..13].copy_from_slice(&[12, 2, 3, 0]);
+    payload[13..27].copy_from_slice(b"SN_TEST_123456");
+    payload[33..39].copy_from_slice(b"ABCDEF");
+    payload[44] = 15;
+    payload.extend(b"DJI Mic Mini 2S");
+    if with_tx {
+        for mask in [1, 2, 4, 8] {
+            let mut slot = [0; 42];
+            slot[0] = 1;
+            slot[1] = mask;
+            slot[6..10].copy_from_slice(&[1, 2, 3, 4]);
+            slot[10..24].copy_from_slice(b"TX_TEST_123456");
+            slot[30..36].copy_from_slice(b"FEDCBA");
+            slot[41] = 2;
+            payload.extend(slot);
+            payload.extend(b"TX");
+        }
+    }
+    frame(0x5b, 3, &payload)
+}
+
+#[test]
+fn privacy_identity_and_broadcast_fail_closed() {
+    for with_tx in [false, true] {
+        let raw = identity(with_tx);
+        if !with_tx {
+            assert_eq!(raw.len(), 73);
+        }
+        let redacted = redact_frame(&raw).unwrap();
+        let safe = redacted.bytes().unwrap();
+        let frame = decode(safe);
+        assert_eq!(&frame.payload()[13..27], b"XXXXXXXXXXXXXX");
+        assert_eq!(&frame.payload()[33..39], b"XXXXXX");
+        if with_tx {
+            for slot in frame.payload()[60..].as_chunks::<44>().0 {
+                assert_eq!(&slot[10..24], b"XXXXXXXXXXXXXX");
+                assert_eq!(&slot[30..36], b"XXXXXX");
+            }
+        }
+        let mut session = DjiSession::default();
+        session.set_connected(true);
+        assert!(session.ingest(&decode(&raw)).projection_changed());
+        let rx = session.rx_identity().unwrap();
+        assert_eq!(rx.firmware_version(), "00.03.02.12");
+        assert_eq!(rx.device_name(), "DJI Mic Mini 2S");
+        if with_tx {
+            for i in 0..4 {
+                let tx = session.tx_identity(i).unwrap();
+                assert_eq!(tx.firmware_version(), "04.03.02.01");
+                assert_eq!(tx.device_name(), "TX");
+            }
+        }
+        for secret in ["SN_TEST_123456", "ABCDEF", "TX_TEST_123456", "FEDCBA"] {
+            assert!(!safe
+                .windows(secret.len())
+                .any(|part| part == secret.as_bytes()));
+            assert!(!format!("{redacted:?} {session:?} {:?}", decode(&raw)).contains(secret));
+        }
+    }
+    let broadcast = frame(0, 0x32, b"SN_TEST_123456AB");
+    assert_eq!(broadcast.len(), 29);
+    let summary = redact_frame(&broadcast).unwrap();
+    assert!(summary.bytes().is_none());
+    assert_eq!(
+        (summary.cmd_set(), summary.cmd_id(), summary.len()),
+        (0, 0x32, 29)
+    );
+    assert!(!format!("{summary:?}").contains("SN_TEST"));
+    let malformed = frame(0x5b, 3, &[0, 0, 0, 1, b'S', b'N']);
+    assert!(redact_frame(&malformed).unwrap().bytes().is_none());
+    let mut bad = broadcast;
+    bad[3] ^= 1;
+    assert!(redact_frame(&bad).is_none());
+}
+
+#[test]
+fn recording_guard_debounces_and_rec_edges() {
+    let mut session = DjiSession::default();
+    session.set_connected(true);
+    assert!(!session.is_audio_ready());
+    let first = session.ingest(&status(&[(1, false, false), (8, true, true)]));
+    assert!(first.events().is_empty());
+    assert_eq!(session.tx_count(), 2);
+    assert!(session.is_audio_ready());
+    let tx = session.tx(0).unwrap();
+    assert_eq!(tx.battery_level(), 1);
+    assert!(!tx.charging() && !tx.internal_recording() && tx.float32_recording() && tx.low_cut());
+    assert_eq!(tx.transmitter_gain_db(), -6);
+    assert_eq!(tx.recording_time_total_tenths(), 1234);
+    assert_eq!(tx.recording_time_remaining_tenths(), 456);
+    assert_eq!(
+        session.ingest(&status(&[(1, false, true)])).events(),
+        [DjiEvent::TxInternalRecordingChanged {
+            slot: 0,
+            active: true
+        }]
+    );
+    assert!(session.tx(3).is_none());
+    assert_eq!(
+        session.ingest(&status(&[(1, true, false)])).events(),
+        [DjiEvent::TxInternalRecordingChanged {
+            slot: 0,
+            active: false
+        }]
+    );
+    assert!(!session.is_audio_ready());
+    session.set_recording_active(true);
+    assert!(session.poll_elapsed_ms(2_999).is_empty());
+    session.ingest(&status(&[(2, false, false)]));
+    assert!(session.poll_elapsed_ms(1).is_empty());
+    session.ingest(&status(&[(2, true, false)]));
+    assert!(session.poll_elapsed_ms(2_999).is_empty());
+    assert_eq!(
+        session.poll_elapsed_ms(1),
+        [DjiEvent::AllTransmittersUnavailable]
+    );
+    assert!(session.poll_elapsed_ms(8_000).is_empty());
+    session.ingest(&status(&[(4, false, false)]));
+    assert!(session.is_audio_ready());
+    let level = decode(&frame(0x5b, 3, &[0, 0, 0, 5, 4, 0, 0, 0, 0, 77]));
+    assert!(!session.ingest(&level).projection_changed());
+    assert_eq!(session.tx_level(2), Some(77));
+    assert!(!session
+        .ingest(&status(&[(4, false, false)]))
+        .projection_changed());
+    session.ingest(&status(&[]));
+    assert!(!session.is_audio_ready());
+    assert_eq!(
+        session.poll_elapsed_ms(3000),
+        [DjiEvent::AllTransmittersUnavailable]
+    );
+}
+
+#[test]
+fn command_encodings_throttle_and_disconnect() {
+    assert!(DjiClockTime::new(2026, 2, 29, 0, 0, 0).is_none());
+    let clock = DjiClockTime::new(2026, 12, 4, 7, 5, 0).unwrap();
+    let time = encode_set_time(0xabcd, clock);
+    assert_eq!(&time[..3], [0x55, 0x1d, 4]);
+    assert_eq!(
+        &time[4..27],
+        &[2, 0x5a, 0xcd, 0xab, 0x40, 0x5b, 1, 2, 0, 0, 0, 0, 0x33, 0, 8, 9, 26, 12, 4, 7, 5, 0, 0]
+    );
+    assert_eq!(decode(&time).raw(), time);
+    let param = encode_set_param(7, DjiNodeAddr::Tx4, 0x39, 0xf4);
+    assert_eq!(
+        &param[4..20],
+        &[2, 0x5a, 7, 0, 0x40, 0x5b, 1, 2, 8, 0, 0, 0, 0x39, 0, 1, 0xf4]
+    );
+    assert_eq!(decode(&param).raw(), param);
+    let mut session = DjiSession::default();
+    session.set_connected(true);
+    assert!(session.queue_command(&time));
+    assert!(session.queue_command(&param));
+    assert!(session.queue_command(&time));
+    assert_eq!(session.drain_ready_outbound(0).as_deref(), Some(&time[..]));
+    assert!(session.drain_ready_outbound(249).is_none());
+    assert_eq!(session.drain_ready_outbound(1).as_deref(), Some(&param[..]));
+    assert!(session.drain_ready_outbound(249).is_none());
+    assert_eq!(session.drain_ready_outbound(1).as_deref(), Some(&time[..]));
+    assert!(session.queue_command(&param));
+    session.ingest(&status(&[(1, false, true)]));
+    session.set_connected(false);
+    assert!(!session.is_audio_ready());
+    assert_eq!(session.tx_count(), 0);
+    assert!(session.drain_ready_outbound(1000).is_none());
+    session.set_connected(true);
+    assert!(session.drain_ready_outbound(1000).is_none());
+}
+
+#[test]
+fn volume_matching_and_calendar_fallback() {
+    let remembered = vec!["remembered".to_owned()];
+    let volume = |id, label, removable, paths: &[&str]| {
+        VolumeCandidate::new(
+            id,
+            label,
+            removable,
+            paths.iter().map(|s| (*s).to_owned()).collect(),
+        )
+    };
+    assert_eq!(
+        classify_volume(&volume("remembered", "DJI", false, &[]), &remembered),
+        VolumeMatch::Ignored
+    );
+    assert_eq!(
+        classify_volume(&volume("remembered", "USB", true, &[]), &remembered),
+        VolumeMatch::RememberedUuid
+    );
+    assert_eq!(
+        classify_volume(&volume("other", "dJi MIC", true, &[]), &remembered),
+        VolumeMatch::HeuristicMatched
+    );
+    assert_eq!(
+        classify_volume(
+            &volume("other", "USB", true, &["DCIM/DJI_01_20261204_070500.WAV"]),
+            &remembered
+        ),
+        VolumeMatch::HeuristicMatched
+    );
+    assert_eq!(
+        classify_volume(
+            &volume(
+                "other",
+                "USB",
+                true,
+                &["music.wav", "DJI_20260230_070500.wav"]
+            ),
+            &remembered
+        ),
+        VolumeMatch::Ignored
+    );
+    let expected = parse_dji_filename_timestamp("DJI_01_20261204_070500").unwrap();
+    assert_eq!(expected.components(), (2026, 12, 4, 7, 5, 0));
+    for stem in [
+        "DJI_20261204070500_0001",
+        "20261204_070500",
+        "2026-12-04_07-05-00",
+    ] {
+        assert_eq!(parse_dji_filename_timestamp(stem), Some(expected));
+    }
+    for stem in [
+        "20191204_070500",
+        "20260229_070500",
+        "20261204_240000",
+        "20261204_076000",
+        "20261204_070560",
+        "2026-2-04_07-05-00",
+        "not20261204_070500",
+    ] {
+        assert_eq!(parse_dji_filename_timestamp(stem), None, "{stem}");
+    }
+    assert!(parse_dji_filename_timestamp("20240229_070500").is_some());
+}
+
+#[test]
+fn import_plan_is_sorted_and_hash_idempotent() {
+    let late = parse_dji_filename_timestamp("20261204_080000");
+    let early = parse_dji_filename_timestamp("20261204_070500");
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let c = "c".repeat(64);
+    let d = "d".repeat(64);
+    let files = [
+        DjiVolumeFile::new("z.wav", &a, late),
+        DjiVolumeFile::new("e.wav", &a, early),
+        DjiVolumeFile::new("b.wav", &b, None),
+        DjiVolumeFile::new("a.wav", &c, None),
+        DjiVolumeFile::new("known.wav", &d, early),
+    ];
+    let known = BTreeSet::from([d]);
+    let plan = plan_volume_import(&files, &known);
+    assert_eq!(plan.already_imported_count(), 2);
+    assert_eq!(
+        plan.to_import()
+            .iter()
+            .map(DjiVolumeFile::relative_path)
+            .collect::<Vec<_>>(),
+        ["e.wav", "a.wav", "b.wav"]
+    );
+    let all = files.iter().map(|f| f.sha256().to_owned()).collect();
+    assert!(plan_volume_import(&files, &all).to_import().is_empty());
+}
