@@ -616,6 +616,113 @@ fn catalog_custody_and_latest_live_record_match_disk_and_detail_stays_fresh() {
     assert_eq!(state["device"]["files"][2]["recordId"], id);
 }
 
+#[cfg(unix)]
+#[test]
+fn catalog_audio_inventory_preserves_file_and_live_custody_semantics() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempWorkspace::new("catalog-inventory");
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let cases = [
+        ("opus", 60_000, false, true),
+        ("wav", 60_000, false, true),
+        ("bad-id", 60_000, false, false),
+        ("fake", 60_000, false, false),
+        ("linked", 60_000, false, true),
+        ("dangling", 60_000, false, false),
+        ("live-caption", 60_000, true, false),
+        ("live-empty", 60_000, false, true),
+        ("live-short", 30_000, false, false),
+        ("zero", 0, false, false),
+        ("live-opus", 60_000, true, true),
+        ("both", 60_000, false, true),
+    ];
+    store
+        .transact(|w| {
+            for (i, (id, duration, caption, _)) in cases.iter().enumerate() {
+                w.insert_record(
+                    (*id).into(),
+                    (*id).into(),
+                    RecordOrigin::Bean,
+                    i as u32 + 1,
+                    NOW,
+                    *duration,
+                )?;
+                if *caption {
+                    w.append_transcript(id, "caption", 0, 20, "fixture")?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let audio = dir.0.join("audio");
+    let mut rt = runtime(&dir);
+    catalog(&mut rt, (1..cases.len() as u32 + 1).map(|id| (id, NOW as u32)));
+    let synced = || {
+        snapshot(&rt)["device"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["synced"].as_bool().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let empty = vec![false; cases.len()];
+    if audio.is_dir() {
+        fs::remove_dir(&audio).unwrap();
+    }
+    assert_eq!(synced(), empty);
+    fs::create_dir(&audio).unwrap();
+    assert_eq!(synced(), empty);
+
+    for name in [
+        "opus.opus",
+        "wav.wav",
+        "bad_id.opus",
+        "live-caption.wav",
+        "live-empty.wav",
+        "live-short.opus",
+        "zero.opus",
+        "live-opus.opus",
+        "live-opus.wav",
+        "both.opus",
+        "both.wav",
+    ] {
+        fs::write(audio.join(name), b"fixture").unwrap();
+    }
+    fs::create_dir(audio.join("fake.opus")).unwrap();
+    symlink("opus.opus", audio.join("linked.opus")).unwrap();
+    symlink("missing", audio.join("dangling.wav")).unwrap();
+    let mut expected: Vec<_> = cases.iter().map(|(_, _, _, expected)| *expected).collect();
+    assert_eq!(synced(), expected);
+
+    // New arrivals and removals must be visible even without a workspace revision change.
+    let revision = rt.workspace().revision();
+    fs::remove_file(audio.join("opus.opus")).unwrap();
+    fs::remove_file(audio.join("live-opus.opus")).unwrap();
+    fs::remove_file(audio.join("both.opus")).unwrap();
+    fs::write(audio.join("missing"), b"fixture").unwrap();
+    expected[0] = false;
+    expected[4] = false;
+    expected[5] = true;
+    expected[10] = false;
+    assert_eq!(synced(), expected);
+    assert_eq!(rt.workspace().revision(), revision);
+
+    // A searchable but unreadable directory still permits direct file checks.
+    use std::os::unix::fs::PermissionsExt;
+    let permissions = fs::metadata(&audio).unwrap().permissions();
+    fs::set_permissions(&audio, fs::Permissions::from_mode(0o111)).unwrap();
+    let fallback = synced();
+    fs::set_permissions(&audio, permissions).unwrap();
+    assert_eq!(fallback, expected);
+
+    // read_dir's NotADirectory error must also preserve the old is_file behavior.
+    fs::remove_dir_all(&audio).unwrap();
+    fs::write(&audio, b"not a directory").unwrap();
+    assert_eq!(synced(), empty);
+}
+
 #[test]
 fn snapshot_fragments_follow_runtime_selection_and_trash_time_without_revision_change() {
     let dir = TempWorkspace::new("fragment-keys");
@@ -735,38 +842,60 @@ fn snapshot_json_benchmark() {
             .sum::<usize>(),
         100_000
     );
+    let audio = dir.0.join("audio");
+    fs::create_dir_all(&audio).unwrap();
     let revision = rt.workspace().revision();
-    let mut samples = Vec::new();
-    let mut navigation = Vec::new();
-    let mut sizes = Vec::new();
-    for round in 0..55 {
-        let section = if round % 2 == 0 { "tasks" } else { "memory" };
-        let cmd = json!({"type":"navigate","section":section}).to_string();
-        let start = Instant::now();
-        let response = black_box(rt.dispatch_json(&cmd, NOW));
-        let navigation_ms = start.elapsed().as_secs_f64() * 1_000.0;
-        assert_eq!(rt.workspace().revision(), revision);
-        let start = Instant::now();
-        let snapshot = black_box(rt.snapshot_json(NOW));
-        let snapshot_ms = start.elapsed().as_secs_f64() * 1_000.0;
-        assert_eq!(response, snapshot);
-        if round >= 5 {
-            samples.push(snapshot_ms);
-            navigation.push(navigation_ms);
-            sizes.push(snapshot.len());
+    for directory in ["empty", "partial"] {
+        if directory == "partial" {
+            for index in (0..2_500).filter(|index| index % 100 < 30) {
+                fs::write(audio.join(format!("bench-{index:03}.opus")), b"fixture").unwrap();
+            }
         }
-    }
-    for (label, samples) in [("snapshot_json", &mut samples), ("navigate", &mut navigation)] {
-        samples.sort_by(f64::total_cmp);
-        println!(
-            "{label} records=2500 segments=100000 items=1000 iterations=50 median_ms={:.3} p95_ms={:.3} min_ms={:.3} max_ms={:.3} bytes={}..{}",
-            (samples[24] + samples[25]) / 2.0,
-            samples[47],
-            samples[0],
-            samples[49],
-            sizes.iter().min().unwrap(),
-            sizes.iter().max().unwrap()
+        let state = snapshot(&rt);
+        assert_eq!(
+            state["device"]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|file| file["synced"] == true)
+                .count(),
+            if directory == "empty" { 0 } else { 24 }
         );
+        let mut samples = Vec::new();
+        let mut navigation = Vec::new();
+        let mut sizes = Vec::new();
+        for round in 0..55 {
+            let section = if round % 2 == 0 { "tasks" } else { "memory" };
+            let cmd = json!({"type":"navigate","section":section}).to_string();
+            let start = Instant::now();
+            let response = black_box(rt.dispatch_json(&cmd, NOW));
+            let navigation_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(rt.workspace().revision(), revision);
+            let start = Instant::now();
+            let snapshot = black_box(rt.snapshot_json(NOW));
+            let snapshot_ms = start.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(response, snapshot);
+            if round >= 5 {
+                samples.push(snapshot_ms);
+                navigation.push(navigation_ms);
+                sizes.push(snapshot.len());
+            }
+        }
+        for (label, samples) in [
+            ("snapshot_json", &mut samples),
+            ("navigate", &mut navigation),
+        ] {
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "{label} audio={directory} records=2500 segments=100000 items=1000 iterations=50 median_ms={:.3} p95_ms={:.3} min_ms={:.3} max_ms={:.3} bytes={}..{}",
+                (samples[24] + samples[25]) / 2.0,
+                samples[47],
+                samples[0],
+                samples[49],
+                sizes.iter().min().unwrap(),
+                sizes.iter().max().unwrap()
+            );
+        }
     }
 }
 

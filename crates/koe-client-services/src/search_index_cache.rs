@@ -61,16 +61,28 @@ pub(crate) fn update(
 ) -> bool {
     let (previous_title, previous) = live_record(previous).unwrap_or_default();
     let (title, current) = live_record(current).unwrap_or_default();
-    if previous.len() == current.len()
+    let same_prefix = current.len() >= previous.len()
         && previous
             .iter()
             .zip(current)
-            .all(|(a, b)| a.id == b.id && a.text == b.text && speaker(a) == speaker(b))
-    {
+            .all(|(a, b)| a.id == b.id && a.text == b.text && speaker(a) == speaker(b));
+    if previous.len() == current.len() && same_prefix {
         if previous_title == title {
             return false;
         }
         index.update_title(id, title);
+        return true;
+    }
+    if !previous.is_empty()
+        && current.len() > previous.len()
+        && same_prefix
+        && current
+            .get(previous.len()..)
+            .is_some_and(|suffix| index.append_transcript_suffix(id, suffix))
+    {
+        if previous_title != title {
+            index.update_title(id, title);
+        }
         return true;
     }
     index.upsert_transcript(id, title, current);

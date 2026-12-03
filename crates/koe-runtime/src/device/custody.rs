@@ -3,7 +3,10 @@ use koe_engine::hash::sha256_hex;
 use koe_engine::models::OfflineFileEntry;
 use koe_engine::session::{CustodyReceipt, TransferPhaseTag, TRANSFER_ERR_BUFFER_LIMIT};
 use koe_engine::wav::{OpusWave, WAV_SAMPLE_RATE};
-use std::collections::HashMap;
+use std::{collections::HashMap, fs, io};
+
+const HAS_OPUS: u8 = 1;
+const HAS_WAV: u8 = 2;
 
 pub(super) struct CatalogRecord<'a> {
     file: &'a OfflineFileEntry,
@@ -13,6 +16,18 @@ pub(super) struct CatalogRecord<'a> {
 
 impl KoeRuntime {
     fn has_saved_audio(&self, record: &ProductRecord, file: Option<&OfflineFileEntry>) -> bool {
+        Self::has_saved_audio_matching(record, file, |id, allow_wav| {
+            recording_assets::opus_path(&self.root, id).is_ok_and(|p| p.is_file())
+                || (allow_wav
+                    && recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.is_file()))
+        })
+    }
+
+    fn has_saved_audio_matching(
+        record: &ProductRecord,
+        file: Option<&OfflineFileEntry>,
+        exists: impl FnOnce(&str, bool) -> bool,
+    ) -> bool {
         let id = &record.aggregate.recording_id;
         // Live subtitles can set the duration before the original Opus is saved.
         record.aggregate.duration_ms > 0
@@ -20,9 +35,38 @@ impl KoeRuntime {
                 file.end_time == Some(0) || !file.has_duration()
                     || record.aggregate.duration_ms >= u64::from(file.duration_ms)
             }))
-            && (recording_assets::opus_path(&self.root, id).is_ok_and(|p| p.is_file())
-                || ((!id.starts_with("live-") || record.aggregate.spine.is_empty())
-                    && recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.is_file())))
+            && exists(id, !id.starts_with("live-") || record.aggregate.spine.is_empty())
+    }
+
+    fn audio_inventory(&self) -> Option<HashMap<String, u8>> {
+        let mut inventory = HashMap::new();
+        let entries = match fs::read_dir(self.root.join("audio")) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(inventory),
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let (stem, flag) = if let Some(stem) = name.strip_suffix(".opus") {
+                (stem, HAS_OPUS)
+            } else if let Some(stem) = name.strip_suffix(".wav") {
+                (stem, HAS_WAV)
+            } else {
+                continue;
+            };
+            if recording_assets::opus_path(&self.root, stem).is_err() {
+                continue;
+            }
+            let ft = entry.file_type().ok()?;
+            if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
+                *inventory.entry(stem.to_owned()).or_default() |= flag;
+            }
+        }
+        Some(inventory)
     }
 
     pub(crate) fn unsaved_bean_capture_record_id(&self, file_id: u32) -> Option<String> {
@@ -91,6 +135,7 @@ impl KoeRuntime {
         if index.is_empty() {
             return index;
         }
+        let audio_inventory = self.audio_inventory();
         for record in self.workspace().records().values() {
             if record.origin != RecordOrigin::Bean || record.all_day.is_some() {
                 continue;
@@ -98,7 +143,16 @@ impl KoeRuntime {
             let Some(entry) = index.get_mut(&record.aggregate.file_id) else {
                 continue;
             };
-            entry.synced = entry.synced || self.has_saved_audio(record, Some(entry.file));
+            entry.synced = entry.synced || match &audio_inventory {
+                Some(inventory) => {
+                    Self::has_saved_audio_matching(record, Some(entry.file), |id, allow_wav| {
+                        inventory.get(id).is_some_and(|flags| {
+                            flags & HAS_OPUS != 0 || (allow_wav && flags & HAS_WAV != 0)
+                        })
+                    })
+                }
+                None => self.has_saved_audio(record, Some(entry.file)),
+            };
             // Equal timestamps favor the last record in workspace order, as max_by_key did.
             if record.is_live()
                 && entry.latest_record.is_none_or(|latest: &ProductRecord| {

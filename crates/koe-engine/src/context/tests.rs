@@ -356,3 +356,217 @@ fn citation_groups_extract_and_relabel_only_valid_brackets() {
         assert_eq!(relabel_citations(group, &lines, &reordered), "[S8, S7]");
     }
 }
+
+#[test]
+fn high_hit_workspace_bm25_matches_sparse_reference_bit_for_bit() {
+    use std::collections::BTreeMap;
+
+    let mut corpus = BTreeMap::new();
+    for (id, first, stride, title) in [
+        ("a", 7, 1, "alpha 预算会议"),
+        ("b", 1, 2, "alpha budget 预算计划"),
+    ] {
+        let segments: Vec<_> = (0..256)
+            .map(|n| {
+                let text = match (id, n) {
+                    ("b", 255) => "alpha budget 预算会议计划",
+                    (_, 0) => "alpha alpha budget 预算会议计划 boundary",
+                    (_, 1) => "alpha alpha budget 预算会议计划 boundary",
+                    _ => "alpha budget 预算会议计划 boundary",
+                };
+                let ordinal = if id == "b" && n == 255 {
+                    u32::MAX
+                } else {
+                    first + stride * n
+                };
+                (SegmentId::new(ordinal).unwrap(), text)
+            })
+            .collect();
+        corpus.insert(id, (title, segments));
+    }
+    corpus.insert(
+        "title-only",
+        (
+            "alpha budget 预算计划 boundary",
+            vec![
+                (SegmentId::new(9).unwrap(), "other"),
+                (SegmentId::new(u32::MAX).unwrap(), "different"),
+            ],
+        ),
+    );
+
+    let mut index = WorkspaceSearchIndex::default();
+    index.upsert_titled_record("deleted", "alpha", &[(SegmentId::new(1).unwrap(), "alpha")]);
+    index.remove_record("deleted");
+    index.upsert_record("b", &[(SegmentId::new(1).unwrap(), "obsolete")]);
+    for (&id, (title, segments)) in &corpus {
+        index.upsert_titled_record(id, title, segments);
+    }
+
+    // Independent sparse reference: flatten the sorted corpus, search body and
+    // title separately, then boost only each title's best body hit (or first ID).
+    for scope in [None, Some("a"), Some("b"), Some("title-only")] {
+        let records: Vec<_> = corpus
+            .iter()
+            .filter(|(id, _)| scope.is_none_or(|scope| **id == scope))
+            .collect();
+        let documents: Vec<_> = records
+            .iter()
+            .flat_map(|(&id, (_, segments))| {
+                segments.iter().map(move |&(seg, text)| (id, seg, text))
+            })
+            .collect();
+        let body =
+            ContextSearchIndex::build(&documents.iter().map(|&(_, _, t)| t).collect::<Vec<_>>());
+        let titles =
+            ContextSearchIndex::build(&records.iter().map(|(_, (t, _))| *t).collect::<Vec<_>>());
+        // "boundary" hits exactly 511 body segments; "alpha" hits 512.
+        for query in [
+            "boundary",
+            "alpha",
+            "budget",
+            "budget alpha",
+            "预算会议计划",
+            "alpha 预算计划",
+            "obsolete",
+        ] {
+            for mode in [
+                ScoringMode::default(),
+                ScoringMode::IdfSum,
+                ScoringMode::Bm25 { k1: 2.0, b: 0.4 },
+            ] {
+                let mut scores = BTreeMap::new();
+                for hit in body.search(query, usize::MAX, mode) {
+                    let (id, segment, _) = documents[hit.doc_index];
+                    scores.insert((id, segment), hit.score);
+                }
+                for hit in titles.search(query, usize::MAX, mode) {
+                    let (&id, (_, segments)) = records[hit.doc_index];
+                    let mut best = (segments[0].0, 0.0);
+                    for (&(record_id, seg), &score) in &scores {
+                        if record_id == id && score > best.1 {
+                            best = (seg, score);
+                        }
+                    }
+                    *scores.entry((id, best.0)).or_default() += hit.score;
+                }
+                let mut expected: Vec<_> = scores.into_iter().collect();
+                expected.sort_by(|(a_key, a_score), (b_key, b_score)| {
+                    b_score
+                        .partial_cmp(a_score)
+                        .unwrap()
+                        .then_with(|| a_key.cmp(b_key))
+                });
+                for limit in [0, 1, 10, 256, 511, 512, 513, usize::MAX] {
+                    let actual: Vec<_> = index
+                        .search_scoped(scope, query, limit, mode)
+                        .into_iter()
+                        .map(|h| ((h.record_id, h.segment_id), h.score.to_bits()))
+                        .collect();
+                    let want: Vec<_> = expected
+                        .iter()
+                        .take(limit)
+                        .map(|&((id, segment), score)| ((id.to_owned(), segment), score.to_bits()))
+                        .collect();
+                    assert_eq!(actual, want, "{scope:?} {query} {mode:?} limit={limit}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn append_transcript_suffix_matches_rebuild_and_rejects_invalid_suffix_atomically() {
+    use crate::domain::UtteranceSpine;
+
+    let mut spine = UtteranceSpine::default();
+    for (text, speaker) in [
+        ("zebra 预算", Some("Alice")),
+        ("Running running 计划", None),
+        ("alpha 预算会议", Some("张工")),
+        ("zebra alpha alpha", Some("Bob")),
+        ("!", None),
+        ("queries 新项目", Some("")),
+    ] {
+        let id = spine
+            .append_segment(text, 0, 100, "auto", "manual")
+            .unwrap();
+        spine.set_speaker(id, speaker.map(str::to_owned));
+    }
+    let mut segments = spine.segments().to_vec();
+    segments[5].speaker = Some(String::new());
+    for (segment, ordinal) in segments.iter_mut().zip([2, 3, 5, 6, 9, u32::MAX]) {
+        segment.id = SegmentId::new(ordinal).unwrap();
+    }
+
+    let digest = [19; 32];
+    let mut incremental = WorkspaceSearchIndex::default();
+    incremental.upsert_record("other", &[(SegmentId::new(1).unwrap(), "alpha Alice 预算")]);
+    incremental.upsert_transcript("live", "alpha 预算主题", &segments[..2]);
+    incremental.upsert_transcript("empty", "alpha", &[]);
+    let before = incremental.try_to_bytes(&digest).unwrap();
+    let before_hits = incremental.search_scoped(None, "alpha 预算", 20, ScoringMode::default());
+
+    for (id, suffix) in [
+        ("missing", &segments[2..3]),
+        ("empty", &segments[2..3]),
+        ("live", &segments[2..2]),
+        ("live", &segments[..1]),
+        ("live", &segments[1..3]),
+        ("live", &[segments[2].clone(), segments[2].clone()][..]),
+        ("live", &[segments[3].clone(), segments[2].clone()][..]),
+    ] {
+        assert!(!incremental.append_transcript_suffix(id, suffix));
+        assert_eq!(incremental.try_to_bytes(&digest).unwrap(), before);
+        assert_eq!(
+            incremental.search_scoped(None, "alpha 预算", 20, ScoringMode::default()),
+            before_hits
+        );
+    }
+
+    for (start, end) in [(2, 4), (4, 6)] {
+        assert!(incremental.append_transcript_suffix("live", &segments[start..end]));
+        let mut rebuilt = WorkspaceSearchIndex::default();
+        rebuilt.upsert_record("other", &[(SegmentId::new(1).unwrap(), "alpha Alice 预算")]);
+        rebuilt.upsert_transcript("live", "alpha 预算主题", &segments[..end]);
+        assert_eq!(
+            incremental.try_to_bytes(&digest).unwrap(),
+            rebuilt.try_to_bytes(&digest).unwrap()
+        );
+        for scope in [None, Some("live"), Some("other")] {
+            for query in [
+                "alpha 预算",
+                "Alice",
+                "张工",
+                "Bob",
+                "run",
+                "query",
+                "主题",
+                "项目",
+                "zebra",
+            ] {
+                for limit in [0, 1, 20] {
+                    let bits = |index: &WorkspaceSearchIndex| {
+                        index
+                            .search_scoped(scope, query, limit, ScoringMode::default())
+                            .into_iter()
+                            .map(|hit| (hit.record_id, hit.segment_id, hit.score.to_bits()))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(bits(&incremental), bits(&rebuilt), "{scope:?} {query}");
+                }
+            }
+        }
+    }
+
+    let full = incremental.try_to_bytes(&digest).unwrap();
+    assert!(!incremental.append_transcript_suffix("live", &segments[5..]));
+    assert_eq!(incremental.try_to_bytes(&digest).unwrap(), full);
+    incremental.remove_record("live");
+    let mut rebuilt = WorkspaceSearchIndex::default();
+    rebuilt.upsert_record("other", &[(SegmentId::new(1).unwrap(), "alpha Alice 预算")]);
+    assert_eq!(
+        incremental.try_to_bytes(&digest),
+        rebuilt.try_to_bytes(&digest)
+    );
+}
