@@ -186,9 +186,7 @@ impl KoeRuntime {
         };
         let retry_id;
         let id = if let Some((new_id, title, created, duration, mode, project, all_day)) = retry {
-            let audio = std::fs::read(recording_assets::audio_path(&self.root, id)?)
-                .map_err(|e| format!("无法读取原始音频：{e}"))?;
-            recording_assets::save_audio(&self.root, &new_id, &audio)?;
+            recording_assets::clone_audio(&self.root, id, &new_id)?;
             self.refresh_audio_storage_summary();
             self.store.transact(|w| {
                 w.insert_record(

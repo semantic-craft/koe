@@ -168,6 +168,59 @@ pub fn save_audio(root: &Path, id: &str, bytes: &[u8]) -> Result<PathBuf, String
     Ok(path)
 }
 
+/// Validates and atomically clones a WAV without buffering its PCM samples.
+pub fn clone_audio(root: &Path, src_id: &str, dst_id: &str) -> Result<PathBuf, String> {
+    let src_path = audio_path(root, src_id)?;
+    let dst_path = audio_path(root, dst_id)?;
+    let read_error = |e| format!("无法读取原始音频：{e}");
+    let mut source = File::open(&src_path).map_err(read_error)?;
+    let len = source.metadata().map_err(read_error)?.len();
+    pcm_wave_duration(&mut source, len).map_err(|e| e.to_string())?;
+    let save_error = |e| format!("录音保存失败：{e}");
+    reject_symlink_path(&dst_path).map_err(save_error)?;
+    if dst_path.exists() {
+        let mut matches = || -> io::Result<bool> {
+            let mut destination = File::open(&dst_path)?;
+            if destination.metadata()?.len() != len {
+                return Ok(false);
+            }
+            source.rewind()?;
+            let (mut a, mut b) = ([0; 8192], [0; 8192]);
+            let mut remaining = len;
+            while remaining > 0 {
+                let n = remaining.min(a.len() as u64) as usize;
+                source.read_exact(&mut a[..n])?;
+                destination.read_exact(&mut b[..n])?;
+                if a[..n] != b[..n] {
+                    return Ok(false);
+                }
+                remaining -= n as u64;
+            }
+            Ok(true)
+        };
+        return if matches().map_err(|e| format!("无法核对原录音：{e}"))? {
+            Ok(dst_path)
+        } else {
+            Err(wav_content_conflict().to_string())
+        };
+    }
+    let publish = || -> io::Result<()> {
+        let (staging, file) = StagedWav::create(&dst_path)?;
+        drop(file);
+        check(FsFaultPoint::AtomicWrite)?;
+        fs::copy(&src_path, &staging.0)?;
+        check(FsFaultPoint::AtomicSync)?;
+        File::open(&staging.0)?.sync_all()?;
+        check(FsFaultPoint::AtomicRename)?;
+        fs::rename(&staging.0, &dst_path)
+    };
+    publish().map_err(save_error)?;
+    File::open(dst_path.parent().ok_or("无效音频目录")?)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("录音落盘未完成：{e}"))?;
+    Ok(dst_path)
+}
+
 /// Decodes and atomically publishes a D3200 preview. Undecodable or oversized Opus produces no WAV.
 pub fn save_opus_decoded_wav(
     root: &Path,
