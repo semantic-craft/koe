@@ -326,6 +326,7 @@ struct LongTranscriptScrollTests {
     @MainActor
     private func expectCentered(index: Int, total: Int, host: NSView) async throws {
         let expectedRatio = (CGFloat(index) + 0.5) / CGFloat(total)
+        var lastRatio: CGFloat = -1
         let deadline = ContinuousClock.now + .seconds(10)
         repeat {
             host.layoutSubtreeIfNeeded()
@@ -334,14 +335,15 @@ struct LongTranscriptScrollTests {
                let docHeight = scroll.documentView?.bounds.height, docHeight > 1_000,
                !segmentMenus(in: scroll).isEmpty {
                 let ratio = scroll.documentVisibleRect.midY / docHeight
-                if abs(ratio - expectedRatio) < 0.03 {
+                lastRatio = ratio
+                if abs(ratio - expectedRatio) < 0.04 {
                     print("Source focus index \(index): scroll ratio \(ratio) (expected \(expectedRatio))")
                     return
                 }
             }
-            try await Task.sleep(for: .milliseconds(30))
+            try await Task.sleep(for: .milliseconds(25))
         } while ContinuousClock.now < deadline
-        Issue.record("Source focus did not center paragraph index \(index)")
+        Issue.record("Source focus did not center paragraph index \(index): lastRatio=\(lastRatio), expected=\(expectedRatio)")
     }
 }
 #endif

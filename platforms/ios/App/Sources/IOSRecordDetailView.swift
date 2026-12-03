@@ -75,9 +75,15 @@ struct IOSRecordDetailView: View {
                 .background(IOSColors.bgPanel)
                 .task(id: [recordId, selectedTab == .transcript ? focus : nil]) {
                     guard selectedTab == .transcript, let focus else { return }
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    proxy.scrollTo(focus, anchor: .center)
+                    for pass in 0..<2 {
+                        if pass == 0 {
+                            await Task.yield()
+                        } else {
+                            try? await Task.sleep(for: .milliseconds(20))
+                        }
+                        guard !Task.isCancelled else { return }
+                        proxy.scrollTo(focus, anchor: .center)
+                    }
                 }
             }
 
