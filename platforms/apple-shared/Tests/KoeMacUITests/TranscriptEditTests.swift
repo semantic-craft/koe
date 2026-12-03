@@ -329,7 +329,7 @@ struct LongTranscriptScrollTests {
         let deadline = ContinuousClock.now + .seconds(10)
         repeat {
             host.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            host.displayIfNeeded()
             if let scroll = transcriptScrollView(in: host),
                let docHeight = scroll.documentView?.bounds.height, docHeight > 1_000,
                !segmentMenus(in: scroll).isEmpty {
