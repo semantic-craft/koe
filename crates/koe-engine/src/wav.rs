@@ -15,7 +15,7 @@
 use crate::ogg_opus::{OggOpus, FRAME_SIZE};
 use std::{
     fmt,
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     ops::Range,
 };
 
@@ -81,16 +81,17 @@ pub struct PcmWave<'a> {
     pub channels: u16,
 }
 
-fn resample_to_16khz_with<F>(
+fn resample_to_16khz_with<F, E>(
     frame_count: usize,
     sample_rate: u32,
-    sample_at: F,
+    mut sample_at: F,
     mut emit: impl FnMut(i16),
-) where
-    F: Fn(usize) -> f64,
+) -> Result<(), E>
+where
+    F: FnMut(usize) -> Result<f64, E>,
 {
     if frame_count == 0 || sample_rate == 0 {
-        return;
+        return Ok(());
     }
     let count = frame_count as u64 * u64::from(ASR_SAMPLE_RATE) / u64::from(sample_rate);
     let max_frame_idx = frame_count - 1;
@@ -99,15 +100,16 @@ fn resample_to_16khz_with<F>(
         let left_idx = (position as usize).min(max_frame_idx);
         let right_idx = (left_idx + 1).min(max_frame_idx);
         let weight = position - left_idx as f64;
-        let left = sample_at(left_idx);
+        let left = sample_at(left_idx)?;
         let sample = if right_idx == left_idx || weight == 0.0 {
             left.round() as i16
         } else {
-            let right = sample_at(right_idx);
+            let right = sample_at(right_idx)?;
             (left * (1.0 - weight) + right * weight).round() as i16
         };
         emit(sample);
     }
+    Ok(())
 }
 
 /// Linearly resamples mono PCM16 samples from `sample_rate` Hz directly to 16 kHz without WAV framing.
@@ -124,9 +126,10 @@ pub fn resample_mono_to_16khz(samples: &[i16], sample_rate: u32) -> Vec<i16> {
     resample_to_16khz_with(
         samples.len(),
         sample_rate,
-        |idx| f64::from(samples[idx]),
+        |idx| Ok::<_, std::convert::Infallible>(f64::from(samples[idx])),
         |sample| output.push(sample),
-    );
+    )
+    .unwrap_or_else(|never| match never {});
     output
 }
 
@@ -156,9 +159,10 @@ impl PcmWave<'_> {
         resample_to_16khz_with(
             frame_count,
             self.sample_rate,
-            |idx| self.mono_sample_at(idx, frame_bytes),
+            |idx| Ok::<_, std::convert::Infallible>(self.mono_sample_at(idx, frame_bytes)),
             |sample| output.extend_from_slice(&sample.to_le_bytes()),
-        );
+        )
+        .unwrap_or_else(|never| match never {});
         output
     }
 
@@ -287,6 +291,299 @@ pub fn pcm_wave_duration(reader: &mut (impl Read + Seek), file_len: u64) -> io::
         / (u64::from(layout.channels) * 2 * u64::from(layout.sample_rate)))
 }
 
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+
+fn invalid_wave(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn read_wave_at(reader: &mut (impl Read + Seek), offset: u64, out: &mut [u8]) -> io::Result<()> {
+    reader.seek(SeekFrom::Start(offset))?;
+    reader.read_exact(out)
+}
+
+/// Resamples a managed PCM16 WAV without allocating its original PCM payload.
+pub fn pcm16_wave_to_mono_16khz(
+    reader: &mut (impl Read + Seek),
+    file_len: u64,
+) -> io::Result<Vec<u8>> {
+    let layout = pcm_wave_layout(
+        file_len,
+        |offset, out| read_wave_at(reader, offset, out),
+        invalid_wave,
+    )?;
+    let frame_bytes = usize::from(layout.channels) * 2;
+    let frame_count = ((layout.data.end - layout.data.start) / frame_bytes as u64) as usize;
+    reader.seek(SeekFrom::Start(layout.data.start))?;
+    let mut buffered = BufReader::with_capacity(
+        STREAM_BUFFER_BYTES,
+        reader.take(layout.data.end - layout.data.start),
+    );
+    let mut frame = [0; 4];
+    let mut next = 0;
+    let (mut previous, mut current) = (0.0, 0.0);
+    let count = frame_count as u64 * u64::from(ASR_SAMPLE_RATE) / u64::from(layout.sample_rate);
+    let mut output = Vec::new();
+    let capacity = usize::try_from(count * 2).map_err(io::Error::other)?;
+    output
+        .try_reserve_exact(capacity)
+        .map_err(io::Error::other)?;
+    resample_to_16khz_with(
+        frame_count,
+        layout.sample_rate,
+        |index| -> io::Result<f64> {
+            while next <= index {
+                buffered.read_exact(&mut frame[..frame_bytes])?;
+                previous = current;
+                current = PcmWave {
+                    samples: &frame[..frame_bytes],
+                    sample_rate: layout.sample_rate,
+                    channels: layout.channels,
+                }
+                .mono_sample_at(0, frame_bytes);
+                next += 1;
+            }
+            // Linear interpolation can revisit only the two most recent frames.
+            Ok(if index + 1 == next { current } else { previous })
+        },
+        |sample| output.extend_from_slice(&sample.to_le_bytes()),
+    )?;
+    Ok(output)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportEncoding {
+    Pcm16,
+    Pcm24,
+    Float32,
+}
+
+impl ImportEncoding {
+    fn sample_bytes(self) -> usize {
+        match self {
+            Self::Pcm16 => 2,
+            Self::Pcm24 => 3,
+            Self::Float32 => 4,
+        }
+    }
+}
+
+/// Checked layout and normalization peak for a seekable import source.
+pub struct ImportedWave {
+    layout: PcmWaveLayout,
+    encoding: ImportEncoding,
+    extensible: bool,
+    peak_abs: f64,
+}
+
+fn import_format(fmt: &[u8], chunk_len: u64) -> io::Result<(ImportEncoding, bool, u32, u16)> {
+    let word = |at| u16::from_le_bytes([fmt[at], fmt[at + 1]]);
+    let mut format = word(0);
+    let channels = word(2);
+    let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+    let bits = word(14);
+    let extensible = format == 0xfffe;
+    if extensible {
+        let guid_tail = [0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+        if chunk_len < 40
+            || word(16) < 22
+            || u64::from(word(16)) + 18 > chunk_len
+            || word(18) != bits
+            || fmt[26..28] != [0, 0]
+            || fmt[28..40] != guid_tail
+        {
+            return Err(invalid_wave(
+                "不支持的 WAVE_FORMAT_EXTENSIBLE 格式或 SubFormat GUID",
+            ));
+        }
+        format = word(24);
+    }
+    let encoding = match (format, bits) {
+        (1, 16) => ImportEncoding::Pcm16,
+        (1, 24) => ImportEncoding::Pcm24,
+        (3, 32) => ImportEncoding::Float32,
+        _ => return Err(invalid_wave("支持 PCM16、PCM24 和 IEEE Float32 WAV")),
+    };
+    if !(1..=2).contains(&channels) || !(8_000..=96_000).contains(&rate) {
+        return Err(invalid_wave("支持 8–96 kHz、单声道或双声道的 WAV"));
+    }
+    let align = channels * bits / 8;
+    let byte_rate = u32::from_le_bytes([fmt[8], fmt[9], fmt[10], fmt[11]]);
+    if word(12) != align || byte_rate != rate * u32::from(align) {
+        return Err(invalid_wave("WAV 音频格式对齐无效"));
+    }
+    Ok((encoding, extensible, rate, channels))
+}
+
+impl ImportedWave {
+    /// Checks chunks and frame alignment and scans Float32 peaks in bounded blocks.
+    pub fn inspect(reader: &mut (impl Read + Seek), file_len: u64) -> io::Result<Self> {
+        let mut header = [0; 12];
+        read_wave_at(reader, 0, &mut header)?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+            return Err(invalid_wave("请选择 WAV 音频"));
+        }
+        let end = u64::from(u32::from_le_bytes([
+            header[4], header[5], header[6], header[7],
+        ])) + 8;
+        if end < 12 || end > file_len {
+            return Err(invalid_wave("WAV 文件不完整"));
+        }
+        let mut offset = 12;
+        let (mut format, mut data) = (None, None);
+        while offset < end {
+            if end - offset < 8 {
+                return Err(invalid_wave("WAV 数据块不完整"));
+            }
+            let mut chunk = [0; 8];
+            read_wave_at(reader, offset, &mut chunk)?;
+            let len = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+            let start = offset + 8;
+            offset = start + len + len % 2;
+            if offset > end {
+                return Err(invalid_wave("WAV 数据块不完整"));
+            }
+            match &chunk[..4] {
+                b"fmt " if len >= 16 && format.is_none() => {
+                    let mut fmt = [0; 40];
+                    read_wave_at(reader, start, &mut fmt[..len.min(40) as usize])?;
+                    format = Some(import_format(&fmt, len)?);
+                }
+                b"data" if data.is_none() => data = Some(start..start + len),
+                b"fmt " | b"data" => return Err(invalid_wave("WAV 音频块无效或重复")),
+                _ => {}
+            }
+        }
+        let (encoding, extensible, sample_rate, channels) =
+            format.ok_or_else(|| invalid_wave("WAV 缺少音频格式"))?;
+        let data = data.ok_or_else(|| invalid_wave("WAV 缺少音频数据"))?;
+        if data.is_empty()
+            || (data.end - data.start) % (encoding.sample_bytes() * usize::from(channels)) as u64
+                != 0
+        {
+            return Err(invalid_wave("WAV 没有完整的音频采样"));
+        }
+        let mut wave = Self {
+            layout: PcmWaveLayout {
+                data,
+                sample_rate,
+                channels,
+            },
+            encoding,
+            extensible,
+            peak_abs: 0.0,
+        };
+        if encoding == ImportEncoding::Float32 {
+            wave.peak_abs = wave.scan_peak(reader)?;
+        }
+        Ok(wave)
+    }
+
+    /// Whether the original bytes can be kept as a standard PCM16 WAV.
+    pub fn is_pcm16(&self) -> bool {
+        self.encoding == ImportEncoding::Pcm16 && !self.extensible
+    }
+
+    /// Duration computed from the actual number of complete source frames.
+    pub fn duration_ms(&self) -> u64 {
+        self.sample_count() * 1000
+            / (u64::from(self.layout.sample_rate) * u64::from(self.layout.channels))
+    }
+
+    fn sample_count(&self) -> u64 {
+        (self.layout.data.end - self.layout.data.start) / self.encoding.sample_bytes() as u64
+    }
+
+    fn for_blocks(
+        &self,
+        reader: &mut (impl Read + Seek),
+        mut consume: impl FnMut(&mut [u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        reader.seek(SeekFrom::Start(self.layout.data.start))?;
+        let mut remaining = self.layout.data.end - self.layout.data.start;
+        let mut buffer = [0; STREAM_BUFFER_BYTES];
+        let block = buffer.len() / self.encoding.sample_bytes() * self.encoding.sample_bytes();
+        while remaining > 0 {
+            let n = remaining.min(block as u64) as usize;
+            reader.read_exact(&mut buffer[..n])?;
+            consume(&mut buffer[..n])?;
+            remaining -= n as u64;
+        }
+        Ok(())
+    }
+
+    fn scan_peak(&self, reader: &mut (impl Read + Seek)) -> io::Result<f64> {
+        let mut peak = 0.0f64;
+        self.for_blocks(reader, |bytes| {
+            for sample in bytes.as_chunks::<4>().0 {
+                let value = f32::from_le_bytes(*sample);
+                if value.is_finite() {
+                    peak = peak.max(f64::from(value).abs());
+                }
+            }
+            Ok(())
+        })?;
+        Ok(peak)
+    }
+
+    /// Streams canonical PCM16, preserving the source sample rate and channels.
+    pub fn write_pcm16(
+        &self,
+        reader: &mut (impl Read + Seek),
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        let len = checked_pcm_len(self.sample_count() * 2, MAX_WAV_PCM_BYTES)
+            .ok_or_else(|| io::Error::other(WavCapacityExceeded))?;
+        writer.write_all(&OpusWave::pcm16_header(
+            len,
+            self.layout.sample_rate,
+            self.layout.channels,
+        ))?;
+        let scale = if self.peak_abs > 1.0 {
+            0.98 / self.peak_abs
+        } else {
+            1.0
+        };
+        self.for_blocks(reader, |bytes| {
+            let width = self.encoding.sample_bytes();
+            let samples = bytes.len() / width;
+            for index in 0..samples {
+                let offset = index * width;
+                let sample = match self.encoding {
+                    ImportEncoding::Pcm16 => i16::from_le_bytes([bytes[offset], bytes[offset + 1]]),
+                    ImportEncoding::Pcm24 => {
+                        let value = i32::from_le_bytes([
+                            0,
+                            bytes[offset],
+                            bytes[offset + 1],
+                            bytes[offset + 2],
+                        ]) >> 8;
+                        (f64::from(value) / 256.0).round() as i16
+                    }
+                    ImportEncoding::Float32 => {
+                        let value = f32::from_le_bytes([
+                            bytes[offset],
+                            bytes[offset + 1],
+                            bytes[offset + 2],
+                            bytes[offset + 3],
+                        ]);
+                        let value = if value.is_nan() {
+                            0.0
+                        } else if value.is_infinite() {
+                            value.signum()
+                        } else {
+                            value
+                        };
+                        (f64::from(value) * scale * 32767.0).round() as i16
+                    }
+                };
+                bytes[index * 2..index * 2 + 2].copy_from_slice(&sample.to_le_bytes());
+            }
+            writer.write_all(&bytes[..samples * 2])
+        })
+    }
+}
+
 fn raw_frame_decoder(
     raw_opus: &[u8],
     sample_rate: u32,
@@ -384,14 +681,18 @@ impl OpusWave {
     /// at `sample_rate` Hz.
     #[must_use]
     pub const fn wav_header_with_rate(pcm_length: u32, sample_rate: u32) -> [u8; 44] {
-        let byte_rate: u32 = sample_rate * (WAV_CHANNELS as u32) * (WAV_BITS_PER_SAMPLE as u32) / 8;
-        let block_align: u16 = WAV_CHANNELS * WAV_BITS_PER_SAMPLE / 8;
+        Self::pcm16_header(pcm_length, sample_rate, WAV_CHANNELS)
+    }
+
+    const fn pcm16_header(pcm_length: u32, sample_rate: u32, channels: u16) -> [u8; 44] {
+        let byte_rate: u32 = sample_rate * (channels as u32) * (WAV_BITS_PER_SAMPLE as u32) / 8;
+        let block_align: u16 = channels * WAV_BITS_PER_SAMPLE / 8;
         let riff_size = 36u32.wrapping_add(pcm_length);
 
         let r = riff_size.to_le_bytes();
         let sr = sample_rate.to_le_bytes();
         let br = byte_rate.to_le_bytes();
-        let ch = WAV_CHANNELS.to_le_bytes();
+        let ch = channels.to_le_bytes();
         let ba = block_align.to_le_bytes();
         let bps = WAV_BITS_PER_SAMPLE.to_le_bytes();
         let dl = pcm_length.to_le_bytes();
@@ -785,7 +1086,10 @@ mod tests {
             let expected =
                 (ref_mono_441[left] * (1.0 - weight) + ref_mono_441[right] * weight).round() as i16;
             let actual = i16::from_le_bytes([out_441[index * 2], out_441[index * 2 + 1]]);
-            assert_eq!(actual, expected, "mismatch at 44.1 kHz output sample {index}");
+            assert_eq!(
+                actual, expected,
+                "mismatch at 44.1 kHz output sample {index}"
+            );
         }
 
         let mono_16k_raw: Vec<u8> = [i16::MIN, -1234, 0, 5678, i16::MAX]
@@ -835,14 +1139,19 @@ mod tests {
                 self.0.get()
             }
 
-            fn decode_trimmed_packet(&mut self, _packet: &[u8], _out_pcm16_le: &mut Vec<u8>) -> bool {
+            fn decode_trimmed_packet(
+                &mut self,
+                _packet: &[u8],
+                _out_pcm16_le: &mut Vec<u8>,
+            ) -> bool {
                 false
             }
 
             fn reset(&mut self) {}
         }
 
-        let dec: Box<dyn OpusStreamDecoder> = Box::new(NonSyncDecoder(core::cell::Cell::new(16_000)));
+        let dec: Box<dyn OpusStreamDecoder> =
+            Box::new(NonSyncDecoder(core::cell::Cell::new(16_000)));
         assert_eq!(dec.sample_rate(), 16_000);
     }
 
