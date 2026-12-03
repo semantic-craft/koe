@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
 use super::*;
-use crate::context::{relabel_citations, SourceLine};
+use crate::context::SourceLine;
 
 /// Retention window for soft-deleted recordings in milliseconds (30 days).
 pub const TRASH_RETENTION_MS: u64 = 30 * 86_400_000;
@@ -375,13 +375,8 @@ impl ProductWorkspace {
                     at_epoch_sec: line.at_epoch_sec,
                 })
                 .collect();
-            let relabeled = relabel_citations(&message.text, &old_sources, &new_sources);
-            message.text = if relabeled.trim().is_empty() {
-                "（引用的记录已被清除）".to_string()
-            } else {
-                relabeled
-            };
-            message.grounded = !new_sources.is_empty();
+            message.text = "（引用的记录已被清除）".to_string();
+            message.grounded = false;
             message.sources = new_sources;
         }
 

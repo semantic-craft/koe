@@ -140,7 +140,11 @@ impl ProductWorkspace {
             false,
             now,
             stats,
-            record_id,
+            (record_id, |line: &SourceLine| {
+                records
+                    .get(&line.source.recording_key)
+                    .is_some_and(|record| record.is_live())
+            }),
             |question, previous| {
                 AskSession::pack_ranked_sources(
                     question,

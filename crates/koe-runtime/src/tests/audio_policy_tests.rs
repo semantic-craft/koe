@@ -627,3 +627,150 @@ fn uncertain_policy_save_stops_audio_and_requires_reopen() {
         "local_only"
     );
 }
+
+#[test]
+fn wave_a3_local_only_keeps_effective_local_asr_queue() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    dispatch(&mut runtime, json!({"type":"configure_speech","engine":"cloud"}));
+    policy(&mut runtime, "cloud_allowed");
+    // Recovered interrupted jobs keep their original bound engine even if Cloud is selected.
+    let engines = [
+        ("apple-pending", SpeechEngine::AppleSpeech),
+        (
+            "downloaded-pending",
+            SpeechEngine::Downloaded("fixture-model".into()),
+        ),
+        ("cloud-pending", SpeechEngine::Cloud),
+    ];
+    for (id, engine) in &engines {
+        runtime
+            .commit(|w| {
+                w.insert_record(
+                    (*id).into(),
+                    (*id).into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    NOW,
+                    20,
+                )?;
+                w.bind_speech_engine(id, engine.clone())?;
+                w.begin_analysis(id, AnalysisStage::Transcribing)?;
+                Ok(())
+            })
+            .unwrap();
+        let wav = koe_engine::wav::OpusWave::wav_header_with_rate(640, 16000);
+        fs::create_dir_all(dir.0.join("audio")).unwrap();
+        fs::write(
+            dir.0.join("audio").join(format!("{id}.wav")),
+            [wav.as_slice(), &[0; 640]].concat(),
+        )
+        .unwrap();
+    }
+    drop(runtime);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    // Cloud interrupted work is deliberately not recovered; enqueue it as ordinary waiting work.
+    runtime.auto_transcribe.insert("cloud-pending".into());
+    assert_eq!(runtime.auto_transcribe.len(), 3);
+    // Apply policy without driving the scheduler until Apple becomes ready.
+    runtime.set_meeting_audio_policy("local_only").unwrap();
+    assert_eq!(
+        runtime
+            .auto_transcribe
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["apple-pending", "downloaded-pending"]
+    );
+    dispatch(
+        &mut runtime,
+        json!({"type":"local_asr_readiness","state":"ready","message":"ready"}),
+    );
+    runtime.poll_timers(0, NOW);
+    assert!(runtime
+        .active_local_speech_jobs()
+        .iter()
+        .any(|job| job.record_id == "apple-pending"));
+}
+
+#[test]
+fn wave_a3_mcp_ask_returns_its_own_settlement_after_next_ask() {
+    use crate::McpToolCallState;
+    for failed in [false, true] {
+        let (_dir, mut runtime, _listener) = setup();
+        let note = dispatch(
+            &mut runtime,
+            json!({"type":"create_note","title":"Planning","text":"Mina sends prototype tomorrow."}),
+        );
+        let id = note["selectedRecordId"].as_str().unwrap().to_owned();
+        let answer = if failed {
+            "missing citation"
+        } else {
+            "first answer [S1]"
+        };
+        let (endpoint_a, ready_a, release_a, server_a) = held_chat(answer.into());
+        let (endpoint_b, ready_b, release_b, server_b) = held_chat("second answer [S1]".into());
+        dispatch(
+            &mut runtime,
+            json!({"type":"configure_provider","model":"fixture","chatEndpoint":endpoint_a}),
+        );
+        let mut release_b = Some(release_b);
+        let result = drive_mcp_tool_blocking(
+            &mut runtime,
+            |rt| {
+                let a = rt.call_mcp_tool_step("ask", &json!({"question":"Mina first","record_id":id}), NOW)?;
+                assert!(!matches!(&a, McpToolCallState::Completed(_)));
+                ready_a.recv_timeout(Duration::from_secs(5)).unwrap();
+                release_a.send(()).unwrap();
+                server_a.join().unwrap();
+                wait_result(rt, |r| !r.workspace().ask_session().in_flight);
+                assert_eq!(rt.ask_phase(), if failed { "failed" } else { "ready" });
+                dispatch(rt, json!({"type":"configure_provider","model":"fixture","chatEndpoint":endpoint_b}));
+                let b = rt.call_mcp_tool_step("ask", &json!({"question":"Mina second"}), NOW + 1)?;
+                assert!(!matches!(b, McpToolCallState::Completed(_)));
+                ready_b.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(a)
+            },
+            |rt, elapsed, message_id, scope| {
+                let polled = rt.poll_mcp_ask_for(message_id, scope, elapsed, NOW + 1);
+                if let Some(release) = release_b.take() {
+                    release.send(()).unwrap();
+                    assert!(polled.is_some(), "A already settled, but poll is waiting on B");
+                }
+                Ok(polled)
+            },
+        ).unwrap();
+        server_b.join().unwrap();
+        if failed {
+            assert!(result.unwrap_err().contains("回答包含缺失、无效或已变化的来源"));
+        } else {
+            let payload = result.unwrap();
+            assert_eq!(payload["phase"], "ready");
+            assert_eq!(payload["recordId"], id);
+            assert_eq!(payload["scope"], "record");
+            assert_eq!(
+                payload["messages"].as_array().unwrap().last().unwrap()["text"],
+                "first answer [S1]"
+            );
+            assert_eq!(
+                payload["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .unwrap()["text"],
+                "Mina first"
+            );
+        }
+    }
+}
+
+// Compatibility for existing single-request runtime unit fixtures, not a production polling API.
+impl KoeRuntime {
+    pub(crate) fn poll_mcp_ask(&mut self, elapsed_ms: u64, now: u64) -> Option<Result<Value, String>> {
+        let id = self.workspace().ask_session().messages.last()?.id.clone();
+        let scope = self.workspace().ask_scope().clone();
+        self.poll_mcp_ask_for(&id, &scope, elapsed_ms, now)
+    }
+}

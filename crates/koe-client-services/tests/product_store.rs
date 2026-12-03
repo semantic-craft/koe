@@ -1568,3 +1568,77 @@ fn koepack_v2_on_disk_round_trip_and_trailing_bytes_rejection() {
         Err(MaterialPackError::AudioCarrierUnsupported)
     );
 }
+
+fn a1_seed_fresh_percentage_minutes(store: &mut ProductStore) {
+    store
+        .transact(|w| {
+            w.insert_record("historical".into(), "旧纪要".into(), RecordOrigin::Note, 0, 100, 0)?;
+            w.append_transcript("historical", "完成率 180%", 0, 100, "manual")?;
+            let key = w.begin_analysis("historical", AnalysisStage::Summarizing)?;
+            let minutes = koe_engine::minutes::parse_meeting_minutes_json(
+                r#"{"schemaVersion":2,"title":"旧纪要","overview":"核对","topics":[],"decisions":[{"text":"完成率 180%","sources":["S1"]}],"actions":[],"questions":[]}"#,
+                &w.record("historical").unwrap().aggregate.spine,
+            ).unwrap();
+            w.complete_summary(&key, minutes)
+        })
+        .unwrap();
+}
+
+#[test]
+fn a1_historical_minutes_reopen_without_current_lexical_validation() {
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    a1_seed_fresh_percentage_minutes(&mut store);
+    drop(store);
+
+    let path = dir.0.join(PRODUCT_WORKSPACE_FILE);
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let record = &mut saved["records"][0];
+    assert_eq!(record["minutes_revision"], record["content_revision"]);
+    let historical = record["minutes"].as_str().unwrap().replace("180%", "80%");
+    record["minutes"] = serde_json::json!(historical);
+    fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let reopened = ProductStore::open(&dir.0).unwrap();
+    let record = reopened.workspace().record("historical").unwrap();
+    assert!(!record.is_minutes_stale());
+    let minutes = record.aggregate.minutes.as_ref().unwrap();
+    assert_eq!(minutes.decisions[0].claim, "完成率 80%");
+    assert!(
+        koe_engine::minutes::validate_minutes_grounding(minutes, &record.aggregate.spine).is_err()
+    );
+    drop(reopened);
+
+    saved["records"][0]["minutes"] = serde_json::json!(historical.replace("S1", "S99"));
+    fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert!(matches!(
+        ProductStore::open(&dir.0),
+        Err(StoreError::InvalidData(_))
+    ));
+}
+
+#[test]
+fn a1_preparsed_historical_minutes_restore_without_current_lexical_validation() {
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    a1_seed_fresh_percentage_minutes(&mut store);
+    let mut state = store.workspace().export_state();
+    let minutes = state.records[0].aggregate.minutes.as_mut().unwrap();
+    minutes.decisions[0].claim = "完成率 80%".into();
+    let restored = ProductWorkspace::restore(state.clone()).unwrap();
+    let record = restored.record("historical").unwrap();
+    assert!(!record.is_minutes_stale());
+    assert_eq!(
+        record.aggregate.minutes.as_ref().unwrap().decisions[0].claim,
+        "完成率 80%"
+    );
+
+    state.records[0]
+        .aggregate
+        .minutes
+        .as_mut()
+        .unwrap()
+        .decisions[0]
+        .citations = vec![SegmentId::new(99).unwrap()];
+    assert!(ProductWorkspace::restore(state).is_err());
+}

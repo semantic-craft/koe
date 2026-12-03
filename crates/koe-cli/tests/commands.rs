@@ -1617,3 +1617,118 @@ fn online_bridge_diagnostics_succeeds_after_2048_large_ble_chunks() {
     assert_eq!(bundle["bundleVersion"], 1);
     assert!(bundle["flightRecorder"]["droppedCount"].as_u64().unwrap() > 0);
 }
+
+#[test]
+fn wave_a3_list_records_filters_trashed_origins() {
+    let workspace = Workspace::new();
+    let mut runtime = KoeRuntime::open(&workspace.0).unwrap();
+    let now = 1_800_000_000;
+    let note = runtime
+        .call_mcp_tool_step(
+            "create_note",
+            &json!({"title":"Note","text":"note content"}),
+            now,
+        )
+        .unwrap();
+    let koe_runtime::McpToolCallState::Completed(Ok(note)) = note else {
+        panic!("note not created")
+    };
+    runtime
+        .call_mcp_tool_step(
+            "manage_record",
+            &json!({"record_id":note["id"],"action":"trash"}),
+            now,
+        )
+        .unwrap();
+    assert!(runtime
+        .workspace()
+        .record(note["id"].as_str().unwrap())
+        .unwrap()
+        .is_trashed());
+    let listed = runtime
+        .call_mcp_tool_step(
+            "list_records",
+            &json!({"origin":"microphone","include_trashed":true}),
+            now,
+        )
+        .unwrap();
+    let koe_runtime::McpToolCallState::Completed(Ok(listed)) = listed else {
+        panic!("list failed")
+    };
+    assert_eq!(listed["total"], 0, "{listed}");
+    let listed = runtime
+        .call_mcp_tool_step(
+            "list_records",
+            &json!({"origin":"note","include_trashed":true}),
+            now,
+        )
+        .unwrap();
+    let koe_runtime::McpToolCallState::Completed(Ok(listed)) = listed else {
+        panic!("list failed")
+    };
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["records"][0]["id"], note["id"]);
+}
+
+#[test]
+fn wave_a3_mcp_ask_bounds_history_and_keeps_latest_pair() {
+    let workspace = Workspace::new();
+    let mut runtime = KoeRuntime::open(&workspace.0).unwrap();
+    let now = 1_800_000_000;
+    for old_question in ["旧".repeat(240_000), "前".repeat(240_000)] {
+        let old = runtime
+            .call_mcp_tool_step("ask", &json!({"question":old_question}), now)
+            .unwrap();
+        assert!(matches!(old, koe_runtime::McpToolCallState::Completed(Ok(_))));
+    }
+    let question = "最新问题";
+    let latest = runtime
+        .call_mcp_tool_step("ask", &json!({"question":question}), now + 1)
+        .unwrap();
+    let koe_runtime::McpToolCallState::Completed(Ok(latest)) = latest else {
+        panic!("ask failed")
+    };
+    let messages = latest["messages"].as_array().unwrap();
+    assert!(
+        latest.to_string().len() <= 1_200_000,
+        "MCP response exceeds JSON byte budget: {}",
+        latest.to_string().len()
+    );
+    assert_eq!(messages.len(), 5);
+    assert_eq!(messages[1]["text"], "前".repeat(240_000));
+    assert_eq!(messages[3]["text"], question);
+    let persisted = &runtime.workspace().ask_session().messages;
+    assert_eq!(messages[4]["text"], persisted.last().unwrap().text);
+    assert_eq!(
+        persisted.len(),
+        6,
+        "response truncation must not erase durable history"
+    );
+}
+
+#[test]
+fn wave_a3_mcp_ask_trims_standalone_notices() {
+    let workspace = Workspace::new();
+    let mut runtime = KoeRuntime::open(&workspace.0).unwrap();
+    let now = 1_800_000_000;
+    runtime.call_mcp_tool_step("ask", &json!({"question":"旧问题"}), now).unwrap();
+    drop(runtime);
+
+    let path = workspace.0.join("product-workspace.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let history = saved["ask"]["messages"].as_array_mut().unwrap();
+    history.remove(0);
+    history[0]["text"] = json!("旧".repeat(420_000));
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let mut runtime = KoeRuntime::open(&workspace.0).unwrap();
+    let latest = runtime.call_mcp_tool_step("ask", &json!({"question":"最新问题"}), now + 1).unwrap();
+    let koe_runtime::McpToolCallState::Completed(Ok(latest)) = latest else {
+        panic!("standalone history should be trimmed: {latest:?}");
+    };
+    let messages = latest["messages"].as_array().unwrap();
+    assert!(latest.to_string().len() <= 1_200_000);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["text"], "最新问题");
+    assert_eq!(runtime.workspace().ask_session().messages.len(), 3);
+}

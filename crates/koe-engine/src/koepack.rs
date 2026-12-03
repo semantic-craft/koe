@@ -85,8 +85,9 @@ impl PortableMinutesEntry {
             let start_ms = (idx as u64) * 1_000;
             let _ = spine.append_segment(clean, start_ms, start_ms + 900, "zh", "qwen");
         }
-        parse_meeting_minutes_json(&self.text, &spine)
-            .map_err(|e| MaterialPackError::InvalidMinutesEvidence(format!("{e:?}")))?;
+        parse_meeting_minutes_json(&self.text, &spine).map_err(|_| {
+            MaterialPackError::InvalidMinutesEvidence("纪要结构或原文依据无效".to_string())
+        })?;
         Ok(())
     }
 

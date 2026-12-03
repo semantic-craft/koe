@@ -29,7 +29,13 @@ impl KoeRuntime {
         let revoke = policy == MeetingAudioPolicy::LocalOnly || self.audio_policy_error.is_some();
         if revoke {
             self.audio_policy_error = Some("音频上传已暂停；策略尚未保存，请重新设置。".into());
-            self.auto_transcribe.clear();
+            let workspace = self.store.workspace();
+            let configured = &workspace.provider_configuration().speech_engine;
+            self.auto_transcribe.retain(|id| {
+                workspace.record(id).is_some_and(|record| {
+                    super::is_free_local_speech_engine(crate::speech::record_effective_speech_engine(record, configured))
+                })
+            });
             self.cancel_cloud_captures();
             let jobs: Vec<_> = self
                 .pending

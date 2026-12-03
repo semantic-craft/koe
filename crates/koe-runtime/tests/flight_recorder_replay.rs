@@ -734,8 +734,9 @@ fn export_diagnostics_redacts_speakers_paths_messages_and_url_credentials() {
             "private or credential fragment `{forbidden}` leaked into diagnostics JSON"
         );
     }
-    assert!(exported.contains("https://example.com/v1/asr"));
-    assert!(exported.contains("https://example.com/v1/chat"));
+    assert!(exported.contains("https://example.com"));
+    assert!(!exported.contains("/v1/asr"));
+    assert!(!exported.contains("/v1/chat"));
 }
 
 #[test]
@@ -1472,4 +1473,75 @@ fn review_ble_file_key_requires_established_session() {
     let replay = TempWorkspace::new("no-session-key");
     let error = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap_err();
     assert!(error.contains("会话密钥"), "{error}");
+}
+
+#[test]
+fn a1_invalid_koepack_minutes_do_not_expose_claim_in_diagnostics() {
+    use koe_engine::hash::sha256_hex;
+    use koe_engine::koepack::{decode_koepack, MaterialPackError, KOEPACK_FORMAT_NAME, KOEPACK_MAGIC};
+
+    let ws = TempWorkspace::new("a1-invalid-pack");
+    let now = 1_800_090_000;
+    let mut rt = KoeRuntime::open_with_env(
+        &ws.0,
+        Box::new(IsolatedCredentials::deterministic(2)),
+        RuntimeEnv::deterministic(now, 2, Some(0)),
+    )
+    .unwrap();
+    let private = "synthetic private claim";
+    let transcript = "completion reached 180%";
+    let manifest = json!({
+        "format": KOEPACK_FORMAT_NAME, "version": 2, "exportedAt":"2026-11-20T10:00:00Z",
+        "material": {"contentHash":"a".repeat(64),"title":"fixture"},
+        "minutes": {"current": {
+            "text": json!({
+                "schemaVersion":2,"title":"fixture","overview":"review","topics":[],
+                "decisions":[{"text":format!("{private} 80%"),"sources":["S1"]}],
+                "actions":[],"questions":[]
+            }).to_string(),
+            "sourceHash":sha256_hex(transcript.as_bytes()),"model":"fixture","instruction":"review",
+            "sources":[transcript],"createdAt":"2026-11-20T09:30:00Z","templateVersion":1,
+            "isDraft":false
+        },"history":[]},
+        "audio":{"included":false}
+    })
+    .to_string();
+    let pack = format!("{KOEPACK_MAGIC}\n{}\n{manifest}", manifest.len());
+    let path = ws.0.join("invalid.koepack");
+    fs::write(&path, &pack).unwrap();
+
+    let error = decode_koepack(pack.as_bytes()).unwrap_err();
+    assert!(matches!(error, MaterialPackError::InvalidMinutesEvidence(_)));
+    let snapshot = dispatch(&mut rt, json!({"type":"import_file","path":path}), now);
+    let bundle = rt.export_diagnostics_bundle(now);
+    assert!(snapshot["error"].as_str().unwrap().contains("纪要"));
+    assert!(bundle.doctor["error"].as_str().unwrap().contains("纪要"));
+    assert!(!format!("{error:?} {error}").contains(private));
+    assert!(!snapshot["error"].as_str().unwrap().contains(private));
+    assert!(!rt.export_diagnostics_json(now).contains(private));
+}
+
+#[test]
+fn a1_diagnostics_hide_custom_endpoint_path_segments() {
+    let ws = TempWorkspace::new("a1-endpoint-path");
+    let now = 1_800_090_000;
+    let mut rt = KoeRuntime::open_with_env(
+        &ws.0,
+        Box::new(IsolatedCredentials::deterministic(2)),
+        RuntimeEnv::deterministic(now, 2, Some(0)),
+    )
+    .unwrap();
+    let result = dispatch(
+        &mut rt,
+        json!({
+            "type":"configure_provider",
+            "chatEndpoint":"https://example.com/gateway/fixture-path-segment",
+            "model":"fixture"
+        }),
+        now,
+    );
+    assert!(result["error"].is_null());
+    let exported = rt.export_diagnostics_json(now);
+    assert!(exported.contains("https://example.com"));
+    assert!(!exported.contains("fixture-path-segment"));
 }

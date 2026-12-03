@@ -438,9 +438,9 @@ fn permanent_purge_expiry_and_empty_trash_maintain_restore_totality_and_bean_tom
     assert_eq!(msg_both.sources.len(), 1);
     assert_eq!(msg_both.sources[0].label, "S1");
     assert_eq!(msg_both.sources[0].source.recording_key, "rec-3");
-    assert!(msg_both.text.contains("[S1]"));
+    assert!(!msg_both.text.contains("先锁死边界"));
     assert!(!msg_both.text.contains("[S2]"));
-    assert!(msg_both.grounded);
+    assert!(!msg_both.grounded);
 
     let msg_stripped = &ws.ask_session().messages[3];
     assert!(msg_stripped.sources.is_empty());
@@ -549,4 +549,76 @@ fn pending_live_summary_blocks_trash_purge_empty_and_expiry() {
     assert!(ws.has_expired_trash(expires_at));
     let purged = ws.purge_expired_trash(expires_at).unwrap();
     assert_eq!(purged.purged_record_ids, BTreeSet::from(["rec-live".into()]));
+}
+
+#[test]
+fn a1_all_ask_history_excludes_trashed_sources_but_keeps_live_answers() {
+    let mut ws = ProductWorkspace::new();
+    let private = "delivery cinnabar";
+    let live = "delivery Friday";
+    for (id, text) in [("a", private), ("b", live)] {
+        ws.insert_record(id.into(), id.into(), RecordOrigin::Note, 0, 100, 0)
+            .unwrap();
+        ws.append_transcript(id, text, 0, 100, "manual").unwrap();
+    }
+    let first = ws
+        .begin_ask(SearchScope::All, "cinnabar", 100)
+        .unwrap()
+        .unwrap();
+    ws.complete_retrieval(first.operation).unwrap();
+    let second = ws
+        .begin_ask(SearchScope::All, "Friday", 101)
+        .unwrap()
+        .unwrap();
+    ws.complete_ask(second.operation, "已确认周五交付 [S1]")
+        .unwrap();
+    ws.trash_record("a", 102).unwrap();
+
+    let request = ws
+        .begin_ask(SearchScope::All, "delivery", 103)
+        .unwrap()
+        .unwrap();
+    assert!(request.source_text.contains(live));
+    assert!(!request.source_text.contains(private));
+    assert!(
+        !request.instruction.contains(private),
+        "trashed answer in conversation"
+    );
+    assert!(request.instruction.contains("已确认周五交付"));
+}
+
+#[test]
+fn a1_all_ask_history_excludes_partially_purged_answer_after_restore() {
+    let mut ws = ProductWorkspace::new();
+    let private = "delivery cinnabar";
+    let live = "delivery Friday";
+    for (id, text) in [("a", private), ("b", live)] {
+        ws.insert_record(id.into(), id.into(), RecordOrigin::Note, 0, 100, 0)
+            .unwrap();
+        ws.append_transcript(id, text, 0, 100, "manual").unwrap();
+    }
+    let first = ws
+        .begin_ask(SearchScope::All, "delivery", 100)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.evidence.len(), 2);
+    ws.complete_retrieval(first.operation).unwrap();
+    ws.trash_record("a", 101).unwrap();
+    ws.purge_record("a").unwrap();
+    let mut ws = ProductWorkspace::restore(ws.export_state()).unwrap();
+
+    let request = ws
+        .begin_ask(SearchScope::All, "Friday", 102)
+        .unwrap()
+        .unwrap();
+    assert!(request.source_text.contains(live));
+    assert!(
+        !request.instruction.contains(private),
+        "purged answer in conversation"
+    );
+    assert!(!ws.ask_session().messages[1].text.contains(private));
+    assert_eq!(
+        ws.ask_session().messages[1].sources[0].source.recording_key,
+        "b"
+    );
 }

@@ -81,6 +81,14 @@ fn extract_percentage_tokens(text: &str) -> Vec<String> {
     let mut i = 0;
     while i < chars.len() {
         let start = i;
+        // A hyphen after another number or % joins a range, not a negative value.
+        let signed_start = i - usize::from(
+            i > 0
+                && (chars[i - 1] == '负'
+                    || (matches!(chars[i - 1], '-' | '−' | '－')
+                        && (i < 2
+                            || (chars[i - 2] != '%' && numeral_digit(chars[i - 2]).is_none())))),
+        );
         let chinese_prefix = chars[i..].starts_with(&['百', '分', '之']);
         if chinese_prefix {
             i += 3;
@@ -103,7 +111,7 @@ fn extract_percentage_tokens(text: &str) -> Vec<String> {
                         i += 1;
                     }
                 }
-                tokens.push(chars[start..i].iter().collect());
+                tokens.push(chars[signed_start..i].iter().collect());
             } else {
                 // An incomplete percentage must still trigger formula checks.
                 tokens.push(CHINESE_PERCENT_PREFIX.to_owned());
@@ -141,7 +149,7 @@ fn extract_percentage_tokens(text: &str) -> Vec<String> {
         } else {
             continue;
         };
-        tokens.push(chars[start..end].iter().collect());
+        tokens.push(chars[signed_start..end].iter().collect());
         i = end;
     }
     tokens
@@ -161,6 +169,9 @@ fn ascii_number_end(chars: &[char], mut end: usize) -> usize {
 }
 
 fn normalize_percentage_value(token: &str) -> String {
+    let (sign, token) = token
+        .strip_prefix(['-', '−', '－', '负'])
+        .map_or(("", token), |rest| ("-", rest));
     let number = if let Some(rest) = token.strip_prefix(CHINESE_PERCENT_PREFIX) {
         let rest = rest.trim_start();
         if rest.is_empty() {
@@ -179,10 +190,11 @@ fn normalize_percentage_value(token: &str) -> String {
     let whole = whole.trim_start_matches('0');
     let whole = if whole.is_empty() { "0" } else { whole };
     let fractional = fractional.trim_end_matches('0');
+    let sign = if whole == "0" && fractional.is_empty() { "" } else { sign };
     if fractional.is_empty() {
-        whole.to_owned()
+        format!("{sign}{whole}")
     } else {
-        format!("{whole}.{fractional}")
+        format!("{sign}{whole}.{fractional}")
     }
 }
 

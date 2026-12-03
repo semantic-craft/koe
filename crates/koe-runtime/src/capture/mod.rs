@@ -10,6 +10,7 @@ use crate::command::CaptureMode;
 use crate::speech::CaptureOrigin;
 use crate::*;
 use koe_client_providers::ProviderLane;
+use koe_client_services::capture_asset::CaptureAsset;
 use koe_engine::commands::DeviceCommands;
 use koe_engine::frame::DecodedPacket;
 use koe_engine::session::{CaptureEvent, FinalizedRecording};
@@ -354,16 +355,51 @@ impl KoeRuntime {
             .records()
             .values()
             .filter(|record| record.is_live())
-            .map(|r| r.aggregate.recording_id.clone())
+            .map(|r| {
+                (r.aggregate.recording_id.clone(), r.origin == RecordOrigin::Microphone, !r.capture_lanes.is_empty())
+            })
             .collect();
-        for id in ids {
-            if let Some(duration) =
-                koe_client_services::capture_asset::CaptureAsset::recover(&self.root, &id)?
-            {
-                self.commit(|w| w.finish_capture(&id, duration, &[]))?;
-                koe_client_services::capture_asset::CaptureAsset::release_recovered(
-                    &self.root, &id,
-                )?;
+        for (id, microphone, committed) in ids {
+            let system_id = format!("{id}-system");
+            let assets = [("microphone", &id), ("system", &system_id)]
+                .into_iter().take(if microphone { 2 } else { 1 });
+            let mut outcomes = Vec::new();
+            for (lane, asset_id) in assets.clone().filter(|_| !committed) {
+                let staging = recording_assets::audio_path(&self.root, asset_id)?.with_extension("capture");
+                if microphone && staging.metadata().is_ok_and(|m| m.len() == 0) {
+                    continue;
+                }
+                let Some(duration_ms) = CaptureAsset::recover(&self.root, asset_id)? else {
+                    continue;
+                };
+                // CaptureAsset writes a canonical PCM WAV header; no runtime clock survives.
+                let mut header = [0; 28];
+                std::fs::File::open(recording_assets::audio_path(&self.root, asset_id)?)
+                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+                    .map_err(|e| e.to_string())?;
+                outcomes.push(CaptureLaneRecord {
+                    lane: lane.into(),
+                    asset_id: Some(asset_id.clone()),
+                    sample_rate: Some(u32::from_le_bytes([header[24], header[25], header[26], header[27]])),
+                    duration_ms,
+                    interruption: Some("录音意外中断，已恢复本机音频".into()),
+                    timeline: Vec::new(),
+                });
+            }
+            let duration = outcomes.iter().map(|l| l.duration_ms).max();
+            if let Some(duration) = duration {
+                self.commit(|w| {
+                    w.finish_capture(&id, duration, &[])?;
+                    if microphone {
+                        w.set_capture_lanes(&id, outcomes)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            if committed || duration.is_some() {
+                for (_, asset_id) in assets {
+                    CaptureAsset::release_recovered(&self.root, asset_id)?;
+                }
             }
         }
         if !self.env.is_replay_mode() {

@@ -8,7 +8,7 @@ use super::{McpToolCallState, McpToolError};
 use crate::*;
 use koe_engine::product::{ItemKind, ReviewState, SourcedItem};
 
-const GET_RECORD_RESPONSE_BYTE_BUDGET: usize = 1_200_000;
+const MCP_RESPONSE_BYTE_BUDGET: usize = 1_200_000;
 const QUOTE_EXCERPT_MAX_JSON_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -527,8 +527,8 @@ impl KoeRuntime {
                 let filtered: Vec<_> = records
                     .into_iter()
                     .filter(|r| {
-                        if r.is_trashed() {
-                            return include_trashed;
+                        if r.is_trashed() && !include_trashed {
+                            return false;
                         }
                         if r.is_archived() && !include_archived {
                             return false;
@@ -584,7 +584,7 @@ impl KoeRuntime {
                 let id = required_str(obj, "record_id")?;
                 let page = parse_record_segment_page(obj)?;
                 let result = self.record_detail_json(id).map(|detail| {
-                    paginate_record_detail(detail, page, GET_RECORD_RESPONSE_BYTE_BUDGET)
+                    paginate_record_detail(detail, page, MCP_RESPONSE_BYTE_BUDGET)
                 });
                 Ok(McpToolCallState::Completed(result))
             }
@@ -598,14 +598,17 @@ impl KoeRuntime {
                 if let Err(err) = self.prepare_mcp_write(now) {
                     return Ok(McpToolCallState::Completed(Err(err)));
                 }
-                let start_res = self.start_ask(scope, question, now);
+                let start_res = self.start_ask(scope.clone(), question, now);
                 self.generation = self.generation.saturating_add(1);
                 if let Err(err) = start_res {
                     self.set_error(err.clone());
                     return Ok(McpToolCallState::Completed(Err(err)));
                 }
-                match self.resolve_settled_ask() {
-                    None => Ok(McpToolCallState::PendingAsk),
+                let Some(message_id) = self.workspace().ask_session().messages.last().map(|m| m.id.clone()) else {
+                    return Ok(McpToolCallState::Completed(Err("缺少问答消息".into())));
+                };
+                match self.resolve_settled_ask(&message_id, &scope) {
+                    None => Ok(McpToolCallState::PendingAsk(message_id, scope)),
                     Some(done) => Ok(McpToolCallState::Completed(done)),
                 }
             }
@@ -709,31 +712,50 @@ impl KoeRuntime {
         }
     }
 
-    /// Advances background timers for an in-flight MCP `ask` call and returns `Some` once settled.
-    pub fn poll_mcp_ask(&mut self, elapsed_ms: u64, now: u64) -> Option<Result<Value, String>> {
+    /// Advances timers and resolves only the assistant message belonging to this MCP call.
+    pub fn poll_mcp_ask_for(
+        &mut self, message_id: &str, scope: &SearchScope, elapsed_ms: u64, now: u64,
+    ) -> Option<Result<Value, String>> {
         self.poll_timers(elapsed_ms, now);
-        self.resolve_settled_ask()
+        self.resolve_settled_ask(message_id, scope)
     }
 
-    pub(super) fn resolve_settled_ask(&self) -> Option<Result<Value, String>> {
-        let phase = self.ask_phase();
-        if phase == "pending" {
+    fn resolve_settled_ask(&self, message_id: &str, scope: &SearchScope) -> Option<Result<Value, String>> {
+        use koe_engine::context::AskStatus;
+        let Some((index, message)) = self.workspace().ask_session().messages.iter()
+            .enumerate().find(|(_, m)| m.id == message_id) else {
+            return Some(Err("问答消息已不存在".into()));
+        };
+        if message.status == AskStatus::Pending {
             return None;
         }
-        if phase == "failed" {
-            let reason = self
-                .workspace()
-                .ask_session()
-                .messages
-                .last()
-                .filter(|m| m.status == koe_engine::context::AskStatus::Failed)
-                .map(|m| m.text.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("问答处理失败，原始记录已保留")
-                .to_string();
-            return Some(Err(reason));
+        if message.status == AskStatus::Failed {
+            let reason = message.text.trim();
+            return Some(Err(if reason.is_empty() { "问答处理失败，原始记录已保留" } else { reason }.into()));
         }
-        Some(Ok(self.ask_json()))
+        let mut response = self.ask_json();
+        response["phase"] = json!("ready");
+        let record_id = match scope {
+            SearchScope::All => None,
+            SearchScope::Record(id) => Some(id),
+        };
+        response["scope"] = json!(if record_id.is_some() { "record" } else { "all" });
+        response["recordId"] = json!(record_id);
+        response["messages"].as_array_mut()?.truncate(index + 1);
+        let mut bytes = json_byte_len(&response);
+        let messages = response["messages"].as_array_mut()?;
+        let keep = if index >= 1 && messages[index - 1]["role"] == "user" { 2 } else { 1 };
+        let mut first = 0;
+        while bytes > MCP_RESPONSE_BYTE_BUDGET && first + keep < messages.len() {
+            bytes = bytes.saturating_sub(json_byte_len(&messages[first]) + 1);
+            first += 1;
+        }
+        messages.drain(..first);
+        Some(if bytes <= MCP_RESPONSE_BYTE_BUDGET {
+            Ok(response)
+        } else {
+            Err("本轮问答超过响应大小限制".into())
+        })
     }
 
     pub(super) fn item_json(&self, item: &SourcedItem, sources: Vec<Value>) -> Value {
@@ -844,8 +866,8 @@ mod tests {
         );
         let meta_bytes = serde_json::to_vec(&meta_only).unwrap().len();
         assert!(
-            meta_bytes <= GET_RECORD_RESPONSE_BYTE_BUDGET,
-            "include_segments=false exceeded byte budget: {meta_bytes} > {GET_RECORD_RESPONSE_BYTE_BUDGET}"
+            meta_bytes <= MCP_RESPONSE_BYTE_BUDGET,
+            "include_segments=false exceeded byte budget: {meta_bytes} > {MCP_RESPONSE_BYTE_BUDGET}"
         );
         assert_eq!(meta_only["metadataTruncated"], true);
         assert_eq!(meta_only["segments"], json!([]));
@@ -869,8 +891,8 @@ mod tests {
         );
         let page0_bytes = serde_json::to_vec(&page0).unwrap().len();
         assert!(
-            page0_bytes <= GET_RECORD_RESPONSE_BYTE_BUDGET,
-            "page 0 exceeded byte budget: {page0_bytes} > {GET_RECORD_RESPONSE_BYTE_BUDGET}"
+            page0_bytes <= MCP_RESPONSE_BYTE_BUDGET,
+            "page 0 exceeded byte budget: {page0_bytes} > {MCP_RESPONSE_BYTE_BUDGET}"
         );
         assert_eq!(page0["metadataTruncated"], true);
         let segs0 = page0["segments"].as_array().unwrap();
@@ -888,7 +910,7 @@ mod tests {
             NOW + 4,
         );
         let page1_bytes = serde_json::to_vec(&page1).unwrap().len();
-        assert!(page1_bytes <= GET_RECORD_RESPONSE_BYTE_BUDGET);
+        assert!(page1_bytes <= MCP_RESPONSE_BYTE_BUDGET);
         assert_eq!(page1["metadataTruncated"], true);
         let segs1 = page1["segments"].as_array().unwrap();
         assert_eq!(segs1.len(), 1);
@@ -993,7 +1015,7 @@ mod tests {
                 offset: 0,
                 limit: None,
             },
-            GET_RECORD_RESPONSE_BYTE_BUDGET,
+            MCP_RESPONSE_BYTE_BUDGET,
         );
         assert_eq!(out["metadataTruncated"], false);
         assert_eq!(out["highlights"][0]["quote"], "short line");

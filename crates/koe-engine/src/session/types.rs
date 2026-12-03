@@ -29,8 +29,8 @@ pub const TRANSFER_ERR_FILE_DECRYPTION: u8 = 0xFD;
 /// Synthetic error code when an active transfer exceeds [`MAX_OPUS_BUFFER_BYTES`].
 pub const TRANSFER_ERR_BUFFER_LIMIT: u8 = 0xFC;
 
-/// Maximum raw 160-byte Opus frame bytes buffered in memory for a single transfer (`64 MiB`).
-pub const MAX_OPUS_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum raw 160-byte Opus frame bytes buffered in memory for a single transfer (`256 MiB`).
+pub const MAX_OPUS_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
 /// Maximum verified disk custody receipts retained in memory per transport session.
 pub const MAX_CUSTODY_RECEIPTS: usize = 4_096;
@@ -169,6 +169,8 @@ pub struct FinalizedRecording {
     pub raw_opus_frames: Vec<u8>,
     /// Whether the transfer was a realtime stream (`true`) or an offline pull (`false`).
     pub is_realtime: bool,
+    /// Whether this is a completed transfer rather than an interrupted prefix or checkpoint.
+    pub is_complete: bool,
     /// Base slice offset when resuming an open stream mid-file.
     pub base_slice_offset: u32,
 }

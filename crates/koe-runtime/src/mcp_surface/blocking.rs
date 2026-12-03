@@ -95,7 +95,7 @@ pub fn drive_mcp_tool_blocking<Ctx, StepFn, PollFn>(
 ) -> Result<Result<Value, String>, McpToolError>
 where
     StepFn: FnOnce(&mut Ctx) -> Result<McpToolCallState, McpToolError>,
-    PollFn: FnMut(&mut Ctx, u64) -> Result<Option<Result<Value, String>>, McpToolError>,
+    PollFn: FnMut(&mut Ctx, u64, &str, &SearchScope) -> Result<Option<Result<Value, String>>, McpToolError>,
 {
     drive_mcp_tool_blocking_with_limits(ctx, MCP_ASK_TIMEOUT, MCP_ASK_POLL_INTERVAL, step, poll)
 }
@@ -109,11 +109,11 @@ pub(super) fn drive_mcp_tool_blocking_with_limits<Ctx, StepFn, PollFn>(
 ) -> Result<Result<Value, String>, McpToolError>
 where
     StepFn: FnOnce(&mut Ctx) -> Result<McpToolCallState, McpToolError>,
-    PollFn: FnMut(&mut Ctx, u64) -> Result<Option<Result<Value, String>>, McpToolError>,
+    PollFn: FnMut(&mut Ctx, u64, &str, &SearchScope) -> Result<Option<Result<Value, String>>, McpToolError>,
 {
     match step(&mut ctx)? {
         McpToolCallState::Completed(res) => Ok(res),
-        McpToolCallState::PendingAsk => {
+        McpToolCallState::PendingAsk(message_id, scope) => {
             let deadline = Instant::now() + timeout;
             let mut previous = Instant::now();
             loop {
@@ -124,7 +124,7 @@ where
                 let current = Instant::now();
                 let elapsed_ms = current.duration_since(previous).as_millis() as u64;
                 previous = current;
-                if let Some(done) = poll(&mut ctx, elapsed_ms)? {
+                if let Some(done) = poll(&mut ctx, elapsed_ms, &message_id, &scope)? {
                     return Ok(done);
                 }
             }
@@ -153,8 +153,8 @@ mod tests {
             &mut polls,
             Duration::from_millis(15),
             Duration::from_millis(2),
-            |_| Ok(McpToolCallState::PendingAsk),
-            |count, _| {
+            |_| Ok(McpToolCallState::PendingAsk("fixture".into(), SearchScope::All)),
+            |count, _, _, _| {
                 **count += 1;
                 Ok(None)
             },
@@ -173,8 +173,8 @@ mod tests {
             (),
             Duration::from_secs(1),
             Duration::from_millis(1),
-            |_| Ok(McpToolCallState::PendingAsk),
-            |_, _| Err(expected.clone()),
+            |_| Ok(McpToolCallState::PendingAsk("fixture".into(), SearchScope::All)),
+            |_, _, _, _| Err(expected.clone()),
         );
         assert_eq!(result, Err(expected));
     }

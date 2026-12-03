@@ -143,6 +143,69 @@ fn offline_custody_preserves_wav_and_opus_bytes() {
 }
 
 #[test]
+fn offline_gap_retries_from_contiguous_prefix_without_counting_replayed_tail() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let frame = padded_frame(&REAL_OPUS_20MS_440HZ_PACKET);
+    let mut head = FILE_ID.to_le_bytes().to_vec();
+    head.extend_from_slice(&(4 * SLICE_RECORD_BYTES as u32).to_le_bytes());
+    runtime.ingest_ble_chunk(&rx(7, &head), NOW);
+    let batch = |seqs: &[u32]| {
+        let mut payload = Vec::new();
+        for &seq in seqs {
+            payload.extend_from_slice(&seq.to_le_bytes());
+            payload.push(0);
+            payload.extend_from_slice(&frame);
+            payload.push(0);
+        }
+        rx(8, &payload)
+    };
+    runtime.ingest_ble_chunk(&batch(&[0, 2, 3]), NOW);
+    finish(&mut runtime);
+    assert!(runtime.workspace().records().is_empty());
+
+    runtime.poll_timers(5_000, NOW + 5);
+    assert!(runtime.drain_outbound_ble_frames().contains(
+        &koe_engine::commands::DeviceCommands::start_transport_audio_file(
+            FILE_ID, SLICE_RECORD_BYTES as u32, 0
+        )
+    ));
+    runtime.ingest_ble_chunk(&batch(&[3]), NOW + 5);
+    finish(&mut runtime);
+    assert!(runtime.workspace().records().is_empty());
+    runtime.ingest_ble_chunk(&batch(&[0, 1, 2, 3]), NOW + 5);
+    finish(&mut runtime);
+    assert_saved(&dir.0, &runtime, 4, &frame);
+}
+
+#[test]
+fn missing_first_offline_slice_exhausts_watchdog_even_with_repeated_heads() {
+    use koe_engine::commands::DeviceCommands;
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let mut head = FILE_ID.to_le_bytes().to_vec();
+    head.extend_from_slice(&(2 * SLICE_RECORD_BYTES as u32).to_le_bytes());
+    let head = rx(7, &head);
+    let mut payload = 1u32.to_le_bytes().to_vec();
+    payload.push(0);
+    payload.extend_from_slice(&padded_frame(&REAL_OPUS_20MS_440HZ_PACKET));
+    payload.push(0);
+    let tail_only = rx(8, &payload);
+    let retry = DeviceCommands::start_transport_audio_file(FILE_ID, 0, 0);
+    for attempt in 0..3 {
+        runtime.ingest_ble_chunk(&head, NOW + attempt * 5);
+        runtime.poll_timers(4_999, NOW + attempt * 5 + 4);
+        runtime.ingest_ble_chunk(&tail_only, NOW + attempt * 5 + 4);
+        runtime.poll_timers(1, NOW + (attempt + 1) * 5);
+        let outbound = runtime.drain_outbound_ble_frames();
+        assert_eq!(outbound.contains(&retry), attempt < 2);
+    }
+    assert_eq!(runtime.snapshot(NOW + 15)["device"]["transferPhase"], "failed");
+    assert!(runtime.workspace().records().is_empty());
+}
+
+#[test]
 fn failed_wav_save_retries_without_another_device_transfer() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
