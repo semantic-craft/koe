@@ -337,9 +337,15 @@
         "reason": null,
         "state": "open",
         "updated_at": "2026-11-27T15:37:30Z"
+      },
+      {
+        "number": 850,
+        "reason": null,
+        "state": "open",
+        "updated_at": "2026-12-03T10:20:38Z"
       }
     ],
-    "main": "09e863ce49715fa775024757c8d1c18f9d604035",
+    "main": "8af281147485226583dde983dabd2b239543f6a7",
     "open_pulls": [],
     "pulls": [
       {
@@ -1437,6 +1443,38 @@
         "merged": true,
         "number": 848,
         "state": "closed"
+      },
+      {
+        "base": "09e863ce49715fa775024757c8d1c18f9d604035",
+        "head": "512ceb8eeb4c3c7ae8d547b81b8586ec3e2b9bf1",
+        "merge_commit": "addd25a2ed5ea39ff3b4d0991a66b5c927bad970",
+        "merged": true,
+        "number": 849,
+        "state": "closed"
+      },
+      {
+        "base": "addd25a2ed5ea39ff3b4d0991a66b5c927bad970",
+        "head": "31566369510e4f9dad2cc9070cfbde5b69348c3c",
+        "merge_commit": "7f1711521cccbb946c702c148d734dee3c106723",
+        "merged": true,
+        "number": 851,
+        "state": "closed"
+      },
+      {
+        "base": "7f1711521cccbb946c702c148d734dee3c106723",
+        "head": "e91b9600c55f0ba3918fda979fd03e4203af10bd",
+        "merge_commit": "9c8f60e017fc9f846fe745e84add69038152cb9a",
+        "merged": true,
+        "number": 852,
+        "state": "closed"
+      },
+      {
+        "base": "9c8f60e017fc9f846fe745e84add69038152cb9a",
+        "head": "fdc0f48af8d0c404c4bb70eec29e3c285846e388",
+        "merge_commit": "8af281147485226583dde983dabd2b239543f6a7",
+        "merged": true,
+        "number": 853,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -1506,7 +1544,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-02T20:20:08.105313Z",
+  "observed_at": "2026-12-03T12:57:29.368557Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -3334,6 +3372,30 @@
           "status": "unverified",
           "summary": "PR #835（26284dc）与 PR #839（326f896）已通过虚拟蓝牙适配器、可注入 NSWorkspace 休眠唤醒通知以及真实 koe.sock 跨进程 MCP device_control(action=\"disconnect\") 自动化回归测试，但实体硬件行为仍未验证（保持 unverified）。待在实体 Mac 与物理 soundcore Work（D3200）上实测离身断链退避回连、系统蓝牙开关重置恢复、真实 macOS pmset 休眠唤醒，以及签名版 /Applications/Koe.app 下跨进程 MCP 主动断开与切回手机后的零抢连抑制。",
           "title": "macOS 实体 D3200 自动重连、休眠唤醒与跨进程断开抑制真机验收（#834）"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "issue",
+              "note": "开放 ready-for-human 真机验收单：覆盖实体 D3200 半途断连补齐与 >2.3h 拉取、签名版 Koe.app 仅系统音恢复及 iPhone/Mac 千段长会触控滚动。",
+              "ref": 850
+            },
+            {
+              "kind": "pull",
+              "note": "squash 7f17115 已合并后端稳定性与保管修复。",
+              "ref": 851
+            },
+            {
+              "kind": "pull",
+              "note": "squash 9c8f60e 已合并大工作区性能与 LazyVStack 虚拟化优化。",
+              "ref": 852
+            }
+          ],
+          "id": "wave-abc-hardware-acceptance",
+          "next": "搭配实体 D3200、签名版 /Applications/Koe.app 与 iPhone 真机逐项执行 #850 并回填实测证据。",
+          "status": "unverified",
+          "summary": "PR #851 与 PR #852 的全部协议、持久化、崩溃恢复与原生宿主渲染行为已通过离线回归测试、50 项形式状态模型及 NSHostingView 离屏渲染验证，但物理硬件与真机触控尚未实测（保持 unverified）。",
+          "title": "D3200 半途补齐/超长拉取、macOS 仅系统音断电恢复与千段长会真机验收（#850）"
         }
       ],
       "title": "验收与交付"
@@ -3938,6 +4000,35 @@
           "status": "done",
           "summary": "PR #832（e788088）已合并主线，同步全部核心文档至三端原生架构，新增 docs/agents/code-review-standards.md、.github/CODEOWNERS 以及 scripts/check_docs.py（含 6 项回归单测），并接入 scripts/verify-local.sh 与 CI 的纯文档分流检查。",
           "title": "三端文档同步与代码审查门禁（PR-12）"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "pull",
+              "note": "squash 7f17115：纪要恢复校验解耦、BLE 未完成保管保护、双路恢复与 MCP 问答隔离（24 项先红后绿回归）。",
+              "ref": 851
+            },
+            {
+              "kind": "pull",
+              "note": "squash 9c8f60e：Arc 写时复制、clone_audio 零缓冲克隆、RawValue 片段缓存与 LazyVStack 按需挂载。",
+              "ref": 852
+            },
+            {
+              "kind": "pull",
+              "note": "squash 8af2811：消除 5 处模块环与宿主桥接缠结、净减 40 行 Rust 代码并接入 .deslop-please.allow。",
+              "ref": 853
+            },
+            {
+              "kind": "file",
+              "note": "冻结存量 39 项结构基线，拦截新增模块环与字段泄露。",
+              "ref": ".deslop-please.allow"
+            }
+          ],
+          "id": "backend-hardening-perf-and-deslop-ratchet",
+          "next": "代码与自动化契约门禁已合入 main 并通过 verify-koe 全链路验证；涉及实体 D3200、macOS 权限隔离与移动端千段长会触控的步骤按 #850 独立验收。",
+          "status": "done",
+          "summary": "PR #851（7f17115）解耦历史持久化纪要恢复校验（RestoreMinutes）与在线词法接地规则、保留负百分比极性、阻断回收站/部分清除记录外泄至云端问答历史、擦除诊断端点路径、阻止未完成 BLE 前缀提前删除设备源文件（256 MiB Opus 上限与连续切片校验）、补齐仅系统音崩溃恢复并绑定 MCP PendingAsk(message_id, scope) 令牌。PR #852（9c8f60e）为 VersionedRecords 引入单记录 Arc<ProductRecord> 写时复制（30 万分段内存事务 p50 提速 205.6x、空事务 114.9x）、重转写 clone_audio 零缓冲克隆（192 MiB WAV 峰值 RSS 降低 98.32%）、导航快照 RawValue 预序列化片段缓存（2500 条记录切换 p50 提速 2.76x–3.14x）以及 macOS/iOS 长转写 LazyVStack 按需挂载（1200 段挂载节点从 1200 降至 9）与 C ABI 零拷贝解码。PR #853（8af2811）消除 5 处 Rust 模块环、1 处 9 节点桥接缠结与 2 处 CLI 字段泄露（deslop-please 原始诊断从 53 降至 39），净减 40 行 Rust 胶水代码，并在 scripts/verify-local.sh 接入 .deslop-please.allow 自动门禁。",
+          "title": "后端稳定性硬化、大工作区性能优化与 Rust 结构解耦门禁（#851–#853）"
         }
       ],
       "title": "三端契约、诊断与工程门禁"
@@ -4021,7 +4112,8 @@
       775,
       777,
       829,
-      834
+      834,
+      850
     ],
     "pulls": [
       589,
@@ -4160,7 +4252,11 @@
       845,
       846,
       847,
-      848
+      848,
+      849,
+      851,
+      852,
+      853
     ]
   },
   "visibility": "PUBLIC"
