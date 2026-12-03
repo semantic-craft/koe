@@ -207,6 +207,9 @@ pub fn build_day_timeline(records: &[&ProductRecord]) -> DayTimeline {
 }
 
 fn flush_accumulator(mut acc: EventAccumulator<'_>, timeline: &mut DayTimeline) {
+    let Some(first_record) = acc.slices.first().map(|s| s.record) else {
+        return;
+    };
     if acc.pauses.is_empty() {
         let slice_refs: Vec<&ProductRecord> = acc.slices.iter().map(|s| s.record).collect();
         let all_segs: Vec<(&ProductRecord, &UtteranceSegment)> = slice_refs
@@ -215,7 +218,7 @@ fn flush_accumulator(mut acc: EventAccumulator<'_>, timeline: &mut DayTimeline) 
             .collect();
         timeline.event_count += 1;
         timeline.spans.push(DayTimelineSpan::Event(build_event_block(
-            format!("event-{}", slice_refs[0].aggregate.recording_id),
+            format!("event-{}", first_record.aggregate.recording_id),
             acc.start_epoch_sec,
             acc.end_epoch_sec,
             acc.duration_ms,
@@ -280,21 +283,27 @@ fn flush_accumulator(mut acc: EventAccumulator<'_>, timeline: &mut DayTimeline) 
         .sum::<u64>()
         .max(1);
 
-    let all_timed_segs: Vec<(&ProductRecord, &UtteranceSegment, u64)> = acc
+    let mut assigned = vec![Vec::new(); sub_intervals.len()];
+    for slice in &acc.slices {
+        let rec = slice.record;
+        for seg in rec.aggregate.spine.segments() {
+            let wall_sec = segment_wall_epoch_sec(rec, seg);
+            let bucket = sub_intervals
+                .partition_point(|&(_, end)| end <= wall_sec)
+                .min(sub_intervals.len() - 1);
+            if let Some(segments) = assigned.get_mut(bucket) {
+                segments.push((rec, seg));
+            }
+        }
+    }
+    let mut assigned = assigned.into_iter();
+    let mut recording_ids = BTreeSet::new();
+    let duplicate_ids = acc
         .slices
         .iter()
-        .flat_map(|s| {
-            s.record
-                .aggregate
-                .spine
-                .segments()
-                .iter()
-                .map(move |seg| (s.record, seg, segment_wall_epoch_sec(s.record, seg)))
-        })
-        .collect();
+        .any(|s| !recording_ids.insert(s.record.aggregate.recording_id.as_str()));
     let mut consumed_segs: BTreeSet<(&str, crate::domain::SegmentId)> = BTreeSet::new();
     let mut summarized_slices: BTreeSet<&str> = BTreeSet::new();
-    let first_record = acc.slices[0].record;
     let mut remaining_ms = acc.duration_ms;
     let mut sub_idx = 0usize;
 
@@ -335,16 +344,12 @@ fn flush_accumulator(mut acc: EventAccumulator<'_>, timeline: &mut DayTimeline) 
                     }
                 }
 
-                let mut sub_segs = Vec::new();
-                for &(rec, seg, wall_sec) in &all_timed_segs {
-                    let key = (rec.aggregate.recording_id.as_str(), seg.id);
-                    if consumed_segs.contains(&key) {
-                        continue;
-                    }
-                    if is_last || wall_sec < sub_end {
-                        consumed_segs.insert(key);
-                        sub_segs.push((rec, seg));
-                    }
+                let mut sub_segs = assigned.next().unwrap_or_default();
+                if duplicate_ids {
+                    // The earliest bucket wins, then the original slice/spine order.
+                    sub_segs.retain(|(rec, seg)| {
+                        consumed_segs.insert((rec.aggregate.recording_id.as_str(), seg.id))
+                    });
                 }
 
                 let block_id = if sub_idx == 0 {
@@ -620,5 +625,193 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::product::{
+        AllDaySegment, CaptureLaneRecord, CaptureSpan, ProductWorkspace, RecordOrigin,
+    };
+    use std::{hint::black_box, time::Instant};
+
+    const BASE: u64 = 1_800_000_000;
+
+    fn paused_records(pauses: u64, segment_count: u64) -> [ProductRecord; 2] {
+        let mut w = ProductWorkspace::new();
+        let wall_sec = pauses * 3 + 1;
+        for (id, ordinal, duration) in [("a", 1, pauses + 1), ("b", 2, wall_sec)] {
+            w.insert_record(
+                id.into(),
+                "录音".into(),
+                RecordOrigin::Microphone,
+                0,
+                BASE,
+                duration * 1_000,
+            )
+            .unwrap();
+            w.group_all_day(
+                id,
+                AllDaySegment {
+                    run_id: "run".into(),
+                    ordinal,
+                },
+            )
+            .unwrap();
+        }
+        w.set_capture_lanes(
+            "a",
+            vec![CaptureLaneRecord {
+                lane: "microphone".into(),
+                asset_id: Some("a".into()),
+                sample_rate: Some(16_000),
+                duration_ms: (pauses + 1) * 1_000,
+                interruption: None,
+                timeline: (0..=pauses)
+                    .map(|i| CaptureSpan {
+                        epoch: i,
+                        start_ns: i * 3_000_000_000,
+                        sample_offset: i * 16_000,
+                        sample_count: 16_000,
+                    })
+                    .collect(),
+            }],
+        )
+        .unwrap();
+
+        let mut records = ["a", "b"].map(|id| w.record(id).unwrap().clone());
+        for i in 0..segment_count {
+            // The lane-mapped spine runs backward in wall time; the other starts
+            // exactly on a pause boundary and also extends beyond the last event.
+            let a_ms = (pauses - i % (pauses + 1)) * 1_000;
+            let b_ms = match i {
+                0 => 1_000,
+                1 => 0,
+                2 => (wall_sec + 10) * 1_000,
+                _ => (i % (pauses + 1)) * 3_000,
+            };
+            for (record, start_ms) in records.iter_mut().zip([a_ms, b_ms]) {
+                let id = record.aggregate.recording_id.as_str();
+                let spine = &mut record.aggregate.spine;
+                let segment = spine
+                    .append_segment(format!("{id}-{i}"), start_ms, start_ms, "en", "fixture")
+                    .unwrap();
+                assert!(spine.set_speaker(segment, Some(format!("{id}-{}", i % 2))));
+            }
+        }
+        records
+    }
+
+    // Oracle for the known one-second events and two-second pauses of this fixture.
+    // Preserve the pre-optimization scan order, including duplicate IDs across buckets.
+    fn legacy_paused_timeline(records: &[&ProductRecord], pauses: u64) -> DayTimeline {
+        let mut timeline = DayTimeline {
+            total_recorded_ms: records.iter().map(|r| r.aggregate.duration_ms).sum(),
+            event_count: pauses as usize + 1,
+            pause_count: pauses as usize,
+            ..DayTimeline::default()
+        };
+        let mut consumed_segs = BTreeSet::new();
+        let mut summarized_slices = BTreeSet::new();
+        let share = timeline.total_recorded_ms / (pauses + 1);
+        for i in 0..=pauses {
+            let start = BASE + i * 3;
+            let end = start + 1;
+            let mut segments = Vec::new();
+            for &record in records {
+                for seg in record.aggregate.spine.segments() {
+                    let key = (record.aggregate.recording_id.as_str(), seg.id);
+                    if !consumed_segs.contains(&key)
+                        && (i == pauses || segment_wall_epoch_sec(record, seg) < end)
+                    {
+                        consumed_segs.insert(key);
+                        segments.push((record, seg));
+                    }
+                }
+            }
+            let summary: Vec<_> = records
+                .iter()
+                .copied()
+                .filter(|r| summarized_slices.insert(r.aggregate.recording_id.as_str()))
+                .collect();
+            timeline
+                .spans
+                .push(DayTimelineSpan::Event(build_event_block(
+                    if i == 0 {
+                        "event-a".into()
+                    } else {
+                        format!("event-a-{}", i + 1)
+                    },
+                    start,
+                    end,
+                    if i == pauses {
+                        timeline.total_recorded_ms - i * share
+                    } else {
+                        share
+                    },
+                    records,
+                    &summary,
+                    &segments,
+                )));
+            if i != pauses {
+                timeline.spans.push(DayTimelineSpan::Pause(DayPauseSpan {
+                    record_id: "a".into(),
+                    start_epoch_sec: end,
+                    end_epoch_sec: end + 2,
+                    duration_ms: 2_000,
+                }));
+            }
+        }
+        timeline
+    }
+
+    #[test]
+    fn paused_timeline_matches_legacy_assignment_with_unique_and_duplicate_ids() {
+        for pauses in [24, 48, 96] {
+            let [a, mut b] = paused_records(pauses, 4 * (pauses + 1));
+            for duplicate in [false, true] {
+                if duplicate {
+                    b.aggregate.recording_id = a.aggregate.recording_id.clone();
+                }
+                let records = [&a, &b];
+                assert_eq!(
+                    segment_wall_epoch_sec(&b, &b.aggregate.spine.segments()[0]),
+                    BASE + 1
+                );
+                assert!(
+                    segment_wall_epoch_sec(&b, &b.aggregate.spine.segments()[2])
+                        > BASE + pauses * 3 + 1
+                );
+                assert_eq!(
+                    build_day_timeline(&[&b, &a]),
+                    legacy_paused_timeline(&records, pauses),
+                    "pauses={pauses}, duplicate={duplicate}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "run in release mode with --ignored --nocapture"]
+    fn build_day_timeline_benchmark() {
+        for pauses in [24, 48, 96] {
+            let [a, b] = paused_records(pauses, 10_000);
+            let records = [&a, &b];
+            let mut samples = Vec::new();
+            for i in 0..55 {
+                let start = Instant::now();
+                let result = black_box(build_day_timeline(black_box(&records)));
+                let elapsed = start.elapsed().as_secs_f64() * 1_000.0;
+                assert_eq!(result.pause_count, pauses as usize);
+                if i >= 5 {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            println!("build_day_timeline pauses={pauses} segments=20000 iterations=50 p50_ms={:.3} p95_ms={:.3}",
+                (samples[24] + samples[25]) / 2.0, samples[47]);
+        }
     }
 }

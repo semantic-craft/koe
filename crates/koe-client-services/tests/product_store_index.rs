@@ -723,3 +723,139 @@ fn title_only_match_does_not_fan_out_across_every_segment() {
         hits
     );
 }
+
+#[test]
+fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
+    use koe_engine::product::{AnalysisStage, TranscriptFinal};
+
+    let dir = Directory::new();
+    let mut store = dir.open();
+    let key = store
+        .transact(|workspace| {
+            insert(workspace, "a")?;
+            workspace.begin_analysis("a", AnalysisStage::Transcribing)
+        })
+        .unwrap();
+    for (final_id, text, speaker, start, title) in [
+        ("f1", "alpha 北京计划", "Alice", 0, "originaltitle"),
+        ("f2", "bravo 上海会议", "Bob", 100, "renamedtitle"),
+        ("f2", "charlie 深圳预算", "Carol", 100, "renamedtitle"),
+        ("f2", "charlie 深圳预算", "Diane", 101, "renamedtitle"),
+        ("f3", "delta 新片段", "Frank", 200, "renamedtitle"),
+    ] {
+        let id = store
+            .transact(|workspace| {
+                workspace.rename_record("a", title)?;
+                if final_id == "f3" {
+                    // A growing transcript with a revised prefix is not a pure append.
+                    workspace.accept_transcript_with_speaker(
+                        &key,
+                        TranscriptFinal {
+                            final_id: "f1",
+                            text: "alpha 北京计划",
+                            start_ms: 0,
+                            end_ms: 99,
+                            provider: "manual",
+                            speaker: Some("Eve"),
+                        },
+                    )?;
+                }
+                workspace.accept_transcript_with_speaker(
+                    &key,
+                    TranscriptFinal {
+                        final_id,
+                        text,
+                        start_ms: start,
+                        end_ms: start + 100,
+                        provider: "manual",
+                        speaker: Some(speaker),
+                    },
+                )
+            })
+            .unwrap();
+        let count = match final_id {
+            "f1" => 1,
+            "f2" => 2,
+            _ => 3,
+        };
+        assert_eq!(id, SegmentId::new(count).unwrap());
+        let segments = store
+            .workspace()
+            .record("a")
+            .unwrap()
+            .aggregate
+            .spine
+            .segments();
+        assert_eq!(segments.len(), count as usize);
+        for query in [
+            "alpha",
+            "Alice",
+            "bravo",
+            "Bob",
+            "charlie",
+            "Carol",
+            "Diane",
+            "Eve",
+            "Frank",
+            "delta",
+            "北京计划",
+            "上海会议",
+            "深圳预算",
+            "originaltitle",
+            "renamedtitle",
+        ] {
+            for scope in [SearchScope::All, SearchScope::Record("a".into())] {
+                assert_eq!(
+                    store.search(&scope, query, 10).unwrap(),
+                    store.workspace().search(&scope, query, 10).unwrap(),
+                    "{final_id} {speaker} {scope:?} {query}"
+                );
+            }
+        }
+        for query in [text, speaker] {
+            let hits = store.search(&SearchScope::All, query, 10).unwrap();
+            assert_eq!(hits.len(), 1, "{query}");
+            assert_eq!(hits[0].source.segment_id, id);
+        }
+        let cache = fs::read(dir.0.join(CACHE)).unwrap();
+        let digest: [u8; 32] = cache[12..44].try_into().unwrap();
+        let mut rebuilt = koe_engine::context::WorkspaceSearchIndex::default();
+        rebuilt.upsert_transcript("a", title, segments);
+        assert_eq!(rebuilt.try_to_bytes(&digest).unwrap(), cache);
+    }
+    store
+        .transact(|workspace| workspace.finish_transcription(&key))
+        .unwrap();
+    let cache = fs::read(dir.0.join(CACHE)).unwrap();
+    drop(store);
+    let store = dir.open();
+    assert_eq!(fs::read(dir.0.join(CACHE)).unwrap(), cache);
+    for old in [
+        "bravo",
+        "上海会议",
+        "Bob",
+        "Carol",
+        "Alice",
+        "originaltitle",
+    ] {
+        assert!(
+            store.search(&SearchScope::All, old, 10).unwrap().is_empty(),
+            "{old}"
+        );
+    }
+    for query in [
+        "charlie",
+        "Diane",
+        "深圳预算",
+        "renamedtitle",
+        "Eve",
+        "Frank",
+        "delta",
+    ] {
+        assert_eq!(
+            store.search(&SearchScope::All, query, 10).unwrap().len(),
+            1,
+            "{query}"
+        );
+    }
+}

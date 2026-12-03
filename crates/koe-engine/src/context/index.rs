@@ -207,6 +207,15 @@ fn document_terms(text: &str) -> (u32, BTreeMap<u32, u16>, BTreeMap<String, u16>
     (char_len, cjk, latin)
 }
 
+fn transcript_text(segment: &UtteranceSegment) -> Cow<'_, str> {
+    let speaker = segment.speaker.as_deref().unwrap_or_default();
+    if speaker.is_empty() {
+        Cow::Borrowed(segment.text.as_str())
+    } else {
+        Cow::Owned(format!("{speaker} {}", segment.text))
+    }
+}
+
 fn term_score(mode: ScoringMode, idf: f64, tf: u16, char_len: u32, avgdl: f64) -> f64 {
     match mode {
         ScoringMode::IdfSum => idf,
@@ -611,21 +620,63 @@ impl WorkspaceSearchIndex {
     ) {
         let documents: Vec<_> = segments
             .iter()
-            .map(|segment| {
-                let speaker = segment.speaker.as_deref().unwrap_or_default();
-                let text = if speaker.is_empty() {
-                    Cow::Borrowed(segment.text.as_str())
-                } else {
-                    Cow::Owned(format!("{speaker} {}", segment.text))
-                };
-                (segment.id, text)
-            })
+            .map(|segment| (segment.id, transcript_text(segment)))
             .collect();
         let borrowed: Vec<_> = documents
             .iter()
             .map(|(id, text)| (*id, text.as_ref()))
             .collect();
         self.upsert_titled_record(record_id, title, &borrowed);
+    }
+
+    /// Appends strictly increasing transcript IDs after an existing record's last ID.
+    /// Returns false without changing the index if the suffix cannot be appended.
+    pub fn append_transcript_suffix(
+        &mut self,
+        record_id: &str,
+        suffix: &[UtteranceSegment],
+    ) -> bool {
+        let Some((key, _)) = self.records.get_key_value(record_id) else {
+            return false;
+        };
+        let key = Arc::clone(key);
+        let Some(record) = self.records.get_mut(record_id) else {
+            return false;
+        };
+        let Some((&last, _)) = record.lengths.last_key_value() else {
+            return false;
+        };
+        if suffix.first().is_none_or(|segment| segment.id <= last)
+            || suffix
+                .iter()
+                .zip(suffix.iter().skip(1))
+                .any(|(a, b)| a.id >= b.id)
+        {
+            return false;
+        }
+        for segment in suffix {
+            let (length, cjk, latin) = document_terms(&transcript_text(segment));
+            record.lengths.insert(segment.id, length);
+            record.total_chars += u64::from(length);
+            self.total_chars += u64::from(length);
+            for (term, frequency) in cjk
+                .into_iter()
+                .map(|(key, tf)| (Term::Cjk(key), tf))
+                .chain(latin.into_iter().map(|(word, tf)| (Term::Latin(word), tf)))
+            {
+                if let Err(position) = record.terms.binary_search(&term) {
+                    record.terms.insert(position, term.clone());
+                }
+                let list = self.postings.entry(term).or_default();
+                list.doc_freq += 1;
+                list.records
+                    .entry(Arc::clone(&key))
+                    .or_default()
+                    .push((segment.id, frequency));
+            }
+        }
+        self.doc_count += suffix.len();
+        true
     }
 
     /// Updates a record's title index after a rename or after restoring cached segments.
@@ -748,62 +799,141 @@ impl WorkspaceSearchIndex {
         }
 
         let (cjk, latin) = extract_query_terms(query);
-        let n = doc_count as f64;
-        let avgdl = (total_chars as f64 / n).max(1.0);
-        let mut scores = BTreeMap::<(&str, SegmentId), f64>::new();
-        let mut title_scores = BTreeMap::<&str, f64>::new();
-        let title_count = self.records.len() as f64;
-        let avg_title_len = (self.total_title_chars as f64 / title_count).max(1.0);
-        for term in cjk
+        let terms: Vec<_> = cjk
             .into_iter()
             .map(Term::Cjk)
             .chain(latin.into_iter().map(Term::Latin))
-        {
-            if let Some(postings) = self.title_postings.get(&term) {
+            .map(|term| (self.postings.get(&term), self.title_postings.get(&term)))
+            .collect();
+        let dense = scope_record_id.is_none()
+            && terms
+                .iter()
+                .filter_map(|(list, _)| *list)
+                .map(|list| list.doc_freq)
+                .sum::<usize>()
+                >= 512;
+        let n = doc_count as f64;
+        let avgdl = (total_chars as f64 / n).max(1.0);
+        let mut scores = BTreeMap::<(&str, SegmentId), f64>::new();
+        let mut record_postings = BTreeMap::<&str, Vec<(f64, &SegmentPostings)>>::new();
+        let mut title_scores = BTreeMap::<&str, f64>::new();
+        let title_count = self.records.len() as f64;
+        let avg_title_len = (self.total_title_chars as f64 / title_count).max(1.0);
+        for (list, title_postings) in terms {
+            if let Some(postings) = title_postings {
                 if let Some(id) = scope_record_id {
-                    if let Some(&tf) = postings.get(id) {
-                        let length = self.records[id].title_length;
+                    if let Some((&tf, record)) = postings.get(id).zip(self.records.get(id)) {
+                        let length = record.title_length;
                         *title_scores.entry(id).or_default() +=
                             term_score(mode, 2.0_f64.ln(), tf, length, f64::from(length).max(1.0));
                     }
                 } else {
                     let idf = (1.0 + title_count / postings.len() as f64).ln();
                     for (id, &tf) in postings {
-                        *title_scores.entry(id).or_default() +=
-                            term_score(mode, idf, tf, self.records[id].title_length, avg_title_len);
+                        if let Some(record) = self.records.get(id) {
+                            *title_scores.entry(id).or_default() +=
+                                term_score(mode, idf, tf, record.title_length, avg_title_len);
+                        }
                     }
                 }
             }
-            let Some(list) = self.postings.get(&term) else {
+            let Some(list) = list else {
                 continue;
             };
             let mut accumulate = |id, record: &IndexedRecord, postings: &SegmentPostings, idf| {
                 for &(segment, tf) in postings {
-                    let score = term_score(mode, idf, tf, record.lengths[&segment], avgdl);
-                    *scores.entry((id, segment)).or_default() += score;
+                    if let Some(&length) = record.lengths.get(&segment) {
+                        *scores.entry((id, segment)).or_default() +=
+                            term_score(mode, idf, tf, length, avgdl);
+                    }
                 }
             };
             if let Some(id) = scope_record_id {
-                if let Some(postings) = list.records.get(id) {
-                    accumulate(
-                        id,
-                        &self.records[id],
-                        postings,
-                        (1.0 + n / postings.len() as f64).ln(),
-                    );
+                if let Some((postings, record)) = list.records.get(id).zip(self.records.get(id)) {
+                    accumulate(id, record, postings, (1.0 + n / postings.len() as f64).ln());
                 }
             } else {
                 let idf = (1.0 + n / list.doc_freq as f64).ln();
                 for (id, postings) in &list.records {
-                    accumulate(id.as_ref(), &self.records[id], postings, idf);
+                    if dense {
+                        record_postings.entry(id).or_default().push((idf, postings));
+                    } else if let Some(record) = self.records.get(id) {
+                        accumulate(id.as_ref(), record, postings, idf);
+                    }
                 }
             }
+        }
+
+        let mut hits = Vec::new();
+        // Grouped postings retain query term order, including the floating-point
+        // addition order of the sparse path. Only body-matched records need rows.
+        for (id, postings) in record_postings {
+            let Some(record) = self.records.get(id) else {
+                continue;
+            };
+            let Some(((&first, _), (&last, _))) = record
+                .lengths
+                .first_key_value()
+                .zip(record.lengths.last_key_value())
+            else {
+                continue;
+            };
+            let contiguous = last
+                .ordinal()
+                .checked_sub(first.ordinal())
+                .is_some_and(|span| span as usize + 1 == record.lengths.len());
+            let mut rows: Vec<_> = record
+                .lengths
+                .iter()
+                .map(|(&id, &len)| (id, len, 0.0))
+                .collect();
+            for (idf, postings) in postings {
+                for &(segment, tf) in postings {
+                    let position = if contiguous {
+                        segment
+                            .ordinal()
+                            .checked_sub(first.ordinal())
+                            .map(|offset| offset as usize)
+                    } else {
+                        rows.binary_search_by_key(&segment, |row| row.0).ok()
+                    };
+                    if let Some((_, length, score)) = position.and_then(|pos| rows.get_mut(pos)) {
+                        *score += term_score(mode, idf, tf, *length, avgdl);
+                    }
+                }
+            }
+            if let Some(title_score) = title_scores.remove(id) {
+                let mut best = (0, 0.0);
+                for (position, &(_, _, score)) in rows.iter().enumerate() {
+                    if score > best.1 {
+                        best = (position, score);
+                    }
+                }
+                if let Some((_, _, score)) = rows.get_mut(best.0) {
+                    *score += title_score;
+                }
+            }
+            hits.extend(
+                rows.into_iter().filter_map(|(segment, _, score)| {
+                    (score > 0.0).then_some(((id, segment), score))
+                }),
+            );
         }
 
         // A matched title boosts the best transcript hit, or supplies one opening
         // segment when no segment matched the query.
         for (id, title_score) in title_scores {
-            if let Some((&first, _)) = self.records[id].lengths.first_key_value() {
+            if let Some((&first, _)) = self
+                .records
+                .get(id)
+                .and_then(|record| record.lengths.first_key_value())
+            {
+                if dense {
+                    if title_score > 0.0 {
+                        hits.push(((id, first), title_score));
+                    }
+                    continue;
+                }
                 let mut best = (first, 0.0);
                 for (&(hit_record, segment), &score) in scores.range((id, first)..) {
                     if hit_record != id {
@@ -817,17 +947,19 @@ impl WorkspaceSearchIndex {
             }
         }
 
-        let mut hits: Vec<_> = scores
-            .into_iter()
-            .filter(|(_, score)| *score > 0.0)
-            .collect();
-        hits.sort_unstable_by(|(a_key, a_score), (b_key, b_score)| {
+        hits.extend(scores.into_iter().filter(|(_, score)| *score > 0.0));
+        let order = |(a_key, a_score): &((&str, SegmentId), f64),
+                     (b_key, b_score): &((&str, SegmentId), f64)| {
             b_score
                 .partial_cmp(a_score)
                 .unwrap_or(Ordering::Equal)
                 .then_with(|| a_key.cmp(b_key))
-        });
-        hits.truncate(limit);
+        };
+        if hits.len() > limit {
+            hits.select_nth_unstable_by(limit, order);
+            hits.truncate(limit);
+        }
+        hits.sort_unstable_by(order);
         hits.into_iter()
             .map(|((id, segment_id), score)| WorkspaceSearchHit {
                 record_id: id.to_owned(),
