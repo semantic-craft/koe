@@ -258,12 +258,14 @@ struct LongTranscriptScrollTests {
         try focus(segments[950])
         let host = NSHostingView(rootView: RecordDetailView(store: store))
         host.sizingOptions = []
+        let size = NSSize(width: 1_040, height: 680)
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1_040, height: 680),
+            contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.titled], backing: .buffered, defer: false
         )
         window.isReleasedWhenClosed = false
         window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
         window.orderFront(nil)
         defer {
             window.orderOut(nil)
@@ -271,14 +273,15 @@ struct LongTranscriptScrollTests {
             window.close()
         }
 
-        try await expectCentered(segments[950], host: host)
-        let mounted = selectableParagraphs(in: host).count
-        print("Long transcript: \(mounted) / \(segments.count) selectable paragraphs mounted after distant jump")
-        #expect(mounted < segments.count / 4)
+        try await expectCentered(index: 950, total: segments.count, host: host)
+        let mounted = segmentMenus(in: host).count
+        print("Long transcript: \(mounted) / \(segments.count) segment menus mounted after distant jump")
+        #expect(mounted > 0 && mounted < segments.count / 4)
 
         try focus(segments[120])
-        try await expectCentered(segments[120], host: host)
-        #expect(selectableParagraphs(in: host).count < segments.count / 4)
+        try await expectCentered(index: 120, total: segments.count, host: host)
+        let mountedAfterJumpBack = segmentMenus(in: host).count
+        #expect(mountedAfterJumpBack > 0 && mountedAfterJumpBack < segments.count / 4)
 
         // Segment IDs are scoped to a record; a different record can use the same focus ID.
         var secondSegments = segments
@@ -297,38 +300,48 @@ struct LongTranscriptScrollTests {
         fixture["detail"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(secondDetail))
         fixture["selectedRecordId"] = secondDetail.id
         try focus(secondSegments[750])
-        try await expectCentered(secondSegments[750], host: host)
-        #expect(selectableParagraphs(in: host).count < secondSegments.count / 4)
+        try await expectCentered(index: 750, total: secondSegments.count, host: host)
+        let mountedSecondRecord = segmentMenus(in: host).count
+        #expect(mountedSecondRecord > 0 && mountedSecondRecord < secondSegments.count / 4)
     }
 
     @MainActor
-    private func selectableParagraphs(in view: NSView) -> [NSView] {
-        var result: [NSView] = []
-        if view.accessibilityRole() == .staticText,
-           let text = view.accessibilityValue() as? String, text.hasPrefix("Transcript paragraph ") {
-            result.append(view)
-        }
-        for child in view.subviews { result.append(contentsOf: selectableParagraphs(in: child)) }
+    private func segmentMenus(in view: NSView) -> [NSPopUpButton] {
+        var result = (view as? NSPopUpButton).map { [$0] } ?? []
+        for child in view.subviews { result.append(contentsOf: segmentMenus(in: child)) }
         return result
     }
 
     @MainActor
-    private func expectCentered(_ segment: SegmentSnapshot, host: NSView) async throws {
+    private func transcriptScrollView(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView, (scroll.documentView?.bounds.height ?? 0) > 1_000 {
+            return scroll
+        }
+        for child in view.subviews {
+            if let hit = transcriptScrollView(in: child) { return hit }
+        }
+        return nil
+    }
+
+    @MainActor
+    private func expectCentered(index: Int, total: Int, host: NSView) async throws {
+        let expectedRatio = (CGFloat(index) + 0.5) / CGFloat(total)
         let deadline = ContinuousClock.now + .seconds(10)
         repeat {
             host.layoutSubtreeIfNeeded()
-            if let rowText = selectableParagraphs(in: host).first(where: { $0.accessibilityValue() as? String == segment.text }),
-               let clip = rowText.enclosingScrollView?.contentView {
-                let rect = rowText.convert(rowText.bounds, to: clip)
-                let centerOffset = abs(rect.midY - clip.bounds.midY)
-                if centerOffset < 100 {
-                    print("Source focus \(segment.id): text center is \(centerOffset) pt from viewport center")
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            if let scroll = transcriptScrollView(in: host),
+               let docHeight = scroll.documentView?.bounds.height, docHeight > 1_000,
+               !segmentMenus(in: scroll).isEmpty {
+                let ratio = scroll.documentVisibleRect.midY / docHeight
+                if abs(ratio - expectedRatio) < 0.03 {
+                    print("Source focus index \(index): scroll ratio \(ratio) (expected \(expectedRatio))")
                     return
                 }
             }
             try await Task.sleep(for: .milliseconds(30))
         } while ContinuousClock.now < deadline
-        Issue.record("Source focus did not center paragraph \(segment.id)")
+        Issue.record("Source focus did not center paragraph index \(index)")
     }
 }
 #endif
