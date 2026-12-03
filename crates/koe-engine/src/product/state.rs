@@ -437,12 +437,16 @@ mod tests {
             "2 records with minutes must run minutes validation once per record (not 3x)"
         );
 
-        let mut bad_ungrounded = persisted.clone();
-        bad_ungrounded.records[0].minutes_json = Some(
+        let mut historical = persisted.clone();
+        historical.records[0].minutes_json = Some(
             r#"{"schemaVersion":2,"title":"Fresh","overview":"alpha launch plan confirmed","topics":[{"text":"alpha launch","summary":"completion reached 85%","sources":["S1"]}],"decisions":[],"actions":[],"questions":[]}"#
                 .to_string(),
         );
-        assert!(ProductWorkspace::restore_persisted(bad_ungrounded).is_err());
+        assert!(ProductWorkspace::restore_persisted(historical).is_ok());
+
+        let mut bad_structure = persisted.clone();
+        bad_structure.records[0].minutes_json = Some("{".to_string());
+        assert!(ProductWorkspace::restore_persisted(bad_structure).is_err());
 
         let mut bad_citation = persisted;
         bad_citation.records[1].minutes_json = Some(

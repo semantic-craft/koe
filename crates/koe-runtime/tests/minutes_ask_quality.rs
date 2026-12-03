@@ -637,3 +637,40 @@ fn workspace_ask_orders_cross_record_evidence_within_the_same_second() {
         ["z", "a"]
     );
 }
+
+#[test]
+fn a1_percentage_grounding_distinguishes_signs_and_preserves_ranges() {
+    use koe_engine::domain::UtteranceSpine;
+    use koe_engine::minutes::{parse_meeting_minutes_json, MinutesValidationError};
+
+    let mut mismatches = Vec::new();
+    for (spoken, claim, grounded) in [
+        ("同比 -5%", "同比 5%", false),
+        ("同比 −5%", "同比 +5%", false),
+        ("同比 －５％", "同比 5%", false),
+        ("同比负百分之五", "同比 5%", false),
+        ("同比 5%", "同比负百分之五", false),
+        ("同比 -5.00%", "同比负百分之五", true),
+        ("同比负百分之五点二", "同比 −5.20%", true),
+        ("同比 +5%", "同比 5%", true),
+        ("同比 -0%", "同比 0%", true),
+        ("范围 5%-10%", "上限 10%", true),
+        ("范围 5%-10%", "上限 -10%", false),
+        ("范围 5-10%", "上限 10%", true),
+    ] {
+        let mut spine = UtteranceSpine::new("percentage");
+        spine.append_segment(spoken, 0, 100, "zh", "manual");
+        let result = parse_meeting_minutes_json(&minutes("核对记录", claim, "S1"), &spine);
+        if grounded {
+            if result.is_err() {
+                mismatches.push((spoken, claim, result));
+            }
+        } else if !matches!(
+            result,
+            Err(MinutesValidationError::UncitedPercentageNumber { .. })
+        ) {
+            mismatches.push((spoken, claim, result));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}

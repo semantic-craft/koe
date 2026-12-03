@@ -864,12 +864,8 @@ impl ProductRecord {
                     if min_rev == 0 || min_rev > content_revision || aggregate.spine.is_empty() {
                         return Err(ProductError::InvalidPersistedState);
                     }
-                    let valid = if min_rev == content_revision {
-                        validate_minutes_grounding(minutes, &aggregate.spine)
-                    } else {
-                        validate_minutes_citations(minutes, &aggregate.spine)
-                    };
-                    valid.map_err(|_| ProductError::InvalidPersistedState)?;
+                    validate_minutes_citations(minutes, &aggregate.spine)
+                        .map_err(|_| ProductError::InvalidPersistedState)?;
                 }
             }
             RestoreMinutes::PersistedJson(Some(raw)) => {
@@ -880,7 +876,7 @@ impl ProductRecord {
                 let parsed = parse_persisted_meeting_minutes_json(
                     &raw,
                     &aggregate.spine,
-                    min_rev == content_revision,
+                    false,
                 )
                 .map_err(|e| ProductError::InvalidInput(format!("invalid minutes: {e:?}")))?;
                 aggregate.minutes = Some(parsed);

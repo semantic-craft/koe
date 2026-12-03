@@ -240,7 +240,7 @@ impl AskSession {
             via_voice,
             now_epoch_sec,
             scope,
-            None,
+            (None, |_: &SourceLine| false),
             |question, previous| Self::retrieve_from_corpus(corpus_candidates, question, previous),
         )
     }
@@ -251,7 +251,7 @@ impl AskSession {
         via_voice: bool,
         now_epoch_sec: u64,
         scope: AskScope,
-        record_scope: Option<&str>,
+        history_scope: (Option<&str>, impl Fn(&SourceLine) -> bool),
         retrieve: impl FnOnce(&str, Option<&str>) -> Vec<SourceLine>,
     ) -> AskStepOutcome {
         let trimmed = question.trim();
@@ -279,7 +279,7 @@ impl AskSession {
             return AskStepOutcome::NoticeReplyEmitted;
         }
 
-        self.plan_answer_for_last_question(now_epoch_sec, scope, record_scope, retrieve)
+        self.plan_answer_for_last_question(now_epoch_sec, scope, history_scope, retrieve)
     }
 
     /// Appends a completed local Koe notice message without dispatching an LLM call.
@@ -320,9 +320,12 @@ impl AskSession {
             return AskStepOutcome::Ignored;
         }
         self.messages.pop();
-        self.plan_answer_for_last_question(now_epoch_sec, scope, None, |question, previous| {
-            Self::retrieve_from_corpus(corpus_candidates, question, previous)
-        })
+        self.plan_answer_for_last_question(
+            now_epoch_sec,
+            scope,
+            (None, |_: &SourceLine| false),
+            |question, previous| Self::retrieve_from_corpus(corpus_candidates, question, previous),
+        )
     }
 
     fn retrieve_from_corpus(
@@ -440,13 +443,14 @@ impl AskSession {
         &mut self,
         now_epoch_sec: u64,
         scope: AskScope,
-        record_scope: Option<&str>,
+        history_scope: (Option<&str>, impl Fn(&SourceLine) -> bool),
         retrieve: impl FnOnce(&str, Option<&str>) -> Vec<SourceLine>,
     ) -> AskStepOutcome {
         let Some(last_user) = self.messages.last() else {
             return AskStepOutcome::Ignored;
         };
         let question = last_user.text.clone();
+        let (record_scope, is_live) = history_scope;
         let earlier = &self.messages[..self.messages.len() - 1];
         let history: Vec<_> = earlier
             .iter()
@@ -505,10 +509,14 @@ impl AskSession {
             .iter()
             .skip(skip_count)
             .filter_map(|m| {
+                let eligible = record_scope.is_none()
+                    && m.status == AskStatus::Done
+                    && m.grounded
+                    && !m.sources.is_empty()
+                    && m.sources.iter().all(&is_live);
                 let who = match m.role {
                     AskRole::User => "用户",
-                    AskRole::Koe if record_scope.is_none() => "Koe",
-                    // A purge can remove citations without removing the quoted text.
+                    AskRole::Koe if eligible => "Koe",
                     AskRole::Koe => return None,
                 };
                 Some(format!("{who}：{}", m.text))

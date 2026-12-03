@@ -1379,15 +1379,15 @@ fn scrub_url_credentials(raw: &str) -> String {
     if let Some(scheme_idx) = without_query.find("://") {
         let scheme = &without_query[..scheme_idx + 3];
         let rest = &without_query[scheme_idx + 3..];
-        let (authority, path_tail) = rest
+        let (authority, _) = rest
             .find('/')
             .map_or((rest, ""), |slash| (&rest[..slash], &rest[slash..]));
         let clean_authority = authority
             .rfind('@')
             .map_or(authority, |at| &authority[at + 1..]);
-        format!("{scheme}{clean_authority}{path_tail}")
+        format!("{scheme}{clean_authority}")
     } else {
-        let (authority, path_tail) = without_query
+        let (authority, _) = without_query
             .find('/')
             .map_or((without_query, ""), |slash| {
                 (&without_query[..slash], &without_query[slash..])
@@ -1395,7 +1395,7 @@ fn scrub_url_credentials(raw: &str) -> String {
         let clean_authority = authority
             .rfind('@')
             .map_or(authority, |at| &authority[at + 1..]);
-        format!("{clean_authority}{path_tail}")
+        clean_authority.to_owned()
     }
 }
 
