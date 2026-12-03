@@ -6,7 +6,6 @@ mod protocol;
 
 use bridge_client::{BridgeClient, BridgeOnlyClient, BRIDGE_OFFLINE_ERROR_MESSAGE};
 use koe_client_base::atomic_fs::write_atomic_private;
-use koe_engine::product::SearchScope;
 use koe_runtime::{DiagnosticsBundle, KoeRuntime};
 use mcp::McpBackend;
 use serde_json::{json, Value};
@@ -53,10 +52,6 @@ struct Options {
 }
 
 impl Options {
-    fn parse() -> Result<Self, String> {
-        Self::parse_from(env::args().skip(1))
-    }
-
     fn parse_from<I, S>(iter: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
@@ -150,10 +145,191 @@ impl Options {
         ))
     }
 
-    fn scope(&self) -> SearchScope {
-        self.record
-            .clone()
-            .map_or(SearchScope::All, SearchScope::Record)
+    fn run(self) -> Result<(), String> {
+        match self.command.as_str() {
+            "" | "help" => {
+                help();
+                return Ok(());
+            }
+            "version" => {
+                println!(
+                    "{}",
+                    json!({
+                        "name": "koe",
+                        "version": koe_engine::KOE_APP_VERSION,
+                        "build": koe_engine::KOE_APP_BUILD
+                    })
+                );
+                return Ok(());
+            }
+            "verify-protocol" => {
+                println!("{}", protocol::verify()?);
+                return Ok(());
+            }
+            "parity" => {
+                let vectors = (0..20)
+                    .map(protocol::run_parity_seed)
+                    .collect::<Result<Vec<_>, _>>()?;
+                println!("[{}]", vectors.join(","));
+                return Ok(());
+            }
+            "benchmark" => {
+                protocol::run_benchmark(!self.safe)?;
+                return Ok(());
+            }
+            "status" | "doctor" | "search" | "ask" | "edit-segment" | "set-speaker"
+            | "rename-speaker" | "mcp-stdio" => {}
+            other => return Err(format!("未知命令：{other}；运行 koe --help 查看用法")),
+        }
+
+        if self.command != "doctor" && !matches!(self.doctor_mode, DoctorMode::Snapshot) {
+            return Err("--bundle 和 --replay 仅支持用于 doctor 命令".into());
+        }
+        if let DoctorMode::Replay(bundle_path) = &self.doctor_mode {
+            let report = run_doctor_replay(bundle_path)?;
+            println!("{report}");
+            return Ok(());
+        }
+
+        let workspace_path = self.path()?;
+        if self.bridge_policy == BridgeConnectionPolicy::BridgeOnly && self.command == "mcp-stdio" {
+            return mcp::serve(McpBackend::BridgeOnly(BridgeOnlyClient::new(
+                workspace_path,
+            )));
+        }
+        if let Some(mut client) = BridgeClient::try_connect(&workspace_path)? {
+            return self.dispatch_workspace_command(WorkspaceBackend::Online {
+                client: &mut client,
+                workspace: &workspace_path,
+            });
+        }
+        if self.bridge_policy == BridgeConnectionPolicy::BridgeOnly {
+            return Err(BRIDGE_OFFLINE_ERROR_MESSAGE.into());
+        }
+
+        let mut runtime = KoeRuntime::open(workspace_path)?;
+        runtime.poll_timers(0, now());
+        self.dispatch_workspace_command(WorkspaceBackend::Offline(&mut runtime))
+    }
+
+    fn dispatch_workspace_command(&self, mut backend: WorkspaceBackend<'_>) -> Result<(), String> {
+        let output = match self.command.as_str() {
+            "status" => match &mut backend {
+                WorkspaceBackend::Online { client, .. } => client.status()?,
+                WorkspaceBackend::Offline(runtime) => runtime.snapshot(now()),
+            },
+            "doctor" => match &self.doctor_mode {
+                DoctorMode::Snapshot => match &mut backend {
+                    WorkspaceBackend::Online { client, .. } => client.doctor()?,
+                    WorkspaceBackend::Offline(runtime) => runtime.doctor_snapshot(now()),
+                },
+                DoctorMode::Bundle(target_path) => {
+                    let bundle = match &mut backend {
+                        WorkspaceBackend::Online { client, .. } => client.diagnostics()?,
+                        WorkspaceBackend::Offline(runtime) => {
+                            serde_json::to_value(runtime.export_diagnostics_bundle(now()))
+                                .map_err(|e| format!("序列化诊断包失败：{e}"))?
+                        }
+                    };
+                    if let Some(path) = target_path {
+                        let serialized = serde_json::to_string_pretty(&bundle)
+                            .map_err(|e| format!("格式化诊断包失败：{e}"))?;
+                        write_atomic_private(path, serialized.as_bytes())
+                            .map_err(|e| format!("写入诊断包失败：{e}"))?;
+                        json!({
+                            "written": true,
+                            "path": path.to_string_lossy(),
+                            "bundleVersion": bundle["bundleVersion"],
+                            "entries": bundle["flightRecorder"]["entries"].as_array().map_or(0, Vec::len),
+                        })
+                    } else {
+                        bundle
+                    }
+                }
+                DoctorMode::Replay(bundle_path) => run_doctor_replay(bundle_path)?,
+            },
+            "search" | "ask" => self.query(&mut backend)?,
+            "edit-segment" | "set-speaker" | "rename-speaker" => {
+                self.edit_transcript(&mut backend)?
+            }
+            "mcp-stdio" => {
+                let mcp_backend = match backend {
+                    WorkspaceBackend::Offline(runtime) => McpBackend::Offline(runtime),
+                    WorkspaceBackend::Online { client, workspace } => {
+                        McpBackend::Online { client, workspace }
+                    }
+                };
+                return mcp::serve(mcp_backend);
+            }
+            other => return Err(format!("未知命令：{other}；运行 koe --help 查看用法")),
+        };
+        println!("{output}");
+        Ok(())
+    }
+
+    fn query(&self, backend: &mut WorkspaceBackend<'_>) -> Result<Value, String> {
+        let text = self.words.join(" ");
+        let search = self.command == "search";
+        if text.trim().is_empty() {
+            return Err(if search {
+                "请输入搜索内容"
+            } else {
+                "请输入问题"
+            }
+            .into());
+        }
+        let mut args = if search {
+            json!({"query": text, "limit": self.limit})
+        } else {
+            json!({"question": text})
+        };
+        if let Some(id) = &self.record {
+            args["record_id"] = json!(id);
+        }
+        backend.call_tool(&self.command, args)
+    }
+
+    fn edit_transcript(&self, backend: &mut WorkspaceBackend<'_>) -> Result<Value, String> {
+        let record_id = self.record.as_deref().ok_or("缺少 --record <ID>")?;
+        let words = &self.words;
+        let mut args = match self.command.as_str() {
+            "rename-speaker" => {
+                if words.len() != 2 {
+                    return Err(
+                        "用法：koe rename-speaker --record <ID> \"<原说话人>\" \"<新说话人>\""
+                            .into(),
+                    );
+                }
+                json!({"action": "rename_speaker", "from_speaker": words[0], "to_speaker": words[1]})
+            }
+            "edit-segment" | "set-speaker" => {
+                let segment_id = words.first().ok_or("缺少片段 ID")?;
+                if self.command == "edit-segment" {
+                    if words.len() < 2 {
+                        return Err("缺少要更新的原文内容".into());
+                    }
+                    json!({"action": "edit_segment", "segment_id": segment_id, "text": words[1..].join(" ")})
+                } else {
+                    let speaker = (words.len() > 1).then(|| words[1..].join(" "));
+                    json!({"action": "set_speaker", "segment_id": segment_id, "speaker": speaker})
+                }
+            }
+            _ => unreachable!("not a transcript edit command"),
+        };
+        args["record_id"] = json!(record_id);
+        backend.call_tool("edit_transcript", args)?;
+        backend.call_tool("get_record", json!({"record_id": record_id}))
+    }
+}
+
+impl WorkspaceBackend<'_> {
+    fn call_tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
+        match self {
+            Self::Online { client, .. } => client.call_tool_value(name, args),
+            Self::Offline(runtime) => {
+                mcp::call_offline_tool(runtime, name, &args).map_err(|err| err.message)?
+            }
+        }
     }
 }
 
@@ -164,276 +340,10 @@ fn now() -> u64 {
 }
 
 fn main() {
-    if let Err(error) = run() {
+    if let Err(error) = Options::parse_from(env::args().skip(1)).and_then(Options::run) {
         eprintln!("{}", json!({"error":error}));
         std::process::exit(1);
     }
-}
-
-fn run() -> Result<(), String> {
-    let options = Options::parse()?;
-    run_with_options(options)
-}
-
-fn run_with_options(options: Options) -> Result<(), String> {
-    match options.command.as_str() {
-        "" | "help" => {
-            help();
-            return Ok(());
-        }
-        "version" => {
-            println!(
-                "{}",
-                json!({
-                    "name": "koe",
-                    "version": koe_engine::KOE_APP_VERSION,
-                    "build": koe_engine::KOE_APP_BUILD
-                })
-            );
-            return Ok(());
-        }
-        "verify-protocol" => {
-            println!("{}", protocol::verify()?);
-            return Ok(());
-        }
-        "parity" => {
-            let vectors = (0..20)
-                .map(protocol::run_parity_seed)
-                .collect::<Result<Vec<_>, _>>()?;
-            println!("[{}]", vectors.join(","));
-            return Ok(());
-        }
-        "benchmark" => {
-            protocol::run_benchmark(!options.safe)?;
-            return Ok(());
-        }
-        "status" | "doctor" | "search" | "ask" | "edit-segment" | "set-speaker"
-        | "rename-speaker" | "mcp-stdio" => {}
-        other => return Err(format!("未知命令：{other}；运行 koe --help 查看用法")),
-    }
-
-    if options.command != "doctor" && !matches!(options.doctor_mode, DoctorMode::Snapshot) {
-        return Err("--bundle 和 --replay 仅支持用于 doctor 命令".into());
-    }
-    if let DoctorMode::Replay(bundle_path) = &options.doctor_mode {
-        let report = run_doctor_replay(bundle_path)?;
-        println!("{report}");
-        return Ok(());
-    }
-
-    let workspace_path = options.path()?;
-    if options.bridge_policy == BridgeConnectionPolicy::BridgeOnly
-        && options.command == "mcp-stdio"
-    {
-        return mcp::serve(McpBackend::BridgeOnly(BridgeOnlyClient::new(
-            workspace_path,
-        )));
-    }
-    if let Some(mut client) = BridgeClient::try_connect(&workspace_path)? {
-        return dispatch_workspace_command(
-            &options,
-            WorkspaceBackend::Online {
-                client: &mut client,
-                workspace: &workspace_path,
-            },
-        );
-    }
-    if options.bridge_policy == BridgeConnectionPolicy::BridgeOnly {
-        return Err(BRIDGE_OFFLINE_ERROR_MESSAGE.into());
-    }
-
-    let mut runtime = KoeRuntime::open(workspace_path)?;
-    runtime.poll_timers(0, now());
-    dispatch_workspace_command(&options, WorkspaceBackend::Offline(&mut runtime))
-}
-
-fn call_backend_tool(
-    backend: &mut WorkspaceBackend<'_>,
-    name: &str,
-    args: Value,
-) -> Result<Value, String> {
-    match backend {
-        WorkspaceBackend::Online { client, .. } => client.call_tool_value(name, args),
-        WorkspaceBackend::Offline(runtime) => match mcp::call_offline_tool(runtime, name, &args) {
-            Ok(result) => result,
-            Err(err) => Err(err.message),
-        },
-    }
-}
-
-fn dispatch_workspace_command(
-    options: &Options,
-    mut backend: WorkspaceBackend<'_>,
-) -> Result<(), String> {
-    let output = match options.command.as_str() {
-        "status" => match &mut backend {
-            WorkspaceBackend::Online { client, .. } => client.status()?,
-            WorkspaceBackend::Offline(runtime) => runtime.snapshot(now()),
-        },
-        "doctor" => match &options.doctor_mode {
-            DoctorMode::Snapshot => match &mut backend {
-                WorkspaceBackend::Online { client, .. } => client.doctor()?,
-                WorkspaceBackend::Offline(runtime) => runtime.doctor_snapshot(now()),
-            },
-            DoctorMode::Bundle(target_path) => {
-                let bundle = match &mut backend {
-                    WorkspaceBackend::Online { client, .. } => client.diagnostics()?,
-                    WorkspaceBackend::Offline(runtime) => {
-                        serde_json::to_value(runtime.export_diagnostics_bundle(now()))
-                            .map_err(|e| format!("序列化诊断包失败：{e}"))?
-                    }
-                };
-                if let Some(path) = target_path {
-                    let serialized = serde_json::to_string_pretty(&bundle)
-                        .map_err(|e| format!("格式化诊断包失败：{e}"))?;
-                    write_atomic_private(path, serialized.as_bytes())
-                        .map_err(|e| format!("写入诊断包失败：{e}"))?;
-                    json!({
-                        "written": true,
-                        "path": path.to_string_lossy(),
-                        "bundleVersion": bundle["bundleVersion"],
-                        "entries": bundle["flightRecorder"]["entries"].as_array().map_or(0, Vec::len),
-                    })
-                } else {
-                    bundle
-                }
-            }
-            DoctorMode::Replay(bundle_path) => run_doctor_replay(bundle_path)?,
-        },
-        "search" => run_search(
-            &options.words.join(" "),
-            &options.scope(),
-            options.limit,
-            |name, args| call_backend_tool(&mut backend, name, args),
-        )?,
-        "ask" => run_ask(&options.words.join(" "), &options.scope(), |name, args| {
-            call_backend_tool(&mut backend, name, args)
-        })?,
-        "edit-segment" => {
-            run_edit_segment(options.record.as_deref(), &options.words, |name, args| {
-                call_backend_tool(&mut backend, name, args)
-            })?
-        }
-        "set-speaker" => {
-            run_set_speaker(options.record.as_deref(), &options.words, |name, args| {
-                call_backend_tool(&mut backend, name, args)
-            })?
-        }
-        "rename-speaker" => {
-            run_rename_speaker(options.record.as_deref(), &options.words, |name, args| {
-                call_backend_tool(&mut backend, name, args)
-            })?
-        }
-        "mcp-stdio" => {
-            let mcp_backend = match backend {
-                WorkspaceBackend::Offline(runtime) => McpBackend::Offline(runtime),
-                WorkspaceBackend::Online { client, workspace } => {
-                    McpBackend::Online { client, workspace }
-                }
-            };
-            return mcp::serve(mcp_backend);
-        }
-        other => return Err(format!("未知命令：{other}；运行 koe --help 查看用法")),
-    };
-    println!("{output}");
-    Ok(())
-}
-
-fn run_search(
-    query: &str,
-    scope: &SearchScope,
-    limit: usize,
-    mut exec: impl FnMut(&str, Value) -> Result<Value, String>,
-) -> Result<Value, String> {
-    if query.trim().is_empty() {
-        return Err("请输入搜索内容".into());
-    }
-    let mut args = json!({
-        "query": query,
-        "limit": limit,
-    });
-    if let SearchScope::Record(id) = scope {
-        args["record_id"] = json!(id);
-    }
-    exec("search", args)
-}
-
-fn run_ask(
-    question: &str,
-    scope: &SearchScope,
-    mut exec: impl FnMut(&str, Value) -> Result<Value, String>,
-) -> Result<Value, String> {
-    if question.trim().is_empty() {
-        return Err("请输入问题".into());
-    }
-    let mut args = json!({ "question": question });
-    if let SearchScope::Record(id) = scope {
-        args["record_id"] = json!(id);
-    }
-    exec("ask", args)
-}
-
-fn run_edit_segment(
-    record_id: Option<&str>,
-    words: &[String],
-    mut exec: impl FnMut(&str, Value) -> Result<Value, String>,
-) -> Result<Value, String> {
-    let record_id = record_id.ok_or("缺少 --record <ID>")?;
-    let segment_id = words.first().ok_or("缺少片段 ID")?;
-    if words.len() < 2 {
-        return Err("缺少要更新的原文内容".into());
-    }
-    exec(
-        "edit_transcript",
-        json!({
-            "record_id": record_id,
-            "action": "edit_segment",
-            "segment_id": segment_id,
-            "text": words[1..].join(" "),
-        }),
-    )?;
-    exec("get_record", json!({ "record_id": record_id }))
-}
-
-fn run_set_speaker(
-    record_id: Option<&str>,
-    words: &[String],
-    mut exec: impl FnMut(&str, Value) -> Result<Value, String>,
-) -> Result<Value, String> {
-    let record_id = record_id.ok_or("缺少 --record <ID>")?;
-    let segment_id = words.first().ok_or("缺少片段 ID")?;
-    let speaker = (words.len() > 1).then(|| words[1..].join(" "));
-    exec(
-        "edit_transcript",
-        json!({
-            "record_id": record_id,
-            "action": "set_speaker",
-            "segment_id": segment_id,
-            "speaker": speaker,
-        }),
-    )?;
-    exec("get_record", json!({ "record_id": record_id }))
-}
-
-fn run_rename_speaker(
-    record_id: Option<&str>,
-    words: &[String],
-    mut exec: impl FnMut(&str, Value) -> Result<Value, String>,
-) -> Result<Value, String> {
-    let record_id = record_id.ok_or("缺少 --record <ID>")?;
-    if words.len() != 2 {
-        return Err("用法：koe rename-speaker --record <ID> \"<原说话人>\" \"<新说话人>\"".into());
-    }
-    exec(
-        "edit_transcript",
-        json!({
-            "record_id": record_id,
-            "action": "rename_speaker",
-            "from_speaker": words[0],
-            "to_speaker": words[1],
-        }),
-    )?;
-    exec("get_record", json!({ "record_id": record_id }))
 }
 
 struct TempReplayDir(PathBuf);
@@ -517,7 +427,9 @@ mod tests {
             dir.to_str().unwrap(),
         ])
         .unwrap();
-        let err = run_with_options(opts).expect_err("offline bridge-only status must fail fast");
+        let err = opts
+            .run()
+            .expect_err("offline bridge-only status must fail fast");
         assert_eq!(err, BRIDGE_OFFLINE_ERROR_MESSAGE);
         assert!(!lock_path.exists());
 

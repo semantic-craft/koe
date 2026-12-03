@@ -1,30 +1,118 @@
-use std::time::Duration;
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    time::Duration,
+};
+
+use koe_engine::product::is_loopback_host_str;
 
 #[cfg(any(feature = "offline-speech", test))]
 const MAX_DOWNLOAD_REDIRECTS: usize = 5;
 
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn hardened_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().retry(reqwest::retry::never())
+fn hardened_builder(connect_timeout: Duration, no_proxy: bool) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder()
+        .retry(reqwest::retry::never())
+        .connect_timeout(connect_timeout);
+    if no_proxy {
+        builder.no_proxy()
+    } else {
+        builder
+    }
 }
 
 pub(crate) fn cloud_api_client() -> Result<reqwest::Client, reqwest::Error> {
-    hardened_builder()
+    hardened_builder(Duration::from_secs(15), true)
         .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .connect_timeout(Duration::from_secs(15))
         .build()
 }
 
 pub(crate) fn update_check_client(no_proxy: bool) -> Result<reqwest::Client, reqwest::Error> {
-    let mut builder = hardened_builder()
+    hardened_builder(Duration::from_secs(10), no_proxy)
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(10));
-    if no_proxy {
-        builder = builder.no_proxy();
+        .read_timeout(Duration::from_secs(10))
+        .build()
+}
+
+pub(crate) fn is_loopback_host(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(is_loopback_host_str)
+}
+
+fn is_non_global_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, ..] = v4.octets();
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || a == 0
+        || (a == 100 && (b & 0xC0) == 64)
+        || (a == 198 && (b & 0xFE) == 18)
+        || a >= 240
+}
+
+fn is_non_global_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_non_global_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_v4(v4);
+            }
+            let segs = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xFE00) == 0xFC00
+                || (segs[0] & 0xFFC0) == 0xFE80
+                || (segs[0] & 0xFFC0) == 0xFEC0
+                || segs[0] == 0x2002
+                || segs[..2] == [0x2001, 0x0DB8]
+                || segs[..3] == [0x0064, 0xFF9B, 0x0001]
+                || segs[..4] == [0x0100, 0, 0, 0]
+                || segs[..6] == [0; 6]
+                || segs[..6] == [0, 0, 0, 0, 0xFFFF, 0]
+                || segs[..6] == [0x0064, 0xFF9B, 0, 0, 0, 0]
+        }
     }
-    builder.build()
+}
+
+pub(crate) fn validate_remote_http_url_parsed(
+    raw: &str,
+    allow_loopback_http: bool,
+) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "语音服务返回的临时地址无效")?;
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err("语音服务返回的临时地址无效".into());
+    }
+    let Some(host) = url.host_str() else {
+        return Err("语音服务返回的临时地址无效".into());
+    };
+    let loopback = is_loopback_host(&url);
+    if loopback {
+        if allow_loopback_http && matches!(url.scheme(), "http" | "https") {
+            return Ok(url);
+        }
+        return Err("语音服务返回了不安全或受限的临时地址".into());
+    }
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.to_ascii_lowercase().ends_with(".localhost")
+        || trimmed
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(is_non_global_ip)
+    {
+        return Err("语音服务返回了不安全或受限的临时地址".into());
+    }
+    if url.scheme() == "https" {
+        return Ok(url);
+    }
+    Err("语音服务返回了不安全或受限的临时地址".into())
+}
+
+/// Validates a provider-supplied HTTP(S) upload or result URL against SSRF targets.
+pub fn validate_remote_http_url(raw: &str, allow_loopback_http: bool) -> Result<(), String> {
+    validate_remote_http_url_parsed(raw, allow_loopback_http).map(|_| ())
 }
 
 #[cfg(any(feature = "offline-speech", test))]
@@ -35,11 +123,8 @@ pub(crate) fn validate_download_redirect(
     if previous_urls.len() > MAX_DOWNLOAD_REDIRECTS {
         return Err("download exceeded maximum redirect hops");
     }
-    let initial_is_loopback = previous_urls
-        .first()
-        .is_some_and(crate::network::is_loopback_host);
-    if crate::network::validate_remote_http_url_parsed(next.as_str(), initial_is_loopback).is_err()
-    {
+    let initial_is_loopback = previous_urls.first().is_some_and(is_loopback_host);
+    if validate_remote_http_url_parsed(next.as_str(), initial_is_loopback).is_err() {
         return Err("download redirect target is unsafe or restricted");
     }
     Ok(())
@@ -57,14 +142,10 @@ pub(crate) fn validated_download_client(
             Err(reason) => attempt.error(reason),
         }
     });
-    let mut builder = hardened_builder()
+    hardened_builder(connect_timeout, no_proxy)
         .redirect(policy)
-        .connect_timeout(connect_timeout)
-        .read_timeout(read_timeout);
-    if no_proxy {
-        builder = builder.no_proxy();
-    }
-    builder.build()
+        .read_timeout(read_timeout)
+        .build()
 }
 
 #[cfg(test)]

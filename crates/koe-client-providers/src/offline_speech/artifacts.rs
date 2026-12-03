@@ -1,10 +1,9 @@
 use std::fs::{self, File};
+use std::future::Future;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use koe_engine::hash::Sha256;
-
-use super::worker::Control;
 
 pub(super) struct Artifact {
     pub(super) filename: &'static str,
@@ -50,7 +49,11 @@ impl Drop for PartialArtifact {
     }
 }
 
-fn verify(path: &Path, artifact: &Artifact, control: &Control, epoch: u64) -> Result<(), String> {
+fn verify(
+    path: &Path,
+    artifact: &Artifact,
+    check_cancelled: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let mut file = File::open(path).map_err(|error| format!("open model artifact: {error}"))?;
     let length = file
         .metadata()
@@ -65,7 +68,7 @@ fn verify(path: &Path, artifact: &Artifact, control: &Control, epoch: u64) -> Re
     let mut hash = Sha256::new();
     let mut buffer = [0; 64 * 1024];
     loop {
-        control.check(epoch)?;
+        check_cancelled()?;
         let count = file
             .read(&mut buffer)
             .map_err(|error| format!("read model artifact: {error}"))?;
@@ -84,18 +87,18 @@ pub(super) async fn ensure_artifact(
     root: &Path,
     artifact: &Artifact,
     client: &reqwest::Client,
-    control: &Control,
-    epoch: u64,
+    check_cancelled: impl Fn() -> Result<(), String>,
+    cancelled: impl Future<Output = ()>,
     mut progress: impl FnMut(u64),
 ) -> Result<PathBuf, String> {
-    control.check(epoch)?;
+    check_cancelled()?;
     let destination = root.join(artifact.filename);
     progress(0);
-    if destination.exists() && verify(&destination, artifact, control, epoch).is_ok() {
+    if destination.exists() && verify(&destination, artifact, &check_cancelled).is_ok() {
         progress(artifact.bytes);
         return Ok(destination);
     }
-    control.check(epoch)?;
+    check_cancelled()?;
     let partial = PartialArtifact(root.join(format!(
         "{}.{}.part",
         artifact.filename,
@@ -126,7 +129,7 @@ pub(super) async fn ensure_artifact(
             .await
             .map_err(|error| format!("read model download: {}", error.without_url()))?
         {
-            control.check(epoch)?;
+            check_cancelled()?;
             downloaded += chunk.len() as u64;
             if downloaded > artifact.bytes {
                 return Err("model download exceeds expected artifact length".into());
@@ -148,7 +151,7 @@ pub(super) async fn ensure_artifact(
         file.sync_all()
             .map_err(|error| format!("sync model artifact: {error}"))?;
         drop(file);
-        control.check(epoch)?;
+        check_cancelled()?;
         fs::rename(&partial.0, &destination)
             .map_err(|error| format!("publish verified model artifact: {error}"))?;
         File::open(root)
@@ -158,7 +161,7 @@ pub(super) async fn ensure_artifact(
     };
     tokio::select! {
         result = download => result,
-        () = control.cancelled(epoch) => Err("offline model preparation cancelled".into()),
+        () = cancelled => Err("offline model preparation cancelled".into()),
     }
 }
 

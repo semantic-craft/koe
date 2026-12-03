@@ -312,8 +312,8 @@ fn fetch_artifact(
         root,
         &artifact,
         client,
-        control,
-        epoch,
+        || control.check(epoch),
+        control.cancelled(epoch),
         |downloaded_bytes| {
             lock_unpoisoned(events).push(OfflineSpeechEvent::Preparing {
                 model_id: model_id.into(),

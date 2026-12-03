@@ -11,6 +11,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use crate::commands::{CustodyReceipt, VerifiedCustodyReceipt};
 pub use types::*;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -364,6 +365,22 @@ impl TransportSession {
     pub fn total_slice_offset(&self) -> u32 {
         self.stream_base_slices
             .saturating_add(self.received_slice_count())
+    }
+
+    /// Resets catalog pagination state and returns a `0x1B 0x0E` page-0 query frame.
+    pub fn request_full_catalog(&mut self) -> Vec<u8> {
+        if self.is_catalog_loading() {
+            self.catalog_refresh_queued = true;
+            return Vec::new();
+        }
+        self.catalog_load_phase = CatalogLoadPhase::AwaitingFirstPage;
+        self.catalog_page_elapsed_ms = 0;
+        self.staged_catalog_entries.clear();
+        self.staged_seen_wire_ids.clear();
+        self.staged_first_page_head = None;
+        self.staged_transport_timestamp = None;
+        self.staged_with_end_time = true;
+        DeviceCommands::list_files_with_end_time(0)
     }
 
     /// Returns `true` if catalog retrieval (first page or subsequent pages) is actively in flight.

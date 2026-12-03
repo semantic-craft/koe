@@ -431,3 +431,17 @@
 - 2026-11-21，M10 在 iPhone 17 上复现了键盘弹出后自动化仍点击旧坐标的问题。编辑框里的项目名满足了原来的文本断言，但工作区项目字段仍为空。Android 窄屏详情页也曾命中只露出边缘的导出按钮。
 - 项目归类和原文编辑现在等待编辑器关闭，归档筛选检查列表内容，删除确认等待回收站空态。复核时把 Maestro 的实际点击坐标与截图对照，并用宿主 trace 和重启后的工作区核实命令与落盘结果。
 - Seen 1x（2026-11-21）。
+
+### 持久化纪要恢复校验须与演进中的在线词法接地规则解耦
+
+- 出处：2026-12-03 PR #851。在线词法接地规则收紧后，历史已保存纪要在重开工作区时被同一套规则拒绝，导致正常持久化数据无法加载。
+- 修复：`RestoreMinutes` 只做持久化结构、版本与引用合法性校验，仍拒绝不存在的 `S99` 引用；`SaveMinutes` 对新 LLM 输出继续严格执行词法接地校验。
+- 验证点：`a1_historical_minutes_reopen_without_current_lexical_validation` 与 `a1_preparsed_historical_minutes_restore_without_current_lexical_validation` 覆盖历史纪要重开及非法引用拒绝。
+- Seen 1x（2026-12-03）。
+
+### 阻塞式 MCP 问答轮询须绑定单次调用的消息标识与范围令牌
+
+- 出处：2026-12-03 PR #851。并发或连续 MCP `ask` 调用若按最近一条已完成消息轮询，可能读取其他调用的回答，或绕过 1.2 MB 响应字节预算。
+- 修复：`PendingAsk(message_id, scope)` 随同单次调用贯穿阻塞轮询；仅检查对应消息和范围，统一按 1.2 MB 预算返回结果，不按全局最新消息取答。
+- 验证点：CLI 的 `wave_a3_mcp_ask_bounds_history_and_keeps_latest_pair` 与 `wave_a3_mcp_ask_trims_standalone_notices`，以及 runtime 的 `wave_a3_mcp_ask_returns_its_own_settlement_after_next_ask`，逐次核对响应归属、范围与字节大小。
+- Seen 1x（2026-12-03）。

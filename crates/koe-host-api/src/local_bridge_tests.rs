@@ -6,7 +6,10 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -108,7 +111,7 @@ fn local_bridge_start_preserves_non_socket_files() {
     fs::create_dir_all(&ws).unwrap();
     let path = resolve_bridge_socket_path(&ws).unwrap();
     fs::write(&path, b"unrelated file").unwrap();
-    let bridge = BridgeServer::start(0, &ws);
+    let bridge = BridgeServer::start(Arc::new(Mutex::new(None)), &ws);
     let rejected = bridge.is_none();
     drop(bridge);
     let contents = fs::read(&path).ok();

@@ -2,8 +2,8 @@ use std::fmt;
 use std::time::Duration;
 
 use koe_engine::product::{
-    is_loopback_host_str, validate_provider_endpoint, EndpointValidationError, DEFAULT_ASR_MODEL,
-    DEFAULT_DASHSCOPE_WS_URL, DEFAULT_DEEPSEEK_CHAT_URL, DEFAULT_TEXT_MODEL,
+    DEFAULT_ASR_MODEL, DEFAULT_DASHSCOPE_WS_URL, DEFAULT_DEEPSEEK_CHAT_URL, DEFAULT_TEXT_MODEL,
+    EndpointValidationError, validate_provider_endpoint,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -13,9 +13,8 @@ mod http_asr;
 mod live;
 mod update;
 
-pub use http_asr::validate_remote_http_url;
-#[cfg(any(feature = "offline-speech", test))]
-pub(crate) use http_asr::validate_remote_http_url_parsed;
+use crate::http_client::is_loopback_host;
+pub use crate::http_client::validate_remote_http_url;
 pub use live::{LiveEvent, LiveTranscription};
 pub use update::{
     parse_release_payload, validate_update_endpoint, ReleaseAsset, RemoteRelease,
@@ -478,10 +477,6 @@ fn validate(request: &ProviderRequest) -> Result<(), String> {
 
 fn validate_endpoint(config: &ProviderConfig, secure: &str, local: &str) -> Result<(), String> {
     validate_endpoint_inner(config, secure, local, true)
-}
-
-pub(crate) fn is_loopback_host(url: &reqwest::Url) -> bool {
-    url.host_str().is_some_and(is_loopback_host_str)
 }
 
 fn validate_endpoint_inner(
