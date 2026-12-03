@@ -9,13 +9,35 @@ mod local_bridge;
 pub use credentials::KoeCredentialCallback;
 pub use guard::{HostSessionGuard, PcmIngestInput};
 pub(crate) use guard::{
-    guarded, now, read_string, register_session, remove_session, string, with_session,
+    guarded, read_string, register_session, remove_session, string, with_session,
 };
 use koe_runtime::{KoeRuntime, PcmIngestStatus};
 use std::{
     ffi::{CString, c_char},
     path::Path,
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+pub(crate) fn now(value: u64) -> u64 {
+    if value > 0 {
+        value
+    } else {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
+}
+
+fn with_runtime<R>(
+    entry: &Mutex<Option<KoeRuntime>>,
+    op: impl FnOnce(&mut KoeRuntime) -> R,
+) -> Option<R> {
+    if crate::credentials::in_credential_callback() {
+        return None;
+    }
+    Some(op(entry.lock().ok()?.as_mut()?))
+}
 
 /// Native snapshot and command contract version.
 pub const KOE_HOST_API_VERSION: u32 = koe_runtime::KOE_HOST_SNAPSHOT_VERSION;

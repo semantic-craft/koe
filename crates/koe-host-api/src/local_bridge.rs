@@ -13,35 +13,25 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
     time::Duration,
 };
 
-use koe_runtime::{
-    KoeRuntime, McpToolError, drive_mcp_tool_blocking, resolve_bridge_socket_path,
-};
-use serde_json::{Value, json};
+use koe_runtime::{drive_mcp_tool_blocking, resolve_bridge_socket_path, KoeRuntime, McpToolError};
+use serde_json::{json, Value};
 
-use crate::{now, with_session};
+use crate::{now, with_runtime};
 
 const MAX_LINE_BYTES: u64 = 2 * 1024 * 1024;
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(25);
 
+#[derive(Default)]
 struct WorkerState {
     count: Mutex<usize>,
     cvar: Condvar,
-}
-
-impl Default for WorkerState {
-    fn default() -> Self {
-        Self {
-            count: Mutex::new(0),
-            cvar: Condvar::new(),
-        }
-    }
 }
 
 struct WorkerGuard {
@@ -91,7 +81,12 @@ pub(crate) struct BridgeServer {
 }
 
 impl BridgeServer {
-    pub(crate) fn start(handle: u64, workspace: &Path) -> Option<Self> {
+    // Stop new runtime calls when the registry removes this bridge, before joining workers.
+    pub(crate) fn begin_shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn start(entry: Arc<Mutex<Option<KoeRuntime>>>, workspace: &Path) -> Option<Self> {
         let sock_path = resolve_bridge_socket_path(workspace)?;
         if let Some(parent) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let existed = parent.exists();
@@ -156,9 +151,10 @@ impl BridgeServer {
                     Arc::clone(&accept_workers),
                 );
                 let conn_shutdown = Arc::clone(&accept_shutdown);
+                let conn_entry = Arc::clone(&entry);
                 thread::spawn(move || {
                     let _guard = guard;
-                    serve_client(handle, stream, conn_shutdown);
+                    serve_client(&conn_entry, stream, conn_shutdown);
                 });
             }
         });
@@ -176,7 +172,7 @@ impl BridgeServer {
 
 impl Drop for BridgeServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.begin_shutdown();
         if let Some(accept_thread) = self.accept_thread.take() {
             accept_thread.thread().unpark();
             let _ = accept_thread.join();
@@ -232,7 +228,7 @@ fn verify_same_uid(stream: &UnixStream) -> bool {
     }
 }
 
-fn serve_client(handle: u64, stream: UnixStream, shutdown: Arc<AtomicBool>) {
+fn serve_client(entry: &Mutex<Option<KoeRuntime>>, stream: UnixStream, shutdown: Arc<AtomicBool>) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
@@ -284,7 +280,7 @@ fn serve_client(handle: u64, stream: UnixStream, shutdown: Arc<AtomicBool>) {
         };
 
         let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let response = match handle_rpc_call(handle, method, &request, &shutdown) {
+        let response = match handle_rpc_call(entry, method, &request, &shutdown) {
             Ok(result) => jsonrpc_result(id, result),
             Err((code, message)) => jsonrpc_error(id, code, &message),
         };
@@ -294,34 +290,45 @@ fn serve_client(handle: u64, stream: UnixStream, shutdown: Arc<AtomicBool>) {
     }
 }
 
+fn with_bridge_runtime<R>(
+    entry: &Mutex<Option<KoeRuntime>>,
+    shutdown: &AtomicBool,
+    op: impl FnOnce(&mut KoeRuntime) -> R,
+) -> Option<R> {
+    if shutdown.load(Ordering::Acquire) {
+        return None;
+    }
+    with_runtime(entry, op)
+}
+
 fn handle_rpc_call(
-    handle: u64,
+    entry: &Mutex<Option<KoeRuntime>>,
     method: &str,
     request: &Value,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Value, (i64, String)> {
     match method {
-        "koe/status" => with_session(handle, |rt| {
+        "koe/status" => with_bridge_runtime(entry, shutdown, |rt| {
             let t = now(0);
             rt.poll_timers(0, t);
             rt.snapshot(t)
         })
         .ok_or_else(|| (-32000, "Koe 会话已关闭".to_string())),
-        "koe/doctor" => with_session(handle, |rt| rt.doctor_snapshot(now(0)))
+        "koe/doctor" => with_bridge_runtime(entry, shutdown, |rt| rt.doctor_snapshot(now(0)))
             .ok_or_else(|| (-32000, "Koe 会话已关闭".to_string())),
-        "koe/diagnostics" => with_session(handle, |rt| {
+        "koe/diagnostics" => with_bridge_runtime(entry, shutdown, |rt| {
             serde_json::to_value(rt.export_diagnostics_bundle(now(0)))
                 .map_err(|e| (-32603, format!("序列化诊断包失败：{e}")))
         })
         .ok_or_else(|| (-32000, "Koe 会话已关闭".to_string()))?,
         "koe/mcp_tools_list" => Ok(KoeRuntime::mcp_tools_list()),
-        "koe/mcp_tool_call" => handle_mcp_tool_call(handle, request, shutdown),
+        "koe/mcp_tool_call" => handle_mcp_tool_call(entry, request, shutdown),
         _ => Err((-32601, "未知方法".to_string())),
     }
 }
 
 fn handle_mcp_tool_call(
-    handle: u64,
+    entry: &Mutex<Option<KoeRuntime>>,
     request: &Value,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Value, (i64, String)> {
@@ -338,18 +345,22 @@ fn handle_mcp_tool_call(
     let outcome = drive_mcp_tool_blocking(
         (),
         |()| {
-            with_session(handle, |rt| rt.call_mcp_tool_step(name, &arguments, now(0)))
-                .ok_or_else(|| McpToolError {
-                    code: -32000,
-                    message: "Koe 会话已关闭".to_string(),
-                })?
+            with_bridge_runtime(entry, shutdown, |rt| {
+                rt.call_mcp_tool_step(name, &arguments, now(0))
+            })
+            .ok_or_else(|| McpToolError {
+                code: -32000,
+                message: "Koe 会话已关闭".to_string(),
+            })?
         },
         |(), _elapsed_ms, message_id, scope| {
             if shutdown.load(Ordering::Acquire) {
                 return Ok(Some(Err("Koe 会话正在关闭".into())));
             }
-            Ok(with_session(handle, |rt| rt.poll_mcp_ask_for(message_id, scope, 0, now(0)))
-                .unwrap_or_else(|| Some(Err("Koe 会话已关闭".into()))))
+            Ok(with_bridge_runtime(entry, shutdown, |rt| {
+                rt.poll_mcp_ask_for(message_id, scope, 0, now(0))
+            })
+            .unwrap_or_else(|| Some(Err("Koe 会话已关闭".into()))))
         },
     );
 

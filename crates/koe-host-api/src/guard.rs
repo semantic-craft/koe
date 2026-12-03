@@ -14,18 +14,7 @@ use std::{
     ffi::{CStr, CString, c_char},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
 };
-
-pub(crate) fn now(value: u64) -> u64 {
-    if value > 0 {
-        value
-    } else {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    }
-}
 
 pub(crate) fn guarded<T: Default>(operation: impl FnOnce() -> T) -> T {
     if crate::credentials::in_credential_callback() {
@@ -79,30 +68,27 @@ pub(crate) fn with_session<R>(
         let table = lock_sessions();
         Arc::clone(table.entries.get(&handle)?)
     };
-    let mut guard = entry.lock().ok()?;
-    let runtime = guard.as_mut()?;
-    Some(op(runtime))
+    crate::with_runtime(&entry, op)
 }
 
 pub(crate) fn register_session(workspace: &Path, runtime: KoeRuntime) -> u64 {
+    let entry = Arc::new(Mutex::new(Some(runtime)));
     let handle = {
         let mut table = lock_sessions();
         table.next = table.next.saturating_add(1);
         let id = table.next;
-        table.entries.insert(id, Arc::new(Mutex::new(Some(runtime))));
+        table.entries.insert(id, Arc::clone(&entry));
         id
     };
     #[cfg(feature = "local-bridge")]
-    if let Some(bridge) = local_bridge::BridgeServer::start(handle, workspace) {
-        let mut orphan_bridge = Some(bridge);
+    if let Some(bridge) = local_bridge::BridgeServer::start(entry, workspace) {
         let mut table = lock_sessions();
         if table.entries.contains_key(&handle) {
-            if let Some(active) = orphan_bridge.take() {
-                table.bridges.insert(handle, active);
-            }
+            table.bridges.insert(handle, bridge);
+        } else {
+            drop(table);
+            drop(bridge);
         }
-        drop(table);
-        drop(orphan_bridge);
     }
     #[cfg(not(feature = "local-bridge"))]
     let _ = workspace;
@@ -116,7 +102,11 @@ pub(crate) fn remove_session(handle: u64) -> bool {
     #[cfg(feature = "local-bridge")]
     let (removed_entry, removed_bridge) = {
         let mut table = lock_sessions();
-        (table.entries.remove(&handle), table.bridges.remove(&handle))
+        let bridge = table.bridges.remove(&handle);
+        if let Some(bridge) = &bridge {
+            bridge.begin_shutdown();
+        }
+        (table.entries.remove(&handle), bridge)
     };
     #[cfg(feature = "local-bridge")]
     drop(removed_bridge);
@@ -125,10 +115,7 @@ pub(crate) fn remove_session(handle: u64) -> bool {
     let Some(entry) = removed_entry else {
         return false;
     };
-    let runtime = entry
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
+    let runtime = entry.lock().unwrap_or_else(PoisonError::into_inner).take();
     drop(runtime);
     true
 }

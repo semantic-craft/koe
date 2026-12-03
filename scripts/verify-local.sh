@@ -50,6 +50,9 @@ if [[ "${KOE_SKIP_PROGRESS_CHECK:-0}" != "1" ]]; then
 fi
 
 note "compile & clippy: rust workspace"
+if command -v deslop-please >/dev/null 2>&1 && [[ -f "$root/.deslop-please.allow" ]]; then
+  deslop-please --lang rust --allow "$root/.deslop-please.allow"
+fi
 cargo check --workspace --all-targets ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --quiet
 cargo clippy --workspace --all-targets ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} -- -D warnings
 cargo clippy -p koe-host-api -p koe-runtime -p koe-client-providers --no-default-features --all-targets ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} -- -D warnings

@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use super::super::worker::Control;
 use super::*;
 
 fn download_client() -> reqwest::Client {
@@ -67,18 +68,30 @@ async fn verified_download_is_atomic_and_reusable_without_network() {
     let control = Control::new();
     let mut progress = Vec::new();
     let client = download_client();
-    let path = ensure_artifact(&directory.0, &artifact, &client, &control, 0, |bytes| {
-        progress.push(bytes)
-    })
+    let path = ensure_artifact(
+        &directory.0,
+        &artifact,
+        &client,
+        || control.check(0),
+        control.cancelled(0),
+        |bytes| progress.push(bytes),
+    )
     .await
     .unwrap();
     server.join().unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"abc");
     assert_eq!(progress.last(), Some(&3));
     assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
-    let cached = ensure_artifact(&directory.0, &artifact, &client, &control, 0, |_| {})
-        .await
-        .unwrap();
+    let cached = ensure_artifact(
+        &directory.0,
+        &artifact,
+        &client,
+        || control.check(0),
+        control.cancelled(0),
+        |_| {},
+    )
+    .await
+    .unwrap();
     assert_eq!(cached, path);
 }
 
@@ -87,12 +100,13 @@ async fn corrupt_cached_artifact_is_replaced_with_verified_download() {
     let directory = Directory::new();
     fs::write(directory.0.join("model.gguf"), b"abd").unwrap();
     let (url, server) = server(b"abc", 3, 200);
+    let control = Control::new();
     let path = ensure_artifact(
         &directory.0,
         &artifact(url),
         &download_client(),
-        &Control::new(),
-        0,
+        || control.check(0),
+        control.cancelled(0),
         |_| {},
     )
     .await
@@ -105,12 +119,13 @@ async fn corrupt_cached_artifact_is_replaced_with_verified_download() {
 async fn corrupt_download_is_never_published() {
     let directory = Directory::new();
     let (url, server) = server(b"abd", 3, 200);
+    let control = Control::new();
     let error = ensure_artifact(
         &directory.0,
         &artifact(url),
         &download_client(),
-        &Control::new(),
-        0,
+        || control.check(0),
+        control.cancelled(0),
         |_| {},
     )
     .await
@@ -124,12 +139,13 @@ async fn corrupt_download_is_never_published() {
 async fn truncated_download_is_never_published() {
     let directory = Directory::new();
     let (url, server) = server(b"ab", 3, 200);
+    let control = Control::new();
     let result = ensure_artifact(
         &directory.0,
         &artifact(url),
         &download_client(),
-        &Control::new(),
-        0,
+        || control.check(0),
+        control.cancelled(0),
         |_| {},
     )
     .await;
@@ -142,12 +158,13 @@ async fn truncated_download_is_never_published() {
 async fn mismatched_download_length_is_rejected() {
     let directory = Directory::new();
     let (url, server) = server(b"abcd", 4, 200);
+    let control = Control::new();
     let result = ensure_artifact(
         &directory.0,
         &artifact(url),
         &download_client(),
-        &Control::new(),
-        0,
+        || control.check(0),
+        control.cancelled(0),
         |_| {},
     )
     .await;
@@ -160,12 +177,13 @@ async fn mismatched_download_length_is_rejected() {
 async fn http_failure_is_not_a_model() {
     let directory = Directory::new();
     let (url, server) = server(b"abc", 3, 503);
+    let control = Control::new();
     let error = ensure_artifact(
         &directory.0,
         &artifact(url),
         &download_client(),
-        &Control::new(),
-        0,
+        || control.check(0),
+        control.cancelled(0),
         |_| {},
     )
     .await
@@ -201,8 +219,8 @@ async fn cancellation_interrupts_a_stalled_download_and_removes_partial_file() {
             &directory.0,
             &artifact(url),
             &download_client(),
-            &control,
-            0,
+            || control.check(0),
+            control.cancelled(0),
             |bytes| {
                 if bytes > 0 {
                     control.cancel();

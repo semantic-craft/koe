@@ -1,8 +1,11 @@
-use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use koe_engine::wav::OpusWave;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+
+#[cfg(test)]
+use crate::http_client::validate_remote_http_url;
+use crate::http_client::validate_remote_http_url_parsed;
 
 use super::{ProviderConfig, ProviderOutput, TranscriptSegment, MAX_RESPONSE_BYTES};
 
@@ -180,84 +183,6 @@ async fn read_bounded_bytes(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
-}
-
-fn is_non_global_v4(v4: Ipv4Addr) -> bool {
-    let [a, b, ..] = v4.octets();
-    v4.is_private()
-        || v4.is_loopback()
-        || v4.is_link_local()
-        || v4.is_broadcast()
-        || v4.is_documentation()
-        || v4.is_unspecified()
-        || v4.is_multicast()
-        || a == 0
-        || (a == 100 && (b & 0xC0) == 64)
-        || (a == 198 && (b & 0xFE) == 18)
-        || a >= 240
-}
-
-fn is_non_global_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_non_global_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_non_global_v4(v4);
-            }
-            let segs = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segs[0] & 0xFE00) == 0xFC00
-                || (segs[0] & 0xFFC0) == 0xFE80
-                || (segs[0] & 0xFFC0) == 0xFEC0
-                || segs[0] == 0x2002
-                || segs[..2] == [0x2001, 0x0DB8]
-                || segs[..3] == [0x0064, 0xFF9B, 0x0001]
-                || segs[..4] == [0x0100, 0, 0, 0]
-                || segs[..6] == [0; 6]
-                || segs[..6] == [0, 0, 0, 0, 0xFFFF, 0]
-                || segs[..6] == [0x0064, 0xFF9B, 0, 0, 0, 0]
-        }
-    }
-}
-
-pub(crate) fn validate_remote_http_url_parsed(
-    raw: &str,
-    allow_loopback_http: bool,
-) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(raw).map_err(|_| "语音服务返回的临时地址无效")?;
-    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
-        return Err("语音服务返回的临时地址无效".into());
-    }
-    let Some(host) = url.host_str() else {
-        return Err("语音服务返回的临时地址无效".into());
-    };
-    let loopback = super::is_loopback_host(&url);
-    if loopback {
-        if allow_loopback_http && matches!(url.scheme(), "http" | "https") {
-            return Ok(url);
-        }
-        return Err("语音服务返回了不安全或受限的临时地址".into());
-    }
-    let trimmed = host.trim_end_matches('.');
-    if trimmed.to_ascii_lowercase().ends_with(".localhost")
-        || trimmed
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(is_non_global_ip)
-    {
-        return Err("语音服务返回了不安全或受限的临时地址".into());
-    }
-    if url.scheme() == "https" {
-        return Ok(url);
-    }
-    Err("语音服务返回了不安全或受限的临时地址".into())
-}
-
-/// Validates a provider-supplied HTTP(S) upload or result URL against SSRF targets.
-pub fn validate_remote_http_url(raw: &str, allow_loopback_http: bool) -> Result<(), String> {
-    validate_remote_http_url_parsed(raw, allow_loopback_http).map(|_| ())
 }
 
 fn origin_and_loopback(endpoint: &str) -> Result<(String, bool), String> {

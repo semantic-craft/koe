@@ -1,7 +1,64 @@
 //! High-level D3200 BLE TX command builders and RX command identifiers (`PROTOCOL.md` §5).
 
 use crate::frame::{u16_le, u32_le, ProtocolFrame};
-use crate::session::VerifiedCustodyReceipt;
+
+/// Durable disk `fsync` custody receipt required before hardware file deletion (`0x1A/0x10`),
+/// modeled after `BasedHardware/omi` `PENDANT_RING_CUSTODY.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustodyReceipt {
+    /// D3200 hardware file identifier (`file_id`).
+    pub file_id: u32,
+    /// Verified `.opus` byte count flushed to local storage.
+    pub byte_count: u32,
+    /// Lowercase 64-character hex SHA-256 digest of the persisted `.opus` container.
+    pub sha256_hex: String,
+    /// Unix epoch timestamp (seconds) when `fsync` completed.
+    pub fsynced_at_epoch_sec: u64,
+}
+
+/// Verified disk `fsync` custody proof authorizing D3200 `0x1A/0x10` hardware deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCustodyReceipt(CustodyReceipt);
+
+impl CustodyReceipt {
+    /// Validates `file_id != 0`, `byte_count > 0`, and 64-character hex SHA-256 format.
+    #[must_use]
+    pub fn verify(self) -> Option<VerifiedCustodyReceipt> {
+        if self.file_id == 0
+            || self.byte_count == 0
+            || !crate::hash::is_valid_sha256_hex(&self.sha256_hex)
+        {
+            return None;
+        }
+        Some(VerifiedCustodyReceipt(self))
+    }
+}
+
+impl VerifiedCustodyReceipt {
+    /// Returns the verified D3200 hardware file identifier.
+    #[must_use]
+    pub const fn file_id(&self) -> u32 {
+        self.0.file_id
+    }
+
+    /// Returns the verified `.opus` byte count flushed to local storage.
+    #[must_use]
+    pub const fn byte_count(&self) -> usize {
+        self.0.byte_count as usize
+    }
+
+    /// Returns the validated 64-character hex SHA-256 digest.
+    #[must_use]
+    pub fn sha256_hex(&self) -> &str {
+        &self.0.sha256_hex
+    }
+
+    /// Borrows the underlying validated [`CustodyReceipt`].
+    #[must_use]
+    pub const fn receipt(&self) -> &CustodyReceipt {
+        &self.0
+    }
+}
 
 /// Stateless packet builders for D3200 BLE TX commands.
 pub struct DeviceCommands;
