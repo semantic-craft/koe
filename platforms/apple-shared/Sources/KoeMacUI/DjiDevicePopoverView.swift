@@ -20,6 +20,29 @@ private extension DjiSnapshot {
     }
 }
 
+enum DjiBatteryDisplay {
+    static func label(for rawLevel: UInt8) -> String? {
+        switch rawLevel {
+        case 1: return "满电"
+        case 2, 3: return "电量充足"
+        case 4, 5: return "电量中等"
+        case 6: return "电量偏低"
+        case 7: return "电量不足"
+        default: return nil
+        }
+    }
+
+    static func symbol(for rawLevel: UInt8) -> String {
+        switch rawLevel {
+        case 1: return "battery.100percent"
+        case 2, 3: return "battery.75percent"
+        case 4, 5: return "battery.50percent"
+        case 6: return "battery.25percent"
+        default: return "battery.0percent"
+        }
+    }
+}
+
 struct DjiSidebarStatusView: View {
     let store: HostSessionStore
     @State private var showDetails = false
@@ -139,8 +162,9 @@ private struct DjiDeviceDetails: View {
             HStack {
                 Text("TX\(tx.slot + 1)").font(.system(size: AppFontSizes.sm, weight: .medium))
                 Spacer()
-                if let level = tx.batteryLevel {
-                    Text("电量 \(level)/7")
+                if let level = tx.batteryLevel, let label = DjiBatteryDisplay.label(for: level) {
+                    Label(label, systemImage: DjiBatteryDisplay.symbol(for: level))
+                        .foregroundStyle(level >= 6 ? AppColors.danger : AppColors.textSecondary)
                 }
                 if tx.charging { Label("在仓充电", systemImage: "bolt.fill") }
             }
@@ -152,9 +176,8 @@ private struct DjiDeviceDetails: View {
                 }
                 .foregroundStyle(AppColors.danger)
             }
-            if let remaining = tx.recordingTimeRemainingTenths {
-                // Stage 1 exposes tenths without a confirmed physical time unit.
-                Text(remaining == 0 ? "剩余可录时长：0" : "剩余可录时长：\(remaining / 10).\(remaining % 10)（单位待确认）")
+            if let remaining = tx.recordingTimeRemainingTenths, remaining > 0 {
+                Text("剩余可录约 \(remaining / 10).\(remaining % 10) 小时")
                     .foregroundStyle(AppColors.textSecondary)
             }
         }
