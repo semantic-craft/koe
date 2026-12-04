@@ -19,7 +19,7 @@ Closes #
 ## 检查
 
 - [ ] `test` 和受影响的 `swiftlint`、`ios`、`android`、`lint-scripts` 通过，或上文给出本地验证及未运行原因
-- [ ] 已按[代码审查标准](../docs/agents/code-review-standards.md)核对结构、契约及相关独立复审证据
+- [ ] 已核对四层架构边界、跨端契约及必要复审证据
 - [ ] 改动 BLE、播放、音频转换、JSON 存储或问答检索时已跑 `cargo run -p koe-cli -- benchmark`，数字写在上面
 - [ ] 没有提交任何密钥、token 或个人数据
 - [ ] 改动了 ROADMAP 里的行或用户可见行为时，已同步更新 ROADMAP / CHANGELOG

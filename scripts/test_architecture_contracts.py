@@ -260,6 +260,12 @@ def check_build_target_and_opus_parity(root: Path) -> list[str]:
         text = verify_sh.read_text(encoding='utf-8')
         if '-D clippy::panic' not in text:
             problems.append('scripts/verify-local.sh: must enforce -D clippy::panic on production --lib --bins')
+        build_idx = text.find('cargo build --package koe-host-api')
+        swift_idx = text.find('swift test --package-path "$root/platforms/apple-shared"')
+        if build_idx == -1 or (swift_idx != -1 and build_idx > swift_idx):
+            problems.append(
+                'scripts/verify-local.sh: must rebuild koe-host-api static library before running Apple SwiftPM tests'
+            )
         if 'MACOSX_DEPLOYMENT_TARGET=14.0' not in text:
             problems.append('scripts/verify-local.sh: must export MACOSX_DEPLOYMENT_TARGET=14.0')
         for key in REQUIRED_UNSET_CLOUD_KEYS:
@@ -379,6 +385,7 @@ class ArchitectureContractsTest(unittest.TestCase):
             self.assertTrue(any('MACOSX_DEPLOYMENT_TARGET' in p for p in problems), problems)
             self.assertTrue(any('DEEPSEEK_API_KEY' in p for p in problems), problems)
             self.assertTrue(any('clippy::panic' in p for p in problems), problems)
+            self.assertTrue(any('koe-host-api' in p for p in problems), problems)
             self.assertTrue(any('Package.swift' in p for p in problems), problems)
 
 
