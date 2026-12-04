@@ -28,6 +28,7 @@ python3 scripts/test_install_macos.py
 python3 scripts/test_release_macos.py
 python3 scripts/test_ci.py
 python3 scripts/test_host_contracts.py
+python3 scripts/test_architecture_contracts.py
 python3 scripts/test_check_docs.py
 python3 scripts/check_docs.py
 python3 scripts/test_android_harness.py
@@ -55,6 +56,7 @@ if command -v deslop-please >/dev/null 2>&1 && [[ -f "$root/.deslop-please.allow
 fi
 cargo check --workspace --all-targets ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --quiet
 cargo clippy --workspace --all-targets ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} -- -D warnings
+cargo clippy --workspace --lib --bins ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} -- -D clippy::panic -D warnings
 cargo clippy -p koe-host-api -p koe-runtime -p koe-client-providers --no-default-features --all-targets ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} -- -D warnings
 
 if [[ "$quick" -eq 1 ]]; then
