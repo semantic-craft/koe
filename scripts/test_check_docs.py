@@ -27,15 +27,27 @@ class DocsCheckTest(unittest.TestCase):
         self.write('README.md', '# Project\n[missing](gone.md#section)\n')
         self.write('docs/nested/guide.md', '[missing](../absent/)\n')
         self.write('.github/PULL_REQUEST_TEMPLATE.md', '[missing](../missing.md)\n')
+        self.write('.agents/skills/local/SKILL.md', '[missing](./absent.md)\n')
 
         problems = check(self.root)
-        self.assertEqual(len(problems), 3, problems)
+        self.assertEqual(len(problems), 4, problems)
         for location, target in (
             ('README.md:2', 'gone.md#section'),
             ('docs/nested/guide.md:1', '../absent/'),
             ('.github/PULL_REQUEST_TEMPLATE.md:1', '../missing.md'),
+            ('.agents/skills/local/SKILL.md:1', './absent.md'),
         ):
             self.assertTrue(any(location in problem and target in problem for problem in problems), problems)
+
+    def test_skips_external_symlinks_under_agents_skills(self):
+        with tempfile.TemporaryDirectory() as external:
+            ext_skill = Path(external) / 'vendor-skill'
+            ext_skill.mkdir()
+            (ext_skill / 'SKILL.md').write_text('[broken](./missing.md)\n', encoding='utf-8')
+            skills_dir = self.root / '.agents/skills'
+            skills_dir.mkdir(parents=True)
+            (skills_dir / 'vendor-skill').symlink_to(ext_skill)
+            self.assertEqual(check(self.root), [])
 
     def test_resolves_files_directories_anchors_titles_and_escaped_paths(self):
         self.write('docs/actual (v2).md', '# Section\n')

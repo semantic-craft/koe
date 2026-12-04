@@ -1,5 +1,6 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+allow-dbg-in-tests = true
 disallowed-methods = [
   { path = "reqwest::Client::new", reason = "Use crate::http_client builders to enforce retry::never(), redirect policy, and SSRF bounds." },
   { path = "reqwest::Client::builder", reason = "Use crate::http_client builders to enforce retry::never(), redirect policy, and SSRF bounds." },

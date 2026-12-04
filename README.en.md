@@ -109,7 +109,7 @@ swift build --package-path platforms/macos
 ./scripts/check
 ```
 
-iOS (17+) uses the [XcodeGen spec](platforms/ios/project.yml) and [native build script](platforms/ios/build-native.sh). Android (API 29+) uses the [Gradle project](platforms/android/gradle-app/) and [JNI build script](platforms/android/build-native.sh). CI `test` covers Rust, macOS, desktop JNI, and documentation contracts. The `swiftlint`, `ios` simulator, `android` dual-flavor tests and Compose release lint, and `lint-scripts` Ruff and ShellCheck jobs run as applicable. See [CI routing](docs/agents/ci-runner.md).
+iOS (17+) uses the [XcodeGen spec](platforms/ios/project.yml) and [native build script](platforms/ios/build-native.sh). Android (API 29+) uses the [Gradle project](platforms/android/gradle-app/) and [JNI build script](platforms/android/build-native.sh). CI `test` covers Rust, macOS, desktop JNI, and documentation contracts. The `swiftlint`, `ios` simulator, `android` dual-flavor tests and Compose release lint, and `lint-scripts` Ruff and ShellCheck jobs run as applicable.
 
 ## Four-layer architecture and documentation
 

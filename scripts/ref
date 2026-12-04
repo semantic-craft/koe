@@ -42,7 +42,7 @@ stop() {
 
 usage() {
   cat <<'EOF'
-Reference-code retrieval over a local XERJ node (see docs/agents/reference-code.md).
+Reference-code retrieval over a local XERJ node.
   scripts/ref sync            fetch pinned repos + locked deps into the cache, then index
   scripts/ref koe             re-index Koe's own source (main checkout)
   scripts/ref search "<words>" [-k N]   passages from reference projects (prefix ref)
