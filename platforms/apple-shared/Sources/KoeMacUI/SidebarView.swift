@@ -42,6 +42,7 @@ public struct SidebarView: View {
             navigationRow(HostSection.settings, section: sidebar.section)
 
             Spacer(minLength: 12)
+            DjiSidebarStatusView(store: store)
             beanDockButton(sidebar)
         }
         .padding(12)

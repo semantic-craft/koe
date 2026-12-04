@@ -4,6 +4,7 @@ import Foundation
 public struct HostBridgeActions {
     public var requestBleScan: () -> Void
     public var flushBleOutbound: () -> Void
+    public var flushDjiOutbound: ([DjiOutboundPacket]) -> Void
     public var resumeMicrophone: () -> Void
     public var openExternalURL: (URL) -> Void
     public var revealPathInFinder: (String) -> Void
@@ -11,12 +12,14 @@ public struct HostBridgeActions {
     public init(
         requestBleScan: @escaping () -> Void = {},
         flushBleOutbound: @escaping () -> Void = {},
+        flushDjiOutbound: @escaping ([DjiOutboundPacket]) -> Void = { _ in },
         resumeMicrophone: @escaping () -> Void = {},
         openExternalURL: @escaping (URL) -> Void = { _ in },
         revealPathInFinder: @escaping (String) -> Void = { _ in }
     ) {
         self.requestBleScan = requestBleScan
         self.flushBleOutbound = flushBleOutbound
+        self.flushDjiOutbound = flushDjiOutbound
         self.resumeMicrophone = resumeMicrophone
         self.openExternalURL = openExternalURL
         self.revealPathInFinder = revealPathInFinder

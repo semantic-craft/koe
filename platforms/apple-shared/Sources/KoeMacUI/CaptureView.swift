@@ -15,6 +15,7 @@ public struct CaptureView: View {
                     title: "录音管理",
                     subtitle: "选择当前录音音源、控制系统音频双路采集，并取回录音豆上的离线录音文件。"
                 )
+                DjiCaptureCardView(store: store)
                 sourceSelectionDeck
                 offlineFilesCard
                 localAudioStorageCard

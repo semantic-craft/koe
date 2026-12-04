@@ -156,14 +156,12 @@ public struct RecordDetailSlice: Equatable, Sendable {
 
 public struct CaptureStudioSlice: Equatable, Sendable {
     public let studio: CaptureStudioSnapshot
-    public let dji: DjiSnapshot
     public let isRecordingLocked: Bool
 
     public static let empty = CaptureStudioSlice(snapshot: .empty)
 
     public init(snapshot: HostSnapshot) {
         studio = snapshot.capture
-        dji = snapshot.dji
         isRecordingLocked = snapshot.activeCapture != nil
     }
 }
@@ -226,6 +224,7 @@ extension HostSessionStore {
         let nextToday = TodaySlice(snapshot: snapshot)
         if today != nextToday { today = nextToday }
         if device != snapshot.device { device = snapshot.device }
+        if djiSlice != snapshot.dji { djiSlice = snapshot.dji }
         let nextSettings = SettingsSlice(snapshot: snapshot)
         if settings != nextSettings { settings = nextSettings }
     }
@@ -257,6 +256,7 @@ extension HostSessionStore {
         let nextCaptureStudio = CaptureStudioSlice(snapshot: snapshot)
         if captureStudio != nextCaptureStudio { captureStudio = nextCaptureStudio }
         if device != snapshot.device { device = snapshot.device }
+        if djiSlice != snapshot.dji { djiSlice = snapshot.dji }
         let nextSettings = SettingsSlice(snapshot: snapshot)
         if settings != nextSettings { settings = nextSettings }
         if playback != snapshot.playback { playback = snapshot.playback }
@@ -267,4 +267,15 @@ extension HostSessionStore {
         if activeCaptureActions != nextActions { activeCaptureActions = nextActions }
         if liveCaption != snapshot.liveCaption { liveCaption = snapshot.liveCaption }
     }
+}
+
+extension HostSessionStore {
+    public func importDjiVolume(volumeID: String) { send(.importDjiVolume(volumeId: volumeID)) }
+    public func setDjiAutoImport(_ enabled: Bool) { send(.setDjiAutoImport(enabled: enabled)) }
+    public func rememberDjiVolume(volumeID: String) { send(.rememberDjiVolume(volumeId: volumeID)) }
+    public func djiUsbConnected(productID: UInt16) { send(.djiUsbConnected(productId: productID)) }
+    public func djiUsbDisconnected() { send(.djiUsbDisconnected) }
+    public func djiUsbPacket(hex: String) { send(.djiUsbPacket(hex: hex)) }
+    public func djiOutboundAck(upToSeq: UInt64) { send(.djiOutboundAck(upToSeq: upToSeq)) }
+    public func djiVolumesChanged(_ volumes: [HostDjiVolumeDescriptor]) { send(.djiVolumesChanged(volumes: volumes)) }
 }

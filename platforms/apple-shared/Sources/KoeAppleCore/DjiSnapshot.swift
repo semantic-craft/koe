@@ -1,5 +1,8 @@
 import Foundation
 
+public typealias HostDjiVolumeDescriptor = DjiVolumeDescriptor
+public typealias DjiOutboundPacket = DjiOutboundSnapshot
+
 public struct DjiVolumeDescriptor: Encodable, Equatable, Sendable {
     public let volumeId: String
     public let label: String
@@ -38,6 +41,9 @@ public struct DjiVolumeSnapshot: Codable, Equatable, Sendable {
     public let importedCount: Int
     public let pendingCount: Int
     public let lastFailedCount: Int
+
+    // Without a stable volume identity the host can support only a manual import.
+    public var canRemember: Bool { !volumeId.hasPrefix("transient:") }
 }
 
 public struct DjiOutboundSnapshot: Codable, Equatable, Sendable {

@@ -61,6 +61,7 @@ public final class HostSessionStore {
     public internal(set) var trashRecords: [TrashRecordSnapshot] = []
     public internal(set) var ask: AskSnapshot = HostSnapshot.empty.ask
     public internal(set) var captureStudio: CaptureStudioSlice = .empty
+    public internal(set) var djiSlice: DjiSnapshot = .empty
     public internal(set) var device: DeviceSnapshot = .empty
     public internal(set) var settings: SettingsSlice = .empty
     public internal(set) var playback: PlaybackSnapshot = HostSnapshot.empty.playback
@@ -343,7 +344,11 @@ public final class HostSessionStore {
     public func pollTimers(elapsedMs: UInt64, nowEpochSec: UInt64 = 0) {
         guard handle != 0 else { return }
         let generation = koe_host_session_poll_timers(handle, elapsedMs, nowEpochSec)
-        if generation > snapshot.generation { refreshSnapshot(nowEpochSec: nowEpochSec) }
+        if generation > snapshot.generation {
+            refreshSnapshot(nowEpochSec: nowEpochSec)
+        } else if !snapshot.dji.pendingOutbound.isEmpty {
+            bridgeActions.flushDjiOutbound(snapshot.dji.pendingOutbound)
+        }
     }
 
     public func drainOutboundBleFrames() -> [Data] {
@@ -440,6 +445,9 @@ public final class HostSessionStore {
                 snapshot = decoded
                 if isUISlicesActive { reconcileSlices() } else { hasDeferredSliceReconcile = true }
                 onSnapshotChanged?(decoded)
+            }
+            if !isFixture, !decoded.dji.pendingOutbound.isEmpty {
+                bridgeActions.flushDjiOutbound(decoded.dji.pendingOutbound)
             }
             return (true, decoded.error, nil)
         } catch {
