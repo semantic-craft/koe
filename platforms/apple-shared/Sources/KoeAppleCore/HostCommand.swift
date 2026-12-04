@@ -12,6 +12,9 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case selectRecord(recordId: String)
     case openSource(recordId: String, segmentId: String)
     case importFile(path: String)
+    case importDjiVolume(volumeId: String)
+    case setDjiAutoImport(enabled: Bool)
+    case rememberDjiVolume(volumeId: String)
     case createNote(title: String, text: String, stayOnPage: Bool = false)
     case renameRecord(recordId: String, title: String)
     case setRecordProject(recordId: String, project: String? = nil)
@@ -96,6 +99,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case checkAppUpdate
 
     private enum CodingKeys: String, CodingKey {
+        case volumeId
         case type, section, recordId, recordIds, segmentId, path, directory, title, text, stayOnPage
         case project, date, archived, includeAnalysis, includeSources
         case itemId, decision, completed, due, speaker, fromSpeaker, toSpeaker
@@ -113,6 +117,9 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .selectRecord: "select_record"
         case .openSource: "open_source"
         case .importFile: "import_file"
+        case .importDjiVolume: "import_dji_volume"
+        case .setDjiAutoImport: "set_dji_auto_import"
+        case .rememberDjiVolume: "remember_dji_volume"
         case .createNote: "create_note"
         case .renameRecord: "rename_record"
         case .setRecordProject: "set_record_project"
@@ -193,6 +200,10 @@ public enum HostCommand: Encodable, Equatable, Sendable {
              let .addHighlight(recordId, segmentId):
             try c.encode(recordId, forKey: .recordId)
             try c.encode(segmentId, forKey: .segmentId)
+        case let .importDjiVolume(volumeId), let .rememberDjiVolume(volumeId):
+            try c.encode(volumeId, forKey: .volumeId)
+        case let .setDjiAutoImport(enabled):
+            try c.encode(enabled, forKey: .enabled)
         case let .importFile(path):
             try c.encode(path, forKey: .path)
         case let .createNote(title, text, stayOnPage):

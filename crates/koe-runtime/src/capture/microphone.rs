@@ -47,6 +47,7 @@ pub(crate) struct MicrophoneSession {
     segment_offset_ns: u64,
     session_id: String,
     pub(crate) input_id: String,
+    dji_input: bool,
     created_at: u64,
     segment_started_at: Option<u64>,
     clock_ns: Option<u64>,
@@ -66,6 +67,7 @@ pub(crate) struct MicrophoneStatus<'a> {
 }
 
 impl MicrophoneSession {
+    pub(crate) fn uses_dji_input(&self) -> bool { self.dji_input }
     pub(crate) fn can_pause(&self) -> bool {
         self.phase == Phase::Recording && self.clock_ns.is_some()
     }
@@ -176,12 +178,17 @@ impl KoeRuntime {
                 },
             );
         }
+        let dji_input = self.capture_studio.inputs.iter().any(|input| {
+            super::studio::is_dji_mic_input(input)
+                && (input.id == input_id || (input_id.is_empty() && input.is_default))
+        });
         Ok(MicrophoneSession {
             record_id: id.clone(),
             current_record_id: id.clone(),
             segment_offset_ns: 0,
             session_id: format!("{id}-session"),
             input_id,
+            dji_input,
             created_at: now,
             segment_started_at: Some(now),
             clock_ns,

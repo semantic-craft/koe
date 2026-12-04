@@ -183,6 +183,19 @@ fn snapshot(rt: &KoeRuntime) -> Value {
 fn snapshot_digest(mut state: Value) -> String {
     assert!(state["capture"]["audioStorage"]["path"].is_string());
     state["capture"]["audioStorage"]["path"] = json!("<workspace>/audio");
+    // DJI is additive: verify its independent default contract, then keep the
+    // original golden digest for every pre-existing snapshot field unchanged.
+    let dji = state.as_object_mut().unwrap().remove("dji").unwrap();
+    let transmitters = (0..4).map(|slot| json!({
+        "slot":slot,"connected":false,"batteryLevel":null,"charging":false,
+        "internalRecording":false,"float32Recording":false,
+        "recordingTimeRemainingTenths":null,"inputLevel":null
+    })).collect::<Vec<_>>();
+    assert_eq!(dji, json!({
+        "connected":false,"productId":null,"deviceName":null,"firmwareVersion":null,
+        "rxBatteryLevel":null,"rxCharging":false,"audioReady":false,"statusHint":null,
+        "autoImportEnabled":true,"transmitters":transmitters,"volumes":[],"pendingOutbound":[]
+    }));
     koe_engine::sha256_hex(state.to_string().as_bytes())
 }
 

@@ -1,4 +1,5 @@
 pub(crate) mod custody;
+pub(crate) mod dji;
 
 use koe_engine::transport::SLICE_RECORD_BYTES;
 use koe_engine::{

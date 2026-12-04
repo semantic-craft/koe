@@ -170,6 +170,7 @@ pub struct KoeRuntime {
     projection_cache: projection::ProjectionCache,
     selection: workspace::selection::WorkspaceSelection,
     device: DeviceRuntime,
+    dji: device::dji::DjiRuntime,
     provider: ProviderPool,
     platform: workspace::platform::HostPlatformProfile,
     app_update: processing::app_update::AppUpdateState,
@@ -218,7 +219,9 @@ impl KoeRuntime {
     ) -> Result<Self, String> {
         let root = path.as_ref().to_path_buf();
         let store = ProductStore::open(&root).map_err(|e| e.to_string())?;
+        let dji = device::dji::DjiRuntime::open(&root)?;
         let mut runtime = Self {
+            dji,
             store,
             speech: speech::SpeechState::new(&root),
             root,
@@ -301,7 +304,26 @@ impl KoeRuntime {
     /// Applies a native command and returns a projection including any operation failure.
     pub fn dispatch_json(&mut self, json: &str, now: u64) -> String {
         self.env.note_now_sec(now);
+        // Raw DJI USB fragments must never enter the generic JSON recorder.
+        if json.len() <= MAX_COMMAND_JSON_BYTES {
+            if let Ok(DispatchMessage::Adapter(command::AdapterEvent::DjiUsbPacket { hex })) =
+                DispatchMessage::parse(json)
+            {
+                return self.dispatch_dji_packet(&hex, now);
+            }
+        }
         let recorded_input = RuntimeInput::from_dispatch_json(json, now);
+        let recorded_input = match &recorded_input {
+            RuntimeInput::DispatchJson { command, .. }
+                if command.get("type").and_then(Value::as_str) == Some("dji_usb_packet") =>
+            {
+                RuntimeInput::DispatchJson {
+                    command: serde_json::json!({"type": "dji_usb_packet", "hex": ""}),
+                    now,
+                }
+            }
+            _ => recorded_input,
+        };
         let result = if json.len() > MAX_COMMAND_JSON_BYTES {
             Err("操作内容过大".into())
         } else {
@@ -764,6 +786,7 @@ impl KoeRuntime {
                 self.set_error(error);
             }
         }
+        changed |= self.poll_dji(elapsed_ms);
         self.tick_local_asr(elapsed_ms);
         let mut completed = self.poll_offline_speech()
             | self.reap_stopped_downloaded_worker()

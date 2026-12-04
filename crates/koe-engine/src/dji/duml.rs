@@ -560,6 +560,10 @@ impl DjiSession {
     pub fn rx(&self) -> Option<&DjiRxStatus> {
         self.rx.as_ref()
     }
+    /// Receiver telemetry and identity together for host projection.
+    pub fn receiver(&self) -> (Option<&DjiRxStatus>, Option<&DjiIdentity>) {
+        (self.rx.as_ref(), self.rx_identity.as_ref())
+    }
     /// Status of an online zero-based TX slot.
     pub fn tx(&self, slot: usize) -> Option<&DjiTxStatus> {
         self.tx.get(slot)?.as_ref()

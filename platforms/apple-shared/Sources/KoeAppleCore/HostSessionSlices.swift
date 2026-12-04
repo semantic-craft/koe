@@ -156,12 +156,14 @@ public struct RecordDetailSlice: Equatable, Sendable {
 
 public struct CaptureStudioSlice: Equatable, Sendable {
     public let studio: CaptureStudioSnapshot
+    public let dji: DjiSnapshot
     public let isRecordingLocked: Bool
 
     public static let empty = CaptureStudioSlice(snapshot: .empty)
 
     public init(snapshot: HostSnapshot) {
         studio = snapshot.capture
+        dji = snapshot.dji
         isRecordingLocked = snapshot.activeCapture != nil
     }
 }

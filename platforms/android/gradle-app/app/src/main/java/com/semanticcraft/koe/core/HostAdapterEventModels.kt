@@ -17,6 +17,11 @@ sealed interface HostAdapterEvent {
 
     val eventType: String
         get() = when (this) {
+            is DjiUsbConnected -> "dji_usb_connected"
+            DjiUsbDisconnected -> "dji_usb_disconnected"
+            is DjiUsbPacket -> "dji_usb_packet"
+            is DjiOutboundAck -> "dji_outbound_ack"
+            is DjiVolumesChanged -> "dji_volumes_changed"
             is SyncAudioInputs -> "sync_audio_inputs"
             is SyncAppMetadata -> "sync_app_metadata"
             is MicrophonePrepared -> "microphone_prepared"
@@ -34,6 +39,21 @@ sealed interface HostAdapterEvent {
             RequestQuit -> "request_quit"
             CancelQuit -> "cancel_quit"
         }
+
+    @Serializable @SerialName("dji_usb_connected")
+    data class DjiUsbConnected(val productId: Int) : HostAdapterEvent
+
+    @Serializable @SerialName("dji_usb_disconnected")
+    data object DjiUsbDisconnected : HostAdapterEvent
+
+    @Serializable @SerialName("dji_usb_packet")
+    data class DjiUsbPacket(val hex: String) : HostAdapterEvent
+
+    @Serializable @SerialName("dji_outbound_ack")
+    data class DjiOutboundAck(val upToSeq: Long) : HostAdapterEvent
+
+    @Serializable @SerialName("dji_volumes_changed")
+    data class DjiVolumesChanged(val volumes: List<DjiVolumeDescriptor>) : HostAdapterEvent
 
     @Serializable @SerialName("sync_audio_inputs")
     data class SyncAudioInputs(val inputs: List<HostAudioInputDescriptor>) : HostAdapterEvent

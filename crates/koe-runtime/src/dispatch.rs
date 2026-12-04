@@ -27,6 +27,11 @@ impl KoeRuntime {
 
     fn dispatch_adapter_event(&mut self, event: AdapterEvent, now: u64) -> Result<(), String> {
         match event {
+            AdapterEvent::DjiUsbConnected { product_id } => self.dji.on_usb_connected(product_id),
+            AdapterEvent::DjiUsbDisconnected => self.dji.on_usb_disconnected(),
+            AdapterEvent::DjiUsbPacket { .. } => return Err("DJI 数据必须通过 JSON 边界".into()),
+            AdapterEvent::DjiOutboundAck { up_to_seq } => { self.dji.ack(up_to_seq); }
+            AdapterEvent::DjiVolumesChanged { volumes } => self.dji_volumes_changed(volumes, now)?,
             AdapterEvent::SyncAudioInputs { inputs } => self.sync_audio_inputs(inputs)?,
             AdapterEvent::SyncAppMetadata {
                 version,
@@ -122,6 +127,9 @@ impl KoeRuntime {
 
     fn dispatch_intent(&mut self, intent: HostIntent, now: u64) -> Result<(), String> {
         match intent {
+            HostIntent::ImportDjiVolume { volume_id } => self.import_dji_volume(&volume_id, now)?,
+            HostIntent::SetDjiAutoImport { enabled } => self.dji.set_auto_import(&self.root, enabled)?,
+            HostIntent::RememberDjiVolume { volume_id } => self.dji.remember(&self.root, &volume_id)?,
             HostIntent::StartCaptureMode { mode, stay_on_page } => {
                 self.start_capture_mode(mode, stay_on_page, now)?
             }

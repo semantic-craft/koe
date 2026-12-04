@@ -125,6 +125,11 @@ extension String {
 }
 
 public enum HostAdapterEvent: Encodable, Equatable, Sendable {
+    case djiUsbConnected(productId: UInt16)
+    case djiUsbDisconnected
+    case djiUsbPacket(hex: String)
+    case djiOutboundAck(upToSeq: UInt64)
+    case djiVolumesChanged(volumes: [DjiVolumeDescriptor])
     case syncAudioInputs(inputs: [HostAudioInputDescriptor])
     case syncAppMetadata(
         version: String,
@@ -152,6 +157,7 @@ public enum HostAdapterEvent: Encodable, Equatable, Sendable {
     case cancelQuit
 
     private enum CodingKeys: String, CodingKey {
+        case productId, hex, upToSeq, volumes
         case type, inputs, version, build, updateEndpoint
         case platform, hostDisplayName, supportsSystemAudio, supportsSelfUpdate, nativeSpeechLabel
         case recordId, sessionId, epoch, clockNs, lane, sampleRate, sequence
@@ -161,6 +167,11 @@ public enum HostAdapterEvent: Encodable, Equatable, Sendable {
 
     public var eventType: String {
         switch self {
+        case .djiUsbConnected: "dji_usb_connected"
+        case .djiUsbDisconnected: "dji_usb_disconnected"
+        case .djiUsbPacket: "dji_usb_packet"
+        case .djiOutboundAck: "dji_outbound_ack"
+        case .djiVolumesChanged: "dji_volumes_changed"
         case .syncAudioInputs: "sync_audio_inputs"
         case .syncAppMetadata: "sync_app_metadata"
         case .microphonePrepared: "microphone_prepared"
@@ -184,6 +195,16 @@ public enum HostAdapterEvent: Encodable, Equatable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(eventType, forKey: .type)
         switch self {
+        case let .djiUsbConnected(productId):
+            try c.encode(productId, forKey: .productId)
+        case .djiUsbDisconnected:
+            break
+        case let .djiUsbPacket(hex):
+            try c.encode(hex, forKey: .hex)
+        case let .djiOutboundAck(upToSeq):
+            try c.encode(upToSeq, forKey: .upToSeq)
+        case let .djiVolumesChanged(volumes):
+            try c.encode(volumes, forKey: .volumes)
         case let .syncAudioInputs(inputs):
             try c.encode(inputs, forKey: .inputs)
         case let .syncAppMetadata(
