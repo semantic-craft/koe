@@ -94,25 +94,37 @@ impl ProductWorkspace {
             return Err(ProductError::InvalidPersistedState);
         }
         let mut records = VersionedRecords::default();
-        for record in state.records {
-            let id = record.aggregate.recording_id.clone();
-            let mode = record.mode;
-            let project = validate_persisted_project(record.project)?;
-            let lanes = record.capture_lanes;
-            let all_day = record.all_day;
-            let speech_engine = record.speech_engine;
-            let retention = record.retention;
-            let live_summary = record.live_summary;
+        for ProductRecord {
+            aggregate,
+            title,
+            origin,
+            mode,
+            project,
+            analysis,
+            live_summary,
+            content_revision,
+            minutes_revision,
+            highlighted_segments,
+            capture_lanes,
+            all_day,
+            speech_engine,
+            retention,
+            final_keys,
+            completed_request,
+        } in state.records
+        {
+            let id = aggregate.recording_id.clone();
+            let project = validate_persisted_project(project)?;
             let mut record = ProductRecord::restore(RestoredProductRecord {
-                aggregate: record.aggregate,
-                title: record.title,
-                origin: record.origin,
-                analysis: record.analysis,
-                content_revision: record.content_revision,
-                minutes_revision: record.minutes_revision,
-                highlighted_segments: record.highlighted_segments,
-                final_keys: record.final_keys,
-                completed_request: record.completed_request,
+                aggregate,
+                title,
+                origin,
+                analysis,
+                content_revision,
+                minutes_revision,
+                highlighted_segments,
+                final_keys,
+                completed_request,
             })?;
             record.restore_live_summary(live_summary)?;
             record.mode = if all_day.is_some() {
@@ -123,7 +135,7 @@ impl ProductWorkspace {
             record.project = project;
             record.all_day = all_day;
             record.speech_engine = speech_engine;
-            record.restore_capture_lanes(lanes)?;
+            record.restore_capture_lanes(capture_lanes)?;
             record.restore_retention(retention);
             if records.insert(id, record).is_some() {
                 return Err(ProductError::InvalidPersistedState);

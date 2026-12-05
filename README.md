@@ -109,7 +109,7 @@ swift build --package-path platforms/macos
 ./scripts/check
 ```
 
-iOS（iOS 17+）使用 [XcodeGen 规格](platforms/ios/project.yml) 和 [原生库构建脚本](platforms/ios/build-native.sh)。Android（API 29+）使用 [Gradle 工程](platforms/android/gradle-app/) 和 [JNI 构建脚本](platforms/android/build-native.sh)。CI 的 `test` 覆盖 Rust、macOS、桌面 JNI 和文档契约，按改动运行 `swiftlint`、`ios` 模拟器、`android` 双渠道单测与 Compose Release Lint，以及 `lint-scripts` 的 Ruff 和 ShellCheck。见 [CI 运行环境](docs/agents/ci-runner.md)。
+iOS（iOS 17+）使用 [XcodeGen 规格](platforms/ios/project.yml) 和 [原生库构建脚本](platforms/ios/build-native.sh)。Android（API 29+）使用 [Gradle 工程](platforms/android/gradle-app/) 和 [JNI 构建脚本](platforms/android/build-native.sh)。CI 的 `test` 覆盖 Rust、macOS、桌面 JNI 和文档契约，按改动运行 `swiftlint`、`ios` 模拟器、`android` 双渠道单测与 Compose Release Lint，以及 `lint-scripts` 的 Ruff 和 ShellCheck。
 
 ## 四层架构与文档
 

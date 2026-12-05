@@ -100,6 +100,8 @@ impl SemanticVersion {
     }
 }
 
+// Compile-time parser for Cargo's own CARGO_PKG_VERSION constants; overflow aborts compilation, never runtime.
+#[allow(clippy::panic)]
 const fn parse_const_u32(raw: &str) -> u32 {
     let bytes = raw.as_bytes();
     assert!(!bytes.is_empty(), "CARGO_PKG_VERSION component must not be empty");

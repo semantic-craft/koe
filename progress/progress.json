@@ -345,8 +345,21 @@
         "updated_at": "2026-12-03T10:20:38Z"
       }
     ],
-    "main": "86aaca12387f5c2e35d666b326e91277774910ee",
-    "open_pulls": [],
+    "main": "61ed5f75cd396d25e3f687252692a3e3b8e08664",
+    "open_pulls": [
+      {
+        "head": "68cb1ab40c296b38d3d5f4f01817adb203363c04",
+        "number": 857
+      },
+      {
+        "head": "58812d2beb66184c6e23ba07028ce36341f4bc07",
+        "number": 858
+      },
+      {
+        "head": "84bf0e8adc3c6c27a67f72e95571994e9d89e797",
+        "number": 859
+      }
+    ],
     "pulls": [
       {
         "base": "78cd184a62217f7f70d3b3b043c09ded1f4a2a7a",
@@ -1475,6 +1488,14 @@
         "merged": true,
         "number": 853,
         "state": "closed"
+      },
+      {
+        "base": "7618dd8b10f8267c992d3ad1b509ab6f8b282262",
+        "head": "014580c55c3ca72af4ca0ecacf8d6e7b0d7d8cc3",
+        "merge_commit": "61ed5f75cd396d25e3f687252692a3e3b8e08664",
+        "merged": true,
+        "number": 860,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -1544,7 +1565,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-03T15:10:17.901061Z",
+  "observed_at": "2026-12-04T19:54:50.170399Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -3981,24 +4002,29 @@
           "evidence": [
             {
               "kind": "pull",
-              "note": "squash e788088 已合并主线，同步三端文档真相、新增 CODEOWNERS 与审查标准，并将 check_docs.py 与 6 项单测接入本地门禁及 CI 纯文档分流。",
+              "note": "squash e788088 已合并主线，同步三端文档真相、新增 CODEOWNERS，并将 check_docs.py 与单测接入本地门禁及 CI 纯文档分流。",
               "ref": 832
             },
             {
-              "kind": "file",
-              "note": "四阶段审查流程和六维验收标准。",
-              "ref": "docs/agents/code-review-standards.md"
+              "kind": "pull",
+              "note": "squash 61ed5f7 已合并主线，新增 scripts/test_architecture_contracts.py 与生产 Clippy 门禁，固化 state.rs 穷尽解构与 projection_perf.rs 三哈希聚合断言，删除 21 份零效代理文档/技能并精简根指令（-157.4 KB）。",
+              "ref": 860
             },
             {
               "kind": "file",
-              "note": "Markdown 相对路径与活跃文档的退役符号门禁。",
+              "note": "四层 crate DAG、非 FFI forbid(unsafe_code)、零 curl/pkill、ASCII 防睡眠原因、libopus/macOS 14 与 koe-host-api 先于 Swift 编译契约门禁。",
+              "ref": "scripts/test_architecture_contracts.py"
+            },
+            {
+              "kind": "file",
+              "note": "Markdown 相对路径（含仓内 .agents/**/*.md）与活跃文档符号门禁。",
               "ref": "scripts/check_docs.py"
             }
           ],
           "id": "docs-and-review-standards",
-          "next": "后续文档与契约改动持续通过 scripts/check_docs.py 与代码审查标准门禁校验。",
+          "next": "后续文档、架构分层与契约改动持续通过 scripts/test_architecture_contracts.py、scripts/check_docs.py 与生产 Clippy 门禁校验。",
           "status": "done",
-          "summary": "PR #832（e788088）已合并主线，同步全部核心文档至三端原生架构，新增 docs/agents/code-review-standards.md、.github/CODEOWNERS 以及 scripts/check_docs.py（含 6 项回归单测），并接入 scripts/verify-local.sh 与 CI 的纯文档分流检查。",
+          "summary": "PR #832（e788088）同步三端核心文档并接入 scripts/check_docs.py；PR #860（61ed5f7）基于 3 条件 × 3 副本盲评消融实验（claude-sonnet-5-5-medium 跨家族盲审 + 60 分黑盒探针，0 跨 worktree 泄漏），将四层 crate DAG、Clippy 生产禁 panic/todo/unimplemented/dbg_macro、零 curl/pkill、ASCII 防睡眠原因、state.rs 穷尽解构与 projection_perf.rs 三哈希聚合断言固化为可执行门禁，删除 21 份未通过裁剪规则的文档与技能并精简 4 份入口文档（净减 157.4 KB / -97.1%）。",
           "title": "三端文档同步与代码审查门禁（PR-12）"
         },
         {
@@ -4256,7 +4282,8 @@
       849,
       851,
       852,
-      853
+      853,
+      860
     ]
   },
   "visibility": "PUBLIC"

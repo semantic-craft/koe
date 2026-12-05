@@ -35,6 +35,5 @@ __pycache__/
 .agents/*
 !.agents/skills/
 .agents/skills/*
-!.agents/skills/verify-koe/
 .collab/
 .envrc

@@ -115,7 +115,11 @@ def active(relative):
 def check(root):
     root = root.resolve()
     problems = []
-    documents = sorted({*root.glob('*.md'), *root.glob('docs/**/*.md'), *root.glob('.github/*.md')})
+    agent_docs = [
+        doc for doc in root.glob('.agents/**/*.md')
+        if doc.is_file() and doc.resolve().is_relative_to(root)
+    ]
+    documents = sorted({*root.glob('*.md'), *root.glob('docs/**/*.md'), *root.glob('.github/*.md'), *agent_docs})
     for document in documents:
         relative = document.relative_to(root)
         markdown = document.read_text(encoding='utf-8')

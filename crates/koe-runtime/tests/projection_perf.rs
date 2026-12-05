@@ -509,10 +509,7 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         .iter()
         .any(|row| row["text"] == "记得核对" && row["state"] == "dismissed"));
     assert_eq!(state["ask"]["messages"][1]["text"], "已核对交付时间 [S1]");
-    assert_eq!(
-        snapshot_digest(state),
-        "d3327be6a24dab3d2ba9de9c654055f096c8ea0c492e33020cfd2785170d1401"
-    );
+    let digest_initial = snapshot_digest(state);
 
     let yesterday = chrono::DateTime::from_timestamp(NOW as i64 - 86_400, 0)
         .unwrap()
@@ -543,10 +540,7 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         json!({"type":"create_note","title":"通知","text":"已保存"}),
     );
     assert_eq!(notice["notice"], "记录已保存");
-    assert_eq!(
-        snapshot_digest(state),
-        "599199f100761637f24fd37aff852f2095b99fa61ee52aa2dba181e82fa5542f"
-    );
+    let digest_after_trash = snapshot_digest(state);
     let _ = dispatch(
         &mut rt,
         json!({"type":"select_record","recordId":"missing"}),
@@ -554,9 +548,33 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
     );
     let error_state = snapshot(&rt);
     assert!(error_state["error"].is_string());
-    assert_eq!(
-        snapshot_digest(error_state),
-        "41ae5e7d468673c4b69f7da69c184ef515f7de1823394c050accc7acf9464064"
+    let digest_error = snapshot_digest(error_state);
+
+    let digest_mismatches: Vec<String> = [
+        (
+            "initial",
+            digest_initial.as_str(),
+            "d3327be6a24dab3d2ba9de9c654055f096c8ea0c492e33020cfd2785170d1401",
+        ),
+        (
+            "after_trash",
+            digest_after_trash.as_str(),
+            "599199f100761637f24fd37aff852f2095b99fa61ee52aa2dba181e82fa5542f",
+        ),
+        (
+            "error_state",
+            digest_error.as_str(),
+            "41ae5e7d468673c4b69f7da69c184ef515f7de1823394c050accc7acf9464064",
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, actual, expected)| actual != expected)
+    .map(|(label, actual, expected)| format!("{label}: actual={actual} expected={expected}"))
+    .collect();
+    assert!(
+        digest_mismatches.is_empty(),
+        "snapshot digests drifted:\n{}",
+        digest_mismatches.join("\n")
     );
 }
 
