@@ -132,7 +132,7 @@ public enum HostAdapterEvent: Encodable, Equatable, Sendable {
     case djiUsbDisconnected
     case djiUsbPacket(hex: String)
     case djiOutboundAck(upToSeq: UInt64)
-    case djiVolumesChanged(volumes: [DjiVolumeDescriptor])
+    case djiVolumesChanged(volumes: [DjiVolumeDescriptor], batch: DjiVolumeBatch? = nil)
     case syncAudioInputs(inputs: [HostAudioInputDescriptor])
     case syncAppMetadata(
         version: String,
@@ -160,7 +160,7 @@ public enum HostAdapterEvent: Encodable, Equatable, Sendable {
     case cancelQuit
 
     private enum CodingKeys: String, CodingKey {
-        case productId, hex, upToSeq, volumes
+        case productId, hex, upToSeq, volumes, batch
         case type, inputs, version, build, updateEndpoint
         case platform, hostDisplayName, supportsSystemAudio, supportsSelfUpdate, nativeSpeechLabel
         case recordId, sessionId, epoch, clockNs, lane, sampleRate, sequence
@@ -206,8 +206,9 @@ public enum HostAdapterEvent: Encodable, Equatable, Sendable {
             try c.encode(hex, forKey: .hex)
         case let .djiOutboundAck(upToSeq):
             try c.encode(upToSeq, forKey: .upToSeq)
-        case let .djiVolumesChanged(volumes):
+        case let .djiVolumesChanged(volumes, batch):
             try c.encode(volumes, forKey: .volumes)
+            try c.encodeIfPresent(batch, forKey: .batch)
         case let .syncAudioInputs(inputs):
             try c.encode(inputs, forKey: .inputs)
         case let .syncAppMetadata(

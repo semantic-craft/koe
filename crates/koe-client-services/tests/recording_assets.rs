@@ -292,6 +292,96 @@ fn transcription_stream_matches_legacy_pcm_across_buffer_boundaries() {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn transcription_skips_large_ancillary_chunk_with_bounded_memory() {
+    use koe_client_services::recording_assets::transcription_pcm;
+    use std::{
+        env,
+        io::{Seek, SeekFrom, Write},
+        path::Path,
+        process::Command,
+    };
+
+    const ASSET_ID: &str = "koe-transcription-memory-probe";
+    const JUNK_BYTES: u32 = 256 * 1024 * 1024;
+    const BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+    let pcm = [1, 0, 255, 127];
+    let probe_root = Path::new(".");
+    if audio_path(probe_root, ASSET_ID).unwrap().is_file() {
+        assert_eq!(transcription_pcm(probe_root, ASSET_ID).unwrap(), pcm);
+        #[cfg(target_os = "linux")]
+        {
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let high_water_kib = status
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("VmHWM:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .unwrap();
+            assert!(
+                high_water_kib * 1024 < BUDGET_BYTES,
+                "peak RSS was {high_water_kib} KiB"
+            );
+        }
+        return;
+    }
+
+    let dir = Sandbox::new();
+    let mut wave = OpusWave::wav_header_with_rate(pcm.len() as u32, 16_000);
+    wave[4..8].copy_from_slice(&(36 + 8 + JUNK_BYTES + pcm.len() as u32).to_le_bytes());
+    let mut file = fs::File::create(audio_path(&dir.0, ASSET_ID).unwrap()).unwrap();
+    file.write_all(&wave[..36]).unwrap();
+    file.write_all(b"JUNK").unwrap();
+    file.write_all(&JUNK_BYTES.to_le_bytes()).unwrap();
+    file.seek(SeekFrom::Current(i64::from(JUNK_BYTES))).unwrap();
+    file.write_all(&wave[36..]).unwrap();
+    file.write_all(&pcm).unwrap();
+    drop(file);
+
+    let executable = env::current_exe().unwrap();
+    #[cfg(target_os = "macos")]
+    let mut child = {
+        let mut time = Command::new("/usr/bin/time");
+        time.arg("-l").arg(executable);
+        time
+    };
+    #[cfg(target_os = "linux")]
+    let mut child = Command::new(executable);
+    let run = child
+        .args([
+            "--exact",
+            "transcription_skips_large_ancillary_chunk_with_bounded_memory",
+        ])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "{}\n{stderr}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let peak_bytes = stderr
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_suffix("maximum resident set size")?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap();
+        assert!(peak_bytes < BUDGET_BYTES, "peak RSS was {peak_bytes} bytes");
+    }
+}
+
 #[test]
 fn import_preserves_pcm16_bytes_and_rejects_invalid_extended_formats() {
     use koe_client_services::recording_assets::import_recording;

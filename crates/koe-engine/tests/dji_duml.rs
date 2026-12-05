@@ -373,3 +373,45 @@ fn import_plan_is_sorted_and_hash_idempotent() {
     let all = files.iter().map(|f| f.sha256().to_owned()).collect();
     assert!(plan_volume_import(&files, &all).to_import().is_empty());
 }
+
+#[test]
+fn truncated_status_preserves_the_last_complete_transmitter_snapshot() {
+    let mut session = DjiSession::default();
+    session.set_connected(true);
+    let complete = status(&[(1, false, false)]);
+    session.ingest(&complete);
+    session.set_recording_active(true);
+    assert!(session.is_audio_ready());
+
+    let shortened = &complete.payload()[..complete.payload().len() - 1];
+    let malformed = decode(&frame(0x5b, 3, shortened));
+    let update = session.ingest(&malformed);
+
+    assert!(!update.projection_changed());
+    assert!(session.is_audio_ready());
+    assert_eq!(session.tx_count(), 1);
+    assert!(!session
+        .poll_elapsed_ms(3_000)
+        .contains(&DjiEvent::AllTransmittersUnavailable));
+}
+
+#[test]
+fn generic_timestamp_is_not_evidence_of_a_dji_case() {
+    let generic = vec!["20261203_120000.wav".to_owned()];
+    let other = VolumeCandidate::new("other", "OTHER_RECORDER", true, generic.clone());
+    assert_eq!(classify_volume(&other, &[]), VolumeMatch::Ignored);
+    assert!(parse_dji_filename_timestamp("20261203_120000").is_some());
+
+    let labelled = VolumeCandidate::new("labelled", "DJI MIC MINI 2S", true, generic);
+    assert_eq!(
+        classify_volume(&labelled, &[]),
+        VolumeMatch::HeuristicMatched
+    );
+    let named = VolumeCandidate::new(
+        "named",
+        "USB",
+        true,
+        vec!["a/dji_01_20261203_120000.WAV".into()],
+    );
+    assert_eq!(classify_volume(&named, &[]), VolumeMatch::HeuristicMatched);
+}

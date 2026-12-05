@@ -164,6 +164,8 @@ pub(crate) struct RuntimeStepEntry {
 
 /// Serialized application session. Network I/O runs on an owned background worker.
 pub struct KoeRuntime {
+    // The DJI worker must join before ProductStore releases the workspace lock.
+    dji_case: device::dji_case::DjiCase,
     store: ProductStore,
     root: PathBuf,
     generation: u64,
@@ -219,10 +221,11 @@ impl KoeRuntime {
     ) -> Result<Self, String> {
         let root = path.as_ref().to_path_buf();
         let store = ProductStore::open(&root).map_err(|e| e.to_string())?;
-        let dji = device::dji::DjiRuntime::open(&root)?;
+        let dji_case = device::dji_case::DjiCase::open(&root)?;
         let mut runtime = Self {
-            dji,
+            dji_case,
             store,
+            dji: Default::default(),
             speech: speech::SpeechState::new(&root),
             root,
             generation: 1,
@@ -319,6 +322,14 @@ impl KoeRuntime {
             {
                 RuntimeInput::DispatchJson {
                     command: serde_json::json!({"type": "dji_usb_packet", "hex": ""}),
+                    now,
+                }
+            }
+            RuntimeInput::DispatchJson { command, .. }
+                if command.get("type").and_then(Value::as_str) == Some("dji_volumes_changed") =>
+            {
+                RuntimeInput::DispatchJson {
+                    command: serde_json::json!({"type": "dji_volumes_changed", "volumes": []}),
                     now,
                 }
             }
@@ -787,6 +798,7 @@ impl KoeRuntime {
             }
         }
         changed |= self.poll_dji(elapsed_ms);
+        changed |= self.poll_dji_import();
         self.tick_local_asr(elapsed_ms);
         let mut completed = self.poll_offline_speech()
             | self.reap_stopped_downloaded_worker()

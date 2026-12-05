@@ -206,7 +206,7 @@ impl KoeRuntime {
                     changed |= self.auto_transcribe.insert(id.clone());
                 }
             } else if s.saved && s.phase == (SpeechPhase::Completed { succeeded: true })
-                && !self.dji.is_local_import(id)
+                && !self.dji_case.is_local_import(id)
             {
                 self.auto_summarize.insert(id.clone());
             }

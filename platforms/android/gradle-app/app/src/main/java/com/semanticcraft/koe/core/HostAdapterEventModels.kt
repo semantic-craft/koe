@@ -53,7 +53,10 @@ sealed interface HostAdapterEvent {
     data class DjiOutboundAck(val upToSeq: Long) : HostAdapterEvent
 
     @Serializable @SerialName("dji_volumes_changed")
-    data class DjiVolumesChanged(val volumes: List<DjiVolumeDescriptor>) : HostAdapterEvent
+    data class DjiVolumesChanged(
+        val volumes: List<DjiVolumeDescriptor>,
+        val batch: DjiVolumeBatch? = null,
+    ) : HostAdapterEvent
 
     @Serializable @SerialName("sync_audio_inputs")
     data class SyncAudioInputs(val inputs: List<HostAudioInputDescriptor>) : HostAdapterEvent

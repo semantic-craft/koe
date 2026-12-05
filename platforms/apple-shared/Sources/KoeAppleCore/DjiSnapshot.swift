@@ -19,6 +19,11 @@ public struct DjiVolumeDescriptor: Encodable, Equatable, Sendable {
     }
 }
 
+public struct DjiVolumeBatch: Encodable, Equatable, Sendable {
+    let index: Int
+    let last: Bool
+}
+
 public struct DjiTransmitterSnapshot: Codable, Equatable, Sendable {
     public let slot: Int
     public let connected: Bool
@@ -41,6 +46,7 @@ public struct DjiVolumeSnapshot: Codable, Equatable, Sendable {
     public let importedCount: Int
     public let pendingCount: Int
     public let lastFailedCount: Int
+    public let importing: Bool
 
     // Without a stable volume identity the host can support only a manual import.
     public var canRemember: Bool { !volumeId.hasPrefix("transient:") }

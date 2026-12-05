@@ -55,7 +55,10 @@ pub fn classify_volume(
     {
         return VolumeMatch::RememberedUuid;
     }
-    if candidate.label.to_ascii_uppercase().contains("DJI")
+    if candidate
+        .label
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("DJI"))
         || candidate.relative_wav_paths.iter().any(|path| {
             let path = Path::new(path);
             path.extension()
@@ -64,8 +67,11 @@ pub fn classify_volume(
                 && path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .and_then(parse_dji_filename_timestamp)
-                    .is_some()
+                    .is_some_and(|stem| {
+                        stem.split_once('_')
+                            .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("DJI"))
+                            && parse_dji_filename_timestamp(stem).is_some()
+                    })
         })
     {
         VolumeMatch::HeuristicMatched

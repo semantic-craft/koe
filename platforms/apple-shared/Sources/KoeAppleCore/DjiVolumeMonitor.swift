@@ -1,7 +1,7 @@
 import Foundation
 
 public enum DjiVolumeScanner {
-    public static func scanRelativeWavPaths(mountURL: URL, maxDepth: Int = 3, maxFiles: Int = 512) -> [String] {
+    public static func scanRelativeWavPaths(mountURL: URL, maxDepth: Int = 3, maxFiles: Int = .max) -> [String] {
         guard mountURL.isFileURL, maxDepth > 0, maxFiles > 0 else { return [] }
         let keys: Set<URLResourceKey> = [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey]
         guard let values = try? mountURL.resourceValues(forKeys: keys),

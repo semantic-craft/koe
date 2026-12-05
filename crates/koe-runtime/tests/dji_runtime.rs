@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
-use koe_engine::dji::duml::{crc8_duml, crc16_duml};
+use koe_engine::dji::duml::{crc16_duml, crc8_duml};
 use koe_runtime::KoeRuntime;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
@@ -160,6 +160,85 @@ fn wav(format: u16, bits: u16, sample: &[u8]) -> Vec<u8> {
     b.extend(sample);
     b
 }
+fn wait_for_import(rt: &mut KoeRuntime) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        rt.poll_timers(0, NOW);
+        let snapshot = rt.snapshot(NOW);
+        if snapshot["dji"]["volumes"][0]["importing"] != true {
+            return snapshot;
+        }
+        assert!(std::time::Instant::now() < deadline, "{snapshot}");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn remembered_case_dispatch_defers_io_and_skips_unchanged_wav() {
+    use std::fs::{File, FileTimes, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = Temp::new();
+    let case = Temp::new();
+    let name = "DJI_01_20261120_103000.wav";
+    let source = case.0.join(name);
+    let original = wav(3, 32, &0.5f32.to_le_bytes());
+    fs::write(&source, &original).unwrap();
+    let volumes = json!({"type":"dji_volumes_changed","volumes":[{"volumeId":"case","label":"DJI","mountPath":case.0,"isRemovable":true,"relativeWavPaths":[name]}]});
+    let mut rt = KoeRuntime::open(&tmp.0).unwrap();
+    send(&mut rt, volumes.clone());
+    send(
+        &mut rt,
+        json!({"type":"remember_dji_volume","volumeId":"case"}),
+    );
+    send(&mut rt, json!({"type":"dji_volumes_changed","volumes":[]}));
+    let accepted = send(&mut rt, volumes);
+    assert_eq!(
+        accepted["records"],
+        json!([]),
+        "mount dispatch did the import"
+    );
+    assert_eq!(accepted["dji"]["volumes"][0]["importing"], true);
+    let complete = wait_for_import(&mut rt);
+    assert_eq!(complete["dji"]["volumes"][0]["lastImportedCount"], 1);
+    assert_ne!(complete["generation"], accepted["generation"]);
+    let id = complete["records"][0]["id"].as_str().unwrap();
+    let owned = tmp.0.join("audio").join(format!("{id}.wav"));
+    let saved = fs::read(&owned).unwrap();
+    fs::set_permissions(&owned, Permissions::from_mode(0o200)).unwrap();
+    assert!(File::open(&owned).is_err());
+    send(
+        &mut rt,
+        json!({"type":"import_dji_volume","volumeId":"case"}),
+    );
+    let repeated = wait_for_import(&mut rt);
+    assert_eq!(repeated["dji"]["volumes"][0]["lastSkippedCount"], 1);
+    assert_eq!(repeated["dji"]["volumes"][0]["lastFailedCount"], 0);
+    fs::set_permissions(&owned, Permissions::from_mode(0o600)).unwrap();
+
+    let mtime = fs::metadata(&source).unwrap().modified().unwrap();
+    let changed = wav(3, 32, &0.25f32.to_le_bytes());
+    fs::write(&source, &changed).unwrap();
+    File::options()
+        .write(true)
+        .open(&source)
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(mtime))
+        .unwrap();
+    send(
+        &mut rt,
+        json!({"type":"import_dji_volume","volumeId":"case"}),
+    );
+    let changed_snapshot = wait_for_import(&mut rt);
+    assert_eq!(
+        changed_snapshot["dji"]["volumes"][0]["lastImportedCount"],
+        1
+    );
+    assert_eq!(changed_snapshot["records"].as_array().unwrap().len(), 2);
+    assert_eq!(fs::read(&owned).unwrap(), saved);
+    assert_eq!(fs::read(&source).unwrap(), changed);
+}
+
 #[test]
 fn append_only_import_and_persistence() {
     let tmp = Temp::new();
@@ -177,10 +256,11 @@ fn append_only_import_and_persistence() {
     let volumes = json!({"type":"dji_volumes_changed","volumes":[{"volumeId":"case","label":"DJI","mountPath":volume,"isRemovable":true,"relativeWavPaths":[b,"../escape.wav",a]}]});
     let mut rt = KoeRuntime::open(&tmp.0).unwrap();
     send(&mut rt, volumes.clone());
-    let s = send(
+    send(
         &mut rt,
         json!({"type":"import_dji_volume","volumeId":"case"}),
     );
+    let s = wait_for_import(&mut rt);
     assert_eq!(s["dji"]["volumes"][0]["lastImportedCount"], 2);
     assert_eq!(s["dji"]["volumes"][0]["lastFailedCount"], 1);
     assert_eq!(s["records"].as_array().unwrap().len(), 2);
@@ -188,10 +268,11 @@ fn append_only_import_and_persistence() {
         s["records"][0]["createdAtEpochSec"].as_u64().unwrap()
             > s["records"][1]["createdAtEpochSec"].as_u64().unwrap()
     );
-    let s = send(
+    send(
         &mut rt,
         json!({"type":"import_dji_volume","volumeId":"case"}),
     );
+    let s = wait_for_import(&mut rt);
     assert_eq!(s["dji"]["volumes"][0]["lastImportedCount"], 0);
     assert_eq!(s["dji"]["volumes"][0]["lastSkippedCount"], 2);
     assert_eq!(
@@ -217,13 +298,47 @@ fn append_only_import_and_persistence() {
     send(&mut rt, json!({"type":"dji_volumes_changed","volumes":[]}));
     let c = "DJI_01_20261120_103002.wav";
     fs::write(volume.join(c), wav(1, 24, &[0, 0, 5, 0, 0, 6])).unwrap();
-    let s = send(
+    send(
         &mut rt,
         json!({"type":"dji_volumes_changed","volumes":[{"volumeId":"case","label":"unlabeled","mountPath":volume,"isRemovable":true,"relativeWavPaths":[a,b,c]}]}),
     );
+    let s = wait_for_import(&mut rt);
     assert_eq!(s["dji"]["volumes"][0]["lastImportedCount"], 1);
     assert_eq!(s["dji"]["volumes"][0]["lastSkippedCount"], 2);
     assert_eq!(s["records"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn volume_scan_rejects_missing_pages_and_redacts_recording_paths() {
+    let tmp = Temp::new();
+    let mut rt = KoeRuntime::open(&tmp.0).unwrap();
+    let page = |index: usize, last: bool, path: &str| {
+        json!({
+            "type": "dji_volumes_changed",
+            "batch": {"index": index, "last": last},
+            "volumes": [{
+                "volumeId": "case", "label": "DJI", "mountPath": "/Volumes/PrivateCaseName",
+                "isRemovable": true, "relativeWavPaths": [path]
+            }]
+        })
+    };
+
+    let s = send(&mut rt, page(0, false, "PrivateFirst.wav"));
+    assert_eq!(s["dji"]["volumes"], json!([]));
+    let s = send(&mut rt, page(2, true, "PrivateLast.wav"));
+    assert!(!s["error"].is_null());
+    assert_eq!(s["dji"]["volumes"], json!([]));
+
+    send(&mut rt, page(0, false, "PrivateFirst.wav"));
+    let s = send(&mut rt, page(1, true, "PrivateLast.wav"));
+    assert_eq!(s["dji"]["volumes"][0]["wavCount"], 2);
+    let diagnostics = rt.export_diagnostics_json(NOW);
+    for sensitive in ["PrivateCaseName", "PrivateFirst", "PrivateLast"] {
+        assert!(
+            !diagnostics.contains(sensitive),
+            "export exposed {sensitive}"
+        );
+    }
 }
 
 #[test]
@@ -299,12 +414,13 @@ fn automatic_local_transcription_recovers_without_switching_to_cloud() {
         &mut rt,
         json!({"type":"dji_volumes_changed","volumes":[{"volumeId":"case","label":"DJI","mountPath":volume.0,"isRemovable":true,"relativeWavPaths":[name]}]}),
     );
-    let s = send(
+    send(
         &mut rt,
         json!({"type":"import_dji_volume","volumeId":"case"}),
     );
+    let s = wait_for_import(&mut rt);
     let id = s["records"][0]["id"].as_str().unwrap().to_owned();
-    // Crash/reopen before the first poll must not lose the local-only import.
+    // Reopen before the speech adapter becomes ready.
     drop(rt);
     let mut rt = KoeRuntime::open(&tmp.0).unwrap();
     send(
@@ -328,14 +444,13 @@ fn automatic_local_transcription_recovers_without_switching_to_cloud() {
         &mut rt,
         json!({"type":"local_asr_finished","operationId":operation}),
     );
-    assert!(
-        !rt.workspace()
-            .record(&id)
-            .unwrap()
-            .aggregate
-            .spine
-            .is_empty()
-    );
+    assert!(!rt
+        .workspace()
+        .record(&id)
+        .unwrap()
+        .aggregate
+        .spine
+        .is_empty());
 
     // A different pending DJI recording must not become a cloud job when the
     // user changes their default engine before the local queue is admitted.
@@ -347,8 +462,7 @@ fn automatic_local_transcription_recovers_without_switching_to_cloud() {
     );
     let s = send(&mut rt, json!({"type":"configure_speech","engine":"cloud"}));
     assert!(s["error"].is_null());
-    rt.poll_timers(0, NOW);
-    let s = rt.snapshot(NOW);
+    let s = wait_for_import(&mut rt);
     assert!(s["error"].is_null(), "{:?}", s["error"]);
     assert_eq!(s["records"].as_array().unwrap().len(), 2);
     assert!(!rt.workspace().records().values().any(|record| matches!(

@@ -850,7 +850,7 @@ impl KoeRuntime {
             detail,
             ask: self.ask_dto(),
             device: self.device_dto(live_record_id, live_duration_ms),
-            dji: self.dji.snapshot(),
+            dji: self.dji.snapshot(self.dji_case.snapshot()),
             live_caption: self.live_caption_json(),
             app_update: self.app_update_json(),
             provider: self.provider_dto(),

@@ -35,7 +35,7 @@ struct DjiHostIntegrationTests {
         #expect(DjiVolumeScanner.scanRelativeWavPaths(mountURL: volume.appendingPathComponent("linked")).isEmpty)
     }
 
-    @Test @MainActor func rustRoundTrip() throws {
+    @Test @MainActor func rustRoundTrip() async throws {
         let root = URL(fileURLWithPath: "/tmp/koe-dji-\(UUID().uuidString.prefix(8))")
         let volume = root.appendingPathComponent("case")
         try FileManager.default.createDirectory(at: volume, withIntermediateDirectories: true)
@@ -61,9 +61,7 @@ struct DjiHostIntegrationTests {
         #expect(store.djiSlice.audioReady)
         #expect(store.djiSlice.transmitters.contains { $0.connected })
         let name = "DJI_01_20261120_103000.wav"
-        let wav = Data([82, 73, 70, 70, 40, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32,
-                        16, 0, 0, 0, 1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0,
-                        100, 97, 116, 97, 4, 0, 0, 0, 1, 0, 2, 0])
+        let wav = pcmFixture()
         let file = volume.appendingPathComponent(name)
         try wav.write(to: file)
         store.setDjiAutoImport(false)
@@ -72,9 +70,12 @@ struct DjiHostIntegrationTests {
         #expect(store.djiSlice.volumes.first?.wavCount == 1)
         #expect(store.djiSlice.volumes.first?.canRemember == true)
         store.importDjiVolume(volumeID: "case")
+        #expect(store.records.isEmpty)
+        try await waitForImport(store)
         #expect(store.djiSlice.volumes.first?.lastImportedCount == 1)
         #expect(store.records.count == 1)
         store.importDjiVolume(volumeID: "case")
+        try await waitForImport(store)
         #expect(store.djiSlice.volumes.first?.lastSkippedCount == 1)
         #expect(store.records.count == 1)
         #expect(try Data(contentsOf: file) == wav)
@@ -86,4 +87,46 @@ struct DjiHostIntegrationTests {
         store.djiUsbDisconnected()
         #expect(!store.djiSlice.connected)
     }
+    @Test @MainActor func discoversAndImportsRecordingsPastFirstVolumeBatch() async throws {
+        let root = URL(fileURLWithPath: "/tmp/koe-dji-pages-\(UUID().uuidString.prefix(8))")
+        let volume = root.appendingPathComponent("case")
+        try FileManager.default.createDirectory(at: volume, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = pcmFixture()
+        for index in 0..<512 {
+            try old.write(to: volume.appendingPathComponent(String(format: "%04d.wav", index)))
+        }
+        var newest = old
+        newest[newest.count - 2] = 4
+        let newestName = "DJI_01_20261203_120000.wav"
+        try newest.write(to: volume.appendingPathComponent(newestName))
+
+        let paths = DjiVolumeScanner.scanRelativeWavPaths(mountURL: volume)
+        let store = HostSessionStore(workspacePath: root.appendingPathComponent("workspace").path)
+        defer { store.shutdown() }
+        store.djiVolumesChanged([HostDjiVolumeDescriptor(volumeId: "case", label: "USB", mountPath: volume.path,
+                                                        isRemovable: true, relativeWavPaths: paths)])
+        #expect(store.djiSlice.volumes.first?.wavCount == 513)
+        store.importDjiVolume(volumeID: "case")
+        try await waitForImport(store)
+        #expect(store.djiSlice.volumes.first?.lastFailedCount == 0)
+        #expect(store.records.count == 2)
+        #expect(store.records.contains { $0.title == "DJI_01_20261203_120000" })
+    }
+
+    private func pcmFixture() -> Data {
+        return Data([82, 73, 70, 70, 40, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32,
+                        16, 0, 0, 0, 1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0,
+                        100, 97, 116, 97, 4, 0, 0, 0, 1, 0, 2, 0])
+    }
+
+    @MainActor private func waitForImport(_ store: HostSessionStore) async throws {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while store.djiSlice.volumes.first?.importing == true, ContinuousClock.now < deadline {
+            store.pollTimers(elapsedMs: 0)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(store.djiSlice.volumes.first?.importing == false)
+    }
+
 }

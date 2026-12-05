@@ -277,5 +277,25 @@ extension HostSessionStore {
     public func djiUsbDisconnected() { send(.djiUsbDisconnected) }
     public func djiUsbPacket(hex: String) { send(.djiUsbPacket(hex: hex)) }
     public func djiOutboundAck(upToSeq: UInt64) { send(.djiOutboundAck(upToSeq: upToSeq)) }
-    public func djiVolumesChanged(_ volumes: [HostDjiVolumeDescriptor]) { send(.djiVolumesChanged(volumes: volumes)) }
+    public func djiVolumesChanged(_ volumes: [HostDjiVolumeDescriptor]) {
+        guard !volumes.isEmpty else {
+            send(.djiVolumesChanged(volumes: []))
+            return
+        }
+        let pageSize = 256
+        var pageIndex = 0
+        for (volumeIndex, volume) in volumes.enumerated() {
+            let paths = volume.relativeWavPaths
+            for start in stride(from: 0, to: max(1, paths.count), by: pageSize) {
+                let end = min(start + pageSize, paths.count)
+                let page = HostDjiVolumeDescriptor(
+                    volumeId: volume.volumeId, label: volume.label, mountPath: volume.mountPath,
+                    isRemovable: volume.isRemovable, relativeWavPaths: Array(paths[start..<end])
+                )
+                let last = volumeIndex == volumes.count - 1 && end == paths.count
+                send(.djiVolumesChanged(volumes: [page], batch: DjiVolumeBatch(index: pageIndex, last: last)))
+                pageIndex += 1
+            }
+        }
+    }
 }

@@ -206,10 +206,10 @@ private struct DjiDeviceDetails: View {
                 Text("\(volume.lastFailedCount) 段未能导入，请重试")
                     .foregroundStyle(AppColors.danger)
             }
-            KoeActionButton("导入新录音", systemImage: "square.and.arrow.down", isPrimary: true) {
+            KoeActionButton(volume.importing ? "正在导入…" : "导入新录音", systemImage: "square.and.arrow.down", isPrimary: true) {
                 store.importDjiVolume(volumeID: volume.volumeId)
             }
-            .disabled(volume.wavCount == 0)
+            .disabled(volume.importing || volume.wavCount == 0)
         }
         .font(.system(size: AppFontSizes.xs))
         .frame(maxWidth: .infinity, alignment: .leading)

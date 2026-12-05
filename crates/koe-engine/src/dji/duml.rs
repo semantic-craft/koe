@@ -655,9 +655,13 @@ impl DjiSession {
     }
 
     fn ingest_status(&mut self, payload: &[u8], update: &mut DjiUpdate) {
+        let (slots, trailing) = payload[41..].as_chunks::<32>();
+        if !trailing.is_empty() || slots.len() > self.tx.len() {
+            return;
+        }
         let rx = Some(DjiRxStatus::parse(payload));
         let mut tx = [None; 4];
-        for block in payload[41..].as_chunks::<32>().0 {
+        for block in slots {
             if block[0] == 2 {
                 if let Some(index) = slot_index(block[1]) {
                     tx[index] = Some(DjiTxStatus::parse(block));

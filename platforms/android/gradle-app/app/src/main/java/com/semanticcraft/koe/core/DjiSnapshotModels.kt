@@ -12,6 +12,9 @@ data class DjiVolumeDescriptor(
 )
 
 @Serializable
+data class DjiVolumeBatch(val index: Int, val last: Boolean)
+
+@Serializable
 data class DjiTransmitterSnapshot(
     val slot: Int,
     val connected: Boolean,
@@ -35,6 +38,7 @@ data class DjiVolumeSnapshot(
     val importedCount: Int,
     val pendingCount: Int,
     val lastFailedCount: Int,
+    val importing: Boolean = false,
 )
 
 @Serializable
