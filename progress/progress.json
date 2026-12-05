@@ -345,21 +345,8 @@
         "updated_at": "2026-12-03T10:20:38Z"
       }
     ],
-    "main": "61ed5f75cd396d25e3f687252692a3e3b8e08664",
-    "open_pulls": [
-      {
-        "head": "68cb1ab40c296b38d3d5f4f01817adb203363c04",
-        "number": 857
-      },
-      {
-        "head": "58812d2beb66184c6e23ba07028ce36341f4bc07",
-        "number": 858
-      },
-      {
-        "head": "84bf0e8adc3c6c27a67f72e95571994e9d89e797",
-        "number": 859
-      }
-    ],
+    "main": "d8058bd763fd3ade789b4e31f9ea76a641c1cff0",
+    "open_pulls": [],
     "pulls": [
       {
         "base": "78cd184a62217f7f70d3b3b043c09ded1f4a2a7a",
@@ -1490,6 +1477,14 @@
         "state": "closed"
       },
       {
+        "base": "0236ebd1b3a98a7327242ebcb8d97a6a8efc560b",
+        "head": "c9b2e4e0c66bacdc66ab59e955b5d8cf73fd88ba",
+        "merge_commit": "d8058bd763fd3ade789b4e31f9ea76a641c1cff0",
+        "merged": true,
+        "number": 859,
+        "state": "closed"
+      },
+      {
         "base": "7618dd8b10f8267c992d3ad1b509ab6f8b282262",
         "head": "014580c55c3ca72af4ca0ecacf8d6e7b0d7d8cc3",
         "merge_commit": "61ed5f75cd396d25e3f687252692a3e3b8e08664",
@@ -1565,7 +1560,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-04T19:54:50.170399Z",
+  "observed_at": "2026-12-05T01:48:26.961610Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -2503,6 +2498,25 @@
           "status": "done",
           "summary": "Wave 1 至 Wave 3 共六项纯 Rust 后端优化经独立只读红队审查、宿主全量 check 与托管 CI 后全部 squash 合入 main：PR #841（300f999）落地按记录 JSON 片段缓存与 0600 自愈增量 BM25 索引 search-index.cache，保持 product-workspace.json 字节等价；PR #842（fabfb0b）落地纯 Rust 零 unsafe 自适应 AllDayVadSegmenter（120 秒软窗 + 2 秒静音谷 + 300 秒硬上限）及形式状态模型；PR #843（892c91b）拆分纪要系统提示词与转写正文消除双倍传参、修复 <think>/中文占比校验误拒并升级问答至增量 BM25 + ±1 邻段与单记录隔离；PR #844（fe4392e）修复僵尸 SpeechSession 阻塞退出/编辑、CloudLive 停录尾句丢失与长音频 256 MiB 上限及 4 窗口有界背压；PR #845（f754842）实现 D3200 零拷贝移交与 StreamingWavWriter 流式写盘（30 分钟峰值 RSS 377.05 MiB -> 40.17 MiB，-89.35%）及 RIFF 块头流式 CaptureAsset::recover（1 小时 336.73 MiB -> 7.13 MiB，-97.88%），并收紧 1A/07 短错帧与保管重试边界；PR #847（6c3e86d）改为借用 DTO 直接序列化、单遍投影聚合与零墙钟确定性 BLE 进度节流（200 记录大工作区 release snapshot_json 中位数 10.094 ms -> 1.241 ms 提速 8.13x，3,000 离线切片代次 2,998 -> 102，1,100 次宿主轮询零淘汰）。实机 D3200、真实云端账号与移动端内存/帧率验收仍分别归入既有真机工单独立核验。",
           "title": "纯 Rust 内核三波深度优化（存储检索、自适应 VAD、语音纪要、流式 WAV 与快照投影）"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "pull",
+              "note": "接收器联动、充电仓导入及回归修复已合并。",
+              "ref": 859
+            },
+            {
+              "kind": "file",
+              "note": "接收器控制接口与充电仓只读导入约定。",
+              "ref": "docs/adr/0005-dji-mic-mini-2s-integration.md"
+            }
+          ],
+          "id": "dji-mic-mini-2s-case-integration",
+          "next": "用签名版 Koe.app 完成实体接收器、发射器和充电仓验收。",
+          "status": "done",
+          "summary": "PR #859 已 squash 合入 main（d8058bd），6 项 CI 通过。Koe 通过 RX IF4 Bulk 观察 TX 状态，并以有界后台任务只读导入充电仓 WAV，支持续扫、去重和拔仓取消。",
+          "title": "DJI Mic Mini 2S 接收器联动与充电仓导入"
         }
       ],
       "title": "当前产品实现"
@@ -3417,6 +3431,20 @@
           "status": "unverified",
           "summary": "PR #851 与 PR #852 的全部协议、持久化、崩溃恢复与原生宿主渲染行为已通过离线回归测试、50 项形式状态模型及 NSHostingView 离屏渲染验证，但物理硬件与真机触控尚未实测（保持 unverified）。",
           "title": "D3200 半途补齐/超长拉取、macOS 仅系统音断电恢复与千段长会真机验收（#850）"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "pull",
+              "note": "合并验收记录列明待测实体硬件。",
+              "ref": 859
+            }
+          ],
+          "id": "dji-mic-mini-2s-hardware-acceptance",
+          "next": "插 RX 核对胶囊和 Responsay 并用，拿放 TX 检查录音与 3 秒停录防抖，插充电仓并拖动窗口核对响应、去重和卡上文件保留。",
+          "status": "unverified",
+          "summary": "自动化回归已通过。签名版 Koe.app 连接实体 RX、TX 与充电仓的行为待独立实测。",
+          "title": "DJI Mic Mini 2S 签名版真机验收"
         }
       ],
       "title": "验收与交付"
@@ -4283,6 +4311,7 @@
       851,
       852,
       853,
+      859,
       860
     ]
   },
