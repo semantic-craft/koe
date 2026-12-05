@@ -205,7 +205,9 @@ impl KoeRuntime {
                 if recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.exists()) {
                     changed |= self.auto_transcribe.insert(id.clone());
                 }
-            } else if s.saved && s.phase == (SpeechPhase::Completed { succeeded: true }) {
+            } else if s.saved && s.phase == (SpeechPhase::Completed { succeeded: true })
+                && !self.dji_case.is_local_import(id)
+            {
                 self.auto_summarize.insert(id.clone());
             }
         }

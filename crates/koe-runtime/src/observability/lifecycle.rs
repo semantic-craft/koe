@@ -27,6 +27,7 @@ impl KoeRuntime {
         }
         self.quit = QuitState::Draining;
         self.cancel_app_update_check();
+        self.dji_case.cancel_queued_imports();
         let _ = self.stop_microphone(false);
         let session = &self.device.session;
         if self.device.awaiting_stop
@@ -48,6 +49,7 @@ impl KoeRuntime {
             || !self.device.captures.is_empty()
             || !self.captures.sessions.is_empty()
             || self.has_pending_bean_salvage()
+            || self.dji_case.importing()
             || !self.pending.is_empty()
             || !self.completed.is_empty()
             || (self.is_quitting() && session.transfer.phase == TransferPhaseTag::Failed);
@@ -147,6 +149,9 @@ impl KoeRuntime {
         }
         if !self.completed.is_empty() {
             blockers.push("completed_queue_nonempty");
+        }
+        if self.dji_case.importing() {
+            blockers.push("dji_import");
         }
         blockers
     }

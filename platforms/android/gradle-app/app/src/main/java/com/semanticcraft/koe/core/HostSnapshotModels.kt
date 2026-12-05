@@ -346,6 +346,7 @@ data class HostSnapshot(
     val reviewCounts: ReviewCountsSnapshot? = null,
     val ask: AskSnapshot = AskSnapshot(),
     val device: DeviceSnapshot = DeviceSnapshot.empty,
+    val dji: DjiSnapshot = DjiSnapshot(),
     val provider: ProviderSnapshot = ProviderSnapshot.empty,
     val speech: SpeechSnapshot = SpeechSnapshot.empty,
     val appUpdate: AppUpdateSnapshot = AppUpdateSnapshot.empty,

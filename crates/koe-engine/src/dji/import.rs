@@ -1,0 +1,265 @@
+//! Pure charging-case volume classification and append-only import planning.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+/// Host-supplied removable volume metadata and relative WAV paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeCandidate {
+    volume_id: String,
+    label: String,
+    is_removable: bool,
+    relative_wav_paths: Vec<String>,
+}
+
+impl VolumeCandidate {
+    /// Constructs a candidate from host-observed metadata, without accessing disk.
+    pub fn new(
+        volume_id: impl Into<String>,
+        label: impl Into<String>,
+        is_removable: bool,
+        relative_wav_paths: Vec<String>,
+    ) -> Self {
+        Self {
+            volume_id: volume_id.into(),
+            label: label.into(),
+            is_removable,
+            relative_wav_paths,
+        }
+    }
+}
+
+/// Result of checking the volume's removable status, identity and weak features.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolumeMatch {
+    /// Removable volume with a previously remembered UUID.
+    RememberedUuid,
+    /// Removable volume with a DJI label or recording name.
+    HeuristicMatched,
+    /// Not a candidate for charging-case import.
+    Ignored,
+}
+
+/// Classifies a removable volume, preferring an explicitly remembered UUID.
+pub fn classify_volume(
+    candidate: &VolumeCandidate,
+    remembered_volume_ids: &[String],
+) -> VolumeMatch {
+    if !candidate.is_removable {
+        return VolumeMatch::Ignored;
+    }
+    if !candidate.volume_id.is_empty()
+        && remembered_volume_ids
+            .iter()
+            .any(|id| id == &candidate.volume_id)
+    {
+        return VolumeMatch::RememberedUuid;
+    }
+    if candidate
+        .label
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("DJI"))
+        || candidate.relative_wav_paths.iter().any(|path| {
+            let path = Path::new(path);
+            path.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|stem| {
+                        stem.split_once('_')
+                            .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("DJI"))
+                            && parse_dji_filename_timestamp(stem).is_some()
+                    })
+        })
+    {
+        VolumeMatch::HeuristicMatched
+    } else {
+        VolumeMatch::Ignored
+    }
+}
+
+/// Validated, timezone-free recording timestamp from a DJI filename.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DjiLocalTimestamp {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+}
+
+impl DjiLocalTimestamp {
+    /// Validates calendar and time values in the supported recording date range.
+    pub fn new(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Option<Self> {
+        ((2020..=2099).contains(&year) && super::valid_date(year, month, day, hour, minute, second))
+            .then_some(Self {
+                year,
+                month,
+                day,
+                hour,
+                minute,
+                second,
+            })
+    }
+    /// Calendar components, in descending significance; no timezone is assumed.
+    pub fn components(&self) -> (u16, u8, u8, u8, u8, u8) {
+        (
+            self.year,
+            self.month,
+            self.day,
+            self.hour,
+            self.minute,
+            self.second,
+        )
+    }
+}
+
+fn digits(s: &str, width: usize) -> bool {
+    s.len() == width && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn compact(date: &str, time: &str) -> Option<DjiLocalTimestamp> {
+    if !digits(date, 8) || !digits(time, 6) {
+        return None;
+    }
+    DjiLocalTimestamp::new(
+        date[..4].parse().ok()?,
+        date[4..6].parse().ok()?,
+        date[6..].parse().ok()?,
+        time[..2].parse().ok()?,
+        time[2..4].parse().ok()?,
+        time[4..].parse().ok()?,
+    )
+}
+
+fn separated(date: &str, time: &str) -> Option<DjiLocalTimestamp> {
+    let (y, md) = date.split_once('-')?;
+    let (m, d) = md.split_once('-')?;
+    let (h, ms) = time.split_once('-')?;
+    let (min, s) = ms.split_once('-')?;
+    if !digits(y, 4) || [m, d, h, min, s].iter().any(|part| !digits(part, 2)) {
+        return None;
+    }
+    DjiLocalTimestamp::new(
+        y.parse().ok()?,
+        m.parse().ok()?,
+        d.parse().ok()?,
+        h.parse().ok()?,
+        min.parse().ok()?,
+        s.parse().ok()?,
+    )
+}
+
+/// Parses recognized DJI filename stems, preferring explicit recording timestamps.
+/// Unrecognized names or invalid dates return none for the host's file-time fallback.
+pub fn parse_dji_filename_timestamp(stem: &str) -> Option<DjiLocalTimestamp> {
+    let parts: Vec<_> = stem.split('_').collect();
+    match parts.as_slice() {
+        [prefix, channel, date, time]
+            if prefix.eq_ignore_ascii_case("DJI") && digits(channel, 2) =>
+        {
+            compact(date, time)
+        }
+        [prefix, stamp, serial]
+            if prefix.eq_ignore_ascii_case("DJI") && digits(stamp, 14) && digits(serial, 4) =>
+        {
+            compact(&stamp[..8], &stamp[8..])
+        }
+        [prefix, date, time] if prefix.eq_ignore_ascii_case("DJI") => compact(date, time),
+        [date, time] => compact(date, time).or_else(|| separated(date, time)),
+        [stamp] if digits(stamp, 14) => compact(&stamp[..8], &stamp[8..]),
+        _ => None,
+    }
+}
+
+/// A host-provided recording path, content hash and optional local timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DjiVolumeFile {
+    relative_path: String,
+    sha256: String,
+    timestamp: Option<DjiLocalTimestamp>,
+}
+
+impl DjiVolumeFile {
+    /// Creates a read-only import candidate; hashing and I/O belong to the host.
+    pub fn new(
+        relative_path: impl Into<String>,
+        sha256: impl Into<String>,
+        timestamp: Option<DjiLocalTimestamp>,
+    ) -> Self {
+        Self {
+            relative_path: relative_path.into(),
+            sha256: sha256.into().to_ascii_lowercase(),
+            timestamp,
+        }
+    }
+    /// Relative path on the source volume.
+    pub fn relative_path(&self) -> &str {
+        &self.relative_path
+    }
+    /// Canonical lowercase content SHA-256.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+    /// Parsed recording timestamp, if available.
+    pub fn timestamp(&self) -> Option<DjiLocalTimestamp> {
+        self.timestamp
+    }
+}
+
+/// An append-only import plan. There is no delete, overwrite or format action.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VolumeImportPlan {
+    to_import: Vec<DjiVolumeFile>,
+    already_imported_count: usize,
+}
+
+impl VolumeImportPlan {
+    /// New unique files to import, ordered by timestamp then path, undated last.
+    pub fn to_import(&self) -> &[DjiVolumeFile] {
+        &self.to_import
+    }
+    /// Count of files skipped due to known or duplicated content hashes.
+    pub fn already_imported_count(&self) -> usize {
+        self.already_imported_count
+    }
+}
+
+/// Plans incremental imports by content identity without modifying the volume.
+/// For duplicate content, the earliest timestamp (then lexical path) wins.
+pub fn plan_volume_import(
+    files: &[DjiVolumeFile],
+    known_sha256s: &BTreeSet<String>,
+) -> VolumeImportPlan {
+    let mut sorted: Vec<_> = files.iter().collect();
+    sorted.sort_by(|a, b| {
+        (
+            a.timestamp.is_none(),
+            a.timestamp,
+            &a.relative_path,
+            &a.sha256,
+        )
+            .cmp(&(
+                b.timestamp.is_none(),
+                b.timestamp,
+                &b.relative_path,
+                &b.sha256,
+            ))
+    });
+    let mut seen: BTreeSet<_> = known_sha256s
+        .iter()
+        .map(|hash| hash.to_ascii_lowercase())
+        .collect();
+    let mut plan = VolumeImportPlan::default();
+    for file in sorted {
+        if seen.insert(file.sha256.clone()) {
+            plan.to_import.push(file.clone());
+        } else {
+            plan.already_imported_count += 1;
+        }
+    }
+    plan
+}

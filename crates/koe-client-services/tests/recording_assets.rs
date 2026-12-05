@@ -148,3 +148,407 @@ fn clone_audio_cleans_staging_on_copy_sync_or_rename_fault() {
     clone_audio(&dir.0, "source", "destination").unwrap();
     assert_eq!(fs::read(&dst).unwrap(), wav);
 }
+
+fn import_wave(encoding: u16, bits: u16, samples: &[u8], extensible: bool) -> Vec<u8> {
+    let mut fmt = Vec::new();
+    fmt.extend(if extensible { 0xfffeu16 } else { encoding }.to_le_bytes());
+    fmt.extend(1u16.to_le_bytes());
+    fmt.extend(48_000u32.to_le_bytes());
+    fmt.extend((48_000 * u32::from(bits / 8)).to_le_bytes());
+    fmt.extend((bits / 8).to_le_bytes());
+    fmt.extend(bits.to_le_bytes());
+    if extensible {
+        fmt.extend(22u16.to_le_bytes());
+        fmt.extend(bits.to_le_bytes());
+        fmt.extend(4u32.to_le_bytes());
+        fmt.extend(u32::from(encoding).to_le_bytes());
+        fmt.extend([0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+    }
+    let mut wave = b"RIFF\0\0\0\0WAVE".to_vec();
+    for (name, data) in [
+        (b"JUNK", &[1, 2, 3][..]),
+        (b"fmt ", &fmt),
+        (b"bext", &[0; 8]),
+        (b"data", samples),
+    ] {
+        wave.extend(name);
+        wave.extend((data.len() as u32).to_le_bytes());
+        wave.extend(data);
+        if data.len() % 2 != 0 {
+            wave.push(0);
+        }
+    }
+    let len = (wave.len() - 8) as u32;
+    wave[4..8].copy_from_slice(&len.to_le_bytes());
+    wave
+}
+
+#[test]
+fn imports_high_resolution_waves_idempotently_without_overwriting_conflicts() {
+    use koe_client_services::recording_assets::import_recording;
+    let pcm: Vec<u8> = [0x7fffffi32, -0x800000, 0x400000, -0x400000, 128, -128]
+        .iter()
+        .flat_map(|v| v.to_le_bytes()[..3].to_vec())
+        .cycle()
+        .take(48_000 * 3)
+        .collect();
+    let float: Vec<u8> = [
+        2.0f32,
+        -1.5,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.5,
+    ]
+    .iter()
+    .flat_map(|v| v.to_le_bytes())
+    .cycle()
+    .take(48_000 * 4)
+    .collect();
+    for (encoding, bits, payload, expected) in [
+        (1, 24, &pcm, [32767, -32768, 16384, -16384, 1, -1]),
+        (3, 32, &float, [32112, -24084, 0, 16056, -16056, 8028]),
+    ] {
+        for extensible in [false, true] {
+            let dir = Sandbox::new();
+            let source = dir.0.join("source.wav");
+            let bytes = import_wave(encoding, bits, payload, extensible);
+            fs::write(&source, &bytes).unwrap();
+            let imported = import_recording(&dir.0, &source, 0).unwrap();
+            assert_eq!(imported.id, format!("import-{}", sha256_hex(&bytes)));
+            assert_eq!(imported.duration_ms, 1000);
+            assert!(imported.has_audio);
+            let dest = audio_path(&dir.0, &imported.id).unwrap();
+            let managed = fs::read(&dest).unwrap();
+            let wav = parse_pcm_wave(&managed).unwrap();
+            assert_eq!(wav.sample_rate, 48000);
+            assert_eq!(managed.len(), 44 + 48_000 * 2);
+            let actual: Vec<i16> = wav
+                .samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .take(6)
+                .map(|v| i16::from_le_bytes(*v))
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                import_recording(&dir.0, &source, 0).unwrap().id,
+                imported.id
+            );
+            assert_eq!(fs::read(&dest).unwrap(), managed);
+            for conflicting in [b"conflict".to_vec(), [managed.clone(), vec![1]].concat()] {
+                fs::write(&dest, &conflicting).unwrap();
+                assert!(import_recording(&dir.0, &source, 0).is_err());
+                assert_eq!(fs::read(&dest).unwrap(), conflicting);
+            }
+            assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
+fn high_resolution_import_retries_after_atomic_faults() {
+    use koe_client_services::recording_assets::import_recording;
+    let dir = Sandbox::new();
+    let source = dir.0.join("source.wav");
+    let bytes = import_wave(1, 24, &[0, 0, 1, 0, 0, 2], false);
+    fs::write(&source, &bytes).unwrap();
+    for point in [
+        FsFaultPoint::AtomicWrite,
+        FsFaultPoint::AtomicSync,
+        FsFaultPoint::AtomicRename,
+    ] {
+        let guard = arm_fs_fault(point, 0, "injected failure");
+        let err = import_recording(&dir.0, &source, 0).err().unwrap();
+        drop(guard);
+        assert!(err.contains("injected failure"), "{err}");
+        assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 0);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+    }
+    assert!(import_recording(&dir.0, &source, 0).unwrap().has_audio);
+}
+
+#[test]
+fn import_rejects_same_size_wav_rewrite_with_restored_mtime() {
+    use koe_client_base::fault_injection::run_at_fs_fault;
+    use koe_client_services::recording_assets::import_recording;
+    use std::{
+        fs::FileTimes,
+        io::{Seek, SeekFrom, Write},
+    };
+
+    let dir = Sandbox::new();
+    let source = dir.0.join("changing.wav");
+    let original = import_wave(1, 16, &vec![0; 256 * 1024], false);
+    fs::write(&source, &original).unwrap();
+    let mtime = fs::metadata(&source).unwrap().modified().unwrap();
+    let changed_source = source.clone();
+    let _rewrite = run_at_fs_fault(FsFaultPoint::AtomicWrite, move || {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(changed_source)
+            .unwrap();
+        file.seek(SeekFrom::End(-4)).unwrap();
+        file.write_all(&[9, 0, 4, 0]).unwrap();
+        file.set_times(FileTimes::new().set_modified(mtime))
+            .unwrap();
+    });
+
+    let result = import_recording(&dir.0, &source, 0);
+    assert_eq!(fs::metadata(&source).unwrap().modified().unwrap(), mtime);
+    assert_ne!(fs::read(&source).unwrap(), original);
+    assert!(result.err().is_some_and(|e| e.contains("源录音发生变化")));
+    assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 0);
+}
+
+#[test]
+fn unrelated_wav_can_publish_while_an_import_is_writing() {
+    use koe_client_base::fault_injection::run_at_fs_fault;
+    use koe_client_services::recording_assets::import_recording;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let dir = Sandbox::new();
+    let background = dir.0.join("background.wav");
+    let foreground = dir.0.join("foreground.wav");
+    fs::write(&background, import_wave(1, 16, &[1, 0], false)).unwrap();
+    fs::write(&foreground, import_wave(1, 16, &[2, 0], false)).unwrap();
+    let (at_write, writing) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let (done, completed) = mpsc::channel();
+    let limit = Duration::from_secs(3);
+    thread::scope(|scope| {
+        let write_root = &dir.0;
+        let first = scope.spawn(move || {
+            let _pause = run_at_fs_fault(FsFaultPoint::AtomicWrite, move || {
+                at_write.send(()).unwrap();
+                let _ = release.recv_timeout(limit * 4);
+            });
+            import_recording(write_root, &background, 0)
+        });
+        writing.recv_timeout(limit).unwrap();
+        scope.spawn(move || {
+            done.send(import_recording(write_root, &foreground, 0))
+                .unwrap();
+        });
+        let foreground_result = completed.recv_timeout(limit);
+        resume.send(()).unwrap();
+        assert!(first.join().unwrap().is_ok());
+        assert!(
+            foreground_result.is_ok_and(|result| result.is_ok()),
+            "foreground import waited for the staging writer"
+        );
+    });
+    assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 2);
+}
+
+#[test]
+fn transcription_stream_matches_legacy_pcm_across_buffer_boundaries() {
+    use koe_client_services::recording_assets::transcription_pcm;
+    let dir = Sandbox::new();
+    for rate in [16_000u32, 44_100, 48_000] {
+        for channels in [1u16, 2] {
+            let samples: Vec<u8> = (0..70_003 * u32::from(channels))
+                .flat_map(|i| (i.wrapping_mul(7919) as i16).to_le_bytes())
+                .collect();
+            let mut wave = OpusWave::wav_header_with_rate(samples.len() as u32, rate).to_vec();
+            wave[22..24].copy_from_slice(&channels.to_le_bytes());
+            wave[28..32].copy_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+            wave[32..34].copy_from_slice(&(channels * 2).to_le_bytes());
+            wave.extend(samples);
+            fs::write(audio_path(&dir.0, "sample").unwrap(), &wave).unwrap();
+            assert_eq!(
+                transcription_pcm(&dir.0, "sample").unwrap(),
+                parse_pcm_wave(&wave).unwrap().mono_16khz()
+            );
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn transcription_skips_large_ancillary_chunk_with_bounded_memory() {
+    use koe_client_services::recording_assets::transcription_pcm;
+    use std::{
+        env,
+        io::{Seek, SeekFrom, Write},
+        path::Path,
+        process::Command,
+    };
+
+    const ASSET_ID: &str = "koe-transcription-memory-probe";
+    const JUNK_BYTES: u32 = 256 * 1024 * 1024;
+    const BUDGET_BYTES: u64 = 128 * 1024 * 1024;
+    let pcm = [1, 0, 255, 127];
+    let probe_root = Path::new(".");
+    if audio_path(probe_root, ASSET_ID).unwrap().is_file() {
+        assert_eq!(transcription_pcm(probe_root, ASSET_ID).unwrap(), pcm);
+        #[cfg(target_os = "linux")]
+        {
+            let status = fs::read_to_string("/proc/self/status").unwrap();
+            let high_water_kib = status
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("VmHWM:")?
+                        .split_whitespace()
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .unwrap();
+            assert!(
+                high_water_kib * 1024 < BUDGET_BYTES,
+                "peak RSS was {high_water_kib} KiB"
+            );
+        }
+        return;
+    }
+
+    let dir = Sandbox::new();
+    let mut wave = OpusWave::wav_header_with_rate(pcm.len() as u32, 16_000);
+    wave[4..8].copy_from_slice(&(36 + 8 + JUNK_BYTES + pcm.len() as u32).to_le_bytes());
+    let mut file = fs::File::create(audio_path(&dir.0, ASSET_ID).unwrap()).unwrap();
+    file.write_all(&wave[..36]).unwrap();
+    file.write_all(b"JUNK").unwrap();
+    file.write_all(&JUNK_BYTES.to_le_bytes()).unwrap();
+    file.seek(SeekFrom::Current(i64::from(JUNK_BYTES))).unwrap();
+    file.write_all(&wave[36..]).unwrap();
+    file.write_all(&pcm).unwrap();
+    drop(file);
+
+    let executable = env::current_exe().unwrap();
+    #[cfg(target_os = "macos")]
+    let mut child = {
+        let mut time = Command::new("/usr/bin/time");
+        time.arg("-l").arg(executable);
+        time
+    };
+    #[cfg(target_os = "linux")]
+    let mut child = Command::new(executable);
+    let run = child
+        .args([
+            "--exact",
+            "transcription_skips_large_ancillary_chunk_with_bounded_memory",
+        ])
+        .current_dir(&dir.0)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "{}\n{stderr}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let peak_bytes = stderr
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_suffix("maximum resident set size")?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .unwrap();
+        assert!(peak_bytes < BUDGET_BYTES, "peak RSS was {peak_bytes} bytes");
+    }
+}
+
+#[test]
+fn import_preserves_pcm16_bytes_and_rejects_invalid_extended_formats() {
+    use koe_client_services::recording_assets::import_recording;
+    let dir = Sandbox::new();
+    let source = dir.0.join("source.wav");
+    let bytes = import_wave(1, 16, &[1, 2, 3, 4], false);
+    fs::write(&source, &bytes).unwrap();
+    let imported = import_recording(&dir.0, &source, 0).unwrap();
+    let target = audio_path(&dir.0, &imported.id).unwrap();
+    assert_eq!(imported.id, format!("import-{}", sha256_hex(&bytes)));
+    assert_eq!(fs::read(&target).unwrap(), bytes);
+    assert_eq!(
+        import_recording(&dir.0, &source, 0).unwrap().id,
+        imported.id
+    );
+
+    let extended = import_wave(1, 24, &[0, 0, 1], true);
+    fs::write(&source, &extended).unwrap();
+    assert!(import_recording(&dir.0, &source, 0).is_ok());
+    // fmt body begins at byte 32 after the padded JUNK chunk.
+    for (at, value) in [(32 + 16, 21), (32 + 18, 16), (32 + 24, 7), (32 + 39, 0)] {
+        let mut invalid = extended.clone();
+        invalid[at] = value;
+        fs::write(&source, &invalid).unwrap();
+        assert!(import_recording(&dir.0, &source, 0).is_err(), "offset {at}");
+    }
+    for bytes in [
+        import_wave(1, 8, &[1, 2], false),
+        import_wave(6, 16, &[1, 2], false),
+        import_wave(1, 24, &[0, 1], false),
+    ] {
+        fs::write(&source, bytes).unwrap();
+        assert!(import_recording(&dir.0, &source, 0).is_err());
+    }
+    assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 2);
+}
+
+#[test]
+fn imports_wav_above_text_limit_and_rejects_over_capacity_files() {
+    use koe_client_services::recording_assets::import_recording;
+    use std::io::{Seek, SeekFrom, Write};
+    let dir = Sandbox::new();
+    let source = dir.0.join("large.wav");
+    let mut wave = import_wave(1, 24, &[0, 0, 1], false);
+    let junk_len = 256 * 1024 * 1024u32;
+    // Replace the small padded metadata chunk with a sparse, large one.
+    let len = (wave.len() - 4) as u32 + junk_len;
+    wave[4..8].copy_from_slice(&(len - 8).to_le_bytes());
+    wave[16..20].copy_from_slice(&junk_len.to_le_bytes());
+    let mut file = fs::File::create(&source).unwrap();
+    file.write_all(&wave[..20]).unwrap();
+    file.seek(SeekFrom::Current(i64::from(junk_len))).unwrap();
+    file.write_all(&wave[24..]).unwrap();
+    drop(file);
+    assert_eq!(fs::metadata(&source).unwrap().len(), u64::from(len));
+    let imported = import_recording(&dir.0, &source, 0).unwrap();
+    assert_eq!(
+        fs::metadata(audio_path(&dir.0, &imported.id).unwrap())
+            .unwrap()
+            .len(),
+        46
+    );
+
+    let file = fs::File::options().write(true).open(&source).unwrap();
+    file.set_len(2 * 1024 * 1024 * 1024 + 1).unwrap();
+    assert!(import_recording(&dir.0, &source, 0).is_err());
+    drop(file);
+    let text = dir.0.join("large.txt");
+    fs::File::create(&text)
+        .unwrap()
+        .set_len(256 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(import_recording(&dir.0, &text, 0).is_err());
+    assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn wav_import_refuses_source_and_destination_symlinks() {
+    use koe_client_services::recording_assets::import_recording;
+    use std::os::unix::fs::symlink;
+    let dir = Sandbox::new();
+    let source = dir.0.join("real.wav");
+    let link = dir.0.join("linked.wav");
+    let bytes = valid_wave();
+    fs::write(&source, &bytes).unwrap();
+    symlink(&source, &link).unwrap();
+    assert!(import_recording(&dir.0, &link, 0).is_err());
+    let target = audio_path(&dir.0, &format!("import-{}", sha256_hex(&bytes))).unwrap();
+    symlink(&source, &target).unwrap();
+    assert!(import_recording(&dir.0, &source, 0).is_err());
+    assert!(fs::symlink_metadata(target)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(source).unwrap(), bytes);
+}

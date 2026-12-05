@@ -38,8 +38,7 @@ struct ArmedFault {
     id: u64,
     point: FsFaultPoint,
     remaining_skips: usize,
-    fired: bool,
-    message: String,
+    action: Option<Box<dyn FnOnce() -> io::Result<()>>>,
 }
 
 thread_local! {
@@ -74,8 +73,24 @@ pub fn arm_fs_fault(
     skip_hits: usize,
     message: impl Into<String>,
 ) -> FsFaultGuard {
-    let id = NEXT_GUARD_ID.fetch_add(1, Ordering::Relaxed);
     let message = message.into();
+    arm_fs_action(point, skip_hits, move || Err(io::Error::other(message)))
+}
+
+/// Runs a one-shot callback on the current thread at a filesystem boundary.
+pub fn run_at_fs_fault(point: FsFaultPoint, action: impl FnOnce() + 'static) -> FsFaultGuard {
+    arm_fs_action(point, 0, move || {
+        action();
+        Ok(())
+    })
+}
+
+fn arm_fs_action(
+    point: FsFaultPoint,
+    skip_hits: usize,
+    action: impl FnOnce() -> io::Result<()> + 'static,
+) -> FsFaultGuard {
+    let id = NEXT_GUARD_ID.fetch_add(1, Ordering::Relaxed);
     let inserted = THREAD_FAULTS
         .try_with(|cell| {
             if let Ok(mut faults) = cell.try_borrow_mut() {
@@ -83,8 +98,7 @@ pub fn arm_fs_fault(
                     id,
                     point,
                     remaining_skips: skip_hits,
-                    fired: false,
-                    message,
+                    action: Some(Box::new(action)),
                 });
                 true
             } else {
@@ -119,22 +133,21 @@ fn check_slow(point: FsFaultPoint) -> io::Result<()> {
                 return None;
             };
             for entry in faults.iter_mut() {
-                if entry.point != point || entry.fired {
+                if entry.point != point || entry.action.is_none() {
                     continue;
                 }
                 if entry.remaining_skips > 0 {
                     entry.remaining_skips -= 1;
                     return None;
                 }
-                entry.fired = true;
-                return Some(entry.message.clone());
+                return entry.action.take();
             }
             None
         })
         .unwrap_or(None);
 
     match triggered {
-        Some(message) => Err(io::Error::other(message)),
+        Some(action) => action(),
         None => Ok(()),
     }
 }

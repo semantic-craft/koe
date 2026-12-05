@@ -21,6 +21,9 @@ sealed interface HostCommand {
             ClearError -> "clear_error"
             is SelectRecord -> "select_record"
             is OpenSource -> "open_source"
+            is ImportDjiVolume -> "import_dji_volume"
+            is SetDjiAutoImport -> "set_dji_auto_import"
+            is RememberDjiVolume -> "remember_dji_volume"
             is ImportFile -> "import_file"
             is CreateNote -> "create_note"
             is RenameRecord -> "rename_record"
@@ -89,6 +92,15 @@ sealed interface HostCommand {
 
     @Serializable @SerialName("select_record") data class SelectRecord(val recordId: String) : HostCommand
     @Serializable @SerialName("open_source") data class OpenSource(val recordId: String, val segmentId: String) : HostCommand
+    @Serializable @SerialName("import_dji_volume")
+    data class ImportDjiVolume(val volumeId: String) : HostCommand
+
+    @Serializable @SerialName("set_dji_auto_import")
+    data class SetDjiAutoImport(val enabled: Boolean) : HostCommand
+
+    @Serializable @SerialName("remember_dji_volume")
+    data class RememberDjiVolume(val volumeId: String) : HostCommand
+
     @Serializable @SerialName("import_file") data class ImportFile(val path: String) : HostCommand
     @Serializable @SerialName("create_note")
     data class CreateNote(val title: String, val text: String, val stayOnPage: Boolean = false) : HostCommand

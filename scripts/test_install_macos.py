@@ -24,6 +24,7 @@ REQUIRED_USAGE_KEYS = (
     "NSMicrophoneUsageDescription",
     "NSAudioCaptureUsageDescription",
     "NSSpeechRecognitionUsageDescription",
+    "NSRemovableVolumesUsageDescription",
 )
 
 REMOVED_USAGE_KEYS = (

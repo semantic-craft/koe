@@ -66,6 +66,9 @@ pub(crate) struct CaptureTiming {
     deny_unknown_fields
 )]
 pub(crate) enum HostIntent {
+    ImportDjiVolume { volume_id: String },
+    SetDjiAutoImport { enabled: bool },
+    RememberDjiVolume { volume_id: String },
     StartCaptureMode {
         mode: CaptureMode,
         #[serde(default)]
@@ -341,6 +344,14 @@ impl HostIntent {
     deny_unknown_fields
 )]
 pub(crate) enum AdapterEvent {
+    DjiUsbConnected { product_id: u16 },
+    DjiUsbDisconnected,
+    DjiUsbPacket { hex: String },
+    DjiOutboundAck { up_to_seq: u64 },
+    DjiVolumesChanged {
+        volumes: Vec<crate::device::dji_case::DjiVolumeDescriptor>,
+        batch: Option<crate::device::dji_case::DjiVolumeBatch>,
+    },
     SyncAudioInputs {
         inputs: Vec<crate::capture::studio::AudioInputDescriptor>,
     },
@@ -435,7 +446,12 @@ impl AdapterEvent {
     pub(crate) const fn clears_transient_feedback(&self) -> bool {
         !matches!(
             self,
-            Self::SyncAudioInputs { .. }
+            Self::DjiUsbConnected { .. }
+                | Self::DjiUsbDisconnected
+                | Self::DjiUsbPacket { .. }
+                | Self::DjiOutboundAck { .. }
+                | Self::DjiVolumesChanged { .. }
+                | Self::SyncAudioInputs { .. }
                 | Self::SyncAppMetadata { .. }
                 | Self::LocalAsrReadiness { .. }
                 | Self::LocalAsrResult { .. }

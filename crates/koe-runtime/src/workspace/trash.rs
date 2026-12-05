@@ -412,6 +412,9 @@ impl KoeRuntime {
     }
 
     pub(crate) fn try_reconcile_orphan_audio(&mut self) -> Result<usize, String> {
+        if self.dji_case.defer_audio_cleanup() {
+            return Ok(0);
+        }
         let mut retained = self.workspace().referenced_audio_filenames();
         retained.extend(self.active_runtime_audio_filenames());
         let result = recording_assets::reconcile_audio_directory(&self.root, &retained);

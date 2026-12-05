@@ -37,6 +37,12 @@ pub(crate) struct AudioInputDescriptor {
     pub is_default: bool,
 }
 
+pub(crate) fn is_dji_mic_input(input: &AudioInputDescriptor) -> bool {
+    input.transport == AudioInputTransport::Usb
+        && (input.name.to_ascii_lowercase().contains("wireless mic rx")
+            || ["2ca3:4015", "2ca3:4115"].iter().any(|id| input.id.to_ascii_lowercase().contains(id)))
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CaptureSourcePreference {
     #[default]
@@ -228,6 +234,8 @@ impl KoeRuntime {
 
         let bean_ready = self.device.is_connected() && !self.is_device_busy();
 
+        let avoid_dji = self.dji.is_connected() && !self.dji.is_audio_ready();
+        let available = || inputs.iter().filter(|i| !avoid_dji || !is_dji_mic_input(i));
         let resolve_auto = || -> (String, String, String, String) {
             if bean_ready {
                 (
@@ -236,6 +244,8 @@ impl KoeRuntime {
                     device_name.clone(),
                     "录音豆".into(),
                 )
+            } else if let Some(dji) = inputs.iter().find(|i| self.dji.is_audio_ready() && is_dji_mic_input(i)) {
+                (format!("input:{}", dji.id), dji.id.clone(), dji.name.clone(), dji.transport.badge(&self.platform))
             } else if let Some(bt) = inputs
                 .iter()
                 .find(|i| i.transport == AudioInputTransport::Bluetooth && i.is_default)
@@ -251,10 +261,9 @@ impl KoeRuntime {
                     bt.name.clone(),
                     self.platform.bluetooth_label(),
                 )
-            } else if let Some(def) = inputs
-                .iter()
+            } else if let Some(def) = available()
                 .find(|i| i.is_default)
-                .or_else(|| inputs.first())
+                .or_else(|| available().next())
             {
                 (
                     format!("input:{}", def.id),
@@ -372,7 +381,7 @@ impl KoeRuntime {
             } else if selected_source == "bean" {
                 bean_ready
             } else {
-                true
+                !(selection_mode == "auto" && avoid_dji && selected_source == "system_default")
             };
 
         CaptureSelection {

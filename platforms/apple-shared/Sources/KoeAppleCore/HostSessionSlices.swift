@@ -224,6 +224,7 @@ extension HostSessionStore {
         let nextToday = TodaySlice(snapshot: snapshot)
         if today != nextToday { today = nextToday }
         if device != snapshot.device { device = snapshot.device }
+        if djiSlice != snapshot.dji { djiSlice = snapshot.dji }
         let nextSettings = SettingsSlice(snapshot: snapshot)
         if settings != nextSettings { settings = nextSettings }
     }
@@ -255,6 +256,7 @@ extension HostSessionStore {
         let nextCaptureStudio = CaptureStudioSlice(snapshot: snapshot)
         if captureStudio != nextCaptureStudio { captureStudio = nextCaptureStudio }
         if device != snapshot.device { device = snapshot.device }
+        if djiSlice != snapshot.dji { djiSlice = snapshot.dji }
         let nextSettings = SettingsSlice(snapshot: snapshot)
         if settings != nextSettings { settings = nextSettings }
         if playback != snapshot.playback { playback = snapshot.playback }
@@ -264,5 +266,40 @@ extension HostSessionStore {
         let nextActions = snapshot.activeCapture?.actions ?? []
         if activeCaptureActions != nextActions { activeCaptureActions = nextActions }
         if liveCaption != snapshot.liveCaption { liveCaption = snapshot.liveCaption }
+    }
+}
+
+extension HostSessionStore {
+    public func importDjiVolume(volumeID: String) {
+        bridgeActions.rescanDjiVolumes { [weak self] in
+            self?.send(.importDjiVolume(volumeId: volumeID))
+        }
+    }
+    public func setDjiAutoImport(_ enabled: Bool) { send(.setDjiAutoImport(enabled: enabled)) }
+    public func rememberDjiVolume(volumeID: String) { send(.rememberDjiVolume(volumeId: volumeID)) }
+    public func djiUsbConnected(productID: UInt16) { send(.djiUsbConnected(productId: productID)) }
+    public func djiUsbDisconnected() { send(.djiUsbDisconnected) }
+    public func djiUsbPacket(hex: String) { send(.djiUsbPacket(hex: hex)) }
+    public func djiOutboundAck(upToSeq: UInt64) { send(.djiOutboundAck(upToSeq: upToSeq)) }
+    public func djiVolumesChanged(_ volumes: [HostDjiVolumeDescriptor]) {
+        guard !volumes.isEmpty else {
+            send(.djiVolumesChanged(volumes: []))
+            return
+        }
+        let pageSize = 256
+        var pageIndex = 0
+        for (volumeIndex, volume) in volumes.enumerated() {
+            let paths = volume.relativeWavPaths
+            for start in stride(from: 0, to: max(1, paths.count), by: pageSize) {
+                let end = min(start + pageSize, paths.count)
+                let page = HostDjiVolumeDescriptor(
+                    volumeId: volume.volumeId, label: volume.label, mountPath: volume.mountPath,
+                    isRemovable: volume.isRemovable, relativeWavPaths: Array(paths[start..<end])
+                )
+                let last = volumeIndex == volumes.count - 1 && end == paths.count
+                send(.djiVolumesChanged(volumes: [page], batch: DjiVolumeBatch(index: pageIndex, last: last)))
+                pageIndex += 1
+            }
+        }
     }
 }

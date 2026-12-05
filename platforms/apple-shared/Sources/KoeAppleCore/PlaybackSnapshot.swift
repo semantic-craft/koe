@@ -80,6 +80,7 @@ extension HostSnapshot {
             liveCaption: liveCaption,
             microphone: microphone,
             capture: capture,
+            dji: dji,
             lifecycle: lifecycle,
             activeCapture: activeCapture,
             workspaces: workspaces,

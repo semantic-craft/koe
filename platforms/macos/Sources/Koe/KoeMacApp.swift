@@ -3,7 +3,6 @@ import Foundation
 import KoeMacUI
 import os
 import SwiftUI
-
 @MainActor
 public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let sessionHolder = KoeSessionHolder()
@@ -30,6 +29,8 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             store?.bridgeActions = HostBridgeActions(
                 requestBleScan: { [weak self] in self?.handleBleScanRequest() },
                 flushBleOutbound: { [weak self] in self?.bluetoothBridge.flushOutboundFrames() },
+                flushDjiOutbound: { [weak self] in self?.djiHardware.flush($0) },
+                rescanDjiVolumes: { [weak self] in self?.djiHardware.rescanVolumes(completion: $0) },
                 resumeMicrophone: { [weak self] in self?.capture.resume() },
                 openExternalURL: { url in KoeAppDelegate.openValidatedExternalURL(url) },
                 revealPathInFinder: { [weak self] path in
@@ -56,6 +57,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             }
         }
     }
+    lazy var djiHardware = DjiHardwareHost(store: { [weak self] in self?.store })
     public let bluetoothBridge: BluetoothBridge
     let files: NativeFileActions
     private let playback: NativePlayback
@@ -100,7 +102,6 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         super.init()
         startObservingWorkspacePowerNotifications()
     }
-
     deinit {
         Self.removeWorkspaceObservers(workspaceObserverBox, from: workspaceNotificationCenter)
     }
@@ -139,6 +140,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     public func applicationDidFinishLaunching(_ notification: Notification) {
         _ = ensureSessionStore()
         bluetoothBridge.activateHost()
+        djiHardware.start()
         NSApp?.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.button?.title = "Koe"
@@ -351,6 +353,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         capture.shutdown()
         playback.stop()
         bluetoothBridge.shutdown()
+        djiHardware.stop()
         lifecycle.shutdown()
         localTranscription.shutdown()
         store?.shutdown()
@@ -359,11 +362,11 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private func startObservingWorkspacePowerNotifications() {
         let onSleep = workspaceNotificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: nil) { [weak self] _ in
             guard let delegate = self else { return }
-            Self.runOnMainActor { delegate.bluetoothBridge.handleHostWillSleep() }
+            Self.runOnMainActor { delegate.handleHostSleep() }
         }
         let onWake = workspaceNotificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
             guard let delegate = self else { return }
-            Self.runOnMainActor { delegate.bluetoothBridge.handleHostWake() }
+            Self.runOnMainActor { delegate.handleHostWake() }
         }
         workspaceObserverBox.withLockUnchecked { $0 = [onSleep, onWake] }
     }

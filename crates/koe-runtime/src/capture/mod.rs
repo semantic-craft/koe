@@ -417,6 +417,11 @@ impl KoeRuntime {
                         recording_assets::audio_path(&self.root, &record.aggregate.recording_id)
                             .is_ok_and(|path| path.is_file());
                     should_recover_local_transcription(record, &configured_engine, has_wav)
+                        || (self.dji_case.is_local_import(&record.aggregate.recording_id)
+                            && record.is_live() && has_wav
+                            && matches!(record.analysis, AnalysisState::Idle)
+                            && record.aggregate.spine.is_empty()
+                            && is_free_local_speech_engine(&configured_engine))
                 })
                 .map(|record| record.aggregate.recording_id.clone())
                 .collect();
@@ -762,6 +767,17 @@ impl KoeRuntime {
             }
         }
         if !self.auto_transcribe.is_empty() {
+            // Imported DJI audio is queued only for free local speech. A later
+            // engine switch must not silently turn that queue into paid work.
+            let cloud_imports: Vec<_> = self
+                .auto_transcribe
+                .iter()
+                .filter(|id| self.dji_case.is_local_import(id) && self.record_speech_engine(id) == SpeechEngine::Cloud)
+                .cloned()
+                .collect();
+            for id in cloud_imports {
+                self.auto_transcribe.remove(&id);
+            }
             let next_id = self
                 .auto_transcribe
                 .iter()

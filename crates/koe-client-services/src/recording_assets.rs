@@ -8,12 +8,12 @@ use koe_client_base::{
 use koe_engine::{
     domain::MeetingMinutes,
     domain::UtteranceSpine,
-    hash::sha256_hex,
+    hash::{sha256_hex, Sha256},
     koepack::decode_koepack,
     minutes::parse_meeting_minutes_json,
     wav::{
-        parse_pcm_wave, pcm_wave_duration, OpusDecoderFactory, OpusWave, WavCapacityExceeded,
-        WAV_SAMPLE_RATE,
+        parse_pcm_wave, pcm16_wave_to_mono_16khz, pcm_wave_duration, ImportedWave,
+        OpusDecoderFactory, OpusWave, WavCapacityExceeded, WAV_SAMPLE_RATE,
     },
 };
 use std::{
@@ -44,22 +44,43 @@ pub struct ImportedRecording {
 }
 
 const MAX_IMPORT_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_IMPORT_WAV_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Imports WAV, UTF-8 text, Markdown, or an audio-less Koe pack.
 pub fn import_recording(root: &Path, path: &Path, now: u64) -> Result<ImportedRecording, String> {
-    let metadata = fs::metadata(path).map_err(|e| format!("无法读取所选文件：{e}"))?;
-    if !metadata.is_file() || metadata.len() > MAX_IMPORT_BYTES {
-        return Err("请选择不超过 256 MB 的文件".into());
-    }
-    let bytes = fs::read(path).map_err(|e| format!("无法读取所选文件：{e}"))?;
-    let id = format!("import-{}", sha256_hex(&bytes));
+    import_recording_checked(root, path, now, &|_| Ok(()))
+}
+
+/// Imports through the same custody path, checking a removable WAV source before each read.
+pub fn import_recording_checked(
+    root: &Path,
+    path: &Path,
+    now: u64,
+    check_source: &dyn Fn(&File) -> io::Result<()>,
+) -> Result<ImportedRecording, String> {
     let extension = path
         .extension()
         .and_then(|v| v.to_str())
         .unwrap_or("")
         .to_lowercase();
+    if extension == "wav" {
+        reject_symlink_path(path).map_err(|e| format!("无法读取所选文件：{e}"))?;
+    }
+    let metadata = fs::metadata(path).map_err(|e| format!("无法读取所选文件：{e}"))?;
+    let limit = if extension == "wav" {
+        MAX_IMPORT_WAV_BYTES
+    } else {
+        MAX_IMPORT_BYTES
+    };
+    if !metadata.is_file() || metadata.len() > limit {
+        return Err(if extension == "wav" {
+            "请选择不超过 2 GiB 的 WAV 文件".into()
+        } else {
+            "请选择不超过 256 MB 的文件".into()
+        });
+    }
     let mut imported = ImportedRecording {
-        id,
+        id: String::new(),
         title: path
             .file_stem()
             .and_then(|v| v.to_str())
@@ -75,13 +96,16 @@ pub fn import_recording(root: &Path, path: &Path, now: u64) -> Result<ImportedRe
         minutes: None,
         has_audio: false,
     };
+    if extension == "wav" {
+        let (id, duration_ms) = import_wav(root, path, check_source).map_err(|e| e.to_string())?;
+        imported.id = id;
+        imported.duration_ms = duration_ms;
+        imported.has_audio = true;
+        return Ok(imported);
+    }
+    let bytes = fs::read(path).map_err(|e| format!("无法读取所选文件：{e}"))?;
+    imported.id = format!("import-{}", sha256_hex(&bytes));
     match extension.as_str() {
-        "wav" => {
-            let wav = parse_pcm_wave(&bytes)?;
-            imported.duration_ms = wav.duration_ms();
-            save_audio(root, &imported.id, &bytes)?;
-            imported.has_audio = true;
-        }
         "txt" | "md" => {
             let text = std::str::from_utf8(&bytes).map_err(|_| "文件不是 UTF-8 文本")?;
             imported.paragraphs = text
@@ -115,6 +139,153 @@ pub fn import_recording(root: &Path, path: &Path, now: u64) -> Result<ImportedRe
         _ => return Err("支持 WAV、TXT、Markdown 和 Koe 资料包".into()),
     }
     Ok(imported)
+}
+
+fn import_wav(
+    root: &Path,
+    path: &Path,
+    check_source: &dyn Fn(&File) -> io::Result<()>,
+) -> io::Result<(String, u64)> {
+    let mut source = File::open(path)?;
+    let metadata = source.metadata()?;
+    let len = metadata.len();
+    if !metadata.is_file() || len > MAX_IMPORT_WAV_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "请选择不超过 2 GiB 的 WAV 文件",
+        ));
+    }
+    let mut reader = CheckedWav {
+        file: &mut source,
+        check: check_source,
+    };
+    let digest = wav_digest(&mut reader, len, |_| Ok(()))?;
+    let id = format!("import-{digest}");
+    let target = audio_path(root, &id).map_err(io::Error::other)?;
+    fs::create_dir_all(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+
+    let (snapshot, mut snapshot_file) = StagedWav::create(&target)?;
+    reader.rewind()?;
+    let staged_digest = wav_digest(&mut reader, len, |chunk| {
+        check(FsFaultPoint::AtomicWrite)?;
+        snapshot_file.write_all(chunk)
+    })?;
+    if staged_digest != digest {
+        return Err(wav_source_changed());
+    }
+    let wave = ImportedWave::inspect(&mut snapshot_file, len)?;
+    let (staged, file) = if wave.is_pcm16() {
+        (snapshot, snapshot_file)
+    } else {
+        let (staging, mut file) = StagedWav::create(&target)?;
+        let mut snapshot_reader = CheckedWav {
+            file: &mut snapshot_file,
+            check: &|_| check_source(&source),
+        };
+        wave.write_pcm16(&mut snapshot_reader, &mut file)?;
+        (staging, file)
+    };
+    check(FsFaultPoint::AtomicSync)?;
+    file.sync_all()?;
+    drop(file);
+    check_source(&source)?;
+    if !same_wav_source(&metadata, &source.metadata()?)? {
+        return Err(wav_source_changed());
+    }
+    publish_imported_wav(&target, &staged)?;
+    Ok((id, wave.duration_ms()))
+}
+
+fn wav_source_changed() -> io::Error {
+    io::Error::other("导入期间源录音发生变化")
+}
+
+fn same_wav_source(before: &fs::Metadata, after: &fs::Metadata) -> io::Result<bool> {
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn wav_digest(
+    source: &mut impl Read,
+    mut remaining: u64,
+    mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<String> {
+    let mut sha = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    while remaining > 0 {
+        let n = remaining.min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..n])?;
+        consume(&buffer[..n])?;
+        sha.update(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    Ok(sha.finalize_hex())
+}
+
+fn publish_imported_wav(target: &Path, staging: &StagedWav) -> io::Result<()> {
+    // The workspace and publication locks protect check-and-rename on filesystems without hard links.
+    static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let existing = {
+        let _guard = PUBLISH
+            .lock()
+            .map_err(|_| io::Error::other("录音导入锁失效"))?;
+        reject_symlink_path(target)?;
+        match File::open(target) {
+            Ok(existing) => Some(existing),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                check(FsFaultPoint::AtomicRename)?;
+                fs::rename(&staging.0, target)?;
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    if let Some(mut existing) = existing {
+        let mut candidate = File::open(&staging.0)?;
+        if existing.metadata()?.len() != candidate.metadata()?.len() {
+            return Err(wav_content_conflict());
+        }
+        let mut bytes = [0; 64 * 1024];
+        loop {
+            let count = candidate.read(&mut bytes)?;
+            if count == 0 {
+                break;
+            }
+            if !matches_audio_bytes(&mut existing, &bytes[..count])? {
+                return Err(wav_content_conflict());
+            }
+        }
+        existing.sync_all()?;
+    }
+    File::open(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()
+}
+
+struct CheckedWav<'a> {
+    file: &'a mut File,
+    check: &'a dyn Fn(&File) -> io::Result<()>,
+}
+
+impl Read for CheckedWav<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        (self.check)(self.file)?;
+        self.file.read(buffer)
+    }
+}
+
+impl Seek for CheckedWav<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        (self.check)(self.file)?;
+        self.file.seek(position)
+    }
 }
 
 fn valid_asset_id(id: &str) -> bool {
@@ -350,7 +521,7 @@ impl StagedWav {
     fn create(path: &Path) -> io::Result<(Self, File)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -476,8 +647,10 @@ impl Seek for WavWriter {
 /// Reads an owned audio asset and converts it to the provider's PCM format.
 pub fn transcription_pcm(root: &Path, id: &str) -> Result<Vec<u8>, String> {
     let path = audio_path(root, id)?;
-    let bytes = fs::read(path).map_err(|e| format!("无法读取录音：{e}"))?;
-    Ok(parse_pcm_wave(&bytes)?.mono_16khz())
+    let read_error = |e| format!("无法读取录音：{e}");
+    let mut file = File::open(path).map_err(read_error)?;
+    let len = file.metadata().map_err(read_error)?.len();
+    pcm16_wave_to_mono_16khz(&mut file, len).map_err(|e| e.to_string())
 }
 
 fn is_staging_temp(name: &str) -> bool {
