@@ -64,6 +64,8 @@ write_info_plist() {
   <string>Koe 需要蓝牙权限以连接 Soundcore Work D3200 录音豆。</string>
   <key>NSBluetoothPeripheralUsageDescription</key>
   <string>Koe 需要蓝牙外设权限以与 Soundcore Work D3200 录音豆通信。</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Koe 需要读取 DJI 充电仓中的录音，以导入到本机工作区。</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Koe 需要麦克风权限以进行实时语音同传与本地录音。</string>
   <key>NSAudioCaptureUsageDescription</key>

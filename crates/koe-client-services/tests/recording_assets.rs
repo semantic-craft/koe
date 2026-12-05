@@ -270,6 +270,79 @@ fn high_resolution_import_retries_after_atomic_faults() {
 }
 
 #[test]
+fn import_rejects_same_size_wav_rewrite_with_restored_mtime() {
+    use koe_client_base::fault_injection::run_at_fs_fault;
+    use koe_client_services::recording_assets::import_recording;
+    use std::{
+        fs::FileTimes,
+        io::{Seek, SeekFrom, Write},
+    };
+
+    let dir = Sandbox::new();
+    let source = dir.0.join("changing.wav");
+    let original = import_wave(1, 16, &vec![0; 256 * 1024], false);
+    fs::write(&source, &original).unwrap();
+    let mtime = fs::metadata(&source).unwrap().modified().unwrap();
+    let changed_source = source.clone();
+    let _rewrite = run_at_fs_fault(FsFaultPoint::AtomicWrite, move || {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(changed_source)
+            .unwrap();
+        file.seek(SeekFrom::End(-4)).unwrap();
+        file.write_all(&[9, 0, 4, 0]).unwrap();
+        file.set_times(FileTimes::new().set_modified(mtime))
+            .unwrap();
+    });
+
+    let result = import_recording(&dir.0, &source, 0);
+    assert_eq!(fs::metadata(&source).unwrap().modified().unwrap(), mtime);
+    assert_ne!(fs::read(&source).unwrap(), original);
+    assert!(result.err().is_some_and(|e| e.contains("源录音发生变化")));
+    assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 0);
+}
+
+#[test]
+fn unrelated_wav_can_publish_while_an_import_is_writing() {
+    use koe_client_base::fault_injection::run_at_fs_fault;
+    use koe_client_services::recording_assets::import_recording;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let dir = Sandbox::new();
+    let background = dir.0.join("background.wav");
+    let foreground = dir.0.join("foreground.wav");
+    fs::write(&background, import_wave(1, 16, &[1, 0], false)).unwrap();
+    fs::write(&foreground, import_wave(1, 16, &[2, 0], false)).unwrap();
+    let (at_write, writing) = mpsc::channel();
+    let (resume, release) = mpsc::channel();
+    let (done, completed) = mpsc::channel();
+    let limit = Duration::from_secs(3);
+    thread::scope(|scope| {
+        let write_root = &dir.0;
+        let first = scope.spawn(move || {
+            let _pause = run_at_fs_fault(FsFaultPoint::AtomicWrite, move || {
+                at_write.send(()).unwrap();
+                let _ = release.recv_timeout(limit * 4);
+            });
+            import_recording(write_root, &background, 0)
+        });
+        writing.recv_timeout(limit).unwrap();
+        scope.spawn(move || {
+            done.send(import_recording(write_root, &foreground, 0))
+                .unwrap();
+        });
+        let foreground_result = completed.recv_timeout(limit);
+        resume.send(()).unwrap();
+        assert!(first.join().unwrap().is_ok());
+        assert!(
+            foreground_result.is_ok_and(|result| result.is_ok()),
+            "foreground import waited for the staging writer"
+        );
+    });
+    assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 2);
+}
+
+#[test]
 fn transcription_stream_matches_legacy_pcm_across_buffer_boundaries() {
     use koe_client_services::recording_assets::transcription_pcm;
     let dir = Sandbox::new();

@@ -662,11 +662,13 @@ impl DjiSession {
         let rx = Some(DjiRxStatus::parse(payload));
         let mut tx = [None; 4];
         for block in slots {
-            if block[0] == 2 {
-                if let Some(index) = slot_index(block[1]) {
-                    tx[index] = Some(DjiTxStatus::parse(block));
-                }
+            let Some(index) = slot_index(block[1]) else {
+                return;
+            };
+            if block[0] != 2 || tx[index].is_some() {
+                return;
             }
+            tx[index] = Some(DjiTxStatus::parse(block));
         }
         update.projection_changed = self.rx != rx || self.tx != tx;
         for (slot, next) in tx.iter().enumerate() {

@@ -313,6 +313,17 @@ class ReleaseMacosScriptTest(unittest.TestCase):
         leftovers = [p.name for p in self.temp_dir.iterdir()]
         self.assertEqual(leftovers, [], f"expected temporary staging directories removed, found {leftovers}")
 
+    def test_dji_sandbox_grants_usb_and_read_only_volumes(self) -> None:
+        entitlement_file = REPO_ROOT / "platforms" / "macos" / "Release.entitlements"
+        entitlements = plistlib.loads(entitlement_file.read_bytes())
+        prefix = "com.apple.security.temporary-exception.files.absolute-path."
+        self.assertIs(entitlements["com.apple.security.app-sandbox"], True)
+        self.assertIs(entitlements.get("com.apple.security.device.usb"), True)
+        self.assertEqual(entitlements.get(prefix + "read-only"), ["/Volumes/"])
+        writable = [Path(path) for path in entitlements.get(prefix + "read-write", [])]
+        self.assertFalse(any(path.is_relative_to("/Volumes") or Path("/Volumes").is_relative_to(path)
+                             for path in writable))
+
     def test_release_stages_resigns_with_timestamp_submits_xw_notary_and_writes_checksums(self) -> None:
         proc = self._run_release("--dry-run", "--output-dir", str(self.output_dir))
         self.assertEqual(proc.returncode, 0, proc.stderr)

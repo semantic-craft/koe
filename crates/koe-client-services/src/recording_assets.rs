@@ -48,6 +48,16 @@ const MAX_IMPORT_WAV_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Imports WAV, UTF-8 text, Markdown, or an audio-less Koe pack.
 pub fn import_recording(root: &Path, path: &Path, now: u64) -> Result<ImportedRecording, String> {
+    import_recording_checked(root, path, now, &|_| Ok(()))
+}
+
+/// Imports through the same custody path, checking a removable WAV source before each read.
+pub fn import_recording_checked(
+    root: &Path,
+    path: &Path,
+    now: u64,
+    check_source: &dyn Fn(&File) -> io::Result<()>,
+) -> Result<ImportedRecording, String> {
     let extension = path
         .extension()
         .and_then(|v| v.to_str())
@@ -87,7 +97,7 @@ pub fn import_recording(root: &Path, path: &Path, now: u64) -> Result<ImportedRe
         has_audio: false,
     };
     if extension == "wav" {
-        let (id, duration_ms) = import_wav(root, path).map_err(|e| e.to_string())?;
+        let (id, duration_ms) = import_wav(root, path, check_source).map_err(|e| e.to_string())?;
         imported.id = id;
         imported.duration_ms = duration_ms;
         imported.has_audio = true;
@@ -131,9 +141,11 @@ pub fn import_recording(root: &Path, path: &Path, now: u64) -> Result<ImportedRe
     Ok(imported)
 }
 
-// ProductStore owns the cross-process workspace lock. Serialize publication
-// also for callers of this service entry point within the same process.
-fn import_wav(root: &Path, path: &Path) -> io::Result<(String, u64)> {
+fn import_wav(
+    root: &Path,
+    path: &Path,
+    check_source: &dyn Fn(&File) -> io::Result<()>,
+) -> io::Result<(String, u64)> {
     let mut source = File::open(path)?;
     let metadata = source.metadata()?;
     let len = metadata.len();
@@ -143,66 +155,137 @@ fn import_wav(root: &Path, path: &Path) -> io::Result<(String, u64)> {
             "请选择不超过 2 GiB 的 WAV 文件",
         ));
     }
+    let mut reader = CheckedWav {
+        file: &mut source,
+        check: check_source,
+    };
+    let digest = wav_digest(&mut reader, len, |_| Ok(()))?;
+    let id = format!("import-{digest}");
+    let target = audio_path(root, &id).map_err(io::Error::other)?;
+    fs::create_dir_all(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+
+    let (snapshot, mut snapshot_file) = StagedWav::create(&target)?;
+    reader.rewind()?;
+    let staged_digest = wav_digest(&mut reader, len, |chunk| {
+        check(FsFaultPoint::AtomicWrite)?;
+        snapshot_file.write_all(chunk)
+    })?;
+    if staged_digest != digest {
+        return Err(wav_source_changed());
+    }
+    let wave = ImportedWave::inspect(&mut snapshot_file, len)?;
+    let (staged, file) = if wave.is_pcm16() {
+        (snapshot, snapshot_file)
+    } else {
+        let (staging, mut file) = StagedWav::create(&target)?;
+        let mut snapshot_reader = CheckedWav {
+            file: &mut snapshot_file,
+            check: &|_| check_source(&source),
+        };
+        wave.write_pcm16(&mut snapshot_reader, &mut file)?;
+        (staging, file)
+    };
+    check(FsFaultPoint::AtomicSync)?;
+    file.sync_all()?;
+    drop(file);
+    check_source(&source)?;
+    if !same_wav_source(&metadata, &source.metadata()?)? {
+        return Err(wav_source_changed());
+    }
+    publish_imported_wav(&target, &staged)?;
+    Ok((id, wave.duration_ms()))
+}
+
+fn wav_source_changed() -> io::Error {
+    io::Error::other("导入期间源录音发生变化")
+}
+
+fn same_wav_source(before: &fs::Metadata, after: &fs::Metadata) -> io::Result<bool> {
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.ctime(), before.ctime_nsec()) != (after.ctime(), after.ctime_nsec()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn wav_digest(
+    source: &mut impl Read,
+    mut remaining: u64,
+    mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<String> {
     let mut sha = Sha256::new();
     let mut buffer = [0; 64 * 1024];
-    let mut remaining = len;
     while remaining > 0 {
         let n = remaining.min(buffer.len() as u64) as usize;
         source.read_exact(&mut buffer[..n])?;
+        consume(&buffer[..n])?;
         sha.update(&buffer[..n]);
         remaining -= n as u64;
     }
-    let id = format!("import-{}", sha.finalize_hex());
-    let wave = ImportedWave::inspect(&mut source, len)?;
-    let target = audio_path(root, &id).map_err(io::Error::other)?;
+    Ok(sha.finalize_hex())
+}
 
+fn publish_imported_wav(target: &Path, staging: &StagedWav) -> io::Result<()> {
+    // The workspace and publication locks protect check-and-rename on filesystems without hard links.
     static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = PUBLISH
-        .lock()
-        .map_err(|_| io::Error::other("录音导入锁失效"))?;
-    let mut writer = WavWriter::open(&target)?;
-    if let WavWriter::Existing {
-        skip_placeholder, ..
-    } = &mut writer
-    {
-        *skip_placeholder = false;
-    }
-    if wave.is_pcm16() {
-        source.rewind()?;
-        let copied = io::copy(&mut (&mut source).take(len), &mut writer)?;
-        if copied != len {
-            return Err(io::ErrorKind::UnexpectedEof.into());
+    let existing = {
+        let _guard = PUBLISH
+            .lock()
+            .map_err(|_| io::Error::other("录音导入锁失效"))?;
+        reject_symlink_path(target)?;
+        match File::open(target) {
+            Ok(existing) => Some(existing),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                check(FsFaultPoint::AtomicRename)?;
+                fs::rename(&staging.0, target)?;
+                None
+            }
+            Err(error) => return Err(error),
         }
-    } else {
-        wave.write_pcm16(&mut source, &mut writer)?;
-    }
-    let after = source.metadata()?;
-    if len != after.len() || metadata.modified()? != after.modified()? {
-        return Err(io::Error::other("导入期间源录音发生变化"));
-    }
-    match writer {
-        WavWriter::Existing { mut file, .. } => {
-            if file.stream_position()? != file.metadata()?.len() {
+    };
+    if let Some(mut existing) = existing {
+        let mut candidate = File::open(&staging.0)?;
+        if existing.metadata()?.len() != candidate.metadata()?.len() {
+            return Err(wav_content_conflict());
+        }
+        let mut bytes = [0; 64 * 1024];
+        loop {
+            let count = candidate.read(&mut bytes)?;
+            if count == 0 {
+                break;
+            }
+            if !matches_audio_bytes(&mut existing, &bytes[..count])? {
                 return Err(wav_content_conflict());
             }
-            file.sync_all()?;
         }
-        WavWriter::Staged { file, staging } => {
-            check(FsFaultPoint::AtomicSync)?;
-            file.sync_all()?;
-            drop(file);
-            check(FsFaultPoint::AtomicRename)?;
-            // The workspace lock and in-process publication lock protect the
-            // check-and-rename on Android filesystems that forbid hard links.
-            reject_symlink_path(&target)?;
-            if target.exists() {
-                return Err(wav_content_conflict());
-            }
-            fs::rename(&staging.0, &target)?;
-        }
+        existing.sync_all()?;
     }
-    File::open(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()?;
-    Ok((id, wave.duration_ms()))
+    File::open(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()
+}
+
+struct CheckedWav<'a> {
+    file: &'a mut File,
+    check: &'a dyn Fn(&File) -> io::Result<()>,
+}
+
+impl Read for CheckedWav<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        (self.check)(self.file)?;
+        self.file.read(buffer)
+    }
+}
+
+impl Seek for CheckedWav<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        (self.check)(self.file)?;
+        self.file.seek(position)
+    }
 }
 
 fn valid_asset_id(id: &str) -> bool {
@@ -438,7 +521,7 @@ impl StagedWav {
     fn create(path: &Path) -> io::Result<(Self, File)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

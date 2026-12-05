@@ -5,9 +5,11 @@ use koe_client_services::recording_assets::{self, ImportedRecording};
 use koe_engine::dji::import;
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, File},
+    io,
     path::{Component, Path, PathBuf},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
         Arc,
     },
@@ -52,11 +54,86 @@ fn file_stamp(_path: &Path) -> Option<FileStamp> {
     None
 }
 
+#[derive(Clone)]
+pub(super) struct MountedCase {
+    path: PathBuf,
+    identity: MountIdentity,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MountIdentity {
+    #[cfg(unix)]
+    filesystem: (u64, u64),
+    #[cfg(not(unix))]
+    created: std::time::SystemTime,
+}
+
+impl MountIdentity {
+    fn read(path: &Path) -> io::Result<Self> {
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Ok(Self {
+            #[cfg(unix)]
+            filesystem: {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.dev(), metadata.ino())
+            },
+            #[cfg(not(unix))]
+            created: metadata.created()?,
+        })
+    }
+}
+
+impl MountedCase {
+    pub(super) fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            identity: MountIdentity::read(path)?,
+            cancelled: Arc::default(),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn is_current(&self) -> bool {
+        !self.cancelled.load(Ordering::Acquire)
+            && MountIdentity::read(&self.path).is_ok_and(|identity| identity == self.identity)
+    }
+
+    fn check_source(&self, file: &File) -> io::Result<()> {
+        if !self.is_current() {
+            return Err(io::Error::other("DJI 充电仓已拔出或更换"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if file.metadata()?.dev() != self.identity.filesystem.0 {
+                return Err(io::Error::other("DJI 录音不在当前充电仓上"));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = file;
+        Ok(())
+    }
+}
+
 impl ImportCache {
-    fn prepare(&mut self, root: &Path, path: &Path, now: u64) -> Option<Arc<ImportedRecording>> {
+    fn prepare(
+        &mut self,
+        root: &Path,
+        path: &Path,
+        now: u64,
+        mounted: &MountedCase,
+    ) -> Option<Arc<ImportedRecording>> {
         let before = file_stamp(path);
         if let Some(cached) = self.0.get(path).filter(|cached| {
             before.as_ref() == Some(&cached.source)
+                && mounted.is_current()
                 && recording_assets::audio_path(root, &cached.record.id)
                     .ok()
                     .and_then(|owned| fs::symlink_metadata(owned).ok())
@@ -65,7 +142,12 @@ impl ImportCache {
             return Some(Arc::clone(&cached.record));
         }
         self.0.remove(path);
-        let record = Arc::new(recording_assets::import_recording(root, path, now).ok()?);
+        let record = Arc::new(
+            recording_assets::import_recording_checked(root, path, now, &|file| {
+                mounted.check_source(file)
+            })
+            .ok()?,
+        );
         if let Some(before) = before.filter(|stamp| file_stamp(path).as_ref() == Some(stamp)) {
             if self.0.len() >= 4096 {
                 self.0.pop_first();
@@ -83,6 +165,7 @@ impl ImportCache {
 }
 
 pub(super) struct ImportWorker {
+    mounted: MountedCase,
     results: Option<Receiver<ImportResult>>,
     thread: Option<JoinHandle<ImportCache>>,
 }
@@ -91,39 +174,53 @@ impl ImportWorker {
     pub(super) fn start(
         root: PathBuf,
         descriptor: Arc<DjiVolumeDescriptor>,
+        mounted: MountedCase,
         now: u64,
         offset: Option<i32>,
         mut cache: ImportCache,
     ) -> std::io::Result<Self> {
+        if !mounted.is_current() {
+            return Err(io::Error::other("DJI 充电仓已拔出或更换"));
+        }
+        let active_mount = mounted.clone();
         let (send, receive) = mpsc::sync_channel(8);
         let thread = thread::Builder::new()
             .name("koe-dji-import".into())
             .spawn(move || {
-                let mut paths: Vec<_> = descriptor
-                    .relative_wav_paths
-                    .iter()
-                    .map(|relative| safe_wav(&descriptor.mount_path, relative).ok())
-                    .collect();
+                let mut paths: Vec<_> = descriptor.relative_wav_paths.iter().collect();
                 paths.sort_by_cached_key(|path| {
-                    path.as_ref()
-                        .map(|path| (recording_timestamp(path, offset), path.clone()))
+                    (recording_timestamp(Path::new(path), offset), *path)
                 });
-                for path in paths {
-                    let result = path.and_then(|path| {
-                        cache
-                            .prepare(&root, &path, now)
-                            .map(|record| (record, path))
-                    });
-                    if send.send(result).is_err() {
+                for relative in paths {
+                    if !active_mount.is_current() {
+                        break;
+                    }
+                    let result = safe_wav(&descriptor.mount_path, relative)
+                        .ok()
+                        .and_then(|path| {
+                            cache
+                                .prepare(&root, &path, now, &active_mount)
+                                .map(|record| (record, path))
+                        });
+                    if !active_mount.is_current() || send.send(result).is_err() {
                         break;
                     }
                 }
                 cache
             })?;
         Ok(Self {
+            mounted,
             results: Some(receive),
             thread: Some(thread),
         })
+    }
+
+    pub(super) fn cancel(&self) {
+        self.mounted.cancel();
+    }
+
+    pub(super) fn source_is_current(&self) -> bool {
+        self.mounted.is_current()
     }
 
     pub(super) fn try_recv(&self) -> Result<ImportResult, TryRecvError> {
@@ -145,6 +242,7 @@ impl ImportWorker {
 
 impl Drop for ImportWorker {
     fn drop(&mut self) {
+        self.cancel();
         self.join();
     }
 }

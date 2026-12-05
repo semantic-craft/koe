@@ -396,6 +396,35 @@ fn truncated_status_preserves_the_last_complete_transmitter_snapshot() {
 }
 
 #[test]
+fn invalid_status_slots_preserve_the_last_ready_snapshot() {
+    let mut session = DjiSession::default();
+    session.set_connected(true);
+    let complete = status(&[(1, false, false)]);
+    session.ingest(&complete);
+    session.set_recording_active(true);
+    assert!(session.is_audio_ready());
+
+    let mut bad_tag = complete.payload().to_vec();
+    bad_tag[41] = 0x7f;
+    for invalid in [
+        status(&[(0x03, false, false)]),
+        decode(&frame(0x5b, 3, &bad_tag)),
+        status(&[(1, false, false), (1, true, true)]),
+    ] {
+        let update = session.ingest(&invalid);
+        assert!(
+            session.is_audio_ready(),
+            "an invalid slot cleared or changed the last TX"
+        );
+        assert!(!update.projection_changed());
+        assert!(update.events().is_empty());
+        assert!(!session
+            .poll_elapsed_ms(3_000)
+            .contains(&DjiEvent::AllTransmittersUnavailable));
+    }
+}
+
+#[test]
 fn generic_timestamp_is_not_evidence_of_a_dji_case() {
     let generic = vec!["20261203_120000.wav".to_owned()];
     let other = VolumeCandidate::new("other", "OTHER_RECORDER", true, generic.clone());

@@ -1,7 +1,7 @@
 //! Read-only charging-case discovery and workspace import custody.
 mod case_import;
 
-use self::case_import::{recording_timestamp, ImportCache, ImportWorker};
+use self::case_import::{recording_timestamp, ImportCache, ImportWorker, MountedCase};
 use crate::{KoeRuntime, SpeechEngine};
 use koe_client_base::atomic_fs::{reject_symlink_path, write_atomic_private};
 use koe_client_services::recording_assets::ImportedRecording;
@@ -107,6 +107,7 @@ struct ImportCounts {
 }
 
 struct ImportRequest {
+    mount: MountedCase,
     now: u64,
     speech_engine: SpeechEngine,
 }
@@ -260,7 +261,18 @@ impl DjiCase {
             };
             self.volumes.insert(id, volume);
         }
+        if let Some(job) = &self.active_import {
+            if !self.holds_descriptor(&job.descriptor) {
+                job.worker.cancel();
+            }
+        }
         auto
+    }
+
+    fn holds_descriptor(&self, descriptor: &Arc<DjiVolumeDescriptor>) -> bool {
+        self.volumes
+            .get(&descriptor.volume_id)
+            .is_some_and(|volume| Arc::ptr_eq(&volume.descriptor, descriptor))
     }
 
     pub(crate) fn importing(&self) -> bool {
@@ -293,6 +305,7 @@ impl DjiCase {
         let worker = ImportWorker::start(
             root.to_path_buf(),
             Arc::clone(&descriptor),
+            request.mount,
             request.now,
             offset,
             std::mem::take(&mut self.import_cache),
@@ -335,10 +348,21 @@ impl DjiCase {
         self.save_preferences(root, next)
     }
 
-    fn queue_import(&mut self, id: &str, request: ImportRequest) -> Result<(), String> {
+    fn queue_import(
+        &mut self,
+        id: &str,
+        now: u64,
+        speech_engine: SpeechEngine,
+    ) -> Result<(), String> {
         let volume = self.volumes.get_mut(id).ok_or("DJI 充电仓未挂载")?;
         if !volume.running && volume.queued.is_none() {
-            volume.queued = Some(request);
+            let mount = MountedCase::open(&volume.descriptor.mount_path)
+                .map_err(|error| format!("无法读取 DJI 充电仓：{error}"))?;
+            volume.queued = Some(ImportRequest {
+                mount,
+                now,
+                speech_engine,
+            });
             volume.counts = ImportCounts::default();
         }
         Ok(())
@@ -366,10 +390,15 @@ impl DjiCase {
             }
             return update;
         };
+        let current = self.holds_descriptor(&job.descriptor) && job.worker.source_is_current();
+        if !current {
+            job.worker.cancel();
+            self.cleanup_deferred = true;
+        }
         let mut done = false;
         for _ in 0..8 {
             match job.worker.try_recv() {
-                Ok(Some((record, path))) => {
+                Ok(Some((record, path))) if current && job.worker.source_is_current() => {
                     let created =
                         recording_timestamp(&path, job.offset).unwrap_or(record.created_at);
                     match commit(self, &record, created, &job.speech_engine) {
@@ -381,6 +410,10 @@ impl DjiCase {
                         }
                     }
                     update.changed = true;
+                }
+                Ok(Some(_)) => {
+                    job.worker.cancel();
+                    self.cleanup_deferred = true;
                 }
                 Ok(None) => {
                     job.counts.failed += 1;
@@ -402,7 +435,11 @@ impl DjiCase {
         {
             volume.counts = job.counts;
             volume.running = !done;
-            if done && job.counts.imported + job.counts.skipped > 0 {
+            if done
+                && current
+                && job.worker.source_is_current()
+                && job.counts.imported + job.counts.skipped > 0
+            {
                 if let Err(error) = self.remember(root, id) {
                     update.error = Some(error);
                 }
@@ -456,8 +493,7 @@ impl KoeRuntime {
             .provider_configuration()
             .speech_engine
             .clone();
-        self.dji_case
-            .queue_import(id, ImportRequest { now, speech_engine })
+        self.dji_case.queue_import(id, now, speech_engine)
     }
 
     pub(crate) fn poll_dji_import(&mut self) -> bool {

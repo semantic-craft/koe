@@ -1,5 +1,5 @@
 import Foundation
-import KoeAppleCore
+@testable import KoeAppleCore
 import Testing
 
 struct DjiHostIntegrationTests {
@@ -112,6 +112,61 @@ struct DjiHostIntegrationTests {
         #expect(store.djiSlice.volumes.first?.lastFailedCount == 0)
         #expect(store.records.count == 2)
         #expect(store.records.contains { $0.title == "DJI_01_20261203_120000" })
+    }
+
+    @Test @MainActor func manualImportScansForWavsAddedAfterMount() async throws {
+        let root = URL(fileURLWithPath: "/tmp/koe-dji-manual-\(UUID().uuidString.prefix(8))")
+        let mount = root.appendingPathComponent("case")
+        try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = HostSessionStore(workspacePath: root.appendingPathComponent("workspace").path)
+        defer { store.shutdown() }
+        let mounted = [DjiMountedVolume(stableID: "case", transientID: "transient:a", label: "DJI", mountURL: mount)]
+        try pcmFixture().write(to: mount.appendingPathComponent("before.wav"))
+        store.djiVolumesChanged(DjiVolumeScanner.scanMountedVolumes(mounted))
+        #expect(store.djiSlice.volumes.first?.wavCount == 1)
+        var later = pcmFixture()
+        later[later.count - 2] = 15
+        try later.write(to: mount.appendingPathComponent("after.wav"))
+        store.bridgeActions.rescanDjiVolumes = { [weak store] complete in
+            Task { @MainActor in
+                store?.djiVolumesChanged(DjiVolumeScanner.scanMountedVolumes(mounted))
+                complete()
+            }
+        }
+        store.importDjiVolume(volumeID: "case")
+        let deadline = ContinuousClock.now + .seconds(5)
+        while store.djiSlice.volumes.first?.importing != true, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(store.djiSlice.volumes.first?.importing == true)
+        try await waitForImport(store)
+        #expect(store.djiSlice.volumes.first?.wavCount == 2)
+        #expect(Set(store.records.map(\.title)) == ["before", "after"])
+    }
+
+    @Test @MainActor func duplicateVolumeUUIDsIsolateBothMountsAndPreserveOtherCases() async throws {
+        let root = URL(fileURLWithPath: "/tmp/koe-dji-distinct-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let candidates = try ["a", "b", "c"].map { label in
+            let mount = root.appendingPathComponent(label)
+            try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
+            try pcmFixture().write(to: mount.appendingPathComponent(label + ".wav"))
+            return DjiMountedVolume(stableID: label == "c" ? "unique" : "duplicate",
+                                    transientID: "transient:" + label, label: "DJI", mountURL: mount)
+        }
+        let store = HostSessionStore(workspacePath: root.appendingPathComponent("workspace").path)
+        defer { store.shutdown() }
+        store.djiVolumesChanged(DjiVolumeScanner.scanMountedVolumes(candidates))
+        #expect(Set(store.djiSlice.volumes.map(\.volumeId)) == ["transient:a", "transient:b", "unique"])
+        #expect(store.djiSlice.volumes.filter { !$0.canRemember }.count == 2)
+        store.importDjiVolume(volumeID: "unique")
+        let deadline = ContinuousClock.now + .seconds(5)
+        while store.records.isEmpty, ContinuousClock.now < deadline {
+            store.pollTimers(elapsedMs: 0)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(store.records.map(\.title) == ["c"])
     }
 
     private func pcmFixture() -> Data {

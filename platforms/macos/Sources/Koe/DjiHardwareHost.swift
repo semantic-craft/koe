@@ -36,6 +36,16 @@ final class DjiHardwareHost {
     func willSleep() { if active { usb.stop() } }
     func didWake() { if active { usb.start() } }
 
+    func rescanVolumes(completion: @escaping @MainActor @Sendable () -> Void) {
+        guard active, let requestStore = store() else { return }
+        volumes.rescan { [weak self, weak requestStore] in
+            DispatchQueue.main.async { [weak self, weak requestStore] in
+                guard let self, self.active, let requestStore, self.store() === requestStore else { return }
+                completion()
+            }
+        }
+    }
+
     func flush(_ packets: [DjiOutboundPacket]) {
         if active { usb.sendOutbound(packets: packets) }
     }

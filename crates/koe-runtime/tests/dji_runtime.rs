@@ -239,6 +239,115 @@ fn remembered_case_dispatch_defers_io_and_skips_unchanged_wav() {
     assert_eq!(fs::read(&source).unwrap(), changed);
 }
 
+fn wait_for_prepared_asset(root: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if fs::read_dir(root.join("audio")).is_ok_and(|files| {
+            files
+                .flatten()
+                .any(|file| file.path().extension().is_some_and(|ext| ext == "wav"))
+        }) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn removed_case_discards_prepared_import() {
+    verify_case_replacement(true);
+}
+
+#[test]
+fn replacement_at_same_mount_path_invalidates_running_import() {
+    verify_case_replacement(false);
+}
+
+fn verify_case_replacement(notify: bool) {
+    let tmp = Temp::new();
+    let volumes = Temp::new();
+    let mount = volumes.0.join("case");
+    fs::create_dir(&mount).unwrap();
+    let paths: Vec<_> = (0u16..12)
+        .map(|i| {
+            let name = format!("DJI_01_20261203_1200{i:02}.wav");
+            fs::write(mount.join(&name), wav(1, 16, &i.to_le_bytes())).unwrap();
+            name
+        })
+        .collect();
+    let mounted = |id: &str| {
+        json!({"type":"dji_volumes_changed","volumes":[{
+            "volumeId":id,"label":"DJI","mountPath":mount,"isRemovable":true,"relativeWavPaths":paths
+        }]})
+    };
+    let mut rt = KoeRuntime::open(&tmp.0).unwrap();
+    send(&mut rt, mounted("case"));
+    send(
+        &mut rt,
+        json!({"type":"import_dji_volume","volumeId":"case"}),
+    );
+    rt.poll_timers(0, NOW);
+    wait_for_prepared_asset(&tmp.0);
+
+    fs::rename(&mount, volumes.0.join("removed")).unwrap();
+    fs::create_dir(&mount).unwrap();
+    for name in &paths {
+        fs::write(mount.join(name), wav(1, 16, &255u16.to_le_bytes())).unwrap();
+    }
+    if notify {
+        send(&mut rt, json!({"type":"dji_volumes_changed","volumes":[]}));
+        send(&mut rt, mounted("different-case"));
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        rt.poll_timers(0, NOW);
+        let s = rt.snapshot(NOW);
+        assert_eq!(
+            s["records"],
+            json!([]),
+            "stale import published a recording"
+        );
+        if s["lifecycle"]["keepAwake"] == false {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{s}");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(fs::read_dir(tmp.0.join("audio")).unwrap().count(), 0);
+}
+
+#[test]
+fn queued_case_does_not_adopt_a_replacement_mount() {
+    let tmp = Temp::new();
+    let volumes = Temp::new();
+    let mount = volumes.0.join("case");
+    fs::create_dir(&mount).unwrap();
+    let name = "DJI_01_20261203_120000.wav";
+    fs::write(mount.join(name), wav(1, 16, &1u16.to_le_bytes())).unwrap();
+    let mut rt = KoeRuntime::open(&tmp.0).unwrap();
+    send(
+        &mut rt,
+        json!({"type":"dji_volumes_changed","volumes":[{
+            "volumeId":"case","label":"DJI","mountPath":mount,"isRemovable":true,"relativeWavPaths":[name]
+        }]}),
+    );
+    send(
+        &mut rt,
+        json!({"type":"import_dji_volume","volumeId":"case"}),
+    );
+
+    fs::rename(&mount, volumes.0.join("removed")).unwrap();
+    fs::create_dir(&mount).unwrap();
+    fs::write(mount.join(name), wav(1, 16, &2u16.to_le_bytes())).unwrap();
+    let done = wait_for_import(&mut rt);
+    assert_eq!(
+        done["records"],
+        json!([]),
+        "queued import adopted a different mount"
+    );
+}
+
 #[test]
 fn append_only_import_and_persistence() {
     let tmp = Temp::new();

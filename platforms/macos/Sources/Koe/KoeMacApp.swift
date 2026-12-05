@@ -3,7 +3,6 @@ import Foundation
 import KoeMacUI
 import os
 import SwiftUI
-
 @MainActor
 public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let sessionHolder = KoeSessionHolder()
@@ -31,6 +30,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                 requestBleScan: { [weak self] in self?.handleBleScanRequest() },
                 flushBleOutbound: { [weak self] in self?.bluetoothBridge.flushOutboundFrames() },
                 flushDjiOutbound: { [weak self] in self?.djiHardware.flush($0) },
+                rescanDjiVolumes: { [weak self] in self?.djiHardware.rescanVolumes(completion: $0) },
                 resumeMicrophone: { [weak self] in self?.capture.resume() },
                 openExternalURL: { url in KoeAppDelegate.openValidatedExternalURL(url) },
                 revealPathInFinder: { [weak self] path in

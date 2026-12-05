@@ -270,7 +270,11 @@ extension HostSessionStore {
 }
 
 extension HostSessionStore {
-    public func importDjiVolume(volumeID: String) { send(.importDjiVolume(volumeId: volumeID)) }
+    public func importDjiVolume(volumeID: String) {
+        bridgeActions.rescanDjiVolumes { [weak self] in
+            self?.send(.importDjiVolume(volumeId: volumeID))
+        }
+    }
     public func setDjiAutoImport(_ enabled: Bool) { send(.setDjiAutoImport(enabled: enabled)) }
     public func rememberDjiVolume(volumeID: String) { send(.rememberDjiVolume(volumeId: volumeID)) }
     public func djiUsbConnected(productID: UInt16) { send(.djiUsbConnected(productId: productID)) }
