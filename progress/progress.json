@@ -349,9 +349,15 @@
         "reason": null,
         "state": "open",
         "updated_at": "2026-12-05T01:52:10Z"
+      },
+      {
+        "number": 871,
+        "reason": null,
+        "state": "open",
+        "updated_at": "2026-12-06T20:33:33Z"
       }
     ],
-    "main": "6e6591a4562aa153bb39b2c394bd204d3da9e677",
+    "main": "5345982a4b2ce9c225ec80eefb8b26c9492f4ac1",
     "open_pulls": [],
     "pulls": [
       {
@@ -1505,6 +1511,46 @@
         "merged": true,
         "number": 864,
         "state": "closed"
+      },
+      {
+        "base": "4689496161bdd4aef5cccf5e42e43657a2a1789e",
+        "head": "1c947523c9b5cc70938f726d8d94de4834c3bcd5",
+        "merge_commit": "03084abb53e9b921b994cece555440f287f0e673",
+        "merged": true,
+        "number": 866,
+        "state": "closed"
+      },
+      {
+        "base": "03084abb53e9b921b994cece555440f287f0e673",
+        "head": "5213d7d708ef45c3addbe690c64125ce771781f9",
+        "merge_commit": "4844011746f58885650cd7e3191b60c2ed3f26bd",
+        "merged": true,
+        "number": 867,
+        "state": "closed"
+      },
+      {
+        "base": "4844011746f58885650cd7e3191b60c2ed3f26bd",
+        "head": "3d4dafebb147283b02f398f1219ef69f64842702",
+        "merge_commit": "b3974cfabec6d799099ad3a95a746bcea6a88bb9",
+        "merged": true,
+        "number": 868,
+        "state": "closed"
+      },
+      {
+        "base": "b3974cfabec6d799099ad3a95a746bcea6a88bb9",
+        "head": "8e888adbc51f19dd6ce962b9185e61409312d42c",
+        "merge_commit": "186b5d149d17ec12f56ca1204b52729218d53b36",
+        "merged": true,
+        "number": 869,
+        "state": "closed"
+      },
+      {
+        "base": "186b5d149d17ec12f56ca1204b52729218d53b36",
+        "head": "929508127971119f91c99fbaa11ae227296dfe49",
+        "merge_commit": "5345982a4b2ce9c225ec80eefb8b26c9492f4ac1",
+        "merged": true,
+        "number": 870,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -1574,7 +1620,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-06T16:45:29.724345Z",
+  "observed_at": "2026-12-06T20:36:50.984522Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -2532,10 +2578,49 @@
             }
           ],
           "id": "dji-mic-mini-2s-case-integration",
-          "next": "运行 ./scripts/install-macos.sh 更新签名版 /Applications/Koe.app 后按 #863 完成桌面 UI 验收。",
+          "next": "运行 ./scripts/install-macos.sh 更新签名版 /Applications/Koe.app 后按 #863 与 #871 完成桌面 UI 与真机验收。",
           "status": "done",
           "summary": "PR #859（d8058bd）交付 RX IF4 Bulk 状态流与充电仓有界只读 WAV 导入；PR #864（6e6591a）结合 Helios 真机实测修复 DjiUsbBulkBridge 插件句柄生命周期（消除首包 0xe00002cd 秒断）、充电仓 NO NAME 双盘 TX01/TX02_MIC..._orig.wav 识别与标签区分、非 ASCII 词干边界守卫，以及 DJI 24-bit Broadcast WAV 含块头 +8 长度兼容。",
           "title": "DJI Mic Mini 2S 接收器联动与充电仓导入"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "file",
+              "note": "DJI-First 产品架构基线、7 项锁定决策与四阶段演进路线。",
+              "ref": "docs/adr/0006-dji-first-product-architecture.md"
+            },
+            {
+              "kind": "pull",
+              "note": "PR 0：入库 ADR 0006 架构文档基线（03084ab）。",
+              "ref": 866
+            },
+            {
+              "kind": "pull",
+              "note": "Wave 1：DJI 升格唯一一等硬件、Auto 音源优先级与录音豆折叠降级（4844011）。",
+              "ref": 867
+            },
+            {
+              "kind": "pull",
+              "note": "Wave 2：TX 实体键闪记联动、智能分流、重叠去重补尾与三重核验安全清理（b3974cf）。",
+              "ref": 868
+            },
+            {
+              "kind": "pull",
+              "note": "Wave 3：6 项精选双向 DUML v2 硬件控制、回读真相源与硬件设置抽屉（186b5d1）。",
+              "ref": 869
+            },
+            {
+              "kind": "pull",
+              "note": "Wave 4：跨卷 2TX 单人接力/重叠合轨、NCC 精对齐说话人分离与桌面 RX 立体声 L/R 分轨（5345982）。",
+              "ref": 870
+            }
+          ],
+          "id": "dji-first-architecture-waves-1-4",
+          "next": "按 #871 运行 ./scripts/install-macos.sh 安装签名版 Koe.app 并完成 Waves 1–4 实体双 TX 真机验收。",
+          "status": "done",
+          "summary": "PR #866–#870 完整交付 ADR 0006 四波代码演进：DJI 唯一主角三态投影与防录空优先级（Wave 1）、TX 内录键闪记联动/智能路由/重叠备份轨补尾/三重核验安全清理（Wave 2）、6 项双向 DUML 控制与回读抽屉（Wave 3）、跨卷 2TX NCC 精对齐合轨/双轨转写说话人分离与桌面实时 RX 立体声 L/R 分轨（Wave 4）。全量自动化门禁与 CI 已通过并合入 main，真机与签名安装验收拆至 #871。",
+          "title": "DJI-First 架构演进（Waves 1–4）"
         }
       ],
       "title": "当前产品实现"
@@ -3455,8 +3540,18 @@
           "evidence": [
             {
               "kind": "issue",
-              "note": "开放真机验收单：签名版 Koe.app 连接实体 DJI Mic Mini 2S RX、TX 与充电仓验收清单。",
+              "note": "开放真机验收单：DJI-First Waves 1–4（#866–#870）实体双 TX、DUML 控制与签名安装验收清单。",
+              "ref": 871
+            },
+            {
+              "kind": "issue",
+              "note": "开放真机验收单：基础集成（#859/#864）签名版 Koe.app 30 秒三动作验收清单。",
               "ref": 863
+            },
+            {
+              "kind": "pull",
+              "note": "Wave 1–4 代码与自动化测试已全部合入 main（#866–#870），实体硬件待真机核验。",
+              "ref": 870
             },
             {
               "kind": "pull",
@@ -3470,9 +3565,9 @@
             }
           ],
           "id": "dji-mic-mini-2s-hardware-acceptance",
-          "next": "运行 ./scripts/install-macos.sh 安装包含 #864 的签名版 Koe.app，核对侧栏胶囊、3 秒防录空停录与充电仓导入界面。",
+          "next": "运行 ./scripts/install-macos.sh 安装包含 #866–#870 的签名版 Koe.app，按 #863 与 #871 核对主角 UI、实体键与 Responsay 零冲突、6 项 DUML 写回读及双 TX 跨卷 NCC 合轨与立体声 L/R 分轨。",
           "status": "unverified",
-          "summary": "已在 Helios 隔离临时工作区完成只读真机验证（0x2CA3:0x4015 RX 稳定收包且与 Responsay IF0 共存，充电仓双盘 6 段 24-bit 48 kHz BWF 零失败导入、原卡零改动）；签名版 /Applications/Koe.app 安装及桌面 UI 交互仍待按 #863 验收。",
+          "summary": "已在 Helios 隔离临时工作区完成基础底座只读真机验证（0x2CA3:0x4015 RX 稳定收包且与 Responsay IF0 共存，充电仓双盘 24-bit 48 kHz BWF 零失败导入、原卡零改动）；Waves 1–4（#866–#870）代码与自动化门禁已合入 main，签名版 /Applications/Koe.app 安装及全量实体双 TX 真机验收待按 #863 与 #871 执行。",
           "title": "DJI Mic Mini 2S 签名版真机验收"
         }
       ],
@@ -4197,7 +4292,8 @@
       829,
       834,
       850,
-      863
+      863,
+      871
     ],
     "pulls": [
       589,
@@ -4343,7 +4439,12 @@
       853,
       859,
       860,
-      864
+      864,
+      866,
+      867,
+      868,
+      869,
+      870
     ]
   },
   "visibility": "PUBLIC"
