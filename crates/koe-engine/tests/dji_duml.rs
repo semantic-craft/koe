@@ -470,6 +470,10 @@ fn real_dji_mic_mini_2s_tx2_online_frame_and_no_name_case_volumes() {
     assert!(!tx2.internal_recording());
     assert_eq!(tx2.recording_time_total_tenths(), 295);
     assert_eq!(tx2.recording_time_remaining_tenths(), 293);
+    assert!(!tx2.mic_led_off());
+    assert_eq!(tx2.noise_cancellation(), DjiNoiseCancellation::Off);
+    assert_eq!(tx2.auto_record_mode(), DjiAutoRecordMode::Off);
+    assert!(tx2.low_battery_auto_record());
 
     // Real DJI Mic Mini 2S charging-case FAT32 volumes mount as "NO NAME" with TX_MIC.../TXnn_MICnnn_..._orig.wav.
     let tx1_vol = VolumeCandidate::new(
@@ -663,4 +667,198 @@ fn wave2_smart_routing_overlap_dedup_and_backup_lane_validation() {
         RecordMode::Meeting
     );
     assert!(restored.record("imp-long").unwrap().all_day.is_none());
+}
+
+#[test]
+fn wave3_duml_readback_builders_ack_and_format_prohibition() {
+    // 1. Read-back parsing for LED off, AI NC (Off/Basic/Strong), Auto Record (Off/Startup/WithRx),
+    //    orthogonal low-battery auto-rec, and RX channel mode + safety track + NC mirror.
+    let make_custom_status = |rx_p9: u8, rx_p10: u8, rx_p37: u8, s6: u8, s7: u8, s11: u8, s31: u8| {
+        let mut payload = RX[11..52].to_vec();
+        payload[9] = rx_p9;
+        payload[10] = rx_p10;
+        payload[37] = rx_p37;
+        let mut slot = [0u8; 32];
+        slot[0] = 2;
+        slot[1] = 1; // TX1
+        slot[6] = s6;
+        slot[7] = s7;
+        slot[9] = 0x08; // float32 on
+        slot[11] = s11;
+        slot[31] = s31;
+        payload.extend(slot);
+        decode(&frame(0x5b, 3, &payload))
+    };
+
+    let mut session = DjiSession::default();
+    session.set_connected(true);
+
+    // Off / Basic / Strong NC + LED off + Startup/WithRx + low-battery orthogonal.
+    session.ingest(&make_custom_status(
+        0x20, // RX NC on, basic
+        0x34, // RX stereo (0x04)
+        0x40, // RX safety track
+        0x02, // TX mic LED off
+        0x05, // TX battery 1, NC on (0x01)
+        0x10, // low-battery auto-rec on
+        0x10, // Startup auto-rec
+    ));
+    let rx = session.rx().unwrap();
+    assert_eq!(rx.channel_mode(), DjiChannelMode::Stereo);
+    assert!(rx.safety_track());
+    assert_eq!(rx.noise_cancellation(), DjiNoiseCancellation::Basic);
+    let tx = session.tx(0).unwrap();
+    assert!(tx.mic_led_off());
+    assert_eq!(tx.noise_cancellation(), DjiNoiseCancellation::Basic);
+    assert_eq!(tx.auto_record_mode(), DjiAutoRecordMode::Startup);
+    assert!(tx.low_battery_auto_record());
+
+    session.ingest(&make_custom_status(
+        0x28, // RX NC on + strong (0x20 | 0x08)
+        0x38, // RX quadraphonic (0x08)
+        0x00,
+        0x20, // TX LED on, NC strong (0x20)
+        0x05, // TX NC on (0x01)
+        0x00, // low-battery auto-rec off
+        0x20, // WithRx auto-rec
+    ));
+    let rx = session.rx().unwrap();
+    assert_eq!(rx.channel_mode(), DjiChannelMode::Quadraphonic);
+    assert_eq!(rx.noise_cancellation(), DjiNoiseCancellation::Strong);
+    let tx = session.tx(0).unwrap();
+    assert!(!tx.mic_led_off());
+    assert_eq!(tx.noise_cancellation(), DjiNoiseCancellation::Strong);
+    assert_eq!(tx.auto_record_mode(), DjiAutoRecordMode::WithRx);
+    assert!(!tx.low_battery_auto_record());
+
+    // When NC switch bit (slot[7] & 0x01) is 0, NC is Off even if strong bit (slot[6] & 0x20) is set.
+    session.ingest(&make_custom_status(0x08, 0x30, 0x00, 0x20, 0x04, 0x00, 0x00));
+    assert_eq!(session.rx().unwrap().channel_mode(), DjiChannelMode::Mono);
+    assert_eq!(session.rx().unwrap().noise_cancellation(), DjiNoiseCancellation::Off);
+    assert_eq!(session.tx(0).unwrap().noise_cancellation(), DjiNoiseCancellation::Off);
+    assert_eq!(session.tx(0).unwrap().auto_record_mode(), DjiAutoRecordMode::Off);
+
+    // 2. Exact wire bytes for all 6 curated controls.
+    // (1) 32-bit Float internal recording: Per-TX, cmd 0x0c, 0x00/0x01
+    let f32_on = encode_set_tx_float32(10, 1, true).unwrap();
+    assert_eq!(f32_on, encode_set_param(10, DjiNodeAddr::Tx2, 0x0c, 0x01));
+    let f32_off = encode_set_tx_float32(11, 3, false).unwrap();
+    assert_eq!(f32_off, encode_set_param(11, DjiNodeAddr::Tx4, 0x0c, 0x00));
+    assert!(encode_set_tx_float32(12, 4, true).is_none());
+
+    // (2) Mic LED off: AllTx (0xffff), cmd 0x0a, INVERTED (0x02 off / 0x00 on)
+    let led_off = encode_set_mic_led_off(12, true);
+    assert_eq!(led_off, encode_set_param(12, DjiNodeAddr::AllTx, 0x0a, 0x02));
+    let led_on = encode_set_mic_led_off(13, false);
+    assert_eq!(led_on, encode_set_param(13, DjiNodeAddr::AllTx, 0x0a, 0x00));
+
+    // (3) AI Noise Cancellation: AllTx, dual cmd 0x38 + 0x37 (NEVER BLE 0x0e / 0x1d)
+    let nc_off = encode_set_noise_cancellation(20, DjiNoiseCancellation::Off);
+    assert_eq!(nc_off, vec![encode_set_param(20, DjiNodeAddr::AllTx, 0x38, 0x00)]);
+    let nc_basic = encode_set_noise_cancellation(21, DjiNoiseCancellation::Basic);
+    assert_eq!(
+        nc_basic,
+        vec![
+            encode_set_param(21, DjiNodeAddr::AllTx, 0x38, 0x01),
+            encode_set_param(22, DjiNodeAddr::AllTx, 0x37, 0x00),
+        ]
+    );
+    let nc_strong = encode_set_noise_cancellation(23, DjiNoiseCancellation::Strong);
+    assert_eq!(
+        nc_strong,
+        vec![
+            encode_set_param(23, DjiNodeAddr::AllTx, 0x38, 0x01),
+            encode_set_param(24, DjiNodeAddr::AllTx, 0x37, 0x01),
+        ]
+    );
+    for pkt in nc_off.iter().chain(&nc_basic).chain(&nc_strong) {
+        assert_ne!(pkt[16], 0x0e, "must never use BLE NC opcode 0x0e");
+        assert_ne!(pkt[16], 0x1d, "must never use BLE NC opcode 0x1d");
+    }
+
+    // (4) Auto internal recording policy: Per-TX, 0x3e (0/1/2) + orthogonal 0x2b (0/1)
+    assert_eq!(
+        encode_set_tx_auto_record_mode(30, 0, DjiAutoRecordMode::Off).unwrap(),
+        encode_set_param(30, DjiNodeAddr::Tx1, 0x3e, 0x00)
+    );
+    assert_eq!(
+        encode_set_tx_auto_record_mode(31, 0, DjiAutoRecordMode::Startup).unwrap(),
+        encode_set_param(31, DjiNodeAddr::Tx1, 0x3e, 0x01)
+    );
+    assert_eq!(
+        encode_set_tx_auto_record_mode(32, 2, DjiAutoRecordMode::WithRx).unwrap(),
+        encode_set_param(32, DjiNodeAddr::Tx3, 0x3e, 0x02)
+    );
+    assert_eq!(
+        encode_set_tx_low_battery_auto_record(33, 1, true).unwrap(),
+        encode_set_param(33, DjiNodeAddr::Tx2, 0x2b, 0x01)
+    );
+    assert_eq!(
+        encode_set_tx_low_battery_auto_record(34, 1, false).unwrap(),
+        encode_set_param(34, DjiNodeAddr::Tx2, 0x2b, 0x00)
+    );
+
+    // (5) RX channel mode (0x08: 0/2/4) + safety track (0x21: 0/1)
+    assert_eq!(
+        encode_set_rx_channel_mode(40, DjiChannelMode::Mono),
+        encode_set_param(40, DjiNodeAddr::Rx, 0x08, 0x00)
+    );
+    assert_eq!(
+        encode_set_rx_channel_mode(41, DjiChannelMode::Stereo),
+        encode_set_param(41, DjiNodeAddr::Rx, 0x08, 0x02)
+    );
+    assert_eq!(
+        encode_set_rx_channel_mode(42, DjiChannelMode::Quadraphonic),
+        encode_set_param(42, DjiNodeAddr::Rx, 0x08, 0x04)
+    );
+    assert_eq!(
+        encode_set_rx_safety_track(43, true),
+        encode_set_param(43, DjiNodeAddr::Rx, 0x21, 0x01)
+    );
+    assert_eq!(
+        encode_set_rx_safety_track(44, false),
+        encode_set_param(44, DjiNodeAddr::Rx, 0x21, 0x00)
+    );
+
+    // (6) Remote start/stop TX internal recording: Per-TX, cmd 0x02, 0x00/0x01
+    assert_eq!(
+        encode_set_tx_internal_recording(50, 0, true).unwrap(),
+        encode_set_param(50, DjiNodeAddr::Tx1, 0x02, 0x01)
+    );
+    assert_eq!(
+        encode_set_tx_internal_recording(51, 0, false).unwrap(),
+        encode_set_param(51, DjiNodeAddr::Tx1, 0x02, 0x00)
+    );
+
+    // 3. HARD SAFETY PROHIBITION: cmd 0x07 (format/wipe TX storage) MUST be rejected by queue_command!
+    let forbidden_format_tx1 = encode_set_param(99, DjiNodeAddr::Tx1, 0x07, 0x01);
+    let forbidden_format_all = encode_set_param(100, DjiNodeAddr::AllTx, 0x07, 0x00);
+    assert!(
+        !session.queue_command(&forbidden_format_tx1),
+        "cmd 0x07 (format TX storage) must NEVER be queued"
+    );
+    assert!(
+        !session.queue_command(&forbidden_format_all),
+        "cmd 0x07 (format AllTx storage) must NEVER be queued"
+    );
+    assert!(session.drain_ready_outbound(0).is_none());
+
+    // 4. Dual-command NC throttling (250ms cooldown between 0x38 and 0x37).
+    for cmd in &nc_strong {
+        assert!(session.queue_command(cmd));
+    }
+    assert_eq!(session.drain_ready_outbound(0).as_deref(), Some(&nc_strong[0][..]));
+    assert!(session.drain_ready_outbound(249).is_none());
+    assert_eq!(session.drain_ready_outbound(1).as_deref(), Some(&nc_strong[1][..]));
+
+    // 5. 14-byte DUML ACK frame parsing (cmd_set=0x5b, cmd_id=0x01, packet_type=0x80).
+    let mut ack_bytes = vec![0x55, 0x0e, 0x04, 0x00, 0x5a, 0x02, 0x17, 0x00, 0x80, 0x5b, 0x01, 0x00];
+    ack_bytes[3] = crc8_duml(&ack_bytes[..3]);
+    ack_bytes.extend(crc16_duml(&ack_bytes).to_le_bytes());
+    let ack_frame = decode(&ack_bytes);
+    let ack_update = session.ingest(&ack_frame);
+    assert_eq!(
+        ack_update.events(),
+        [DjiEvent::CommandAck { seq: 0x0017, status: 0 }]
+    );
 }

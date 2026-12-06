@@ -132,6 +132,26 @@ impl KoeRuntime {
             HostIntent::SetDjiTxQuickNoteSync { enabled } => {
                 self.dji_case.set_tx_quick_note_sync(&self.root, enabled)?
             }
+            HostIntent::SetDjiTxFloat32 { slot, enabled } => {
+                self.dji.set_tx_float32(slot, enabled)?
+            }
+            HostIntent::SetDjiMicLedOff { enabled } => self.dji.set_mic_led_off(enabled)?,
+            HostIntent::SetDjiNoiseCancellation { level } => {
+                self.dji.set_noise_cancellation(&level)?
+            }
+            HostIntent::SetDjiTxAutoRecordMode { slot, mode } => {
+                self.dji.set_tx_auto_record_mode(slot, &mode)?
+            }
+            HostIntent::SetDjiTxLowBatteryAutoRecord { slot, enabled } => {
+                self.dji.set_tx_low_battery_auto_record(slot, enabled)?
+            }
+            HostIntent::SetDjiRxChannelMode { mode } => self.set_dji_rx_channel_mode(&mode)?,
+            HostIntent::SetDjiRxSafetyTrack { enabled } => {
+                self.set_dji_rx_safety_track(enabled)?
+            }
+            HostIntent::SetDjiTxInternalRecording { slot, active } => {
+                self.dji.set_tx_internal_recording(slot, active, now)?
+            }
             HostIntent::RememberDjiVolume { volume_id } => self.dji_case.remember(&self.root, &volume_id)?,
             HostIntent::CleanVerifiedDjiVolume {
                 volume_id,

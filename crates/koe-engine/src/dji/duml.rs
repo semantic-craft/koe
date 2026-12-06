@@ -10,6 +10,10 @@ const MAX_FRAME: usize = 512;
 const HEADER: usize = 11;
 const MAX_OUTBOUND: usize = 64;
 
+/// HARD SAFETY PROHIBITION: DUML command `0x07` formats/wipes TX internal storage
+/// without confirmation. Koe must NEVER encode or queue this command.
+pub const FORBIDDEN_FORMAT_TX_STORAGE_CMD: u8 = 0x07;
+
 /// Delay before reporting all transmitters unavailable during recording.
 pub const ALL_TX_UNAVAILABLE_DEBOUNCE_MS: u64 = 3_000;
 /// Minimum elapsed time between successive outbound writes.
@@ -306,12 +310,108 @@ impl DjiIdentity {
     }
 }
 
+/// Receiver output channel mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DjiChannelMode {
+    /// Single combined mono channel (`0x08` = `0x00`).
+    Mono,
+    /// Dual stereo split L=TX1 / R=TX2 (`0x08` = `0x02`).
+    Stereo,
+    /// Quadraphonic 4-channel output (`0x08` = `0x04`; reboots RX).
+    Quadraphonic,
+}
+
+impl DjiChannelMode {
+    /// Stable wire/JSON identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mono => "mono",
+            Self::Stereo => "stereo",
+            Self::Quadraphonic => "quadraphonic",
+        }
+    }
+
+    /// Parses a wire/JSON channel mode string.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "mono" => Some(Self::Mono),
+            "stereo" => Some(Self::Stereo),
+            "quadraphonic" => Some(Self::Quadraphonic),
+            _ => None,
+        }
+    }
+}
+
+/// Transmitter AI noise cancellation tier (USB DUML `0x38` + `0x37`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DjiNoiseCancellation {
+    /// Disabled (`0x38` = `0x00`).
+    Off,
+    /// Enabled, basic tier (`0x38` = `0x01`, `0x37` = `0x00`).
+    Basic,
+    /// Enabled, strong tier (`0x38` = `0x01`, `0x37` = `0x01`).
+    Strong,
+}
+
+impl DjiNoiseCancellation {
+    /// Stable wire/JSON identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Basic => "basic",
+            Self::Strong => "strong",
+        }
+    }
+
+    /// Parses a wire/JSON noise cancellation tier.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "basic" => Some(Self::Basic),
+            "strong" => Some(Self::Strong),
+            _ => None,
+        }
+    }
+}
+
+/// Transmitter automatic internal recording policy (`0x3e`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DjiAutoRecordMode {
+    /// Disabled (`0x3e` = `0x00`).
+    Off,
+    /// Automatically record when transmitter powers on (`0x3e` = `0x01`).
+    Startup,
+    /// Automatically record when linked with receiver (`0x3e` = `0x02`).
+    WithRx,
+}
+
+impl DjiAutoRecordMode {
+    /// Stable wire/JSON identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Startup => "startup",
+            Self::WithRx => "with_rx",
+        }
+    }
+
+    /// Parses a wire/JSON automatic internal recording policy.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "startup" => Some(Self::Startup),
+            "with_rx" => Some(Self::WithRx),
+            _ => None,
+        }
+    }
+}
+
 /// Latest receiver status (no serial or address identifiers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DjiRxStatus {
     battery_level: u8,
     flags: u8,
-    camera_power: bool,
+    rx_feature_flags: u8,
     gain_db: i8,
     audio_flags: u8,
 }
@@ -321,7 +421,7 @@ impl DjiRxStatus {
         Self {
             battery_level: (payload[10] >> 5) & 7,
             flags: payload[10] & 0x1d,
-            camera_power: payload[9] & 0x80 != 0,
+            rx_feature_flags: payload[9] & 0xa8,
             gain_db: payload[11] as i8,
             audio_flags: payload[37] & 0x52,
         }
@@ -342,13 +442,33 @@ impl DjiRxStatus {
     pub fn quadraphonic(&self) -> bool {
         self.flags & 8 != 0
     }
+    /// Active receiver channel mode derived from `stereo` / `quadraphonic` flags.
+    pub fn channel_mode(&self) -> DjiChannelMode {
+        if self.quadraphonic() {
+            DjiChannelMode::Quadraphonic
+        } else if self.stereo() {
+            DjiChannelMode::Stereo
+        } else {
+            DjiChannelMode::Mono
+        }
+    }
     /// Automatic power-off enabled.
     pub fn auto_off(&self) -> bool {
         self.flags & 1 != 0
     }
     /// Camera-controlled receiver power enabled.
     pub fn camera_power(&self) -> bool {
-        self.camera_power
+        self.rx_feature_flags & 0x80 != 0
+    }
+    /// Mirrored AI noise cancellation tier reported on the receiver (`payload[9]`).
+    pub fn noise_cancellation(&self) -> DjiNoiseCancellation {
+        if self.rx_feature_flags & 0x20 == 0 {
+            DjiNoiseCancellation::Off
+        } else if self.rx_feature_flags & 0x08 != 0 {
+            DjiNoiseCancellation::Strong
+        } else {
+            DjiNoiseCancellation::Basic
+        }
     }
     /// Receiver gain in dB.
     pub fn gain_db(&self) -> i8 {
@@ -373,7 +493,11 @@ impl DjiRxStatus {
 pub struct DjiTxStatus {
     battery_level: u8,
     charging: bool,
+    mic_led_off: bool,
+    noise_cancellation: DjiNoiseCancellation,
     recording_flags: u8,
+    auto_record_mode: DjiAutoRecordMode,
+    low_battery_auto_record: bool,
     transmitter_gain_db: i8,
     recording_time_total_tenths: u16,
     recording_time_remaining_tenths: u16,
@@ -381,10 +505,30 @@ pub struct DjiTxStatus {
 
 impl DjiTxStatus {
     fn parse(slot: &[u8]) -> Self {
+        let nc_enabled = slot[7] & 0x01 != 0;
+        let nc_strong = slot[6] & 0x20 != 0;
+        let noise_cancellation = if !nc_enabled {
+            DjiNoiseCancellation::Off
+        } else if nc_strong {
+            DjiNoiseCancellation::Strong
+        } else {
+            DjiNoiseCancellation::Basic
+        };
+        let auto_record_mode = if slot[31] & 0x10 != 0 {
+            DjiAutoRecordMode::Startup
+        } else if slot[31] & 0x20 != 0 {
+            DjiAutoRecordMode::WithRx
+        } else {
+            DjiAutoRecordMode::Off
+        };
         Self {
             battery_level: (slot[7] >> 2) & 7,
             charging: slot[7] & 2 != 0,
+            mic_led_off: slot[6] & 0x02 != 0,
+            noise_cancellation,
             recording_flags: slot[9] & 0x38,
+            auto_record_mode,
+            low_battery_auto_record: slot[11] & 0x10 != 0,
             transmitter_gain_db: slot[13] as i8,
             recording_time_total_tenths: u16::from_le_bytes([slot[14], slot[15]]),
             recording_time_remaining_tenths: u16::from_le_bytes([slot[16], slot[17]]),
@@ -398,6 +542,14 @@ impl DjiTxStatus {
     pub fn charging(&self) -> bool {
         self.charging
     }
+    /// Whether transmitter LED is turned off (`slot[6] & 0x02`, true = LED off / stealth mode).
+    pub fn mic_led_off(&self) -> bool {
+        self.mic_led_off
+    }
+    /// AI noise cancellation tier (`slot[7] & 0x01` + `slot[6] & 0x20`).
+    pub fn noise_cancellation(&self) -> DjiNoiseCancellation {
+        self.noise_cancellation
+    }
     /// On-transmitter recording active.
     pub fn internal_recording(&self) -> bool {
         self.recording_flags & 0x10 != 0
@@ -409,6 +561,14 @@ impl DjiTxStatus {
     /// Low-cut filter enabled.
     pub fn low_cut(&self) -> bool {
         self.recording_flags & 0x20 != 0
+    }
+    /// Automatic internal recording mode (`slot[31] & 0x10` = Startup, `& 0x20` = WithRx).
+    pub fn auto_record_mode(&self) -> DjiAutoRecordMode {
+        self.auto_record_mode
+    }
+    /// Orthogonal low-battery automatic internal recording safeguard (`slot[11] & 0x10`).
+    pub fn low_battery_auto_record(&self) -> bool {
+        self.low_battery_auto_record
     }
     /// Transmitter gain in dB.
     pub fn transmitter_gain_db(&self) -> i8 {
@@ -435,6 +595,13 @@ pub enum DjiEvent {
         slot: usize,
         /// New internal recording status.
         active: bool,
+    },
+    /// Receiver acknowledged a DUML v2 parameter/time write (`cmd_set=0x5b, cmd_id=0x01, type=0x80`).
+    CommandAck {
+        /// DUML sequence number echoed from the write frame.
+        seq: u16,
+        /// Device ACK result code (`0x00` = success).
+        status: u8,
     },
 }
 
@@ -474,6 +641,19 @@ pub enum DjiNodeAddr {
     AllTx = 0xffff,
 }
 
+impl DjiNodeAddr {
+    /// Maps a zero-based transmitter slot (`0..=3`) to its logical DUML address.
+    pub const fn from_tx_slot(slot: usize) -> Option<Self> {
+        match slot {
+            0 => Some(Self::Tx1),
+            1 => Some(Self::Tx2),
+            2 => Some(Self::Tx3),
+            3 => Some(Self::Tx4),
+            _ => None,
+        }
+    }
+}
+
 /// Validated local time for DJI clock synchronization (2000 through 2099).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DjiClockTime {
@@ -503,6 +683,9 @@ pub fn encode_set_time(seq: u16, dt: DjiClockTime) -> [u8; 29] {
 }
 
 /// Encodes a 22-byte parameter write to a logical RX/TX target.
+///
+/// Safety note: command `0x07` (format/wipe TX storage) is strictly prohibited
+/// and is rejected unconditionally by [`DjiSession::queue_command`].
 pub fn encode_set_param(seq: u16, target: DjiNodeAddr, cmd: u8, value: u8) -> [u8; 22] {
     let mut raw = [
         0x55, 0x16, 4, 0, 2, 0x5a, 0, 0, 0x40, 0x5b, 1, 2, 0, 0, 0, 0, cmd, 0, 1, value, 0, 0,
@@ -511,6 +694,90 @@ pub fn encode_set_param(seq: u16, target: DjiNodeAddr, cmd: u8, value: u8) -> [u
     raw[12..14].copy_from_slice(&(target as u16).to_le_bytes());
     finish_frame(&mut raw);
     raw
+}
+
+/// (1) Encodes 32-bit Float internal recording write (`cmd 0x0c`, per-TX `Tx1..4`).
+pub fn encode_set_tx_float32(seq: u16, slot: usize, enabled: bool) -> Option<[u8; 22]> {
+    let target = DjiNodeAddr::from_tx_slot(slot)?;
+    Some(encode_set_param(seq, target, 0x0c, u8::from(enabled)))
+}
+
+/// (2) Encodes Mic LED privacy/off write (`cmd 0x0a`, `AllTx`, inverted: `0x02` = LED off, `0x00` = LED on).
+pub fn encode_set_mic_led_off(seq: u16, led_off: bool) -> [u8; 22] {
+    let value = if led_off { 0x02 } else { 0x00 };
+    encode_set_param(seq, DjiNodeAddr::AllTx, 0x0a, value)
+}
+
+/// (3) Encodes AI noise cancellation write (`AllTx`, USB dual commands `0x38` + `0x37`).
+///
+/// Never uses BLE-only opcodes `0x0e` / `0x1d`.
+pub fn encode_set_noise_cancellation(seq_start: u16, level: DjiNoiseCancellation) -> Vec<[u8; 22]> {
+    let next_seq = |offset: u16| {
+        let s = seq_start.wrapping_add(offset);
+        if s == 0 { 1 } else { s }
+    };
+    match level {
+        DjiNoiseCancellation::Off => vec![encode_set_param(
+            seq_start,
+            DjiNodeAddr::AllTx,
+            0x38,
+            0x00,
+        )],
+        DjiNoiseCancellation::Basic => vec![
+            encode_set_param(seq_start, DjiNodeAddr::AllTx, 0x38, 0x01),
+            encode_set_param(next_seq(1), DjiNodeAddr::AllTx, 0x37, 0x00),
+        ],
+        DjiNoiseCancellation::Strong => vec![
+            encode_set_param(seq_start, DjiNodeAddr::AllTx, 0x38, 0x01),
+            encode_set_param(next_seq(1), DjiNodeAddr::AllTx, 0x37, 0x01),
+        ],
+    }
+}
+
+/// (4a) Encodes automatic internal recording mode (`cmd 0x3e`, per-TX `Tx1..4`).
+pub fn encode_set_tx_auto_record_mode(
+    seq: u16,
+    slot: usize,
+    mode: DjiAutoRecordMode,
+) -> Option<[u8; 22]> {
+    let target = DjiNodeAddr::from_tx_slot(slot)?;
+    let value = match mode {
+        DjiAutoRecordMode::Off => 0x00,
+        DjiAutoRecordMode::Startup => 0x01,
+        DjiAutoRecordMode::WithRx => 0x02,
+    };
+    Some(encode_set_param(seq, target, 0x3e, value))
+}
+
+/// (4b) Encodes orthogonal low-battery automatic internal recording safeguard (`cmd 0x2b`, per-TX `Tx1..4`).
+pub fn encode_set_tx_low_battery_auto_record(
+    seq: u16,
+    slot: usize,
+    enabled: bool,
+) -> Option<[u8; 22]> {
+    let target = DjiNodeAddr::from_tx_slot(slot)?;
+    Some(encode_set_param(seq, target, 0x2b, u8::from(enabled)))
+}
+
+/// (5a) Encodes RX channel mode (`cmd 0x08`, `Rx`: `0x00` Mono / `0x02` Stereo / `0x04` Quadraphonic).
+pub fn encode_set_rx_channel_mode(seq: u16, mode: DjiChannelMode) -> [u8; 22] {
+    let value = match mode {
+        DjiChannelMode::Mono => 0x00,
+        DjiChannelMode::Stereo => 0x02,
+        DjiChannelMode::Quadraphonic => 0x04,
+    };
+    encode_set_param(seq, DjiNodeAddr::Rx, 0x08, value)
+}
+
+/// (5b) Encodes RX safety track (`cmd 0x21`, `Rx`: `0x00` off / `0x01` on).
+pub fn encode_set_rx_safety_track(seq: u16, enabled: bool) -> [u8; 22] {
+    encode_set_param(seq, DjiNodeAddr::Rx, 0x21, u8::from(enabled))
+}
+
+/// (6) Encodes remote start/stop TX internal recording (`cmd 0x02`, per-TX `Tx1..4`).
+pub fn encode_set_tx_internal_recording(seq: u16, slot: usize, active: bool) -> Option<[u8; 22]> {
+    let target = DjiNodeAddr::from_tx_slot(slot)?;
+    Some(encode_set_param(seq, target, 0x02, u8::from(active)))
 }
 
 /// Deterministic per-link RX/TX1–4 session. Time is supplied by the caller as
@@ -619,14 +886,25 @@ impl DjiSession {
     /// Ingests a validated incoming frame. Frames on a disconnected link are ignored.
     pub fn ingest(&mut self, frame: &DumlFrame) -> DjiUpdate {
         let mut update = DjiUpdate::default();
-        if !self.connected || (frame.cmd_set(), frame.cmd_id()) != (0x5b, 3) {
+        if !self.connected {
             return update;
         }
-        let payload = frame.payload();
-        match payload.get(3) {
-            Some(1) => self.ingest_identity(payload, &mut update),
-            Some(3) if payload.len() >= 41 => self.ingest_status(payload, &mut update),
-            Some(5) => self.ingest_levels(payload),
+        match (frame.cmd_set(), frame.cmd_id()) {
+            (0x5b, 3) => {
+                let payload = frame.payload();
+                match payload.get(3) {
+                    Some(1) => self.ingest_identity(payload, &mut update),
+                    Some(3) if payload.len() >= 41 => self.ingest_status(payload, &mut update),
+                    Some(5) => self.ingest_levels(payload),
+                    _ => {}
+                }
+            }
+            (0x5b, 1) if frame.packet_type() & 0x80 != 0 && !frame.payload().is_empty() => {
+                update.events.push(DjiEvent::CommandAck {
+                    seq: frame.seq(),
+                    status: frame.payload()[0],
+                });
+            }
             _ => {}
         }
         self.reset_debounce_if_ready();
@@ -700,13 +978,16 @@ impl DjiSession {
     }
 
     /// Enqueues a valid outbound write, returning false if disconnected, malformed,
-    /// or the bounded queue is full.
+    /// prohibited (`cmd 0x07` format/wipe TX storage), or the bounded queue is full.
     pub fn queue_command(&mut self, command: &[u8]) -> bool {
         if !self.connected
             || self.outbound.len() >= MAX_OUTBOUND
             || !valid_frame(command)
             || command[4..6] != [2, 0x5a]
             || command[8..11] != [0x40, 0x5b, 1]
+            || (command.len() >= 19
+                && command[11] == 2
+                && command[16] == FORBIDDEN_FORMAT_TX_STORAGE_CMD)
         {
             return false;
         }

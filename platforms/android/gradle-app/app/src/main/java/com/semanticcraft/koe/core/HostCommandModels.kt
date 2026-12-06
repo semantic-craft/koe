@@ -24,6 +24,14 @@ sealed interface HostCommand {
             is ImportDjiVolume -> "import_dji_volume"
             is SetDjiAutoImport -> "set_dji_auto_import"
             is SetDjiTxQuickNoteSync -> "set_dji_tx_quick_note_sync"
+            is SetDjiTxFloat32 -> "set_dji_tx_float32"
+            is SetDjiMicLedOff -> "set_dji_mic_led_off"
+            is SetDjiNoiseCancellation -> "set_dji_noise_cancellation"
+            is SetDjiTxAutoRecordMode -> "set_dji_tx_auto_record_mode"
+            is SetDjiTxLowBatteryAutoRecord -> "set_dji_tx_low_battery_auto_record"
+            is SetDjiRxChannelMode -> "set_dji_rx_channel_mode"
+            is SetDjiRxSafetyTrack -> "set_dji_rx_safety_track"
+            is SetDjiTxInternalRecording -> "set_dji_tx_internal_recording"
             is RememberDjiVolume -> "remember_dji_volume"
             is CleanVerifiedDjiVolume -> "clean_verified_dji_volume"
             is PromoteRecordToMeeting -> "promote_record_to_meeting"
@@ -103,6 +111,30 @@ sealed interface HostCommand {
 
     @Serializable @SerialName("set_dji_tx_quick_note_sync")
     data class SetDjiTxQuickNoteSync(val enabled: Boolean) : HostCommand
+
+    @Serializable @SerialName("set_dji_tx_float32")
+    data class SetDjiTxFloat32(val slot: Int, val enabled: Boolean) : HostCommand
+
+    @Serializable @SerialName("set_dji_mic_led_off")
+    data class SetDjiMicLedOff(val enabled: Boolean) : HostCommand
+
+    @Serializable @SerialName("set_dji_noise_cancellation")
+    data class SetDjiNoiseCancellation(val level: String) : HostCommand
+
+    @Serializable @SerialName("set_dji_tx_auto_record_mode")
+    data class SetDjiTxAutoRecordMode(val slot: Int, val mode: String) : HostCommand
+
+    @Serializable @SerialName("set_dji_tx_low_battery_auto_record")
+    data class SetDjiTxLowBatteryAutoRecord(val slot: Int, val enabled: Boolean) : HostCommand
+
+    @Serializable @SerialName("set_dji_rx_channel_mode")
+    data class SetDjiRxChannelMode(val mode: String) : HostCommand
+
+    @Serializable @SerialName("set_dji_rx_safety_track")
+    data class SetDjiRxSafetyTrack(val enabled: Boolean) : HostCommand
+
+    @Serializable @SerialName("set_dji_tx_internal_recording")
+    data class SetDjiTxInternalRecording(val slot: Int, val active: Boolean) : HostCommand
 
     @Serializable @SerialName("remember_dji_volume")
     data class RememberDjiVolume(val volumeId: String) : HostCommand
