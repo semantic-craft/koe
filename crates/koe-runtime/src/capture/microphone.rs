@@ -1016,7 +1016,9 @@ impl KoeRuntime {
             })
             .max()
             .unwrap_or(0);
-        let (input_label, input_badge) = if m.input_id.is_empty() {
+        let (input_label, input_badge) = if m.uses_dji_input() {
+            (self.dji.display_name(), "DJI 专属".to_string())
+        } else if m.input_id.is_empty() {
             if let Some(def) = self.capture_studio.inputs.iter().find(|i| i.is_default) {
                 (def.name.clone(), def.transport.badge(&self.platform))
             } else {

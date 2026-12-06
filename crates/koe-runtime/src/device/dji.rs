@@ -76,6 +76,47 @@ impl DjiRuntime {
     pub(crate) fn is_audio_ready(&self) -> bool {
         self.session.is_audio_ready()
     }
+    pub(crate) fn display_name(&self) -> String {
+        self.session
+            .receiver()
+            .1
+            .map(|id| id.device_name().trim())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("DJI Mic Mini 2S")
+            .to_owned()
+    }
+    pub(crate) fn has_charging_tx(&self) -> bool {
+        (0..4).any(|slot| self.session.tx(slot).is_some_and(|tx| tx.charging()))
+    }
+    pub(crate) fn online_tx_summary(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        for slot in 0..4 {
+            let Some(tx) = self.session.tx(slot) else {
+                continue;
+            };
+            if tx.charging() {
+                continue;
+            }
+            let battery = match tx.battery_level() {
+                1 => "满电",
+                2 | 3 => "电量充足",
+                4 | 5 => "电量中等",
+                6 => "电量偏低",
+                7 => "电量不足",
+                _ => "在线",
+            };
+            if tx.internal_recording() {
+                parts.push(format!("TX{} {battery}（内录中）", slot + 1));
+            } else {
+                parts.push(format!("TX{} {battery}", slot + 1));
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("  |  "))
+        }
+    }
 
     /// Returns only sanitized complete frames for the boundary recorder.
     pub(crate) fn ingest_usb_packet(

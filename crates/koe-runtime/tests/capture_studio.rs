@@ -234,14 +234,25 @@ fn capture_page_navigation_auto_priority_and_unplug_fallback() {
 
     connect_bean(&mut runtime, "c1", "soundcore Work (CC:A3)", NOW + 2);
     let with_bean = runtime.snapshot(NOW + 2);
-    assert_eq!(with_bean["capture"]["selectedSource"], "bean");
-    assert_eq!(with_bean["capture"]["selectedInputId"], "");
+    // Priority is DJI > system/Bluetooth mic > bean, so auto stays on AirPods when present.
+    assert_eq!(with_bean["capture"]["selectedSource"], "input:airpods-pro");
+    assert_eq!(with_bean["capture"]["selectedInputId"], "airpods-pro");
+    assert_eq!(with_bean["capture"]["canStart"], true);
+
+    // Manual bean selection remains fully supported while connected.
+    let manual_bean = dispatch_ok(
+        &mut runtime,
+        json!({"type": "select_capture_source", "source": "bean"}),
+        NOW + 2,
+    );
+    assert_eq!(manual_bean["capture"]["selectedSource"], "bean");
+    assert_eq!(manual_bean["capture"]["selectedInputId"], "");
     assert_eq!(
-        with_bean["capture"]["selectedLabel"],
+        manual_bean["capture"]["selectedLabel"],
         "soundcore Work (CC:A3)"
     );
-    assert_eq!(with_bean["capture"]["selectedBadge"], "录音豆");
-    assert_eq!(with_bean["capture"]["canStart"], true);
+    assert_eq!(manual_bean["capture"]["selectedBadge"], "录音豆");
+    assert_eq!(manual_bean["capture"]["canStart"], true);
 
     let manual_usb = dispatch_ok(
         &mut runtime,
@@ -511,27 +522,18 @@ fn edge_cases_quiet_drain_hardware_coexistence_auto_skip_and_unplug_reset() {
     connect_bean(&mut runtime, "c1", "Soundcore Work", NOW + 3);
     assert_eq!(
         runtime.snapshot(NOW + 3)["capture"]["selectedSource"],
-        "bean"
+        "input:airpods"
     );
 
     let dir_pull = Sandbox::new();
     let mut pull_rt = KoeRuntime::open(&dir_pull.0).unwrap();
-    dispatch_ok(
-        &mut pull_rt,
-        json!({
-            "type": "sync_audio_inputs",
-            "inputs": [
-                {"id": "airpods", "name": "AirPods Pro", "transport": "bluetooth", "isDefault": true}
-            ]
-        }),
-        NOW,
-    );
     connect_bean(&mut pull_rt, "cp1", "Soundcore Work", NOW);
+    // Without synced system inputs, auto falls back to connected bean; during offline pull it skips bean.
     assert_eq!(pull_rt.snapshot(NOW)["capture"]["selectedSource"], "bean");
     pull_rt.ingest_ble_chunk(&catalog_1b0e_rx(901, 40, NOW as u32 + 1), NOW + 1);
     let pulling = pull_rt.snapshot(NOW + 1);
     assert_eq!(pulling["device"]["transferPhase"], "pulling_offline");
-    assert_eq!(pulling["capture"]["selectedSource"], "input:airpods");
+    assert_eq!(pulling["capture"]["selectedSource"], "system_default");
     assert_eq!(pulling["capture"]["canStart"], true);
 
     let dir_hw = Sandbox::new();
@@ -683,9 +685,10 @@ fn mode_picker_projects_bean_badge_guidance_and_one_click_switch() {
     assert_eq!(initial["workspaces"]["picker"]["beanBadge"], "录音豆 未连接");
     assert_eq!(initial["workspaces"]["picker"]["canConnectBean"], true);
     assert_eq!(initial["workspaces"]["picker"]["canSwitchToBean"], false);
+    assert_eq!(initial["workspaces"]["picker"]["showBeanControls"], false);
     assert_eq!(
         initial["workspaces"]["picker"]["guidanceText"],
-        "当前使用电脑麦克风，也可将录音豆放入充电仓按键连接后再选模式。"
+        "插入 DJI 接收器实时收音，或插入充电仓导入离线录音"
     );
 
     dispatch_ok(

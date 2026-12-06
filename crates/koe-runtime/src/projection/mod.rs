@@ -681,6 +681,7 @@ impl KoeRuntime {
             m.current_record_id(), m.can_pause(), status.phase, status.duration_ms, &status.input_label
         ));
         let active_captures: Vec<_> = self.captures.active.iter().collect();
+        let dji_case_summary = self.dji_case.picker_summary();
         let state = serde_json::json!([
             [self.workspace().revision(), now == 0, self.env.tz_offset_secs(), self.local_date(now).map(|d| d.to_string())],
             live, self.selection.selected_quick_note_record,
@@ -692,6 +693,10 @@ impl KoeRuntime {
             self.device.device_name, device.connection_phase as u8, device.transfer.phase as u8,
             [device.transfer.quiet_draining, self.device.awaiting_stop, device.device_recording_active],
             [self.device.is_connected(), self.is_device_busy(), self.can_release_to_phone()],
+            [self.dji.is_connected(), self.dji.is_audio_ready(), self.dji.has_charging_tx(), self.dji_ready()],
+            self.dji.online_tx_summary(),
+            [self.dji_case.has_volumes(), self.dji_case.importing()],
+            dji_case_summary,
             [selection.source, selection.label, selection.badge], selection.active_source,
             selection.can_start,
         ]);

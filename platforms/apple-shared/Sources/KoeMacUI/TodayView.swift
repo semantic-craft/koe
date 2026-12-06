@@ -12,7 +12,7 @@ struct TodayView: View {
             VStack(alignment: .leading, spacing: 20) {
                 PageHeading(
                     title: "模式选择",
-                    subtitle: "先确认下方录音音源，再打开模式开关。单按录音豆侧键默认记入随心闪记。"
+                    subtitle: "以 DJI Mic Mini 2S 为主力音源：插入接收器实时收音，或插入充电仓导入离线录音。"
                 )
 
                 sourceStrip(today)
@@ -40,8 +40,10 @@ struct TodayView: View {
 
     private func sourceStrip(_ today: TodaySlice) -> some View {
         let picker = today.picker
+        let djiBadge = picker?.djiBadge ?? "DJI 未连接"
+        let showBean = picker?.showBeanControls ?? (today.deviceConnected || today.captureSelectedSource == "bean")
         let beanBadge = picker?.beanBadge ?? "录音豆 \(today.deviceState)"
-        let guidanceText = picker?.guidanceText ?? "当前使用电脑麦克风，也可将录音豆放入充电仓按键连接后再选模式。"
+        let guidanceText = picker?.guidanceText ?? "插入 DJI 接收器实时收音，或插入充电仓导入离线录音"
         return KoeCard {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
@@ -50,27 +52,61 @@ struct TodayView: View {
                         .font(.system(size: AppFontSizes.sm, weight: .semibold))
                         .foregroundStyle(AppColors.textPrimary)
                         .lineLimit(1)
-                    KoeBadge(
-                        beanBadge,
-                        tint: beanBadgeTint(today, picker: picker)
-                    )
+                    KoeBadge(djiBadge, tint: djiBadgeTint(picker))
+                    if showBean {
+                        KoeBadge(
+                            beanBadge,
+                            tint: beanBadgeTint(today, picker: picker)
+                        )
+                    }
                     Spacer()
-                    beanOwnershipSwitch(today, picker: picker)
-                        .fixedSize()
-                    if picker?.canSwitchToBean == true {
-                        KoeActionButton("切换为录音豆", systemImage: "wave.3.right") {
-                            store.send(.selectCaptureSource(source: "bean"))
+                    if picker?.djiState == "case_mounted", let volumeId = picker?.djiImportVolumeId {
+                        KoeActionButton(
+                            picker?.djiImporting == true ? "导入中…" : "导入充电仓录音",
+                            systemImage: "square.and.arrow.down",
+                            isPrimary: true
+                        ) {
+                            store.importDjiVolume(volumeID: volumeId)
+                        }
+                        .disabled(picker?.djiImporting == true)
+                    } else if picker?.canSwitchToDji == true {
+                        KoeActionButton("切换为 DJI", systemImage: "mic.badge.plus", isPrimary: true) {
+                            store.send(.selectCaptureSource(source: "dji"))
+                        }
+                    }
+                    if showBean {
+                        beanOwnershipSwitch(today, picker: picker)
+                            .fixedSize()
+                        if picker?.canSwitchToBean == true {
+                            KoeActionButton("切换为录音豆", systemImage: "wave.3.right") {
+                                store.send(.selectCaptureSource(source: "bean"))
+                            }
                         }
                     }
                     KoeActionButton("设置音源", systemImage: "slider.horizontal.3") {
                         store.send(.navigate(section: "capture"))
                     }
                 }
+                if let summary = picker?.djiSummary, !summary.isEmpty {
+                    Text(summary)
+                        .font(.system(size: AppFontSizes.xs, weight: .medium))
+                        .foregroundStyle(AppColors.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text(guidanceText)
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    private func djiBadgeTint(_ picker: ModePickerSnapshot?) -> Color {
+        switch picker?.djiBadgeTone {
+        case "success": return AppColors.success
+        case "info": return .blue
+        case "warning": return AppColors.warning
+        default: return AppColors.textMuted
         }
     }
 

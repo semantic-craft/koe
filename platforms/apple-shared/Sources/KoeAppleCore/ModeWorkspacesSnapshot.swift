@@ -174,6 +174,14 @@ public struct ModeWorkspacesSnapshot: Codable, Equatable, Sendable {
 public struct ModePickerSnapshot: Codable, Equatable, Sendable {
     public let sourceLabel: String
     public let sourceBadge: String
+    public let djiState: String
+    public let djiBadge: String
+    public let djiBadgeTone: String
+    public let djiSummary: String?
+    public let djiImportVolumeId: String?
+    public let djiImporting: Bool
+    public let canSwitchToDji: Bool
+    public let showBeanControls: Bool
     public let beanBadge: String
     public let beanBadgeTone: String
     public let beanControlOwner: String
@@ -185,18 +193,28 @@ public struct ModePickerSnapshot: Codable, Equatable, Sendable {
     public let cards: [ModePickerCardSnapshot]
 
     private enum CodingKeys: String, CodingKey {
-        case sourceLabel, sourceBadge, beanBadge, beanBadgeTone, beanControlOwner, beanControlState, guidanceText
+        case sourceLabel, sourceBadge, djiState, djiBadge, djiBadgeTone, djiSummary
+        case djiImportVolumeId, djiImporting, canSwitchToDji, showBeanControls
+        case beanBadge, beanBadgeTone, beanControlOwner, beanControlState, guidanceText
         case canSwitchToBean, canConnectBean, canReleaseToPhone, cards
     }
 
     public init(
         sourceLabel: String,
         sourceBadge: String,
+        djiState: String = "disconnected",
+        djiBadge: String = "DJI 未连接",
+        djiBadgeTone: String = "muted",
+        djiSummary: String? = nil,
+        djiImportVolumeId: String? = nil,
+        djiImporting: Bool = false,
+        canSwitchToDji: Bool = false,
+        showBeanControls: Bool = false,
         beanBadge: String = "录音豆 未连接",
         beanBadgeTone: String = "muted",
         beanControlOwner: String = "mac",
         beanControlState: String? = nil,
-        guidanceText: String = "当前使用电脑麦克风，也可将录音豆放入充电仓按键连接后再选模式。",
+        guidanceText: String = "插入 DJI 接收器实时收音，或插入充电仓导入离线录音",
         canSwitchToBean: Bool = false,
         canConnectBean: Bool = true,
         canReleaseToPhone: Bool = true,
@@ -204,6 +222,14 @@ public struct ModePickerSnapshot: Codable, Equatable, Sendable {
     ) {
         self.sourceLabel = sourceLabel
         self.sourceBadge = sourceBadge
+        self.djiState = djiState
+        self.djiBadge = djiBadge
+        self.djiBadgeTone = djiBadgeTone
+        self.djiSummary = djiSummary
+        self.djiImportVolumeId = djiImportVolumeId
+        self.djiImporting = djiImporting
+        self.canSwitchToDji = canSwitchToDji
+        self.showBeanControls = showBeanControls
         self.beanBadge = beanBadge
         self.beanBadgeTone = beanBadgeTone
         self.beanControlOwner = beanControlOwner
@@ -219,6 +245,14 @@ public struct ModePickerSnapshot: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sourceLabel = try c.decode(String.self, forKey: .sourceLabel)
         sourceBadge = try c.decode(String.self, forKey: .sourceBadge)
+        djiState = try c.decodeIfPresent(String.self, forKey: .djiState) ?? "disconnected"
+        djiBadge = try c.decodeIfPresent(String.self, forKey: .djiBadge) ?? "DJI 未连接"
+        djiBadgeTone = try c.decodeIfPresent(String.self, forKey: .djiBadgeTone) ?? "muted"
+        djiSummary = try c.decodeIfPresent(String.self, forKey: .djiSummary)
+        djiImportVolumeId = try c.decodeIfPresent(String.self, forKey: .djiImportVolumeId)
+        djiImporting = try c.decodeIfPresent(Bool.self, forKey: .djiImporting) ?? false
+        canSwitchToDji = try c.decodeIfPresent(Bool.self, forKey: .canSwitchToDji) ?? false
+        showBeanControls = try c.decodeIfPresent(Bool.self, forKey: .showBeanControls) ?? false
         beanBadge = try c.decodeIfPresent(String.self, forKey: .beanBadge) ?? "录音豆 未连接"
         beanBadgeTone = try c.decodeIfPresent(String.self, forKey: .beanBadgeTone) ?? "muted"
         let owner = try c.decodeIfPresent(String.self, forKey: .beanControlOwner) ?? "mac"
@@ -226,7 +260,7 @@ public struct ModePickerSnapshot: Codable, Equatable, Sendable {
         beanControlState = try c.decodeIfPresent(String.self, forKey: .beanControlState)
             ?? (owner == "phone" ? "released" : "this_device")
         guidanceText = try c.decodeIfPresent(String.self, forKey: .guidanceText)
-            ?? "当前使用电脑麦克风，也可将录音豆放入充电仓按键连接后再选模式。"
+            ?? "插入 DJI 接收器实时收音，或插入充电仓导入离线录音"
         canSwitchToBean = try c.decodeIfPresent(Bool.self, forKey: .canSwitchToBean) ?? false
         canConnectBean = try c.decodeIfPresent(Bool.self, forKey: .canConnectBean) ?? true
         canReleaseToPhone = try c.decodeIfPresent(Bool.self, forKey: .canReleaseToPhone) ?? true

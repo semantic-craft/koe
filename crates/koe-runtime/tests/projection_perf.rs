@@ -552,17 +552,17 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         (
             "initial",
             digest_initial.as_str(),
-            "d3327be6a24dab3d2ba9de9c654055f096c8ea0c492e33020cfd2785170d1401",
+            "66d6c268cdafaff98a75a166769f416c6e90478438f8e1792d4adcf6c41e8c35",
         ),
         (
             "after_trash",
             digest_after_trash.as_str(),
-            "599199f100761637f24fd37aff852f2095b99fa61ee52aa2dba181e82fa5542f",
+            "36df42e0819bc75e395297318ea2a386ceb03bbee169cafb8ecdf761393a9208",
         ),
         (
             "error_state",
             digest_error.as_str(),
-            "41ae5e7d468673c4b69f7da69c184ef515f7de1823394c050accc7acf9464064",
+            "4b57bd4dba26d41572e5c83b603c381100377c0c19f44c4493c9fe6fd588c8fa",
         ),
     ]
     .into_iter()
