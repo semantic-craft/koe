@@ -14,7 +14,10 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case importFile(path: String)
     case importDjiVolume(volumeId: String)
     case setDjiAutoImport(enabled: Bool)
+    case setDjiTxQuickNoteSync(enabled: Bool)
     case rememberDjiVolume(volumeId: String)
+    case cleanVerifiedDjiVolume(volumeId: String, expectedCount: Int? = nil, confirmToken: String)
+    case promoteRecordToMeeting(recordId: String)
     case createNote(title: String, text: String, stayOnPage: Bool = false)
     case renameRecord(recordId: String, title: String)
     case setRecordProject(recordId: String, project: String? = nil)
@@ -99,7 +102,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case checkAppUpdate
 
     private enum CodingKeys: String, CodingKey {
-        case volumeId
+        case volumeId, expectedCount, confirmToken
         case type, section, recordId, recordIds, segmentId, path, directory, title, text, stayOnPage
         case project, date, archived, includeAnalysis, includeSources
         case itemId, decision, completed, due, speaker, fromSpeaker, toSpeaker
@@ -119,7 +122,10 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .importFile: "import_file"
         case .importDjiVolume: "import_dji_volume"
         case .setDjiAutoImport: "set_dji_auto_import"
+        case .setDjiTxQuickNoteSync: "set_dji_tx_quick_note_sync"
         case .rememberDjiVolume: "remember_dji_volume"
+        case .cleanVerifiedDjiVolume: "clean_verified_dji_volume"
+        case .promoteRecordToMeeting: "promote_record_to_meeting"
         case .createNote: "create_note"
         case .renameRecord: "rename_record"
         case .setRecordProject: "set_record_project"
@@ -188,6 +194,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case let .navigate(section):
             try c.encode(section, forKey: .section)
         case let .selectRecord(recordId),
+             let .promoteRecordToMeeting(recordId),
              let .trashRecord(recordId),
              let .restoreRecord(recordId),
              let .purgeRecord(recordId),
@@ -202,8 +209,12 @@ public enum HostCommand: Encodable, Equatable, Sendable {
             try c.encode(segmentId, forKey: .segmentId)
         case let .importDjiVolume(volumeId), let .rememberDjiVolume(volumeId):
             try c.encode(volumeId, forKey: .volumeId)
-        case let .setDjiAutoImport(enabled):
+        case let .setDjiAutoImport(enabled), let .setDjiTxQuickNoteSync(enabled):
             try c.encode(enabled, forKey: .enabled)
+        case let .cleanVerifiedDjiVolume(volumeId, expectedCount, confirmToken):
+            try c.encode(volumeId, forKey: .volumeId)
+            try c.encodeIfPresent(expectedCount, forKey: .expectedCount)
+            try c.encode(confirmToken, forKey: .confirmToken)
         case let .importFile(path):
             try c.encode(path, forKey: .path)
         case let .createNote(title, text, stayOnPage):

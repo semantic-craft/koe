@@ -287,7 +287,13 @@ extension HostSessionStore {
         }
     }
     public func setDjiAutoImport(_ enabled: Bool) { send(.setDjiAutoImport(enabled: enabled)) }
+    public func setDjiTxQuickNoteSync(_ enabled: Bool) { send(.setDjiTxQuickNoteSync(enabled: enabled)) }
     public func rememberDjiVolume(volumeID: String) { send(.rememberDjiVolume(volumeId: volumeID)) }
+    public func cleanVerifiedDjiVolume(volumeID: String, expectedCount: Int? = nil, confirmToken: String) {
+        send(.cleanVerifiedDjiVolume(volumeId: volumeID, expectedCount: expectedCount, confirmToken: confirmToken))
+        bridgeActions.rescanDjiVolumes {}
+    }
+    public func promoteRecordToMeeting(recordID: String) { send(.promoteRecordToMeeting(recordId: recordID)) }
     public func djiUsbConnected(productID: UInt16) { send(.djiUsbConnected(productId: productID)) }
     public func djiUsbDisconnected() { send(.djiUsbDisconnected) }
     public func djiUsbPacket(hex: String) { send(.djiUsbPacket(hex: hex)) }

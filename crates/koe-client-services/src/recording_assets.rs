@@ -35,6 +35,8 @@ pub struct ImportedRecording {
     pub created_at: u64,
     /// Duration from actual PCM, zero for untimed text.
     pub duration_ms: u64,
+    /// Validated source WAV sample rate in Hz, when an audio asset was imported.
+    pub sample_rate: Option<u32>,
     /// Text sources, without invented time offsets.
     pub paragraphs: Vec<String>,
     /// Validated portable minutes, if present.
@@ -92,14 +94,17 @@ pub fn import_recording_checked(
             .and_then(|v| v.duration_since(UNIX_EPOCH).ok())
             .map_or(now, |v| v.as_secs()),
         duration_ms: 0,
+        sample_rate: None,
         paragraphs: Vec::new(),
         minutes: None,
         has_audio: false,
     };
     if extension == "wav" {
-        let (id, duration_ms) = import_wav(root, path, check_source).map_err(|e| e.to_string())?;
+        let (id, duration_ms, sample_rate) =
+            import_wav(root, path, check_source).map_err(|e| e.to_string())?;
         imported.id = id;
         imported.duration_ms = duration_ms;
+        imported.sample_rate = Some(sample_rate);
         imported.has_audio = true;
         return Ok(imported);
     }
@@ -145,7 +150,7 @@ fn import_wav(
     root: &Path,
     path: &Path,
     check_source: &dyn Fn(&File) -> io::Result<()>,
-) -> io::Result<(String, u64)> {
+) -> io::Result<(String, u64, u32)> {
     let mut source = File::open(path)?;
     let metadata = source.metadata()?;
     let len = metadata.len();
@@ -193,7 +198,51 @@ fn import_wav(
         return Err(wav_source_changed());
     }
     publish_imported_wav(&target, &staged)?;
-    Ok((id, wave.duration_ms()))
+    Ok((id, wave.duration_ms(), wave.sample_rate()))
+}
+
+/// Streams a source WAV file through SHA-256 while verifying mount/source continuity,
+/// rejecting symlinks, non-regular files, oversized files, or mid-read mutations.
+pub fn hash_checked_wav(
+    path: &Path,
+    check_source: &dyn Fn(&File) -> io::Result<()>,
+) -> io::Result<String> {
+    reject_symlink_path(path)?;
+    let mut source = File::open(path)?;
+    check_source(&source)?;
+    let metadata = source.metadata()?;
+    let len = metadata.len();
+    if !metadata.is_file() || len == 0 || len > MAX_IMPORT_WAV_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "源 WAV 文件无效或超出限制",
+        ));
+    }
+    let mut reader = CheckedWav {
+        file: &mut source,
+        check: check_source,
+    };
+    let digest = wav_digest(&mut reader, len, |_| Ok(()))?;
+    check_source(&source)?;
+    if !same_wav_source(&metadata, &source.metadata()?)? {
+        return Err(wav_source_changed());
+    }
+    Ok(digest)
+}
+
+/// Verifies that Koe's local persisted WAV asset for `id` exists as a regular non-symlink
+/// file and passes full PCM16 RIFF/WAVE header & duration validation.
+pub fn verify_persisted_wav(root: &Path, id: &str) -> Result<u64, String> {
+    let path = audio_path(root, id)?;
+    reject_symlink_path(&path).map_err(|e| format!("本机音频路径无效：{e}"))?;
+    let mut file = File::open(&path).map_err(|e| format!("无法打开本机音频：{e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("无法读取本机音频信息：{e}"))?;
+    if !meta.is_file() {
+        return Err("本机音频不是常规文件".into());
+    }
+    pcm_wave_duration(&mut file, meta.len()).map_err(|e| format!("本机音频校验失败：{e}"))
 }
 
 fn wav_source_changed() -> io::Error {

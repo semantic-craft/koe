@@ -68,7 +68,15 @@ pub(crate) struct CaptureTiming {
 pub(crate) enum HostIntent {
     ImportDjiVolume { volume_id: String },
     SetDjiAutoImport { enabled: bool },
+    SetDjiTxQuickNoteSync { enabled: bool },
     RememberDjiVolume { volume_id: String },
+    CleanVerifiedDjiVolume {
+        volume_id: String,
+        #[serde(default)]
+        expected_count: Option<usize>,
+        confirm_token: String,
+    },
+    PromoteRecordToMeeting { record_id: String },
     StartCaptureMode {
         mode: CaptureMode,
         #[serde(default)]

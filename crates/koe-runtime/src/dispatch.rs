@@ -129,7 +129,18 @@ impl KoeRuntime {
         match intent {
             HostIntent::ImportDjiVolume { volume_id } => self.import_dji_volume(&volume_id, now)?,
             HostIntent::SetDjiAutoImport { enabled } => self.dji_case.set_auto_import(&self.root, enabled)?,
+            HostIntent::SetDjiTxQuickNoteSync { enabled } => {
+                self.dji_case.set_tx_quick_note_sync(&self.root, enabled)?
+            }
             HostIntent::RememberDjiVolume { volume_id } => self.dji_case.remember(&self.root, &volume_id)?,
+            HostIntent::CleanVerifiedDjiVolume {
+                volume_id,
+                expected_count,
+                confirm_token,
+            } => self.clean_verified_dji_volume(&volume_id, expected_count, &confirm_token)?,
+            HostIntent::PromoteRecordToMeeting { record_id } => {
+                self.promote_record_to_meeting(&record_id)?
+            }
             HostIntent::StartCaptureMode { mode, stay_on_page } => {
                 self.start_capture_mode(mode, stay_on_page, now)?
             }

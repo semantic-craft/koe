@@ -77,6 +77,12 @@ struct RecordDetailView: View {
                 }
                 Spacer()
                 if !renaming {
+                    if detail.mode != "meeting" {
+                        KoeActionButton("转为实时纪要", systemImage: "doc.text.magnifyingglass") {
+                            store.promoteRecordToMeeting(recordID: detail.id)
+                        }
+                        .disabled(detail.isProcessing)
+                    }
                     KoeActionButton(
                         detail.archived ? "取消归档" : "归档保护",
                         systemImage: detail.archived ? "lock.open" : "lock"
@@ -94,6 +100,19 @@ struct RecordDetailView: View {
                 KoeBadge(detail.status)
                 if detail.archived {
                     KoeBadge("已归档", tint: AppColors.textSecondary)
+                }
+                if let backup = detail.captureLanes.first(where: { $0.lane == "dji_backup" }) {
+                    KoeBadge("DJI 内录备份", tint: AppColors.accent)
+                    if let note = backup.interruption, !note.isEmpty {
+                        Text(note).foregroundStyle(AppColors.accent)
+                    }
+                    if backup.audioPath != nil {
+                        Button("播放备份轨") {
+                            store.send(.selectPlaybackLane(lane: "dji_backup"))
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(AppColors.accent)
+                    }
                 }
                 Text(detail.source)
                 if detail.durationMs > 0 { Text(TimeLabel.duration(detail.durationMs)) }

@@ -511,6 +511,11 @@ impl ImportedWave {
         self.encoding == ImportEncoding::Pcm16 && !self.extensible
     }
 
+    /// Sample rate in Hz from the validated source WAV format chunk.
+    pub fn sample_rate(&self) -> u32 {
+        self.layout.sample_rate
+    }
+
     /// Duration computed from the actual number of complete source frames.
     pub fn duration_ms(&self) -> u64 {
         self.sample_count() * 1000

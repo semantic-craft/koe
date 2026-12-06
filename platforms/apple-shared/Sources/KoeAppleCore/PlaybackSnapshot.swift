@@ -35,6 +35,7 @@ public struct PlaybackLaneSnapshot: Codable, Equatable, Identifiable, Sendable {
         switch id {
         case "microphone": return "麦克风"
         case "system": return "系统音频"
+        case "dji_backup": return "DJI 内录备份"
         default: return "原音频"
         }
     }

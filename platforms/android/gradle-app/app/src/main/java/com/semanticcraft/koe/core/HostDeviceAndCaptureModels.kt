@@ -253,6 +253,7 @@ data class PlaybackLaneSnapshot(
         get() = when (id) {
             "microphone" -> "麦克风"
             "system" -> "系统音频"
+            "dji_backup" -> "DJI 内录备份"
             else -> "原音频"
         }
 }

@@ -16,6 +16,12 @@ pub struct CaptureLaneRecord {
     /// Sparse common-clock mapping; empty for older untimed recordings.
     pub timeline: Vec<CaptureSpan>,
 }
+/// Returns `true` when `id` is a canonical content-addressed `import-<64-hex>` asset identifier.
+fn is_valid_import_asset_id(id: &str) -> bool {
+    id.strip_prefix("import-")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl ProductRecord {
     /// Validates restored capture outcomes before they enter the product workspace.
     pub fn restore_capture_lanes(
@@ -30,13 +36,20 @@ impl ProductRecord {
                 l.duration_ms,
                 l.asset_id.is_some(),
             )?;
-            let expected = match l.lane.as_str() {
-                "microphone" => self.aggregate.recording_id.clone(),
-                "system" => format!("{}-system", self.aggregate.recording_id),
+            let valid_asset = match l.lane.as_str() {
+                "microphone" => l
+                    .asset_id
+                    .as_deref()
+                    .is_none_or(|id| id == self.aggregate.recording_id),
+                "system" => {
+                    let expected = format!("{}-system", self.aggregate.recording_id);
+                    l.asset_id.as_deref().is_none_or(|id| id == expected)
+                }
+                "dji_backup" => l.asset_id.as_deref().is_some_and(is_valid_import_asset_id),
                 _ => return Err(ProductError::InvalidPersistedState),
             };
             if !names.insert(&l.lane)
-                || l.asset_id.as_ref().is_some_and(|id| *id != expected)
+                || !valid_asset
                 || l.sample_rate.is_some_and(|r| !(8000..=96000).contains(&r))
                 || (l.asset_id.is_some() && l.sample_rate.is_none())
                 || (l.asset_id.is_none() && (l.duration_ms != 0 || l.interruption.is_none()))

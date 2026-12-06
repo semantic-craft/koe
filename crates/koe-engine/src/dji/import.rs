@@ -328,3 +328,119 @@ pub fn plan_volume_import(
     }
     plan
 }
+
+/// Duration threshold (3 minutes = 180,000 ms) separating short DJI charging-case
+/// clips (`RecordMode::QuickNote`) from longer continuous segments (`RecordMode::AllDay`).
+pub const DJI_IMPORT_ALL_DAY_THRESHOLD_MS: u64 = 3 * 60 * 1000;
+
+/// Clock-skew tolerance (in seconds) when comparing a DJI TX onboard WAV against
+/// an existing live desktop recording window.
+pub const DJI_OVERLAP_CLOCK_SKEW_SEC: u64 = 15;
+
+/// Minimum percentage of the shorter recording that must overlap before a TX WAV
+/// is deduplicated and attached as a `dji_backup` lane.
+pub const DJI_OVERLAP_MIN_RATIO_PERCENT: u64 = 35;
+
+/// Minimum extra tail duration (ms) beyond a live desktop recording end to flag
+/// out-of-range walk-away tail recovery on the attached `dji_backup` lane.
+pub const DJI_TAIL_EXTENSION_THRESHOLD_MS: u64 = 2_000;
+
+/// Extracts the one-based transmitter slot (`1..=4`) from a DJI TX filename stem, if present.
+#[must_use]
+pub fn parse_dji_tx_slot(stem: &str) -> Option<u8> {
+    parse_dji_tx_stem(stem).map(|(slot, _)| slot)
+}
+
+/// Routes a newly imported charging-case WAV to `QuickNote` (short clips) or `AllDay`
+/// (continuous recordings at or above [`DJI_IMPORT_ALL_DAY_THRESHOLD_MS`]).
+#[must_use]
+pub const fn route_dji_import_mode(duration_ms: u64) -> crate::product::RecordMode {
+    if duration_ms >= DJI_IMPORT_ALL_DAY_THRESHOLD_MS {
+        crate::product::RecordMode::AllDay
+    } else {
+        crate::product::RecordMode::QuickNote
+    }
+}
+
+/// Existing live desktop recording time window evaluated during charging-case deduplication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveRecordingWindow {
+    /// Existing Koe record identifier.
+    pub record_id: String,
+    /// Recording start timestamp in Unix epoch seconds.
+    pub start_epoch_sec: u64,
+    /// Effective recording duration in milliseconds.
+    pub duration_ms: u64,
+    /// Whether this desktop recording was captured via DJI RX input (preferred tie-breaker).
+    pub is_dji_live: bool,
+}
+
+/// Match result when a charging-case WAV overlaps an existing live desktop recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverlapMatch {
+    /// Matched existing Koe record identifier.
+    pub record_id: String,
+    /// Overlapping interval duration in milliseconds.
+    pub overlap_ms: u64,
+    /// Additional duration (ms) by which the TX onboard recording extends past the live desktop end.
+    pub tail_extension_ms: u64,
+}
+
+/// Matches a charging-case WAV's time window `[import_start_sec, +import_duration_ms]`
+/// against existing live desktop recordings so simultaneous TX onboard recordings attach
+/// as a `dji_backup` lane instead of creating duplicate records.
+#[must_use]
+pub fn match_overlapping_live_recording(
+    import_start_sec: u64,
+    import_duration_ms: u64,
+    candidates: &[LiveRecordingWindow],
+) -> Option<OverlapMatch> {
+    if import_duration_ms == 0 {
+        return None;
+    }
+    let imp_start = import_start_sec.saturating_mul(1_000);
+    let imp_end = imp_start.saturating_add(import_duration_ms);
+
+    type OverlapScore = (bool, u64, std::cmp::Reverse<u64>);
+    let mut best: Option<(OverlapScore, OverlapMatch)> = None;
+    for cand in candidates {
+        if cand.duration_ms == 0 {
+            continue;
+        }
+        let cand_start = cand.start_epoch_sec.saturating_mul(1_000);
+        let cand_end = cand_start.saturating_add(cand.duration_ms);
+        let start_diff = imp_start.abs_diff(cand_start);
+
+        let overlap_start = imp_start.max(cand_start);
+        let overlap_end = imp_end.min(cand_end);
+        let overlap_ms = overlap_end.saturating_sub(overlap_start);
+        if overlap_ms == 0 {
+            continue;
+        }
+        // Require either start times within clock-skew tolerance or genuine interval overlap.
+        let shorter_ms = import_duration_ms.min(cand.duration_ms);
+        if overlap_ms.saturating_mul(100) < shorter_ms.saturating_mul(DJI_OVERLAP_MIN_RATIO_PERCENT)
+        {
+            continue;
+        }
+        if start_diff > DJI_OVERLAP_CLOCK_SKEW_SEC.saturating_mul(1_000)
+            && overlap_ms < shorter_ms / 2
+        {
+            continue;
+        }
+
+        let tail_extension_ms = imp_end
+            .saturating_sub(cand_end)
+            .min(import_duration_ms.saturating_sub(cand.duration_ms));
+        let score = (cand.is_dji_live, overlap_ms, std::cmp::Reverse(start_diff));
+        let candidate_match = OverlapMatch {
+            record_id: cand.record_id.clone(),
+            overlap_ms,
+            tail_extension_ms,
+        };
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, candidate_match));
+        }
+    }
+    best.map(|(_, matched)| matched)
+}

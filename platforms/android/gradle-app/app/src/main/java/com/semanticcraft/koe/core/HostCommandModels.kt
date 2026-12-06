@@ -23,7 +23,10 @@ sealed interface HostCommand {
             is OpenSource -> "open_source"
             is ImportDjiVolume -> "import_dji_volume"
             is SetDjiAutoImport -> "set_dji_auto_import"
+            is SetDjiTxQuickNoteSync -> "set_dji_tx_quick_note_sync"
             is RememberDjiVolume -> "remember_dji_volume"
+            is CleanVerifiedDjiVolume -> "clean_verified_dji_volume"
+            is PromoteRecordToMeeting -> "promote_record_to_meeting"
             is ImportFile -> "import_file"
             is CreateNote -> "create_note"
             is RenameRecord -> "rename_record"
@@ -98,8 +101,21 @@ sealed interface HostCommand {
     @Serializable @SerialName("set_dji_auto_import")
     data class SetDjiAutoImport(val enabled: Boolean) : HostCommand
 
+    @Serializable @SerialName("set_dji_tx_quick_note_sync")
+    data class SetDjiTxQuickNoteSync(val enabled: Boolean) : HostCommand
+
     @Serializable @SerialName("remember_dji_volume")
     data class RememberDjiVolume(val volumeId: String) : HostCommand
+
+    @Serializable @SerialName("clean_verified_dji_volume")
+    data class CleanVerifiedDjiVolume(
+        val volumeId: String,
+        val expectedCount: Int? = null,
+        val confirmToken: String,
+    ) : HostCommand
+
+    @Serializable @SerialName("promote_record_to_meeting")
+    data class PromoteRecordToMeeting(val recordId: String) : HostCommand
 
     @Serializable @SerialName("import_file") data class ImportFile(val path: String) : HostCommand
     @Serializable @SerialName("create_note")
