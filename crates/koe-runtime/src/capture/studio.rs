@@ -43,6 +43,34 @@ pub(crate) fn is_dji_mic_input(input: &AudioInputDescriptor) -> bool {
             || ["2ca3:4015", "2ca3:4115"].iter().any(|id| input.id.to_ascii_lowercase().contains(id)))
 }
 
+fn is_virtual_loopback_input(input: &AudioInputDescriptor) -> bool {
+    // CoreAudio reports virtual and aggregate devices to the runtime as External.
+    if input.transport != AudioInputTransport::External {
+        return false;
+    }
+    let name = input.name.to_ascii_lowercase();
+    [
+        "blackhole",
+        "soundflower",
+        "loopback audio",
+        "vb-cable",
+        "vb-audio virtual cable",
+        "background music",
+        "existential audio",
+        "zoomaudiodevice",
+        "teams audio",
+        "microsoft teams audio",
+        "obs virtual",
+        "multi-output",
+        "aggregate",
+    ]
+    .iter()
+    .any(|prefix| {
+        name.strip_prefix(prefix)
+            .is_some_and(|suffix| !suffix.starts_with(|ch: char| ch.is_ascii_alphabetic()))
+    })
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CaptureSourcePreference {
     #[default]
@@ -262,30 +290,22 @@ impl KoeRuntime {
                     self.dji.display_name(),
                     "DJI 专属".into(),
                 )
-            } else if let Some(bt) = inputs
-                .iter()
-                .find(|i| i.transport == AudioInputTransport::Bluetooth && i.is_default)
-                .or_else(|| {
-                    inputs
-                        .iter()
-                        .find(|i| i.transport == AudioInputTransport::Bluetooth)
+            } else if let Some(input) = available()
+                .min_by_key(|i| {
+                    (
+                        is_virtual_loopback_input(i),
+                        i.transport != AudioInputTransport::Bluetooth,
+                        !i.is_default,
+                        i.transport != AudioInputTransport::BuiltIn,
+                    )
                 })
+                .filter(|i| !bean_ready || !is_virtual_loopback_input(i))
             {
                 (
-                    format!("input:{}", bt.id),
-                    bt.id.clone(),
-                    bt.name.clone(),
-                    self.platform.bluetooth_label(),
-                )
-            } else if let Some(def) = available()
-                .find(|i| i.is_default)
-                .or_else(|| available().next())
-            {
-                (
-                    format!("input:{}", def.id),
-                    def.id.clone(),
-                    def.name.clone(),
-                    def.transport.badge(&self.platform),
+                    format!("input:{}", input.id),
+                    input.id.clone(),
+                    input.name.clone(),
+                    input.transport.badge(&self.platform),
                 )
             } else if bean_ready {
                 (
