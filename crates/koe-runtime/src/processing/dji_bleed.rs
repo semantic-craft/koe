@@ -53,7 +53,38 @@ pub(crate) fn merge_segments(tracks: &[SpeakerEnergy], segments: &mut Vec<Transc
             return true;
         };
         let windows = &confirmed[peer];
-        let first = windows.partition_point(|w| w.1 <= s.start_ms);
-        windows.get(first).is_none_or(|w| w.0 >= s.end_ms)
+        // File ASR on the two microphones can disagree slightly on sentence edges.
+        const EDGE_TOLERANCE_MS: u64 = 150;
+        let duration = s.end_ms - s.start_ms;
+        let midpoint = s.start_ms + duration / 2;
+        let first = windows.partition_point(|w| w.1 <= midpoint);
+        windows.get(first).is_none_or(|&(start, end)| {
+            let covered = end.min(s.end_ms).saturating_sub(start.max(s.start_ms));
+            covered < duration.div_ceil(2)
+                || start.saturating_sub(s.start_ms) > EDGE_TOLERANCE_MS
+                || s.end_ms.saturating_sub(end) > EDGE_TOLERANCE_MS
+        })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_brief_overlap_cannot_remove_a_longer_unique_transcript() {
+        let track = |speaker, level: i16| {
+            SpeakerEnergy::new(speaker, 0, &level.to_le_bytes().repeat(16_000 * 2))
+        };
+        let sentence = |speaker: &str, start_ms, end_ms| TranscriptSegment {
+            start_ms,
+            end_ms,
+            text: speaker.into(),
+            speaker: Some(speaker.into()),
+        };
+        let tracks = [track("我", 4000), track("对方", 1000)];
+        let mut segments = vec![sentence("我", 100, 300), sentence("对方", 299, 2000)];
+        merge_segments(&tracks, &mut segments);
+        assert_eq!(segments.len(), 2);
+    }
 }

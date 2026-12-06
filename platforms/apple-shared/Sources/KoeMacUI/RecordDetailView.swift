@@ -101,11 +101,11 @@ struct RecordDetailView: View {
                 if detail.archived {
                     KoeBadge("已归档", tint: AppColors.textSecondary)
                 }
-                let backups = detail.captureLanes.filter { $0.lane == "dji_backup" || $0.lane == "dji_backup_tx2" }
+                let backups = detail.captureLanes.filter { ["dji_backup", "dji_backup_tx1", "dji_backup_tx2"].contains($0.lane) }
                 if !backups.isEmpty {
                     Menu("DJI 内录备份") {
                         ForEach(backups, id: \.lane) { backup in
-                            Button(backup.lane == "dji_backup_tx2" ? "播放 TX2 备份轨" : "播放备份轨") {
+                            Button(PlaybackLaneSnapshot.label(for: backup.lane)) {
                                 store.send(.selectPlaybackLane(lane: backup.lane))
                             }
                             .disabled(backup.audioPath == nil)

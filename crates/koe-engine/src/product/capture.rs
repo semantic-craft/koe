@@ -23,9 +23,14 @@ fn is_valid_import_asset_id(id: &str) -> bool {
 }
 
 impl CaptureLaneRecord {
+    /// True for both historical slotless backups and explicitly keyed backups.
+    pub fn is_dji_backup(&self) -> bool {
+        matches!(self.lane.as_str(), "dji_backup" | "dji_backup_tx1" | "dji_backup_tx2")
+    }
+
     /// Whether this lane keeps a charging-case WAV under workspace custody.
     pub fn references_dji_asset(&self, id: &str) -> bool {
-        matches!(self.lane.as_str(), "dji_backup" | "dji_backup_tx2" | "dji_tx1" | "dji_tx2")
+        (self.is_dji_backup() || matches!(self.lane.as_str(), "dji_tx1" | "dji_tx2"))
             && self.asset_id.as_deref() == Some(id)
     }
 }
@@ -60,7 +65,7 @@ impl ProductRecord {
                     let expected = format!("{}-system", self.aggregate.recording_id);
                     l.asset_id.as_deref().is_none_or(|id| id == expected)
                 }
-                "dji_backup" | "dji_backup_tx2" => l.asset_id.as_deref().is_some_and(is_valid_import_asset_id),
+                _ if l.is_dji_backup() => l.asset_id.as_deref().is_some_and(is_valid_import_asset_id),
                 "dji_tx1" => {
                     let expected_live = format!("{}-dji-tx1", self.aggregate.recording_id);
                     l.asset_id.as_deref().is_none_or(|id| {

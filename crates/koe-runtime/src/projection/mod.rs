@@ -1,4 +1,3 @@
-use crate::device::dji_case::DjiRecordingSource;
 pub(crate) mod all_day;
 pub(crate) mod live_minutes;
 pub(crate) mod mode_workspaces;
@@ -1017,10 +1016,12 @@ impl KoeRuntime {
     }
 
     pub(crate) fn record_source_label(&self, record: &ProductRecord) -> String {
+        if record.has_dji_tx_lanes()
+            || self.dji_case.recording_source(&record.aggregate.recording_id).is_some()
+        {
+            return "DJI Mic Mini 2S".into();
+        }
         match record.origin {
-            RecordOrigin::Microphone if record.has_dji_tx_lanes()
-                || self.dji_case.recording_source(&record.aggregate.recording_id)
-                    == Some(DjiRecordingSource::Desktop) => "DJI Mic Mini 2S".into(),
             RecordOrigin::Microphone => self.platform.mic_label(),
             RecordOrigin::Bean => "录音豆".into(),
             RecordOrigin::ImportedAudio => "导入音频".into(),

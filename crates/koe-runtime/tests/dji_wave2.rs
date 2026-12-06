@@ -574,6 +574,42 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
 }
 
 #[test]
+fn legacy_slotless_tx2_accepts_a_later_tx1_backup() {
+    let tmp = Temp::new();
+    let case = Temp::new();
+    let mut rt = open_rt(&tmp.0);
+    connect_dji_ready(&mut rt);
+    packet(&mut rt, &tx_packet(false, false));
+    let id = record_live_dji_quicknote(&mut rt, NOW, 5);
+    let import = |rt: &mut KoeRuntime, name: &str, sample| {
+        fs::write(case.0.join(name), make_pcm16_wav(8_000, 5, sample)).unwrap();
+        send(rt, json!({"type":"dji_volumes_changed","volumes":[{
+            "volumeId":"case","label":"DJI","mountPath":case.0,
+            "isRemovable":true,"relativeWavPaths":[name]}]}));
+        send(rt, json!({"type":"import_dji_volume","volumeId":"case"}));
+        wait_for_import(rt);
+    };
+    import(&mut rt, "TX02_MIC001_20260101_080000_orig.wav", 123);
+    drop(rt);
+
+    // Pre-upgrade stores named even a TX2 backup dji_backup and had no slot metadata.
+    let store = tmp.0.join("product-workspace.json");
+    let json = fs::read_to_string(&store).unwrap().replace("dji_backup_tx2", "dji_backup");
+    fs::write(store, json).unwrap();
+    let prefs = tmp.0.join("dji-preferences.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&prefs).unwrap()).unwrap();
+    saved["importedTxMeta"] = json!({});
+    fs::write(prefs, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let mut rt = open_rt(&tmp.0);
+    import(&mut rt, "TX01_MIC002_20260101_080000_orig.wav", 456);
+    assert_eq!(rt.workspace().records().len(), 1);
+    let record = rt.workspace().record(&id).unwrap();
+    assert!(record.capture_lanes.iter().any(|l| l.lane == "dji_backup_tx1"));
+    assert!(record.capture_lanes.iter().any(|l| l.lane == "dji_backup"));
+}
+
+#[test]
 fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
     use std::os::unix::fs::symlink;
 

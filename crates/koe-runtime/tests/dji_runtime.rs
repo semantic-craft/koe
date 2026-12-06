@@ -531,6 +531,7 @@ fn remembered_case_auto_import_respects_the_configured_speech_engine() {
         send(&mut rt, mounted);
         let imported = wait_for_import(&mut rt);
         let detail = send(&mut rt, json!({"type":"select_record","recordId":imported["records"][0]["id"]}));
+        assert_eq!(detail["detail"]["source"], "DJI Mic Mini 2S");
         if engine == "cloud" {
             assert_eq!(detail["detail"]["status"], "待手动转写");
         } else {

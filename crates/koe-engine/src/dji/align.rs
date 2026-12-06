@@ -420,7 +420,7 @@ impl TrackEnergy {
     }
 
     /// Both tracks must cover the whole interval. Keep a mixed ASR sentence
-    /// intact if an active 200 ms portion switches back to the candidate mic.
+    /// intact when the candidate mic becomes dominant for a sustained 150 ms.
     pub fn dominated_by(&self, other: &Self, start: u64, end: u64) -> bool {
         if start >= end {
             return false;
@@ -432,14 +432,24 @@ impl TrackEnergy {
         let energy = own[last] - own[0];
         let peer_energy = peer[last] - peer[0];
         // 10^(6 / 10) in power equals 6 dB RMS dominance.
-        if peer_energy == 0.0 || peer_energy < energy * 3.981_071_705_534_972 {
+        const DOMINANCE: f64 = 3.981_071_705_534_972;
+        if peer_energy == 0.0 || peer_energy < energy * DOMINANCE {
             return false;
         }
-        (0..last).step_by(200).all(|a| {
-            let b = (a + 200).min(last);
+        let mut own_dominant_ms = 0;
+        for a in (0..last).step_by(50) {
+            let b = (a + 50).min(last);
             let local = own[b] - own[a];
-            local <= peer[b] - peer[a] || local < energy * (b - a) as f64 / last as f64
-        })
+            if local > 0.0 && local >= (peer[b] - peer[a]) * DOMINANCE {
+                own_dominant_ms += b - a;
+                if own_dominant_ms >= 150 {
+                    return false;
+                }
+            } else {
+                own_dominant_ms = 0;
+            }
+        }
+        true
     }
 }
 
@@ -457,6 +467,7 @@ mod dominance_tests {
 
     #[test]
     fn dominance_uses_aligned_full_windows_and_keeps_mixed_sentences() {
+        assert!(!energy(&[1000, 100], 0).dominated_by(&energy(&[3000, 0], 0), 0, 400));
         let first = energy(&[0, 2000, 1990, 8000, 300], 0);
         let second = energy(&[1000, 1000, 1000, 1600], 200);
         assert!(second.dominated_by(&first, 200, 400));

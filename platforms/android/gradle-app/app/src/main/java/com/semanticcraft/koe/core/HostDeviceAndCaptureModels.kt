@@ -255,6 +255,7 @@ data class PlaybackLaneSnapshot(
             "microphone" -> "麦克风"
             "system" -> "系统音频"
             "dji_backup" -> "DJI 内录备份"
+            "dji_backup_tx1" -> "DJI TX1 内录备份"
             "dji_backup_tx2" -> "DJI TX2 内录备份"
             "dji_tx1" -> "DJI TX1"
             "dji_tx2" -> "DJI TX2"

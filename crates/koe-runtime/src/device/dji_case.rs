@@ -469,6 +469,30 @@ impl DjiCase {
         }))
     }
 
+    fn available_backup_lane(&self, lanes: &[CaptureLaneRecord], slot: Option<u8>) -> Option<&'static str> {
+        let mut backups = lanes.iter().filter(|lane| lane.is_dji_backup());
+        let Some(first) = backups.next() else {
+            return Some(if slot == Some(2) { "dji_backup_tx2" } else { "dji_backup" });
+        };
+        if backups.next().is_some() {
+            return None;
+        }
+        match (first.lane.as_str(), slot) {
+            ("dji_backup", Some(incoming @ (1 | 2))) => {
+                // Older stores attached either transmitter under the unqualified name.
+                let previous = first.asset_id.as_ref().and_then(|id| self.preferences.imported_tx_meta.get(id));
+                if previous.is_some_and(|m| m.slot == incoming) {
+                    None
+                } else {
+                    Some(if incoming == 1 { "dji_backup_tx1" } else { "dji_backup_tx2" })
+                }
+            }
+            ("dji_backup_tx2", Some(1)) => Some("dji_backup"),
+            ("dji_backup_tx1", Some(2)) => Some("dji_backup_tx2"),
+            _ => None,
+        }
+    }
+
     pub(crate) fn recording_source(&self, id: &str) -> Option<DjiRecordingSource> {
         if self.preferences.dji_live_records.contains(id) {
             Some(DjiRecordingSource::Desktop)
@@ -563,15 +587,27 @@ impl DjiCase {
         }
         None
     }
-    fn remember_tx_meta(
+    fn remember_case_file(
         &mut self,
         root: &Path,
-        id: &str,
-        info: import::DjiTxFileInfo,
+        record: &ImportedRecording,
+        info: Option<import::DjiTxFileInfo>,
     ) -> Result<(), String> {
-        let meta = ImportedTxMeta::from_info(info);
+        let id = &record.id;
+        let hash = record.persisted_sha256.as_ref()
+            .filter(|hash| self.preferences.verified_local_sha256.get(id) != Some(*hash));
+        let meta = info.filter(|_| !self.preferences.imported_tx_meta.contains_key(id))
+            .map(ImportedTxMeta::from_info);
+        if hash.is_none() && meta.is_none() {
+            return Ok(());
+        }
         let mut next = self.preferences.clone();
-        next.imported_tx_meta.insert(id.to_owned(), meta);
+        if let Some(hash) = hash {
+            next.verified_local_sha256.insert(id.clone(), hash.clone());
+        }
+        if let Some(meta) = meta {
+            next.imported_tx_meta.insert(id.clone(), meta);
+        }
         self.save_preferences(root, next)
     }
     fn clean_verified_volume(
@@ -845,14 +881,7 @@ impl KoeRuntime {
             .file_stem()
             .and_then(|s| s.to_str())
             .and_then(import::parse_dji_tx_info);
-        if let Some(persisted_hash) = &record.persisted_sha256 {
-            if case.preferences.verified_local_sha256.get(id) != Some(persisted_hash) {
-                let mut next = case.preferences.clone();
-                next.verified_local_sha256
-                    .insert(id.clone(), persisted_hash.clone());
-                case.save_preferences(&self.root, next)?;
-            }
-        }
+        case.remember_case_file(&self.root, record, tx_info)?;
         if self.workspace().record(id).is_some()
             || self.workspace().records().values().any(|existing| {
                 existing.is_live() && existing.capture_lanes.iter().any(|l| l.references_dji_asset(id))
@@ -861,11 +890,7 @@ impl KoeRuntime {
             return Ok(false);
         }
 
-        let backup_lane = if tx_info.is_some_and(|info| info.slot == 2) {
-            "dji_backup_tx2"
-        } else {
-            "dji_backup"
-        };
+        let slot = tx_info.map(|info| info.slot);
         // Check if this charging-case WAV overlaps an existing completed live desktop recording
         // (e.g., started via TX physical button at desk while TX recorded onboard).
         // Never attach to an in-flight active capture whose final `save_microphone` will overwrite lanes.
@@ -878,10 +903,7 @@ impl KoeRuntime {
                 existing.is_live()
                     && existing.origin == RecordOrigin::Microphone
                     && !active_mic.is_some_and(|m| m.owns_id(&existing.aggregate.recording_id))
-                    && !existing
-                        .capture_lanes
-                        .iter()
-                        .any(|lane| lane.lane == backup_lane)
+                    && case.available_backup_lane(&existing.capture_lanes, slot).is_some()
             })
             .map(|existing| {
                 import::LiveRecordingWindow::from_capture(
@@ -925,7 +947,7 @@ impl KoeRuntime {
                 )
             });
             lanes.push(CaptureLaneRecord {
-                lane: backup_lane.into(),
+                lane: case.available_backup_lane(&existing.capture_lanes, slot).ok_or("备份音轨已占用")?.into(),
                 asset_id: Some(id.clone()),
                 sample_rate: Some(record.sample_rate.unwrap_or(48_000)),
                 duration_ms: record.duration_ms,
@@ -1097,9 +1119,6 @@ impl KoeRuntime {
 
         if local {
             case.remember_local_import(&self.root, id)?;
-        }
-        if let Some(info) = tx_info {
-            case.remember_tx_meta(&self.root, id, info)?;
         }
         let target_mode = import::route_dji_import_mode(record.duration_ms);
         let all_day_run_id = (target_mode == RecordMode::AllDay).then(|| {
