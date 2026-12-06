@@ -105,16 +105,14 @@ def coexistence(devices, koe, responsay):
                       if n.get('bInterfaceNumber') == 0]
         confirmed &= bool(interfaces)
         for interface in interfaces:
-            clients = list(nodes([interface]))
-            owners = [n.get('IOUserClientCreator', '') for n in clients]
+            owners = [n.get('IOUserClientCreator') or '' for n in nodes([interface])
+                      if 'IOUserClientCreator' in n or n.get('IOObjectClass', '').endswith('UserClient')]
             if any(re.fullmatch(r'pid \d+, Koe', name) for name in owners):
                 return 'red', '发现 Koe 占用了按键'
-            confirmed &= any(re.fullmatch(r'pid \d+, Responsay', name) for name in owners)
-            confirmed &= all(n.get('IOUserClientCreator') for n in clients
-                             if n.get('IOObjectClass', '').endswith('UserClient'))
+            confirmed &= bool(owners) and all(re.fullmatch(r'pid \d+, Responsay', name) for name in owners)
     if koe and responsay and confirmed:
         return 'green', '系统显示 Responsay 已接管按键，未见 Koe 占用'
-    return 'yellow', '尚未确认两个应用同时运行时的按键归属'
+    return 'yellow', '尚未确认 Responsay 独占按键'
 
 
 def wav_header(path):
@@ -334,7 +332,7 @@ def collect(root):
                         '已接入 Mac' if devices else '未连接', '将 DJI 接收器插入 Mac。'))
         status, detail = coexistence(devices, states['Koe'], states['Responsay'])
         rows.append(row('buttons', '按键共用', status, detail,
-                        '让接收器保持连接，同时打开两个应用，再检查按键归属。'))
+                        '保持两个应用运行，暂停其他读取麦克风按键的工具后再检查。'))
     except ERRORS:
         rows.append(row('rx', '接收器与按键', 'red', '无法读取 USB 连接信息', '在 Mac 本机终端重新检查。'))
     try:

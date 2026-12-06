@@ -111,6 +111,16 @@ class SmokeTest(unittest.TestCase):
                       [(0x2ca3, 0x4015), (0x2ca3, 0x4115), (0xabcd, 0x4015), (0x2ca3, 7)]]
         self.assertEqual(probe.receivers([{'IORegistryEntryChildren': device_ids}]), device_ids[:2])
 
+    def test_shared_interface_never_confirms_exclusive_ownership(self):
+        for second, expected in [('pid 79, Other', 'yellow'), ('', 'yellow'),
+                                 ('pid 77, Responsay', 'green'), ('pid 78, Koe', 'red')]:
+            with self.subTest(second=second):
+                clients = [{'IOObjectClass': 'IOHIDLibUserClient', 'IOUserClientCreator': owner}
+                           for owner in ('pid 77, Responsay', second)]
+                interface = {'bInterfaceNumber': 0, 'IORegistryEntryChildren': clients}
+                device = {'IORegistryEntryChildren': [interface]}
+                self.assertEqual(probe.coexistence([device], True, True)[0], expected)
+
     def test_card_and_json_use_same_decision(self):
         rows = [probe.row('rx', '接收器', 'yellow', '未连接', '插入接收器')]
         report = probe.scorecard(rows)
