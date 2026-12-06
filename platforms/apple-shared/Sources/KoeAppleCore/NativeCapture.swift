@@ -186,15 +186,23 @@ public final class NativeCapture {
         }
     }
 
+    private static func isMicrophoneLane(_ lane: String) -> Bool {
+        lane == "microphone" || lane == "dji_tx1" || lane == "dji_tx2"
+    }
+
     private func requestPermissions(for snapshot: MicrophoneSnapshot, resuming: Bool) {
         let lanes = snapshot.lanes.filter { !$0.value.stopped }.keys.sorted()
         let request = PermissionRequest(session: CaptureSession(snapshot), resuming: resuming, lanes: lanes)
         pendingPermission = request
         permissionResults = [:]
-        if lanes.contains("microphone") {
+        let micLanes = lanes.filter(Self.isMicrophoneLane)
+        if !micLanes.isEmpty {
             source.requestPermission { [weak self] allowed in
                 Task { @MainActor in
-                    self?.permission("microphone", allowed ? .authorized : .denied(Self.microphoneDenied), request: request)
+                    let result: SystemAudioAuthResult = allowed ? .authorized : .denied(Self.microphoneDenied)
+                    for lane in micLanes {
+                        self?.permission(lane, result, request: request)
+                    }
                 }
             }
         }
@@ -259,9 +267,19 @@ public final class NativeCapture {
             for lane in request.lanes where results[lane] != .authorized {
                 runs[lane]?.mailbox.fail(results[lane]?.failureMessage ?? "未获得采集权限。")
             }
-            for lane in granted {
-                guard let run = runs[lane] else { continue }
-                start(run, snapshot: prepared, expectedRate: prepared.lanes[lane]?.sampleRate)
+            if granted.contains("dji_tx1"), granted.contains("dji_tx2"),
+               let leftRun = runs["dji_tx1"], let rightRun = runs["dji_tx2"] {
+                let expectedRate = prepared.lanes["dji_tx1"]?.sampleRate ?? prepared.lanes["dji_tx2"]?.sampleRate
+                startStereoSplit(leftRun: leftRun, rightRun: rightRun, snapshot: prepared, expectedRate: expectedRate)
+                for lane in granted where lane != "dji_tx1" && lane != "dji_tx2" {
+                    guard let run = runs[lane] else { continue }
+                    start(run, snapshot: prepared, expectedRate: prepared.lanes[lane]?.sampleRate)
+                }
+            } else {
+                for lane in granted {
+                    guard let run = runs[lane] else { continue }
+                    start(run, snapshot: prepared, expectedRate: prepared.lanes[lane]?.sampleRate)
+                }
             }
         } catch {
             activeDiagnostics.error(category: "capture", event: "clock_failed", error: error)
@@ -309,6 +327,58 @@ public final class NativeCapture {
         }
     }
 
+    private func startStereoSplit(
+        leftRun: LaneRun,
+        rightRun: LaneRun,
+        snapshot: MicrophoneSnapshot,
+        expectedRate: UInt32?
+    ) {
+        let leftMailbox = leftRun.mailbox
+        let rightMailbox = rightRun.mailbox
+        do {
+            let rate = try source.startStereoSplit(
+                inputID: snapshot.inputId,
+                expectedSampleRate: expectedRate,
+                receive: { stereo in
+                    leftMailbox.append(stereo.left)
+                    rightMailbox.append(stereo.right)
+                },
+                failed: { message in
+                    leftMailbox.fail(message)
+                    rightMailbox.fail(message)
+                }
+            )
+            guard expectedRate == nil || expectedRate == rate else {
+                throw CaptureError("麦克风采样率发生变化，已保留此前收到的音频。")
+            }
+            for run in [leftRun, rightRun] {
+                send(.microphoneStarted(
+                    recordId: run.identity.recordId,
+                    sessionId: run.identity.sessionId,
+                    lane: run.lane,
+                    sampleRate: rate
+                ))
+                guard let lane = store?.microphone?.lanes[run.lane], lane.started, lane.error == nil else {
+                    throw CaptureError(store?.runtimeError ?? "无法创建双人分轨音频文件。")
+                }
+            }
+        } catch {
+            activeDiagnostics.error(
+                category: "capture",
+                event: "stereo_split_start_failed",
+                detailPrefix: "lanes=dji_tx1,dji_tx2 ",
+                error: error
+            )
+            stop(leftRun)
+            stop(rightRun)
+            leftMailbox.discardUnaccepted(nextSequence: leftRun.initialSequence)
+            rightMailbox.discardUnaccepted(nextSequence: rightRun.initialSequence)
+            let message = "双人立体声分轨启动失败：\(error.localizedDescription)"
+            leftMailbox.fail(message)
+            rightMailbox.fail(message)
+        }
+    }
+
     private var activeDiagnostics: HostDiagnosticLog { store?.diagnostics ?? .shared }
 
     private func send(_ event: HostAdapterEvent) {
@@ -333,9 +403,23 @@ public final class NativeCapture {
 
     private func stop(_ run: LaneRun) {
         guard !run.fenced else { return }
-        if run.lane == "system" { systemSource?.stop() } else { source.stop() }
-        run.mailbox.close()
-        run.fenced = true
+        if run.lane == "system" {
+            systemSource?.stop()
+            run.mailbox.close()
+            run.fenced = true
+        } else {
+            source.stop()
+            run.mailbox.close()
+            run.fenced = true
+            // Stereo L/R split shares one hardware tap; fencing one side must fence its sibling too.
+            if run.lane == "dji_tx1", let sibling = runs["dji_tx2"], !sibling.fenced {
+                sibling.mailbox.close()
+                sibling.fenced = true
+            } else if run.lane == "dji_tx2", let sibling = runs["dji_tx1"], !sibling.fenced {
+                sibling.mailbox.close()
+                sibling.fenced = true
+            }
+        }
     }
 
     /// A failed lane is fenced and reported; Rust keeps the session alive while another lane records.

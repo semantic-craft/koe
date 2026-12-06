@@ -128,6 +128,10 @@ impl KoeRuntime {
         Ok(())
     }
 
+    fn dji_transcription_tracks(&self, record: &ProductRecord) -> Option<Vec<TrackTranscriptionSpec>> {
+        self.dji_case.transcription_tracks(record)
+    }
+
     pub(crate) fn start_transcription(&mut self, id: &str) -> Result<(), String> {
         self.try_start_transcription(id).map_err(|e| e.message())
     }
@@ -152,8 +156,23 @@ impl KoeRuntime {
             {
                 return Err("本机转写保留已有原文，请导入新副本后重新转写".into());
             }
+            if let Some(specs) = self.dji_transcription_tracks(record) {
+                let mut tracks = Vec::with_capacity(specs.len());
+                for spec in specs {
+                    let pcm = recording_assets::transcription_pcm(&self.root, &spec.asset_id)?;
+                    tracks.push(crate::speech::FileSpeechTrack {
+                        pcm,
+                        offset_ms: spec.offset_ms,
+                        speaker: Some(spec.speaker),
+                    });
+                }
+                self.start_file_speech_tracks(id, tracks)?;
+                self.auto_transcribe.remove(id);
+                return Ok(());
+            }
             let pcm = recording_assets::transcription_pcm(&self.root, id)?;
             self.start_file_speech(id, pcm)?;
+            self.auto_transcribe.remove(id);
             return Ok(());
         }
         if self.env.is_replay_mode() {
@@ -213,12 +232,30 @@ impl KoeRuntime {
         } else {
             id
         };
-        let pcm16 = recording_assets::transcription_pcm(&self.root, id)?;
+        let dji_tracks = self
+            .workspace()
+            .record(id)
+            .and_then(|record| self.dji_transcription_tracks(record));
+        let pcm16 = if let Some(tracks) = &dji_tracks {
+            recording_assets::transcription_pcm(&self.root, &tracks[0].asset_id)?
+        } else {
+            recording_assets::transcription_pcm(&self.root, id)?
+        };
         let timeout = Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
         let key = self.store.transact(|w| {
             w.bind_speech_engine(id, SpeechEngine::Cloud)?;
             w.begin_analysis(id, AnalysisStage::Transcribing)
         })?;
+        if let Some(tracks) = dji_tracks {
+            self.dual_transcriptions.insert(
+                (key.record_id.clone(), key.attempt),
+                DualTranscriptionPlan {
+                    tracks,
+                    current_index: 0,
+                    collected: Vec::new(),
+                },
+            );
+        }
         let config = self.asr_config();
         let result = self.submit(
             id,
@@ -228,7 +265,11 @@ impl KoeRuntime {
             PendingWork::Transcription(key.clone()),
         );
         if let Err(error) = &result {
+            self.dual_transcriptions
+                .remove(&(key.record_id.clone(), key.attempt));
             self.defer_failure(id, PendingWork::Transcription(key), error);
+        } else {
+            self.auto_transcribe.remove(id);
         }
         result.map_err(StartError::Other)
     }
@@ -511,10 +552,18 @@ impl KoeRuntime {
                             }
                         }
                     }
+                    if let PendingWork::Transcription(ref key) = work {
+                        self.dual_transcriptions
+                            .remove(&(key.record_id.clone(), key.attempt));
+                    }
                     self.clear_error();
                     self.notice = Some("记录已更新，过期的处理结果已忽略".into());
                 }
                 Err(error) => {
+                    if let PendingWork::Transcription(ref key) = work {
+                        self.dual_transcriptions
+                            .remove(&(key.record_id.clone(), key.attempt));
+                    }
                     let error = match error {
                         CompletionError::Save(e) => e.to_string(),
                         CompletionError::Invalid(e) => e,
@@ -556,7 +605,12 @@ impl KoeRuntime {
             changed = true;
             if succeeded {
                 if let PendingWork::Transcription(key) = work {
-                    self.auto_summarize.insert(key.record_id);
+                    if !self
+                        .dual_transcriptions
+                        .contains_key(&(key.record_id.clone(), key.attempt))
+                    {
+                        self.auto_summarize.insert(key.record_id);
+                    }
                 }
             }
         }
@@ -573,15 +627,70 @@ impl KoeRuntime {
             (PendingWork::Transcription(key), ProviderOutput::Transcript { segments })
                 if id == key.record_id =>
             {
+                let provider_tag = match self.workspace().provider_configuration().asr_provider {
+                    CloudAsrProvider::DeepSeek => "deepseek",
+                    CloudAsrProvider::Qwen => "dashscope",
+                };
+                let dual_key = (key.record_id.clone(), key.attempt);
+                if let Some(mut plan) = self.dual_transcriptions.remove(&dual_key) {
+                    if let Some(track) = plan.tracks.get(plan.current_index) {
+                        for mut seg in segments {
+                            seg.start_ms = seg.start_ms.saturating_add(track.offset_ms);
+                            seg.end_ms = seg.end_ms.saturating_add(track.offset_ms);
+                            seg.speaker = Some(track.speaker.clone());
+                            plan.collected.push(seg);
+                        }
+                    }
+                    plan.current_index += 1;
+                    if let Some(next_track) = plan.tracks.get(plan.current_index) {
+                        let pcm16 =
+                            recording_assets::transcription_pcm(&self.root, &next_track.asset_id)
+                                .map_err(CompletionError::Invalid)?;
+                        let timeout =
+                            Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
+                        let config = self.asr_config();
+                        self.dual_transcriptions.insert(dual_key.clone(), plan);
+                        if let Err(error) = self.submit(
+                            id,
+                            config,
+                            ProviderTask::TranscribePcm16 { pcm16 },
+                            timeout,
+                            PendingWork::Transcription(key.clone()),
+                        ) {
+                            self.dual_transcriptions.remove(&dual_key);
+                            return Err(CompletionError::Invalid(error));
+                        }
+                        return Ok(());
+                    }
+                    if plan.collected.is_empty() {
+                        return Err(CompletionError::Invalid(
+                            "未识别到语音，录音仍已保留".into(),
+                        ));
+                    }
+                    plan.collected.sort_by(|a, b| {
+                        (
+                            a.start_ms,
+                            a.end_ms,
+                            a.speaker.as_deref().unwrap_or(""),
+                        )
+                            .cmp(&(
+                                b.start_ms,
+                                b.end_ms,
+                                b.speaker.as_deref().unwrap_or(""),
+                            ))
+                    });
+                    for (index, segment) in plan.collected.iter().enumerate() {
+                        self.accept_speech_final(key, &index.to_string(), segment, provider_tag)?;
+                    }
+                    self.store.transact(|w| w.finish_transcription(key))?;
+                    self.notice = Some("转写完成".into());
+                    return Ok(());
+                }
                 if segments.is_empty() {
                     return Err(CompletionError::Invalid(
                         "未识别到语音，录音仍已保留".into(),
                     ));
                 }
-                let provider_tag = match self.workspace().provider_configuration().asr_provider {
-                    CloudAsrProvider::DeepSeek => "deepseek",
-                    CloudAsrProvider::Qwen => "dashscope",
-                };
                 for (index, segment) in segments.iter().enumerate() {
                     self.accept_speech_final(key, &index.to_string(), segment, provider_tag)?;
                 }

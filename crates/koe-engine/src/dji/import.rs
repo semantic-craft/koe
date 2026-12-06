@@ -76,22 +76,42 @@ pub fn classify_volume(
     }
 }
 
-fn is_dji_recording_stem(stem: &str) -> bool {
-    parse_dji_tx_stem(stem).is_some()
-        || (stem
-            .split_once('_')
-            .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("DJI"))
-            && parse_dji_filename_timestamp(stem).is_some())
+/// Optional `_orig` / `_edit` filename variant suffix on DJI TX recordings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DjiTxVariant {
+    /// Original unedited onboard recording (`_orig`).
+    Orig,
+    /// Edited or trimmed derivative (`_edit`).
+    Edit,
+    /// Plain unsuffixed filename (`TX01_MIC001_YYYYMMDD_HHMMSS`).
+    Plain,
 }
 
-fn parse_dji_tx_stem(stem: &str) -> Option<(u8, DjiLocalTimestamp)> {
+/// Parsed DJI transmitter recording metadata from a filename stem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DjiTxFileInfo {
+    /// One-based transmitter slot (`1..=4`).
+    pub slot: u8,
+    /// Numeric `MICxxx` recording index (`0..=999`).
+    pub mic_index: u16,
+    /// Local recording timestamp parsed from filename.
+    pub timestamp: DjiLocalTimestamp,
+    /// Variant suffix (`Orig`, `Edit`, or `Plain`).
+    pub variant: DjiTxVariant,
+}
+
+/// Parses a DJI transmitter recording filename stem (e.g. `TX01_MIC001_20260101_080000_orig`)
+/// into structured slot, mic index, local timestamp, and variant metadata.
+#[must_use]
+pub fn parse_dji_tx_info(stem: &str) -> Option<DjiTxFileInfo> {
     let parts: Vec<_> = stem.split('_').collect();
-    let (tx, mic, date, time) = match parts.as_slice() {
-        [tx, mic, date, time] => (*tx, *mic, *date, *time),
-        [tx, mic, date, time, kind]
-            if kind.eq_ignore_ascii_case("orig") || kind.eq_ignore_ascii_case("edit") =>
-        {
-            (*tx, *mic, *date, *time)
+    let (tx, mic, date, time, variant) = match parts.as_slice() {
+        [tx, mic, date, time] => (*tx, *mic, *date, *time, DjiTxVariant::Plain),
+        [tx, mic, date, time, kind] if kind.eq_ignore_ascii_case("orig") => {
+            (*tx, *mic, *date, *time, DjiTxVariant::Orig)
+        }
+        [tx, mic, date, time, kind] if kind.eq_ignore_ascii_case("edit") => {
+            (*tx, *mic, *date, *time, DjiTxVariant::Edit)
         }
         _ => return None,
     };
@@ -113,7 +133,25 @@ fn parse_dji_tx_stem(stem: &str) -> Option<(u8, DjiLocalTimestamp)> {
     if !(1..=4).contains(&slot) {
         return None;
     }
-    Some((slot, compact(date, time)?))
+    let mic_index: u16 = mic[3..].parse().ok()?;
+    Some(DjiTxFileInfo {
+        slot,
+        mic_index,
+        timestamp: compact(date, time)?,
+        variant,
+    })
+}
+
+fn is_dji_recording_stem(stem: &str) -> bool {
+    parse_dji_tx_info(stem).is_some()
+        || (stem
+            .split_once('_')
+            .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("DJI"))
+            && parse_dji_filename_timestamp(stem).is_some())
+}
+
+fn parse_dji_tx_stem(stem: &str) -> Option<(u8, DjiLocalTimestamp)> {
+    parse_dji_tx_info(stem).map(|info| (info.slot, info.timestamp))
 }
 
 /// Returns a disambiguated display label (e.g. `DJI TX1`) when a DJI transmitter
@@ -438,6 +476,127 @@ pub fn match_overlapping_live_recording(
         };
         if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
             best = Some((score, candidate_match));
+        }
+    }
+    best.map(|(_, matched)| matched)
+}
+
+/// Default hardware speaker label for the primary transmitter ("我").
+pub const DJI_PRIMARY_SPEAKER_LABEL: &str = "我";
+
+/// Default hardware speaker label for the secondary transmitter ("对方").
+pub const DJI_SECONDARY_SPEAKER_LABEL: &str = "对方";
+
+/// Returns the canonical capture lane name (`"dji_tx1"` or `"dji_tx2"`) for a 2TX slot.
+#[must_use]
+pub const fn dji_tx_lane_name(slot: u8) -> Option<&'static str> {
+    match slot {
+        1 => Some("dji_tx1"),
+        2 => Some("dji_tx2"),
+        _ => None,
+    }
+}
+
+/// Returns the hardware speaker label (`"我"` or `"对方"`) for a 2TX slot given `primary_tx_slot`.
+#[must_use]
+pub const fn dji_tx_speaker_label(slot: u8, primary_tx_slot: u8) -> &'static str {
+    let primary = if primary_tx_slot == 2 { 2 } else { 1 };
+    if slot == primary {
+        DJI_PRIMARY_SPEAKER_LABEL
+    } else {
+        DJI_SECONDARY_SPEAKER_LABEL
+    }
+}
+
+/// Existing offline DJI TX recording candidate evaluated for cross-volume 2TX overlap merge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxRecordingWindow {
+    /// Existing Koe record identifier.
+    pub record_id: String,
+    /// One-based transmitter slot (`1..=2`).
+    pub slot: u8,
+    /// Variant suffix (`Orig`, `Edit`, `Plain`) to prevent same-slot or mismatched-variant pairing.
+    pub variant: DjiTxVariant,
+    /// Recording start timestamp in Unix epoch seconds.
+    pub start_epoch_sec: u64,
+    /// Effective recording duration in milliseconds.
+    pub duration_ms: u64,
+}
+
+/// Match result when a newly imported TX WAV overlaps an existing different-slot TX recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxOverlapMatch {
+    /// Matched existing Koe record identifier.
+    pub record_id: String,
+    /// Matched existing transmitter slot (`1..=2`).
+    pub existing_slot: u8,
+    /// Overlapping interval duration in milliseconds.
+    pub overlap_ms: u64,
+    /// Signed coarse start difference in milliseconds (`incoming_start_ms - existing_start_ms`).
+    pub coarse_offset_ms: i64,
+}
+
+fn tx_variants_compatible(a: DjiTxVariant, b: DjiTxVariant) -> bool {
+    matches!(
+        (a, b),
+        (DjiTxVariant::Edit, DjiTxVariant::Edit)
+            | (
+                DjiTxVariant::Orig | DjiTxVariant::Plain,
+                DjiTxVariant::Orig | DjiTxVariant::Plain
+            )
+    )
+}
+
+/// Matches a newly imported DJI TX recording against existing different-slot TX recordings
+/// across volumes so overlapping TX1 + TX2 recordings merge into one dual-track conversation,
+/// while non-overlapping recordings remain independent solo-relay records.
+#[must_use]
+pub fn match_overlapping_tx_recording(
+    incoming_slot: u8,
+    incoming_variant: DjiTxVariant,
+    incoming_start_sec: u64,
+    incoming_duration_ms: u64,
+    candidates: &[TxRecordingWindow],
+) -> Option<TxOverlapMatch> {
+    if !(1..=2).contains(&incoming_slot) || incoming_duration_ms == 0 {
+        return None;
+    }
+    let imp_start = incoming_start_sec.saturating_mul(1_000);
+    let imp_end = imp_start.saturating_add(incoming_duration_ms);
+
+    type TxOverlapScore = (u64, std::cmp::Reverse<u64>);
+    let mut best: Option<(TxOverlapScore, TxOverlapMatch)> = None;
+    for cand in candidates {
+        if !(1..=2).contains(&cand.slot)
+            || cand.slot == incoming_slot
+            || cand.duration_ms == 0
+            || !tx_variants_compatible(incoming_variant, cand.variant)
+        {
+            continue;
+        }
+        let cand_start = cand.start_epoch_sec.saturating_mul(1_000);
+        let cand_end = cand_start.saturating_add(cand.duration_ms);
+        let overlap_start = imp_start.max(cand_start);
+        let overlap_end = imp_end.min(cand_end);
+        let overlap_ms = overlap_end.saturating_sub(overlap_start);
+        if overlap_ms == 0 {
+            continue;
+        }
+        let shorter_ms = incoming_duration_ms.min(cand.duration_ms);
+        if overlap_ms.saturating_mul(100) < shorter_ms.saturating_mul(DJI_OVERLAP_MIN_RATIO_PERCENT)
+        {
+            continue;
+        }
+        let coarse_offset_ms = imp_start as i64 - cand_start as i64;
+        let score = (overlap_ms, std::cmp::Reverse(coarse_offset_ms.unsigned_abs()));
+        let matched = TxOverlapMatch {
+            record_id: cand.record_id.clone(),
+            existing_slot: cand.slot,
+            overlap_ms,
+            coarse_offset_ms,
+        };
+        if best.as_ref().is_none_or(|(best_score, _)| score > *best_score) {
+            best = Some((score, matched));
         }
     }
     best.map(|(_, matched)| matched)

@@ -291,6 +291,97 @@ pub fn pcm_wave_duration(reader: &mut (impl Read + Seek), file_len: u64) -> io::
         / (u64::from(layout.channels) * 2 * u64::from(layout.sample_rate)))
 }
 
+/// Validates the RIFF structure and returns `(sample_rate, frame_count)` for a PCM16 WAV.
+pub fn pcm_wave_format_and_frames(
+    reader: &mut (impl Read + Seek),
+    file_len: u64,
+) -> io::Result<(u32, u64)> {
+    let layout = pcm_wave_layout(
+        file_len,
+        |offset, out| {
+            reader.seek(SeekFrom::Start(offset))?;
+            reader.read_exact(out)
+        },
+        invalid_wave,
+    )?;
+    let frame_bytes = u64::from(layout.channels) * 2;
+    Ok((
+        layout.sample_rate,
+        (layout.data.end - layout.data.start) / frame_bytes,
+    ))
+}
+
+/// Reads a bounded mono `f32` window (`[-1.0, 1.0]`) from a PCM16 WAV starting at `start_ms`,
+/// boxcar-downsampled to `target_rate` Hz without loading the full file into memory.
+pub fn pcm16_wave_mono_window(
+    reader: &mut (impl Read + Seek),
+    file_len: u64,
+    start_ms: u64,
+    max_duration_ms: u64,
+    target_rate: u32,
+) -> io::Result<Vec<f32>> {
+    if max_duration_ms == 0 || target_rate == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = pcm_wave_layout(
+        file_len,
+        |offset, out| read_wave_at(reader, offset, out),
+        invalid_wave,
+    )?;
+    let frame_bytes = usize::from(layout.channels) * 2;
+    let total_frames = (layout.data.end - layout.data.start) / frame_bytes as u64;
+    let start_frame = start_ms
+        .saturating_mul(u64::from(layout.sample_rate))
+        / 1_000;
+    if start_frame >= total_frames {
+        return Ok(Vec::new());
+    }
+    let max_frames = max_duration_ms
+        .saturating_mul(u64::from(layout.sample_rate))
+        .div_ceil(1_000);
+    let read_frames = (total_frames - start_frame).min(max_frames);
+    if read_frames == 0 {
+        return Ok(Vec::new());
+    }
+    let read_bytes = read_frames.saturating_mul(frame_bytes as u64);
+    reader.seek(SeekFrom::Start(
+        layout.data.start + start_frame.saturating_mul(frame_bytes as u64),
+    ))?;
+    let mut buffered = BufReader::with_capacity(STREAM_BUFFER_BYTES, reader.take(read_bytes));
+    let dst_rate = target_rate.min(layout.sample_rate);
+    let out_len = (read_frames.saturating_mul(u64::from(dst_rate)) / u64::from(layout.sample_rate))
+        as usize;
+    let mut output = Vec::with_capacity(out_len);
+    let mut frame = [0u8; 4];
+    let mut read_index: u64 = 0;
+    for out_idx in 0..out_len {
+        let bucket_end = (((out_idx as u64 + 1) * u64::from(layout.sample_rate))
+            / u64::from(dst_rate))
+            .max(read_index + 1)
+            .min(read_frames);
+        let mut sum = 0.0f64;
+        let mut count = 0u64;
+        while read_index < bucket_end {
+            buffered.read_exact(&mut frame[..frame_bytes])?;
+            let mono = PcmWave {
+                samples: &frame[..frame_bytes],
+                sample_rate: layout.sample_rate,
+                channels: layout.channels,
+            }
+            .mono_sample_at(0, frame_bytes);
+            sum += mono / 32768.0;
+            count += 1;
+            read_index += 1;
+        }
+        output.push(if count > 0 {
+            (sum / count as f64) as f32
+        } else {
+            0.0
+        });
+    }
+    Ok(output)
+}
+
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
 fn invalid_wave(message: &'static str) -> io::Error {

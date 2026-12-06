@@ -71,12 +71,23 @@ pub(in crate::speech) enum SpeechBackend {
     },
 }
 
+pub(crate) struct FileSpeechTrack {
+    pub pcm: Vec<u8>,
+    pub offset_ms: u64,
+    pub speaker: Option<String>,
+}
+
 pub(crate) struct SpeechSession {
     pub(in crate::speech) key: RequestKey,
     pub(in crate::speech) backend: SpeechBackend,
     pub(in crate::speech) phase: SpeechPhase,
     pub(in crate::speech) source: Option<CaptureOrigin>,
     pub(in crate::speech) file_audio: Option<VecDeque<u8>>,
+    pub(in crate::speech) active_speaker: Option<String>,
+    pub(in crate::speech) track_base_offset_ms: u64,
+    pub(in crate::speech) queued_file_tracks: VecDeque<FileSpeechTrack>,
+    pub(in crate::speech) collect_ordered_finals: bool,
+    pub(in crate::speech) collected_finals: Vec<koe_client_providers::TranscriptSegment>,
     pub(in crate::speech) results: VecDeque<LiveEvent>,
     pub(crate) minutes_schedule: crate::capture::live_minutes::LiveMinutesSchedule,
     pub saved: bool,
@@ -458,6 +469,11 @@ impl KoeRuntime {
                 phase: SpeechPhase::Accepting,
                 source,
                 file_audio: None,
+                active_speaker: None,
+                track_base_offset_ms: 0,
+                queued_file_tracks: VecDeque::new(),
+                collect_ordered_finals: false,
+                collected_finals: Vec::new(),
                 results: VecDeque::new(),
                 minutes_schedule: Default::default(),
                 saved: false,
@@ -519,6 +535,11 @@ impl KoeRuntime {
             phase: SpeechPhase::Accepting,
             source,
             file_audio: None,
+            active_speaker: None,
+            track_base_offset_ms: 0,
+            queued_file_tracks: VecDeque::new(),
+            collect_ordered_finals: false,
+            collected_finals: Vec::new(),
             results,
             minutes_schedule: Default::default(),
             saved: false,
@@ -528,31 +549,72 @@ impl KoeRuntime {
         Ok(())
     }
     pub(crate) fn start_file_speech(&mut self, id: &str, pcm: Vec<u8>) -> Result<(), String> {
+        self.start_file_speech_tracks(
+            id,
+            vec![FileSpeechTrack {
+                pcm,
+                offset_ms: 0,
+                speaker: None,
+            }],
+        )
+    }
+
+    pub(crate) fn start_file_speech_tracks(
+        &mut self,
+        id: &str,
+        mut tracks: Vec<FileSpeechTrack>,
+    ) -> Result<(), String> {
+        if tracks.is_empty() {
+            return Err("没有可转写的音频轨".into());
+        }
         if !self.captures.sessions.contains_key(id) {
             let engine = self.record_speech_engine(id);
             if !self.can_admit_local_file_speech(&engine) {
                 return Err(self.local_file_speech_rejection(&engine));
             }
         }
-        let offset = self.workspace().record(id).map_or(0, |r| {
-            r.aggregate
-                .spine
-                .segments()
-                .iter()
-                .map(|s| s.end_ms)
-                .max()
-                .unwrap_or(0)
-        });
+        let multi_track = tracks.len() > 1;
+        let first = tracks.remove(0);
+        let offset = if multi_track {
+            0
+        } else {
+            self.workspace().record(id).map_or(0, |r| {
+                r.aggregate
+                    .spine
+                    .segments()
+                    .iter()
+                    .map(|s| s.end_ms)
+                    .max()
+                    .unwrap_or(0)
+            })
+        };
         self.ensure_speech_session(id, None)?;
         if let Some(s) = self.captures.sessions.get_mut(id) {
             s.saved = true;
-            let skip = (offset as usize).saturating_mul(32).min(pcm.len());
-            s.file_audio = Some(pcm[skip..].to_vec().into());
+            let skip = (offset as usize).saturating_mul(32).min(first.pcm.len());
+            s.file_audio = Some(first.pcm[skip..].to_vec().into());
+            s.active_speaker = first.speaker;
+            s.track_base_offset_ms = first.offset_ms;
+            s.queued_file_tracks = tracks.into();
+            s.collect_ordered_finals = multi_track;
+            s.collected_finals.clear();
             s.set_consumed_samples(offset.saturating_mul(16));
             s.captured_pcm_bytes = offset.saturating_mul(32);
         }
         self.drive_speech_files();
         Ok(())
+    }
+
+    pub(in crate::speech) fn advance_queued_file_track(session: &mut SpeechSession) -> bool {
+        let Some(next) = session.queued_file_tracks.pop_front() else {
+            return false;
+        };
+        session.active_speaker = next.speaker;
+        session.track_base_offset_ms = next.offset_ms;
+        session.file_audio = Some(next.pcm.into());
+        session.set_consumed_samples(0);
+        session.phase = SpeechPhase::Accepting;
+        true
     }
     pub(crate) fn drive_speech_files(&mut self) -> bool {
         let ids: Vec<_> = self
@@ -910,6 +972,12 @@ impl KoeRuntime {
                             .iter()
                             .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
                     {
+                        if Self::advance_queued_file_track(&mut s) {
+                            self.captures.sessions.insert(id.into(), s);
+                            self.drive_speech_files();
+                            self.poll_captures();
+                            return;
+                        }
                         s.results.push_back(LiveEvent::Finished);
                     }
                 }

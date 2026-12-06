@@ -114,6 +114,27 @@ struct RecordDetailView: View {
                         .foregroundStyle(AppColors.accent)
                     }
                 }
+                if let tx1 = detail.captureLanes.first(where: { $0.lane == "dji_tx1" }),
+                   let tx2 = detail.captureLanes.first(where: { $0.lane == "dji_tx2" }) {
+                    KoeBadge("双人分轨", tint: AppColors.accent)
+                    if tx1.audioPath != nil {
+                        Button("听 TX1") {
+                            store.send(.selectPlaybackLane(lane: "dji_tx1"))
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(AppColors.accent)
+                    }
+                    if tx2.audioPath != nil {
+                        Button("听 TX2") {
+                            store.send(.selectPlaybackLane(lane: "dji_tx2"))
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(AppColors.accent)
+                    }
+                    if let alignNote = tx2.interruption ?? tx1.interruption, !alignNote.isEmpty {
+                        Text(alignNote).foregroundStyle(AppColors.warning)
+                    }
+                }
                 Text(detail.source)
                 if detail.durationMs > 0 { Text(TimeLabel.duration(detail.durationMs)) }
                 Text("\(detail.segments.count) 段原文")

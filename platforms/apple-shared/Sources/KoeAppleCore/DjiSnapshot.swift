@@ -169,6 +169,7 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
     public let statusHint: String?
     public let autoImportEnabled: Bool
     public let txQuickNoteSyncEnabled: Bool
+    public let primaryTxSlot: Int
     public let transmitters: [DjiTransmitterSnapshot]
     public let volumes: [DjiVolumeSnapshot]
     public let pendingOutbound: [DjiOutboundSnapshot]
@@ -188,6 +189,7 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
         statusHint: String?,
         autoImportEnabled: Bool,
         txQuickNoteSyncEnabled: Bool = true,
+        primaryTxSlot: Int = 1,
         transmitters: [DjiTransmitterSnapshot],
         volumes: [DjiVolumeSnapshot],
         pendingOutbound: [DjiOutboundSnapshot]
@@ -206,6 +208,7 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
         self.statusHint = statusHint
         self.autoImportEnabled = autoImportEnabled
         self.txQuickNoteSyncEnabled = txQuickNoteSyncEnabled
+        self.primaryTxSlot = primaryTxSlot
         self.transmitters = transmitters
         self.volumes = volumes
         self.pendingOutbound = pendingOutbound
@@ -227,6 +230,7 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
         statusHint = try c.decodeIfPresent(String.self, forKey: .statusHint)
         autoImportEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoImportEnabled) ?? true
         txQuickNoteSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .txQuickNoteSyncEnabled) ?? true
+        primaryTxSlot = try c.decodeIfPresent(Int.self, forKey: .primaryTxSlot) ?? 1
         transmitters = try c.decodeIfPresent([DjiTransmitterSnapshot].self, forKey: .transmitters) ?? []
         volumes = try c.decodeIfPresent([DjiVolumeSnapshot].self, forKey: .volumes) ?? []
         pendingOutbound = try c.decodeIfPresent([DjiOutboundSnapshot].self, forKey: .pendingOutbound) ?? []

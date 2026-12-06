@@ -82,6 +82,7 @@ pub(super) fn validate_timeline(
     rate: Option<u32>,
     duration_ms: u64,
     has_asset: bool,
+    allow_initial_offset: bool,
 ) -> Result<(), ProductError> {
     if spans.is_empty() {
         return Ok(());
@@ -93,12 +94,13 @@ pub(super) fn validate_timeline(
         return Err(ProductError::InvalidPersistedState);
     }
     let (mut offset, mut end, mut epoch) = (0u64, 0u64, 0u64);
-    for s in spans {
+    for (index, s) in spans.iter().enumerate() {
         let next = s.end_ns(rate).ok_or(ProductError::InvalidPersistedState)?;
+        let gap_exceeded = !(allow_initial_offset && index == 0) && (s.start_ns - end > MAX_GAP_NS);
         if s.sample_offset != offset
             || s.sample_count == 0
             || s.start_ns < end
-            || s.start_ns - end > MAX_GAP_NS
+            || gap_exceeded
             || s.epoch < epoch
             || next > MAX_TIME_NS
         {

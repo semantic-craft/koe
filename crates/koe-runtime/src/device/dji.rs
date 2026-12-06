@@ -337,6 +337,16 @@ impl DjiRuntime {
     pub(crate) fn is_audio_ready(&self) -> bool {
         self.session.is_audio_ready()
     }
+    /// Returns `true` when RX is connected in Stereo mode with at least two online
+    /// non-charging transmitters ready for live desktop L/R physical track separation.
+    pub(crate) fn is_stereo_split_ready(&self) -> bool {
+        let (rx, _) = self.session.receiver();
+        let stereo = rx.is_some_and(|r| r.stereo());
+        let active_txs = (0..4)
+            .filter(|&slot| self.session.tx(slot).is_some_and(|tx| !tx.charging()))
+            .count();
+        self.is_connected() && stereo && active_txs >= 2
+    }
     pub(crate) fn display_name(&self) -> String {
         self.session
             .receiver()
@@ -647,7 +657,7 @@ impl KoeRuntime {
             };
             let include_system =
                 self.platform.supports_system_audio && self.capture_studio.include_system_audio;
-            match self.build_microphone_session(dji_input_id, include_system, None, now) {
+            match self.build_microphone_session(dji_input_id, include_system, None, now, true) {
                 Ok(mut session) => {
                     session.set_dji_tx_slot(slot);
                     let record_id = session.current_record_id().to_owned();

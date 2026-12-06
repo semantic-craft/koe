@@ -1,0 +1,749 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use koe_client_services::recording_assets;
+use koe_engine::dji::duml::{crc16_duml, crc8_duml};
+use koe_runtime::{KoeRuntime, LocalAsrEffect, MicrophonePcmChunk, RuntimeEnv};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+const NOW: u64 = 1_767_225_600; // 2026-01-01 00:00:00 UTC = 2026-01-01 08:00:00 +08:00
+const TZ_OFFSET: i32 = 8 * 3600;
+const RX: [u8; 54] = [
+    0x55, 0x36, 4, 0x3d, 0x5a, 2, 0xb4, 0xec, 0, 0x5b, 3, 3, 0x26, 0, 3, 0, 0, 0, 0, 0x20, 0x80,
+    0x31, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0x12, 0,
+    0, 0, 0xd2, 0x90,
+];
+
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "koe-dji-w4-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open_rt(root: &Path) -> KoeRuntime {
+    KoeRuntime::open_with_env(
+        root,
+        Box::<koe_runtime::credentials::IsolatedCredentials>::default(),
+        RuntimeEnv::deterministic(NOW, 1, Some(TZ_OFFSET)),
+    )
+    .unwrap()
+}
+
+fn send_at(rt: &mut KoeRuntime, msg: Value, now: u64) -> Value {
+    serde_json::from_str(&rt.dispatch_json(&msg.to_string(), now)).unwrap()
+}
+
+fn send(rt: &mut KoeRuntime, msg: Value) -> Value {
+    send_at(rt, msg, NOW)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn frame(set: u8, id: u8, payload: &[u8]) -> Vec<u8> {
+    let n = (payload.len() + 13) as u16;
+    let mut b = vec![
+        0x55,
+        n as u8,
+        (n >> 8) as u8 | 4,
+        0,
+        0x5a,
+        2,
+        1,
+        0,
+        0,
+        set,
+        id,
+    ];
+    b[3] = crc8_duml(&b[..3]);
+    b.extend(payload);
+    b.extend(crc16_duml(&b).to_le_bytes());
+    b
+}
+
+fn dual_tx_rx_packet(stereo: bool, tx1_charging: bool, tx2_charging: bool) -> Vec<u8> {
+    let mut p = RX[11..52].to_vec();
+    p[10] = (p[10] & !0x0c) | if stereo { 0x04 } else { 0x00 };
+    for (unit_mask, charging) in [(1u8, tx1_charging), (2u8, tx2_charging)] {
+        let mut slot = [0u8; 32];
+        slot[0] = 2;
+        slot[1] = unit_mask;
+        slot[7] = 4 | if charging { 2 } else { 0 };
+        p.extend(slot);
+    }
+    frame(0x5b, 3, &p)
+}
+
+fn encode_mono_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    let pcm_bytes = (samples.len() * 2) as u32;
+    let mut b = Vec::with_capacity(44 + pcm_bytes as usize);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + pcm_bytes).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    b.extend_from_slice(&1u16.to_le_bytes()); // mono
+    b.extend_from_slice(&sample_rate.to_le_bytes());
+    b.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&pcm_bytes.to_le_bytes());
+    for &s in samples {
+        let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        b.extend_from_slice(&q.to_le_bytes());
+    }
+    b
+}
+
+fn synth_voice(sample_rate: u32, duration_sec: f32, seed_init: u64) -> Vec<f32> {
+    let n = (sample_rate as f32 * duration_sec) as usize;
+    let mut out = vec![0.0f32; n];
+    let mut rng = seed_init;
+    for (i, s) in out.iter_mut().enumerate() {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let noise = ((rng >> 33) as f32 / (u32::MAX as f32 / 2.0)) - 1.0;
+        let t = i as f32 / sample_rate as f32;
+        let env = if (0.5..1.4).contains(&t) || (2.0..3.1).contains(&t) {
+            0.8
+        } else {
+            0.05
+        };
+        *s = (env * (0.5 * (2.0 * std::f32::consts::PI * 240.0 * t).sin() + 0.5 * noise))
+            .clamp(-0.95, 0.95);
+    }
+    out
+}
+
+fn wait_for_import_done(rt: &mut KoeRuntime) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rt.poll_timers(100, NOW);
+        let snap: Value = serde_json::from_str(&rt.snapshot_json(NOW)).unwrap();
+        let any_importing = snap["dji"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["importing"].as_bool().unwrap_or(false));
+        if !any_importing {
+            return snap;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for DJI import");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn next_apple_start_op(rt: &mut KoeRuntime) -> u64 {
+    rt.drain_local_asr_effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            LocalAsrEffect::Start { operation_id, .. } => Some(operation_id),
+            _ => None,
+        })
+        .expect("expected LocalAsrEffect::Start")
+}
+
+#[test]
+fn cross_volume_non_overlapping_tx1_tx2_stay_independent_solo_relay_with_primary_speaker() {
+    let ws_dir = Temp::new();
+    let vol_tx1 = Temp::new();
+    let vol_tx2 = Temp::new();
+    let rate = 16_000u32;
+
+    let tx1_name = "TX01_MIC001_20260101_080000_orig.wav";
+    let tx2_name = "TX02_MIC001_20260101_080100_orig.wav"; // 60s later -> non-overlapping
+    fs::write(
+        vol_tx1.0.join(tx1_name),
+        encode_mono_wav(&synth_voice(rate, 4.0, 0x1111), rate),
+    )
+    .unwrap();
+    fs::write(
+        vol_tx2.0.join(tx2_name),
+        encode_mono_wav(&synth_voice(rate, 4.0, 0x2222), rate),
+    )
+    .unwrap();
+
+    let mut rt = open_rt(&ws_dir.0);
+
+    // Mount TWO separate FAT32 "NO NAME" volumes (exact DJI Mic Mini 2S charging case topology).
+    send(
+        &mut rt,
+        json!({
+            "type": "dji_volumes_changed",
+            "volumes": [
+                {
+                    "volumeId": "vol-tx1",
+                    "label": "NO NAME",
+                    "mountPath": vol_tx1.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx1_name]
+                },
+                {
+                    "volumeId": "vol-tx2",
+                    "label": "NO NAME",
+                    "mountPath": vol_tx2.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx2_name]
+                }
+            ]
+        }),
+    );
+
+    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx1"}));
+    wait_for_import_done(&mut rt);
+    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx2"}));
+    wait_for_import_done(&mut rt);
+
+    // Non-overlapping TX1 & TX2 MUST remain two independent solo-relay records.
+    assert_eq!(rt.workspace().records().len(), 2);
+    for record in rt.workspace().records().values() {
+        assert!(record.capture_lanes.is_empty());
+    }
+
+    // Transcribe both solo-relay records via AppleSpeech -> both attributed to "我".
+    send(&mut rt, json!({"type": "configure_speech", "engine": "apple_speech"}));
+    send(
+        &mut rt,
+        json!({"type": "local_asr_readiness", "state": "ready", "message": "ready"}),
+    );
+    let ids: Vec<String> = rt.workspace().records().keys().cloned().collect();
+    for (idx, record_id) in ids.iter().enumerate() {
+        if rt.active_local_speech_jobs().iter().all(|j| j.record_id != *record_id) {
+            let snap = send(&mut rt, json!({"type": "transcribe", "recordId": record_id}));
+            assert!(snap["error"].is_null(), "transcribe error: {}", snap["error"]);
+        }
+        let op = next_apple_start_op(&mut rt);
+        send(
+            &mut rt,
+            json!({
+                "type": "local_asr_result",
+                "operationId": op,
+                "text": format!("单人接力第 {} 段", idx + 1),
+                "startMs": 100,
+                "endMs": 1500,
+                "isFinal": true
+            }),
+        );
+        send(&mut rt, json!({"type": "local_asr_finished", "operationId": op}));
+        let segs = rt.workspace().record(record_id).unwrap().aggregate.spine.segments();
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].speaker.as_deref(), Some("我"));
+    }
+}
+
+#[test]
+fn cross_volume_overlapping_tx1_tx2_auto_merges_with_ncc_alignment_speakers_rename_and_safe_cleanup()
+{
+    let ws_dir = Temp::new();
+    let vol_tx1 = Temp::new();
+    let vol_tx2 = Temp::new();
+    let rate = 16_000u32;
+
+    // Synthesize TX1 + acoustically shifted TX2 (+350ms lag while filename timestamps match at 08:00:00).
+    let tx1_signal = synth_voice(rate, 4.5, 0xabcd_ef01);
+    let shift_samples = (350usize * rate as usize) / 1_000;
+    let tx2_signal: Vec<f32> = tx1_signal[shift_samples..].iter().map(|&s| s * 0.5).collect();
+
+    let tx1_name = "TX01_MIC001_20260101_080000_orig.wav";
+    let tx2_name = "TX02_MIC001_20260101_080000_orig.wav";
+    let tx2_unimported = "TX02_MIC002_20260101_090000_orig.wav";
+    fs::write(vol_tx1.0.join(tx1_name), encode_mono_wav(&tx1_signal, rate)).unwrap();
+    fs::write(vol_tx2.0.join(tx2_name), encode_mono_wav(&tx2_signal, rate)).unwrap();
+    fs::write(
+        vol_tx2.0.join(tx2_unimported),
+        encode_mono_wav(&synth_voice(rate, 2.0, 0x9999), rate),
+    )
+    .unwrap();
+
+    let mut rt = open_rt(&ws_dir.0);
+    // Keep Cloud unconfigured during import so auto_transcribe doesn't fire before both volumes land.
+    send(
+        &mut rt,
+        json!({
+            "type": "dji_volumes_changed",
+            "volumes": [
+                {
+                    "volumeId": "vol-tx1",
+                    "label": "NO NAME",
+                    "mountPath": vol_tx1.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx1_name]
+                },
+                {
+                    "volumeId": "vol-tx2",
+                    "label": "NO NAME",
+                    "mountPath": vol_tx2.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx2_name]
+                }
+            ]
+        }),
+    );
+
+    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx1"}));
+    wait_for_import_done(&mut rt);
+    assert_eq!(rt.workspace().records().len(), 1);
+
+    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx2"}));
+    let snap = wait_for_import_done(&mut rt);
+
+    // Overlapping TX1 + TX2 MUST merge into ONE conversation record!
+    assert_eq!(rt.workspace().records().len(), 1);
+    let record = rt.workspace().records().values().next().unwrap().clone();
+    let record_id = record.aggregate.recording_id.clone();
+    assert_eq!(record.capture_lanes.len(), 2);
+
+    let lane1 = record.capture_lanes.iter().find(|l| l.lane == "dji_tx1").unwrap();
+    let lane2 = record.capture_lanes.iter().find(|l| l.lane == "dji_tx2").unwrap();
+    assert!(lane1.asset_id.is_some());
+    assert!(lane2.asset_id.is_some());
+    assert_ne!(lane1.asset_id, lane2.asset_id);
+    assert!(lane2.interruption.is_none(), "high-confidence NCC should have no fallback warning");
+    let tx2_start_ms = lane2.timeline[0].start_ns / 1_000_000;
+    assert!(
+        (tx2_start_ms as i64 - 350).abs() <= 3,
+        "expected NCC-recovered ~350ms offset on dji_tx2, got {tx2_start_ms}ms"
+    );
+
+    // Reopen workspace -> merged lanes & both WAV assets survive without orphan deletion!
+    let tx2_asset_id = lane2.asset_id.clone().unwrap();
+    drop(rt);
+    let mut rt = open_rt(&ws_dir.0);
+    assert!(recording_assets::audio_path(&ws_dir.0, &record_id).unwrap().is_file());
+    assert!(recording_assets::audio_path(&ws_dir.0, &tx2_asset_id).unwrap().is_file());
+    assert_eq!(rt.workspace().record(&record_id).unwrap().capture_lanes.len(), 2);
+
+    // Transcribe merged dual-TX record via AppleSpeech -> chronological merge + "我"/"对方" labels!
+    send(&mut rt, json!({"type": "configure_speech", "engine": "apple_speech"}));
+    send(
+        &mut rt,
+        json!({"type": "local_asr_readiness", "state": "ready", "message": "ready"}),
+    );
+    let started = send(&mut rt, json!({"type": "transcribe", "recordId": record_id}));
+    assert!(started["error"].is_null(), "transcribe err: {}", started["error"]);
+
+    // Track 1 (dji_tx1, offset=0ms, speaker="我"): segment at 1000..2000ms.
+    let op1 = next_apple_start_op(&mut rt);
+    send(
+        &mut rt,
+        json!({
+            "type": "local_asr_result",
+            "operationId": op1,
+            "text": "我们今天对齐一下架构",
+            "startMs": 1000,
+            "endMs": 2000,
+            "isFinal": true
+        }),
+    );
+    send(&mut rt, json!({"type": "local_asr_finished", "operationId": op1}));
+
+    // Track 2 (dji_tx2, offset≈350ms, speaker="对方"): segment at 100..600ms -> timeline ~450..950ms (BEFORE TX1!).
+    let op2 = next_apple_start_op(&mut rt);
+    send(
+        &mut rt,
+        json!({
+            "type": "local_asr_result",
+            "operationId": op2,
+            "text": "好的我先说结论",
+            "startMs": 100,
+            "endMs": 600,
+            "isFinal": true
+        }),
+    );
+    send(&mut rt, json!({"type": "local_asr_finished", "operationId": op2}));
+
+    let segs = rt.workspace().record(&record_id).unwrap().aggregate.spine.segments();
+    assert_eq!(segs.len(), 2);
+    // Must be sorted chronologically: TX2 (~450ms) first, then TX1 (1000ms)!
+    assert_eq!(segs[0].text, "好的我先说结论");
+    assert_eq!(segs[0].speaker.as_deref(), Some("对方"));
+    assert!((segs[0].start_ms as i64 - 450).abs() <= 3);
+    assert_eq!(segs[1].text, "我们今天对齐一下架构");
+    assert_eq!(segs[1].speaker.as_deref(), Some("我"));
+    assert_eq!(segs[1].start_ms, 1000);
+
+    // RenameSpeaker works seamlessly on hardware-labeled "对方"!
+    let renamed = send(
+        &mut rt,
+        json!({
+            "type": "rename_speaker",
+            "recordId": record_id,
+            "fromSpeaker": "对方",
+            "toSpeaker": "王总"
+        }),
+    );
+    assert!(renamed["error"].is_null(), "rename_speaker error: {}", renamed["error"]);
+    let segs = rt.workspace().record(&record_id).unwrap().aggregate.spine.segments();
+    assert_eq!(segs[0].speaker.as_deref(), Some("王总"));
+    assert_eq!(segs[1].speaker.as_deref(), Some("我"));
+
+    // Safe cleanup MUST recognize WAVs owned via dji_tx1 and dji_tx2 lanes, while preserving unimported files!
+    send(&mut rt, json!({"type": "set_dji_auto_import", "enabled": false}));
+    let remounted = send(
+        &mut rt,
+        json!({
+            "type": "dji_volumes_changed",
+            "volumes": [
+                {
+                    "volumeId": "vol-tx1",
+                    "label": "NO NAME",
+                    "mountPath": vol_tx1.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx1_name]
+                },
+                {
+                    "volumeId": "vol-tx2",
+                    "label": "NO NAME",
+                    "mountPath": vol_tx2.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx2_name, tx2_unimported]
+                }
+            ]
+        }),
+    );
+    let vols = remounted["dji"]["volumes"].as_array().unwrap();
+    let token_tx1 = vols
+        .iter()
+        .find(|v| v["volumeId"] == "vol-tx1")
+        .unwrap()["cleanConfirmToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let token_tx2 = vols
+        .iter()
+        .find(|v| v["volumeId"] == "vol-tx2")
+        .unwrap()["cleanConfirmToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let clean1 = send(
+        &mut rt,
+        json!({
+            "type": "clean_verified_dji_volume",
+            "volumeId": "vol-tx1",
+            "confirmToken": token_tx1
+        }),
+    );
+    assert!(clean1["error"].is_null(), "{}", clean1["error"]);
+    assert!(!vol_tx1.0.join(tx1_name).exists(), "verified dji_tx1 file should be cleaned");
+
+    let clean2 = send(
+        &mut rt,
+        json!({
+            "type": "clean_verified_dji_volume",
+            "volumeId": "vol-tx2",
+            "confirmToken": token_tx2
+        }),
+    );
+    assert!(clean2["error"].is_null(), "{}", clean2["error"]);
+    assert!(!vol_tx2.0.join(tx2_name).exists(), "verified dji_tx2 file should be cleaned");
+    assert!(
+        vol_tx2.0.join(tx2_unimported).exists(),
+        "unimported TX2 file MUST be preserved"
+    );
+    let _ = snap;
+}
+
+#[test]
+fn live_desktop_rx_stereo_lr_split_persists_both_lanes_respects_primary_tx_and_keeps_mono_intact() {
+    let ws_dir = Temp::new();
+    let mut rt = open_rt(&ws_dir.0);
+
+    // Sync DJI audio input + USB connected.
+    send(
+        &mut rt,
+        json!({
+            "type": "sync_audio_inputs",
+            "inputs": [
+                {"id": "2CA3:4015", "name": "Wireless Mic Rx", "transport": "usb", "isDefault": true}
+            ]
+        }),
+    );
+    send(&mut rt, json!({"type": "dji_usb_connected", "productId": 0x4015}));
+
+    // 1. In Mono mode with 2 online TXs -> must stay normal single "microphone" lane.
+    send(
+        &mut rt,
+        json!({"type": "dji_usb_packet", "hex": hex(&dual_tx_rx_packet(false, false, false))}),
+    );
+    let mono_snap = send(
+        &mut rt,
+        json!({"type": "start_microphone", "inputId": "2CA3:4015"}),
+    );
+    assert_eq!(mono_snap["microphone"]["stereoSplit"], false);
+    assert_eq!(mono_snap["microphone"]["lane"], "microphone");
+    assert!(mono_snap["microphone"]["lanes"]["microphone"].is_object());
+    assert!(mono_snap["microphone"]["lanes"]["dji_tx1"].is_null());
+    send(&mut rt, json!({"type": "cancel_microphone"}));
+    let mono_rec = mono_snap["microphone"]["recordId"].as_str().unwrap();
+    let mono_sess = mono_snap["microphone"]["sessionId"].as_str().unwrap();
+    send(
+        &mut rt,
+        json!({
+            "type": "microphone_stopped",
+            "recordId": mono_rec,
+            "sessionId": mono_sess,
+            "lane": "microphone",
+            "sequence": 0
+        }),
+    );
+
+    // 2. Switch primary TX preference to TX2 ("我" = TX2, "对方" = TX1) and verify validation.
+    let bad_slot = send(&mut rt, json!({"type": "set_dji_primary_tx_slot", "slot": 3}));
+    assert!(bad_slot["error"].is_string());
+    let primary2 = send(&mut rt, json!({"type": "set_dji_primary_tx_slot", "slot": 2}));
+    assert!(primary2["error"].is_null());
+    assert_eq!(primary2["dji"]["primaryTxSlot"], 2);
+
+    // 3. Switch RX to Stereo mode with 2 online non-charging TXs -> live stereo L/R split!
+    send(
+        &mut rt,
+        json!({"type": "dji_usb_packet", "hex": hex(&dual_tx_rx_packet(true, false, false))}),
+    );
+    let stereo_snap = send(
+        &mut rt,
+        json!({"type": "start_microphone", "inputId": "2CA3:4015"}),
+    );
+    assert!(stereo_snap["error"].is_null(), "{}", stereo_snap["error"]);
+    assert_eq!(stereo_snap["microphone"]["stereoSplit"], true);
+    assert_eq!(stereo_snap["microphone"]["lane"], "dji_tx1");
+    assert!(stereo_snap["microphone"]["lanes"]["dji_tx1"].is_object());
+    assert!(stereo_snap["microphone"]["lanes"]["dji_tx2"].is_object());
+
+    let rec_id = stereo_snap["microphone"]["recordId"].as_str().unwrap().to_owned();
+    let sess_id = stereo_snap["microphone"]["sessionId"].as_str().unwrap().to_owned();
+    let base_clock = 1_000_000_000u64;
+    send(
+        &mut rt,
+        json!({
+            "type": "microphone_prepared",
+            "recordId": rec_id,
+            "sessionId": sess_id,
+            "epoch": 0,
+            "clockNs": base_clock
+        }),
+    );
+    for lane in ["dji_tx1", "dji_tx2"] {
+        send(
+            &mut rt,
+            json!({
+                "type": "microphone_started",
+                "recordId": rec_id,
+                "sessionId": sess_id,
+                "lane": lane,
+                "sampleRate": 16_000
+            }),
+        );
+    }
+
+    // Deliver distinct Left (dji_tx1) & Right (dji_tx2) chunks with the EXACT same capturedStartNs!
+    let left_pcm = vec![2000i16; 1600];
+    let right_pcm = vec![-3000i16; 1600];
+    for seq in 0..5u64 {
+        let start_ns = base_clock + seq * 100_000_000;
+        let r1 = rt.ingest_microphone_pcm(MicrophonePcmChunk {
+            record_id: &rec_id,
+            session_id: &sess_id,
+            lane: "dji_tx1",
+            sequence: seq,
+            samples: &left_pcm,
+            timing: Some((0, start_ns)),
+            now: NOW,
+        });
+        assert_eq!(r1.next_sequence, seq + 1);
+        let r2 = rt.ingest_microphone_pcm(MicrophonePcmChunk {
+            record_id: &rec_id,
+            session_id: &sess_id,
+            lane: "dji_tx2",
+            sequence: seq,
+            samples: &right_pcm,
+            timing: Some((0, start_ns)),
+            now: NOW,
+        });
+        assert_eq!(r2.next_sequence, seq + 1);
+    }
+
+    send(&mut rt, json!({"type": "stop_microphone"}));
+    for lane in ["dji_tx1", "dji_tx2"] {
+        send(
+            &mut rt,
+            json!({
+                "type": "microphone_stopped",
+                "recordId": rec_id,
+                "sessionId": sess_id,
+                "lane": lane,
+                "sequence": 5,
+                "epoch": 0
+            }),
+        );
+    }
+
+    let saved = rt.workspace().record(&rec_id).expect("saved stereo record");
+    assert_eq!(saved.capture_lanes.len(), 2);
+    let tx1_lane = saved.capture_lanes.iter().find(|l| l.lane == "dji_tx1").unwrap();
+    let tx2_lane = saved.capture_lanes.iter().find(|l| l.lane == "dji_tx2").unwrap();
+    assert_eq!(tx1_lane.asset_id.as_deref(), Some(rec_id.as_str()));
+    assert_eq!(
+        tx2_lane.asset_id.as_deref(),
+        Some(format!("{rec_id}-dji-tx2").as_str())
+    );
+    assert!(recording_assets::audio_path(&ws_dir.0, &rec_id).unwrap().is_file());
+    assert!(recording_assets::audio_path(&ws_dir.0, &format!("{rec_id}-dji-tx2")).unwrap().is_file());
+
+    // Playback exposes both dji_tx1 and dji_tx2 lanes and allows switching.
+    let selected = send(&mut rt, json!({"type": "select_record", "recordId": rec_id}));
+    let lane_ids: Vec<&str> = selected["playback"]["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["id"].as_str().unwrap())
+        .collect();
+    assert!(lane_ids.contains(&"dji_tx1"));
+    assert!(lane_ids.contains(&"dji_tx2"));
+    let switched = send(&mut rt, json!({"type": "select_playback_lane", "lane": "dji_tx2"}));
+    assert_eq!(switched["playback"]["lane"], "dji_tx2");
+
+    // Transcribe live stereo record via AppleSpeech -> primary_tx_slot == 2 means TX2="我", TX1="对方"!
+    send(&mut rt, json!({"type": "configure_speech", "engine": "apple_speech"}));
+    send(
+        &mut rt,
+        json!({"type": "local_asr_readiness", "state": "ready", "message": "ready"}),
+    );
+    send(&mut rt, json!({"type": "transcribe", "recordId": rec_id}));
+
+    let op1 = next_apple_start_op(&mut rt);
+    send(
+        &mut rt,
+        json!({
+            "type": "local_asr_result",
+            "operationId": op1,
+            "text": "左声道发言",
+            "startMs": 100,
+            "endMs": 400,
+            "isFinal": true
+        }),
+    );
+    send(&mut rt, json!({"type": "local_asr_finished", "operationId": op1}));
+
+    let op2 = next_apple_start_op(&mut rt);
+    send(
+        &mut rt,
+        json!({
+            "type": "local_asr_result",
+            "operationId": op2,
+            "text": "右声道发言",
+            "startMs": 200,
+            "endMs": 480,
+            "isFinal": true
+        }),
+    );
+    send(&mut rt, json!({"type": "local_asr_finished", "operationId": op2}));
+
+    let segs = rt.workspace().record(&rec_id).unwrap().aggregate.spine.segments();
+    assert_eq!(segs.len(), 2);
+    assert_eq!(segs[0].text, "左声道发言");
+    assert_eq!(segs[0].speaker.as_deref(), Some("对方"));
+    assert_eq!(segs[1].text, "右声道发言");
+    assert_eq!(segs[1].speaker.as_deref(), Some("我"));
+}
+
+#[test]
+fn uncorrelated_overlapping_tx1_tx2_falls_back_to_timestamp_with_explicit_low_confidence_metadata_and_idempotent_reimport()
+{
+    let ws_dir = Temp::new();
+    let vol_tx1 = Temp::new();
+    let vol_tx2 = Temp::new();
+    let rate = 16_000u32;
+
+    // Two completely uncorrelated independent noise tracks overlapping with +1s coarse timestamp delta.
+    let mut noise_a = Vec::with_capacity(rate as usize * 4);
+    let mut noise_b = Vec::with_capacity(rate as usize * 4);
+    let (mut sa, mut sb) = (0x1010_2020u64, 0xfedc_ba98u64);
+    for _ in 0..(rate as usize * 4) {
+        sa = sa.wrapping_mul(6364136223846793005).wrapping_add(1);
+        sb = sb.wrapping_mul(6364136223846793005).wrapping_add(3);
+        noise_a.push((((sa >> 33) as f32 / (u32::MAX as f32 / 2.0)) - 1.0) * 0.4);
+        noise_b.push((((sb >> 33) as f32 / (u32::MAX as f32 / 2.0)) - 1.0) * 0.4);
+    }
+
+    let tx1_name = "TX01_MIC001_20260101_080000_orig.wav";
+    let tx2_name = "TX02_MIC001_20260101_080001_orig.wav";
+    fs::write(vol_tx1.0.join(tx1_name), encode_mono_wav(&noise_a, rate)).unwrap();
+    fs::write(vol_tx2.0.join(tx2_name), encode_mono_wav(&noise_b, rate)).unwrap();
+
+    let mut rt = open_rt(&ws_dir.0);
+    send(
+        &mut rt,
+        json!({
+            "type": "dji_volumes_changed",
+            "volumes": [
+                {
+                    "volumeId": "vol-tx1",
+                    "label": "NO NAME",
+                    "mountPath": vol_tx1.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx1_name]
+                },
+                {
+                    "volumeId": "vol-tx2",
+                    "label": "NO NAME",
+                    "mountPath": vol_tx2.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx2_name]
+                }
+            ]
+        }),
+    );
+
+    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx1"}));
+    wait_for_import_done(&mut rt);
+    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx2"}));
+    wait_for_import_done(&mut rt);
+
+    assert_eq!(rt.workspace().records().len(), 1);
+    let record = rt.workspace().records().values().next().unwrap();
+    let lane2 = record.capture_lanes.iter().find(|l| l.lane == "dji_tx2").unwrap();
+    assert_eq!(lane2.timeline[0].start_ns, 1_000_000_000);
+    assert!(
+        lane2
+            .interruption
+            .as_deref()
+            .is_some_and(|note| note.contains("低相关性")),
+        "expected explicit low-confidence fallback metadata, got {:?}",
+        lane2.interruption
+    );
+
+    // Re-importing vol-tx2 MUST be idempotent (0 newly imported, 1 skipped, still 1 record).
+    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx2"}));
+    let reimport = wait_for_import_done(&mut rt);
+    let vol2 = reimport["dji"]["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["volumeId"] == "vol-tx2")
+        .unwrap();
+    assert_eq!(vol2["lastImportedCount"], 0);
+    assert_eq!(vol2["lastSkippedCount"], 1);
+    assert_eq!(rt.workspace().records().len(), 1);
+}

@@ -17,7 +17,7 @@ impl KoeRuntime {
         }
         match source {
             "microphone" => {
-                let session = self.build_microphone_session(input_id, false, None, now)?;
+                let session = self.build_microphone_session(input_id, false, None, now, false)?;
                 let id = format!("day-{now}-{}", self.workspace().revision() + 1);
                 self.active_capture = ActiveCaptureSession::AllDay {
                     run: AllDayRun {

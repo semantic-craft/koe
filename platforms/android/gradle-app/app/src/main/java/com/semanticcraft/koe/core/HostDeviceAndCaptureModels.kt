@@ -28,6 +28,7 @@ data class MicrophoneSnapshot(
     val interruption: String? = null,
     val epoch: Long = 0L,
     val clockNs: Long? = null,
+    val stereoSplit: Boolean = false,
     val lanes: Map<String, CaptureLaneSnapshot> = emptyMap(),
 )
 
@@ -254,6 +255,8 @@ data class PlaybackLaneSnapshot(
             "microphone" -> "麦克风"
             "system" -> "系统音频"
             "dji_backup" -> "DJI 内录备份"
+            "dji_tx1" -> "DJI TX1"
+            "dji_tx2" -> "DJI TX2"
             else -> "原音频"
         }
 }

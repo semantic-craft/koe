@@ -145,15 +145,16 @@ impl KoeRuntime {
             }
         };
         if let Some(offset_ms) = offset_ms {
+            let base = s.track_base_offset_ms.saturating_add(offset_ms);
             s.results.push_back(LiveEvent::Final {
                 sequence: operation_id
                     .saturating_mul(1_000_000_000)
                     .saturating_add(start_ms),
                 segment: TranscriptSegment {
-                    start_ms: offset_ms + start_ms,
-                    end_ms: offset_ms + end_ms,
+                    start_ms: base.saturating_add(start_ms),
+                    end_ms: base.saturating_add(end_ms),
                     text,
-                    speaker: None,
+                    speaker: s.active_speaker.clone(),
                 },
             });
             self.poll_captures();
@@ -185,8 +186,16 @@ impl KoeRuntime {
                 SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
             }
             self.local_asr.complete(operation_id);
+            let mut started_next_track = false;
             if s.phase == SpeechPhase::Draining && !s.has_inflight_work() {
-                s.results.push_back(LiveEvent::Finished);
+                if Self::advance_queued_file_track(s) {
+                    started_next_track = true;
+                } else {
+                    s.results.push_back(LiveEvent::Finished);
+                }
+            }
+            if started_next_track {
+                self.drive_speech_files();
             }
         }
         self.poll_captures();

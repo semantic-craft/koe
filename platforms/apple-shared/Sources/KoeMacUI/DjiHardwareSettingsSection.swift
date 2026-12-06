@@ -18,6 +18,7 @@ struct DjiHardwareSettingsSection: View {
         DisclosureGroup(isExpanded: $isExpanded) {
             VStack(alignment: .leading, spacing: 12) {
                 channelModeControl
+                primaryTxSlotControl
                 noiseCancellationControl
                 micLedPrivacyControl
                 if onlineTransmitters.isEmpty {
@@ -117,6 +118,27 @@ struct DjiHardwareSettingsSection: View {
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textMuted)
             }
+        }
+    }
+
+    private var primaryTxSlotControl: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("默认主麦（双人分轨归属「我」）")
+                .font(.system(size: AppFontSizes.xs, weight: .medium))
+                .foregroundStyle(AppColors.textSecondary)
+            Picker("默认主麦", selection: Binding(
+                get: { dji.primaryTxSlot == 2 ? 2 : 1 },
+                set: { next in
+                    if next != dji.primaryTxSlot {
+                        store.setDjiPrimaryTxSlot(next)
+                    }
+                }
+            )) {
+                Text("TX1（我）").tag(1)
+                Text("TX2（我）").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
         }
     }
 

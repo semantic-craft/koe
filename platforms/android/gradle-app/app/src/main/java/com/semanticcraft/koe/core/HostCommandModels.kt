@@ -24,6 +24,7 @@ sealed interface HostCommand {
             is ImportDjiVolume -> "import_dji_volume"
             is SetDjiAutoImport -> "set_dji_auto_import"
             is SetDjiTxQuickNoteSync -> "set_dji_tx_quick_note_sync"
+            is SetDjiPrimaryTxSlot -> "set_dji_primary_tx_slot"
             is SetDjiTxFloat32 -> "set_dji_tx_float32"
             is SetDjiMicLedOff -> "set_dji_mic_led_off"
             is SetDjiNoiseCancellation -> "set_dji_noise_cancellation"
@@ -111,6 +112,9 @@ sealed interface HostCommand {
 
     @Serializable @SerialName("set_dji_tx_quick_note_sync")
     data class SetDjiTxQuickNoteSync(val enabled: Boolean) : HostCommand
+
+    @Serializable @SerialName("set_dji_primary_tx_slot")
+    data class SetDjiPrimaryTxSlot(val slot: Int) : HostCommand
 
     @Serializable @SerialName("set_dji_tx_float32")
     data class SetDjiTxFloat32(val slot: Int, val enabled: Boolean) : HostCommand
