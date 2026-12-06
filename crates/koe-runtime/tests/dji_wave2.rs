@@ -585,6 +585,7 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
     let f_standalone = "TX01_MIC002_20260101_081500_orig.wav";
     let f_corrupted_local = "TX01_MIC003_20260101_082000_orig.wav";
     let f_trashed = "TX01_MIC004_20260101_082500_orig.wav";
+    let f_swapped_local = "TX01_MIC007_20260101_082700_orig.wav";
     let f_unimported = "TX01_MIC005_20260101_083000_orig.wav";
     let f_symlink = "TX01_MIC006_20260101_083500_orig.wav";
 
@@ -596,12 +597,13 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
     )
     .unwrap();
     fs::write(case.0.join(f_trashed), make_pcm16_wav(8_000, 5, 44)).unwrap();
+    fs::write(case.0.join(f_swapped_local), make_pcm16_wav(8_000, 5, 77)).unwrap();
 
     let outside_target = outside.0.join("secret.wav");
     fs::write(&outside_target, make_pcm16_wav(8_000, 5, 55)).unwrap();
     symlink(&outside_target, case.0.join(f_symlink)).unwrap();
 
-    // Import first 4 real files (unimported not present yet).
+    // Import first 5 real files (unimported not present yet).
     send(
         &mut rt,
         json!({
@@ -611,7 +613,7 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
                 "label": "NO NAME",
                 "mountPath": case.0,
                 "isRemovable": true,
-                "relativeWavPaths": [f_backup, f_standalone, f_corrupted_local, f_trashed]
+                "relativeWavPaths": [f_backup, f_standalone, f_corrupted_local, f_trashed, f_swapped_local]
             }]
         }),
     );
@@ -620,10 +622,16 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
         json!({"type": "import_dji_volume", "volumeId": "case-clean"}),
     );
     let imported = wait_for_import(&mut rt);
-    assert_eq!(imported["dji"]["volumes"][0]["lastImportedCount"], 4);
+    assert_eq!(imported["dji"]["volumes"][0]["lastImportedCount"], 5);
 
     // Default behavior is strictly read-only: all files must still exist on volume!
-    for f in [f_backup, f_standalone, f_corrupted_local, f_trashed] {
+    for f in [
+        f_backup,
+        f_standalone,
+        f_corrupted_local,
+        f_trashed,
+        f_swapped_local,
+    ] {
         assert!(case.0.join(f).is_file(), "{f} must stay intact after import");
     }
 
@@ -638,6 +646,22 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
         .recording_id
         .clone();
     fs::write(tmp.0.join("audio").join(format!("{corrupted_id}.wav")), b"broken").unwrap();
+
+    // Swap local copy of f_swapped_local with a DIFFERENT valid PCM16 WAV of the exact same length!
+    let swapped_id = rt
+        .workspace()
+        .records()
+        .values()
+        .find(|r| r.title.contains("082700"))
+        .unwrap()
+        .aggregate
+        .recording_id
+        .clone();
+    fs::write(
+        tmp.0.join("audio").join(format!("{swapped_id}.wav")),
+        make_pcm16_wav(8_000, 5, 99),
+    )
+    .unwrap();
 
     // Trash the record for f_trashed.
     let trashed_id = rt
@@ -670,6 +694,7 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
                     f_standalone,
                     f_corrupted_local,
                     f_trashed,
+                    f_swapped_local,
                     f_unimported,
                     f_symlink
                 ]
@@ -710,8 +735,9 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
     assert!(!case.0.join(f_standalone).exists());
     assert!(!case.0.join(f_backup).exists());
 
-    // Corrupted local, trashed record, unimported file, and symlink (+ target) MUST be preserved!
+    // Corrupted local, swapped valid local, trashed record, unimported file, and symlink (+ target) MUST be preserved!
     assert!(case.0.join(f_corrupted_local).is_file());
+    assert!(case.0.join(f_swapped_local).is_file());
     assert!(case.0.join(f_trashed).is_file());
     assert!(case.0.join(f_unimported).is_file());
     assert!(fs::symlink_metadata(case.0.join(f_symlink)).is_ok());
@@ -727,4 +753,182 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
         }),
     );
     assert!(!replayed["error"].is_null());
+}
+
+#[test]
+fn charging_case_does_not_attach_backup_to_in_flight_recording() {
+    let tmp = Temp::new();
+    let case = Temp::new();
+    let mut rt = open_rt(&tmp.0);
+    connect_dji_ready(&mut rt);
+    packet(&mut rt, &tx_packet(false, false));
+
+    // Start a live desktop QuickNote and ingest PCM so the record is already inserted in workspace,
+    // but DO NOT finish/save the recording yet!
+    let started = send_at(
+        &mut rt,
+        json!({"type": "start_capture_mode", "mode": "quick_note", "stayOnPage": true}),
+        NOW,
+    );
+    let rec_id = started["microphone"]["recordId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sess_id = started["microphone"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    send_at(
+        &mut rt,
+        json!({
+            "type": "microphone_prepared",
+            "recordId": rec_id,
+            "sessionId": sess_id,
+            "epoch": 0,
+            "clockNs": 1_000_000_000u64
+        }),
+        NOW,
+    );
+    send_at(
+        &mut rt,
+        json!({
+            "type": "microphone_started",
+            "recordId": rec_id,
+            "sessionId": sess_id,
+            "lane": "microphone",
+            "sampleRate": 16_000
+        }),
+        NOW,
+    );
+    let chunk = vec![900i16; 4_000];
+    for seq in 0..20 {
+        rt.ingest_microphone_pcm(MicrophonePcmChunk {
+            record_id: &rec_id,
+            session_id: &sess_id,
+            lane: "microphone",
+            sequence: seq,
+            samples: &chunk,
+            timing: Some((0, 1_000_000_000 + seq * 250_000_000)),
+            now: NOW + seq / 4,
+        });
+    }
+    assert!(rt.workspace().record(&rec_id).is_some());
+
+    // Mount charging case with an overlapping WAV while the desktop recording is still in flight.
+    let overlap_wav = "TX01_MIC001_20260101_080000_orig.wav";
+    fs::write(case.0.join(overlap_wav), make_pcm16_wav(8_000, 10, 321)).unwrap();
+    send(
+        &mut rt,
+        json!({
+            "type": "dji_volumes_changed",
+            "volumes": [{
+                "volumeId": "case-inflight",
+                "label": "NO NAME",
+                "mountPath": case.0,
+                "isRemovable": true,
+                "relativeWavPaths": [overlap_wav]
+            }]
+        }),
+    );
+    send(
+        &mut rt,
+        json!({"type": "import_dji_volume", "volumeId": "case-inflight"}),
+    );
+    let imported = wait_for_import(&mut rt);
+    assert_eq!(imported["dji"]["volumes"][0]["lastImportedCount"], 1);
+
+    // Must NOT attach dji_backup onto the in-flight recording (would be overwritten on save_microphone).
+    assert!(rt
+        .workspace()
+        .record(&rec_id)
+        .unwrap()
+        .capture_lanes
+        .is_empty());
+    assert_eq!(rt.workspace().records().len(), 2);
+
+    // Finish the live recording and verify both records and audio assets remain intact.
+    send_at(
+        &mut rt,
+        json!({"type": "capture_action", "action": "end"}),
+        NOW + 6,
+    );
+    send_at(
+        &mut rt,
+        json!({
+            "type": "microphone_stopped",
+            "recordId": rec_id,
+            "sessionId": sess_id,
+            "lane": "microphone",
+            "sequence": 20,
+            "epoch": 0
+        }),
+        NOW + 6,
+    );
+    assert_eq!(rt.workspace().records().len(), 2);
+}
+
+#[test]
+fn safe_cleanup_preserves_accurate_pending_count_when_deducting_skipped_files() {
+    let tmp = Temp::new();
+    let case = Temp::new();
+    let mut rt = open_rt(&tmp.0);
+
+    let f1 = "TX01_MIC001_20260101_080500_orig.wav";
+    let f2 = "TX01_MIC002_20260101_081000_orig.wav";
+    let f_bad = "TX01_MIC003_20260101_081500_orig.wav";
+    fs::write(case.0.join(f1), make_pcm16_wav(8_000, 3, 10)).unwrap();
+    fs::write(case.0.join(f2), make_pcm16_wav(8_000, 3, 20)).unwrap();
+    fs::write(case.0.join(f_bad), b"not-a-valid-wav").unwrap();
+
+    send(
+        &mut rt,
+        json!({
+            "type": "dji_volumes_changed",
+            "volumes": [{
+                "volumeId": "case-pending",
+                "label": "NO NAME",
+                "mountPath": case.0,
+                "isRemovable": true,
+                "relativeWavPaths": [f1, f2, f_bad]
+            }]
+        }),
+    );
+    // First pass imports f1 & f2, fails f_bad.
+    send(
+        &mut rt,
+        json!({"type": "import_dji_volume", "volumeId": "case-pending"}),
+    );
+    let pass1 = wait_for_import(&mut rt);
+    assert_eq!(pass1["dji"]["volumes"][0]["lastImportedCount"], 2);
+    assert_eq!(pass1["dji"]["volumes"][0]["lastFailedCount"], 1);
+
+    // Second pass skips f1 & f2 (imported=0, skipped=2) and still fails f_bad (pendingCount=1).
+    send(
+        &mut rt,
+        json!({"type": "import_dji_volume", "volumeId": "case-pending"}),
+    );
+    let pass2 = wait_for_import(&mut rt);
+    let vol2 = &pass2["dji"]["volumes"][0];
+    assert_eq!(vol2["lastImportedCount"], 0);
+    assert_eq!(vol2["lastSkippedCount"], 2);
+    assert_eq!(vol2["pendingCount"], 1);
+    let token = vol2["cleanConfirmToken"].as_str().unwrap().to_owned();
+
+    // Safe cleanup deletes the 2 verified skipped files, leaving f_bad -> pendingCount MUST remain 1!
+    let cleaned = send(
+        &mut rt,
+        json!({
+            "type": "clean_verified_dji_volume",
+            "volumeId": "case-pending",
+            "confirmToken": token
+        }),
+    );
+    let vol_after = &cleaned["dji"]["volumes"][0];
+    assert_eq!(vol_after["lastCleanedCount"], 2);
+    assert_eq!(vol_after["wavCount"], 1);
+    assert_eq!(vol_after["importedCount"], 0);
+    assert_eq!(vol_after["pendingCount"], 1);
+    assert!(!case.0.join(f1).exists());
+    assert!(!case.0.join(f2).exists());
+    assert!(case.0.join(f_bad).is_file());
 }

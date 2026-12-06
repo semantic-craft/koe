@@ -290,7 +290,7 @@ pub(super) fn clean_verified_volume_files(
     descriptor: &DjiVolumeDescriptor,
     expected_count: Option<usize>,
     cache: &mut ImportCache,
-    has_live_record: impl Fn(&str) -> bool,
+    expected_local_sha256: impl Fn(&str, &str) -> Option<String>,
 ) -> Result<(std::collections::BTreeSet<String>, usize), String> {
     let mount = MountedCase::open(&descriptor.mount_path)
         .map_err(|e| format!("无法访问 DJI 充电仓：{e}"))?;
@@ -322,9 +322,12 @@ pub(super) fn clean_verified_volume_files(
             continue;
         };
         let expected_id = format!("import-{digest}");
-        // Check (c): live Koe record (or attached dji_backup lane) AND valid local WAV.
-        if !has_live_record(&expected_id)
-            || recording_assets::verify_persisted_wav(root, &expected_id).is_err()
+        // Check (c): live Koe record (or attached dji_backup lane) AND valid local WAV matching persisted SHA-256.
+        let Some(expected_local_hash) = expected_local_sha256(&expected_id, &digest) else {
+            preserved_count += 1;
+            continue;
+        };
+        if recording_assets::verify_persisted_wav(root, &expected_id, &expected_local_hash).is_err()
         {
             preserved_count += 1;
             continue;

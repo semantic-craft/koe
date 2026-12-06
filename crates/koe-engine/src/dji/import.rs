@@ -429,9 +429,7 @@ pub fn match_overlapping_live_recording(
             continue;
         }
 
-        let tail_extension_ms = imp_end
-            .saturating_sub(cand_end)
-            .min(import_duration_ms.saturating_sub(cand.duration_ms));
+        let tail_extension_ms = imp_end.saturating_sub(cand_end);
         let score = (cand.is_dji_live, overlap_ms, std::cmp::Reverse(start_diff));
         let candidate_match = OverlapMatch {
             record_id: cand.record_id.clone(),

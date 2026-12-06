@@ -37,6 +37,8 @@ pub struct ImportedRecording {
     pub duration_ms: u64,
     /// Validated source WAV sample rate in Hz, when an audio asset was imported.
     pub sample_rate: Option<u32>,
+    /// Canonical lowercase SHA-256 of the persisted local WAV file in Koe's `audio/` dir.
+    pub persisted_sha256: Option<String>,
     /// Text sources, without invented time offsets.
     pub paragraphs: Vec<String>,
     /// Validated portable minutes, if present.
@@ -95,16 +97,18 @@ pub fn import_recording_checked(
             .map_or(now, |v| v.as_secs()),
         duration_ms: 0,
         sample_rate: None,
+        persisted_sha256: None,
         paragraphs: Vec::new(),
         minutes: None,
         has_audio: false,
     };
     if extension == "wav" {
-        let (id, duration_ms, sample_rate) =
+        let (id, duration_ms, sample_rate, persisted_sha256) =
             import_wav(root, path, check_source).map_err(|e| e.to_string())?;
         imported.id = id;
         imported.duration_ms = duration_ms;
         imported.sample_rate = Some(sample_rate);
+        imported.persisted_sha256 = Some(persisted_sha256);
         imported.has_audio = true;
         return Ok(imported);
     }
@@ -150,7 +154,7 @@ fn import_wav(
     root: &Path,
     path: &Path,
     check_source: &dyn Fn(&File) -> io::Result<()>,
-) -> io::Result<(String, u64, u32)> {
+) -> io::Result<(String, u64, u32, String)> {
     let mut source = File::open(path)?;
     let metadata = source.metadata()?;
     let len = metadata.len();
@@ -179,8 +183,8 @@ fn import_wav(
         return Err(wav_source_changed());
     }
     let wave = ImportedWave::inspect(&mut snapshot_file, len)?;
-    let (staged, file) = if wave.is_pcm16() {
-        (snapshot, snapshot_file)
+    let (staged, file, persisted_sha256) = if wave.is_pcm16() {
+        (snapshot, snapshot_file, staged_digest)
     } else {
         let (staging, mut file) = StagedWav::create(&target)?;
         let mut snapshot_reader = CheckedWav {
@@ -188,7 +192,11 @@ fn import_wav(
             check: &|_| check_source(&source),
         };
         wave.write_pcm16(&mut snapshot_reader, &mut file)?;
-        (staging, file)
+        file.flush()?;
+        let persisted_len = file.metadata()?.len();
+        file.rewind()?;
+        let persisted_sha256 = wav_digest(&mut file, persisted_len, |_| Ok(()))?;
+        (staging, file, persisted_sha256)
     };
     check(FsFaultPoint::AtomicSync)?;
     file.sync_all()?;
@@ -198,7 +206,7 @@ fn import_wav(
         return Err(wav_source_changed());
     }
     publish_imported_wav(&target, &staged)?;
-    Ok((id, wave.duration_ms(), wave.sample_rate()))
+    Ok((id, wave.duration_ms(), wave.sample_rate(), persisted_sha256))
 }
 
 /// Streams a source WAV file through SHA-256 while verifying mount/source continuity,
@@ -231,8 +239,8 @@ pub fn hash_checked_wav(
 }
 
 /// Verifies that Koe's local persisted WAV asset for `id` exists as a regular non-symlink
-/// file and passes full PCM16 RIFF/WAVE header & duration validation.
-pub fn verify_persisted_wav(root: &Path, id: &str) -> Result<u64, String> {
+/// file, passes full PCM16 RIFF/WAVE header & duration validation, and matches `expected_sha256`.
+pub fn verify_persisted_wav(root: &Path, id: &str, expected_sha256: &str) -> Result<u64, String> {
     let path = audio_path(root, id)?;
     reject_symlink_path(&path).map_err(|e| format!("本机音频路径无效：{e}"))?;
     let mut file = File::open(&path).map_err(|e| format!("无法打开本机音频：{e}"))?;
@@ -242,7 +250,17 @@ pub fn verify_persisted_wav(root: &Path, id: &str) -> Result<u64, String> {
     if !meta.is_file() {
         return Err("本机音频不是常规文件".into());
     }
-    pcm_wave_duration(&mut file, meta.len()).map_err(|e| format!("本机音频校验失败：{e}"))
+    let len = meta.len();
+    let duration_ms =
+        pcm_wave_duration(&mut file, len).map_err(|e| format!("本机音频校验失败：{e}"))?;
+    file.rewind()
+        .map_err(|e| format!("无法校验本机音频完整性：{e}"))?;
+    let actual_sha256 =
+        wav_digest(&mut file, len, |_| Ok(())).map_err(|e| format!("本机音频指纹计算失败：{e}"))?;
+    if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+        return Err("本机音频内容指纹不匹配".into());
+    }
+    Ok(duration_ms)
 }
 
 fn wav_source_changed() -> io::Error {

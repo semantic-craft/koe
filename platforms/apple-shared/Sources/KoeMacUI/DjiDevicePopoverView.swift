@@ -102,13 +102,58 @@ public struct DjiDevicePopoverView: View {
     }
 }
 
+private struct CleanConfirmTarget: Identifiable {
+    let volume: DjiVolumeSnapshot
+    var id: String { volume.volumeId }
+}
+
+private struct DjiSafeCleanConfirmSheet: View {
+    let volume: DjiVolumeSnapshot
+    let onCancel: () -> Void
+    let onConfirm: (String) -> Void
+    @State private var step = 1
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(step == 1 ? "准备清理已入库的 DJI 录音？（第 1/2 步）" : "最后确认：永久移除卡内已入库文件？（第 2/2 步）")
+                .font(.system(size: AppFontSizes.md, weight: .semibold))
+            Text(
+                step == 1
+                    ? "Koe 将对「\(volume.label)」上的每个 WAV 重新计算 SHA-256，仅清理本机音频完整且记录存活的已入库文件；未导入或校验不匹配的文件将完整保留。"
+                    : "此操作会从「\(volume.label)」永久删除已通过三重核验的文件（本机 Koe 音频库中的副本不受影响），删除后无法在发射器端恢复。"
+            )
+            .font(.system(size: AppFontSizes.sm))
+            .foregroundStyle(AppColors.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("取消", action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                if step == 1 {
+                    Button("继续核验并确认") { step = 2 }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button("确认永久清理", role: .destructive) {
+                        if let token = volume.cleanConfirmToken {
+                            onConfirm(token)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppColors.danger)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+    }
+}
+
 struct DjiDeviceDetails: View {
     let store: HostSessionStore
     let dji: DjiSnapshot
     var showHeader: Bool = true
 
-    @State private var cleanStepOneVolume: DjiVolumeSnapshot?
-    @State private var cleanStepTwoVolume: DjiVolumeSnapshot?
+    @State private var cleanTarget: CleanConfirmTarget?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -174,39 +219,15 @@ struct DjiDeviceDetails: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .alert(
-            "准备清理已入库的 DJI 录音？（第 1/2 步）",
-            isPresented: Binding(
-                get: { cleanStepOneVolume != nil },
-                set: { if !$0 { cleanStepOneVolume = nil } }
-            ),
-            presenting: cleanStepOneVolume
-        ) { volume in
-            Button("取消", role: .cancel) { cleanStepOneVolume = nil }
-            Button("继续核验并确认") {
-                cleanStepOneVolume = nil
-                cleanStepTwoVolume = volume
-            }
-        } message: { volume in
-            Text("Koe 将对「\(volume.label)」上的每个 WAV 重新计算 SHA-256，仅清理本机音频完整且记录存活的已入库文件；未导入或校验不匹配的文件将完整保留。")
-        }
-        .alert(
-            "最后确认：永久移除卡内已入库文件？（第 2/2 步）",
-            isPresented: Binding(
-                get: { cleanStepTwoVolume != nil },
-                set: { if !$0 { cleanStepTwoVolume = nil } }
-            ),
-            presenting: cleanStepTwoVolume
-        ) { volume in
-            Button("取消", role: .cancel) { cleanStepTwoVolume = nil }
-            Button("确认永久清理", role: .destructive) {
-                cleanStepTwoVolume = nil
-                if let token = volume.cleanConfirmToken {
-                    store.cleanVerifiedDjiVolume(volumeID: volume.volumeId, confirmToken: token)
+        .sheet(item: $cleanTarget) { target in
+            DjiSafeCleanConfirmSheet(
+                volume: target.volume,
+                onCancel: { cleanTarget = nil },
+                onConfirm: { token in
+                    cleanTarget = nil
+                    store.cleanVerifiedDjiVolume(volumeID: target.volume.volumeId, confirmToken: token)
                 }
-            }
-        } message: { volume in
-            Text("此操作会从「\(volume.label)」永久删除已通过三重核验的文件（本机 Koe 音频库中的副本不受影响），删除后无法在发射器端恢复。")
+            )
         }
     }
 
@@ -269,7 +290,7 @@ struct DjiDeviceDetails: View {
                 }
                 .disabled(volume.importing || volume.wavCount == 0)
                 KoeActionButton("清理已入库文件…", systemImage: "trash") {
-                    cleanStepOneVolume = volume
+                    cleanTarget = CleanConfirmTarget(volume: volume)
                 }
                 .disabled(volume.importing || volume.cleanConfirmToken == nil)
             }

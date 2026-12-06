@@ -103,6 +103,8 @@ struct Preferences {
     local_imports: BTreeSet<String>,
     #[serde(default)]
     dji_live_records: BTreeSet<String>,
+    #[serde(default)]
+    verified_local_sha256: BTreeMap<String, String>,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -112,6 +114,7 @@ impl Default for Preferences {
             remembered: BTreeSet::new(),
             local_imports: BTreeSet::new(),
             dji_live_records: BTreeSet::new(),
+            verified_local_sha256: BTreeMap::new(),
         }
     }
 }
@@ -461,7 +464,18 @@ impl DjiCase {
             &descriptor,
             expected_count,
             &mut self.import_cache,
-            has_live_record,
+            |expected_id, source_digest| {
+                if !has_live_record(expected_id) {
+                    return None;
+                }
+                Some(
+                    self.preferences
+                        .verified_local_sha256
+                        .get(expected_id)
+                        .cloned()
+                        .unwrap_or_else(|| source_digest.to_owned()),
+                )
+            },
         )?;
         let deleted_count = deleted_relatives.len();
         self.next_clean_token_nonce = self.next_clean_token_nonce.saturating_add(1);
@@ -472,11 +486,14 @@ impl DjiCase {
                 .relative_wav_paths
                 .retain(|rel| !deleted_relatives.contains(rel));
             volume.descriptor = Arc::new(next_desc);
-            volume.counts.imported = volume.counts.imported.saturating_sub(deleted_count);
+            let from_imported = volume.counts.imported.min(deleted_count);
+            let from_skipped = deleted_count.saturating_sub(from_imported);
+            volume.counts.imported -= from_imported;
             volume.counts.skipped = volume
                 .counts
                 .skipped
-                .min(volume.descriptor.relative_wav_paths.len());
+                .saturating_sub(from_skipped)
+                .min(volume.descriptor.relative_wav_paths.len().saturating_sub(volume.counts.imported));
             volume.last_cleaned_count = deleted_count;
             volume.clean_token_nonce = next_nonce;
         }
@@ -687,6 +704,14 @@ impl KoeRuntime {
         engine: &SpeechEngine,
     ) -> Result<bool, String> {
         let id = &record.id;
+        if let Some(persisted_hash) = &record.persisted_sha256 {
+            if case.preferences.verified_local_sha256.get(id) != Some(persisted_hash) {
+                let mut next = case.preferences.clone();
+                next.verified_local_sha256
+                    .insert(id.clone(), persisted_hash.clone());
+                case.save_preferences(&self.root, next)?;
+            }
+        }
         if self.workspace().record(id).is_some()
             || self.workspace().records().values().any(|existing| {
                 existing.is_live()
@@ -698,8 +723,10 @@ impl KoeRuntime {
             return Ok(false);
         }
 
-        // Check if this charging-case WAV overlaps an existing live desktop recording
+        // Check if this charging-case WAV overlaps an existing completed live desktop recording
         // (e.g., started via TX physical button at desk while TX recorded onboard).
+        // Never attach to an in-flight active capture whose final `save_microphone` will overwrite lanes.
+        let active_mic = self.active_capture.microphone();
         let live_candidates: Vec<import::LiveRecordingWindow> = self
             .workspace()
             .records()
@@ -707,6 +734,7 @@ impl KoeRuntime {
             .filter(|existing| {
                 existing.is_live()
                     && existing.origin == RecordOrigin::Microphone
+                    && !active_mic.is_some_and(|m| m.owns_id(&existing.aggregate.recording_id))
                     && !existing
                         .capture_lanes
                         .iter()
@@ -776,7 +804,11 @@ impl KoeRuntime {
                 interruption,
                 timeline: Vec::new(),
             });
-            let full_duration = existing.aggregate.duration_ms.max(record.duration_ms);
+            let full_duration = existing
+                .aggregate
+                .duration_ms
+                .max(record.duration_ms)
+                .max(existing.aggregate.duration_ms.saturating_add(overlap.tail_extension_ms));
             self.commit(|w| {
                 if full_duration > existing.aggregate.duration_ms {
                     w.finish_capture(&target_id, full_duration, &[])?;

@@ -572,7 +572,7 @@ fn wave2_smart_routing_overlap_dedup_and_backup_lane_validation() {
     let matched = match_overlapping_live_recording(1_002, 10_000, &candidates).unwrap();
     assert_eq!(matched.record_id, "mic-dji");
     assert_eq!(matched.overlap_ms, 8_000);
-    assert_eq!(matched.tail_extension_ms, 0);
+    assert_eq!(matched.tail_extension_ms, 2_000);
 
     let walkaway = match_overlapping_live_recording(1_000, 35_000, &candidates).unwrap();
     assert_eq!(walkaway.record_id, "mic-dji");
