@@ -99,8 +99,12 @@ public struct CaptureView: View {
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Mac 蓝牙与本机麦克风").font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textMuted)
-                    if macInputs.isEmpty {
+                    if capture.inputs.isEmpty {
                         fallbackSystemDefaultCard
+                    } else if macInputs.isEmpty {
+                        Text("当前未检测到其他蓝牙或本机麦克风；请取出 DJI 发射器，或接入其他麦克风。")
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.textMuted)
                     } else {
                         ForEach(macInputs) { input in macInputCard(input) }
                     }

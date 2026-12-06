@@ -419,6 +419,14 @@ impl KoeRuntime {
                 }
             };
 
+        let system_default_uses_avoided_dji = avoid_dji
+            && selected_source == "system_default"
+            && (inputs
+                .iter()
+                .find(|i| i.is_default)
+                .is_some_and(is_dji_mic_input)
+                || available().next().is_none());
+
         let can_start =
             if self.is_quitting() || self.store.requires_reopen() || active_source.is_some() {
                 false
@@ -427,7 +435,7 @@ impl KoeRuntime {
             } else if selected_source == "dji" {
                 self.dji_ready()
             } else {
-                !(selection_mode == "auto" && avoid_dji && selected_source == "system_default")
+                !system_default_uses_avoided_dji
             };
 
         CaptureSelection {

@@ -790,6 +790,22 @@ fn dji_first_auto_priority_and_anti_record_air_guard() {
     assert_eq!(blocked_air["capture"]["selectedSource"], "system_default");
     assert_eq!(blocked_air["capture"]["canStart"], false);
 
+    // Manually selecting system_default when DJI RX is the only/default input with TX docked must NOT bypass avoid_dji!
+    let manual_sys_default_blocked = send(
+        &mut rt,
+        json!({"type": "select_capture_source", "source": "system_default"}),
+    );
+    assert_eq!(
+        manual_sys_default_blocked["capture"]["selectedSource"],
+        "system_default"
+    );
+    assert_eq!(
+        manual_sys_default_blocked["capture"]["selectionMode"],
+        "manual"
+    );
+    assert_eq!(manual_sys_default_blocked["capture"]["canStart"], false);
+    send(&mut rt, json!({"type": "select_capture_source", "source": "auto"}));
+
     // Re-add Built-in, AirPods, and Bean, then wake DJI TX -> DJI wins over everything!
     send(
         &mut rt,
@@ -938,4 +954,122 @@ fn mode_picker_projects_dji_ready_case_mounted_and_disconnected_states() {
     assert_eq!(picker["showBeanControls"], true);
     assert_eq!(picker["canSwitchToBean"], true);
     assert_eq!(picker["beanBadge"], "录音豆 已连接");
+}
+
+#[test]
+fn mode_picker_guards_missing_usb_input_active_recording_and_stale_bean_release() {
+    let tmp = Temp::new();
+    let case_root = Temp::new();
+    let mut rt = KoeRuntime::open(&tmp.0).unwrap();
+
+    // (1a) DUML reports TX online (audio_ready == true), but CoreAudio has NOT enumerated DJI USB input yet.
+    send(
+        &mut rt,
+        json!({
+            "type": "sync_audio_inputs",
+            "inputs": [
+                {"id": "builtin", "name": "MacBook Pro 麦克风", "transport": "built_in", "isDefault": true}
+            ]
+        }),
+    );
+    send(&mut rt, json!({"type": "dji_usb_connected", "productId": 16405}));
+    let missing_usb_input = packet(&mut rt, &tx(false));
+    let picker = &missing_usb_input["workspaces"]["picker"];
+    assert_eq!(picker["djiState"], "rx_waiting_tx");
+    assert_eq!(picker["djiBadge"], "等待 USB 音频");
+    assert_eq!(picker["djiBadgeTone"], "warning");
+    assert_eq!(picker["canSwitchToDji"], false);
+    assert!(
+        !picker["guidanceText"].as_str().unwrap().contains("可点右侧切换"),
+        "must not promise DJI switch button when USB input is missing: {}",
+        picker["guidanceText"]
+    );
+    assert!(
+        !picker["guidanceText"].as_str().unwrap().contains("可打开下方模式开关"),
+        "must not claim DJI ready when USB input is missing: {}",
+        picker["guidanceText"]
+    );
+
+    // (1b) Enumerate DJI USB input so dji_ready == true, then start recording on builtin mic.
+    send(
+        &mut rt,
+        json!({
+            "type": "sync_audio_inputs",
+            "inputs": [
+                {"id": "2CA3:4015", "name": "Wireless Mic Rx", "transport": "usb", "isDefault": false},
+                {"id": "builtin", "name": "MacBook Pro 麦克风", "transport": "built_in", "isDefault": true}
+            ]
+        }),
+    );
+    let recording_builtin = send(
+        &mut rt,
+        json!({"type": "start_microphone", "inputId": "builtin", "clockNs": 1_000_000_000u64}),
+    );
+    let picker = &recording_builtin["workspaces"]["picker"];
+    assert_eq!(picker["djiState"], "rx_ready");
+    assert_eq!(picker["canSwitchToDji"], false);
+    assert!(
+        !picker["guidanceText"].as_str().unwrap().contains("可点右侧切换"),
+        "must not promise DJI switch button while actively recording: {}",
+        picker["guidanceText"]
+    );
+    let mic = recording_builtin["microphone"].clone();
+    send(&mut rt, json!({"type": "cancel_microphone"}));
+    send(
+        &mut rt,
+        json!({
+            "type": "microphone_stopped",
+            "recordId": mic["recordId"],
+            "sessionId": mic["sessionId"],
+            "lane": "microphone",
+            "sequence": 0,
+            "epoch": 0
+        }),
+    );
+
+    // (2) Stale bean phone-handoff release must NOT shadow DJI-first guidance when DJI RX or case is active.
+    send(&mut rt, json!({"type": "dji_usb_disconnected"}));
+    let released = send(&mut rt, json!({"type": "device_release"}));
+    assert_eq!(released["workspaces"]["picker"]["beanControlOwner"], "phone");
+    assert!(released["workspaces"]["picker"]["guidanceText"]
+        .as_str()
+        .unwrap()
+        .contains("iPhone 飞书妙记"));
+
+    // Plugging in DJI RX ready supersedes stale bean release copy.
+    send(&mut rt, json!({"type": "dji_usb_connected", "productId": 16405}));
+    let dji_after_release = packet(&mut rt, &tx(false));
+    assert_eq!(dji_after_release["workspaces"]["picker"]["djiState"], "rx_ready");
+    assert_eq!(
+        dji_after_release["workspaces"]["picker"]["guidanceText"],
+        "DJI Mic Mini 2S 已就绪，可打开下方模式开关，或按 TX 电源键独立内录后回仓导入"
+    );
+
+    // Mounting charging case also supersedes stale bean release copy.
+    packet(&mut rt, &tx(true));
+    let case_after_release = send(
+        &mut rt,
+        json!({
+            "type": "dji_volumes_changed",
+            "volumes": [{
+                "volumeId": "case-rel-1",
+                "label": "NO NAME",
+                "mountPath": case_root.0,
+                "isRemovable": true,
+                "relativeWavPaths": ["TX_MIC001_20261206_100000/TX01_MIC001_20261206_100000_orig.wav"]
+            }]
+        }),
+    );
+    assert_eq!(
+        case_after_release["workspaces"]["picker"]["djiState"],
+        "case_mounted"
+    );
+    assert!(
+        case_after_release["workspaces"]["picker"]["guidanceText"]
+            .as_str()
+            .unwrap()
+            .contains("充电仓已挂载"),
+        "expected case_mounted guidance after bean release, got: {}",
+        case_after_release["workspaces"]["picker"]["guidanceText"]
+    );
 }

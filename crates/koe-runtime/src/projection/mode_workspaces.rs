@@ -486,7 +486,7 @@ impl KoeRuntime {
             if dji_volumes_mounted {
                 let (summary, import_id) = self.dji_case.picker_summary();
                 ("case_mounted", "充电仓已挂载", "info", summary, import_id)
-            } else if self.dji.is_audio_ready() {
+            } else if dji_ready {
                 (
                     "rx_ready",
                     "DJI 已就绪",
@@ -495,7 +495,15 @@ impl KoeRuntime {
                     None,
                 )
             } else if self.dji.is_connected() {
-                if self.dji.has_charging_tx() {
+                if self.dji.is_audio_ready() {
+                    (
+                        "rx_waiting_tx",
+                        "等待 USB 音频",
+                        "warning",
+                        Some("接收器已连接，等待系统识别 DJI USB 音频输入".into()),
+                        None,
+                    )
+                } else if self.dji.has_charging_tx() {
                     (
                         "rx_waiting_tx",
                         "发射器在仓中",
@@ -535,15 +543,6 @@ impl KoeRuntime {
             } else {
                 "正在从录音豆拉取离线录音，请等待完成后再释放蓝牙控制，避免传输中断。".into()
             }
-        } else if owner == BeanControlOwner::Released {
-            if is_macos {
-                "已释放 Mac 蓝牙占用，可在 iPhone 飞书妙记连接。若未搜到，将录音豆放入充电仓短按下方按钮。".into()
-            } else {
-                format!(
-                    "已释放 {} 蓝牙占用，可在其他设备连接录音豆。若未搜到，将录音豆放入充电仓短按下方按钮。",
-                    self.platform.host_display_name
-                )
-            }
         } else if capture_selection.source == "bean" {
             if !self.device.is_connected() {
                 if is_macos {
@@ -573,22 +572,45 @@ impl KoeRuntime {
                     capture_selection.label
                 )
             }
-        } else if self.dji.is_audio_ready() {
+        } else if dji_ready {
             if capture_selection.source == "dji" {
                 "DJI Mic Mini 2S 已就绪，可打开下方模式开关，或按 TX 电源键独立内录后回仓导入".into()
-            } else {
+            } else if can_switch_to_dji {
                 format!(
                     "当前使用「{}」，DJI Mic Mini 2S 已就绪，可点右侧切换为 DJI 收音。",
                     capture_selection.label
                 )
+            } else {
+                format!(
+                    "当前正在使用「{}」录音，DJI Mic Mini 2S 已就绪，停止当前录音后可切换。",
+                    capture_selection.label
+                )
             }
         } else if self.dji.is_connected() {
-            if !capture_selection.can_start {
+            if self.dji.is_audio_ready() {
+                if capture_selection.source == "dji" {
+                    "DJI 接收器已连接，正在等待系统识别 DJI USB 音频输入，识别后即可开始录音。".into()
+                } else {
+                    format!(
+                        "DJI 接收器已连接，正在等待系统识别 DJI USB 音频输入，当前暂用「{}」。",
+                        capture_selection.label
+                    )
+                }
+            } else if !capture_selection.can_start {
                 "DJI 发射器在充电仓中或未开启，已阻止录空；请取出 TX 发射器或连接其他麦克风。".into()
             } else {
                 format!(
                     "DJI 发射器在充电仓中或未开启，当前自动回退至「{}」避免录空。",
                     capture_selection.label
+                )
+            }
+        } else if owner == BeanControlOwner::Released {
+            if is_macos {
+                "已释放 Mac 蓝牙占用，可在 iPhone 飞书妙记连接。若未搜到，将录音豆放入充电仓短按下方按钮。".into()
+            } else {
+                format!(
+                    "已释放 {} 蓝牙占用，可在其他设备连接录音豆。若未搜到，将录音豆放入充电仓短按下方按钮。",
+                    self.platform.host_display_name
                 )
             }
         } else if self.device.is_connected() && device_busy {
