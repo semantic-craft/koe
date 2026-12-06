@@ -190,6 +190,13 @@ impl KoeRuntime {
         if matches!(record.analysis, AnalysisState::Pending { .. }) {
             return Err("这条记录仍在处理中".into());
         }
+        let source_dji_tracks = self.dji_transcription_tracks(record);
+        let source_tx_lanes: Vec<CaptureLaneRecord> = record
+            .capture_lanes
+            .iter()
+            .filter(|lane| matches!(lane.lane.as_str(), "dji_tx1" | "dji_tx2"))
+            .cloned()
+            .collect();
         let retry = if record.aggregate.spine.is_empty() {
             None
         } else {
@@ -205,7 +212,28 @@ impl KoeRuntime {
         };
         let retry_id;
         let id = if let Some((new_id, title, created, duration, mode, project, all_day)) = retry {
-            recording_assets::clone_audio(&self.root, id, &new_id)?;
+            let mut cloned_tx_lanes = Vec::with_capacity(source_tx_lanes.len());
+            if !source_tx_lanes.is_empty() {
+                let mut cloned_primary = false;
+                for mut lane in source_tx_lanes {
+                    if let Some(src_asset) = lane.asset_id.as_deref() {
+                        let dst_asset = if lane.lane == "dji_tx1" {
+                            cloned_primary = true;
+                            new_id.clone()
+                        } else {
+                            format!("{new_id}-dji-tx2")
+                        };
+                        recording_assets::clone_audio(&self.root, src_asset, &dst_asset)?;
+                        lane.asset_id = Some(dst_asset);
+                    }
+                    cloned_tx_lanes.push(lane);
+                }
+                if !cloned_primary {
+                    recording_assets::clone_audio(&self.root, id, &new_id)?;
+                }
+            } else {
+                recording_assets::clone_audio(&self.root, id, &new_id)?;
+            }
             self.refresh_audio_storage_summary();
             self.store.transact(|w| {
                 w.insert_record(
@@ -223,6 +251,9 @@ impl KoeRuntime {
                 if let Some(seg) = all_day {
                     w.group_all_day(&new_id, seg)?;
                 }
+                if !cloned_tx_lanes.is_empty() {
+                    w.set_capture_lanes(&new_id, cloned_tx_lanes)?;
+                }
                 Ok(())
             })?;
             self.open_record(&new_id, None)?;
@@ -235,7 +266,15 @@ impl KoeRuntime {
         let dji_tracks = self
             .workspace()
             .record(id)
-            .and_then(|record| self.dji_transcription_tracks(record));
+            .and_then(|record| self.dji_transcription_tracks(record))
+            .or_else(|| {
+                source_dji_tracks.map(|mut tracks| {
+                    if tracks.len() == 1 {
+                        tracks[0].asset_id = id.to_owned();
+                    }
+                    tracks
+                })
+            });
         let pcm16 = if let Some(tracks) = &dji_tracks {
             recording_assets::transcription_pcm(&self.root, &tracks[0].asset_id)?
         } else {

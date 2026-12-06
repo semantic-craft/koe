@@ -747,3 +747,182 @@ fn uncorrelated_overlapping_tx1_tx2_falls_back_to_timestamp_with_explicit_low_co
     assert_eq!(vol2["lastSkippedCount"], 1);
     assert_eq!(rt.workspace().records().len(), 1);
 }
+
+fn spawn_mock_deepseek_asr(responses: Vec<&'static str>) -> (String, thread::JoinHandle<usize>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let mut served = 0usize;
+        for text in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req_buf = Vec::new();
+            let mut header_end = None;
+            let mut content_length = 0usize;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let headers = String::from_utf8_lossy(&req_buf[..end]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_length = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if req_buf.len() >= end + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let body = json!({ "text": text }).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            served += 1;
+        }
+        served
+    });
+    (format!("http://{addr}/v1/audio/transcriptions"), handle)
+}
+
+#[test]
+fn cloud_retry_preserves_dual_tx_tracks_lanes_and_speaker_labels() {
+    let ws_dir = Temp::new();
+    let vol_tx1 = Temp::new();
+    let vol_tx2 = Temp::new();
+    let rate = 16_000u32;
+
+    let tx1_signal = synth_voice(rate, 3.5, 0x3333_4444);
+    let shift_samples = (250usize * rate as usize) / 1_000;
+    let tx2_signal: Vec<f32> = tx1_signal[shift_samples..].iter().map(|&s| s * 0.6).collect();
+    let tx1_name = "TX01_MIC001_20260101_080000_orig.wav";
+    let tx2_name = "TX02_MIC001_20260101_080000_orig.wav";
+    fs::write(vol_tx1.0.join(tx1_name), encode_mono_wav(&tx1_signal, rate)).unwrap();
+    fs::write(vol_tx2.0.join(tx2_name), encode_mono_wav(&tx2_signal, rate)).unwrap();
+
+    let mut rt = open_rt(&ws_dir.0);
+    send(
+        &mut rt,
+        json!({
+            "type": "dji_volumes_changed",
+            "volumes": [
+                {
+                    "volumeId": "vol-tx1",
+                    "label": "NO NAME",
+                    "mountPath": vol_tx1.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx1_name]
+                },
+                {
+                    "volumeId": "vol-tx2",
+                    "label": "NO NAME",
+                    "mountPath": vol_tx2.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx2_name]
+                }
+            ]
+        }),
+    );
+    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx1"}));
+    wait_for_import_done(&mut rt);
+    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx2"}));
+    wait_for_import_done(&mut rt);
+
+    let orig_id = rt.workspace().records().keys().next().unwrap().clone();
+    assert_eq!(rt.workspace().record(&orig_id).unwrap().capture_lanes.len(), 2);
+
+    // Seed an existing transcript via AppleSpeech so a subsequent Cloud transcribe takes the `-retry-` path.
+    send(&mut rt, json!({"type": "configure_speech", "engine": "apple_speech"}));
+    send(
+        &mut rt,
+        json!({"type": "local_asr_readiness", "state": "ready", "message": "ready"}),
+    );
+    send(&mut rt, json!({"type": "transcribe", "recordId": orig_id}));
+    let op1 = next_apple_start_op(&mut rt);
+    send(
+        &mut rt,
+        json!({"type": "local_asr_result", "operationId": op1, "text": "旧稿一", "startMs": 0, "endMs": 500, "isFinal": true}),
+    );
+    send(&mut rt, json!({"type": "local_asr_finished", "operationId": op1}));
+    let op2 = next_apple_start_op(&mut rt);
+    send(
+        &mut rt,
+        json!({"type": "local_asr_result", "operationId": op2, "text": "旧稿二", "startMs": 0, "endMs": 500, "isFinal": true}),
+    );
+    send(&mut rt, json!({"type": "local_asr_finished", "operationId": op2}));
+    assert_eq!(rt.workspace().record(&orig_id).unwrap().aggregate.spine.segments().len(), 2);
+
+    // Now configure Cloud DeepSeek ASR and retry transcription on the dual-TX record.
+    let (endpoint, server) = spawn_mock_deepseek_asr(vec!["云端重转TX1内容", "云端重转TX2内容"]);
+    send(
+        &mut rt,
+        json!({
+            "type": "configure_provider",
+            "apiKey": "retry-fixture",
+            "asrProvider": "deepseek",
+            "model": "deepseek-chat",
+            "asrEndpoint": endpoint
+        }),
+    );
+    send(&mut rt, json!({"type": "configure_speech", "engine": "cloud"}));
+    send(
+        &mut rt,
+        json!({"type": "set_meeting_audio_policy", "policy": "cloud_allowed"}),
+    );
+
+    let retried = send(&mut rt, json!({"type": "transcribe", "recordId": orig_id}));
+    assert!(retried["error"].is_null(), "retry error: {}", retried["error"]);
+    let retry_id = retried["selectedRecordId"].as_str().unwrap().to_owned();
+    assert!(retry_id.starts_with(&format!("{orig_id}-retry-")));
+
+    // Wait for both cloud ASR track requests to complete on the retry record.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        rt.poll_timers(100, NOW);
+        let rec = rt.workspace().record(&retry_id).unwrap();
+        if !rec.has_pending_analysis() && !rec.aggregate.spine.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for dual-TX cloud retry");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let retry_record = rt.workspace().record(&retry_id).unwrap();
+    // Retry copy MUST preserve BOTH dji_tx1 & dji_tx2 capture lanes AND transcribe BOTH speakers!
+    assert_eq!(retry_record.capture_lanes.len(), 2);
+    assert!(retry_record.capture_lanes.iter().any(|l| l.lane == "dji_tx1"));
+    assert!(retry_record.capture_lanes.iter().any(|l| l.lane == "dji_tx2"));
+    let segs = retry_record.aggregate.spine.segments();
+    assert_eq!(segs.len(), 2, "both TX1 and TX2 must be transcribed on cloud retry: {segs:?}");
+    assert_eq!(segs[0].text, "云端重转TX1内容");
+    assert_eq!(segs[0].speaker.as_deref(), Some("我"));
+    assert_eq!(segs[1].text, "云端重转TX2内容");
+    assert_eq!(segs[1].speaker.as_deref(), Some("对方"));
+    assert!(
+        (segs[1].start_ms as i64 - 250).abs() <= 3,
+        "retry TX2 segment must preserve aligned ~250ms offset, got {}ms",
+        segs[1].start_ms
+    );
+    assert_eq!(server.join().unwrap(), 2);
+}
