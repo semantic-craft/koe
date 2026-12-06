@@ -39,6 +39,7 @@ data class AudioInputSnapshot(
     val transport: String = "external",
     val badge: String = "音频输入",
     val isDefault: Boolean = false,
+    val isDji: Boolean = false,
 )
 
 @Serializable

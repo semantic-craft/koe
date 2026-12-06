@@ -47,6 +47,7 @@ pub(crate) fn is_dji_mic_input(input: &AudioInputDescriptor) -> bool {
 pub(crate) enum CaptureSourcePreference {
     #[default]
     Auto,
+    Dji,
     Bean,
     SystemDefault,
     CoreAudioInput(String),
@@ -176,11 +177,23 @@ impl KoeRuntime {
         self.capture_studio.audio_storage = AudioStorageSummary::scan(&audio_dir);
     }
 
+    pub(crate) fn dji_audio_input(&self) -> Option<&AudioInputDescriptor> {
+        self.capture_studio
+            .inputs
+            .iter()
+            .find(|i| is_dji_mic_input(i))
+    }
+
+    pub(crate) fn dji_ready(&self) -> bool {
+        self.dji.is_audio_ready() && self.dji_audio_input().is_some()
+    }
+
     pub(crate) fn select_capture_source(&mut self, source: &str) -> Result<(), String> {
         if self.active_capture.microphone().is_some() || self.is_bean_meeting_recording() {
             return Err("正在录音中，请先停止当前录音再切换音源".into());
         }
         match source.trim() {
+            "dji" => self.capture_studio.preference = CaptureSourcePreference::Dji,
             "bean" => self.capture_studio.preference = CaptureSourcePreference::Bean,
             "auto" => self.capture_studio.preference = CaptureSourcePreference::Auto,
             "system_default" | "" => {
@@ -224,7 +237,9 @@ impl KoeRuntime {
             Some("bean".to_string())
         } else {
             self.active_capture.microphone().map(|m| {
-                if m.input_id.is_empty() {
+                if m.uses_dji_input() {
+                    "dji".to_string()
+                } else if m.input_id.is_empty() {
                     "system_default".to_string()
                 } else {
                     format!("input:{}", m.input_id)
@@ -237,15 +252,16 @@ impl KoeRuntime {
         let avoid_dji = self.dji.is_connected() && !self.dji.is_audio_ready();
         let available = || inputs.iter().filter(|i| !avoid_dji || !is_dji_mic_input(i));
         let resolve_auto = || -> (String, String, String, String) {
-            if bean_ready {
+            if let Some(dji) = inputs
+                .iter()
+                .find(|i| self.dji.is_audio_ready() && is_dji_mic_input(i))
+            {
                 (
-                    "bean".into(),
-                    String::new(),
-                    device_name.clone(),
-                    "录音豆".into(),
+                    "dji".into(),
+                    dji.id.clone(),
+                    self.dji.display_name(),
+                    "DJI 专属".into(),
                 )
-            } else if let Some(dji) = inputs.iter().find(|i| self.dji.is_audio_ready() && is_dji_mic_input(i)) {
-                (format!("input:{}", dji.id), dji.id.clone(), dji.name.clone(), dji.transport.badge(&self.platform))
             } else if let Some(bt) = inputs
                 .iter()
                 .find(|i| i.transport == AudioInputTransport::Bluetooth && i.is_default)
@@ -271,6 +287,13 @@ impl KoeRuntime {
                     def.name.clone(),
                     def.transport.badge(&self.platform),
                 )
+            } else if bean_ready {
+                (
+                    "bean".into(),
+                    String::new(),
+                    device_name.clone(),
+                    "录音豆".into(),
+                )
             } else {
                 (
                     "system_default".into(),
@@ -291,7 +314,15 @@ impl KoeRuntime {
                     "active",
                 )
             } else if let Some(m) = self.active_capture.microphone() {
-                if m.input_id.is_empty() {
+                if m.uses_dji_input() {
+                    (
+                        "dji".into(),
+                        m.input_id.clone(),
+                        self.dji.display_name(),
+                        "DJI 专属".into(),
+                        "active",
+                    )
+                } else if m.input_id.is_empty() {
                     if let Some(def) = inputs.iter().find(|i| i.is_default) {
                         (
                             "system_default".into(),
@@ -331,6 +362,19 @@ impl KoeRuntime {
                     CaptureSourcePreference::Auto => {
                         let (s, id, lbl, bdg) = resolve_auto();
                         (s, id, lbl, bdg, "auto")
+                    }
+                    CaptureSourcePreference::Dji => {
+                        let input_id = self
+                            .dji_audio_input()
+                            .map(|d| d.id.clone())
+                            .unwrap_or_default();
+                        (
+                            "dji".into(),
+                            input_id,
+                            self.dji.display_name(),
+                            "DJI 专属".into(),
+                            "manual",
+                        )
                     }
                     CaptureSourcePreference::Bean => (
                         "bean".into(),
@@ -380,6 +424,8 @@ impl KoeRuntime {
                 false
             } else if selected_source == "bean" {
                 bean_ready
+            } else if selected_source == "dji" {
+                self.dji_ready()
             } else {
                 !(selection_mode == "auto" && avoid_dji && selected_source == "system_default")
             };
@@ -406,6 +452,7 @@ impl KoeRuntime {
                     "transport": input.transport,
                     "badge": input.transport.badge(&self.platform),
                     "isDefault": input.is_default,
+                    "isDji": is_dji_mic_input(input),
                 })
             })
             .collect();

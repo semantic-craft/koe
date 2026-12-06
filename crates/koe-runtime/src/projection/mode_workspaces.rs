@@ -41,6 +41,14 @@ pub(super) struct ModeWorkspacesDto<'a> {
 struct ModePickerDto {
     source_label: String,
     source_badge: String,
+    dji_state: &'static str,
+    dji_badge: &'static str,
+    dji_badge_tone: &'static str,
+    dji_summary: Option<String>,
+    dji_import_volume_id: Option<String>,
+    dji_importing: bool,
+    can_switch_to_dji: bool,
+    show_bean_controls: bool,
     bean_badge: &'static str,
     bean_badge_tone: &'static str,
     bean_control_owner: &'static str,
@@ -471,6 +479,49 @@ impl KoeRuntime {
             ("录音豆 已连接", "success")
         };
 
+        let dji_volumes_mounted = self.dji_case.has_volumes();
+        let dji_ready = self.dji_ready();
+        let dji_importing = self.dji_case.importing();
+        let (dji_state, dji_badge, dji_badge_tone, dji_summary, dji_import_volume_id) =
+            if dji_volumes_mounted {
+                let (summary, import_id) = self.dji_case.picker_summary();
+                ("case_mounted", "充电仓已挂载", "info", summary, import_id)
+            } else if self.dji.is_audio_ready() {
+                (
+                    "rx_ready",
+                    "DJI 已就绪",
+                    "success",
+                    self.dji.online_tx_summary(),
+                    None,
+                )
+            } else if self.dji.is_connected() {
+                if self.dji.has_charging_tx() {
+                    (
+                        "rx_waiting_tx",
+                        "发射器在仓中",
+                        "warning",
+                        Some("发射器在充电仓中，取出即可实时收音".into()),
+                        None,
+                    )
+                } else {
+                    (
+                        "rx_waiting_tx",
+                        "等待发射器",
+                        "warning",
+                        Some("接收器已连接，打开 TX 发射器即可实时收音".into()),
+                        None,
+                    )
+                }
+            } else {
+                ("disconnected", "DJI 未连接", "muted", None, None)
+            };
+
+        let can_switch_to_dji = can_control
+            && dji_ready
+            && capture_selection.active_source.is_none()
+            && capture_selection.source != "dji";
+        let show_bean_controls = self.device.is_connected() || capture_selection.source == "bean";
+
         let can_switch_to_bean = can_control
             && self.device.is_connected()
             && !device_busy
@@ -508,6 +559,38 @@ impl KoeRuntime {
             } else {
                 "录音豆已就绪，可直接打开下方模式开关，或单按豆子侧键录闪记。".into()
             }
+        } else if dji_volumes_mounted {
+            if dji_importing {
+                format!(
+                    "DJI 充电仓正在只读导入离线录音；发射器在仓期间，桌面实时录音暂用「{}」。",
+                    capture_selection.label
+                )
+            } else if !capture_selection.can_start {
+                "DJI 充电仓已挂载，可直接导入离线录音；发射器在仓中，暂不可使用 DJI 实时收音。".into()
+            } else {
+                format!(
+                    "DJI 充电仓已挂载，可直接导入离线录音；发射器在仓期间，桌面实时录音暂用「{}」。",
+                    capture_selection.label
+                )
+            }
+        } else if self.dji.is_audio_ready() {
+            if capture_selection.source == "dji" {
+                "DJI Mic Mini 2S 已就绪，可打开下方模式开关，或按 TX 电源键独立内录后回仓导入".into()
+            } else {
+                format!(
+                    "当前使用「{}」，DJI Mic Mini 2S 已就绪，可点右侧切换为 DJI 收音。",
+                    capture_selection.label
+                )
+            }
+        } else if self.dji.is_connected() {
+            if !capture_selection.can_start {
+                "DJI 发射器在充电仓中或未开启，已阻止录空；请取出 TX 发射器或连接其他麦克风。".into()
+            } else {
+                format!(
+                    "DJI 发射器在充电仓中或未开启，当前自动回退至「{}」避免录空。",
+                    capture_selection.label
+                )
+            }
         } else if self.device.is_connected() && device_busy {
             if is_macos {
                 "录音豆正在同步或录音，当前暂用电脑麦克风，完成后自动恢复。".into()
@@ -527,10 +610,10 @@ impl KoeRuntime {
                 )
             }
         } else if is_macos {
-            "当前使用电脑麦克风，也可将录音豆放入充电仓按键连接后再选模式。".into()
+            "插入 DJI 接收器实时收音，或插入充电仓导入离线录音".into()
         } else {
             format!(
-                "当前使用 {}，也可将录音豆放入充电仓按键连接后再选模式。",
+                "当前使用 {}，可打开下方模式开关开始记录。",
                 self.platform.mic_label()
             )
         };
@@ -593,6 +676,14 @@ impl KoeRuntime {
         ModePickerDto {
             source_label: capture_selection.label.clone(),
             source_badge: capture_selection.badge.clone(),
+            dji_state,
+            dji_badge,
+            dji_badge_tone,
+            dji_summary,
+            dji_import_volume_id,
+            dji_importing,
+            can_switch_to_dji,
+            show_bean_controls,
             bean_badge,
             bean_badge_tone,
             bean_control_owner: match owner {

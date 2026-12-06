@@ -280,6 +280,54 @@ impl DjiCase {
         self.active_import.is_some() || self.volumes.values().any(|volume| volume.queued.is_some())
     }
 
+    pub(crate) fn has_volumes(&self) -> bool {
+        !self.volumes.is_empty()
+    }
+
+    pub(crate) fn picker_summary(&self) -> (Option<String>, Option<String>) {
+        if self.volumes.is_empty() {
+            return (None, None);
+        }
+        let mut labels = Vec::new();
+        let mut total_wavs = 0usize;
+        let mut total_pending = 0usize;
+        let mut primary_import_id = None;
+        for v in self.volumes.values() {
+            let d = &v.descriptor;
+            let label = import::infer_dji_tx_display_label(&d.label, &d.relative_wav_paths)
+                .unwrap_or_else(|| d.label.clone());
+            labels.push(label);
+            let wav_count = d.relative_wav_paths.len();
+            let done = v.counts.imported + v.counts.skipped;
+            let pending = wav_count.saturating_sub(done);
+            total_wavs += wav_count;
+            total_pending += pending;
+            if primary_import_id.is_none() && pending > 0 {
+                primary_import_id = Some(d.volume_id.clone());
+            }
+        }
+        if primary_import_id.is_none() {
+            primary_import_id = self
+                .volumes
+                .values()
+                .find(|v| !v.descriptor.relative_wav_paths.is_empty())
+                .map(|v| v.descriptor.volume_id.clone());
+        }
+        let names = labels.join("、");
+        let detail = if self.importing() {
+            "正在导入离线录音".to_string()
+        } else if total_wavs == 0 {
+            "暂无离线 WAV 录音".to_string()
+        } else if total_pending == total_wavs {
+            format!("共 {total_wavs} 段离线录音可导入")
+        } else if total_pending > 0 {
+            format!("{total_pending} 段待导入 / 共 {total_wavs} 段")
+        } else {
+            format!("共 {total_wavs} 段录音已入库")
+        };
+        (Some(format!("{names}  |  {detail}")), primary_import_id)
+    }
+
     pub(crate) fn defer_audio_cleanup(&mut self) -> bool {
         self.cleanup_deferred |= self.active_import.is_some();
         self.cleanup_deferred

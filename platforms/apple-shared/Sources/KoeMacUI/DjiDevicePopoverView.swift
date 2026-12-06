@@ -1,6 +1,6 @@
 import SwiftUI
 
-private extension DjiSnapshot {
+extension DjiSnapshot {
     var isVisible: Bool { connected || !volumes.isEmpty }
     var displayName: String {
         let name = deviceName?.trimmingCharacters(in: .controlCharacters.union(.whitespacesAndNewlines))
@@ -10,13 +10,18 @@ private extension DjiSnapshot {
     var displayStatus: String {
         if !volumes.isEmpty { return "充电仓已挂载" }
         if audioReady { return "已就绪" }
-        if transmitters.contains(where: \.charging) { return "发射器在仓中" }
-        return "等待发射器"
+        if connected {
+            if transmitters.contains(where: \.charging) { return "发射器在仓中" }
+            return "等待发射器"
+        }
+        return "未连接"
     }
 
     var statusColor: Color {
         if !volumes.isEmpty { return .blue }
-        return audioReady ? AppColors.success : AppColors.warning
+        if audioReady { return AppColors.success }
+        if connected { return AppColors.warning }
+        return AppColors.textMuted
     }
 }
 
@@ -49,47 +54,34 @@ struct DjiSidebarStatusView: View {
 
     var body: some View {
         let dji = store.djiSlice
-        if dji.isVisible {
-            Button { showDetails.toggle() } label: {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Circle().fill(dji.statusColor).frame(width: 7, height: 7)
-                        Text(dji.displayName)
-                            .font(.system(size: AppFontSizes.xs, weight: .semibold))
-                            .lineLimit(1)
-                        Spacer(minLength: 2)
-                        Image(systemName: "chevron.right")
-                            .foregroundStyle(AppColors.textMuted)
-                    }
-                    Text(dji.displayStatus)
-                        .foregroundStyle(AppColors.textSecondary)
+        Button { showDetails.toggle() } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Circle().fill(dji.statusColor).frame(width: 7, height: 7)
+                    Text(dji.displayName)
+                        .font(.system(size: AppFontSizes.xs, weight: .semibold))
+                        .foregroundStyle(AppColors.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Image(systemName: "chevron.right")
+                        .foregroundStyle(AppColors.textMuted)
                 }
-                .font(.system(size: AppFontSizes.xs))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 9)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(AppColors.surface0, in: RoundedRectangle(cornerRadius: AppRadii.control))
-                .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
-                .contentShape(Rectangle())
+                Text(dji.displayStatus)
+                    .foregroundStyle(AppColors.textSecondary)
+                    .lineLimit(1)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("\(dji.displayName)，\(dji.displayStatus)")
-            .popover(isPresented: $showDetails, arrowEdge: .trailing) {
-                DjiDevicePopoverView(store: store)
-            }
+            .font(.system(size: AppFontSizes.xs))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(showDetails ? AppColors.accentSoft : AppColors.surface0, in: RoundedRectangle(cornerRadius: AppRadii.control))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(showDetails ? AppColors.accent : AppColors.border))
+            .contentShape(Rectangle())
         }
-    }
-}
-
-struct DjiCaptureCardView: View {
-    let store: HostSessionStore
-
-    var body: some View {
-        let dji = store.djiSlice
-        if dji.isVisible {
-            KoeCard {
-                DjiDeviceDetails(store: store, dji: dji)
-            }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(dji.displayName)，\(dji.displayStatus)")
+        .popover(isPresented: $showDetails, arrowEdge: .trailing) {
+            DjiDevicePopoverView(store: store)
         }
     }
 }
@@ -101,7 +93,7 @@ public struct DjiDevicePopoverView: View {
 
     public var body: some View {
         ScrollView {
-            DjiDeviceDetails(store: store, dji: store.djiSlice)
+            DjiDeviceDetails(store: store, dji: store.djiSlice, showHeader: true)
                 .padding(16)
         }
         .frame(width: 340)
@@ -110,22 +102,34 @@ public struct DjiDevicePopoverView: View {
     }
 }
 
-private struct DjiDeviceDetails: View {
+struct DjiDeviceDetails: View {
     let store: HostSessionStore
     let dji: DjiSnapshot
+    var showHeader: Bool = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(dji.displayName)
-                    .font(.system(size: AppFontSizes.md, weight: .semibold))
-                Label {
-                    Text(dji.displayStatus)
-                } icon: {
-                    Circle().fill(dji.statusColor).frame(width: 8, height: 8)
+            if showHeader {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(dji.displayName)
+                        .font(.system(size: AppFontSizes.md, weight: .semibold))
+                    Label {
+                        Text(dji.displayStatus)
+                    } icon: {
+                        Circle().fill(dji.statusColor).frame(width: 8, height: 8)
+                    }
+                    .font(.system(size: AppFontSizes.sm))
+                    .foregroundStyle(AppColors.textSecondary)
                 }
-                .font(.system(size: AppFontSizes.sm))
-                .foregroundStyle(AppColors.textSecondary)
+            }
+            if !dji.isVisible {
+                Text("插入 DJI 接收器即可 48 kHz 实时收音，或插入充电仓以只读方式导入离线录音。")
+                    .font(.system(size: AppFontSizes.xs))
+                    .foregroundStyle(AppColors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                KoeActionButton("打开录音管理", systemImage: "slider.horizontal.3") {
+                    store.send(.navigate(section: "capture"))
+                }
             }
             ForEach(dji.transmitters.filter(\.connected), id: \.slot) { tx in
                 transmitter(tx)

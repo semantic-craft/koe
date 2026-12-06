@@ -2,31 +2,58 @@ import SwiftUI
 
 public struct CaptureView: View {
     let store: HostSessionStore
+    @State private var showCompatibleBean = false
+
     public init(store: HostSessionStore) { self.store = store }
 
     private var device: DeviceSnapshot { store.device }
+    private var dji: DjiSnapshot { store.djiSlice }
     private var capture: CaptureStudioSnapshot { store.captureStudio.studio }
     private var isRecordingLocked: Bool { store.captureStudio.isRecordingLocked }
+
+    static func shouldExpandCompatibleBean(
+        deviceConnected: Bool,
+        selectedSource: String,
+        hasOfflineFiles: Bool
+    ) -> Bool {
+        deviceConnected || selectedSource == "bean" || hasOfflineFiles
+    }
+
+    private var shouldAutoExpandBean: Bool {
+        Self.shouldExpandCompatibleBean(
+            deviceConnected: device.connected,
+            selectedSource: capture.selectedSource,
+            hasOfflineFiles: !device.files.isEmpty
+        )
+    }
 
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
                 PageHeading(
                     title: "录音管理",
-                    subtitle: "选择当前录音音源、控制系统音频双路采集，并取回录音豆上的离线录音文件。"
+                    subtitle: "以 DJI Mic Mini 2S 为专属主力硬件，管理实时音源、系统音频双路采集与充电仓离线录音导入。"
                 )
-                DjiCaptureCardView(store: store)
                 sourceSelectionDeck
-                offlineFilesCard
+                compatibleBeanSectionCard
                 localAudioStorageCard
             }
             .padding(30).frame(maxWidth: 850, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .onAppear {
+            showCompatibleBean = shouldAutoExpandBean
+        }
+        .onChange(of: shouldAutoExpandBean) { _, shouldExpand in
+            if shouldExpand {
+                showCompatibleBean = true
+            }
+        }
     }
 
     private var sourceSelectionDeck: some View {
         let isAuto = capture.selectionMode == "auto"
+        let macInputs = capture.inputs.filter { !$0.isDji }
         return KoeCard {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(spacing: 12) {
@@ -53,23 +80,29 @@ public struct CaptureView: View {
                         }
                     }
                     Spacer()
-                    Text("连接录音豆时优先使用硬件录音，断开后自动切回 Mac 麦克风。")
+                    Text("自动优先级：DJI Mic Mini 2S > 蓝牙与本机麦克风 > 兼容录音豆。")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
                         .multilineTextAlignment(.trailing)
-                        .frame(maxWidth: 260, alignment: .trailing)
+                        .frame(maxWidth: 280, alignment: .trailing)
                 }
                 Divider().overlay(AppColors.border)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("专属录音豆硬件").font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textMuted)
-                    beanSourceCard
+                    Text("专属硬件：DJI Mic Mini 2S").font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textMuted)
+                    djiSourceCard
+                    if dji.isVisible {
+                        DjiDeviceDetails(store: store, dji: dji, showHeader: false)
+                            .padding(14)
+                            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
+                            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+                    }
                 }
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Mac 蓝牙与本机麦克风").font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textMuted)
-                    if capture.inputs.isEmpty {
+                    if macInputs.isEmpty {
                         fallbackSystemDefaultCard
                     } else {
-                        ForEach(capture.inputs) { input in macInputCard(input) }
+                        ForEach(macInputs) { input in macInputCard(input) }
                     }
                 }
                 VStack(alignment: .leading, spacing: 10) {
@@ -78,6 +111,42 @@ public struct CaptureView: View {
                 }
             }
         }
+    }
+
+    private var djiSourceCard: some View {
+        let selected = capture.selectedSource == "dji"
+        let description: String = if !dji.volumes.isEmpty {
+            "充电仓已挂载，可在下方只读导入离线 WAV 录音；发射器在仓期间桌面实时录音自动防录空。"
+        } else if dji.audioReady {
+            "48 kHz 实时 USB 收音，支持同步采集系统音频；离桌可按 TX 独立内录，回仓即导入。"
+        } else if dji.connected {
+            "已连接 DJI 接收器，请取出并开启 TX 发射器开始实时收音（在仓中时自动防录空）。"
+        } else {
+            "插入 DJI 接收器实时收音，或插入充电仓导入离线录音。"
+        }
+        return Button { store.send(.selectCaptureSource(source: "dji")) } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "mic.badge.plus").foregroundStyle(selected ? AppColors.accent : AppColors.textSecondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(dji.displayName).font(.system(size: AppFontSizes.sm, weight: .medium))
+                        KoeBadge("DJI 专属", tint: AppColors.accent)
+                        KoeBadge(dji.displayStatus, tint: dji.statusColor)
+                    }
+                    Text(description)
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textMuted)
+                }
+                Spacer()
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? AppColors.accent : AppColors.textMuted)
+            }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? AppColors.accentSoft : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(selected ? AppColors.accent : AppColors.border))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        .disabled(isRecordingLocked)
     }
 
     private var systemAudioToggle: some View {
@@ -95,7 +164,7 @@ public struct CaptureView: View {
                                 KoeBadge("录音豆模式仅录麦克风", tint: AppColors.textMuted)
                             }
                         }
-                        Text("使用 Mac 麦克风进行随心闪记或实时纪要时，同步录制远端会议声音（不含 Koe 自身播放）。")
+                        Text("使用 DJI 或 Mac 麦克风进行随心闪记或实时纪要时，同步录制远端会议声音（不含 Koe 自身播放）。")
                             .font(.system(size: AppFontSizes.xs))
                             .foregroundStyle(AppColors.textMuted)
                     }
@@ -112,7 +181,32 @@ public struct CaptureView: View {
             .disabled(isRecordingLocked || !available)
             .accessibilityLabel("同时采集系统音频")
             .accessibilityValue(on ? "已开启" : "已关闭")
-            InfoTip("全天听记和录音豆只录麦克风。首次使用需在系统设置中允许 Koe 录制系统音频；任一路失败会标记采集不完整并保留另一路。")
+            InfoTip("全天听记和录音豆只录麦克风。DJI 接收器与 Mac 麦克风均支持双路采集系统音频；任一路失败会标记采集不完整并保留另一路。")
+        }
+    }
+
+    private var compatibleBeanSectionCard: some View {
+        KoeCard {
+            DisclosureGroup(isExpanded: $showCompatibleBean) {
+                VStack(alignment: .leading, spacing: 14) {
+                    beanSourceCard
+                    Divider().overlay(AppColors.border)
+                    offlineFilesSection
+                }
+                .padding(.top, 12)
+            } label: {
+                HStack(spacing: 8) {
+                    Label("兼容硬件（录音豆）", systemImage: "waveform.badge.mic")
+                        .font(.system(size: AppFontSizes.md, weight: .medium))
+                        .foregroundStyle(AppColors.textPrimary)
+                    KoeBadge(device.state, tint: device.connected ? AppColors.success : AppColors.textMuted)
+                    if !device.files.isEmpty {
+                        KoeBadge("\(device.files.count) 条离线文件", tint: AppColors.textMuted)
+                    }
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
         }
     }
 
@@ -127,7 +221,7 @@ public struct CaptureView: View {
                         KoeBadge("录音豆")
                         KoeBadge(device.state, tint: device.connected ? AppColors.success : AppColors.textMuted)
                     }
-                    Text("按侧键默认记入随心闪记；设备电量、蓝牙连接与手机切换请点击左下角录音豆状态卡。")
+                    Text("兼容硬件：手动指定录音豆后可实时收音，按侧键默认记入随心闪记。")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
                 }
@@ -196,69 +290,67 @@ public struct CaptureView: View {
         .disabled(isRecordingLocked)
     }
 
-    private var offlineFilesCard: some View {
+    private var offlineFilesSection: some View {
         let pendingCount = device.files.filter { !$0.synced }.count
-        return KoeCard {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 8) {
-                    Label("录音豆离线文件", systemImage: "folder")
-                        .font(.system(size: AppFontSizes.md, weight: .medium))
-                    KoeBadge("\(device.files.count) 条文件", tint: AppColors.textMuted)
-                    Spacer()
-                    if device.connected {
-                        KoeActionButton("刷新列表", systemImage: "arrow.clockwise") {
-                            store.send(.deviceRefresh)
-                            store.bridgeActions.flushBleOutbound()
-                        }.disabled(device.busy)
-                        KoeActionButton("全部取回", isPrimary: true) {
-                            store.send(.deviceDownloadAll)
-                            store.bridgeActions.flushBleOutbound()
-                        }.disabled(device.busy || pendingCount == 0)
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Label("录音豆离线文件", systemImage: "folder")
+                    .font(.system(size: AppFontSizes.sm, weight: .medium))
+                KoeBadge("\(device.files.count) 条文件", tint: AppColors.textMuted)
+                Spacer()
+                if device.connected {
+                    KoeActionButton("刷新列表", systemImage: "arrow.clockwise") {
+                        store.send(.deviceRefresh)
+                        store.bridgeActions.flushBleOutbound()
+                    }.disabled(device.busy)
+                    KoeActionButton("全部取回", isPrimary: true) {
+                        store.send(.deviceDownloadAll)
+                        store.bridgeActions.flushBleOutbound()
+                    }.disabled(device.busy || pendingCount == 0)
+                }
+            }
+
+            if device.connected {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("设备内部存储（\(device.deviceName)）")
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.textSecondary)
+                        Spacer()
+                        Text(device.storageLabel)
+                            .font(.system(size: AppFontSizes.xs, design: .monospaced))
+                            .foregroundStyle(AppColors.textSecondary)
+                    }
+                    if let ratio = device.storageUsedRatio {
+                        ProgressView(value: ratio)
+                            .accessibilityLabel("设备内部存储已用比例")
                     }
                 }
-
-                if device.connected {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("设备内部存储（\(device.deviceName)）")
-                                .font(.system(size: AppFontSizes.xs))
-                                .foregroundStyle(AppColors.textSecondary)
-                            Spacer()
-                            Text(device.storageLabel)
-                                .font(.system(size: AppFontSizes.xs, design: .monospaced))
-                                .foregroundStyle(AppColors.textSecondary)
-                        }
-                        if let ratio = device.storageUsedRatio {
-                            ProgressView(value: ratio)
-                                .accessibilityLabel("设备内部存储已用比例")
-                        }
-                    }
-                    if device.busy && device.transferPhase == "pulling_offline" {
-                        ProgressView(value: device.progress)
-                            .accessibilityLabel("录音豆文件取回进度")
-                    }
-                    if device.files.isEmpty {
-                        Text("设备上暂无离线录音文件。离线录音会在连接后显示并支持自动或手动取回。")
-                            .font(.system(size: AppFontSizes.xs))
-                            .foregroundStyle(AppColors.textMuted)
-                    } else {
-                        VStack(spacing: 8) {
-                            ForEach(device.files) { file in
-                                offlineFileRow(file)
-                            }
-                        }
-                    }
+                if device.busy && device.transferPhase == "pulling_offline" {
+                    ProgressView(value: device.progress)
+                        .accessibilityLabel("录音豆文件取回进度")
+                }
+                if device.files.isEmpty {
+                    Text("设备上暂无离线录音文件。离线录音会在连接后显示并支持自动或手动取回。")
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textMuted)
                 } else {
-                    HStack {
-                        Text("未连接录音豆。请点击左下角录音豆状态卡完成蓝牙连接，以浏览和取回离线录音。")
-                            .font(.system(size: AppFontSizes.xs))
-                            .foregroundStyle(AppColors.textMuted)
-                        Spacer()
-                        KoeActionButton("连接录音豆", systemImage: "antenna.radiowaves.left.and.right") {
-                            store.send(.deviceOpenGuide)
-                            store.bridgeActions.requestBleScan()
-                        }.disabled(device.busy)
+                    VStack(spacing: 8) {
+                        ForEach(device.files) { file in
+                            offlineFileRow(file)
+                        }
                     }
+                }
+            } else {
+                HStack {
+                    Text("未连接录音豆。如需使用兼容硬件录音豆，可在此发起蓝牙连接。")
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textMuted)
+                    Spacer()
+                    KoeActionButton("连接录音豆", systemImage: "antenna.radiowaves.left.and.right") {
+                        store.send(.deviceOpenGuide)
+                        store.bridgeActions.requestBleScan()
+                    }.disabled(device.busy)
                 }
             }
         }

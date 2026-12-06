@@ -7,9 +7,10 @@ public struct AudioInputSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let transport: String
     public let badge: String
     public let isDefault: Bool
+    public let isDji: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case id, sourceKey, name, transport, badge, isDefault
+        case id, sourceKey, name, transport, badge, isDefault, isDji
     }
 
     public init(
@@ -18,7 +19,8 @@ public struct AudioInputSnapshot: Codable, Equatable, Identifiable, Sendable {
         name: String,
         transport: String = "external",
         badge: String = "音频输入",
-        isDefault: Bool = false
+        isDefault: Bool = false,
+        isDji: Bool = false
     ) {
         self.id = id
         self.sourceKey = sourceKey ?? "input:\(id)"
@@ -26,6 +28,7 @@ public struct AudioInputSnapshot: Codable, Equatable, Identifiable, Sendable {
         self.transport = transport
         self.badge = badge
         self.isDefault = isDefault
+        self.isDji = isDji
     }
 
     public init(from decoder: Decoder) throws {
@@ -37,6 +40,7 @@ public struct AudioInputSnapshot: Codable, Equatable, Identifiable, Sendable {
         transport = try c.decodeIfPresent(String.self, forKey: .transport) ?? "external"
         badge = try c.decodeIfPresent(String.self, forKey: .badge) ?? "音频输入"
         isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        isDji = try c.decodeIfPresent(Bool.self, forKey: .isDji) ?? false
     }
 }
 

@@ -70,6 +70,8 @@ public struct SidebarSlice: Equatable, Sendable {
     public let deviceState: String
     public let batteryPercent: Int?
     public let boxBatteryPercent: Int?
+    public let beanPendingFileCount: Int
+    public let showBeanDock: Bool
 
     public static let empty = SidebarSlice(snapshot: .empty)
 
@@ -98,6 +100,13 @@ public struct SidebarSlice: Equatable, Sendable {
         deviceState = snapshot.device.state
         batteryPercent = snapshot.device.batteryPercent
         boxBatteryPercent = snapshot.device.boxBatteryPercent
+        let pendingFiles = snapshot.device.files.filter { !$0.synced }.count
+        beanPendingFileCount = pendingFiles
+        showBeanDock = snapshot.device.connected
+            || snapshot.device.phase == "scanning"
+            || snapshot.device.phase == "connecting"
+            || snapshot.device.phase == "handshaking"
+            || pendingFiles > 0
     }
 }
 
@@ -108,6 +117,7 @@ public struct TodaySlice: Equatable, Sendable {
     public let proposedActionCount: Int
     public let deviceConnected: Bool
     public let deviceState: String
+    public let captureSelectedSource: String
     public let captureSelectedBadge: String
     public let captureSelectedLabel: String
 
@@ -124,6 +134,7 @@ public struct TodaySlice: Equatable, Sendable {
                 + snapshot.memories.reduce(0) { $0 + ($1.state == "proposed" ? 1 : 0) })
         deviceConnected = snapshot.device.connected
         deviceState = snapshot.device.state
+        captureSelectedSource = snapshot.capture.selectedSource
         captureSelectedBadge = snapshot.capture.selectedBadge
         captureSelectedLabel = snapshot.capture.selectedLabel
     }

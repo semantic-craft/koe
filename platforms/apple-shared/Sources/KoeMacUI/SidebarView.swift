@@ -43,7 +43,9 @@ public struct SidebarView: View {
 
             Spacer(minLength: 12)
             DjiSidebarStatusView(store: store)
-            beanDockButton(sidebar)
+            if sidebar.showBeanDock {
+                beanDockButton(sidebar)
+            }
         }
         .padding(12)
         .frame(width: 196)
