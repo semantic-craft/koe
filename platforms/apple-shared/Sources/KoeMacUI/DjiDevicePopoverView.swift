@@ -96,8 +96,8 @@ public struct DjiDevicePopoverView: View {
             DjiDeviceDetails(store: store, dji: store.djiSlice, showHeader: true)
                 .padding(16)
         }
-        .frame(width: 340)
-        .frame(maxHeight: 520)
+        .frame(width: 360)
+        .frame(maxHeight: 560)
         .background(AppColors.surface0)
     }
 }
@@ -192,6 +192,10 @@ struct DjiDeviceDetails: View {
             }
             ForEach(dji.transmitters.filter(\.connected), id: \.slot) { tx in
                 transmitter(tx)
+            }
+            if dji.connected {
+                Divider()
+                DjiHardwareSettingsSection(store: store, dji: dji)
             }
             if !dji.volumes.isEmpty {
                 Divider()

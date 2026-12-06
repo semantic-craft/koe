@@ -31,8 +31,56 @@ public struct DjiTransmitterSnapshot: Codable, Equatable, Sendable {
     public let charging: Bool
     public let internalRecording: Bool
     public let float32Recording: Bool
+    public let micLedOff: Bool
+    public let noiseCancellation: String
+    public let autoRecordMode: String
+    public let lowBatteryAutoRecord: Bool
     public let recordingTimeRemainingTenths: UInt16?
     public let inputLevel: UInt8?
+
+    public init(
+        slot: Int,
+        connected: Bool,
+        batteryLevel: UInt8?,
+        charging: Bool,
+        internalRecording: Bool,
+        float32Recording: Bool,
+        micLedOff: Bool = false,
+        noiseCancellation: String = "off",
+        autoRecordMode: String = "off",
+        lowBatteryAutoRecord: Bool = false,
+        recordingTimeRemainingTenths: UInt16?,
+        inputLevel: UInt8?
+    ) {
+        self.slot = slot
+        self.connected = connected
+        self.batteryLevel = batteryLevel
+        self.charging = charging
+        self.internalRecording = internalRecording
+        self.float32Recording = float32Recording
+        self.micLedOff = micLedOff
+        self.noiseCancellation = noiseCancellation
+        self.autoRecordMode = autoRecordMode
+        self.lowBatteryAutoRecord = lowBatteryAutoRecord
+        self.recordingTimeRemainingTenths = recordingTimeRemainingTenths
+        self.inputLevel = inputLevel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        slot = try c.decode(Int.self, forKey: .slot)
+        connected = try c.decode(Bool.self, forKey: .connected)
+        batteryLevel = try c.decodeIfPresent(UInt8.self, forKey: .batteryLevel)
+        charging = try c.decodeIfPresent(Bool.self, forKey: .charging) ?? false
+        internalRecording = try c.decodeIfPresent(Bool.self, forKey: .internalRecording) ?? false
+        float32Recording = try c.decodeIfPresent(Bool.self, forKey: .float32Recording) ?? false
+        micLedOff = try c.decodeIfPresent(Bool.self, forKey: .micLedOff) ?? false
+        noiseCancellation = try c.decodeIfPresent(String.self, forKey: .noiseCancellation) ?? "off"
+        autoRecordMode = try c.decodeIfPresent(String.self, forKey: .autoRecordMode) ?? "off"
+        lowBatteryAutoRecord = try c.decodeIfPresent(Bool.self, forKey: .lowBatteryAutoRecord) ?? false
+        recordingTimeRemainingTenths = try c.decodeIfPresent(UInt16.self, forKey: .recordingTimeRemainingTenths)
+        inputLevel = try c.decodeIfPresent(UInt8.self, forKey: .inputLevel)
+    }
 }
 
 public struct DjiVolumeSnapshot: Codable, Equatable, Sendable {
@@ -113,6 +161,10 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
     public let firmwareVersion: String?
     public let rxBatteryLevel: UInt8?
     public let rxCharging: Bool
+    public let rxChannelMode: String?
+    public let rxSafetyTrack: Bool
+    public let micLedOff: Bool
+    public let noiseCancellation: String
     public let audioReady: Bool
     public let statusHint: String?
     public let autoImportEnabled: Bool
@@ -128,6 +180,10 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
         firmwareVersion: String?,
         rxBatteryLevel: UInt8?,
         rxCharging: Bool,
+        rxChannelMode: String? = nil,
+        rxSafetyTrack: Bool = false,
+        micLedOff: Bool = false,
+        noiseCancellation: String = "off",
         audioReady: Bool,
         statusHint: String?,
         autoImportEnabled: Bool,
@@ -142,6 +198,10 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
         self.firmwareVersion = firmwareVersion
         self.rxBatteryLevel = rxBatteryLevel
         self.rxCharging = rxCharging
+        self.rxChannelMode = rxChannelMode
+        self.rxSafetyTrack = rxSafetyTrack
+        self.micLedOff = micLedOff
+        self.noiseCancellation = noiseCancellation
         self.audioReady = audioReady
         self.statusHint = statusHint
         self.autoImportEnabled = autoImportEnabled
@@ -159,6 +219,10 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
         firmwareVersion = try c.decodeIfPresent(String.self, forKey: .firmwareVersion)
         rxBatteryLevel = try c.decodeIfPresent(UInt8.self, forKey: .rxBatteryLevel)
         rxCharging = try c.decodeIfPresent(Bool.self, forKey: .rxCharging) ?? false
+        rxChannelMode = try c.decodeIfPresent(String.self, forKey: .rxChannelMode)
+        rxSafetyTrack = try c.decodeIfPresent(Bool.self, forKey: .rxSafetyTrack) ?? false
+        micLedOff = try c.decodeIfPresent(Bool.self, forKey: .micLedOff) ?? false
+        noiseCancellation = try c.decodeIfPresent(String.self, forKey: .noiseCancellation) ?? "off"
         audioReady = try c.decodeIfPresent(Bool.self, forKey: .audioReady) ?? false
         statusHint = try c.decodeIfPresent(String.self, forKey: .statusHint)
         autoImportEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoImportEnabled) ?? true
@@ -170,7 +234,8 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
 
     public static let empty = DjiSnapshot(
         connected: false, productId: nil, deviceName: nil, firmwareVersion: nil,
-        rxBatteryLevel: nil, rxCharging: false, audioReady: false, statusHint: nil,
+        rxBatteryLevel: nil, rxCharging: false, rxChannelMode: nil, rxSafetyTrack: false,
+        micLedOff: false, noiseCancellation: "off", audioReady: false, statusHint: nil,
         autoImportEnabled: true, txQuickNoteSyncEnabled: true, transmitters: [], volumes: [], pendingOutbound: []
     )
 }

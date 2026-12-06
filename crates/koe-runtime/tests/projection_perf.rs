@@ -187,11 +187,16 @@ fn snapshot_digest(mut state: Value) -> String {
     let transmitters = (0..4).map(|slot| json!({
         "slot":slot,"connected":false,"batteryLevel":null,"charging":false,
         "internalRecording":false,"float32Recording":false,
+        "micLedOff":false,"noiseCancellation":"off",
+        "autoRecordMode":"off","lowBatteryAutoRecord":false,
         "recordingTimeRemainingTenths":null,"inputLevel":null
     })).collect::<Vec<_>>();
     assert_eq!(dji, json!({
         "connected":false,"productId":null,"deviceName":null,"firmwareVersion":null,
-        "rxBatteryLevel":null,"rxCharging":false,"audioReady":false,"statusHint":null,
+        "rxBatteryLevel":null,"rxCharging":false,
+        "rxChannelMode":null,"rxSafetyTrack":false,
+        "micLedOff":false,"noiseCancellation":"off",
+        "audioReady":false,"statusHint":null,
         "autoImportEnabled":true,"txQuickNoteSyncEnabled":true,
         "transmitters":transmitters,"volumes":[],"pendingOutbound":[]
     }));
