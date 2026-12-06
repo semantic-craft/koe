@@ -423,14 +423,24 @@ impl ImportedWave {
         if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
             return Err(invalid_wave("请选择 WAV 音频"));
         }
-        let end = u64::from(u32::from_le_bytes([
+        let riff_len = u64::from(u32::from_le_bytes([
             header[4], header[5], header[6], header[7],
-        ])) + 8;
+        ]));
+        // DJI Mic Mini 2S Broadcast WAV firmware writes header-inclusive chunk sizes (+8)
+        // in both RIFF and the final data chunk (preceded by BWF bext/iXML metadata).
+        let header_inclusive = riff_len == file_len && file_len >= 12;
+        let end = if header_inclusive {
+            file_len
+        } else {
+            riff_len + 8
+        };
         if end < 12 || end > file_len {
             return Err(invalid_wave("WAV 文件不完整"));
         }
         let mut offset = 12;
         let (mut format, mut data) = (None, None);
+        let mut saw_bwf_metadata = false;
+        let mut clamped_header_inclusive_data = false;
         while offset < end {
             if end - offset < 8 {
                 return Err(invalid_wave("WAV 数据块不完整"));
@@ -439,20 +449,37 @@ impl ImportedWave {
             read_wave_at(reader, offset, &mut chunk)?;
             let len = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
             let start = offset + 8;
-            offset = start + len + len % 2;
+            let (chunk_len, pad) = if header_inclusive
+                && saw_bwf_metadata
+                && &chunk[..4] == b"data"
+                && start.checked_add(len) == Some(file_len + 8)
+            {
+                clamped_header_inclusive_data = true;
+                (file_len - start, 0)
+            } else {
+                (len, len % 2)
+            };
+            offset = start
+                .checked_add(chunk_len)
+                .and_then(|pos| pos.checked_add(pad))
+                .ok_or_else(|| invalid_wave("WAV 数据块不完整"))?;
             if offset > end {
                 return Err(invalid_wave("WAV 数据块不完整"));
             }
             match &chunk[..4] {
-                b"fmt " if len >= 16 && format.is_none() => {
+                b"fmt " if chunk_len >= 16 && format.is_none() => {
                     let mut fmt = [0; 40];
-                    read_wave_at(reader, start, &mut fmt[..len.min(40) as usize])?;
-                    format = Some(import_format(&fmt, len)?);
+                    read_wave_at(reader, start, &mut fmt[..chunk_len.min(40) as usize])?;
+                    format = Some(import_format(&fmt, chunk_len)?);
                 }
-                b"data" if data.is_none() => data = Some(start..start + len),
+                b"bext" | b"iXML" => saw_bwf_metadata = true,
+                b"data" if data.is_none() => data = Some(start..start + chunk_len),
                 b"fmt " | b"data" => return Err(invalid_wave("WAV 音频块无效或重复")),
                 _ => {}
             }
+        }
+        if header_inclusive && !clamped_header_inclusive_data {
+            return Err(invalid_wave("WAV 文件不完整"));
         }
         let (encoding, extensible, sample_rate, channels) =
             format.ok_or_else(|| invalid_wave("WAV 缺少音频格式"))?;

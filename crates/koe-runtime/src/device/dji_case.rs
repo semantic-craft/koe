@@ -183,7 +183,8 @@ impl DjiCase {
                     let d = &v.descriptor;
                     VolumeSnapshot {
                         volume_id: d.volume_id.clone(),
-                        label: d.label.clone(),
+                        label: import::infer_dji_tx_display_label(&d.label, &d.relative_wav_paths)
+                            .unwrap_or_else(|| d.label.clone()),
                         mount_path: d.mount_path.clone(),
                         remembered: self.preferences.remembered.contains(&d.volume_id),
                         wav_count: d.relative_wav_paths.len(),

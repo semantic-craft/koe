@@ -60,7 +60,12 @@ RX 状态帧：
 
 ## 待补真机证据
 
-- TX 在线及实体内录键变化时的状态槽位与 `rec` 跳变向量（双 TX、在仓及断线组合）。
-- 标准充电仓 USB Mass Storage 实际挂载卷标与目录，以及 24-bit、32-bit Float 内录的真实 WAV 头。
+2026-12-06 在 Helios 实机（`0x2CA3:0x4015` RX + 充电仓双 TX 挂载）已补齐以下脱敏真机证据并回归入库：
 
-PR 1 使用合成格式样本和故障注入验证，尚未以真实 DJI 导出录音验收上述设备链路。
+- **TX2 在线状态帧（86 B，`set=0x5b, id=0x03, typ=0x03`）**：验证 TX2 槽位（`slot=1`，`block[0]=0x02, block[1]=0x02`）、离仓满电（`battery=1, charging=false`）、剩余录音时长 `29.3 / 29.5h`（`0x0125 / 0x0127`）与 `DjiSession::ingest` 解析完全一致；`DjiUsbBulkBridge` 必须持有 `IOCFPlugInInterface` 直到关闭接口，避免首包 `ReadPipeTO` 触发 `0xe00002cd`（`kIOReturnNotOpen`）秒断。
+- **充电仓 USB Mass Storage 双盘实机拓扑**：TX1/TX2 分别挂载为无分区表 FAT32 卷 `/Volumes/NO NAME` 与 `/Volumes/NO NAME 1`（`DADeviceModel: Mic Tx`，均含独立非空 `DAVolumeUUID`），目录及命名格式为 `TX_MIC001_YYYYMMDD_HHMMSS/TX<01..02>_MIC<nnn>_YYYYMMDD_HHMMSS_orig.wav`。
+- **24-bit 48 kHz Broadcast WAV 实机头结构**：依次包含 `fmt `（16 B，PCM 24-bit 48 kHz mono）、`bext`（602 B）、`iXML`（998 B）、`cue `（28 B）、`PAD `（31072 B），`data` 块起于 `0x8000`；实测固件在 `RIFF` 与 `data` 长度字段均写入含 8 字节块头的长度（`riff_size == file_len` 且 `data_start + data_len == file_len + 8`，而 `file_len - data_start` 精确对齐 3 字节采样边界）。
+
+仍待后续真机验证项：
+
+- TX 实体内录键 `rec` 实时跳变向量（双 TX 同时在线、在仓及断线组合）与 32-bit Float 内录实机样本。

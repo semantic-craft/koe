@@ -165,7 +165,12 @@ fn wait_for_import(rt: &mut KoeRuntime) -> Value {
     loop {
         rt.poll_timers(0, NOW);
         let snapshot = rt.snapshot(NOW);
-        if snapshot["dji"]["volumes"][0]["importing"] != true {
+        if !snapshot["dji"]["volumes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["importing"] == true)
+        {
             return snapshot;
         }
         assert!(std::time::Instant::now() < deadline, "{snapshot}");
@@ -578,4 +583,95 @@ fn automatic_local_transcription_recovers_without_switching_to_cloud() {
         record.analysis,
         koe_engine::product::AnalysisState::Pending { .. }
     )));
+}
+
+#[test]
+fn imports_real_dji_no_name_tx_volumes_with_header_inclusive_pcm24_wavs() {
+    let tmp = Temp::new();
+    let tx1_root = Temp::new();
+    let tx2_root = Temp::new();
+    let tx1_rel = "TX_MIC001_20261204_013447/TX01_MIC001_20261204_013447_orig.wav";
+    let tx2_rel = "TX_MIC001_20261206_220408/TX02_MIC002_20261206_222206_orig.wav";
+    let make_dji_bwf = |fill: u8| {
+        let mut bytes = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+        bytes.extend([1, 0, 1, 0]);
+        bytes.extend(48_000u32.to_le_bytes());
+        bytes.extend(144_000u32.to_le_bytes());
+        bytes.extend([3, 0, 24, 0]);
+        for (tag, len) in [
+            (*b"bext", 602usize),
+            (*b"iXML", 998),
+            (*b"cue ", 28),
+            (*b"PAD ", 31_072),
+        ] {
+            bytes.extend(tag);
+            bytes.extend((len as u32).to_le_bytes());
+            bytes.resize(bytes.len() + len, 0);
+        }
+        let payload = vec![fill; 144_000];
+        bytes.extend(b"data");
+        bytes.extend(((payload.len() + 8) as u32).to_le_bytes());
+        bytes.extend(payload);
+        let total = bytes.len() as u32;
+        bytes[4..8].copy_from_slice(&total.to_le_bytes());
+        bytes
+    };
+    fs::create_dir_all(tx1_root.0.join("TX_MIC001_20261204_013447")).unwrap();
+    fs::create_dir_all(tx2_root.0.join("TX_MIC001_20261206_220408")).unwrap();
+    fs::write(tx1_root.0.join(tx1_rel), make_dji_bwf(0x20)).unwrap();
+    fs::write(tx2_root.0.join(tx2_rel), make_dji_bwf(0x40)).unwrap();
+
+    let mut rt = KoeRuntime::open_with_env(
+        &tmp.0,
+        Box::<koe_runtime::credentials::IsolatedCredentials>::default(),
+        koe_runtime::RuntimeEnv::deterministic(NOW, 1, Some(8 * 3600)),
+    )
+    .unwrap();
+    let s = send(
+        &mut rt,
+        json!({
+            "type": "dji_volumes_changed",
+            "volumes": [
+                {
+                    "volumeId": "3C35181C-7160-3858-9662-BFE39C09932A",
+                    "label": "NO NAME",
+                    "mountPath": tx1_root.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx1_rel]
+                },
+                {
+                    "volumeId": "E05A1B7C-C0E6-35B1-AAB8-5CBAA3ACA191",
+                    "label": "NO NAME",
+                    "mountPath": tx2_root.0,
+                    "isRemovable": true,
+                    "relativeWavPaths": [tx2_rel]
+                }
+            ]
+        }),
+    );
+    let volumes = s["dji"]["volumes"].as_array().unwrap();
+    assert_eq!(volumes.len(), 2);
+    assert_eq!(volumes[0]["label"], "DJI TX1");
+    assert_eq!(volumes[1]["label"], "DJI TX2");
+
+    send(
+        &mut rt,
+        json!({"type":"import_dji_volume","volumeId":"3C35181C-7160-3858-9662-BFE39C09932A"}),
+    );
+    let s = wait_for_import(&mut rt);
+    assert_eq!(s["dji"]["volumes"][0]["lastImportedCount"], 1);
+    assert_eq!(s["dji"]["volumes"][0]["lastFailedCount"], 0);
+    send(
+        &mut rt,
+        json!({"type":"import_dji_volume","volumeId":"E05A1B7C-C0E6-35B1-AAB8-5CBAA3ACA191"}),
+    );
+    let s = wait_for_import(&mut rt);
+    assert_eq!(s["dji"]["volumes"][1]["lastImportedCount"], 1);
+    assert_eq!(s["dji"]["volumes"][1]["lastFailedCount"], 0);
+    assert_eq!(s["records"].as_array().unwrap().len(), 2);
+    assert!(s["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["durationMs"] == 1000));
 }

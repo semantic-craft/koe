@@ -6,6 +6,44 @@ public enum DjiUsbMatching {
     }
 }
 
+/// Retains the IOCFPlugIn handle for the lifetime of an open USB interface so
+/// tearing down the plugin does not invalidate the active IOUSBHost connection,
+/// then releases resources strictly in close -> release -> destroyPlugin order.
+struct DjiUsbInterfaceLifecycle {
+    private var active = false
+    private var onClose: (() -> Void)?
+    private var onRelease: (() -> Void)?
+    private var onDestroyPlugin: (() -> Void)?
+
+    var isActive: Bool { active }
+
+    mutating func activate(
+        onClose: @escaping () -> Void,
+        onRelease: @escaping () -> Void,
+        onDestroyPlugin: @escaping () -> Void
+    ) {
+        close()
+        self.onClose = onClose
+        self.onRelease = onRelease
+        self.onDestroyPlugin = onDestroyPlugin
+        active = true
+    }
+
+    mutating func close() {
+        guard active else { return }
+        active = false
+        let close = onClose
+        let release = onRelease
+        let destroy = onDestroyPlugin
+        onClose = nil
+        onRelease = nil
+        onDestroyPlugin = nil
+        close?()
+        release?()
+        destroy?()
+    }
+}
+
 #if os(macOS)
 import IOKit.usb.IOUSBLib
 
@@ -19,6 +57,7 @@ public final class DjiUsbBulkBridge: @unchecked Sendable {
     private var port: IONotificationPortRef?
     private var iterators: [io_iterator_t] = []
     private var interface: USBInterface?
+    private var lifecycle = DjiUsbInterfaceLifecycle()
     private var registryID: UInt64?
     private var readPipe: UInt8 = 0
     private var writePipe: UInt8 = 0
@@ -111,35 +150,52 @@ public final class DjiUsbBulkBridge: @unchecked Sendable {
         var score: Int32 = 0
         guard IOCreatePlugInInterfaceForService(service, userClient, pluginID, &plugin, &score) == kIOReturnSuccess,
               let plugin else { return }
-        defer { IODestroyPlugInInterface(plugin) }
+        var retain = false
+        var opened = false
+        var usb: USBInterface?
+        defer {
+            if !retain {
+                if opened, let usb, let api = usb.pointee?.pointee {
+                    _ = api.USBInterfaceClose(usb)
+                }
+                if let usb, let api = usb.pointee?.pointee {
+                    _ = api.Release(usb)
+                }
+                _ = IODestroyPlugInInterface(plugin)
+            }
+        }
         guard let methods = plugin.pointee?.pointee else { return }
 
         var rawInterface: UnsafeMutableRawPointer?
         let interfaceID = Self.uuid("BCEAADDC-884D-4F27-8340-36D69FAB90F6") // IOUSBInterfaceInterfaceID300
         guard methods.QueryInterface(plugin, CFUUIDGetUUIDBytes(interfaceID), &rawInterface) == 0,
               let rawInterface else { return }
-        let usb = rawInterface.assumingMemoryBound(to: UnsafeMutablePointer<IOUSBInterfaceInterface300>?.self)
-        guard let api = usb.pointee?.pointee else { return }
-        var retain = false
-        var opened = false
-        defer {
-            if !retain {
-                if opened { _ = api.USBInterfaceClose(usb) }
-                _ = api.Release(usb)
-            }
-        }
+        let acquired = rawInterface.assumingMemoryBound(to: UnsafeMutablePointer<IOUSBInterfaceInterface300>?.self)
+        usb = acquired
+        guard let api = acquired.pointee?.pointee else { return }
         var vendor: UInt16 = 0, product: UInt16 = 0
         var number: UInt8 = 0
-        guard api.GetDeviceVendor(usb, &vendor) == kIOReturnSuccess,
-              api.GetDeviceProduct(usb, &product) == kIOReturnSuccess,
-              api.GetInterfaceNumber(usb, &number) == kIOReturnSuccess,
+        guard api.GetDeviceVendor(acquired, &vendor) == kIOReturnSuccess,
+              api.GetDeviceProduct(acquired, &product) == kIOReturnSuccess,
+              api.GetInterfaceNumber(acquired, &number) == kIOReturnSuccess,
               DjiUsbMatching.matches(vendorID: vendor, productID: product, interfaceNumber: number),
-              api.USBInterfaceOpen(usb) == kIOReturnSuccess else { return }
+              api.USBInterfaceOpen(acquired) == kIOReturnSuccess else { return }
         opened = true
-        guard api.SetAlternateInterface(usb, 1) == kIOReturnSuccess,
-              let pipes = findBulkPipes(usb, api: api) else { return }
+        guard api.SetAlternateInterface(acquired, 1) == kIOReturnSuccess,
+              let pipes = findBulkPipes(acquired, api: api) else { return }
         retain = true
-        interface = usb
+        interface = acquired
+        lifecycle.activate(
+            onClose: {
+                if let api = acquired.pointee?.pointee { _ = api.USBInterfaceClose(acquired) }
+            },
+            onRelease: {
+                if let api = acquired.pointee?.pointee { _ = api.Release(acquired) }
+            },
+            onDestroyPlugin: {
+                _ = IODestroyPlugInInterface(plugin)
+            }
+        )
         self.registryID = registryID
         readPipe = pipes.input
         writePipe = pipes.output
@@ -211,15 +267,12 @@ public final class DjiUsbBulkBridge: @unchecked Sendable {
     }
 
     private func closeInterface() {
-        guard let usb = interface else { return }
+        guard interface != nil else { return }
         connectionGeneration &+= 1
-        if let api = usb.pointee?.pointee {
-            _ = api.USBInterfaceClose(usb)
-            _ = api.Release(usb)
-        }
         interface = nil
         registryID = nil
         lastWritten = nil
+        lifecycle.close()
         onDisconnected()
     }
 }
