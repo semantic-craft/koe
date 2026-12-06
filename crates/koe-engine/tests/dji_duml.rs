@@ -516,6 +516,8 @@ fn real_dji_mic_mini_2s_tx2_online_frame_and_no_name_case_volumes() {
         "TX1_MIC001_20261204_013447_orig",
         "TX01_MIC01_20261204_013447_orig",
         "TX01_MIC001_20261204_013447_other",
+        "中1_MIC001_20261204_013447_orig",
+        "TX01_中001_20261204_013447_orig",
     ] {
         assert_eq!(parse_dji_filename_timestamp(invalid), None, "{invalid}");
     }

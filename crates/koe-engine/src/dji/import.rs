@@ -95,10 +95,18 @@ fn parse_dji_tx_stem(stem: &str) -> Option<(u8, DjiLocalTimestamp)> {
         }
         _ => return None,
     };
-    if tx.len() != 4 || !tx[..2].eq_ignore_ascii_case("TX") || !digits(&tx[2..], 2) {
+    if !tx.is_ascii()
+        || tx.len() != 4
+        || !tx[..2].eq_ignore_ascii_case("TX")
+        || !digits(&tx[2..], 2)
+    {
         return None;
     }
-    if mic.len() != 6 || !mic[..3].eq_ignore_ascii_case("MIC") || !digits(&mic[3..], 3) {
+    if !mic.is_ascii()
+        || mic.len() != 6
+        || !mic[..3].eq_ignore_ascii_case("MIC")
+        || !digits(&mic[3..], 3)
+    {
         return None;
     }
     let slot: u8 = tx[2..].parse().ok()?;
