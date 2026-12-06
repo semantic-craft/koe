@@ -38,54 +38,44 @@ struct TodayView: View {
         }
     }
 
-    private func sourceStrip(_ today: TodaySlice) -> some View {
+    func sourceStrip(_ today: TodaySlice) -> some View {
         let picker = today.picker
         let djiBadge = picker?.djiBadge ?? "DJI 未连接"
         let showBean = picker?.showBeanControls ?? (today.deviceConnected || today.captureSelectedSource == "bean")
         let beanBadge = picker?.beanBadge ?? "录音豆 \(today.deviceState)"
         let guidanceText = picker?.guidanceText ?? "插入 DJI 接收器实时收音，或插入充电仓导入离线录音"
         return KoeCard {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 10) {
                     KoeBadge(picker?.sourceBadge ?? today.captureSelectedBadge, tint: AppColors.accent)
                     Text(picker?.sourceLabel ?? today.captureSelectedLabel)
                         .font(.system(size: AppFontSizes.sm, weight: .semibold))
                         .foregroundStyle(AppColors.textPrimary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                     KoeBadge(djiBadge, tint: djiBadgeTint(picker))
-                    if showBean {
-                        KoeBadge(
-                            beanBadge,
-                            tint: beanBadgeTint(today, picker: picker)
-                        )
-                    }
-                    Spacer()
-                    if picker?.djiState == "case_mounted", let volumeId = picker?.djiImportVolumeId {
-                        KoeActionButton(
-                            picker?.djiImporting == true ? "导入中…" : "导入充电仓录音",
-                            systemImage: "square.and.arrow.down",
-                            isPrimary: true
-                        ) {
-                            store.importDjiVolume(volumeID: volumeId)
-                        }
-                        .disabled(picker?.djiImporting == true)
-                    } else if picker?.canSwitchToDji == true {
-                        KoeActionButton("切换为 DJI", systemImage: "mic.badge.plus", isPrimary: true) {
-                            store.send(.selectCaptureSource(source: "dji"))
-                        }
-                    }
-                    if showBean {
-                        beanOwnershipSwitch(today, picker: picker)
-                            .fixedSize()
-                        if picker?.canSwitchToBean == true {
-                            KoeActionButton("切换为录音豆", systemImage: "wave.3.right") {
-                                store.send(.selectCaptureSource(source: "bean"))
+                    Spacer(minLength: 0)
+                    HStack(spacing: 8) {
+                        if picker?.djiState == "case_mounted", let volumeId = picker?.djiImportVolumeId {
+                            KoeActionButton(
+                                picker?.djiImporting == true ? "导入中…" : "导入充电仓录音",
+                                systemImage: "square.and.arrow.down",
+                                isPrimary: true
+                            ) {
+                                store.importDjiVolume(volumeID: volumeId)
+                            }
+                            .disabled(picker?.djiImporting == true)
+                        } else if picker?.canSwitchToDji == true {
+                            KoeActionButton("切换为 DJI", systemImage: "mic.badge.plus", isPrimary: true) {
+                                store.send(.selectCaptureSource(source: "dji"))
                             }
                         }
+                        KoeActionButton("设置音源", systemImage: "slider.horizontal.3") {
+                            store.send(.navigate(section: "capture"))
+                        }
                     }
-                    KoeActionButton("设置音源", systemImage: "slider.horizontal.3") {
-                        store.send(.navigate(section: "capture"))
-                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 if let summary = picker?.djiSummary, !summary.isEmpty {
                     Text(summary)
@@ -97,6 +87,23 @@ struct TodayView: View {
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if showBean {
+                    Divider()
+                    HStack(spacing: 10) {
+                        KoeBadge(beanBadge, tint: beanBadgeTint(today, picker: picker))
+                        Spacer(minLength: 0)
+                        HStack(spacing: 8) {
+                            beanOwnershipSwitch(today, picker: picker)
+                            if picker?.canSwitchToBean == true {
+                                KoeActionButton("切换为录音豆", systemImage: "wave.3.right") {
+                                    store.send(.selectCaptureSource(source: "bean"))
+                                }
+                            }
+                        }
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
             }
         }
     }
