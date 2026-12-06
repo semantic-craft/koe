@@ -172,6 +172,64 @@ fn complete_offline_pull(
 }
 
 #[test]
+fn known_virtual_drivers_yield_to_a_physical_usb_input() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    for name in [
+        "BLACKHOLE 16ch",
+        "Soundflower (2ch)",
+        "Loopback Audio",
+        "VB-Cable",
+        "Background Music",
+        "Existential Audio",
+        "ZoomAudioDevice",
+        "Microsoft Teams Audio",
+        "OBS Virtual Audio",
+        "Multi-Output Device",
+        "Aggregate Device",
+    ] {
+        let snap = dispatch_ok(
+            &mut runtime,
+            json!({"type": "sync_audio_inputs", "inputs": [
+                {"id": "driver", "name": name, "transport": "external", "isDefault": true},
+                {"id": "shure", "name": "Shure MV7", "transport": "usb"}
+            ]}),
+            NOW,
+        );
+        assert_eq!(snap["capture"]["selectedSource"], "input:shure", "{name}");
+    }
+}
+
+#[test]
+fn loopback_is_an_auto_last_resort_and_can_be_selected_manually() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let only = dispatch_ok(
+        &mut runtime,
+        json!({"type": "sync_audio_inputs", "inputs": [
+            {"id": "loop", "name": "BlackHole 2ch", "transport": "external", "isDefault": true}
+        ]}),
+        NOW,
+    );
+    assert_eq!(only["capture"]["selectedSource"], "input:loop");
+    assert_eq!(only["capture"]["canStart"], true);
+
+    connect_bean(&mut runtime, "c1", "soundcore Work", NOW + 1);
+    assert_eq!(
+        runtime.snapshot(NOW + 1)["capture"]["selectedSource"],
+        "bean"
+    );
+    let manual = dispatch_ok(
+        &mut runtime,
+        json!({"type": "select_capture_source", "source": "input:loop"}),
+        NOW + 2,
+    );
+    assert_eq!(manual["capture"]["selectedSource"], "input:loop");
+    assert_eq!(manual["capture"]["selectionMode"], "manual");
+    assert_eq!(manual["capture"]["canStart"], true);
+}
+
+#[test]
 fn capture_page_navigation_auto_priority_and_unplug_fallback() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();

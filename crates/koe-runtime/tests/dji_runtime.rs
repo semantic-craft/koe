@@ -734,6 +734,31 @@ fn connect_bean(rt: &mut KoeRuntime, connection_id: &str, name: &str) {
 }
 
 #[test]
+fn auto_switches_from_docked_dji_to_physical_mic_despite_loopback_default() {
+    let tmp = Temp::new();
+    let mut rt = KoeRuntime::open(&tmp.0).unwrap();
+    send(
+        &mut rt,
+        json!({"type": "sync_audio_inputs", "inputs": [
+            {"id": "2CA3:4015", "name": "Wireless Mic Rx", "transport": "usb"},
+            {"id": "loop", "name": "BlackHole 2ch", "transport": "external", "isDefault": true},
+            {"id": "builtin", "name": "MacBook Pro Microphone", "transport": "built_in"},
+            {"id": "usb", "name": "Blue Yeti", "transport": "usb"}
+        ]}),
+    );
+    send(
+        &mut rt,
+        json!({"type": "dji_usb_connected", "productId": 16405}),
+    );
+    packet(&mut rt, &RX);
+    let ready = packet(&mut rt, &tx(false));
+    assert_eq!(ready["capture"]["selectedSource"], "dji");
+    let docked = packet(&mut rt, &tx(true));
+    assert_eq!(docked["capture"]["selectedSource"], "input:builtin");
+    assert_eq!(docked["capture"]["canStart"], true);
+}
+
+#[test]
 fn dji_first_auto_priority_and_anti_record_air_guard() {
     let tmp = Temp::new();
     let mut rt = KoeRuntime::open(&tmp.0).unwrap();
