@@ -343,9 +343,15 @@
         "reason": null,
         "state": "open",
         "updated_at": "2026-12-03T10:20:38Z"
+      },
+      {
+        "number": 863,
+        "reason": null,
+        "state": "open",
+        "updated_at": "2026-12-05T01:52:10Z"
       }
     ],
-    "main": "d8058bd763fd3ade789b4e31f9ea76a641c1cff0",
+    "main": "6e6591a4562aa153bb39b2c394bd204d3da9e677",
     "open_pulls": [],
     "pulls": [
       {
@@ -1491,6 +1497,14 @@
         "merged": true,
         "number": 860,
         "state": "closed"
+      },
+      {
+        "base": "8b85cdf6f6336ec20bb8c701b99c2a5c7b6524ee",
+        "head": "b0449765055c30de2c665c2c4590d0f8d64c591f",
+        "merge_commit": "6e6591a4562aa153bb39b2c394bd204d3da9e677",
+        "merged": true,
+        "number": 864,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -1560,7 +1574,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-05T01:48:26.961610Z",
+  "observed_at": "2026-12-06T16:45:29.724345Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -2503,19 +2517,24 @@
           "evidence": [
             {
               "kind": "pull",
-              "note": "接收器联动、充电仓导入及回归修复已合并。",
+              "note": "接收器联动、充电仓导入及回归修复已合并（d8058bd）。",
               "ref": 859
             },
             {
+              "kind": "pull",
+              "note": "真机 USB 插件生命周期、NO NAME 双盘 TX 识别与 BWF +8 长度兼容修复已合并（6e6591a）。",
+              "ref": 864
+            },
+            {
               "kind": "file",
-              "note": "接收器控制接口与充电仓只读导入约定。",
+              "note": "接收器控制接口、脱敏真机向量与充电仓只读导入约定。",
               "ref": "docs/adr/0005-dji-mic-mini-2s-integration.md"
             }
           ],
           "id": "dji-mic-mini-2s-case-integration",
-          "next": "用签名版 Koe.app 完成实体接收器、发射器和充电仓验收。",
+          "next": "运行 ./scripts/install-macos.sh 更新签名版 /Applications/Koe.app 后按 #863 完成桌面 UI 验收。",
           "status": "done",
-          "summary": "PR #859 已 squash 合入 main（d8058bd），6 项 CI 通过。Koe 通过 RX IF4 Bulk 观察 TX 状态，并以有界后台任务只读导入充电仓 WAV，支持续扫、去重和拔仓取消。",
+          "summary": "PR #859（d8058bd）交付 RX IF4 Bulk 状态流与充电仓有界只读 WAV 导入；PR #864（6e6591a）结合 Helios 真机实测修复 DjiUsbBulkBridge 插件句柄生命周期（消除首包 0xe00002cd 秒断）、充电仓 NO NAME 双盘 TX01/TX02_MIC..._orig.wav 识别与标签区分、非 ASCII 词干边界守卫，以及 DJI 24-bit Broadcast WAV 含块头 +8 长度兼容。",
           "title": "DJI Mic Mini 2S 接收器联动与充电仓导入"
         }
       ],
@@ -3435,15 +3454,25 @@
         {
           "evidence": [
             {
+              "kind": "issue",
+              "note": "开放真机验收单：签名版 Koe.app 连接实体 DJI Mic Mini 2S RX、TX 与充电仓验收清单。",
+              "ref": 863
+            },
+            {
               "kind": "pull",
-              "note": "合并验收记录列明待测实体硬件。",
+              "note": "修复真机实测暴露的 4 项阻塞缺陷并补齐脱敏回归向量（6e6591a）。",
+              "ref": 864
+            },
+            {
+              "kind": "pull",
+              "note": "初始接收器联动与充电仓只读导入实现（d8058bd）。",
               "ref": 859
             }
           ],
           "id": "dji-mic-mini-2s-hardware-acceptance",
-          "next": "插 RX 核对胶囊和 Responsay 并用，拿放 TX 检查录音与 3 秒停录防抖，插充电仓并拖动窗口核对响应、去重和卡上文件保留。",
+          "next": "运行 ./scripts/install-macos.sh 安装包含 #864 的签名版 Koe.app，核对侧栏胶囊、3 秒防录空停录与充电仓导入界面。",
           "status": "unverified",
-          "summary": "自动化回归已通过。签名版 Koe.app 连接实体 RX、TX 与充电仓的行为待独立实测。",
+          "summary": "已在 Helios 隔离临时工作区完成只读真机验证（0x2CA3:0x4015 RX 稳定收包且与 Responsay IF0 共存，充电仓双盘 6 段 24-bit 48 kHz BWF 零失败导入、原卡零改动）；签名版 /Applications/Koe.app 安装及桌面 UI 交互仍待按 #863 验收。",
           "title": "DJI Mic Mini 2S 签名版真机验收"
         }
       ],
@@ -4167,7 +4196,8 @@
       777,
       829,
       834,
-      850
+      850,
+      863
     ],
     "pulls": [
       589,
@@ -4312,7 +4342,8 @@
       852,
       853,
       859,
-      860
+      860,
+      864
     ]
   },
   "visibility": "PUBLIC"
