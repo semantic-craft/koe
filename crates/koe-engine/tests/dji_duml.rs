@@ -444,3 +444,92 @@ fn generic_timestamp_is_not_evidence_of_a_dji_case() {
     );
     assert_eq!(classify_volume(&named, &[]), VolumeMatch::HeuristicMatched);
 }
+
+#[test]
+fn real_dji_mic_mini_2s_tx2_online_frame_and_no_name_case_volumes() {
+    // Redacted real-hardware 86-byte RX+TX2 status frame captured on Helios (0x2CA3:0x4015, IF4 Alt1).
+    let tx2_online: [u8; 86] = [
+        0x55, 0x56, 0x04, 0x67, 0x5a, 0x02, 0xd0, 0xb3, 0x00, 0x5b, 0x03, 0x03, 0x46, 0x00, 0x03,
+        0x00, 0x00, 0x00, 0x00, 0x20, 0x80, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x02, 0x02, 0x00, 0x00, 0x00, 0x1a, 0x90, 0x24,
+        0x00, 0x01, 0x00, 0x78, 0x00, 0x00, 0x27, 0x01, 0x25, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6d, 0xe1,
+    ];
+    let frame = decode(&tx2_online);
+    let mut session = DjiSession::default();
+    session.set_connected(true);
+    let update = session.ingest(&frame);
+    assert!(update.projection_changed());
+    assert!(session.is_audio_ready());
+    assert_eq!(session.tx_count(), 1);
+    assert!(session.tx(0).is_none());
+    let tx2 = session.tx(1).unwrap();
+    assert_eq!(tx2.battery_level(), 1);
+    assert!(!tx2.charging());
+    assert!(!tx2.internal_recording());
+    assert_eq!(tx2.recording_time_total_tenths(), 295);
+    assert_eq!(tx2.recording_time_remaining_tenths(), 293);
+
+    // Real DJI Mic Mini 2S charging-case FAT32 volumes mount as "NO NAME" with TX_MIC.../TXnn_MICnnn_..._orig.wav.
+    let tx1_vol = VolumeCandidate::new(
+        "3C35181C-7160-3858-9662-BFE39C09932A",
+        "NO NAME",
+        true,
+        vec!["TX_MIC001_20261204_013447/TX01_MIC001_20261204_013447_orig.wav".into()],
+    );
+    let tx2_vol = VolumeCandidate::new(
+        "E05A1B7C-C0E6-35B1-AAB8-5CBAA3ACA191",
+        "NO NAME",
+        true,
+        vec!["TX_MIC001_20261206_220408/TX02_MIC002_20261206_222206_edit.WAV".into()],
+    );
+    assert_eq!(
+        classify_volume(&tx1_vol, &[]),
+        VolumeMatch::HeuristicMatched
+    );
+    assert_eq!(
+        classify_volume(&tx2_vol, &[]),
+        VolumeMatch::HeuristicMatched
+    );
+
+    assert_eq!(
+        parse_dji_filename_timestamp("TX01_MIC001_20261204_013447_orig")
+            .unwrap()
+            .components(),
+        (2026, 12, 4, 1, 34, 47)
+    );
+    assert_eq!(
+        parse_dji_filename_timestamp("TX02_MIC002_20261206_222206_edit")
+            .unwrap()
+            .components(),
+        (2026, 12, 6, 22, 22, 6)
+    );
+    assert_eq!(
+        parse_dji_filename_timestamp("TX01_MIC001_20261204_013447")
+            .unwrap()
+            .components(),
+        (2026, 12, 4, 1, 34, 47)
+    );
+    for invalid in [
+        "TX01_MIC001_20260230_013447_orig",
+        "TX1_MIC001_20261204_013447_orig",
+        "TX01_MIC01_20261204_013447_orig",
+        "TX01_MIC001_20261204_013447_other",
+        "中1_MIC001_20261204_013447_orig",
+        "TX01_中001_20261204_013447_orig",
+    ] {
+        assert_eq!(parse_dji_filename_timestamp(invalid), None, "{invalid}");
+    }
+    let unrelated = VolumeCandidate::new(
+        "unrelated",
+        "NO NAME",
+        true,
+        vec![
+            "20261204_013447.wav".into(),
+            "TX01_MIC001_20260230_013447_orig.wav".into(),
+            "TX01_MIC001_20261204_013447_other.wav".into(),
+        ],
+    );
+    assert_eq!(classify_volume(&unrelated, &[]), VolumeMatch::Ignored);
+}

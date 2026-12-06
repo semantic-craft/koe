@@ -186,7 +186,7 @@ struct HardeningRegressionTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = HostSessionStore(workspacePath: root.path)
         let listener = ReentrantCoreAudioPropertyListener()
-        let monitor = CoreAudioInputMonitor(listener: listener, debounceInterval: .milliseconds(35))
+        let monitor = CoreAudioInputMonitor(listener: listener, debounceInterval: .milliseconds(250))
 
         let builtIn = MicrophoneInput(id: "built-in", name: "MacBook Pro 麦克风", transport: "built_in", isDefault: true)
         let builtInSecondary = MicrophoneInput(id: "built-in", name: "MacBook Pro 麦克风", transport: "built_in", isDefault: false)

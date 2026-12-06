@@ -14,6 +14,23 @@ struct DjiHostIntegrationTests {
         }
     }
 
+    @Test func usbInterfaceLifecycleRetainsPluginUntilCloseInStrictOrder() {
+        var events: [String] = []
+        var lifecycle = DjiUsbInterfaceLifecycle()
+        lifecycle.activate(
+            onClose: { events.append("close") },
+            onRelease: { events.append("release") },
+            onDestroyPlugin: { events.append("destroyPlugin") }
+        )
+        #expect(lifecycle.isActive)
+        #expect(events.isEmpty)
+        lifecycle.close()
+        #expect(!lifecycle.isActive)
+        #expect(events == ["close", "release", "destroyPlugin"])
+        lifecycle.close()
+        #expect(events == ["close", "release", "destroyPlugin"])
+    }
+
     @Test func scanBoundedWithoutFollowingLinks() throws {
         let root = URL(fileURLWithPath: "/tmp/koe-dji-scan-\(UUID())")
         let fm = FileManager.default

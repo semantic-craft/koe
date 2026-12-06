@@ -67,17 +67,79 @@ pub fn classify_volume(
                 && path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|stem| {
-                        stem.split_once('_')
-                            .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("DJI"))
-                            && parse_dji_filename_timestamp(stem).is_some()
-                    })
+                    .is_some_and(is_dji_recording_stem)
         })
     {
         VolumeMatch::HeuristicMatched
     } else {
         VolumeMatch::Ignored
     }
+}
+
+fn is_dji_recording_stem(stem: &str) -> bool {
+    parse_dji_tx_stem(stem).is_some()
+        || (stem
+            .split_once('_')
+            .is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("DJI"))
+            && parse_dji_filename_timestamp(stem).is_some())
+}
+
+fn parse_dji_tx_stem(stem: &str) -> Option<(u8, DjiLocalTimestamp)> {
+    let parts: Vec<_> = stem.split('_').collect();
+    let (tx, mic, date, time) = match parts.as_slice() {
+        [tx, mic, date, time] => (*tx, *mic, *date, *time),
+        [tx, mic, date, time, kind]
+            if kind.eq_ignore_ascii_case("orig") || kind.eq_ignore_ascii_case("edit") =>
+        {
+            (*tx, *mic, *date, *time)
+        }
+        _ => return None,
+    };
+    if !tx.is_ascii()
+        || tx.len() != 4
+        || !tx[..2].eq_ignore_ascii_case("TX")
+        || !digits(&tx[2..], 2)
+    {
+        return None;
+    }
+    if !mic.is_ascii()
+        || mic.len() != 6
+        || !mic[..3].eq_ignore_ascii_case("MIC")
+        || !digits(&mic[3..], 3)
+    {
+        return None;
+    }
+    let slot: u8 = tx[2..].parse().ok()?;
+    if !(1..=4).contains(&slot) {
+        return None;
+    }
+    Some((slot, compact(date, time)?))
+}
+
+/// Returns a disambiguated display label (e.g. `DJI TX1`) when a DJI transmitter
+/// volume mounts with the default FAT32 blank label (`NO NAME`) and all recognized
+/// TX recordings on the volume belong to one transmitter slot.
+pub fn infer_dji_tx_display_label(label: &str, relative_wav_paths: &[String]) -> Option<String> {
+    let trimmed = label.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("NO NAME") {
+        return None;
+    }
+    let mut slot = None;
+    for path in relative_wav_paths {
+        let Some(stem) = Path::new(path).file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some((tx, _)) = parse_dji_tx_stem(stem) {
+            if let Some(prev) = slot {
+                if prev != tx {
+                    return None;
+                }
+            } else {
+                slot = Some(tx);
+            }
+        }
+    }
+    slot.map(|tx| format!("DJI TX{tx}"))
 }
 
 /// Validated, timezone-free recording timestamp from a DJI filename.
@@ -156,6 +218,9 @@ fn separated(date: &str, time: &str) -> Option<DjiLocalTimestamp> {
 /// Parses recognized DJI filename stems, preferring explicit recording timestamps.
 /// Unrecognized names or invalid dates return none for the host's file-time fallback.
 pub fn parse_dji_filename_timestamp(stem: &str) -> Option<DjiLocalTimestamp> {
+    if let Some((_, ts)) = parse_dji_tx_stem(stem) {
+        return Some(ts);
+    }
     let parts: Vec<_> = stem.split('_').collect();
     match parts.as_slice() {
         [prefix, channel, date, time]
