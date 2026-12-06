@@ -533,3 +533,134 @@ fn real_dji_mic_mini_2s_tx2_online_frame_and_no_name_case_volumes() {
     );
     assert_eq!(classify_volume(&unrelated, &[]), VolumeMatch::Ignored);
 }
+
+#[test]
+fn wave2_smart_routing_overlap_dedup_and_backup_lane_validation() {
+    use koe_engine::product::{
+        AllDaySegment, CaptureLaneRecord, ProductError, ProductWorkspace, RecordMode, RecordOrigin,
+    };
+
+    // 1. Smart duration routing threshold (< 3 min -> QuickNote, >= 3 min -> AllDay).
+    assert_eq!(route_dji_import_mode(0), RecordMode::QuickNote);
+    assert_eq!(
+        route_dji_import_mode(DJI_IMPORT_ALL_DAY_THRESHOLD_MS - 1),
+        RecordMode::QuickNote
+    );
+    assert_eq!(
+        route_dji_import_mode(DJI_IMPORT_ALL_DAY_THRESHOLD_MS),
+        RecordMode::AllDay
+    );
+    assert_eq!(parse_dji_tx_slot("TX02_MIC001_20261206_222206_orig"), Some(2));
+    assert_eq!(parse_dji_tx_slot("DJI_01_20261206_222206"), None);
+
+    // 2. Overlap dedup: prefers DJI live recording, handles clock skew without false tail,
+    //    and accurately measures walk-away tail extension.
+    let candidates = vec![
+        LiveRecordingWindow {
+            record_id: "mic-builtin".into(),
+            start_epoch_sec: 1_000,
+            duration_ms: 10_000,
+            is_dji_live: false,
+        },
+        LiveRecordingWindow {
+            record_id: "mic-dji".into(),
+            start_epoch_sec: 1_000,
+            duration_ms: 10_000,
+            is_dji_live: true,
+        },
+    ];
+    let matched = match_overlapping_live_recording(1_002, 10_000, &candidates).unwrap();
+    assert_eq!(matched.record_id, "mic-dji");
+    assert_eq!(matched.overlap_ms, 8_000);
+    assert_eq!(matched.tail_extension_ms, 2_000);
+
+    let walkaway = match_overlapping_live_recording(1_000, 35_000, &candidates).unwrap();
+    assert_eq!(walkaway.record_id, "mic-dji");
+    assert_eq!(walkaway.overlap_ms, 10_000);
+    assert_eq!(walkaway.tail_extension_ms, 25_000);
+
+    // Non-overlapping window returns None.
+    assert_eq!(
+        match_overlapping_live_recording(2_000, 10_000, &candidates),
+        None
+    );
+
+    // 3. CaptureLaneRecord whitelist allows valid import-<64-hex> dji_backup and rejects invalid IDs.
+    let mut w = ProductWorkspace::new();
+    w.insert_record(
+        "mic-1".into(),
+        "DJI TX1 闪记".into(),
+        RecordOrigin::Microphone,
+        0,
+        1_000,
+        10_000,
+    )
+    .unwrap();
+    let valid_sha = "a".repeat(64);
+    w.set_capture_lanes(
+        "mic-1",
+        vec![
+            CaptureLaneRecord {
+                lane: "microphone".into(),
+                asset_id: Some("mic-1".into()),
+                sample_rate: Some(16_000),
+                duration_ms: 10_000,
+                interruption: None,
+                timeline: Vec::new(),
+            },
+            CaptureLaneRecord {
+                lane: "dji_backup".into(),
+                asset_id: Some(format!("import-{valid_sha}")),
+                sample_rate: Some(48_000),
+                duration_ms: 25_000,
+                interruption: Some("已补全离桌断连尾段（+15 秒）".into()),
+                timeline: Vec::new(),
+            },
+        ],
+    )
+    .unwrap();
+    assert!(w
+        .referenced_audio_filenames()
+        .contains(&format!("import-{valid_sha}.wav")));
+
+    assert_eq!(
+        w.set_capture_lanes(
+            "mic-1",
+            vec![CaptureLaneRecord {
+                lane: "dji_backup".into(),
+                asset_id: Some("../escape".into()),
+                sample_rate: Some(48_000),
+                duration_ms: 10_000,
+                interruption: None,
+                timeline: Vec::new(),
+            }],
+        ),
+        Err(ProductError::InvalidPersistedState)
+    );
+
+    // 4. promote_record_to_meeting detaches AllDay group cleanly so restore invariants hold.
+    w.insert_record(
+        "imp-long".into(),
+        "TX01_MIC001_20260101_080000_orig".into(),
+        RecordOrigin::ImportedAudio,
+        0,
+        1_000,
+        300_000,
+    )
+    .unwrap();
+    w.group_all_day(
+        "imp-long",
+        AllDaySegment {
+            run_id: "dji-day-20260101".into(),
+            ordinal: 1,
+        },
+    )
+    .unwrap();
+    w.promote_record_to_meeting("imp-long").unwrap();
+    let restored = ProductWorkspace::restore(w.export_state()).unwrap();
+    assert_eq!(
+        restored.record("imp-long").unwrap().mode,
+        RecordMode::Meeting
+    );
+    assert!(restored.record("imp-long").unwrap().all_day.is_none());
+}

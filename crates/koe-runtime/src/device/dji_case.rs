@@ -1,14 +1,18 @@
 //! Read-only charging-case discovery and workspace import custody.
 mod case_import;
 
-use self::case_import::{recording_timestamp, ImportCache, ImportWorker, MountedCase};
+use self::case_import::{
+    clean_verified_volume_files, recording_timestamp, ImportCache, ImportWorker, MountedCase,
+};
 use crate::{KoeRuntime, SpeechEngine};
 use koe_client_base::atomic_fs::{reject_symlink_path, write_atomic_private};
-use koe_client_services::recording_assets::ImportedRecording;
+use koe_client_services::recording_assets::{self, ImportedRecording};
 use koe_engine::dji::import;
+use koe_engine::product::{AllDaySegment, CaptureLaneRecord, RecordMode, RecordOrigin};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     path::{Path, PathBuf},
     sync::{mpsc::TryRecvError, Arc},
 };
@@ -74,27 +78,43 @@ struct VolumeSnapshot {
     pending_count: usize,
     last_failed_count: usize,
     importing: bool,
+    last_cleaned_count: usize,
+    clean_confirm_token: Option<String>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DjiCaseSnapshot {
     auto_import_enabled: bool,
+    tx_quick_note_sync_enabled: bool,
     volumes: Vec<VolumeSnapshot>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Preferences {
     auto_import_enabled: bool,
+    #[serde(default = "default_true")]
+    tx_quick_note_sync_enabled: bool,
     remembered: BTreeSet<String>,
     local_imports: BTreeSet<String>,
+    #[serde(default)]
+    dji_live_records: BTreeSet<String>,
+    #[serde(default)]
+    verified_local_sha256: BTreeMap<String, String>,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             auto_import_enabled: true,
+            tx_quick_note_sync_enabled: true,
             remembered: BTreeSet::new(),
             local_imports: BTreeSet::new(),
+            dji_live_records: BTreeSet::new(),
+            verified_local_sha256: BTreeMap::new(),
         }
     }
 }
@@ -117,6 +137,8 @@ struct Volume {
     counts: ImportCounts,
     queued: Option<ImportRequest>,
     running: bool,
+    last_cleaned_count: usize,
+    clean_token_nonce: u64,
 }
 
 struct ActiveImport {
@@ -151,7 +173,22 @@ pub(crate) struct DjiCase {
     active_import: Option<ActiveImport>,
     import_cache: ImportCache,
     cleanup_deferred: bool,
+    next_clean_token_nonce: u64,
 }
+fn volume_clean_confirm_token(volume: &Volume) -> Option<String> {
+    if volume.running
+        || volume.queued.is_some()
+        || volume.descriptor.relative_wav_paths.is_empty()
+        || volume.clean_token_nonce == 0
+    {
+        return None;
+    }
+    Some(format!(
+        "clean:{}:{}",
+        volume.descriptor.volume_id, volume.clean_token_nonce
+    ))
+}
+
 impl DjiCase {
     pub(crate) fn open(root: &Path) -> Result<Self, String> {
         let path = root.join("dji-preferences.json");
@@ -176,6 +213,7 @@ impl DjiCase {
     pub(crate) fn snapshot(&self) -> DjiCaseSnapshot {
         DjiCaseSnapshot {
             auto_import_enabled: self.preferences.auto_import_enabled,
+            tx_quick_note_sync_enabled: self.preferences.tx_quick_note_sync_enabled,
             volumes: self
                 .volumes
                 .values()
@@ -197,6 +235,8 @@ impl DjiCase {
                             .saturating_sub(v.counts.imported + v.counts.skipped),
                         last_failed_count: v.counts.failed,
                         importing: v.running || v.queued.is_some(),
+                        last_cleaned_count: v.last_cleaned_count,
+                        clean_confirm_token: volume_clean_confirm_token(v),
                     }
                 })
                 .collect(),
@@ -252,11 +292,15 @@ impl DjiCase {
                     {
                         auto.push(id.clone());
                     }
+                    self.next_clean_token_nonce = self.next_clean_token_nonce.saturating_add(1);
+                    let clean_token_nonce = self.next_clean_token_nonce;
                     Volume {
                         descriptor: Arc::new(d),
                         counts: ImportCounts::default(),
                         queued: None,
                         running: false,
+                        last_cleaned_count: 0,
+                        clean_token_nonce,
                     }
                 }
             };
@@ -372,6 +416,88 @@ impl DjiCase {
 
     pub(crate) fn is_local_import(&self, id: &str) -> bool {
         self.preferences.local_imports.contains(id)
+    }
+    pub(crate) fn remember_dji_live_record(&mut self, root: &Path, id: &str) -> Result<(), String> {
+        let mut next = self.preferences.clone();
+        if next.dji_live_records.insert(id.to_owned()) {
+            self.save_preferences(root, next)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn tx_quick_note_sync_enabled(&self) -> bool {
+        self.preferences.tx_quick_note_sync_enabled
+    }
+    pub(crate) fn set_tx_quick_note_sync(
+        &mut self,
+        root: &Path,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let mut next = self.preferences.clone();
+        next.tx_quick_note_sync_enabled = enabled;
+        self.save_preferences(root, next)
+    }
+    fn clean_verified_volume(
+        &mut self,
+        root: &Path,
+        volume_id: &str,
+        expected_count: Option<usize>,
+        confirm_token: &str,
+        has_live_record: impl Fn(&str) -> bool,
+    ) -> Result<(usize, usize), String> {
+        if self.importing() {
+            return Err("正在导入 DJI 充电仓录音，请等待导入完成后再清理".into());
+        }
+        if expected_count == Some(0) {
+            return Err("没有可清理的已验证入库录音".into());
+        }
+        let descriptor = {
+            let volume = self.volumes.get(volume_id).ok_or("DJI 充电仓未挂载")?;
+            let expected_token = volume_clean_confirm_token(volume)
+                .ok_or("当前卷暂不可执行安全清理，请重新扫描后再试")?;
+            if confirm_token.trim().is_empty() || confirm_token != expected_token {
+                return Err("清理确认令牌无效或已过期，请重新确认".into());
+            }
+            Arc::clone(&volume.descriptor)
+        };
+        let (deleted_relatives, preserved_count) = clean_verified_volume_files(
+            root,
+            &descriptor,
+            expected_count,
+            &mut self.import_cache,
+            |expected_id, source_digest| {
+                if !has_live_record(expected_id) {
+                    return None;
+                }
+                Some(
+                    self.preferences
+                        .verified_local_sha256
+                        .get(expected_id)
+                        .cloned()
+                        .unwrap_or_else(|| source_digest.to_owned()),
+                )
+            },
+        )?;
+        let deleted_count = deleted_relatives.len();
+        self.next_clean_token_nonce = self.next_clean_token_nonce.saturating_add(1);
+        let next_nonce = self.next_clean_token_nonce;
+        if let Some(volume) = self.volumes.get_mut(volume_id) {
+            let mut next_desc = (*volume.descriptor).clone();
+            next_desc
+                .relative_wav_paths
+                .retain(|rel| !deleted_relatives.contains(rel));
+            volume.descriptor = Arc::new(next_desc);
+            let from_imported = volume.counts.imported.min(deleted_count);
+            let from_skipped = deleted_count.saturating_sub(from_imported);
+            volume.counts.imported -= from_imported;
+            volume.counts.skipped = volume
+                .counts
+                .skipped
+                .saturating_sub(from_skipped)
+                .min(volume.descriptor.relative_wav_paths.len().saturating_sub(volume.counts.imported));
+            volume.last_cleaned_count = deleted_count;
+            volume.clean_token_nonce = next_nonce;
+        }
+        Ok((deleted_count, preserved_count))
     }
     fn remember_local_import(&mut self, root: &Path, id: &str) -> Result<(), String> {
         let mut next = self.preferences.clone();
@@ -578,9 +704,129 @@ impl KoeRuntime {
         engine: &SpeechEngine,
     ) -> Result<bool, String> {
         let id = &record.id;
-        if self.workspace().record(id).is_some() {
+        if let Some(persisted_hash) = &record.persisted_sha256 {
+            if case.preferences.verified_local_sha256.get(id) != Some(persisted_hash) {
+                let mut next = case.preferences.clone();
+                next.verified_local_sha256
+                    .insert(id.clone(), persisted_hash.clone());
+                case.save_preferences(&self.root, next)?;
+            }
+        }
+        if self.workspace().record(id).is_some()
+            || self.workspace().records().values().any(|existing| {
+                existing.is_live()
+                    && existing.capture_lanes.iter().any(|lane| {
+                        lane.lane == "dji_backup" && lane.asset_id.as_deref() == Some(id.as_str())
+                    })
+            })
+        {
             return Ok(false);
         }
+
+        // Check if this charging-case WAV overlaps an existing completed live desktop recording
+        // (e.g., started via TX physical button at desk while TX recorded onboard).
+        // Never attach to an in-flight active capture whose final `save_microphone` will overwrite lanes.
+        let active_mic = self.active_capture.microphone();
+        let live_candidates: Vec<import::LiveRecordingWindow> = self
+            .workspace()
+            .records()
+            .values()
+            .filter(|existing| {
+                existing.is_live()
+                    && existing.origin == RecordOrigin::Microphone
+                    && !active_mic.is_some_and(|m| m.owns_id(&existing.aggregate.recording_id))
+                    && !existing
+                        .capture_lanes
+                        .iter()
+                        .any(|lane| lane.lane == "dji_backup")
+            })
+            .map(|existing| {
+                let lane_elapsed_ms = existing
+                    .capture_lanes
+                    .iter()
+                    .filter_map(|lane| {
+                        let rate = lane.sample_rate.filter(|&r| r > 0)?;
+                        let end_ns = lane.timeline.last()?.end_ns(rate)?;
+                        Some(end_ns.div_ceil(1_000_000))
+                    })
+                    .max()
+                    .unwrap_or(0);
+                import::LiveRecordingWindow {
+                    record_id: existing.aggregate.recording_id.clone(),
+                    start_epoch_sec: existing.aggregate.created_at_epoch_sec,
+                    duration_ms: existing.aggregate.duration_ms.max(lane_elapsed_ms),
+                    is_dji_live: case
+                        .preferences
+                        .dji_live_records
+                        .contains(&existing.aggregate.recording_id),
+                }
+            })
+            .collect();
+
+        if let Some(overlap) =
+            import::match_overlapping_live_recording(created, record.duration_ms, &live_candidates)
+        {
+            let target_id = overlap.record_id;
+            let existing = self
+                .workspace()
+                .record(&target_id)
+                .ok_or("目标录音不存在")?
+                .clone();
+            let mut lanes = existing.capture_lanes.clone();
+            if lanes.is_empty() {
+                if let Ok(primary_path) = recording_assets::audio_path(&self.root, &target_id) {
+                    if primary_path.is_file() {
+                        let primary_rate = read_wav_sample_rate(&primary_path).unwrap_or(16_000);
+                        lanes.push(CaptureLaneRecord {
+                            lane: "microphone".into(),
+                            asset_id: Some(target_id.clone()),
+                            sample_rate: Some(primary_rate),
+                            duration_ms: existing.aggregate.duration_ms,
+                            interruption: None,
+                            timeline: Vec::new(),
+                        });
+                    }
+                }
+            }
+            let tail_recovered =
+                overlap.tail_extension_ms >= import::DJI_TAIL_EXTENSION_THRESHOLD_MS;
+            let interruption = tail_recovered.then(|| {
+                format!(
+                    "已补全离桌断连尾段（+{} 秒）",
+                    overlap.tail_extension_ms.div_ceil(1_000)
+                )
+            });
+            lanes.push(CaptureLaneRecord {
+                lane: "dji_backup".into(),
+                asset_id: Some(id.clone()),
+                sample_rate: Some(record.sample_rate.unwrap_or(48_000)),
+                duration_ms: record.duration_ms,
+                interruption,
+                timeline: Vec::new(),
+            });
+            let full_duration = existing
+                .aggregate
+                .duration_ms
+                .max(record.duration_ms)
+                .max(existing.aggregate.duration_ms.saturating_add(overlap.tail_extension_ms));
+            self.commit(|w| {
+                if full_duration > existing.aggregate.duration_ms {
+                    w.finish_capture(&target_id, full_duration, &[])?;
+                }
+                w.set_capture_lanes(&target_id, lanes)?;
+                Ok(())
+            })?;
+            self.notice = Some(if tail_recovered {
+                format!(
+                    "已将重叠的 DJI 内录挂载为备份音轨，并补全 {} 秒离桌尾段",
+                    overlap.tail_extension_ms.div_ceil(1_000)
+                )
+            } else {
+                "已将重叠的 DJI 内录挂载为现有记录的高解析备份音轨".into()
+            });
+            return Ok(true);
+        }
+
         let local = matches!(
             engine,
             SpeechEngine::AppleSpeech | SpeechEngine::Downloaded(_)
@@ -588,15 +834,41 @@ impl KoeRuntime {
         if local {
             case.remember_local_import(&self.root, id)?;
         }
+        let target_mode = import::route_dji_import_mode(record.duration_ms);
+        let all_day_run_id = (target_mode == RecordMode::AllDay).then(|| {
+            let date_tag = self
+                .local_date(created)
+                .map(|d| d.format("%Y%m%d").to_string())
+                .unwrap_or_else(|| "unknown".into());
+            format!("dji-day-{date_tag}")
+        });
         self.commit(|w| {
             w.insert_record(
                 id.clone(),
                 record.title.clone(),
-                koe_engine::product::RecordOrigin::ImportedAudio,
+                RecordOrigin::ImportedAudio,
                 0,
                 created,
                 record.duration_ms,
             )?;
+            if let Some(run_id) = &all_day_run_id {
+                let next_ordinal = w
+                    .records()
+                    .values()
+                    .filter_map(|r| r.all_day.as_ref())
+                    .filter(|seg| seg.run_id == *run_id)
+                    .map(|seg| seg.ordinal)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                w.group_all_day(
+                    id,
+                    AllDaySegment {
+                        run_id: run_id.clone(),
+                        ordinal: next_ordinal,
+                    },
+                )?;
+            }
             if local {
                 w.bind_speech_engine(id, engine.clone())?;
             }
@@ -607,4 +879,57 @@ impl KoeRuntime {
         }
         Ok(true)
     }
+
+    /// Manually deletes ONLY verified-imported WAV files on a mounted DJI volume after
+    /// explicit two-step user confirmation. Every file must pass all 3 safety checks
+    /// immediately prior to unlinking:
+    /// (a) mounted volume continuity + anti-symlink `safe_wav` validation,
+    /// (b) fresh streaming SHA-256 of the source file on the TX volume,
+    /// (c) live Koe record (standalone or `dji_backup` lane) exists for `import-<sha256>`
+    ///     AND local `audio/import-<sha256>.wav` exists and passes `pcm_wave_duration`.
+    pub(crate) fn clean_verified_dji_volume(
+        &mut self,
+        volume_id: &str,
+        expected_count: Option<usize>,
+        confirm_token: &str,
+    ) -> Result<(), String> {
+        if self.env.is_replay_mode() {
+            return Ok(());
+        }
+        let workspace = self.store.workspace();
+        let (deleted_count, preserved_count) = self.dji_case.clean_verified_volume(
+            &self.root,
+            volume_id,
+            expected_count,
+            confirm_token,
+            |expected_id| {
+                workspace.record(expected_id).is_some_and(|r| r.is_live())
+                    || workspace.records().values().any(|r| {
+                        r.is_live()
+                            && r.capture_lanes.iter().any(|lane| {
+                                lane.lane == "dji_backup"
+                                    && lane.asset_id.as_deref() == Some(expected_id)
+                            })
+                    })
+            },
+        )?;
+        self.notice = Some(if deleted_count > 0 && preserved_count == 0 {
+            format!("已安全清理 {deleted_count} 个已核验入库的 DJI 录音文件")
+        } else if deleted_count > 0 {
+            format!(
+                "已安全清理 {deleted_count} 个已入库文件，保留 {preserved_count} 个未导入或未通过核验的文件"
+            )
+        } else {
+            "没有符合三重核验条件的已入库文件，卡内原文件已全部保留".into()
+        });
+        Ok(())
+    }
+}
+
+fn read_wav_sample_rate(path: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut header = [0u8; 28];
+    fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+    let rate = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
+    (8_000..=96_000).contains(&rate).then_some(rate)
 }

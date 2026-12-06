@@ -55,6 +55,7 @@ pub(crate) struct DjiRuntime {
     next_seq: u64,
     pending: VecDeque<Outbound>,
     status_hint: Option<String>,
+    tx_quicknote_trigger: Option<(usize, String)>,
 }
 impl DjiRuntime {
     pub(crate) fn on_usb_connected(&mut self, product_id: u16) {
@@ -69,6 +70,27 @@ impl DjiRuntime {
         self.clock_queued = false;
         self.pending.clear();
         self.status_hint = None;
+        self.tx_quicknote_trigger = None;
+    }
+    pub(crate) fn tx_quicknote_trigger(&self) -> Option<(usize, &str)> {
+        self.tx_quicknote_trigger
+            .as_ref()
+            .map(|(slot, id)| (*slot, id.as_str()))
+    }
+    pub(crate) fn set_tx_quicknote_trigger(&mut self, slot: usize, record_id: String) {
+        self.tx_quicknote_trigger = Some((slot, record_id));
+    }
+    pub(crate) fn clear_tx_quicknote_trigger(&mut self) {
+        self.tx_quicknote_trigger = None;
+    }
+    pub(crate) fn clear_tx_quicknote_trigger_if_matches(&mut self, record_id: &str) {
+        if self
+            .tx_quicknote_trigger
+            .as_ref()
+            .is_some_and(|(_, id)| id == record_id)
+        {
+            self.tx_quicknote_trigger = None;
+        }
     }
     pub(crate) fn is_connected(&self) -> bool {
         self.session.connected()
@@ -118,13 +140,13 @@ impl DjiRuntime {
         }
     }
 
-    /// Returns only sanitized complete frames for the boundary recorder.
+    /// Returns sanitized complete frames for the boundary recorder and any DUML events.
     pub(crate) fn ingest_usb_packet(
         &mut self,
         hex: &str,
         now: u64,
         offset: Option<i32>,
-    ) -> Result<(bool, String), String> {
+    ) -> Result<(bool, String, Vec<DjiEvent>), String> {
         if hex.len() > 2048
             || !hex.len().is_multiple_of(2)
             || !hex.bytes().all(|b| b.is_ascii_hexdigit())
@@ -132,7 +154,7 @@ impl DjiRuntime {
             return Err("DJI USB 数据格式无效".into());
         }
         if !self.is_connected() {
-            return Ok((false, String::new()));
+            return Ok((false, String::new(), Vec::new()));
         }
         let bytes = (0..hex.len())
             .step_by(2)
@@ -141,6 +163,7 @@ impl DjiRuntime {
             .map_err(|_| "DJI USB 数据格式无效")?;
         let before = self.telemetry(false);
         let mut safe = String::new();
+        let mut events = Vec::new();
         for frame in self.framer.push(&bytes) {
             if let Some(redacted) = duml::redact_frame(frame.raw()) {
                 if let Some(bytes) = redacted.bytes() {
@@ -160,6 +183,7 @@ impl DjiRuntime {
                         }
                     ));
                 }
+                events.push(event.clone());
             }
             if !self.clock_queued && frame.src() == 0x5a {
                 if let Some(time) = clock_time(now, offset) {
@@ -168,7 +192,7 @@ impl DjiRuntime {
             }
         }
         let changed = self.telemetry(false) != before;
-        Ok((self.release_outbound(0) || changed, safe))
+        Ok((self.release_outbound(0) || changed, safe, events))
     }
     fn release_outbound(&mut self, elapsed: u64) -> bool {
         if self.pending.len() >= 16 {
@@ -273,16 +297,21 @@ impl KoeRuntime {
         } else {
             now
         };
-        let (changed, safe) = match self
+        let (mut changed, safe, events) = match self
             .dji
             .ingest_usb_packet(hex, now, self.env.tz_offset_secs())
         {
             Ok(result) => result,
             Err(error) => {
                 self.set_error(error);
-                (false, String::new())
+                (false, String::new(), Vec::new())
             }
         };
+        for event in events {
+            if let DjiEvent::TxInternalRecordingChanged { slot, active } = event {
+                changed |= self.handle_dji_tx_internal_recording_changed(slot, active, now);
+            }
+        }
         self.finish_runtime_step(entry, changed);
         if !safe.is_empty() {
             self.flight_recorder.record(
@@ -294,6 +323,75 @@ impl KoeRuntime {
             );
         }
         self.snapshot_json(now)
+    }
+
+    fn handle_dji_tx_internal_recording_changed(
+        &mut self,
+        slot: usize,
+        active: bool,
+        now: u64,
+    ) -> bool {
+        use crate::capture::{ActiveCaptureSession, SingleShotMode};
+        use crate::command::CaptureAction;
+
+        if self.active_capture.is_idle() {
+            self.dji.clear_tx_quicknote_trigger();
+        }
+        if active {
+            if !self.dji_case.tx_quick_note_sync_enabled()
+                || self.is_quitting()
+                || self.store.requires_reopen()
+                || !self.dji_ready()
+                || !self.active_capture.is_idle()
+                || self.is_bean_meeting_recording()
+            {
+                return false;
+            }
+            let Some(dji_input_id) = self.dji_audio_input().map(|input| input.id.clone()) else {
+                return false;
+            };
+            let include_system =
+                self.platform.supports_system_audio && self.capture_studio.include_system_audio;
+            match self.build_microphone_session(dji_input_id, include_system, None, now) {
+                Ok(mut session) => {
+                    session.set_dji_tx_slot(slot);
+                    let record_id = session.current_record_id().to_owned();
+                    self.active_capture = ActiveCaptureSession::SingleShotMic {
+                        session: Box::new(session),
+                        mode: Some(SingleShotMode::QuickNote),
+                    };
+                    self.dji.set_tx_quicknote_trigger(slot, record_id);
+                    let hint = format!("DJI TX{} 内录键已启动桌面随心闪记", slot + 1);
+                    self.notice = Some(hint.clone());
+                    self.dji.note_hint(&hint);
+                    true
+                }
+                Err(_) => false,
+            }
+        } else {
+            let matches_trigger = self.dji.tx_quicknote_trigger().is_some_and(
+                |(triggered_slot, triggered_id)| {
+                    triggered_slot == slot
+                        && self.active_capture.single_shot_mic_mode()
+                            == Some(SingleShotMode::QuickNote)
+                        && self.active_capture.microphone().is_some_and(|m| {
+                            m.current_record_id() == triggered_id && m.uses_dji_input()
+                        })
+                },
+            );
+            if !matches_trigger {
+                return false;
+            }
+            self.dji.clear_tx_quicknote_trigger();
+            if self.capture_action(CaptureAction::End, None).is_ok() {
+                let hint = format!("DJI TX{} 停止内录，已结束桌面随心闪记", slot + 1);
+                self.notice = Some(hint.clone());
+                self.dji.note_hint(&hint);
+                true
+            } else {
+                false
+            }
+        }
     }
     pub(crate) fn poll_dji(&mut self, elapsed: u64) -> bool {
         use crate::capture::microphone::Phase;

@@ -192,7 +192,8 @@ fn snapshot_digest(mut state: Value) -> String {
     assert_eq!(dji, json!({
         "connected":false,"productId":null,"deviceName":null,"firmwareVersion":null,
         "rxBatteryLevel":null,"rxCharging":false,"audioReady":false,"statusHint":null,
-        "autoImportEnabled":true,"transmitters":transmitters,"volumes":[],"pendingOutbound":[]
+        "autoImportEnabled":true,"txQuickNoteSyncEnabled":true,
+        "transmitters":transmitters,"volumes":[],"pendingOutbound":[]
     }));
     koe_engine::sha256_hex(state.to_string().as_bytes())
 }

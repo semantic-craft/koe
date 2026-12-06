@@ -157,6 +157,20 @@ impl KoeRuntime {
         Ok(())
     }
 
+    pub(crate) fn promote_record_to_meeting(&mut self, record_id: &str) -> Result<(), String> {
+        if self
+            .active_capture
+            .microphone()
+            .is_some_and(|m| m.owns_id(record_id))
+        {
+            return Err("正在录制中的记录暂不可切换模式".into());
+        }
+        self.commit(|w| w.promote_record_to_meeting(record_id))?;
+        self.selection.selected_live_minutes_record = Some(record_id.to_owned());
+        self.notice = Some("已转为实时纪要".into());
+        Ok(())
+    }
+
     pub(crate) fn batch_set_record_project(
         &mut self,
         record_ids: &[String],

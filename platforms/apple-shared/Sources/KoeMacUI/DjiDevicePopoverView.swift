@@ -102,10 +102,58 @@ public struct DjiDevicePopoverView: View {
     }
 }
 
+private struct CleanConfirmTarget: Identifiable {
+    let volume: DjiVolumeSnapshot
+    var id: String { volume.volumeId }
+}
+
+private struct DjiSafeCleanConfirmSheet: View {
+    let volume: DjiVolumeSnapshot
+    let onCancel: () -> Void
+    let onConfirm: (String) -> Void
+    @State private var step = 1
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(step == 1 ? "准备清理已入库的 DJI 录音？（第 1/2 步）" : "最后确认：永久移除卡内已入库文件？（第 2/2 步）")
+                .font(.system(size: AppFontSizes.md, weight: .semibold))
+            Text(
+                step == 1
+                    ? "Koe 将对「\(volume.label)」上的每个 WAV 重新计算 SHA-256，仅清理本机音频完整且记录存活的已入库文件；未导入或校验不匹配的文件将完整保留。"
+                    : "此操作会从「\(volume.label)」永久删除已通过三重核验的文件（本机 Koe 音频库中的副本不受影响），删除后无法在发射器端恢复。"
+            )
+            .font(.system(size: AppFontSizes.sm))
+            .foregroundStyle(AppColors.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("取消", action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                if step == 1 {
+                    Button("继续核验并确认") { step = 2 }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button("确认永久清理", role: .destructive) {
+                        if let token = volume.cleanConfirmToken {
+                            onConfirm(token)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(AppColors.danger)
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+    }
+}
+
 struct DjiDeviceDetails: View {
     let store: HostSessionStore
     let dji: DjiSnapshot
     var showHeader: Bool = true
+
+    @State private var cleanTarget: CleanConfirmTarget?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -131,6 +179,17 @@ struct DjiDeviceDetails: View {
                     store.send(.navigate(section: "capture"))
                 }
             }
+            if dji.connected {
+                Toggle("按 TX 内录键联动桌面随心闪记", isOn: Binding(
+                    get: { dji.txQuickNoteSyncEnabled },
+                    set: { store.setDjiTxQuickNoteSync($0) }
+                ))
+                .font(.system(size: AppFontSizes.sm))
+                Text("桌面空闲且接收器就绪时，短按 TX 内录键启停随心闪记；不打断进行中的会议或全天听记。")
+                    .font(.system(size: AppFontSizes.xs))
+                    .foregroundStyle(AppColors.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             ForEach(dji.transmitters.filter(\.connected), id: \.slot) { tx in
                 transmitter(tx)
             }
@@ -153,12 +212,23 @@ struct DjiDeviceDetails: View {
                 ))
                 .font(.system(size: AppFontSizes.sm))
                 .disabled(rememberable.isEmpty)
-                Text("只读取，不删除卡内原文件")
+                Text("默认只读，不自动删卡；仅经二次确认并逐文件三重核验后才清理已入库 WAV。")
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .sheet(item: $cleanTarget) { target in
+            DjiSafeCleanConfirmSheet(
+                volume: target.volume,
+                onCancel: { cleanTarget = nil },
+                onConfirm: { token in
+                    cleanTarget = nil
+                    store.cleanVerifiedDjiVolume(volumeID: target.volume.volumeId, confirmToken: token)
+                }
+            )
+        }
     }
 
     private func transmitter(_ tx: DjiTransmitterSnapshot) -> some View {
@@ -202,6 +272,10 @@ struct DjiDeviceDetails: View {
             }
             Text("已导入 \(volume.lastImportedCount) 段，跳过 \(volume.lastSkippedCount) 段")
                 .foregroundStyle(AppColors.textSecondary)
+            if volume.lastCleanedCount > 0 {
+                Text("上次已安全清理 \(volume.lastCleanedCount) 段已入库文件")
+                    .foregroundStyle(AppColors.success)
+            }
             if !volume.canRemember {
                 Text("此充电仓仅支持手动导入")
                     .foregroundStyle(AppColors.textMuted)
@@ -210,10 +284,16 @@ struct DjiDeviceDetails: View {
                 Text("\(volume.lastFailedCount) 段未能导入，请重试")
                     .foregroundStyle(AppColors.danger)
             }
-            KoeActionButton(volume.importing ? "正在导入…" : "导入新录音", systemImage: "square.and.arrow.down", isPrimary: true) {
-                store.importDjiVolume(volumeID: volume.volumeId)
+            HStack(spacing: 8) {
+                KoeActionButton(volume.importing ? "正在导入…" : "导入新录音", systemImage: "square.and.arrow.down", isPrimary: true) {
+                    store.importDjiVolume(volumeID: volume.volumeId)
+                }
+                .disabled(volume.importing || volume.wavCount == 0)
+                KoeActionButton("清理已入库文件…", systemImage: "trash") {
+                    cleanTarget = CleanConfirmTarget(volume: volume)
+                }
+                .disabled(volume.importing || volume.cleanConfirmToken == nil)
             }
-            .disabled(volume.importing || volume.wavCount == 0)
         }
         .font(.system(size: AppFontSizes.xs))
         .frame(maxWidth: .infinity, alignment: .leading)

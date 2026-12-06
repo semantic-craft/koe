@@ -284,3 +284,72 @@ fn safe_wav(root: &Path, relative: &str) -> Result<PathBuf, String> {
     }
     Ok(path)
 }
+
+pub(super) fn clean_verified_volume_files(
+    root: &Path,
+    descriptor: &DjiVolumeDescriptor,
+    expected_count: Option<usize>,
+    cache: &mut ImportCache,
+    expected_local_sha256: impl Fn(&str, &str) -> Option<String>,
+) -> Result<(std::collections::BTreeSet<String>, usize), String> {
+    let mount = MountedCase::open(&descriptor.mount_path)
+        .map_err(|e| format!("无法访问 DJI 充电仓：{e}"))?;
+    let mut deleted_relatives = std::collections::BTreeSet::new();
+    let mut preserved_count = 0usize;
+
+    for relative in &descriptor.relative_wav_paths {
+        if expected_count.is_some_and(|limit| deleted_relatives.len() >= limit) {
+            preserved_count += 1;
+            continue;
+        }
+        if !mount.is_current() {
+            return Err("清理期间 DJI 充电仓已拔出或更换，已立即中止".into());
+        }
+        // Check (a): anti-symlink & path-confinement validation.
+        let Ok(path) = safe_wav(&descriptor.mount_path, relative) else {
+            preserved_count += 1;
+            continue;
+        };
+        let Some(before_stamp) = file_stamp(&path) else {
+            preserved_count += 1;
+            continue;
+        };
+        // Check (b): stream-compute SHA-256 while verifying mount continuity.
+        let Ok(digest) =
+            recording_assets::hash_checked_wav(&path, &|file| mount.check_source(file))
+        else {
+            preserved_count += 1;
+            continue;
+        };
+        let expected_id = format!("import-{digest}");
+        // Check (c): live Koe record (or attached dji_backup lane) AND valid local WAV matching persisted SHA-256.
+        let Some(expected_local_hash) = expected_local_sha256(&expected_id, &digest) else {
+            preserved_count += 1;
+            continue;
+        };
+        if recording_assets::verify_persisted_wav(root, &expected_id, &expected_local_hash).is_err()
+        {
+            preserved_count += 1;
+            continue;
+        }
+        // Re-verify mount, symlink, and file stamp immediately prior to unlinking.
+        if !mount.is_current()
+            || reject_symlink_path(&path).is_err()
+            || file_stamp(&path).as_ref() != Some(&before_stamp)
+        {
+            preserved_count += 1;
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                deleted_relatives.insert(relative.clone());
+                cache.0.remove(&path);
+            }
+            Err(_) => {
+                preserved_count += 1;
+            }
+        }
+    }
+
+    Ok((deleted_relatives, preserved_count))
+}

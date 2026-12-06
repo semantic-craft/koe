@@ -218,6 +218,23 @@ impl ProductWorkspace {
         Ok(())
     }
 
+    /// Promotes any live recording (including QuickNote or AllDay segments) into `Meeting` mode,
+    /// detaching any all-day group assignment to preserve storage mode invariants.
+    pub fn promote_record_to_meeting(&mut self, id: &str) -> Result<(), ProductError> {
+        let record = self
+            .records
+            .get_mut(id)
+            .ok_or(ProductError::UnknownRecord)?;
+        record.ensure_live()?;
+        if record.mode == RecordMode::Meeting && record.all_day.is_none() {
+            return Ok(());
+        }
+        record.all_day = None;
+        record.mode = RecordMode::Meeting;
+        self.changed();
+        Ok(())
+    }
+
     /// Assigns or clears the normalized QuickNote project name on a live recording.
     pub fn set_record_project(
         &mut self,

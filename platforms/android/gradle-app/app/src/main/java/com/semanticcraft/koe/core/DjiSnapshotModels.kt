@@ -39,6 +39,8 @@ data class DjiVolumeSnapshot(
     val pendingCount: Int,
     val lastFailedCount: Int,
     val importing: Boolean = false,
+    val lastCleanedCount: Int = 0,
+    val cleanConfirmToken: String? = null,
 )
 
 @Serializable
@@ -55,6 +57,7 @@ data class DjiSnapshot(
     val audioReady: Boolean = false,
     val statusHint: String? = null,
     val autoImportEnabled: Boolean = true,
+    val txQuickNoteSyncEnabled: Boolean = true,
     val transmitters: List<DjiTransmitterSnapshot> = emptyList(),
     val volumes: List<DjiVolumeSnapshot> = emptyList(),
     val pendingOutbound: List<DjiOutboundSnapshot> = emptyList(),

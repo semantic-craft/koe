@@ -48,6 +48,7 @@ pub(crate) struct MicrophoneSession {
     session_id: String,
     pub(crate) input_id: String,
     dji_input: bool,
+    dji_tx_slot: Option<usize>,
     created_at: u64,
     segment_started_at: Option<u64>,
     clock_ns: Option<u64>,
@@ -68,6 +69,9 @@ pub(crate) struct MicrophoneStatus<'a> {
 
 impl MicrophoneSession {
     pub(crate) fn uses_dji_input(&self) -> bool { self.dji_input }
+    pub(crate) fn set_dji_tx_slot(&mut self, slot: usize) {
+        self.dji_tx_slot = Some(slot);
+    }
     pub(crate) fn can_pause(&self) -> bool {
         self.phase == Phase::Recording && self.clock_ns.is_some()
     }
@@ -189,6 +193,7 @@ impl KoeRuntime {
             session_id: format!("{id}-session"),
             input_id,
             dji_input,
+            dji_tx_slot: None,
             created_at: now,
             segment_started_at: Some(now),
             clock_ns,
@@ -328,6 +333,8 @@ impl KoeRuntime {
             } else if !matches!(m.phase, Phase::Cancelling | Phase::CapacityReached) {
                 m.phase = Phase::Stopping;
             }
+            let current_id = m.current_record_id.clone();
+            self.dji.clear_tx_quicknote_trigger_if_matches(&current_id);
         }
         Ok(())
     }
@@ -623,13 +630,20 @@ impl KoeRuntime {
         let id = m.current_record_id.clone();
         let created = *m.segment_started_at.get_or_insert(self.last_now_sec);
         let dual = m.lanes.len() > 1;
+        let dji_tx_slot = m.dji_tx_slot;
+        let uses_dji_input = m.uses_dji_input();
         if self.workspace().record(&id).is_none() {
             let group = self.all_day_group(CaptureOrigin::Microphone);
             let record_title = if dual {
                 self.platform.dual_recording_label()
+            } else if let Some(slot) = dji_tx_slot {
+                format!("DJI TX{} 闪记", slot + 1)
             } else {
                 self.platform.mic_recording_label()
             };
+            if uses_dji_input {
+                let _ = self.dji_case.remember_dji_live_record(&self.root, &id);
+            }
             self.commit(|w| {
                 w.insert_record(
                     id.clone(),
@@ -873,9 +887,16 @@ impl KoeRuntime {
             let group = self.all_day_group(CaptureOrigin::Microphone);
             let record_title = if m.lanes.len() > 1 {
                 self.platform.dual_recording_label()
+            } else if let Some(slot) = m.dji_tx_slot {
+                format!("DJI TX{} 闪记", slot + 1)
             } else {
                 self.platform.mic_recording_label()
             };
+            if m.uses_dji_input() {
+                let _ = self
+                    .dji_case
+                    .remember_dji_live_record(&self.root, &m.current_record_id);
+            }
             self.commit(|w| {
                 w.insert_record(
                     m.current_record_id.clone(),
