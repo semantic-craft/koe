@@ -64,6 +64,15 @@ struct DjiHardwareSettingsSection: View {
         }
     }
 
+    static func channelModeSelection(for rawMode: String?) -> String {
+        switch rawMode {
+        case "mono", "stereo", "quadraphonic":
+            rawMode ?? ""
+        default:
+            ""
+        }
+    }
+
     private var channelModeControl: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -72,12 +81,17 @@ struct DjiHardwareSettingsSection: View {
                     .foregroundStyle(AppColors.textSecondary)
                 if dji.rxChannelMode == "quadraphonic" {
                     KoeBadge("当前：四声道", tint: AppColors.warning)
+                    Spacer()
+                    KoeActionButton("切回单声道") {
+                        store.setDjiRxChannelMode("mono")
+                    }
+                    .disabled(!dji.connected || isRecordingLocked)
                 }
             }
             Picker("声道模式", selection: Binding(
-                get: { dji.rxChannelMode == "stereo" ? "stereo" : "mono" },
+                get: { Self.channelModeSelection(for: dji.rxChannelMode) },
                 set: { next in
-                    if next != dji.rxChannelMode {
+                    if !next.isEmpty, next != dji.rxChannelMode {
                         store.setDjiRxChannelMode(next)
                     }
                 }
@@ -88,8 +102,18 @@ struct DjiHardwareSettingsSection: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .disabled(!dji.connected || dji.rxChannelMode == nil || isRecordingLocked)
+            Toggle("安全轨（-6 dB 备份轨）", isOn: Binding(
+                get: { dji.rxSafetyTrack },
+                set: { next in
+                    if next != dji.rxSafetyTrack {
+                        store.setDjiRxSafetyTrack(next)
+                    }
+                }
+            ))
+            .font(.system(size: AppFontSizes.xs))
+            .disabled(!dji.connected || dji.rxChannelMode == nil || isRecordingLocked)
             if isRecordingLocked {
-                Text("录音进行中不可切换声道模式，请先结束当前录音。")
+                Text("录音进行中不可切换声道模式或安全轨，请先结束当前录音。")
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textMuted)
             }

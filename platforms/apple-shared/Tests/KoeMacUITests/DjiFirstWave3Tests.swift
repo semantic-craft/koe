@@ -200,6 +200,24 @@ struct DjiFirstWave3Tests {
         #expect(DjiHardwareSettingsSection.channelModeBadge("mono") == "单声道")
         #expect(DjiHardwareSettingsSection.channelModeBadge("stereo") == "双人立体声")
         #expect(DjiHardwareSettingsSection.channelModeBadge("quadraphonic") == "四声道")
+        #expect(DjiHardwareSettingsSection.channelModeSelection(for: nil).isEmpty)
+        #expect(DjiHardwareSettingsSection.channelModeSelection(for: "mono") == "mono")
+        #expect(DjiHardwareSettingsSection.channelModeSelection(for: "stereo") == "stereo")
+        #expect(DjiHardwareSettingsSection.channelModeSelection(for: "quadraphonic") == "quadraphonic")
+
+        // Verify RX safety track toggle round-trips via HostSessionStore without optimistic mutation.
+        store.pollTimers(elapsedMs: 250)
+        flushedHexes.removeAll()
+        store.setDjiRxSafetyTrack(false)
+        #expect(store.djiSlice.rxSafetyTrack == true)
+        #expect(flushedHexes.last?.count == 44)
+        if let out = store.djiSlice.pendingOutbound.first {
+            store.djiOutboundAck(upToSeq: out.seq)
+        }
+        store.djiUsbPacket(hex: Self.makeStatusHex(rxStereo: false, rxSafetyTrack: false, internalRecording: true))
+        #expect(store.djiSlice.rxSafetyTrack == false)
+        #expect(store.djiSlice.rxChannelMode == "mono")
+
         _ = DjiHardwareSettingsSection(store: store, dji: store.djiSlice).body
         _ = DjiDevicePopoverView(store: store).body
         _ = CaptureView(store: store).body
