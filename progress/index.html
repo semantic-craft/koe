@@ -3,8 +3,8 @@
 <title>Koe · Rust 与三端原生产品进度</title>
 <style>body{font:16px system-ui;max-width:960px;margin:3rem auto;padding:0 1rem;color:#202936;background:#f7f8fb}article,section{padding:1rem;margin:1rem 0;background:white;border-radius:12px}a{color:#1555ac}.badge{padding:.25rem .6rem;border-radius:20px;background:#e9edf5}small{color:#566}</style>
 <h1>Koe · Rust 与三端原生产品进度</h1>
-<p>Observed: 2026-12-05T01:48:26.961610Z</p>
-<p>Main: <code>main: d8058bd763fd3ade789b4e31f9ea76a641c1cff0</code></p>
+<p>Observed: 2026-12-06T16:45:29.724345Z</p>
+<p>Main: <code>main: 6e6591a4562aa153bb39b2c394bd204d3da9e677</code></p>
 <section id="mode-workspaces-definition"><h2>三模式工作区业务定义</h2>
 <article id="mode-workspaces-spec"><h3>三种业务与界面方案</h3><span class="badge">done</span><p>随心闪记保留原话并梳理事项/项目；全天听记整理事件与全天上下文；实时纪要并排原文和纪要。本项交付业务定义文档，正式页面已由 PR #712 实现并收敛为三模式工作区。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/688">pull 688: 业务定义文档已squash合并dec5813，受验head与远端合并tree相同；正式业务页面仍待实现。</a></li>
@@ -196,10 +196,11 @@
 <li><a href="https://github.com/semantic-craft/koe/blob/main/crates/koe-runtime/tests/d3200_streaming_wav.rs">file crates/koe-runtime/tests/d3200_streaming_wav.rs: D3200 流式 WAV 写盘、RIFF 上限降级、恢复与保管一致性回归套件。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/crates/koe-runtime/tests/projection_perf.rs">file crates/koe-runtime/tests/projection_perf.rs: 多模式快照等价性、BLE 节流与跨版本回放、云端 Interim 零延迟与大工作区基准套件。</a></li>
 </ul><p>Next: 安装新版签名应用后，结合 #834、#757、#775、#777 在实体 D3200、三端真机与真实云端账号上核验长录音内存、帧率与全天 VAD 切段体验。</p></article>
-<article id="dji-mic-mini-2s-case-integration"><h3>DJI Mic Mini 2S 接收器联动与充电仓导入</h3><span class="badge">done</span><p>PR #859 已 squash 合入 main（d8058bd），6 项 CI 通过。Koe 通过 RX IF4 Bulk 观察 TX 状态，并以有界后台任务只读导入充电仓 WAV，支持续扫、去重和拔仓取消。</p><ul>
-<li><a href="https://github.com/semantic-craft/koe/pull/859">pull 859: 接收器联动、充电仓导入及回归修复已合并。</a></li>
-<li><a href="https://github.com/semantic-craft/koe/blob/main/docs/adr/0005-dji-mic-mini-2s-integration.md">file docs/adr/0005-dji-mic-mini-2s-integration.md: 接收器控制接口与充电仓只读导入约定。</a></li>
-</ul><p>Next: 用签名版 Koe.app 完成实体接收器、发射器和充电仓验收。</p></article>
+<article id="dji-mic-mini-2s-case-integration"><h3>DJI Mic Mini 2S 接收器联动与充电仓导入</h3><span class="badge">done</span><p>PR #859（d8058bd）交付 RX IF4 Bulk 状态流与充电仓有界只读 WAV 导入；PR #864（6e6591a）结合 Helios 真机实测修复 DjiUsbBulkBridge 插件句柄生命周期（消除首包 0xe00002cd 秒断）、充电仓 NO NAME 双盘 TX01/TX02_MIC..._orig.wav 识别与标签区分、非 ASCII 词干边界守卫，以及 DJI 24-bit Broadcast WAV 含块头 +8 长度兼容。</p><ul>
+<li><a href="https://github.com/semantic-craft/koe/pull/859">pull 859: 接收器联动、充电仓导入及回归修复已合并（d8058bd）。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/864">pull 864: 真机 USB 插件生命周期、NO NAME 双盘 TX 识别与 BWF +8 长度兼容修复已合并（6e6591a）。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/blob/main/docs/adr/0005-dji-mic-mini-2s-integration.md">file docs/adr/0005-dji-mic-mini-2s-integration.md: 接收器控制接口、脱敏真机向量与充电仓只读导入约定。</a></li>
+</ul><p>Next: 运行 ./scripts/install-macos.sh 更新签名版 /Applications/Koe.app 后按 #863 完成桌面 UI 验收。</p></article>
 </section>
 <section id="validation"><h2>验收与交付</h2>
 <article id="automated-check"><h3>自动化与独立代码评审</h3><span class="badge">done</span><p>该阶段的全量 scripts/check 通过 48 项 Python 契约测试、89 文件 verify-ui-principles 零违规、check_swiftui_perf 零告警、391 项离线 Rust 工作区测试（Clippy 零警告）与 Swift apple-shared（29 项）及 macos（38 项 Swift Testing + 57 项 XCTest）测试；PR #712、#714、#715、#721、#724、#726 均经独立审查与远端 CI 通过后 squash 合并。</p><ul>
@@ -390,9 +391,11 @@
 <li><a href="https://github.com/semantic-craft/koe/pull/851">pull 851: squash 7f17115 已合并后端稳定性与保管修复。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/pull/852">pull 852: squash 9c8f60e 已合并大工作区性能与 LazyVStack 虚拟化优化。</a></li>
 </ul><p>Next: 搭配实体 D3200、签名版 /Applications/Koe.app 与 iPhone 真机逐项执行 #850 并回填实测证据。</p></article>
-<article id="dji-mic-mini-2s-hardware-acceptance"><h3>DJI Mic Mini 2S 签名版真机验收</h3><span class="badge">unverified</span><p>自动化回归已通过。签名版 Koe.app 连接实体 RX、TX 与充电仓的行为待独立实测。</p><ul>
-<li><a href="https://github.com/semantic-craft/koe/pull/859">pull 859: 合并验收记录列明待测实体硬件。</a></li>
-</ul><p>Next: 插 RX 核对胶囊和 Responsay 并用，拿放 TX 检查录音与 3 秒停录防抖，插充电仓并拖动窗口核对响应、去重和卡上文件保留。</p></article>
+<article id="dji-mic-mini-2s-hardware-acceptance"><h3>DJI Mic Mini 2S 签名版真机验收</h3><span class="badge">unverified</span><p>已在 Helios 隔离临时工作区完成只读真机验证（0x2CA3:0x4015 RX 稳定收包且与 Responsay IF0 共存，充电仓双盘 6 段 24-bit 48 kHz BWF 零失败导入、原卡零改动）；签名版 /Applications/Koe.app 安装及桌面 UI 交互仍待按 #863 验收。</p><ul>
+<li><a href="https://github.com/semantic-craft/koe/issues/863">issue 863: 开放真机验收单：签名版 Koe.app 连接实体 DJI Mic Mini 2S RX、TX 与充电仓验收清单。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/864">pull 864: 修复真机实测暴露的 4 项阻塞缺陷并补齐脱敏回归向量（6e6591a）。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/859">pull 859: 初始接收器联动与充电仓只读导入实现（d8058bd）。</a></li>
+</ul><p>Next: 运行 ./scripts/install-macos.sh 安装包含 #864 的签名版 Koe.app，核对侧栏胶囊、3 秒防录空停录与充电仓导入界面。</p></article>
 </section>
 <section id="mobile-platforms"><h2>移动端原生宿主（iOS 与 Android）</h2>
 <article id="mobile-core-foundation"><h3>移动端 Rust 跨端底座与 C++17 JNI 桥接（Phase 0）</h3><span class="badge">done</span><p>PR #774（2fdc49f）已合并主线，完成移动端 Rust 与原生桥接实现。本次拆分 offline-speech 与 local-bridge 特性，在 koe-host-api 增加 cdylib 产物，引入 HostPlatformProfile 并泛化 BeanControlOwner，新增 C++17 JniCallbacks 与 client_jni 桥接。产物构建与静态门禁均已本地验证。iOS device 与 simulator 静态库产出 arm64、15 个 C ABI 符号且 minos 为 17.0。Android NDK 28.2 的 arm64-v8a 与 x86_64 产物通过 16 KB LOAD 对齐、ANDROID_RELR 与 NEEDED 白名单校验。桌面 OpenJDK 17 HotSpot JNI 跨线程回调与真实 KoeRuntime 生命周期测试已接入 scripts/verify-local.sh，全量离线测试与托管 macos-26 CI 通过。本项仅含原生库、JNI 与构建校验，不含移动端 App 壳与真机验收。</p><ul>
