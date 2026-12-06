@@ -514,6 +514,32 @@ fn calibration_uses_injected_clock_when_timestamp_missing() {
 }
 
 #[test]
+fn remembered_case_auto_import_respects_the_configured_speech_engine() {
+    for engine in ["cloud", "apple_speech"] {
+        let tmp = Temp::new();
+        let volume = Temp::new();
+        let name = "TX02_MIC001_20261207_072209_orig.wav";
+        fs::write(volume.0.join(name), wav(1, 16, &vec![1; 640])).unwrap();
+        let mut rt = KoeRuntime::open(&tmp.0).unwrap();
+        send(&mut rt, json!({"type":"configure_speech","engine":engine}));
+        send(&mut rt, json!({"type":"local_asr_readiness","state":"ready","message":"ready"}));
+        let mounted = json!({"type":"dji_volumes_changed","volumes":[{"volumeId":"case",
+            "label":"DJI","mountPath":volume.0,"isRemovable":true,"relativeWavPaths":[name]}]});
+        send(&mut rt, mounted.clone());
+        send(&mut rt, json!({"type":"remember_dji_volume","volumeId":"case"}));
+        send(&mut rt, json!({"type":"dji_volumes_changed","volumes":[]}));
+        send(&mut rt, mounted);
+        let imported = wait_for_import(&mut rt);
+        let detail = send(&mut rt, json!({"type":"select_record","recordId":imported["records"][0]["id"]}));
+        if engine == "cloud" {
+            assert_eq!(detail["detail"]["status"], "待手动转写");
+        } else {
+            assert!(rt.drain_local_asr_effects().iter().any(|e| matches!(e, koe_runtime::LocalAsrEffect::Start { .. })));
+        }
+    }
+}
+
+#[test]
 fn automatic_local_transcription_recovers_without_switching_to_cloud() {
     let tmp = Temp::new();
     let volume = Temp::new();

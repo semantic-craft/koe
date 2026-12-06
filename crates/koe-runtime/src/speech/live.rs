@@ -1,3 +1,4 @@
+use crate::device::dji_case::DjiRecordingSource;
 use super::*;
 use koe_client_providers::{LiveEvent, TranscriptSegment};
 use koe_client_services::product_store::StoreError;
@@ -124,7 +125,7 @@ impl KoeRuntime {
                         continue;
                     }
                     LiveEvent::Final { sequence, segment } => {
-                        if s.collect_ordered_finals {
+                        if !s.track_energy.is_empty() {
                             s.collected_finals.push(segment.clone());
                             Ok(())
                         } else {
@@ -138,20 +139,9 @@ impl KoeRuntime {
                         }
                     }
                     LiveEvent::Finished => {
-                        if s.collect_ordered_finals && !s.collected_finals.is_empty() {
+                        if !s.track_energy.is_empty() && !s.collected_finals.is_empty() {
                             let mut ordered = std::mem::take(&mut s.collected_finals);
-                            ordered.sort_by(|a, b| {
-                                (
-                                    a.start_ms,
-                                    a.end_ms,
-                                    a.speaker.as_deref().unwrap_or(""),
-                                )
-                                    .cmp(&(
-                                        b.start_ms,
-                                        b.end_ms,
-                                        b.speaker.as_deref().unwrap_or(""),
-                                    ))
-                            });
+                            crate::processing::dji_bleed::merge_segments(&s.track_energy, &mut ordered);
                             let provider = s.provider_label();
                             let mut commit_res = Ok(());
                             for (index, segment) in ordered.iter().enumerate() {
@@ -260,7 +250,7 @@ impl KoeRuntime {
                     changed |= self.auto_transcribe.insert(id.clone());
                 }
             } else if s.saved && s.phase == (SpeechPhase::Completed { succeeded: true })
-                && !self.dji_case.is_local_import(id)
+                && self.dji_case.recording_source(id) != Some(DjiRecordingSource::LocalImport)
             {
                 self.auto_summarize.insert(id.clone());
             }

@@ -388,3 +388,82 @@ fn search_ncc_range(
         }
     })
 }
+
+/// Cumulative square energy at each complete millisecond of the mono 16 kHz
+/// PCM16 stream used by file ASR. Offsets share the transcript's clock.
+#[derive(Clone)]
+pub struct TrackEnergy {
+    offset_ms: u64,
+    prefix: Vec<f64>,
+}
+
+impl TrackEnergy {
+    /// Index the ASR samples once, before their buffer is consumed.
+    pub fn from_pcm16(pcm: &[u8], offset_ms: u64) -> Self {
+        let mut prefix = Vec::with_capacity(pcm.len() / 32 + 1);
+        prefix.push(0.0);
+        let mut sum = 0.0;
+        for ms in pcm.as_chunks::<32>().0 {
+            for s in ms.as_chunks::<2>().0 {
+                let v = f64::from(i16::from_le_bytes(*s));
+                sum += v * v;
+            }
+            prefix.push(sum);
+        }
+        Self { offset_ms, prefix }
+    }
+
+    fn window(&self, start: u64, end: u64) -> Option<&[f64]> {
+        let start = usize::try_from(start.checked_sub(self.offset_ms)?).ok()?;
+        let end = usize::try_from(end.checked_sub(self.offset_ms)?).ok()?;
+        self.prefix.get(start..=end)
+    }
+
+    /// Both tracks must cover the whole interval. Keep a mixed ASR sentence
+    /// intact if an active 200 ms portion switches back to the candidate mic.
+    pub fn dominated_by(&self, other: &Self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        let (Some(own), Some(peer)) = (self.window(start, end), other.window(start, end)) else {
+            return false;
+        };
+        let last = own.len() - 1;
+        let energy = own[last] - own[0];
+        let peer_energy = peer[last] - peer[0];
+        // 10^(6 / 10) in power equals 6 dB RMS dominance.
+        if peer_energy == 0.0 || peer_energy < energy * 3.981_071_705_534_972 {
+            return false;
+        }
+        (0..last).step_by(200).all(|a| {
+            let b = (a + 200).min(last);
+            let local = own[b] - own[a];
+            local <= peer[b] - peer[a] || local < energy * (b - a) as f64 / last as f64
+        })
+    }
+}
+
+#[cfg(test)]
+mod dominance_tests {
+    use super::TrackEnergy;
+
+    fn energy(levels: &[i16], offset: u64) -> TrackEnergy {
+        let pcm: Vec<_> = levels
+            .iter()
+            .flat_map(|level| std::iter::repeat_n(level.to_le_bytes(), 16 * 200).flatten())
+            .collect();
+        TrackEnergy::from_pcm16(&pcm, offset)
+    }
+
+    #[test]
+    fn dominance_uses_aligned_full_windows_and_keeps_mixed_sentences() {
+        let first = energy(&[0, 2000, 1990, 8000, 300], 0);
+        let second = energy(&[1000, 1000, 1000, 1600], 200);
+        assert!(second.dominated_by(&first, 200, 400));
+        assert!(!second.dominated_by(&first, 400, 600));
+        assert!(!second.dominated_by(&first, 600, 1000));
+        assert!(first.dominated_by(&second, 800, 1000));
+        assert!(!first.dominated_by(&second, 100, 400));
+        assert!(!first.dominated_by(&second, 800, 1100));
+    }
+}

@@ -22,7 +22,20 @@ fn is_valid_import_asset_id(id: &str) -> bool {
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+impl CaptureLaneRecord {
+    /// Whether this lane keeps a charging-case WAV under workspace custody.
+    pub fn references_dji_asset(&self, id: &str) -> bool {
+        matches!(self.lane.as_str(), "dji_backup" | "dji_backup_tx2" | "dji_tx1" | "dji_tx2")
+            && self.asset_id.as_deref() == Some(id)
+    }
+}
+
 impl ProductRecord {
+    /// Whether this recording contains a dedicated transmitter channel.
+    pub fn has_dji_tx_lanes(&self) -> bool {
+        self.capture_lanes.iter().any(|l| matches!(l.lane.as_str(), "dji_tx1" | "dji_tx2"))
+    }
+
     /// Validates restored capture outcomes before they enter the product workspace.
     pub fn restore_capture_lanes(
         &mut self,
@@ -47,7 +60,7 @@ impl ProductRecord {
                     let expected = format!("{}-system", self.aggregate.recording_id);
                     l.asset_id.as_deref().is_none_or(|id| id == expected)
                 }
-                "dji_backup" => l.asset_id.as_deref().is_some_and(is_valid_import_asset_id),
+                "dji_backup" | "dji_backup_tx2" => l.asset_id.as_deref().is_some_and(is_valid_import_asset_id),
                 "dji_tx1" => {
                     let expected_live = format!("{}-dji-tx1", self.aggregate.recording_id);
                     l.asset_id.as_deref().is_none_or(|id| {

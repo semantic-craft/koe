@@ -212,6 +212,13 @@ pub(crate) enum DjiCasePreference {
     PrimaryTxSlot(u8),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DjiRecordingSource {
+    Desktop,
+    LocalImport,
+    ManualImport,
+}
+
 #[derive(Default)]
 pub(crate) struct DjiCase {
     preferences: Preferences,
@@ -462,9 +469,18 @@ impl DjiCase {
         }))
     }
 
-    pub(crate) fn is_local_import(&self, id: &str) -> bool {
-        self.preferences.local_imports.contains(id)
+    pub(crate) fn recording_source(&self, id: &str) -> Option<DjiRecordingSource> {
+        if self.preferences.dji_live_records.contains(id) {
+            Some(DjiRecordingSource::Desktop)
+        } else if self.preferences.local_imports.contains(id) {
+            Some(DjiRecordingSource::LocalImport)
+        } else if self.preferences.verified_local_sha256.contains_key(id) {
+            Some(DjiRecordingSource::ManualImport)
+        } else {
+            None
+        }
     }
+
     pub(crate) fn remember_dji_live_record(&mut self, root: &Path, id: &str) -> Result<(), String> {
         let mut next = self.preferences.clone();
         if next.dji_live_records.insert(id.to_owned()) {
@@ -839,16 +855,17 @@ impl KoeRuntime {
         }
         if self.workspace().record(id).is_some()
             || self.workspace().records().values().any(|existing| {
-                existing.is_live()
-                    && existing.capture_lanes.iter().any(|lane| {
-                        matches!(lane.lane.as_str(), "dji_backup" | "dji_tx1" | "dji_tx2")
-                            && lane.asset_id.as_deref() == Some(id.as_str())
-                    })
+                existing.is_live() && existing.capture_lanes.iter().any(|l| l.references_dji_asset(id))
             })
         {
             return Ok(false);
         }
 
+        let backup_lane = if tx_info.is_some_and(|info| info.slot == 2) {
+            "dji_backup_tx2"
+        } else {
+            "dji_backup"
+        };
         // Check if this charging-case WAV overlaps an existing completed live desktop recording
         // (e.g., started via TX physical button at desk while TX recorded onboard).
         // Never attach to an in-flight active capture whose final `save_microphone` will overwrite lanes.
@@ -864,28 +881,13 @@ impl KoeRuntime {
                     && !existing
                         .capture_lanes
                         .iter()
-                        .any(|lane| lane.lane == "dji_backup")
+                        .any(|lane| lane.lane == backup_lane)
             })
             .map(|existing| {
-                let lane_elapsed_ms = existing
-                    .capture_lanes
-                    .iter()
-                    .filter_map(|lane| {
-                        let rate = lane.sample_rate.filter(|&r| r > 0)?;
-                        let end_ns = lane.timeline.last()?.end_ns(rate)?;
-                        Some(end_ns.div_ceil(1_000_000))
-                    })
-                    .max()
-                    .unwrap_or(0);
-                import::LiveRecordingWindow {
-                    record_id: existing.aggregate.recording_id.clone(),
-                    start_epoch_sec: existing.aggregate.created_at_epoch_sec,
-                    duration_ms: existing.aggregate.duration_ms.max(lane_elapsed_ms),
-                    is_dji_live: case
-                        .preferences
-                        .dji_live_records
-                        .contains(&existing.aggregate.recording_id),
-                }
+                import::LiveRecordingWindow::from_capture(
+                    existing,
+                    case.preferences.dji_live_records.contains(&existing.aggregate.recording_id),
+                )
             })
             .collect();
 
@@ -923,18 +925,17 @@ impl KoeRuntime {
                 )
             });
             lanes.push(CaptureLaneRecord {
-                lane: "dji_backup".into(),
+                lane: backup_lane.into(),
                 asset_id: Some(id.clone()),
                 sample_rate: Some(record.sample_rate.unwrap_or(48_000)),
                 duration_ms: record.duration_ms,
                 interruption,
                 timeline: Vec::new(),
             });
-            let full_duration = existing
-                .aggregate
-                .duration_ms
-                .max(record.duration_ms)
-                .max(existing.aggregate.duration_ms.saturating_add(overlap.tail_extension_ms));
+            let backup_end_ms = created.saturating_mul(1_000).saturating_add(record.duration_ms);
+            let live_start_ms = existing.aggregate.created_at_epoch_sec.saturating_mul(1_000);
+            let full_duration = existing.aggregate.duration_ms.max(record.duration_ms)
+                .max(backup_end_ms.saturating_sub(live_start_ms));
             self.commit(|w| {
                 if full_duration > existing.aggregate.duration_ms {
                     w.finish_capture(&target_id, full_duration, &[])?;
@@ -1171,11 +1172,7 @@ impl KoeRuntime {
             |expected_id| {
                 workspace.record(expected_id).is_some_and(|r| r.is_live())
                     || workspace.records().values().any(|r| {
-                        r.is_live()
-                            && r.capture_lanes.iter().any(|lane| {
-                                matches!(lane.lane.as_str(), "dji_backup" | "dji_tx1" | "dji_tx2")
-                                    && lane.asset_id.as_deref() == Some(expected_id)
-                            })
+                        r.is_live() && r.capture_lanes.iter().any(|l| l.references_dji_asset(expected_id))
                     })
             },
         )?;

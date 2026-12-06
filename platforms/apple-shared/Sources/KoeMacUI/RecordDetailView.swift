@@ -101,18 +101,18 @@ struct RecordDetailView: View {
                 if detail.archived {
                     KoeBadge("已归档", tint: AppColors.textSecondary)
                 }
-                if let backup = detail.captureLanes.first(where: { $0.lane == "dji_backup" }) {
-                    KoeBadge("DJI 内录备份", tint: AppColors.accent)
-                    if let note = backup.interruption, !note.isEmpty {
-                        Text(note).foregroundStyle(AppColors.accent)
-                    }
-                    if backup.audioPath != nil {
-                        Button("播放备份轨") {
-                            store.send(.selectPlaybackLane(lane: "dji_backup"))
+                let backups = detail.captureLanes.filter { $0.lane == "dji_backup" || $0.lane == "dji_backup_tx2" }
+                if !backups.isEmpty {
+                    Menu("DJI 内录备份") {
+                        ForEach(backups, id: \.lane) { backup in
+                            Button(backup.lane == "dji_backup_tx2" ? "播放 TX2 备份轨" : "播放备份轨") {
+                                store.send(.selectPlaybackLane(lane: backup.lane))
+                            }
+                            .disabled(backup.audioPath == nil)
+                            if let note = backup.interruption { Text(note) }
                         }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(AppColors.accent)
                     }
+                    .fixedSize()
                 }
                 if let tx1 = detail.captureLanes.first(where: { $0.lane == "dji_tx1" }),
                    let tx2 = detail.captureLanes.first(where: { $0.lane == "dji_tx2" }) {

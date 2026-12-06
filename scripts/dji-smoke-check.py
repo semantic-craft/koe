@@ -255,7 +255,7 @@ def workspace_data(root):
         tracks = {}
         for lane in record.get('capture_lanes', []):
             name = lane['lane']
-            if name not in ('dji_backup', 'dji_tx1', 'dji_tx2'):
+            if name not in ('dji_backup', 'dji_backup_tx2', 'dji_tx1', 'dji_tx2'):
                 continue
             asset = lane.get('asset_id')
             if not asset:
@@ -265,7 +265,7 @@ def workspace_data(root):
                 continue
             assets.add(asset)
             tracks[name] = asset
-            if name == 'dji_backup':
+            if name in ('dji_backup', 'dji_backup_tx2'):
                 backup += 1
                 tail += str(lane.get('interruption')).startswith('已补全离桌断连尾段')
         if 'dji_tx1' in tracks and 'dji_tx2' in tracks and tracks['dji_tx1'] != tracks['dji_tx2']:
