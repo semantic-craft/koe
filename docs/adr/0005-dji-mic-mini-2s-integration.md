@@ -2,8 +2,8 @@
 
 ## 状态与目标
 
-- **状态：** 已采纳，阶段 1A（PR 1）实现流式 WAV 导入底座，设备适配等待后续阶段。
-- DJI Mic Mini 2S（2 TX + 1 标准 RX + 充电仓）与 D3200 并列为 Koe 主力采集设备。桌面使用 48 kHz 实时音频，外出使用 TX 14.5 GB 内录存储（24-bit PCM / 32-bit Float），回仓后使用标准充电仓约 34 MB/s 的 USB 导出能力。
+- **状态：** 已采纳；Phase 1 + Phase 2 基础集成（流式 WAV、充电仓卷识别、IF4 Bulk DUML 状态机与实机修正）已于 `#859`、`#864` 合入。产品级 DJI-First 定位、自动音源优先级与四阶段演进路线由 [ADR 0006](0006-dji-first-product-architecture.md) 承接（替代下文「与 D3200 并列」的早期表述）。
+- DJI Mic Mini 2S（2 TX + 1 标准 RX + 充电仓）最初按与 D3200 并列的主力采集设备接入，现已由 [ADR 0006](0006-dji-first-product-architecture.md) 升格为唯一一等专属硬件。桌面使用 48 kHz 实时音频，外出使用 TX 14.5 GB 内录存储（24-bit PCM / 32-bit Float），回仓后使用标准充电仓约 34 MB/s 的 USB 导出能力。
 
 ## 与 Responsay 的互操作边界
 
