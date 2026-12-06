@@ -104,6 +104,7 @@ impl KoeRuntime {
                 self.capture_studio.include_system_audio,
                 None,
                 now,
+                true,
             )?;
             let record_id = session.current_record_id().to_owned();
             self.active_capture = ActiveCaptureSession::SingleShotMic {

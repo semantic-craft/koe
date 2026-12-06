@@ -128,10 +128,18 @@ impl KoeRuntime {
     fn dispatch_intent(&mut self, intent: HostIntent, now: u64) -> Result<(), String> {
         match intent {
             HostIntent::ImportDjiVolume { volume_id } => self.import_dji_volume(&volume_id, now)?,
-            HostIntent::SetDjiAutoImport { enabled } => self.dji_case.set_auto_import(&self.root, enabled)?,
-            HostIntent::SetDjiTxQuickNoteSync { enabled } => {
-                self.dji_case.set_tx_quick_note_sync(&self.root, enabled)?
-            }
+            HostIntent::SetDjiAutoImport { enabled } => self.dji_case.set_preference(
+                &self.root,
+                crate::device::dji_case::DjiCasePreference::AutoImport(enabled),
+            )?,
+            HostIntent::SetDjiTxQuickNoteSync { enabled } => self.dji_case.set_preference(
+                &self.root,
+                crate::device::dji_case::DjiCasePreference::TxQuickNoteSync(enabled),
+            )?,
+            HostIntent::SetDjiPrimaryTxSlot { slot } => self.dji_case.set_preference(
+                &self.root,
+                crate::device::dji_case::DjiCasePreference::PrimaryTxSlot(slot),
+            )?,
             HostIntent::SetDjiTxFloat32 { slot, enabled } => {
                 self.dji.set_tx_float32(slot, enabled)?
             }

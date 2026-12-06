@@ -1,5 +1,6 @@
 //! Pure protocol and charging-case import rules for DJI Mic Mini 2S.
 
+pub mod align;
 pub mod duml;
 pub mod import;
 

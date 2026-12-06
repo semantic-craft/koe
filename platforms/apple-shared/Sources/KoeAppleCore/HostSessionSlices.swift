@@ -288,6 +288,7 @@ extension HostSessionStore {
     }
     public func setDjiAutoImport(_ enabled: Bool) { send(.setDjiAutoImport(enabled: enabled)) }
     public func setDjiTxQuickNoteSync(_ enabled: Bool) { send(.setDjiTxQuickNoteSync(enabled: enabled)) }
+    public func setDjiPrimaryTxSlot(_ slot: Int) { send(.setDjiPrimaryTxSlot(slot: slot)) }
     public func setDjiTxFloat32(slot: Int, enabled: Bool) { send(.setDjiTxFloat32(slot: slot, enabled: enabled)) }
     public func setDjiMicLedOff(_ enabled: Bool) { send(.setDjiMicLedOff(enabled: enabled)) }
     public func setDjiNoiseCancellation(_ level: String) { send(.setDjiNoiseCancellation(level: level)) }

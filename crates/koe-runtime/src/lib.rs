@@ -114,6 +114,20 @@ pub struct PlaybackProgressReceipt {
 }
 
 #[derive(Clone)]
+pub(crate) struct TrackTranscriptionSpec {
+    pub asset_id: String,
+    pub offset_ms: u64,
+    pub speaker: String,
+}
+
+#[derive(Clone)]
+pub(crate) struct DualTranscriptionPlan {
+    pub tracks: Vec<TrackTranscriptionSpec>,
+    pub current_index: usize,
+    pub collected: Vec<koe_client_providers::TranscriptSegment>,
+}
+
+#[derive(Clone)]
 enum PendingWork {
     Transcription(RequestKey),
     Summary(RequestKey),
@@ -179,6 +193,7 @@ pub struct KoeRuntime {
     settings: ProviderSettings,
     credentials: Box<dyn credentials::CredentialStore>,
     pending: BTreeMap<u64, PendingWork>,
+    dual_transcriptions: BTreeMap<(String, u64), DualTranscriptionPlan>,
     completed: std::collections::VecDeque<koe_client_providers::ProviderEvent>,
     captures: capture::Captures,
     local_asr: speech::local_asr::LocalAsr,
@@ -238,6 +253,7 @@ impl KoeRuntime {
             settings: ProviderSettings::default(),
             credentials,
             pending: BTreeMap::new(),
+            dual_transcriptions: BTreeMap::new(),
             completed: std::collections::VecDeque::new(),
             captures: Default::default(),
             local_asr: Default::default(),

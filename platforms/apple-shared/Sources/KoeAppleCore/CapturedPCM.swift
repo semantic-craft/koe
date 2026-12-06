@@ -45,6 +45,56 @@ public struct CapturedPCM: Sendable {
         }
         return CapturedPCM(samples: samples, capturedStartNs: try HostAudioClock.nanoseconds(when.hostTime))
     }
+
+    /// Splits a stereo float32 `AVAudioPCMBuffer` into discrete Left (TX1) and Right (TX2)
+    /// mono Int16 chunks sharing the exact same `capturedStartNs` hardware clock.
+    public static func captureStereoSplit(
+        _ buffer: AVAudioPCMBuffer,
+        when: AVAudioTime,
+        expectedSampleRate: UInt32
+    ) throws -> CapturedStereoPCM {
+        guard when.isHostTimeValid else { throw CaptureError("音频缺少有效采样时钟。") }
+        guard buffer.format.sampleRate == Double(expectedSampleRate),
+              buffer.format.channelCount >= 2,
+              buffer.format.commonFormat == .pcmFormatFloat32,
+              !buffer.format.isInterleaved,
+              let channels = buffer.floatChannelData else {
+            throw CaptureError("当前音频输入不是有效的双声道立体声格式，无法执行 L/R 分轨。")
+        }
+        let count = Int(buffer.frameLength)
+        guard count > 0, count <= 8192 else { throw CaptureError("麦克风音频块超过接收上限。") }
+        let startNs = try HostAudioClock.nanoseconds(when.hostTime)
+        let leftSamples = [Int16](unsafeUninitializedCapacity: count) { output, initializedCount in
+            let ch0 = channels[0]
+            for frame in 0..<count {
+                let value = ch0[frame]
+                output[frame] = value.isFinite ? Int16(max(-1, min(1, value)) * 32767) : 0
+            }
+            initializedCount = count
+        }
+        let rightSamples = [Int16](unsafeUninitializedCapacity: count) { output, initializedCount in
+            let ch1 = channels[1]
+            for frame in 0..<count {
+                let value = ch1[frame]
+                output[frame] = value.isFinite ? Int16(max(-1, min(1, value)) * 32767) : 0
+            }
+            initializedCount = count
+        }
+        return CapturedStereoPCM(
+            left: CapturedPCM(samples: leftSamples, capturedStartNs: startNs),
+            right: CapturedPCM(samples: rightSamples, capturedStartNs: startNs)
+        )
+    }
+}
+
+public struct CapturedStereoPCM: Sendable {
+    public let left: CapturedPCM
+    public let right: CapturedPCM
+
+    public init(left: CapturedPCM, right: CapturedPCM) {
+        self.left = left
+        self.right = right
+    }
 }
 
 /// Binds every lane callback to one Rust capture session epoch.
@@ -76,7 +126,24 @@ public protocol MicrophoneSource: AnyObject {
     func requestPermission(_ completion: @escaping @Sendable (Bool) -> Void)
     func start(inputID: String, expectedSampleRate: UInt32?, receive: @escaping @Sendable (CapturedPCM) -> Void,
                failed: @escaping @Sendable (String) -> Void) throws -> UInt32
+    func startStereoSplit(
+        inputID: String,
+        expectedSampleRate: UInt32?,
+        receive: @escaping @Sendable (CapturedStereoPCM) -> Void,
+        failed: @escaping @Sendable (String) -> Void
+    ) throws -> UInt32
     func stop()
+}
+
+public extension MicrophoneSource {
+    func startStereoSplit(
+        inputID: String,
+        expectedSampleRate: UInt32?,
+        receive: @escaping @Sendable (CapturedStereoPCM) -> Void,
+        failed: @escaping @Sendable (String) -> Void
+    ) throws -> UInt32 {
+        throw CaptureError("当前音源不支持立体声 L/R 分轨采集。")
+    }
 }
 
 /// Bounded per-lane queue: overflow stops that lane instead of silently dropping audio.

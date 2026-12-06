@@ -48,6 +48,7 @@ pub(crate) struct MicrophoneSession {
     session_id: String,
     pub(crate) input_id: String,
     dji_input: bool,
+    dji_stereo_split: bool,
     dji_tx_slot: Option<usize>,
     created_at: u64,
     segment_started_at: Option<u64>,
@@ -135,6 +136,7 @@ impl KoeRuntime {
         include_system: bool,
         clock_ns: Option<u64>,
         now: u64,
+        allow_stereo_split: bool,
     ) -> Result<MicrophoneSession, String> {
         if include_system && !self.platform.supports_system_audio {
             return Err("当前平台不支持录制系统音频".into());
@@ -154,24 +156,22 @@ impl KoeRuntime {
         if input_id.len() > 256 {
             return Err("输入设备标识过长".into());
         }
+        let dji_input = self.capture_studio.inputs.iter().any(|input| {
+            super::studio::is_dji_mic_input(input)
+                && (input.id == input_id || (input_id.is_empty() && input.is_default))
+        });
+        let dji_stereo_split =
+            allow_stereo_split && dji_input && self.dji.is_stereo_split_ready();
         let nonce = self.env.next_nonce();
         let id = format!("mic-{now}-{nonce}");
         let mut lanes = BTreeMap::new();
-        for lane in if include_system {
-            &["microphone", "system"][..]
-        } else {
-            &["microphone"][..]
-        } {
+        let mut insert_lane = |lane: &str, asset_id: String| {
             lanes.insert(
-                (*lane).into(),
+                lane.to_owned(),
                 Lane {
                     timeline: Vec::new(),
                     paused: false,
-                    asset_id: if *lane == "microphone" {
-                        id.clone()
-                    } else {
-                        format!("{id}-system")
-                    },
+                    asset_id,
                     next_sequence: 0,
                     callback: None,
                     asset: None,
@@ -181,11 +181,16 @@ impl KoeRuntime {
                     save_error: None,
                 },
             );
+        };
+        if dji_stereo_split {
+            insert_lane("dji_tx1", id.clone());
+            insert_lane("dji_tx2", format!("{id}-dji-tx2"));
+        } else {
+            insert_lane("microphone", id.clone());
         }
-        let dji_input = self.capture_studio.inputs.iter().any(|input| {
-            super::studio::is_dji_mic_input(input)
-                && (input.id == input_id || (input_id.is_empty() && input.is_default))
-        });
+        if include_system {
+            insert_lane("system", format!("{id}-system"));
+        }
         Ok(MicrophoneSession {
             record_id: id.clone(),
             current_record_id: id.clone(),
@@ -193,6 +198,7 @@ impl KoeRuntime {
             session_id: format!("{id}-session"),
             input_id,
             dji_input,
+            dji_stereo_split,
             dji_tx_slot: None,
             created_at: now,
             segment_started_at: Some(now),
@@ -212,7 +218,8 @@ impl KoeRuntime {
         clock_ns: Option<u64>,
         now: u64,
     ) -> Result<(), String> {
-        let session = self.build_microphone_session(input_id, include_system, clock_ns, now)?;
+        let session =
+            self.build_microphone_session(input_id, include_system, clock_ns, now, true)?;
         self.active_capture = ActiveCaptureSession::SingleShotMic {
             session: Box::new(session),
             mode: None,
@@ -577,7 +584,7 @@ impl KoeRuntime {
                         l.timeline.push(span);
                     }
                 }
-                if lane == "microphone" {
+                if matches!(lane, "microphone" | "dji_tx1" | "dji_tx2") {
                     let sum_sq: f64 = samples
                         .iter()
                         .map(|&s| {
@@ -590,7 +597,12 @@ impl KoeRuntime {
                     } else {
                         (sum_sq / samples.len() as f64).sqrt()
                     };
-                    m.level = (rms * 4.0).clamp(0.0, 1.0);
+                    let level = (rms * 4.0).clamp(0.0, 1.0);
+                    m.level = if lane == "dji_tx2" {
+                        m.level.max(level)
+                    } else {
+                        level
+                    };
                 }
             }
             Ok(AppendOutcome::CapacityReached) => {
@@ -630,11 +642,14 @@ impl KoeRuntime {
         let id = m.current_record_id.clone();
         let created = *m.segment_started_at.get_or_insert(self.last_now_sec);
         let dual = m.lanes.len() > 1;
+        let dji_stereo_split = m.dji_stereo_split;
         let dji_tx_slot = m.dji_tx_slot;
         let uses_dji_input = m.uses_dji_input();
         if self.workspace().record(&id).is_none() {
             let group = self.all_day_group(CaptureOrigin::Microphone);
-            let record_title = if dual {
+            let record_title = if dji_stereo_split {
+                "DJI 双人分轨录音".to_owned()
+            } else if dual {
                 self.platform.dual_recording_label()
             } else if let Some(slot) = dji_tx_slot {
                 format!("DJI TX{} 闪记", slot + 1)
@@ -663,7 +678,7 @@ impl KoeRuntime {
                 Ok(())
             })?;
         }
-        if lane != "microphone" {
+        if dji_stereo_split || lane != "microphone" {
             return Ok(());
         }
         let pcm: Vec<u8> = if rate == koe_engine::wav::ASR_SAMPLE_RATE {
@@ -885,7 +900,9 @@ impl KoeRuntime {
                 .unwrap_or(0);
             let partial = outcomes.iter().any(|l| l.interruption.is_some());
             let group = self.all_day_group(CaptureOrigin::Microphone);
-            let record_title = if m.lanes.len() > 1 {
+            let record_title = if m.dji_stereo_split {
+                "DJI 双人分轨录音".to_owned()
+            } else if m.lanes.len() > 1 {
                 self.platform.dual_recording_label()
             } else if let Some(slot) = m.dji_tx_slot {
                 format!("DJI TX{} 闪记", slot + 1)
@@ -931,6 +948,14 @@ impl KoeRuntime {
             self.finish_speech(&m.current_record_id);
             self.capture_saved(&m.current_record_id);
             self.poll_captures();
+            if m.dji_stereo_split {
+                let engine = self.record_speech_engine(&m.current_record_id);
+                let cloud_allowed =
+                    engine != SpeechEngine::Cloud || self.ensure_meeting_audio_upload().is_ok();
+                if self.speech_ready(&engine) && cloud_allowed {
+                    self.auto_transcribe.insert(m.current_record_id.clone());
+                }
+            }
             if matches!(slot, TakenMicSlot::SingleShot(None))
                 && self.selection.location.page != Page::LiveMinutes
             {
@@ -996,6 +1021,14 @@ impl KoeRuntime {
             self.finish_speech(&m.current_record_id);
             self.capture_saved(&m.current_record_id);
             self.poll_captures();
+            if m.dji_stereo_split {
+                let engine = self.record_speech_engine(&m.current_record_id);
+                let cloud_allowed =
+                    engine != SpeechEngine::Cloud || self.ensure_meeting_audio_upload().is_ok();
+                if self.speech_ready(&engine) && cloud_allowed {
+                    self.auto_transcribe.insert(m.current_record_id.clone());
+                }
+            }
             m.segment_offset_ns = m.segment_offset_ns.saturating_add(timeline_end);
             if let Some(vad) = &mut self.captures.all_day_vad {
                 vad.reset_segment();
@@ -1076,10 +1109,15 @@ impl KoeRuntime {
             return Value::Null;
         };
         let lanes: BTreeMap<_,_> = m.lanes.iter().map(|(name,l)| (name, json!({"nextSequence":l.next_sequence,"sampleRate":l.sample_rate,"durationMs":l.asset.as_ref().map_or(0,|a|a.duration_ms()),"stopped":l.producer_stopped,"error":l.save_error,"interruption":l.interruption,"started":l.sample_rate.is_some()}))).collect();
-        let next_sequence = m.lanes.get("microphone").map_or(0, |mic| mic.next_sequence);
-        json!({"recordId":m.record_id,"sessionId":m.session_id,"epoch":m.epoch,"clockNs":m.clock_ns,"lane":"microphone","inputId":m.input_id,"inputLabel":status.input_label,"inputBadge":status.input_badge,
+        let primary_lane = if m.dji_stereo_split {
+            "dji_tx1"
+        } else {
+            "microphone"
+        };
+        let next_sequence = m.lanes.get(primary_lane).map_or(0, |mic| mic.next_sequence);
+        json!({"recordId":m.record_id,"sessionId":m.session_id,"epoch":m.epoch,"clockNs":m.clock_ns,"lane":primary_lane,"inputId":m.input_id,"inputLabel":status.input_label,"inputBadge":status.input_badge,
             "phase":status.phase,"nextSequence":next_sequence,"durationMs":status.duration_ms,"level":m.level,"error":m.save_error,"interruption":status.interruption,
-            "includeSystem":m.lanes.contains_key("system"),"lanes":lanes})
+            "includeSystem":m.lanes.contains_key("system"),"stereoSplit":m.dji_stereo_split,"lanes":lanes})
     }
 }
 

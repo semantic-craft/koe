@@ -30,11 +30,13 @@ impl ProductRecord {
     ) -> Result<(), ProductError> {
         let mut names = BTreeSet::new();
         for l in &lanes {
+            let allow_initial_offset = matches!(l.lane.as_str(), "dji_tx1" | "dji_tx2");
             super::capture_timeline::validate_timeline(
                 &l.timeline,
                 l.sample_rate,
                 l.duration_ms,
                 l.asset_id.is_some(),
+                allow_initial_offset,
             )?;
             let valid_asset = match l.lane.as_str() {
                 "microphone" => l
@@ -46,6 +48,22 @@ impl ProductRecord {
                     l.asset_id.as_deref().is_none_or(|id| id == expected)
                 }
                 "dji_backup" => l.asset_id.as_deref().is_some_and(is_valid_import_asset_id),
+                "dji_tx1" => {
+                    let expected_live = format!("{}-dji-tx1", self.aggregate.recording_id);
+                    l.asset_id.as_deref().is_none_or(|id| {
+                        id == self.aggregate.recording_id
+                            || id == expected_live
+                            || is_valid_import_asset_id(id)
+                    })
+                }
+                "dji_tx2" => {
+                    let expected_live = format!("{}-dji-tx2", self.aggregate.recording_id);
+                    l.asset_id.as_deref().is_none_or(|id| {
+                        id == self.aggregate.recording_id
+                            || id == expected_live
+                            || is_valid_import_asset_id(id)
+                    })
+                }
                 _ => return Err(ProductError::InvalidPersistedState),
             };
             if !names.insert(&l.lane)

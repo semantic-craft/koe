@@ -7,8 +7,9 @@ use self::case_import::{
 use crate::{KoeRuntime, SpeechEngine};
 use koe_client_base::atomic_fs::{reject_symlink_path, write_atomic_private};
 use koe_client_services::recording_assets::{self, ImportedRecording};
-use koe_engine::dji::import;
-use koe_engine::product::{AllDaySegment, CaptureLaneRecord, RecordMode, RecordOrigin};
+use koe_engine::dji::{align, import};
+use koe_engine::product::{AllDaySegment, CaptureLaneRecord, CaptureSpan, RecordMode, RecordOrigin};
+use koe_engine::wav::{pcm16_wave_mono_window, pcm_wave_format_and_frames};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -86,11 +87,45 @@ struct VolumeSnapshot {
 pub(crate) struct DjiCaseSnapshot {
     auto_import_enabled: bool,
     tx_quick_note_sync_enabled: bool,
+    primary_tx_slot: u8,
     volumes: Vec<VolumeSnapshot>,
 }
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_primary_tx_slot() -> u8 {
+    1
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportedTxMeta {
+    slot: u8,
+    variant: String,
+}
+
+impl ImportedTxMeta {
+    fn from_info(info: import::DjiTxFileInfo) -> Self {
+        let variant = match info.variant {
+            import::DjiTxVariant::Orig => "orig",
+            import::DjiTxVariant::Edit => "edit",
+            import::DjiTxVariant::Plain => "plain",
+        };
+        Self {
+            slot: info.slot,
+            variant: variant.to_owned(),
+        }
+    }
+
+    fn parsed_variant(&self) -> import::DjiTxVariant {
+        match self.variant.as_str() {
+            "orig" => import::DjiTxVariant::Orig,
+            "edit" => import::DjiTxVariant::Edit,
+            _ => import::DjiTxVariant::Plain,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -99,22 +134,28 @@ struct Preferences {
     auto_import_enabled: bool,
     #[serde(default = "default_true")]
     tx_quick_note_sync_enabled: bool,
+    #[serde(default = "default_primary_tx_slot")]
+    primary_tx_slot: u8,
     remembered: BTreeSet<String>,
     local_imports: BTreeSet<String>,
     #[serde(default)]
     dji_live_records: BTreeSet<String>,
     #[serde(default)]
     verified_local_sha256: BTreeMap<String, String>,
+    #[serde(default)]
+    imported_tx_meta: BTreeMap<String, ImportedTxMeta>,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             auto_import_enabled: true,
             tx_quick_note_sync_enabled: true,
+            primary_tx_slot: 1,
             remembered: BTreeSet::new(),
             local_imports: BTreeSet::new(),
             dji_live_records: BTreeSet::new(),
             verified_local_sha256: BTreeMap::new(),
+            imported_tx_meta: BTreeMap::new(),
         }
     }
 }
@@ -163,6 +204,12 @@ struct ImportPoll {
     error: Option<String>,
     notice: Option<String>,
     inventory: AudioInventoryUpdate,
+}
+
+pub(crate) enum DjiCasePreference {
+    AutoImport(bool),
+    TxQuickNoteSync(bool),
+    PrimaryTxSlot(u8),
 }
 
 #[derive(Default)]
@@ -214,6 +261,7 @@ impl DjiCase {
         DjiCaseSnapshot {
             auto_import_enabled: self.preferences.auto_import_enabled,
             tx_quick_note_sync_enabled: self.preferences.tx_quick_note_sync_enabled,
+            primary_tx_slot: self.primary_tx_slot(),
             volumes: self
                 .volumes
                 .values()
@@ -427,13 +475,87 @@ impl DjiCase {
     pub(crate) fn tx_quick_note_sync_enabled(&self) -> bool {
         self.preferences.tx_quick_note_sync_enabled
     }
-    pub(crate) fn set_tx_quick_note_sync(
+    fn primary_tx_slot(&self) -> u8 {
+        if self.preferences.primary_tx_slot == 2 {
+            2
+        } else {
+            1
+        }
+    }
+    pub(crate) fn set_preference(
         &mut self,
         root: &Path,
-        enabled: bool,
+        preference: DjiCasePreference,
     ) -> Result<(), String> {
         let mut next = self.preferences.clone();
-        next.tx_quick_note_sync_enabled = enabled;
+        match preference {
+            DjiCasePreference::AutoImport(enabled) => next.auto_import_enabled = enabled,
+            DjiCasePreference::TxQuickNoteSync(enabled) => next.tx_quick_note_sync_enabled = enabled,
+            DjiCasePreference::PrimaryTxSlot(slot) => {
+                if !(1..=2).contains(&slot) {
+                    return Err("主发射器仅支持 TX1 或 TX2".into());
+                }
+                next.primary_tx_slot = slot;
+            }
+        }
+        self.save_preferences(root, next)
+    }
+    pub(crate) fn transcription_tracks(
+        &self,
+        record: &koe_engine::product::ProductRecord,
+    ) -> Option<Vec<crate::TrackTranscriptionSpec>> {
+        let primary_slot = self.primary_tx_slot();
+        let tx_lanes: Vec<&CaptureLaneRecord> = record
+            .capture_lanes
+            .iter()
+            .filter(|lane| {
+                matches!(lane.lane.as_str(), "dji_tx1" | "dji_tx2") && lane.asset_id.is_some()
+            })
+            .collect();
+        if !tx_lanes.is_empty() {
+            let specs: Vec<crate::TrackTranscriptionSpec> = tx_lanes
+                .into_iter()
+                .filter_map(|lane| {
+                    let asset_id = lane.asset_id.clone()?;
+                    let slot = if lane.lane == "dji_tx2" { 2u8 } else { 1u8 };
+                    let offset_ms = lane
+                        .timeline
+                        .first()
+                        .map_or(0, |span| span.start_ns / 1_000_000);
+                    let speaker = import::dji_tx_speaker_label(slot, primary_slot).to_owned();
+                    Some(crate::TrackTranscriptionSpec {
+                        asset_id,
+                        offset_ms,
+                        speaker,
+                    })
+                })
+                .collect();
+            if !specs.is_empty() {
+                return Some(specs);
+            }
+        }
+        if self
+            .preferences
+            .imported_tx_meta
+            .contains_key(&record.aggregate.recording_id)
+        {
+            return Some(vec![crate::TrackTranscriptionSpec {
+                asset_id: record.aggregate.recording_id.clone(),
+                offset_ms: 0,
+                speaker: import::DJI_PRIMARY_SPEAKER_LABEL.to_owned(),
+            }]);
+        }
+        None
+    }
+    fn remember_tx_meta(
+        &mut self,
+        root: &Path,
+        id: &str,
+        info: import::DjiTxFileInfo,
+    ) -> Result<(), String> {
+        let meta = ImportedTxMeta::from_info(info);
+        let mut next = self.preferences.clone();
+        next.imported_tx_meta.insert(id.to_owned(), meta);
         self.save_preferences(root, next)
     }
     fn clean_verified_volume(
@@ -517,11 +639,6 @@ impl DjiCase {
         next.remembered.insert(id.to_owned());
         self.save_preferences(root, next)
     }
-    pub(crate) fn set_auto_import(&mut self, root: &Path, enabled: bool) -> Result<(), String> {
-        let mut next = self.preferences.clone();
-        next.auto_import_enabled = enabled;
-        self.save_preferences(root, next)
-    }
 
     fn queue_import(
         &mut self,
@@ -550,6 +667,7 @@ impl DjiCase {
         mut commit: impl FnMut(
             &mut Self,
             &ImportedRecording,
+            &Path,
             u64,
             &SpeechEngine,
         ) -> Result<bool, String>,
@@ -576,7 +694,7 @@ impl DjiCase {
                 Ok(Some((record, path))) if current && job.worker.source_is_current() => {
                     let created =
                         recording_timestamp(&path, job.offset).unwrap_or(record.created_at);
-                    match commit(self, &record, created, &job.speech_engine) {
+                    match commit(self, &record, &path, created, &job.speech_engine) {
                         Ok(true) => job.counts.imported += 1,
                         Ok(false) => job.counts.skipped += 1,
                         Err(error) => {
@@ -680,7 +798,9 @@ impl KoeRuntime {
         let update = case.poll(
             &root,
             self.env.tz_offset_secs(),
-            |case, record, created, engine| self.commit_dji_record(case, record, created, engine),
+            |case, record, path, created, engine| {
+                self.commit_dji_record(case, record, path, created, engine)
+            },
         );
         self.dji_case = case;
         if let Some(error) = update.error {
@@ -700,10 +820,15 @@ impl KoeRuntime {
         &mut self,
         case: &mut DjiCase,
         record: &ImportedRecording,
+        source_path: &Path,
         created: u64,
         engine: &SpeechEngine,
     ) -> Result<bool, String> {
         let id = &record.id;
+        let tx_info = source_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(import::parse_dji_tx_info);
         if let Some(persisted_hash) = &record.persisted_sha256 {
             if case.preferences.verified_local_sha256.get(id) != Some(persisted_hash) {
                 let mut next = case.preferences.clone();
@@ -716,7 +841,8 @@ impl KoeRuntime {
             || self.workspace().records().values().any(|existing| {
                 existing.is_live()
                     && existing.capture_lanes.iter().any(|lane| {
-                        lane.lane == "dji_backup" && lane.asset_id.as_deref() == Some(id.as_str())
+                        matches!(lane.lane.as_str(), "dji_backup" | "dji_tx1" | "dji_tx2")
+                            && lane.asset_id.as_deref() == Some(id.as_str())
                     })
             })
         {
@@ -831,8 +957,148 @@ impl KoeRuntime {
             engine,
             SpeechEngine::AppleSpeech | SpeechEngine::Downloaded(_)
         );
+
+        // Wave 4: Cross-volume 2TX overlap merge (TX1 + TX2 simultaneous recordings -> ONE dual-track record).
+        // Non-overlapping TX1/TX2 recordings fall through to stay independent solo-relay records.
+        if let Some(incoming_info) = tx_info.filter(|info| (1..=2).contains(&info.slot)) {
+            let tx_candidates: Vec<import::TxRecordingWindow> = self
+                .workspace()
+                .records()
+                .values()
+                .filter(|existing| {
+                    existing.is_live()
+                        && existing.origin == RecordOrigin::ImportedAudio
+                        && !existing.has_pending_analysis()
+                        && !existing
+                            .capture_lanes
+                            .iter()
+                            .any(|l| matches!(l.lane.as_str(), "dji_tx1" | "dji_tx2"))
+                })
+                .filter_map(|existing| {
+                    let (slot, variant) = case
+                        .preferences
+                        .imported_tx_meta
+                        .get(&existing.aggregate.recording_id)
+                        .map(|m| (m.slot, m.parsed_variant()))
+                        .or_else(|| {
+                            import::parse_dji_tx_info(&existing.title)
+                                .map(|info| (info.slot, info.variant))
+                        })?;
+                    Some(import::TxRecordingWindow {
+                        record_id: existing.aggregate.recording_id.clone(),
+                        slot,
+                        variant,
+                        start_epoch_sec: existing.aggregate.created_at_epoch_sec,
+                        duration_ms: existing.aggregate.duration_ms,
+                    })
+                })
+                .collect();
+
+            if let Some(tx_overlap) = import::match_overlapping_tx_recording(
+                incoming_info.slot,
+                incoming_info.variant,
+                created,
+                record.duration_ms,
+                &tx_candidates,
+            ) {
+                let target_id = tx_overlap.record_id;
+                let existing = self
+                    .workspace()
+                    .record(&target_id)
+                    .ok_or("目标录音不存在")?
+                    .clone();
+                let existing_path = recording_assets::audio_path(&self.root, &target_id)?;
+                let incoming_path = recording_assets::audio_path(&self.root, id)?;
+                let alignment = align_dual_tx_wavs(
+                    &existing_path,
+                    existing.aggregate.created_at_epoch_sec.saturating_mul(1_000),
+                    existing.aggregate.duration_ms,
+                    &incoming_path,
+                    created.saturating_mul(1_000),
+                    record.duration_ms,
+                    tx_overlap.coarse_offset_ms,
+                );
+                let (existing_offset_ns, incoming_offset_ns) = if alignment.lag_ms >= 0 {
+                    (0u64, (alignment.lag_ms as u64).saturating_mul(1_000_000))
+                } else {
+                    (
+                        alignment.lag_ms.unsigned_abs().saturating_mul(1_000_000),
+                        0u64,
+                    )
+                };
+                let fallback_note = (alignment.method == align::AlignmentMethod::TimestampFallback)
+                    .then(|| {
+                        format!(
+                            "低相关性（{:.0}%）：已按文件名时间戳粗对齐",
+                            alignment.confidence * 100.0
+                        )
+                    });
+                let existing_lane = build_tx_lane_record(
+                    tx_overlap.existing_slot,
+                    &target_id,
+                    &existing_path,
+                    existing.aggregate.duration_ms,
+                    existing_offset_ns,
+                    None,
+                );
+                let incoming_lane = build_tx_lane_record(
+                    incoming_info.slot,
+                    id,
+                    &incoming_path,
+                    record.duration_ms,
+                    incoming_offset_ns,
+                    fallback_note,
+                );
+                let mut lanes = if tx_overlap.existing_slot == 1 {
+                    vec![existing_lane, incoming_lane]
+                } else {
+                    vec![incoming_lane, existing_lane]
+                };
+                // Preserve any unrelated existing lanes (none expected for imported audio).
+                lanes.extend(
+                    existing
+                        .capture_lanes
+                        .into_iter()
+                        .filter(|l| !matches!(l.lane.as_str(), "dji_tx1" | "dji_tx2")),
+                );
+                let full_duration = lanes
+                    .iter()
+                    .map(|l| {
+                        l.timeline
+                            .last()
+                            .and_then(|s| s.end_ns(l.sample_rate?))
+                            .map_or(l.duration_ms, |ns| ns / 1_000_000)
+                    })
+                    .max()
+                    .unwrap_or(existing.aggregate.duration_ms.max(record.duration_ms));
+                self.commit(|w| {
+                    if full_duration > existing.aggregate.duration_ms {
+                        w.finish_capture(&target_id, full_duration, &[])?;
+                    }
+                    w.set_capture_lanes(&target_id, lanes)?;
+                    Ok(())
+                })?;
+                if local && existing.aggregate.spine.is_empty() {
+                    self.auto_transcribe.insert(target_id);
+                }
+                self.notice = Some(match alignment.method {
+                    align::AlignmentMethod::AcousticNcc => format!(
+                        "已将重叠的 TX1 / TX2 录音自动合并为双人分轨对话（声学对齐置信度 {:.0}%）",
+                        alignment.confidence * 100.0
+                    ),
+                    align::AlignmentMethod::TimestampFallback => {
+                        "已将重叠的 TX1 / TX2 录音合并为双人分轨对话（声学相关性偏低，已按时间戳对齐）".into()
+                    }
+                });
+                return Ok(true);
+            }
+        }
+
         if local {
             case.remember_local_import(&self.root, id)?;
+        }
+        if let Some(info) = tx_info {
+            case.remember_tx_meta(&self.root, id, info)?;
         }
         let target_mode = import::route_dji_import_mode(record.duration_ms);
         let all_day_run_id = (target_mode == RecordMode::AllDay).then(|| {
@@ -907,7 +1173,7 @@ impl KoeRuntime {
                     || workspace.records().values().any(|r| {
                         r.is_live()
                             && r.capture_lanes.iter().any(|lane| {
-                                lane.lane == "dji_backup"
+                                matches!(lane.lane.as_str(), "dji_backup" | "dji_tx1" | "dji_tx2")
                                     && lane.asset_id.as_deref() == Some(expected_id)
                             })
                     })
@@ -932,4 +1198,117 @@ fn read_wav_sample_rate(path: &Path) -> Option<u32> {
     fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
     let rate = u32::from_le_bytes([header[24], header[25], header[26], header[27]]);
     (8_000..=96_000).contains(&rate).then_some(rate)
+}
+
+fn align_dual_tx_wavs(
+    ref_path: &Path,
+    ref_start_ms: u64,
+    ref_duration_ms: u64,
+    sec_path: &Path,
+    sec_start_ms: u64,
+    sec_duration_ms: u64,
+    coarse_offset_ms: i64,
+) -> align::AlignmentResult {
+    let fallback = align::AlignmentResult {
+        lag_samples: (coarse_offset_ms * i64::from(align::ALIGN_SAMPLE_RATE)) / 1_000,
+        lag_ms: coarse_offset_ms,
+        sample_rate: align::ALIGN_SAMPLE_RATE,
+        confidence: 0.0,
+        method: align::AlignmentMethod::TimestampFallback,
+    };
+    let Some((ref_read_start, sec_read_start, read_duration, slice_coarse)) =
+        align::plan_overlap_alignment_window(
+            ref_start_ms,
+            ref_duration_ms,
+            sec_start_ms,
+            sec_duration_ms,
+            align::DEFAULT_SEARCH_WINDOW_MS,
+        )
+    else {
+        return fallback;
+    };
+    let Ok(mut ref_file) = fs::File::open(ref_path) else {
+        return fallback;
+    };
+    let Ok(mut sec_file) = fs::File::open(sec_path) else {
+        return fallback;
+    };
+    let Ok(ref_len) = ref_file.metadata().map(|m| m.len()) else {
+        return fallback;
+    };
+    let Ok(sec_len) = sec_file.metadata().map(|m| m.len()) else {
+        return fallback;
+    };
+    let Ok(ref_samples) = pcm16_wave_mono_window(
+        &mut ref_file,
+        ref_len,
+        ref_read_start,
+        read_duration,
+        align::ALIGN_SAMPLE_RATE,
+    ) else {
+        return fallback;
+    };
+    let Ok(sec_samples) = pcm16_wave_mono_window(
+        &mut sec_file,
+        sec_len,
+        sec_read_start,
+        read_duration,
+        align::ALIGN_SAMPLE_RATE,
+    ) else {
+        return fallback;
+    };
+    let mut aligned = align::align_mono_signals(
+        &ref_samples,
+        &sec_samples,
+        align::ALIGN_SAMPLE_RATE,
+        slice_coarse,
+        align::DEFAULT_SEARCH_WINDOW_MS,
+    );
+    let read_delta_ms = ref_read_start as i64 - sec_read_start as i64;
+    aligned.lag_ms = aligned.lag_ms.saturating_add(read_delta_ms);
+    aligned.lag_samples = (aligned.lag_ms * i64::from(aligned.sample_rate)) / 1_000;
+    aligned
+}
+
+fn build_tx_lane_record(
+    slot: u8,
+    asset_id: &str,
+    path: &Path,
+    fallback_duration_ms: u64,
+    start_ns: u64,
+    interruption: Option<String>,
+) -> CaptureLaneRecord {
+    let lane = import::dji_tx_lane_name(slot)
+        .unwrap_or("dji_tx1")
+        .to_owned();
+    let format_info = fs::File::open(path).ok().and_then(|mut file| {
+        let len = file.metadata().ok()?.len();
+        pcm_wave_format_and_frames(&mut file, len).ok()
+    });
+    match format_info {
+        Some((sample_rate, frame_count)) if frame_count > 0 => {
+            let duration_ms = frame_count.saturating_mul(1_000) / u64::from(sample_rate);
+            CaptureLaneRecord {
+                lane,
+                asset_id: Some(asset_id.to_owned()),
+                sample_rate: Some(sample_rate),
+                duration_ms,
+                interruption,
+                timeline: vec![CaptureSpan {
+                    epoch: 0,
+                    start_ns,
+                    sample_offset: 0,
+                    sample_count: frame_count,
+                }],
+            }
+        }
+        _ => CaptureLaneRecord {
+            lane,
+            asset_id: Some(asset_id.to_owned()),
+            sample_rate: read_wav_sample_rate(path).or(Some(48_000)),
+            duration_ms: fallback_duration_ms,
+            interruption,
+            timeline: Vec::new(),
+        },
+    }
 }

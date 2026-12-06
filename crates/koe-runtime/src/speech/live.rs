@@ -123,24 +123,78 @@ impl KoeRuntime {
                         s.results.pop_front();
                         continue;
                     }
-                    LiveEvent::Final { sequence, segment } => self
-                        .accept_speech_final(
-                            &s.key,
-                            &sequence.to_string(),
-                            segment,
-                            s.provider_label(),
-                        )
-                        .map(|_| ()),
-                    LiveEvent::Finished => self
-                        .store
-                        .transact(|w| {
-                            if w.record(id).is_some_and(|r| !r.aggregate.spine.is_empty()) {
-                                w.finish_transcription(&s.key)
-                            } else {
-                                w.fail_analysis(&s.key, "未识别到语音，原始录音已保留")
+                    LiveEvent::Final { sequence, segment } => {
+                        if s.collect_ordered_finals {
+                            s.collected_finals.push(segment.clone());
+                            Ok(())
+                        } else {
+                            self.accept_speech_final(
+                                &s.key,
+                                &sequence.to_string(),
+                                segment,
+                                s.provider_label(),
+                            )
+                            .map(|_| ())
+                        }
+                    }
+                    LiveEvent::Finished => {
+                        if s.collect_ordered_finals && !s.collected_finals.is_empty() {
+                            let mut ordered = std::mem::take(&mut s.collected_finals);
+                            ordered.sort_by(|a, b| {
+                                (
+                                    a.start_ms,
+                                    a.end_ms,
+                                    a.speaker.as_deref().unwrap_or(""),
+                                )
+                                    .cmp(&(
+                                        b.start_ms,
+                                        b.end_ms,
+                                        b.speaker.as_deref().unwrap_or(""),
+                                    ))
+                            });
+                            let provider = s.provider_label();
+                            let mut commit_res = Ok(());
+                            for (index, segment) in ordered.iter().enumerate() {
+                                if let Err(err) = self.accept_speech_final(
+                                    &s.key,
+                                    &index.to_string(),
+                                    segment,
+                                    provider,
+                                ) {
+                                    commit_res = Err(err);
+                                    break;
+                                }
                             }
-                        })
-                        .map(|_| ()),
+                            match commit_res {
+                                Ok(()) => self
+                                    .store
+                                    .transact(|w| {
+                                        if w.record(id)
+                                            .is_some_and(|r| !r.aggregate.spine.is_empty())
+                                        {
+                                            w.finish_transcription(&s.key)
+                                        } else {
+                                            w.fail_analysis(&s.key, "未识别到语音，原始录音已保留")
+                                        }
+                                    })
+                                    .map(|_| ()),
+                                Err(err) => {
+                                    s.collected_finals = ordered;
+                                    Err(err)
+                                }
+                            }
+                        } else {
+                            self.store
+                                .transact(|w| {
+                                    if w.record(id).is_some_and(|r| !r.aggregate.spine.is_empty()) {
+                                        w.finish_transcription(&s.key)
+                                    } else {
+                                        w.fail_analysis(&s.key, "未识别到语音，原始录音已保留")
+                                    }
+                                })
+                                .map(|_| ())
+                        }
+                    }
                     LiveEvent::Failed(error) => self
                         .store
                         .transact(|w| w.fail_analysis(&s.key, error))

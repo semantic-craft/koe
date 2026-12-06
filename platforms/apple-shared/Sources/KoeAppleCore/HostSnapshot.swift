@@ -341,11 +341,12 @@ public struct MicrophoneSnapshot: Codable, Equatable, Sendable {
     public let interruption: String?
     public let epoch: UInt64
     public let clockNs: UInt64?
+    public var stereoSplit: Bool = false
     public let lanes: [String: CaptureLaneSnapshot]
 
     private enum CodingKeys: String, CodingKey {
         case recordId, sessionId, lane, inputId, inputLabel, inputBadge, phase, nextSequence, durationMs
-        case level, error, interruption, epoch, clockNs, lanes
+        case level, error, interruption, epoch, clockNs, stereoSplit, lanes
     }
 
     public init(from decoder: Decoder) throws {
@@ -364,6 +365,7 @@ public struct MicrophoneSnapshot: Codable, Equatable, Sendable {
         interruption = try c.decodeIfPresent(String.self, forKey: .interruption)
         epoch = try c.decode(UInt64.self, forKey: .epoch)
         clockNs = try c.decodeIfPresent(UInt64.self, forKey: .clockNs)
+        stereoSplit = try c.decodeIfPresent(Bool.self, forKey: .stereoSplit) ?? false
         lanes = try c.decode([String: CaptureLaneSnapshot].self, forKey: .lanes)
     }
 }

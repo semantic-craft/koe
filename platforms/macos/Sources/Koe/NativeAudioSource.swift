@@ -29,6 +29,41 @@ public final class NativeAudioSource: MicrophoneSource {
         }
     }
     public func start(inputID: String, expectedSampleRate: UInt32?, receive: @escaping @Sendable (CapturedPCM) -> Void, failed: @escaping @Sendable (String) -> Void) throws -> UInt32 {
+        try startEngine(
+            inputID: inputID,
+            expectedSampleRate: expectedSampleRate,
+            requireStereo: false,
+            onBuffer: { buffer, when, rate in
+                receive(try CapturedPCM.capture(buffer, when: when, expectedSampleRate: rate))
+            },
+            failed: failed
+        )
+    }
+
+    public func startStereoSplit(
+        inputID: String,
+        expectedSampleRate: UInt32?,
+        receive: @escaping @Sendable (CapturedStereoPCM) -> Void,
+        failed: @escaping @Sendable (String) -> Void
+    ) throws -> UInt32 {
+        try startEngine(
+            inputID: inputID,
+            expectedSampleRate: expectedSampleRate,
+            requireStereo: true,
+            onBuffer: { buffer, when, rate in
+                receive(try CapturedPCM.captureStereoSplit(buffer, when: when, expectedSampleRate: rate))
+            },
+            failed: failed
+        )
+    }
+
+    private func startEngine(
+        inputID: String,
+        expectedSampleRate: UInt32?,
+        requireStereo: Bool,
+        onBuffer: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime, UInt32) throws -> Void,
+        failed: @escaping @Sendable (String) -> Void
+    ) throws -> UInt32 {
         stop()
         let engine = AVAudioEngine()
         let node = engine.inputNode
@@ -40,6 +75,9 @@ public final class NativeAudioSource: MicrophoneSource {
         }
         let deviceID = node.auAudioUnit.deviceID
         let format = node.inputFormat(forBus: 0)
+        if requireStereo, format.channelCount < 2 {
+            throw CaptureError("当前 DJI 接收器音频输入仅有单声道，无法执行立体声 L/R 分轨。")
+        }
         let rate = try CapturedPCM.sampleRate(for: format, expectedSampleRate: expectedSampleRate)
         let fence = AudioCallbackFence()
         self.fence = fence
@@ -47,7 +85,7 @@ public final class NativeAudioSource: MicrophoneSource {
             guard fence.enter() else { return }
             defer { fence.leave() }
             do {
-                receive(try CapturedPCM.capture(buffer, when: when, expectedSampleRate: rate))
+                try onBuffer(buffer, when, rate)
             } catch {
                 failed(error.localizedDescription)
             }

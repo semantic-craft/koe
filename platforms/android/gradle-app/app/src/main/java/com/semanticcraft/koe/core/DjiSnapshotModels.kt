@@ -66,6 +66,7 @@ data class DjiSnapshot(
     val statusHint: String? = null,
     val autoImportEnabled: Boolean = true,
     val txQuickNoteSyncEnabled: Boolean = true,
+    val primaryTxSlot: Int = 1,
     val transmitters: List<DjiTransmitterSnapshot> = emptyList(),
     val volumes: List<DjiVolumeSnapshot> = emptyList(),
     val pendingOutbound: List<DjiOutboundSnapshot> = emptyList(),

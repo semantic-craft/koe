@@ -15,6 +15,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case importDjiVolume(volumeId: String)
     case setDjiAutoImport(enabled: Bool)
     case setDjiTxQuickNoteSync(enabled: Bool)
+    case setDjiPrimaryTxSlot(slot: Int)
     case setDjiTxFloat32(slot: Int, enabled: Bool)
     case setDjiMicLedOff(enabled: Bool)
     case setDjiNoiseCancellation(level: String)
@@ -131,6 +132,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .importDjiVolume: "import_dji_volume"
         case .setDjiAutoImport: "set_dji_auto_import"
         case .setDjiTxQuickNoteSync: "set_dji_tx_quick_note_sync"
+        case .setDjiPrimaryTxSlot: "set_dji_primary_tx_slot"
         case .setDjiTxFloat32: "set_dji_tx_float32"
         case .setDjiMicLedOff: "set_dji_mic_led_off"
         case .setDjiNoiseCancellation: "set_dji_noise_cancellation"
@@ -241,6 +243,8 @@ public enum HostCommand: Encodable, Equatable, Sendable {
             try c.encode(mode, forKey: .mode)
         case let .setDjiRxChannelMode(mode):
             try c.encode(mode, forKey: .mode)
+        case let .setDjiPrimaryTxSlot(slot):
+            try c.encode(slot, forKey: .slot)
         case let .setDjiTxInternalRecording(slot, active):
             try c.encode(slot, forKey: .slot)
             try c.encode(active, forKey: .active)

@@ -69,6 +69,7 @@ pub(crate) enum HostIntent {
     ImportDjiVolume { volume_id: String },
     SetDjiAutoImport { enabled: bool },
     SetDjiTxQuickNoteSync { enabled: bool },
+    SetDjiPrimaryTxSlot { slot: u8 },
     SetDjiTxFloat32 { slot: usize, enabled: bool },
     SetDjiMicLedOff { enabled: bool },
     SetDjiNoiseCancellation { level: String },
