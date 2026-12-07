@@ -346,15 +346,15 @@
       },
       {
         "number": 863,
-        "reason": null,
-        "state": "open",
-        "updated_at": "2026-12-05T01:52:10Z"
+        "reason": "completed",
+        "state": "closed",
+        "updated_at": "2026-12-07T02:21:59Z"
       },
       {
         "number": 871,
         "reason": null,
         "state": "open",
-        "updated_at": "2026-12-06T20:33:33Z"
+        "updated_at": "2026-12-07T02:22:01Z"
       },
       {
         "number": 877,
@@ -369,7 +369,7 @@
         "updated_at": "2026-12-07T01:50:23Z"
       }
     ],
-    "main": "c2e975a9def12e7c8ed43059062ba492a5c6e007",
+    "main": "f6d99abdd58ca22a52ac438d4a0bf29b579d097e",
     "open_pulls": [],
     "pulls": [
       {
@@ -1680,7 +1680,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-07T01:52:54.003230Z",
+  "observed_at": "2026-12-07T02:25:16.427223Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -2638,7 +2638,7 @@
             }
           ],
           "id": "dji-mic-mini-2s-case-integration",
-          "next": "运行 ./scripts/install-macos.sh 更新签名版 /Applications/Koe.app 后按 #863 与 #871 完成桌面 UI 与真机验收。",
+          "next": "基础三动作（#863）已在 Helios 实机验证并关闭；后续扩展真机验收统一见 #871、#877、#879。",
           "status": "done",
           "summary": "PR #859（d8058bd）交付 RX IF4 Bulk 状态流与充电仓有界只读 WAV 导入；PR #864（6e6591a）结合 Helios 真机实测修复 DjiUsbBulkBridge 插件句柄生命周期（消除首包 0xe00002cd 秒断）、充电仓 NO NAME 双盘 TX01/TX02_MIC..._orig.wav 识别与标签区分、非 ASCII 词干边界守卫，以及 DJI 24-bit Broadcast WAV 含块头 +8 长度兼容。",
           "title": "DJI Mic Mini 2S 接收器联动与充电仓导入"
@@ -3644,7 +3644,7 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单：基础集成（#859/#864）签名版 Koe.app 30 秒三动作验收清单。",
+              "note": "已关闭：基础集成（#859/#864）30 秒三动作已在 Helios 签名版 Koe.app 实机验证通过。",
               "ref": 863
             },
             {
