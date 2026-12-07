@@ -125,6 +125,8 @@ impl KoeRuntime {
             self.auto_transcribe.remove(id);
             self.auto_summarize.remove(id);
         }
+        self.summary_validation_retried
+            .retain(|(rid, _)| !removed_ids.contains(rid));
         {
             let workspace = self.store.workspace();
             self.selection.detach_records(removed_ids, workspace);

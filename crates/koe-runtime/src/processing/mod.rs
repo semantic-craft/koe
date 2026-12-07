@@ -17,6 +17,7 @@ use std::time::Duration;
 enum CompletionError {
     Save(StoreError),
     Invalid(String),
+    InvalidMinutesJson(String),
 }
 impl From<StoreError> for CompletionError {
     fn from(error: StoreError) -> Self {
@@ -28,6 +29,7 @@ const MINUTES_INSTRUCTIONS: &str =
     "只写有来源的结论、行动和记忆。没有信息的栏目留空。若用户消息开头标明录音仍在继续，保留未决事项，不推测后续内容。";
 
 fn invalid_minutes(error: MinutesValidationError) -> CompletionError {
+    let retryable_json = matches!(error, MinutesValidationError::InvalidJson(_));
     let category = match error {
         MinutesValidationError::InvalidJson(_) => "JSON 格式或字段无效",
         MinutesValidationError::UnsupportedSchemaVersion(_) => "纪要格式版本不受支持",
@@ -37,7 +39,12 @@ fn invalid_minutes(error: MinutesValidationError) -> CompletionError {
         MinutesValidationError::BaselessRatioCalculation { .. } => "比例计算缺少同一句来源",
         MinutesValidationError::UncitedPercentageNumber { .. } => "百分比缺少来源",
     };
-    CompletionError::Invalid(format!("模型返回的纪要校验失败（{category}）"))
+    let message = format!("模型返回的纪要校验失败（{category}）");
+    if retryable_json {
+        CompletionError::InvalidMinutesJson(message)
+    } else {
+        CompletionError::Invalid(message)
+    }
 }
 
 pub(crate) enum StartError {
@@ -609,9 +616,11 @@ impl KoeRuntime {
                         self.dual_transcriptions
                             .remove(&(key.record_id.clone(), key.attempt));
                     }
+                    let is_invalid_minutes_json =
+                        matches!(error, CompletionError::InvalidMinutesJson(_));
                     let error = match error {
                         CompletionError::Save(e) => e.to_string(),
-                        CompletionError::Invalid(e) => e,
+                        CompletionError::Invalid(e) | CompletionError::InvalidMinutesJson(e) => e,
                     };
                     let recorded = match &work {
                         PendingWork::Transcription(key) | PendingWork::Summary(key) => {
@@ -638,10 +647,38 @@ impl KoeRuntime {
                             self.set_error(message);
                             break;
                         }
-                        Ok(()) => self.set_error(error),
+                        Ok(()) => {
+                            if is_invalid_minutes_json {
+                                if let PendingWork::Summary(ref key) = work {
+                                    if !self.is_quitting()
+                                        && self.text_provider_configured()
+                                        && self.summary_validation_retried.insert((
+                                            key.record_id.clone(),
+                                            key.input_revision,
+                                        ))
+                                    {
+                                        self.clear_error();
+                                        self.notice = Some(
+                                            "模型返回的纪要格式异常，正在自动重试一次…".into(),
+                                        );
+                                        self.auto_summarize.insert(key.record_id.clone());
+                                    } else {
+                                        self.set_error(error);
+                                    }
+                                } else {
+                                    self.set_error(error);
+                                }
+                            } else {
+                                self.set_error(error);
+                            }
+                        }
                     }
                 }
                 Ok(()) => {
+                    if let PendingWork::Summary(ref key) = work {
+                        self.summary_validation_retried
+                            .remove(&(key.record_id.clone(), key.input_revision));
+                    }
                     self.clear_error();
                 }
             }

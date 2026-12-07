@@ -419,6 +419,16 @@ impl TrackEnergy {
         self.prefix.get(start..=end)
     }
 
+    /// Total squared sample energy over `[start, end)` when fully covered by this track.
+    #[must_use]
+    pub fn window_energy(&self, start: u64, end: u64) -> Option<f64> {
+        if start >= end {
+            return None;
+        }
+        let samples = self.window(start, end)?;
+        Some(samples[samples.len() - 1] - samples[0])
+    }
+
     /// Both tracks must cover the whole interval. Keep a mixed ASR sentence
     /// intact when the candidate mic becomes dominant for a sustained 150 ms.
     pub fn dominated_by(&self, other: &Self, start: u64, end: u64) -> bool {

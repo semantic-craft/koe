@@ -471,3 +471,127 @@ fn successful_paid_result_survives_local_save_failure_without_resending() {
     assert_eq!(persisted["tasks"], completed["tasks"]);
     assert_eq!(persisted["memories"], completed["memories"]);
 }
+
+fn multi_chat_server(
+    answers: Vec<String>,
+) -> (
+    String,
+    std::sync::Arc<AtomicU64>,
+    thread::JoinHandle<()>,
+    TcpListener,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let observer = listener.try_clone().unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(AtomicU64::new(0));
+    let seen_thread = seen.clone();
+    let handle = thread::spawn(move || {
+        for answer in answers {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "runtime never sent expected chat request");
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fixture accept failed: {error}"),
+                }
+            };
+            let _ = read_http_request(&mut stream);
+            seen_thread.fetch_add(1, Ordering::Relaxed);
+            let body = json!({"choices":[{"message":{"content":answer}}]}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+            let _ = stream.flush();
+        }
+    });
+    (endpoint, seen, handle, observer)
+}
+
+#[test]
+fn summary_validation_failure_retries_once_and_stops_after_second_invalid_response() {
+    let valid_summary = json!({
+        "schemaVersion": 2,
+        "title": "Reading note",
+        "overview": DECISION,
+        "topics": [{"text": "Reading note", "summary": DECISION, "sources": ["S1"]}],
+        "decisions": [{"text": DECISION, "sources": ["S1"]}],
+        "actions": [],
+        "questions": [],
+        "terms": [],
+        "reviewItems": []
+    })
+    .to_string();
+
+    // Case 1: First response is invalid JSON, second succeeds automatically with 0 extra clicks.
+    {
+        let dir = Sandbox::new();
+        let note = dir.0.join("reading.txt");
+        fs::write(&note, format!("{DECISION}\n")).unwrap();
+        let (chat_endpoint, seen, chat, observer) =
+            multi_chat_server(vec!["not valid json at all".into(), valid_summary]);
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        command(
+            &mut runtime,
+            json!({"type":"configure_provider","apiKey":TEST_KEY,"model":"wire-fixture-model","chatEndpoint":chat_endpoint}),
+        );
+        let imported = command(&mut runtime, json!({"type":"import_file","path":note}));
+        let id = imported["selectedRecordId"].as_str().unwrap().to_string();
+        command(&mut runtime, json!({"type":"summarize","recordId":id}));
+        let completed = poll_until(&mut runtime, |rt| {
+            matches!(
+                rt.workspace().record(&id).unwrap().analysis,
+                AnalysisState::Ready { .. }
+            )
+        });
+        assert!(completed["error"].is_null());
+        assert_eq!(seen.load(Ordering::Relaxed), 2);
+        chat.join().unwrap();
+        assert_eq!(observer.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    // Case 2: Both responses are invalid JSON -> retries strictly once (total 2 requests), then fails cleanly.
+    {
+        let dir = Sandbox::new();
+        let note = dir.0.join("reading-bad.txt");
+        fs::write(&note, format!("{DECISION}\n")).unwrap();
+        let (chat_endpoint, seen, chat, observer) =
+            multi_chat_server(vec!["broken-1".into(), "broken-2".into()]);
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        command(
+            &mut runtime,
+            json!({"type":"configure_provider","apiKey":TEST_KEY,"model":"wire-fixture-model","chatEndpoint":chat_endpoint}),
+        );
+        let imported = command(&mut runtime, json!({"type":"import_file","path":note}));
+        let id = imported["selectedRecordId"].as_str().unwrap().to_string();
+        command(&mut runtime, json!({"type":"summarize","recordId":id}));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            runtime.poll_timers(5, NOW);
+            if matches!(
+                runtime.workspace().record(&id).unwrap().analysis,
+                AnalysisState::Failed { .. }
+            ) && seen.load(Ordering::Relaxed) >= 2
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for bounded retry failure");
+            thread::sleep(Duration::from_millis(5));
+        }
+        // Extra polls must never trigger a 3rd request.
+        for _ in 0..10 {
+            runtime.poll_timers(5, NOW);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(seen.load(Ordering::Relaxed), 2);
+        chat.join().unwrap();
+        assert_eq!(observer.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+}
