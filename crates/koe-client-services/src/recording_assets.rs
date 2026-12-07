@@ -629,7 +629,9 @@ pub fn sync_saved_device_audio(
                     wav.sync_all()?;
                     has_audio = true;
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    has_audio = true;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -951,7 +953,7 @@ pub fn reclaim_redundant_opus_wavs(
             continue;
         }
         let mut reader = BufReader::with_capacity(64 * 1024, opus_file);
-        let verified = OpusWave::verify_ogg_opus_decodable(&mut reader, WAV_SAMPLE_RATE, factory);
+        let verified = OpusWave::verify_ogg_opus_decodable(&mut reader, 8_000, factory);
         if !matches!(verified, Ok(true)) {
             continue;
         }

@@ -1537,10 +1537,8 @@ fn quick_note_cards_trim_unselected_segments_and_restore_on_selection() {
             .clone()
     };
 
-    // Newest card overall & per filter stays inspectable with full segments/topics/nextSteps.
     assert_eq!(card(&state, "qn-new-proj")["segments"].as_array().unwrap().len(), 5);
     assert_eq!(card(&state, "qn-new-inbox")["segments"].as_array().unwrap().len(), 5);
-    // Unselected non-filter-first cards keep only first-segment preview and drop heavy payload.
     let old_inbox = card(&state, "qn-old-inbox");
     assert_eq!(old_inbox["segments"].as_array().unwrap().len(), 1);
     assert_eq!(old_inbox["segments"][0]["text"], "qn-old-inbox 原文分段 0");
@@ -1552,7 +1550,6 @@ fn quick_note_cards_trim_unselected_segments_and_restore_on_selection() {
     assert!(old_proj["topics"].as_array().unwrap().is_empty());
     assert!(old_proj["nextSteps"].as_array().unwrap().is_empty());
 
-    // Selecting an unselected card restores its full segments, topics, and nextSteps immediately.
     let after = send(
         &mut rt,
         json!({"type": "select_quick_note_record", "recordId": "qn-old-inbox"}),

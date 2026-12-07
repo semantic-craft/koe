@@ -414,12 +414,17 @@ impl KoeRuntime {
                 .records()
                 .values()
                 .filter(|record| {
-                    let has_wav =
+                    let has_audio =
                         recording_assets::audio_path(&self.root, &record.aggregate.recording_id)
+                            .is_ok_and(|path| path.is_file())
+                            || recording_assets::opus_path(
+                                &self.root,
+                                &record.aggregate.recording_id,
+                            )
                             .is_ok_and(|path| path.is_file());
-                    should_recover_local_transcription(record, &configured_engine, has_wav)
+                    should_recover_local_transcription(record, &configured_engine, has_audio)
                         || (self.dji_case.recording_source(&record.aggregate.recording_id) == Some(DjiRecordingSource::LocalImport)
-                            && record.is_live() && has_wav
+                            && record.is_live() && has_audio
                             && matches!(record.analysis, AnalysisState::Idle)
                             && record.aggregate.spine.is_empty()
                             && is_free_local_speech_engine(&configured_engine))

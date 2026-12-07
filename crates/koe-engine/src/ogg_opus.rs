@@ -639,7 +639,6 @@ mod tests {
                 let payload = rng.next_bytes(payload_len);
                 let start = idx * FRAME_SIZE;
                 raw[start..start + payload_len].copy_from_slice(&payload);
-                // Ensure last non-zero byte matches trimmed frame expectation.
                 if raw[start + payload_len - 1] == 0 {
                     raw[start + payload_len - 1] = 0x7F;
                 }

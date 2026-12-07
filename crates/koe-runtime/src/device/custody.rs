@@ -997,7 +997,6 @@ mod tests {
         assert!(!wav_path.exists());
         assert!(opus_path.is_file());
 
-        // Start local transcription directly from .opus without writing any .wav shadow.
         runtime.dispatch_json(
             &json!({"type": "local_asr_readiness", "state": "ready", "message": "ready"})
                 .to_string(),
@@ -1021,7 +1020,6 @@ mod tests {
                 .unwrap()
         );
 
-        // Selecting the cold Opus record lazily materializes a valid playable .wav with bookmarks.
         let snap: Value = serde_json::from_str(&runtime.dispatch_json(
             &json!({"type": "select_record", "recordId": id}).to_string(),
             1_800_000_010,
@@ -1046,7 +1044,6 @@ mod tests {
             wav_path.to_string_lossy().as_ref()
         );
 
-        // Removing .wav while selected still allows playback & seek via on-demand re-materialization.
         fs::remove_file(&wav_path).unwrap();
         let play_snap: Value = serde_json::from_str(&runtime.dispatch_json(
             &json!({"type": "playback", "isPlaying": true}).to_string(),
@@ -1124,7 +1121,6 @@ mod tests {
             assert!(recording_assets::audio_path(&dir.0, kept).unwrap().is_file());
         }
 
-        // Undecodable Opus-only record opens without crashing playback asset contract.
         let bad_ogg = OggOpus::mux_raw_frames(&vec![0u8; 2 * OPUS_FRAME_BYTES]);
         recording_assets::save_opus(&dir.0, "bean-undecodable", &bad_ogg).unwrap();
         runtime
@@ -1159,5 +1155,21 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(bad_play["error"], "这条记录没有可播放的音频");
+
+        runtime.open_record("bean-cold", None).unwrap();
+        runtime.open_record("mic-only", None).unwrap();
+        let cold_wav = recording_assets::audio_path(&dir.0, "bean-cold").unwrap();
+        fs::remove_file(&cold_wav).unwrap();
+        let after_trash: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({"type": "trash_record", "recordId": "mic-only"}).to_string(),
+            1_800_000_030,
+        ))
+        .unwrap();
+        assert_eq!(after_trash["detail"]["id"], "bean-cold");
+        assert!(cold_wav.is_file());
+        assert_eq!(
+            after_trash["playback"]["asset"]["audioPath"],
+            cold_wav.to_string_lossy().as_ref()
+        );
     }
 }

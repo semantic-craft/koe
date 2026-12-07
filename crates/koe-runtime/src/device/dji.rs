@@ -458,7 +458,6 @@ impl DjiRuntime {
         self.ingest_usb_bytes(&bytes, now, offset)
     }
 
-    /// Returns sanitized complete frames for the boundary recorder and any DUML events.
     pub(crate) fn ingest_usb_bytes(
         &mut self,
         bytes: &[u8],
@@ -710,7 +709,7 @@ impl KoeRuntime {
         }
         changed |= self.reconcile_auto_stereo();
         let step_changed = self.finish_runtime_step(entry, changed);
-        if !safe.is_empty() {
+        if !safe.is_empty() || step_changed {
             self.flight_recorder.record(
                 crate::RuntimeInput::DispatchJson {
                     command: serde_json::json!({"type":"dji_usb_packet","hex":safe}),

@@ -245,7 +245,9 @@ impl KoeRuntime {
                 }
             }
             if s.saved && s.phase == SpeechPhase::DeferredReady {
-                if recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.exists()) {
+                if recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.exists())
+                    || recording_assets::opus_path(&self.root, id).is_ok_and(|p| p.is_file())
+                {
                     changed |= self.auto_transcribe.insert(id.clone());
                 }
             } else if s.saved && s.phase == (SpeechPhase::Completed { succeeded: true })

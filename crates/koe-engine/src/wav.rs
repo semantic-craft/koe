@@ -1095,12 +1095,15 @@ impl OpusWave {
     }
 
     /// Validates every OggS page magic, sequence, and CRC-32 through EOF along with
-    /// `OpusHead`/`OpusTags`, and confirms at least one audio packet decodes to non-empty PCM.
+    /// `OpusHead`/`OpusTags`, checks every packet is non-empty/non-zero, and decodes
+    /// all packets up to 2,500 (50 s) plus periodic 1-in-128 samples and the final packet.
     pub fn verify_ogg_opus_decodable<R: Read>(
         reader: &mut R,
         sample_rate: u32,
         factory: Option<OpusDecoderFactory>,
     ) -> io::Result<bool> {
+        const FULL_DECODE_PACKETS: usize = 2_500;
+        const SAMPLE_STRIDE: usize = 128;
         if !Self::is_valid_sample_rate(sample_rate) {
             return Ok(false);
         }
@@ -1108,16 +1111,45 @@ impl OpusWave {
             return Ok(false);
         };
         let mut pcm = Vec::new();
-        let mut decoded_any = false;
+        let mut packet_count = 0usize;
+        let mut all_valid = true;
+        let mut last_packet: Vec<u8> = Vec::new();
+        let mut last_was_decoded = false;
         match read_audio_packets(reader, |packet| {
-            pcm.clear();
-            if decode_packet_into(decoder.as_mut(), packet, &mut pcm) && !pcm.is_empty() {
-                decoded_any = true;
+            let trimmed = OggOpus::trim_trailing_zeros(packet);
+            if trimmed.is_empty() || (trimmed.len() == 1 && trimmed[0] == 0) {
+                all_valid = false;
                 return Ok(false);
             }
+            let should_decode =
+                packet_count < FULL_DECODE_PACKETS || packet_count.is_multiple_of(SAMPLE_STRIDE);
+            if should_decode {
+                pcm.clear();
+                if !decoder.decode_trimmed_packet(trimmed, &mut pcm) || pcm.is_empty() {
+                    all_valid = false;
+                    return Ok(false);
+                }
+                last_was_decoded = true;
+            } else {
+                last_packet.clear();
+                last_packet.extend_from_slice(trimmed);
+                last_was_decoded = false;
+            }
+            packet_count += 1;
             Ok(true)
         }) {
-            Ok(_) => Ok(decoded_any),
+            Ok(_) => {
+                if !all_valid || packet_count == 0 {
+                    return Ok(false);
+                }
+                if !last_was_decoded && !last_packet.is_empty() {
+                    pcm.clear();
+                    if !decoder.decode_trimmed_packet(&last_packet, &mut pcm) || pcm.is_empty() {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
             Err(e)
                 if matches!(
                     e.kind(),
