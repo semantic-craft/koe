@@ -157,7 +157,7 @@ class KoeComposeUiTest {
             capturedStartNs: Long?,
             samples: ShortArray,
             sampleCount: Int,
-            nowEpochSec: Long,
+            lastProjectedNowSec: Long, nowEpochSec: Long,
         ): PcmIngestReceipt = PcmIngestReceipt(currentSnapshot.generation, sequence + 1L, PcmIngestStatus.ACCEPTED)
 
         override fun sessionReportPlaybackProgress(

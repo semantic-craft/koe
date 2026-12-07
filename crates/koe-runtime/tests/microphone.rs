@@ -57,6 +57,7 @@ fn chunk(r: &mut KoeRuntime, t: &Value, seq: u64, samples: Vec<i16>) -> Value {
         sequence: seq,
         samples: &samples,
         timing: None,
+        last_projected_now_sec: 0,
         now: 100,
     });
     r.snapshot(100)

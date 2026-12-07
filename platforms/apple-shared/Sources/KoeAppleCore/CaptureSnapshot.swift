@@ -167,6 +167,204 @@ public struct ActiveCaptureSnapshot: Codable, Equatable, Sendable {
     public let level: Double?
 }
 
+extension CaptureLaneSnapshot {
+    func updatingNextSequence(_ nextSequence: UInt64) -> CaptureLaneSnapshot {
+        CaptureLaneSnapshot(
+            nextSequence: nextSequence,
+            sampleRate: sampleRate,
+            started: started,
+            stopped: stopped,
+            error: error,
+            interruption: interruption
+        )
+    }
+}
+
+extension MicrophoneSnapshot {
+    func updatingProgress(
+        lane: String,
+        nextSequence: UInt64,
+        durationMs: UInt64,
+        level: Double
+    ) -> MicrophoneSnapshot {
+        var updatedLanes = lanes
+        if let existingLane = updatedLanes[lane] {
+            updatedLanes[lane] = existingLane.updatingNextSequence(nextSequence)
+        }
+        return MicrophoneSnapshot(
+            recordId: recordId,
+            sessionId: sessionId,
+            lane: self.lane,
+            inputId: inputId,
+            inputLabel: inputLabel,
+            inputBadge: inputBadge,
+            phase: phase,
+            nextSequence: lane == self.lane ? nextSequence : self.nextSequence,
+            durationMs: durationMs,
+            level: level,
+            error: error,
+            interruption: interruption,
+            epoch: epoch,
+            clockNs: clockNs,
+            stereoSplit: stereoSplit,
+            lanes: updatedLanes
+        )
+    }
+}
+
+extension ActiveCaptureSnapshot {
+    func updatingProgress(durationMs: UInt64, level: Double) -> ActiveCaptureSnapshot {
+        ActiveCaptureSnapshot(
+            mode: mode,
+            phase: phase,
+            sourceLabel: sourceLabel,
+            durationMs: durationMs,
+            actions: actions,
+            error: error,
+            level: level
+        )
+    }
+}
+
+extension MeetingCoverageSnapshot {
+    func updatingAudioDuration(
+        _ durationMs: UInt64,
+        segments: [SegmentSnapshot]
+    ) -> MeetingCoverageSnapshot {
+        let nextAudioDurationMs = max(audioDurationMs, durationMs)
+        let maxEndMs = segments.reduce(UInt64(0)) { max($0, $1.endMs) }
+        let nextTranscribedMs: UInt64
+        let nextTranscriptPercent: Int
+        if nextAudioDurationMs > 0 {
+            if !segments.isEmpty && maxEndMs == 0 {
+                nextTranscribedMs = nextAudioDurationMs
+                nextTranscriptPercent = 100
+            } else {
+                let covered = min(maxEndMs, nextAudioDurationMs)
+                let (product, overflow) = covered.multipliedReportingOverflow(by: 100)
+                let pct = overflow ? 100 : min(100, Int(product / nextAudioDurationMs))
+                nextTranscribedMs = covered
+                nextTranscriptPercent = pct
+            }
+        } else if segments.isEmpty {
+            nextTranscribedMs = 0
+            nextTranscriptPercent = 0
+        } else {
+            nextTranscribedMs = 0
+            nextTranscriptPercent = 100
+        }
+        return MeetingCoverageSnapshot(
+            audioDurationMs: nextAudioDurationMs,
+            transcribedDurationMs: nextTranscribedMs,
+            transcriptPercent: nextTranscriptPercent,
+            totalSegments: totalSegments,
+            groundedSegments: groundedSegments,
+            minutesPercent: minutesPercent,
+            consolidationStage: consolidationStage,
+            consolidationLabel: consolidationLabel
+        )
+    }
+}
+
+extension LiveMinutesWorkspaceSnapshot {
+    func updatingCoverage(_ coverage: MeetingCoverageSnapshot?) -> LiveMinutesWorkspaceSnapshot {
+        LiveMinutesWorkspaceSnapshot(
+            isActive: isActive,
+            canStart: canStart,
+            phase: phase,
+            configured: configured,
+            sourceLabel: sourceLabel,
+            activeRecordId: activeRecordId,
+            selectedRecordId: selectedRecordId,
+            selectedTitle: selectedTitle,
+            minutesStale: minutesStale,
+            canSummarize: canSummarize,
+            error: error,
+            coverage: coverage,
+            segments: segments,
+            drafts: drafts,
+            liveSections: liveSections,
+            finalSections: finalSections,
+            actionItems: actionItems,
+            pastMeetings: pastMeetings
+        )
+    }
+}
+
+extension HostSnapshot {
+    public func updatingMicrophoneProgress(
+        generation: UInt64,
+        lane: String,
+        nextSequence: UInt64,
+        durationMs: UInt64,
+        level: Double
+    ) -> HostSnapshot {
+        let nextMicrophone = microphone?.updatingProgress(
+            lane: lane,
+            nextSequence: nextSequence,
+            durationMs: durationMs,
+            level: level
+        )
+        let nextActiveCapture = activeCapture?.updatingProgress(
+            durationMs: durationMs,
+            level: level
+        )
+        let nextWorkspaces: ModeWorkspacesSnapshot?
+        if let ws = workspaces,
+           nextActiveCapture?.mode == .meeting,
+           ws.liveMinutes.isActive,
+           let activeRecordId = ws.liveMinutes.activeRecordId,
+           activeRecordId == ws.liveMinutes.selectedRecordId,
+           activeRecordId == nextMicrophone?.recordId,
+           let coverage = ws.liveMinutes.coverage {
+            let nextCoverage = coverage.updatingAudioDuration(durationMs, segments: ws.liveMinutes.segments)
+            if nextCoverage != coverage {
+                nextWorkspaces = ModeWorkspacesSnapshot(
+                    picker: ws.picker,
+                    quickNote: ws.quickNote,
+                    allDay: ws.allDay,
+                    liveMinutes: ws.liveMinutes.updatingCoverage(nextCoverage)
+                )
+            } else {
+                nextWorkspaces = ws
+            }
+        } else {
+            nextWorkspaces = workspaces
+        }
+        return HostSnapshot(
+            platform: platform,
+            speech: speech,
+            appUpdate: appUpdate,
+            liveCaption: liveCaption,
+            microphone: nextMicrophone,
+            capture: capture,
+            dji: dji,
+            lifecycle: lifecycle,
+            activeCapture: nextActiveCapture,
+            workspaces: nextWorkspaces,
+            reviewCounts: reviewCounts,
+            version: version,
+            generation: generation,
+            section: section,
+            canGoBack: canGoBack,
+            selectedRecordId: selectedRecordId,
+            focusSegmentId: focusSegmentId,
+            records: records,
+            trashRecords: trashRecords,
+            undoTrash: undoTrash,
+            detail: detail,
+            tasks: tasks,
+            memories: memories,
+            ask: ask,
+            device: device,
+            provider: provider,
+            playback: playback,
+            error: error,
+            notice: notice
+        )
+    }
+}
+
 extension HostSessionStore {
     public func startCapture(_ mode: CaptureMode, stayOnPage: Bool = false) {
         send(.startCaptureMode(mode: mode, stayOnPage: stayOnPage))

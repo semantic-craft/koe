@@ -43,6 +43,7 @@ public final class KoeNativeBridge {
       boolean hasTiming,
       short[] samples,
       int sampleCount,
+      long lastProjectedNowSec,
       long nowEpochSec);
 
   public static native long[] nativeSessionReportPlaybackProgress(

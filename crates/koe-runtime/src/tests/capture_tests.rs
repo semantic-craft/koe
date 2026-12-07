@@ -332,6 +332,7 @@ fn accepted_bean_start_replaces_prior_scope_before_the_file_header() {
         sequence: 0,
         samples: &vec![100i16; 320],
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW,
     });
     assert_eq!(receipt.status, PcmIngestStatus::Accepted);
@@ -1362,6 +1363,7 @@ fn ordinary_microphone_start_defaults_to_quick_note_after_explicit_meeting() {
         sequence: 0,
         samples: &vec![100i16; 320],
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW,
     });
     assert_eq!(receipt.status, PcmIngestStatus::Accepted);

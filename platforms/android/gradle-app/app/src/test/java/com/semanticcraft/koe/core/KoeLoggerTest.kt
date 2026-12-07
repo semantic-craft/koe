@@ -38,7 +38,7 @@ class KoeLoggerTest {
             capturedStartNs: Long?,
             samples: ShortArray,
             sampleCount: Int,
-            nowEpochSec: Long,
+            lastProjectedNowSec: Long, nowEpochSec: Long,
         ): PcmIngestReceipt = PcmIngestReceipt(0L, 0L, PcmIngestStatus.REJECTED)
         override fun sessionReportPlaybackProgress(
             handle: Long,

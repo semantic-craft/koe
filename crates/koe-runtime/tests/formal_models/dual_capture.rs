@@ -570,6 +570,7 @@ fn dual_capture_real_code_trace_replay() {
         sequence: 0,
         samples: &samples,
         timing: Some((0, 1_000_000_000)),
+        last_projected_now_sec: 0,
         now: 1_800_000_000,
     });
     assert_eq!(r0.status, PcmIngestStatus::Accepted);
@@ -580,6 +581,7 @@ fn dual_capture_real_code_trace_replay() {
         sequence: 0,
         samples: &samples,
         timing: Some((0, 1_000_000_000)),
+        last_projected_now_sec: 0,
         now: 1_800_000_000,
     });
     assert_eq!(r1.status, PcmIngestStatus::Accepted);
@@ -650,6 +652,7 @@ fn dual_capture_real_code_trace_replay() {
         sequence: 1,
         samples: &samples,
         timing: Some((1, 3_000_000_000)),
+        last_projected_now_sec: 0,
         now: 1_800_000_001,
     });
     assert_eq!(r2.status, PcmIngestStatus::Accepted);
@@ -667,6 +670,7 @@ fn dual_capture_real_code_trace_replay() {
         sequence: 2,
         samples: &samples,
         timing: Some((1, 3_010_000_000)),
+        last_projected_now_sec: 0,
         now: 1_800_000_001,
     });
     assert_eq!(r3.status, PcmIngestStatus::Accepted);

@@ -73,7 +73,7 @@ fn session_lifecycle_has_no_seed_data_and_rejects_duplicate_writer() {
 fn receipt_abi_layouts_and_invalid_pointer_boundaries_reject_without_accepting() {
     assert_eq!(std::mem::size_of::<KoeOwnedBytes>(), 24);
     assert_eq!(std::mem::align_of::<KoeOwnedBytes>(), 8);
-    assert_eq!(std::mem::size_of::<KoePcmReceipt>(), 24);
+    assert_eq!(std::mem::size_of::<KoePcmReceipt>(), 56);
     assert_eq!(std::mem::align_of::<KoePcmReceipt>(), 8);
     assert_eq!(std::mem::size_of::<KoePlaybackReceipt>(), 40);
     assert_eq!(std::mem::align_of::<KoePlaybackReceipt>(), 8);
@@ -81,6 +81,7 @@ fn receipt_abi_layouts_and_invalid_pointer_boundaries_reject_without_accepting()
         KoePcmReceipt::default().status,
         PcmIngestStatus::Rejected as u32
     );
+    assert!(KoePcmReceipt::default().needs_full_snapshot);
     assert!(!KoePlaybackReceipt::default().applied);
 
     let ws = TempWorkspace::new("bounds");
@@ -126,6 +127,7 @@ fn receipt_abi_layouts_and_invalid_pointer_boundaries_reject_without_accepting()
             valid_samples.as_ptr(),
             valid_samples.len(),
             now,
+            now,
         );
         assert_eq!(bad_handle.status, PcmIngestStatus::Rejected as u32);
         assert_eq!(bad_handle.generation, 0);
@@ -142,6 +144,7 @@ fn receipt_abi_layouts_and_invalid_pointer_boundaries_reject_without_accepting()
             valid_samples.as_ptr(),
             valid_samples.len(),
             now,
+            now,
         );
         assert_eq!(null_str.status, PcmIngestStatus::Rejected as u32);
 
@@ -156,6 +159,7 @@ fn receipt_abi_layouts_and_invalid_pointer_boundaries_reject_without_accepting()
             false,
             std::ptr::null(),
             16,
+            now,
             now,
         );
         assert_eq!(
@@ -176,6 +180,7 @@ fn receipt_abi_layouts_and_invalid_pointer_boundaries_reject_without_accepting()
             std::ptr::null(),
             0,
             now,
+            now,
         );
         assert_eq!(empty_chunk.status, PcmIngestStatus::Rejected as u32);
         assert_eq!(empty_chunk.next_sequence, 0);
@@ -193,6 +198,7 @@ fn receipt_abi_layouts_and_invalid_pointer_boundaries_reject_without_accepting()
             false,
             valid_samples.as_ptr(),
             usize::MAX,
+            now,
             now,
         );
         assert_eq!(oversized_chunk.status, PcmIngestStatus::Rejected as u32);
@@ -249,6 +255,7 @@ fn ingest_pcm_handles_chunk0_dual_lanes_rejection_and_stale_session() {
     let sys_chunk_0: Vec<i16> = (0..960).map(|i| ((i % 97) * 113 - 4000) as i16).collect();
     let sys_chunk_1: Vec<i16> = (0..960).map(|i| ((i % 53) * 211 - 5000) as i16).collect();
 
+    let gen_before_r0 = koe_host_session_generation(session.handle());
     let r0 = session.ingest_pcm(PcmIngestInput {
         record_id: &rec,
         session_id: &ses,
@@ -256,10 +263,16 @@ fn ingest_pcm_handles_chunk0_dual_lanes_rejection_and_stale_session() {
         sequence: 0,
         timing: Some((0, base_clock_ns)),
         samples: &mic_chunk_0,
+        last_projected_now_sec: now,
         now: now + 1,
     });
     assert_eq!(r0.status, PcmIngestStatus::Accepted as u32);
+    assert_eq!(r0.prev_generation, gen_before_r0);
+    assert_eq!(r0.generation, gen_before_r0 + 1);
     assert_eq!(r0.next_sequence, 1);
+    assert_eq!(r0.duration_ms, 20);
+    assert_eq!(r0.now_epoch_sec, now + 1);
+    assert!(r0.needs_full_snapshot);
     assert_eq!(
         parse_snapshot(&session, now + 1)["records"]
             .as_array()
@@ -268,12 +281,13 @@ fn ingest_pcm_handles_chunk0_dual_lanes_rejection_and_stale_session() {
         1
     );
 
-    let steps: &[(&str, u64, u64, &[i16])] = &[
-        ("system", 0, base_clock_ns + 5_000_000, &sys_chunk_0),
-        ("microphone", 1, base_clock_ns + 20_000_000, &mic_chunk_1),
-        ("system", 1, base_clock_ns + 25_000_000, &sys_chunk_1),
+    let steps: &[(&str, u64, u64, &[i16], u64)] = &[
+        ("system", 0, base_clock_ns + 5_000_000, &sys_chunk_0, 25),
+        ("microphone", 1, base_clock_ns + 20_000_000, &mic_chunk_1, 40),
+        ("system", 1, base_clock_ns + 25_000_000, &sys_chunk_1, 45),
     ];
-    for &(lane, seq, ts_ns, samples) in steps {
+    let mut expected_prev_gen = r0.generation;
+    for &(lane, seq, ts_ns, samples, expected_duration_ms) in steps {
         let receipt = session.ingest_pcm(PcmIngestInput {
             record_id: &rec,
             session_id: &ses,
@@ -281,10 +295,17 @@ fn ingest_pcm_handles_chunk0_dual_lanes_rejection_and_stale_session() {
             sequence: seq,
             timing: Some((0, ts_ns)),
             samples,
+            last_projected_now_sec: now + 1,
             now: now + 2,
         });
         assert_eq!(receipt.status, PcmIngestStatus::Accepted as u32);
+        assert_eq!(receipt.prev_generation, expected_prev_gen);
+        assert_eq!(receipt.generation, expected_prev_gen + 1);
         assert_eq!(receipt.next_sequence, seq + 1);
+        assert_eq!(receipt.duration_ms, expected_duration_ms);
+        assert_eq!(receipt.now_epoch_sec, now + 2);
+        assert!(!receipt.needs_full_snapshot);
+        expected_prev_gen = receipt.generation;
     }
 
     let rejected = session.ingest_pcm(PcmIngestInput {
@@ -294,10 +315,12 @@ fn ingest_pcm_handles_chunk0_dual_lanes_rejection_and_stale_session() {
         sequence: 9,
         timing: Some((0, base_clock_ns + 40_000_000)),
         samples: &mic_chunk_0,
+        last_projected_now_sec: now + 2,
         now: now + 3,
     });
     assert_eq!(rejected.status, PcmIngestStatus::Rejected as u32);
     assert_eq!(rejected.next_sequence, 2);
+    assert!(rejected.needs_full_snapshot);
     assert!(parse_snapshot(&session, now + 3)["error"].is_string());
 
     for (stale_rec, stale_lane) in [("mic-stale", "microphone"), (rec.as_str(), "unknown")] {
@@ -308,10 +331,12 @@ fn ingest_pcm_handles_chunk0_dual_lanes_rejection_and_stale_session() {
             sequence: 0,
             timing: Some((0, base_clock_ns)),
             samples: &mic_chunk_0,
+            last_projected_now_sec: now + 3,
             now: now + 4,
         });
         assert_eq!(stale.status, PcmIngestStatus::StaleSession as u32);
         assert_eq!(stale.next_sequence, 0);
+        assert!(stale.needs_full_snapshot);
         assert!(parse_snapshot(&session, now + 4)["error"].is_null());
     }
 
@@ -338,6 +363,7 @@ fn ingest_pcm_handles_chunk0_dual_lanes_rejection_and_stale_session() {
         sequence: 2,
         timing: Some((0, base_clock_ns + 60_000_000)),
         samples: &mic_chunk_0,
+        last_projected_now_sec: now + 5,
         now: now + 6,
     });
     assert_eq!(post_stop.status, PcmIngestStatus::StaleSession as u32);
@@ -378,6 +404,7 @@ fn report_playback_progress_clamps_elides_duplicates_and_tracks_day_and_trash_wa
         sequence: 0,
         timing: Some((0, 1_000_000_000)),
         samples: &samples,
+        last_projected_now_sec: day1,
         now: day1,
     });
     assert_eq!(pcm.status, PcmIngestStatus::Accepted as u32);
@@ -564,6 +591,7 @@ fn ingest_pcm_rejects_sample_count_8193_without_advancing_sequence_or_generation
         sequence: 0,
         timing: None,
         samples: &oversized,
+        last_projected_now_sec: now,
         now,
     });
     assert_eq!(receipt.status, PcmIngestStatus::Rejected as u32);
@@ -621,6 +649,7 @@ fn binary_drains_transfer_non_empty_ble_frames_and_local_asr_effects() {
         sequence: 0,
         timing: None,
         samples: &[11i16, -22, 33, -44],
+        last_projected_now_sec: now,
         now,
     });
     assert_eq!(receipt.status, PcmIngestStatus::Accepted as u32);

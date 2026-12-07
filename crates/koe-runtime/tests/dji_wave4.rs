@@ -574,6 +574,7 @@ fn live_desktop_rx_stereo_lr_split_persists_both_lanes_respects_primary_tx_and_k
             sequence: seq,
             samples: &left_pcm,
             timing: Some((0, start_ns)),
+            last_projected_now_sec: 0,
             now: NOW,
         });
         assert_eq!(r1.next_sequence, seq + 1);
@@ -584,6 +585,7 @@ fn live_desktop_rx_stereo_lr_split_persists_both_lanes_respects_primary_tx_and_k
             sequence: seq,
             samples: &right_pcm,
             timing: Some((0, start_ns)),
+            last_projected_now_sec: 0,
             now: NOW,
         });
         assert_eq!(r2.next_sequence, seq + 1);

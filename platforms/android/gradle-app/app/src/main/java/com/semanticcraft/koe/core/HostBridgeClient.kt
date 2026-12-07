@@ -34,6 +34,7 @@ interface HostBridgeClient {
         capturedStartNs: Long?,
         samples: ShortArray,
         sampleCount: Int,
+        lastProjectedNowSec: Long,
         nowEpochSec: Long,
     ): PcmIngestReceipt
 
@@ -121,6 +122,7 @@ class JniHostBridgeClient : HostBridgeClient {
         capturedStartNs: Long?,
         samples: ShortArray,
         sampleCount: Int,
+        lastProjectedNowSec: Long,
         nowEpochSec: Long,
     ): PcmIngestReceipt {
         ensureLibrariesLoaded()
@@ -135,15 +137,21 @@ class JniHostBridgeClient : HostBridgeClient {
             capturedStartNs != null,
             samples,
             sampleCount,
+            lastProjectedNowSec,
             nowEpochSec,
         )
-        if (raw == null || raw.size < 3) {
-            return PcmIngestReceipt(0L, 0L, PcmIngestStatus.REJECTED)
+        if (raw == null || raw.size < 8) {
+            return PcmIngestReceipt(0L, 0L, 0L, 0L, nowEpochSec, 0.0, PcmIngestStatus.REJECTED, true)
         }
         return PcmIngestReceipt(
             generation = raw[0],
-            nextSequence = raw[1],
-            status = PcmIngestStatus.fromCode(raw[2].toInt()),
+            prevGeneration = raw[1],
+            nextSequence = raw[2],
+            durationMs = raw[3],
+            nowEpochSec = raw[4],
+            level = raw[5].toDouble() / 1_000.0,
+            status = PcmIngestStatus.fromCode(raw[6].toInt()),
+            needsFullSnapshot = raw[7] != 0L,
         )
     }
 

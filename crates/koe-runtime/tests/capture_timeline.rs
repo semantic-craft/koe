@@ -67,6 +67,7 @@ fn chunk(
         sequence: seq,
         samples: &samples,
         timing: Some((epoch, ns)),
+        last_projected_now_sec: 0,
         now: 100,
     });
     r.snapshot(100)

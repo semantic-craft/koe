@@ -376,6 +376,7 @@ fn replay_dual_lane_microphone_fault_and_pause_recovery_reproduces_identically_w
             sequence: 0,
             samples: &distinctive_samples,
             timing: Some((0, 1_000_000_000)),
+            last_projected_now_sec: 0,
             now,
         });
         assert_eq!(ok.status, PcmIngestStatus::Accepted);
@@ -389,6 +390,7 @@ fn replay_dual_lane_microphone_fault_and_pause_recovery_reproduces_identically_w
         sequence: 5,
         samples: &distinctive_samples,
         timing: Some((0, 1_010_000_000)),
+        last_projected_now_sec: 0,
         now,
     });
     assert_eq!(gap.status, PcmIngestStatus::Rejected);
@@ -426,6 +428,7 @@ fn replay_dual_lane_microphone_fault_and_pause_recovery_reproduces_identically_w
             sequence: 1,
             samples: &distinctive_samples,
             timing: Some((1, 2_000_000_000)),
+            last_projected_now_sec: 0,
             now: now + 2,
         });
         assert_eq!(resumed.status, PcmIngestStatus::Accepted);

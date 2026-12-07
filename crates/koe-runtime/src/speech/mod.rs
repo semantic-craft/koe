@@ -99,6 +99,10 @@ impl SpeechSession {
         self.phase.is_terminal()
     }
 
+    pub(crate) const fn is_draining(&self) -> bool {
+        matches!(self.phase, SpeechPhase::Draining)
+    }
+
     pub(crate) fn capture_source(&self) -> Option<CaptureOrigin> {
         self.source
     }
@@ -157,7 +161,7 @@ impl SpeechSession {
         })
     }
 
-    pub(in crate::speech) const fn is_deferred_batch(&self) -> bool {
+    pub(crate) const fn is_deferred_batch(&self) -> bool {
         matches!(self.backend, SpeechBackend::CloudDeferredBatch)
     }
 

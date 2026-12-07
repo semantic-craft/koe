@@ -60,6 +60,7 @@ fn chunk(r: &mut KoeRuntime, t: &Value, lane: &str, seq: u64, n: i16) -> Value {
         sequence: seq,
         samples: &samples,
         timing: None,
+        last_projected_now_sec: 0,
         now: 100,
     });
     r.snapshot(100)
@@ -244,6 +245,7 @@ fn timed_chunk(r: &mut KoeRuntime, t: &Value, lane: &str, seq: u64, epoch: u64, 
         sequence: seq,
         samples: &samples,
         timing: Some((epoch, ns)),
+        last_projected_now_sec: 0,
         now: 100,
     });
     let s = r.snapshot(100);

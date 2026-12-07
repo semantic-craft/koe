@@ -8,7 +8,7 @@ use koe_engine::SegmentDecision;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
     Starting,
     Recording,
@@ -68,6 +68,16 @@ pub(crate) struct MicrophoneStatus<'a> {
     pub interruption: Option<&'a str>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct PcmMicMeta {
+    record_id: String,
+    phase: Phase,
+    lane_count: usize,
+    save_error: Option<String>,
+    interruption: Option<String>,
+    lane_error: Option<String>,
+}
+
 impl MicrophoneSession {
     pub(crate) fn uses_dji_input(&self) -> bool { self.dji_input }
     pub(crate) fn set_dji_tx_slot(&mut self, slot: usize) {
@@ -78,6 +88,39 @@ impl MicrophoneSession {
     }
     pub(crate) fn lane_count(&self) -> usize {
         self.lanes.len()
+    }
+    pub(crate) fn duration_ms(&self) -> u64 {
+        let lane_ms = self
+            .lanes
+            .values()
+            .map(|l| {
+                l.timeline
+                    .last()
+                    .and_then(|s| s.end_ns(l.sample_rate?))
+                    .map_or_else(
+                        || l.asset.as_ref().map_or(0, |a| a.duration_ms()),
+                        |n| n / 1_000_000,
+                    )
+            })
+            .max()
+            .unwrap_or(0);
+        lane_ms + self.segment_offset_ns / 1_000_000
+    }
+    pub(crate) fn level_milli(&self) -> u32 {
+        (self.level.clamp(0.0, 1.0) * 1000.0).round() as u32
+    }
+    pub(crate) fn pcm_meta(&self, lane: &str) -> PcmMicMeta {
+        PcmMicMeta {
+            record_id: self.current_record_id.clone(),
+            phase: self.phase,
+            lane_count: self.lanes.len(),
+            save_error: self.save_error.clone(),
+            interruption: self
+                .lanes
+                .values()
+                .find_map(|l| l.interruption.clone()),
+            lane_error: self.lanes.get(lane).and_then(|l| l.save_error.clone()),
+        }
     }
     pub(crate) fn current_record_id(&self) -> &str {
         &self.current_record_id
@@ -258,6 +301,11 @@ impl KoeRuntime {
         if !m.can_pause() {
             return Err("当前录音尚不能暂停".into());
         }
+        for lane in m.lanes.values_mut() {
+            if let Some(asset) = lane.asset.as_mut() {
+                asset.flush_durable()?;
+            }
+        }
         m.phase = Phase::Pausing;
         m.level = 0.0;
         if let Some(vad) = &mut self.captures.all_day_vad {
@@ -287,6 +335,9 @@ impl KoeRuntime {
         };
         if sequence != l.next_sequence {
             return Err("仍有音频等待保存".into());
+        }
+        if let Some(asset) = l.asset.as_mut() {
+            asset.flush_durable()?;
         }
         l.paused = true;
         m.level = 0.0;
@@ -597,7 +648,8 @@ impl KoeRuntime {
                     } else {
                         (sum_sq / samples.len() as f64).sqrt()
                     };
-                    let level = (rms * 4.0).clamp(0.0, 1.0);
+                    let level_milli = ((rms * 4.0).clamp(0.0, 1.0) * 1000.0).round() as u32;
+                    let level = f64::from(level_milli) / 1000.0;
                     m.level = if lane == "dji_tx2" {
                         m.level.max(level)
                     } else {
@@ -1085,20 +1137,7 @@ impl KoeRuntime {
 
     pub(crate) fn microphone_status(&self) -> Option<MicrophoneStatus<'_>> {
         let m = self.active_capture.microphone()?;
-        let duration_ms = m
-            .lanes
-            .values()
-            .map(|l| {
-                l.timeline
-                    .last()
-                    .and_then(|s| s.end_ns(l.sample_rate?))
-                    .map_or_else(
-                        || l.asset.as_ref().map_or(0, |a| a.duration_ms()),
-                        |n| n / 1_000_000,
-                    )
-            })
-            .max()
-            .unwrap_or(0);
+        let duration_ms = m.duration_ms();
         let (input_label, input_badge) = if m.uses_dji_input() {
             (self.dji.display_name(), "DJI 专属".to_string())
         } else if m.input_id.is_empty() {
@@ -1127,7 +1166,7 @@ impl KoeRuntime {
                 Phase::Cancelling => "cancelling",
                 Phase::Saving => "saving",
             },
-            duration_ms: duration_ms + m.segment_offset_ns / 1_000_000,
+            duration_ms,
             input_label,
             input_badge,
             interruption: m.lanes.values().find_map(|l| l.interruption.as_deref()),

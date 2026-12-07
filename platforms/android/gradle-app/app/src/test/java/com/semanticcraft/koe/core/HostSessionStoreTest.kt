@@ -69,7 +69,7 @@ class HostSessionStoreTest {
             capturedStartNs: Long?,
             samples: ShortArray,
             sampleCount: Int,
-            nowEpochSec: Long,
+            lastProjectedNowSec: Long, nowEpochSec: Long,
         ): PcmIngestReceipt = PcmIngestReceipt(1L, sequence + 1L, PcmIngestStatus.ACCEPTED)
 
         override fun sessionReportPlaybackProgress(

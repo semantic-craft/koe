@@ -606,6 +606,7 @@ fn active_microphone_ble_and_cloud_guards_block_trash_and_preserve_staging_asset
             sequence: 0,
             samples: &vec![42; 320],
             timing: None,
+            last_projected_now_sec: 0,
             now: NOW,
         });
         assert_eq!(receipt.status, koe_runtime::PcmIngestStatus::Accepted);
@@ -843,6 +844,7 @@ fn permanent_purge_empty_trash_and_30_day_expiry_unlink_assets_and_survive_reope
             sequence: 0,
             samples: &vec![9; 320],
             timing: None,
+            last_projected_now_sec: 0,
             now: NOW,
         });
         assert_eq!(receipt.status, koe_runtime::PcmIngestStatus::Accepted);
@@ -1370,6 +1372,7 @@ fn trashing_ended_meeting_or_idle_all_day_clears_zombie_live_minutes_scope() {
         sequence: 0,
         samples: &vec![42; 320],
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW,
     });
     assert_eq!(receipt.status, koe_runtime::PcmIngestStatus::Accepted);
@@ -1421,6 +1424,7 @@ fn trashing_ended_meeting_or_idle_all_day_clears_zombie_live_minutes_scope() {
         sequence: 0,
         samples: &vec![42; 320],
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW + 3,
     });
     assert_eq!(receipt.status, koe_runtime::PcmIngestStatus::Accepted);

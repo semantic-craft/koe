@@ -128,6 +128,7 @@ impl MicDriver {
                 sequence: self.seq,
                 timing: Some((self.epoch, start_ns)),
                 samples: &chunk,
+                last_projected_now_sec: 0,
                 now: now(),
             });
             if receipt.status != 0 {

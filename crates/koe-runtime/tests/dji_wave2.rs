@@ -189,6 +189,7 @@ fn record_live_dji_quicknote(rt: &mut KoeRuntime, start_sec: u64, duration_sec: 
             sequence: seq,
             samples: &chunk,
             timing: Some((0, 1_000_000_000 + seq * 250_000_000)),
+            last_projected_now_sec: 0,
             now: start_sec + seq / 4,
         });
         assert_eq!(receipt.next_sequence, seq + 1);
@@ -260,6 +261,7 @@ fn tx_button_toggles_desktop_quicknote_and_guards_meeting_and_offline() {
         sequence: 0,
         samples: &samples,
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW + 1,
     });
     assert_eq!(receipt.next_sequence, 1);
@@ -851,6 +853,7 @@ fn charging_case_does_not_attach_backup_to_in_flight_recording() {
             sequence: seq,
             samples: &chunk,
             timing: Some((0, 1_000_000_000 + seq * 250_000_000)),
+            last_projected_now_sec: 0,
             now: NOW + seq / 4,
         });
     }

@@ -22,6 +22,7 @@ pub struct CaptureAsset {
     target: PathBuf,
     sample_rate: u32,
     samples: u64,
+    samples_since_sync: u64,
     published: bool,
 }
 impl CaptureAsset {
@@ -45,6 +46,7 @@ impl CaptureAsset {
             target,
             sample_rate,
             samples: 0,
+            samples_since_sync: 0,
             published: false,
         })
     }
@@ -70,9 +72,24 @@ impl CaptureAsset {
             koe_engine::wav::OpusWave::wav_header_with_rate((next * 2) as u32, self.sample_rate);
         self.file.seek(SeekFrom::Start(0)).map_err(io_error)?;
         self.file.write_all(&header).map_err(io_error)?;
-        self.file.sync_data().map_err(io_error)?;
+        let pending_sync = self.samples_since_sync.saturating_add(samples.len() as u64);
+        let sync_threshold = u64::from(self.sample_rate).saturating_mul(2);
+        if pending_sync >= sync_threshold {
+            self.file.sync_data().map_err(io_error)?;
+            self.samples_since_sync = 0;
+        } else {
+            self.samples_since_sync = pending_sync;
+        }
         self.samples = next;
         Ok(AppendOutcome::Written)
+    }
+    /// Flushes any buffered writes since the last periodic barrier to durable storage.
+    pub fn flush_durable(&mut self) -> Result<(), String> {
+        if !self.published && self.samples_since_sync > 0 {
+            self.file.sync_data().map_err(io_error)?;
+            self.samples_since_sync = 0;
+        }
+        Ok(())
     }
     /// Recovers a validated, durably checkpointed stream after its producer has exited.
     pub fn recover(root: &Path, id: &str) -> Result<Option<u64>, String> {
@@ -148,6 +165,7 @@ impl CaptureAsset {
             self.file.write_all(&header).map_err(io_error)?;
             self.file.set_len(44 + u64::from(size)).map_err(io_error)?;
             self.file.sync_all().map_err(io_error)?;
+            self.samples_since_sync = 0;
             publish_staging_file(&self.staging, &self.target).map_err(io_error)?;
             self.published = true;
         }
@@ -314,6 +332,45 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(!target.exists());
         assert!(!stale_tmp.exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn periodic_sync_resets_every_two_seconds_and_flush_durable_recovers_unsynced_chunks() {
+        let root = std::env::temp_dir().join(format!(
+            "koe-periodic-sync-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let id = "mic-periodic-sync";
+        let mut asset = CaptureAsset::create(&root, id, 16_000).unwrap();
+        let chunk = vec![123i16; 4_000];
+        for i in 1..=7u64 {
+            assert_eq!(asset.append(&chunk).unwrap(), AppendOutcome::Written);
+            assert_eq!(asset.samples_since_sync, i * 4_000);
+        }
+        assert_eq!(asset.append(&chunk).unwrap(), AppendOutcome::Written);
+        assert_eq!(asset.samples_since_sync, 0);
+
+        assert_eq!(asset.append(&chunk).unwrap(), AppendOutcome::Written);
+        assert_eq!(asset.samples_since_sync, 4_000);
+        asset.flush_durable().unwrap();
+        assert_eq!(asset.samples_since_sync, 0);
+        asset.flush_durable().unwrap();
+        assert_eq!(asset.samples_since_sync, 0);
+
+        assert_eq!(asset.append(&chunk).unwrap(), AppendOutcome::Written);
+        assert_eq!(asset.samples_since_sync, 4_000);
+        drop(asset);
+
+        let recovered_ms = CaptureAsset::recover(&root, id)
+            .unwrap()
+            .expect("unsynced written chunks must still recover after process exit");
+        assert_eq!(recovered_ms, 2_500);
+        CaptureAsset::release_recovered(&root, id).unwrap();
 
         fs::remove_dir_all(&root).unwrap();
     }

@@ -102,6 +102,7 @@ fn begin_mode(runtime: &mut KoeRuntime, endpoint: &str, mode: &str) -> (Value, u
         sequence: 0,
         samples: &vec![100i16; 3200],
         timing: None,
+        last_projected_now_sec: 0,
         now: 100,
     });
     let effects = runtime.drain_local_asr_effects();

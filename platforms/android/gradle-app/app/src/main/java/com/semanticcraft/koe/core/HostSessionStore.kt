@@ -278,10 +278,30 @@ class HostSessionStore(
     fun ingestMicrophonePcm(
         recordId: String, sessionId: String, lane: String, sequence: Long, epoch: Long,
         capturedStartNs: Long?, samples: ShortArray, sampleCount: Int = samples.size, nowEpochSec: Long = 0L,
-    ): PcmIngestReceipt = synchronized(stateLock) {
-        if (handle == 0L) return PcmIngestReceipt(0L, 0L, PcmIngestStatus.REJECTED)
-        setNativeErrorLocked(null)
-        bridge.sessionIngestPcm(handle, recordId, sessionId, lane, sequence, epoch, capturedStartNs, samples, sampleCount, nowEpochSec)
+    ): PcmIngestReceipt {
+        var changedSnapshot: HostSnapshot? = null
+        var publishedSeq = 0L
+        val receipt = synchronized(stateLock) {
+            if (handle == 0L) return PcmIngestReceipt(0L, 0L, PcmIngestStatus.REJECTED)
+            setNativeErrorLocked(null)
+            val raw = bridge.sessionIngestPcm(
+                handle, recordId, sessionId, lane, sequence, epoch,
+                capturedStartNs, samples, sampleCount, lastProjectedNowSec, nowEpochSec,
+            )
+            if (raw.status == PcmIngestStatus.ACCEPTED && !raw.needsFullSnapshot &&
+                raw.prevGeneration == currentSnapshot.generation && requestGate.acceptRustGeneration(raw.generation)
+            ) {
+                val next = currentSnapshot.updatingMicrophoneProgress(
+                    raw.generation, lane, raw.nextSequence, raw.durationMs, raw.level,
+                )
+                publishedSeq = commitFastPathLocked(next, raw.nowEpochSec)
+                slices.updateMicrophoneProgress(next.activeCapture, next.workspaces?.liveMinutes?.coverage)
+                changedSnapshot = next
+            }
+            raw
+        }
+        notifySnapshotPublished(changedSnapshot, publishedSeq)
+        return receipt
     }
 
     fun reportPlaybackProgress(
@@ -302,15 +322,8 @@ class HostSessionStore(
                 receipt.prevGeneration != currentSnapshot.generation ||
                     !requestGate.acceptRustGeneration(receipt.generation) -> needsFullRefresh = true
                 else -> {
-                    val next = currentSnapshot.updatingPlayback(
-                        generation = receipt.generation,
-                        positionMs = receipt.positionMs,
-                        isPlaying = receipt.isPlaying,
-                    )
-                    currentSnapshot = next
-                    publishSequence += 1L
-                    publishedSeq = publishSequence
-                    lastProjectedNowSec = receipt.nowEpochSec
+                    val next = currentSnapshot.updatingPlayback(receipt.generation, receipt.positionMs, receipt.isPlaying)
+                    publishedSeq = commitFastPathLocked(next, receipt.nowEpochSec)
                     slices.updatePlayback(next.playback)
                     changedSnapshot = next
                 }
@@ -322,6 +335,13 @@ class HostSessionStore(
         } else if (minRefreshGeneration != null) {
             refreshSnapshotIfNeeded(minRefreshGeneration, nowEpochSec)
         }
+    }
+
+    private fun commitFastPathLocked(next: HostSnapshot, projectedNowSec: Long): Long {
+        currentSnapshot = next
+        publishSequence += 1L
+        if (projectedNowSec > 0L) lastProjectedNowSec = projectedNowSec
+        return publishSequence
     }
 
     fun ingestBleChunk(bytes: ByteArray, nowEpochSec: Long = 0L) {
@@ -422,14 +442,6 @@ class HostSessionStore(
         onSnapshotChanged?.invoke(snapshot)
     }
 
-    private class ApplySnapshotResult(
-        val accepted: Boolean,
-        val changed: HostSnapshot? = null,
-        val publishSequence: Long = 0L,
-        val error: String? = null,
-        val diagnostic: KoeLogger.PendingError? = null,
-    )
-
     private fun snapshotFailureLocked(message: String, diagnostic: KoeLogger.PendingError? = null): ApplySnapshotResult {
         setNativeErrorLocked(message)
         return ApplySnapshotResult(false, error = message, diagnostic = diagnostic)
@@ -473,15 +485,7 @@ class HostSessionStore(
     private fun recordTraceLocked(kind: String, name: String, errorDetail: String? = null) {
         if (verificationTrace && kind == "snapshot" && nativeError == null && currentSnapshot.error == null) return
         traceBuffer.append(
-            HostTraceEntry(
-                kind = kind,
-                name = name,
-                generation = currentSnapshot.generation,
-                section = currentSnapshot.section,
-                hasError = (nativeError ?: currentSnapshot.error) != null,
-                timestampEpochMs = clockEpochMs().coerceAtLeast(0L),
-                errorDetail = errorDetail?.let(KoeLogger::redact),
-            ),
+            buildHostTraceEntry(kind, name, currentSnapshot, nativeError, clockEpochMs(), errorDetail),
         )
     }
 

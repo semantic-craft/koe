@@ -168,6 +168,7 @@ fn capture_asset_append_fault_forces_early_stop_and_recovers_cleanly_on_retry_in
             sequence: 0,
             samples: &payload,
             timing: None,
+            last_projected_now_sec: 0,
             now,
         });
         assert_eq!(receipt.status, PcmIngestStatus::Rejected);
@@ -192,6 +193,7 @@ fn capture_asset_append_fault_forces_early_stop_and_recovers_cleanly_on_retry_in
             sequence: 0,
             samples: &payload,
             timing: None,
+            last_projected_now_sec: 0,
             now,
         });
         assert_eq!(retry.status, PcmIngestStatus::Accepted);

@@ -160,6 +160,8 @@ pub struct PcmIngestInput<'a> {
     pub timing: Option<(u64, u64)>,
     /// PCM16 sample slice.
     pub samples: &'a [i16],
+    /// Last projected Unix epoch second cached by the host (`0` when unknown).
+    pub last_projected_now_sec: u64,
     /// Wall-clock timestamp in Unix epoch seconds.
     pub now: u64,
 }
@@ -253,6 +255,7 @@ impl HostSessionGuard {
                 chunk.timing.is_some(),
                 ptr,
                 chunk.samples.len(),
+                chunk.last_projected_now_sec,
                 chunk.now,
             )
         }

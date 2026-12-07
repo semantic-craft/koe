@@ -128,7 +128,7 @@ internal class StatefulPlaybackBridgeClient(
         capturedStartNs: Long?,
         samples: ShortArray,
         sampleCount: Int,
-        nowEpochSec: Long,
+        lastProjectedNowSec: Long, nowEpochSec: Long,
     ): PcmIngestReceipt = PcmIngestReceipt(snapshot.generation, sequence + 1L, PcmIngestStatus.ACCEPTED)
 
     override fun sessionReportPlaybackProgress(

@@ -142,7 +142,7 @@ class AndroidBleTeardownAndScanFailureTest {
         override fun sessionIngestPcm(
             handle: Long, recordId: String, sessionId: String, lane: String,
             sequence: Long, epoch: Long, capturedStartNs: Long?,
-            samples: ShortArray, sampleCount: Int, nowEpochSec: Long,
+            samples: ShortArray, sampleCount: Int, lastProjectedNowSec: Long, nowEpochSec: Long,
         ): PcmIngestReceipt = PcmIngestReceipt(snapshot.generation, 0L, PcmIngestStatus.REJECTED)
 
         override fun sessionReportPlaybackProgress(

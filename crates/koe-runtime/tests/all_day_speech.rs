@@ -37,6 +37,7 @@ fn audio(r: &mut KoeRuntime, t: &Value, sequence: u64, n: usize) -> Value {
         sequence,
         samples: &samples,
         timing: None,
+        last_projected_now_sec: 0,
         now: 100,
     });
     r.snapshot(100)
@@ -304,6 +305,7 @@ fn all_day_seals_records_without_restarting_the_native_audio_producer() {
         sequence,
         samples: &vec![100i16; 320],
         timing: None,
+        last_projected_now_sec: 0,
         now: next_day,
     });
     let s: Value = r.snapshot(next_day);
@@ -606,6 +608,7 @@ fn timed_all_day_pause_after_rotation_keeps_one_clock_coordinate() {
             sequence,
             samples: &samples,
             timing: Some((0, clock + n as u64 * 62500 + 10_000_000)),
+            last_projected_now_sec: 0,
             now: 100,
         });
         let s = r.snapshot(100);
@@ -632,6 +635,7 @@ fn timed_all_day_pause_after_rotation_keeps_one_clock_coordinate() {
         sequence,
         samples: &vec![20i16; 320],
         timing: Some((1, resumed_at)),
+        last_projected_now_sec: 0,
         now: 100,
     });
     let s = r.snapshot(100);

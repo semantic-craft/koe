@@ -8,13 +8,32 @@ public enum PcmIngestStatus: UInt32, Equatable, Sendable {
 
 public struct PcmIngestReceipt: Equatable, Sendable {
     public let generation: UInt64
+    public let prevGeneration: UInt64
     public let nextSequence: UInt64
+    public let durationMs: UInt64
+    public let nowEpochSec: UInt64
+    public let level: Double
     public let status: PcmIngestStatus
+    public let needsFullSnapshot: Bool
 
-    public init(generation: UInt64, nextSequence: UInt64, status: PcmIngestStatus) {
+    public init(
+        generation: UInt64,
+        prevGeneration: UInt64 = 0,
+        nextSequence: UInt64,
+        durationMs: UInt64 = 0,
+        nowEpochSec: UInt64 = 0,
+        level: Double = 0.0,
+        status: PcmIngestStatus,
+        needsFullSnapshot: Bool = true
+    ) {
         self.generation = generation
+        self.prevGeneration = prevGeneration
         self.nextSequence = nextSequence
+        self.durationMs = durationMs
+        self.nowEpochSec = nowEpochSec
+        self.level = level
         self.status = status
+        self.needsFullSnapshot = needsFullSnapshot
     }
 }
 
@@ -220,6 +239,18 @@ extension HostSessionStore {
         if isUISlicesActive {
             let nextNav = NavigationChromeSlice(snapshot: snapshot, nativeError: nativeError)
             if navigation != nextNav { navigation = nextNav }
+        } else {
+            hasDeferredSliceReconcile = true
+        }
+    }
+
+    func syncMicrophoneProgressSlices() {
+        if isUISlicesActive {
+            if activeCapture != snapshot.activeCapture { activeCapture = snapshot.activeCapture }
+            let nextActions = snapshot.activeCapture?.actions ?? []
+            if activeCaptureActions != nextActions { activeCaptureActions = nextActions }
+            let nextCoverage = snapshot.workspaces?.liveMinutes.coverage
+            if liveMinutesCoverage != nextCoverage { liveMinutesCoverage = nextCoverage }
         } else {
             hasDeferredSliceReconcile = true
         }

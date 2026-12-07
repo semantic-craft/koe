@@ -149,16 +149,21 @@ jbyteArray owned_bytes_to_byte_array(JNIEnv *env, KoeOwnedBytes bytes) {
 }
 
 jlongArray make_pcm_receipt_array(JNIEnv *env, const KoePcmReceipt &receipt) {
-  jlongArray out = env->NewLongArray(3);
+  jlongArray out = env->NewLongArray(8);
   if (out == nullptr || env->ExceptionCheck()) {
     return nullptr;
   }
-  const jlong values[3] = {
+  const jlong values[8] = {
       static_cast<jlong>(receipt.generation),
+      static_cast<jlong>(receipt.prev_generation),
       static_cast<jlong>(receipt.next_sequence),
+      static_cast<jlong>(receipt.duration_ms),
+      static_cast<jlong>(receipt.now_epoch_sec),
+      static_cast<jlong>(receipt.level_milli),
       static_cast<jlong>(receipt.status),
+      receipt.needs_full_snapshot ? 1 : 0,
   };
-  env->SetLongArrayRegion(out, 0, 3, values);
+  env->SetLongArrayRegion(out, 0, 8, values);
   if (env->ExceptionCheck()) {
     return nullptr;
   }
@@ -386,10 +391,11 @@ Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionIngestPcm(
     JNIEnv *env, jclass, jlong handle, jbyteArray recordId,
     jbyteArray sessionId, jbyteArray lane, jlong sequence, jlong epoch,
     jlong capturedStartNs, jboolean hasTiming, jshortArray samples,
-    jint sampleCount, jlong nowEpochSec) {
-  const KoePcmReceipt rejected{0, 0, kPcmStatusRejected, 0};
+    jint sampleCount, jlong lastProjectedNowSec, jlong nowEpochSec) {
+  const KoePcmReceipt rejected{0, 0, 0, 0, 0, 0, kPcmStatusRejected, true, {0}};
   if (handle <= 0 || sequence < 0 || epoch < 0 || capturedStartNs < 0 ||
-      nowEpochSec < 0 || sampleCount < 0 || sampleCount > kMaxPcmSamples) {
+      lastProjectedNowSec < 0 || nowEpochSec < 0 || sampleCount < 0 ||
+      sampleCount > kMaxPcmSamples) {
     return make_pcm_receipt_array(env, rejected);
   }
   try {
@@ -432,6 +438,7 @@ Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionIngestPcm(
         lane_name.c_str(), static_cast<uint64_t>(sequence),
         static_cast<uint64_t>(epoch), static_cast<uint64_t>(capturedStartNs),
         hasTiming == JNI_TRUE, pcm_ptr, static_cast<size_t>(sampleCount),
+        static_cast<uint64_t>(lastProjectedNowSec),
         static_cast<uint64_t>(nowEpochSec));
     return make_pcm_receipt_array(env, receipt);
   } catch (...) {

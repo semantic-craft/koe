@@ -118,6 +118,7 @@ impl Mic {
                 self.epoch,
                 self.clock + self.epoch_samples * 1_000_000_000 / u64::from(self.rate),
             )),
+            last_projected_now_sec: 0,
             now: NOW,
         });
         if receipt.status == PcmIngestStatus::Accepted {
@@ -1218,4 +1219,47 @@ fn bean_storage_backpressure_stops_recording_without_evicting_accepted_frames() 
         .unwrap_or_else(|| panic!("missing deferred tail"));
     assert_eq!(tail.aggregate.duration_ms, u64::from(LIMIT) * 20);
     assert_eq!(tail.aggregate.bookmarks, [0, u64::from(LIMIT - 1) * 20]);
+}
+
+#[test]
+fn all_day_vad_rollover_chunk_sets_needs_full_snapshot_while_steady_chunks_skip() {
+    let dir = Sandbox::new();
+    let mut mic = Mic::start(&dir.0, 16_000);
+    let samples = corpus(16_000, 145, 0, |ms| !(125_000..135_000).contains(&ms));
+    let mut clean_chunks = 0u64;
+    let mut rollover_dirty_chunks = 0u64;
+    for (idx, chunk) in samples.chunks(4_000).enumerate() {
+        let sealed_before = mic.sealed().len();
+        let receipt = mic.runtime.ingest_microphone_pcm(MicrophonePcmChunk {
+            record_id: mic.ticket["recordId"].as_str().unwrap_or_default(),
+            session_id: mic.ticket["sessionId"].as_str().unwrap_or_default(),
+            lane: "microphone",
+            sequence: mic.sequence,
+            samples: chunk,
+            timing: Some((
+                mic.epoch,
+                mic.clock + mic.epoch_samples * 1_000_000_000 / u64::from(mic.rate),
+            )),
+            last_projected_now_sec: NOW,
+            now: NOW,
+        });
+        assert_eq!(receipt.status, PcmIngestStatus::Accepted);
+        mic.sequence += 1;
+        mic.epoch_samples += chunk.len() as u64;
+        let sealed_after = mic.sealed().len();
+        if idx == 0 {
+            assert!(receipt.needs_full_snapshot, "chunk 0 must require full snapshot");
+        } else if sealed_after > sealed_before {
+            assert!(
+                receipt.needs_full_snapshot,
+                "VAD rollover chunk {idx} must require full snapshot"
+            );
+            rollover_dirty_chunks += 1;
+        } else if !receipt.needs_full_snapshot {
+            clean_chunks += 1;
+        }
+    }
+    assert_eq!(rollover_dirty_chunks, 1, "expected one VAD rollover boundary");
+    assert!(clean_chunks > 500, "expected steady-state chunks to skip full snapshot, got {clean_chunks}");
+    mic.stop();
 }

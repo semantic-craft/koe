@@ -350,6 +350,7 @@ fn live_minutes_send_each_transcript_once_and_share_the_system_prefix() {
         sequence: 0,
         samples: &[100; 3200],
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW,
     });
     let operation = runtime

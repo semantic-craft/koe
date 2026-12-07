@@ -1907,6 +1907,7 @@ impl KoeRuntime {
                         sequence: *sequence,
                         samples: &synthesized,
                         timing: *timing,
+                        last_projected_now_sec: 0,
                         now: *now,
                     });
                 }
