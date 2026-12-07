@@ -885,6 +885,12 @@ impl KoeRuntime {
             initializes_clock,
         );
     }
+
+    /// Ingests a raw DJI USB Bulk DUML packet without JSON dispatch or snapshot projection.
+    pub fn ingest_dji_usb_packet(&mut self, bytes: &[u8], now: u64) -> u64 {
+        let _ = self.ingest_dji_usb_bytes_inner(bytes, now);
+        self.generation
+    }
     /// Advances protocol deadlines and consumes completed provider work.
     pub fn poll_timers(&mut self, elapsed_ms: u64, now: u64) {
         self.env.note_now_sec(now);

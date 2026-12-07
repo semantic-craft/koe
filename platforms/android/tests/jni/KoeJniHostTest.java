@@ -363,6 +363,37 @@ public final class KoeJniHostTest {
           handle, new byte[] {0x01, 0x02, 0x03, 0x04}, now + 10);
       assertTrue(bleGen > 0, "ingestBle must return generation > 0");
 
+      String djiConnected = dispatch(
+          handle, "{\"type\":\"dji_usb_connected\",\"productId\":16405}", now + 10);
+      assertContains(djiConnected, "\"error\":null", "dji_usb_connected must succeed");
+      long djiBaseGen = KoeNativeBridge.nativeSessionGeneration(handle);
+      byte[] djiRxFrame = hexBytes(
+          "5536043d5a02b4ec005b0303260003000000002080310c0000000000000000000000000000000000030000000000000012000000d290");
+      byte[] djiTxOnlineFrame = hexBytes(
+          "555604675a020100005b0303260003000000002080310c0000000000000000000000000000000000030000000000000012000000020100000000000400000000000000000000000000000000000000000000000040aa");
+      long djiRxGen = KoeNativeBridge.nativeSessionIngestDjiUsb(handle, djiRxFrame, now + 10);
+      assertEquals(djiBaseGen + 1L, djiRxGen, "first DJI RX frame must advance generation");
+      String djiRxSnap = utf8String(KoeNativeBridge.nativeSessionSnapshotJson(handle, now + 10));
+      String djiObj = extractJsonObject(djiRxSnap, "dji");
+      long outboundSeq = Long.parseLong(extractJsonString(djiObj, "\"seq\"\\s*:\\s*([0-9]+)"));
+      dispatch(handle, "{\"type\":\"dji_outbound_ack\",\"upToSeq\":" + outboundSeq + "}", now + 10);
+      long djiSteadyGen = KoeNativeBridge.nativeSessionGeneration(handle);
+      assertEquals(
+          djiSteadyGen,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(handle, djiRxFrame, now + 10),
+          "unchanged DJI RX frame must not advance generation");
+      assertEquals(
+          0L,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(handle, new byte[1025], now + 10),
+          "oversized DJI USB packet must return 0");
+      assertEquals(
+          djiSteadyGen + 1L,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(handle, djiTxOnlineFrame, now + 10),
+          "DJI TX online frame must advance generation");
+      String djiTxSnap = utf8String(KoeNativeBridge.nativeSessionSnapshotJson(handle, now + 10));
+      assertContains(djiTxSnap, "\"audioReady\":true", "DJI TX online frame must mark audioReady");
+      dispatch(handle, "{\"type\":\"dji_usb_disconnected\"}", now + 10);
+
       dispatch(
           handle,
           "{\"type\":\"local_asr_readiness\",\"state\":\"ready\",\"message\":\"ok\"}",
@@ -532,6 +563,19 @@ public final class KoeJniHostTest {
           KoeNativeBridge.nativeSessionIngestBle(handle, new byte[] {1, 2}, -1L),
           "negative nowEpochSec ingestBle must return 0");
 
+      assertEquals(
+          0L,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(-1L, new byte[] {1, 2}, now),
+          "negative handle ingestDjiUsb must return 0");
+      assertEquals(
+          0L,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(handle, new byte[] {1, 2}, -1L),
+          "negative nowEpochSec ingestDjiUsb must return 0");
+      assertEquals(
+          0L,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(handle, null, now),
+          "null bytes ingestDjiUsb must return 0");
+
       String startedMic = dispatch(
           handle,
           "{\"type\":\"start_microphone\",\"inputId\":\"mic\",\"clockNs\":1000000000}",
@@ -691,6 +735,14 @@ public final class KoeJniHostTest {
 
   private static byte[] utf8(String text) {
     return text.getBytes(StandardCharsets.UTF_8);
+  }
+
+  private static byte[] hexBytes(String hex) {
+    byte[] out = new byte[hex.length() / 2];
+    for (int i = 0; i < out.length; i++) {
+      out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+    }
+    return out;
   }
 
   private static String utf8String(byte[] bytes) {

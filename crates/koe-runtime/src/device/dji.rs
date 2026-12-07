@@ -454,28 +454,31 @@ impl DjiRuntime {
         now: u64,
         offset: Option<i32>,
     ) -> Result<(bool, String, Vec<DjiEvent>), String> {
-        if hex.len() > 2048
-            || !hex.len().is_multiple_of(2)
-            || !hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        let bytes = decode_dji_usb_hex(hex)?;
+        self.ingest_usb_bytes(&bytes, now, offset)
+    }
+
+    /// Returns sanitized complete frames for the boundary recorder and any DUML events.
+    pub(crate) fn ingest_usb_bytes(
+        &mut self,
+        bytes: &[u8],
+        now: u64,
+        offset: Option<i32>,
+    ) -> Result<(bool, String, Vec<DjiEvent>), String> {
+        if bytes.len() > 1024 {
             return Err("DJI USB 数据格式无效".into());
         }
         if !self.is_connected() {
             return Ok((false, String::new(), Vec::new()));
         }
-        let bytes = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| "DJI USB 数据格式无效")?;
         let before = self.telemetry(false);
         self.prune_remote_rec_by_now(now);
         let mut safe = String::new();
         let mut events = Vec::new();
-        for frame in self.framer.push(&bytes) {
+        for frame in self.framer.push(bytes) {
             if let Some(redacted) = duml::redact_frame(frame.raw()) {
-                if let Some(bytes) = redacted.bytes() {
-                    safe.push_str(&encode_hex(bytes));
+                if let Some(redacted_bytes) = redacted.bytes() {
+                    push_hex(&mut safe, redacted_bytes);
                 }
             }
             let update = self.session.ingest(&frame);
@@ -619,8 +622,33 @@ impl DjiRuntime {
     }
 }
 
+fn decode_dji_usb_hex(hex: &str) -> Result<Vec<u8>, String> {
+    if hex.len() > 2048
+        || !hex.len().is_multiple_of(2)
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("DJI USB 数据格式无效".into());
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "DJI USB 数据格式无效".into())
+}
+
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+}
+
 fn encode_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let mut out = String::with_capacity(bytes.len() * 2);
+    push_hex(&mut out, bytes);
+    out
 }
 fn clock_time(now: u64, offset: Option<i32>) -> Option<DjiClockTime> {
     let now = i64::try_from(now).ok()?;
@@ -656,17 +684,19 @@ impl KoeRuntime {
         }
         self.dji.set_rx_safety_track(enabled)
     }
-    pub(crate) fn dispatch_dji_packet(&mut self, hex: &str, now: u64) -> String {
+    fn apply_dji_usb_step(
+        &mut self,
+        now: u64,
+        ingest: impl FnOnce(&mut DjiRuntime, u64, Option<i32>) -> Result<(bool, String, Vec<DjiEvent>), String>,
+    ) -> (bool, u64) {
+        self.env.note_now_sec(now);
         let entry = self.enter_runtime_step(now);
         let now = if now == 0 {
             self.env.clock().now_sec()
         } else {
             now
         };
-        let (mut changed, safe, events) = match self
-            .dji
-            .ingest_usb_packet(hex, now, self.env.tz_offset_secs())
-        {
+        let (mut changed, safe, events) = match ingest(&mut self.dji, now, self.env.tz_offset_secs()) {
             Ok(result) => result,
             Err(error) => {
                 self.set_error(error);
@@ -679,7 +709,7 @@ impl KoeRuntime {
             }
         }
         changed |= self.reconcile_auto_stereo();
-        self.finish_runtime_step(entry, changed);
+        let step_changed = self.finish_runtime_step(entry, changed);
         if !safe.is_empty() {
             self.flight_recorder.record(
                 crate::RuntimeInput::DispatchJson {
@@ -689,7 +719,21 @@ impl KoeRuntime {
                 self.generation,
             );
         }
-        self.snapshot_json(now)
+        (step_changed, now)
+    }
+
+    pub(crate) fn ingest_dji_usb_bytes_inner(&mut self, bytes: &[u8], now: u64) -> bool {
+        self.apply_dji_usb_step(now, |dji, eff_now, offset| {
+            dji.ingest_usb_bytes(bytes, eff_now, offset)
+        })
+        .0
+    }
+
+    pub(crate) fn dispatch_dji_packet(&mut self, hex: &str, now: u64) -> String {
+        let (_, eff_now) = self.apply_dji_usb_step(now, |dji, eff_now, offset| {
+            dji.ingest_usb_packet(hex, eff_now, offset)
+        });
+        self.snapshot_json(eff_now)
     }
 
     fn handle_dji_tx_internal_recording_changed(

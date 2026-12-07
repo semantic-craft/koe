@@ -342,6 +342,14 @@ public final class HostSessionStore {
         if generation > snapshot.generation { refreshSnapshot(nowEpochSec: nowEpochSec) }
     }
 
+    public func ingestDjiUsbPacket(_ data: Data, nowEpochSec: UInt64 = 0) {
+        guard handle != 0 else { return }
+        let generation = data.withUnsafeBytes { buffer in
+            koe_host_session_ingest_dji_usb(handle, buffer.bindMemory(to: UInt8.self).baseAddress, data.count, nowEpochSec)
+        }
+        if generation > snapshot.generation { refreshSnapshot(nowEpochSec: nowEpochSec) }
+    }
+
     public func pollTimers(elapsedMs: UInt64, nowEpochSec: UInt64 = 0) {
         guard handle != 0 else { return }
         let generation = koe_host_session_poll_timers(handle, elapsedMs, nowEpochSec)

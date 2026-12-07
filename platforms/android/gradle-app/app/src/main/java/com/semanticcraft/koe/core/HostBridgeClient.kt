@@ -24,6 +24,8 @@ interface HostBridgeClient {
 
     fun sessionIngestBle(handle: Long, bytes: ByteArray, nowEpochSec: Long): Long
 
+    fun sessionIngestDjiUsb(handle: Long, bytes: ByteArray, nowEpochSec: Long): Long = 0L
+
     fun sessionIngestPcm(
         handle: Long,
         recordId: String,
@@ -110,6 +112,11 @@ class JniHostBridgeClient : HostBridgeClient {
     override fun sessionIngestBle(handle: Long, bytes: ByteArray, nowEpochSec: Long): Long {
         ensureLibrariesLoaded()
         return KoeNativeBridge.nativeSessionIngestBle(handle, bytes, nowEpochSec)
+    }
+
+    override fun sessionIngestDjiUsb(handle: Long, bytes: ByteArray, nowEpochSec: Long): Long {
+        ensureLibrariesLoaded()
+        return KoeNativeBridge.nativeSessionIngestDjiUsb(handle, bytes, nowEpochSec)
     }
 
     override fun sessionIngestPcm(

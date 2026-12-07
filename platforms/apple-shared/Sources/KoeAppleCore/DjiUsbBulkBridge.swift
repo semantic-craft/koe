@@ -52,7 +52,7 @@ public final class DjiUsbBulkBridge: @unchecked Sendable {
     private let queue = DispatchQueue(label: "koe.dji.usb")
     private let onConnected: @Sendable (UInt16) -> Void
     private let onDisconnected: @Sendable () -> Void
-    private let onPacketHex: @Sendable (String) -> Void
+    private let onPacketData: @Sendable (Data) -> Void
     private let onOutboundAck: @Sendable (UInt64) -> Void
     private var port: IONotificationPortRef?
     private var iterators: [io_iterator_t] = []
@@ -67,12 +67,12 @@ public final class DjiUsbBulkBridge: @unchecked Sendable {
     public init(
         onConnected: @escaping @Sendable (UInt16) -> Void,
         onDisconnected: @escaping @Sendable () -> Void,
-        onPacketHex: @escaping @Sendable (String) -> Void,
+        onPacketData: @escaping @Sendable (Data) -> Void,
         onOutboundAck: @escaping @Sendable (UInt64) -> Void
     ) {
         self.onConnected = onConnected
         self.onDisconnected = onDisconnected
-        self.onPacketHex = onPacketHex
+        self.onPacketData = onPacketData
         self.onOutboundAck = onOutboundAck
     }
 
@@ -233,7 +233,7 @@ public final class DjiUsbBulkBridge: @unchecked Sendable {
         let result = api.ReadPipeTO(usb, readPipe, &bytes, &size, 100, 200)
         if result == kIOReturnSuccess {
             if size > 0, size <= bytes.count {
-                onPacketHex(bytes.prefix(Int(size)).map { String(format: "%02x", $0) }.joined())
+                onPacketData(Data(bytes.prefix(Int(size))))
             }
         // kIOUSBTransactionTimeout is a C macro not imported by Swift (USB.h).
         } else if result != IOReturn(bitPattern: 0xe0004051) && result != kIOReturnTimeout {

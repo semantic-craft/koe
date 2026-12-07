@@ -32,6 +32,9 @@ public final class KoeNativeBridge {
   public static native long nativeSessionIngestBle(
       long handle, byte[] bytes, long nowEpochSec);
 
+  public static native long nativeSessionIngestDjiUsb(
+      long handle, byte[] bytes, long nowEpochSec);
+
   public static native long[] nativeSessionIngestPcm(
       long handle,
       byte[] recordId,

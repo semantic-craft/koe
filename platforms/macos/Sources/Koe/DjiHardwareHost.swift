@@ -8,7 +8,7 @@ final class DjiHardwareHost {
     private lazy var usb = DjiUsbBulkBridge(
         onConnected: { [weak self] product in DispatchQueue.main.async { [weak self] in self?.forward { $0.djiUsbConnected(productID: product) } } },
         onDisconnected: { [weak self] in DispatchQueue.main.async { [weak self] in self?.forward { $0.djiUsbDisconnected() } } },
-        onPacketHex: { [weak self] hex in DispatchQueue.main.async { [weak self] in self?.forward { $0.djiUsbPacket(hex: hex) } } },
+        onPacketData: { [weak self] data in DispatchQueue.main.async { [weak self] in self?.forward { $0.ingestDjiUsbPacket(data) } } },
         onOutboundAck: { [weak self] seq in DispatchQueue.main.async { [weak self] in self?.forward { $0.djiOutboundAck(upToSeq: seq) } } }
     )
     private lazy var volumes = DjiVolumeMonitor { [weak self] descriptors in

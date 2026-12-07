@@ -9,7 +9,8 @@ mod local_bridge;
 pub use credentials::KoeCredentialCallback;
 pub use guard::{HostSessionGuard, PcmIngestInput};
 pub(crate) use guard::{
-    guarded, read_string, register_session, remove_session, string, with_session,
+    guarded, ingest_bounded_bytes, read_string, register_session, remove_session, string,
+    with_session,
 };
 use koe_runtime::{KoeRuntime, PcmIngestStatus};
 use std::{
@@ -379,22 +380,32 @@ pub unsafe extern "C" fn koe_host_session_ingest_ble(
     length: usize,
     epoch: u64,
 ) -> u64 {
-    guarded(|| {
-        if length > 1024 * 1024 || (length > 0 && bytes.is_null()) {
-            return 0;
-        }
-        let bytes = if length == 0 {
-            &[]
-        } else {
-            // SAFETY: `bytes` was checked non-null above and caller guarantees `length` initialized bytes.
-            unsafe { std::slice::from_raw_parts(bytes, length) }
-        };
-        with_session(handle, |rt| {
-            rt.ingest_ble_chunk(bytes, now(epoch));
+    // SAFETY: Forwarded caller contract for `bytes` and `length`.
+    unsafe {
+        ingest_bounded_bytes(handle, bytes, length, 1024 * 1024, |rt, slice| {
+            rt.ingest_ble_chunk(slice, now(epoch));
             rt.generation()
         })
-        .unwrap_or(0)
-    })
+    }
+}
+
+/// Accepts a bounded DJI USB Bulk DUML packet; returns the resulting view generation.
+/// # Safety
+/// `bytes` must address `length` initialized bytes when length is nonzero.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koe_host_session_ingest_dji_usb(
+    handle: u64,
+    bytes: *const u8,
+    length: usize,
+    epoch: u64,
+) -> u64 {
+    // SAFETY: Forwarded caller contract for `bytes` and `length`.
+    unsafe {
+        ingest_bounded_bytes(handle, bytes, length, 1024, |rt, slice| {
+            rt.ingest_dji_usb_packet(slice, now(epoch))
+        })
+    }
 }
 
 /// Transfers queued BLE frames as length-prefixed binary records (`[u32 le len][bytes]`).

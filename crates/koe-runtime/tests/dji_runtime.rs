@@ -1179,3 +1179,42 @@ fn transient_dji_mount_imports_named_wav_without_persisting_identity() {
     assert_eq!(done["records"].as_array().unwrap().len(), 1);
     assert_eq!(done["dji"]["volumes"][0]["remembered"], false);
 }
+
+#[test]
+fn binary_dji_usb_ingest_elides_unchanged_and_replays_cleanly() {
+    let live = Temp::new();
+    let mut rt = KoeRuntime::open_with_env(
+        &live.0,
+        Box::<koe_runtime::credentials::IsolatedCredentials>::default(),
+        koe_runtime::RuntimeEnv::deterministic(NOW, 7, Some(8 * 3600)),
+    )
+    .unwrap();
+    connected(&mut rt);
+    let gen0 = rt.generation();
+
+    let gen1 = rt.ingest_dji_usb_packet(&RX, NOW);
+    assert_eq!(gen1, gen0 + 1);
+    let snap1 = rt.snapshot(NOW);
+    assert_eq!(snap1["dji"]["pendingOutbound"].as_array().unwrap().len(), 1);
+    let seq = snap1["dji"]["pendingOutbound"][0]["seq"].as_u64().unwrap();
+    send(&mut rt, json!({"type": "dji_outbound_ack", "upToSeq": seq}));
+    let steady = rt.generation();
+
+    assert_eq!(rt.ingest_dji_usb_packet(&RX, NOW), steady);
+    assert_eq!(rt.ingest_dji_usb_packet(&[], NOW), steady);
+
+    let tx_packet = tx(false);
+    let gen2 = rt.ingest_dji_usb_packet(&tx_packet, NOW);
+    assert_eq!(gen2, steady + 1);
+    assert_eq!(rt.snapshot(NOW)["dji"]["audioReady"], true);
+    assert_eq!(rt.ingest_dji_usb_packet(&tx_packet, NOW), gen2);
+
+    let bundle = rt.export_diagnostics_bundle(NOW);
+    let replay = Temp::new();
+    let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
+    assert_eq!(
+        Some(report.final_generation),
+        bundle.doctor["generation"].as_u64()
+    );
+    assert_eq!(report.doctor["dji"], bundle.doctor["dji"]);
+}

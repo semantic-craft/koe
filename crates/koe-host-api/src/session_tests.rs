@@ -1088,6 +1088,94 @@ fn c_abi_ingest_ble_rejects_null_invalid_handle_and_oversized_buffer() {
 }
 
 #[test]
+fn c_abi_ingest_dji_usb_validates_bounds_elides_unchanged_and_applies_duml_state() {
+    const RX_FRAME: [u8; 54] = [
+        0x55, 0x36, 0x04, 0x3d, 0x5a, 0x02, 0xb4, 0xec, 0x00, 0x5b, 0x03, 0x03, 0x26, 0x00, 0x03,
+        0x00, 0x00, 0x00, 0x00, 0x20, 0x80, 0x31, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0xd2, 0x90,
+    ];
+    const TX_ONLINE_FRAME: [u8; 86] = [
+        0x55, 0x56, 0x04, 0x67, 0x5a, 0x02, 0x01, 0x00, 0x00, 0x5b, 0x03, 0x03, 0x26, 0x00, 0x03,
+        0x00, 0x00, 0x00, 0x00, 0x20, 0x80, 0x31, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0xaa,
+    ];
+
+    let ws = TempWorkspace::new("dji-usb-abi");
+    let session = HostSessionGuard::open(&ws.0).unwrap();
+    let handle = session.handle();
+    let now = 1_800_007_500u64;
+    let connected = send_json(
+        &session,
+        json!({"type": "dji_usb_connected", "productId": 0x4015}),
+        now,
+    );
+    assert!(connected["error"].is_null());
+    assert_eq!(connected["dji"]["connected"], true);
+    let base_gen = connected["generation"].as_u64().unwrap();
+    let oversized = vec![0u8; 1025];
+
+    // SAFETY: `RX_FRAME` and `oversized` address their full lengths for each call; `koe_host_session_ingest_dji_usb` checks null pointers and `length > 1024` before forming any slice.
+    #[allow(unsafe_code)]
+    unsafe {
+        assert_eq!(
+            koe_host_session_ingest_dji_usb(999_999, RX_FRAME.as_ptr(), RX_FRAME.len(), now),
+            0
+        );
+        assert_eq!(
+            koe_host_session_ingest_dji_usb(handle, std::ptr::null(), 16, now),
+            0
+        );
+        assert_eq!(koe_host_session_generation(handle), base_gen);
+
+        assert_eq!(
+            koe_host_session_ingest_dji_usb(handle, oversized.as_ptr(), oversized.len(), now),
+            0
+        );
+        assert_eq!(koe_host_session_generation(handle), base_gen);
+
+        assert_eq!(
+            koe_host_session_ingest_dji_usb(handle, std::ptr::null(), 0, now),
+            base_gen
+        );
+    }
+
+    let rx_gen = session.ingest_dji_usb(&RX_FRAME, now);
+    assert_eq!(rx_gen, base_gen + 1);
+    let rx_snap = parse_snapshot(&session, now);
+    assert_eq!(rx_snap["dji"]["connected"], true);
+    assert_eq!(rx_snap["dji"]["audioReady"], false);
+    assert!(rx_snap["dji"]["rxChannelMode"].is_string());
+    let outbound = rx_snap["dji"]["pendingOutbound"].as_array().unwrap();
+    assert_eq!(outbound.len(), 1);
+    let seq = outbound[0]["seq"].as_u64().unwrap();
+    let acked = send_json(
+        &session,
+        json!({"type": "dji_outbound_ack", "upToSeq": seq}),
+        now,
+    );
+    assert!(acked["dji"]["pendingOutbound"].as_array().unwrap().is_empty());
+    let steady_gen = acked["generation"].as_u64().unwrap();
+
+    for _ in 0..4 {
+        assert_eq!(session.ingest_dji_usb(&RX_FRAME, now), steady_gen);
+    }
+    assert_eq!(koe_host_session_generation(handle), steady_gen);
+
+    let tx_gen = session.ingest_dji_usb(&TX_ONLINE_FRAME, now);
+    assert_eq!(tx_gen, steady_gen + 1);
+    let tx_snap = parse_snapshot(&session, now);
+    assert_eq!(tx_snap["dji"]["audioReady"], true);
+    assert_eq!(tx_snap["dji"]["transmitters"][0]["connected"], true);
+
+    assert_eq!(session.ingest_dji_usb(&TX_ONLINE_FRAME, now), tx_gen);
+    assert_eq!(koe_host_session_generation(handle), tx_gen);
+}
+
+#[test]
 fn c_abi_dispatch_json_rejects_null_invalid_utf8_and_oversized_command() {
     let ws = TempWorkspace::new("dispatch-abi");
     let session = HostSessionGuard::open(&ws.0).unwrap();

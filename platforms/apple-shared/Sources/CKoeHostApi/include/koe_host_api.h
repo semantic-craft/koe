@@ -54,6 +54,7 @@ typedef struct KoeOwnedBytes {
 } KoeOwnedBytes;
 
 uint64_t koe_host_session_ingest_ble(uint64_t handle, const uint8_t *bytes, size_t len, uint64_t now_epoch_sec);
+uint64_t koe_host_session_ingest_dji_usb(uint64_t handle, const uint8_t *bytes, size_t len, uint64_t now_epoch_sec);
 KoePcmReceipt koe_host_session_ingest_pcm(
     uint64_t handle, const char *record_id, const char *session_id, const char *lane,
     uint64_t sequence, uint64_t epoch, uint64_t captured_start_ns, bool has_timing,
