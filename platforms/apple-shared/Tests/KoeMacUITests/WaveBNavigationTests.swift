@@ -34,6 +34,37 @@ struct WaveBNavigationTests {
         }
     }
 
+    @Test("Today leaves the global toolbar clear and ignores legacy mode picker cards")
+    func todayChrome() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+        #expect(store.navigation.section == "today")
+        let root = KoeWorkspaceRootView(store: store)
+        let page = try await render(root, width: 1040, height: 680, fullPage: true)
+        let bitmap = try #require(NSBitmapImageRep(data: page))
+        let scale = bitmap.pixelsWide / 1040
+        for x in stride(from: 900, to: 1018, by: 4) {
+            let color = try #require(bitmap.colorAt(x: x * scale, y: 30 * scale)?.usingColorSpace(.deviceRGB))
+            #expect(color.brightnessComponent > 0.95, "Unexpected control at the right of the Today toolbar")
+        }
+
+        var fixture = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(store.snapshot)) as? [String: Any])
+        var workspaces = try #require(fixture["workspaces"] as? [String: Any])
+        var picker = try #require(workspaces["picker"] as? [String: Any])
+        var cards = try #require(picker["cards"] as? [[String: Any]])
+        try #require(!cards.isEmpty)
+        cards[0]["title"] = "旧模式入口"
+        picker["cards"] = cards
+        workspaces["picker"] = picker
+        fixture["workspaces"] = workspaces
+        let changed = try JSONDecoder().decode(HostSnapshot.self, from: JSONSerialization.data(withJSONObject: fixture))
+        store.today = TodaySlice(snapshot: changed)
+        let after = try await render(root, width: 1040, height: 680, fullPage: true)
+        #expect(page == after, "Legacy mode cards must not appear on the Today timeline")
+    }
+
     @Test("Record type filters open their original capture workspaces")
     func workspaceShortcuts() {
         #expect(RecordFilterCategory.allDay.workspaceSection == .allDay)
