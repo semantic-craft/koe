@@ -1465,3 +1465,101 @@ fn malformed_file_head_does_not_publish_mixed_same_bucket_audio() {
     assert_eq!(report.final_generation, rt.generation());
     assert_eq!(after_malformed, before);
 }
+
+#[test]
+fn quick_note_cards_trim_unselected_segments_and_restore_on_selection() {
+    let dir = TempWorkspace::new("qn-trim");
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    store
+        .transact(|w| {
+            for (index, (id, project)) in [
+                ("qn-old-inbox", None),
+                ("qn-new-inbox", None),
+                ("qn-old-proj", Some("阅读")),
+                ("qn-new-proj", Some("阅读")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                w.insert_record(
+                    id.into(),
+                    id.into(),
+                    RecordOrigin::Note,
+                    0,
+                    NOW + index as u64 * 10,
+                    60_000,
+                )?;
+                w.set_record_mode(id, RecordMode::QuickNote)?;
+                if let Some(project) = project {
+                    w.set_record_project(id, Some(project))?;
+                }
+                let mut first_seg = None;
+                for s in 0..5 {
+                    let seg_id = w.append_transcript(
+                        id,
+                        &format!("{id} 原文分段 {s}"),
+                        s * 1_000,
+                        (s + 1) * 1_000,
+                        "manual",
+                    )?;
+                    first_seg.get_or_insert(seg_id);
+                }
+                let key = w.begin_analysis(id, AnalysisStage::Summarizing)?;
+                let minutes = parse_meeting_minutes_json(
+                    r#"{"schemaVersion":2,"title":"t","overview":"概览","topics":[{"text":"主题","summary":"摘要","sources":["S1"]}],"decisions":[],"actions":[],"questions":[],"terms":[],"reviewItems":[]}"#,
+                    &w.record(id).unwrap().aggregate.spine,
+                )
+                .unwrap();
+                w.complete_summary(&key, minutes)?;
+                w.propose_item(
+                    ItemKind::Task,
+                    &format!("{id} 待办"),
+                    vec![SourceRef {
+                        record_id: id.into(),
+                        segment_id: first_seg.unwrap(),
+                    }],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    let mut rt = runtime(&dir);
+    let state = snapshot(&rt);
+    let card = |state: &Value, id: &str| {
+        state["workspaces"]["quickNote"]["cards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap()
+            .clone()
+    };
+
+    // Newest card overall & per filter stays inspectable with full segments/topics/nextSteps.
+    assert_eq!(card(&state, "qn-new-proj")["segments"].as_array().unwrap().len(), 5);
+    assert_eq!(card(&state, "qn-new-inbox")["segments"].as_array().unwrap().len(), 5);
+    // Unselected non-filter-first cards keep only first-segment preview and drop heavy payload.
+    let old_inbox = card(&state, "qn-old-inbox");
+    assert_eq!(old_inbox["segments"].as_array().unwrap().len(), 1);
+    assert_eq!(old_inbox["segments"][0]["text"], "qn-old-inbox 原文分段 0");
+    assert!(old_inbox["topics"].as_array().unwrap().is_empty());
+    assert!(old_inbox["nextSteps"].as_array().unwrap().is_empty());
+
+    let old_proj = card(&state, "qn-old-proj");
+    assert_eq!(old_proj["segments"].as_array().unwrap().len(), 1);
+    assert!(old_proj["topics"].as_array().unwrap().is_empty());
+    assert!(old_proj["nextSteps"].as_array().unwrap().is_empty());
+
+    // Selecting an unselected card restores its full segments, topics, and nextSteps immediately.
+    let after = send(
+        &mut rt,
+        json!({"type": "select_quick_note_record", "recordId": "qn-old-inbox"}),
+    );
+    let selected = card(&after, "qn-old-inbox");
+    assert_eq!(selected["segments"].as_array().unwrap().len(), 5);
+    assert_eq!(selected["topics"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["nextSteps"].as_array().unwrap().len(), 1);
+    assert_eq!(card(&after, "qn-old-proj")["segments"].as_array().unwrap().len(), 1);
+}

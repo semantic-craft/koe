@@ -101,6 +101,25 @@ pub(crate) struct DeviceRuntime {
     handshake_retry_ms: u64,
     handshake_retried: bool,
     status_poll_elapsed_ms: u64,
+    audio_inventory_cache: custody::AudioInventoryCache,
+}
+
+impl DeviceRuntime {
+    pub(crate) fn invalidate_audio_inventory_cache(&self) {
+        self.audio_inventory_cache.invalidate();
+    }
+
+    pub(super) fn audio_inventory(
+        &self,
+        root: &std::path::Path,
+    ) -> Option<std::sync::Arc<std::collections::HashMap<String, u8>>> {
+        self.audio_inventory_cache.get_or_scan(root)
+    }
+
+    #[cfg(test)]
+    pub(super) fn audio_inventory_scan_count(&self) -> usize {
+        self.audio_inventory_cache.scan_count()
+    }
 }
 
 impl Default for DeviceRuntime {
@@ -125,6 +144,7 @@ impl Default for DeviceRuntime {
             handshake_retry_ms: 0,
             handshake_retried: false,
             status_poll_elapsed_ms: 0,
+            audio_inventory_cache: custody::AudioInventoryCache::default(),
         }
     }
 }

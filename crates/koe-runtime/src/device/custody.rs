@@ -3,10 +3,167 @@ use koe_engine::hash::sha256_hex;
 use koe_engine::models::OfflineFileEntry;
 use koe_engine::session::{CustodyReceipt, TransferPhaseTag, TRANSFER_ERR_BUFFER_LIMIT};
 use koe_engine::wav::{OpusWave, WAV_SAMPLE_RATE};
-use std::{collections::HashMap, fs, io};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    fs, io,
+    sync::Arc,
+};
+#[cfg(test)]
+use std::cell::Cell;
 
 const HAS_OPUS: u8 = 1;
 const HAS_WAV: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirStamp {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    size: u64,
+    #[cfg(unix)]
+    nlink: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl DirStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+                size: meta.size(),
+                nlink: meta.nlink(),
+                mtime: meta.mtime(),
+                mtime_nsec: meta.mtime_nsec(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+                mode: meta.mode(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+struct CachedAudioInventory {
+    stamp: DirStamp,
+    has_symlinks: bool,
+    entries: Arc<HashMap<String, u8>>,
+}
+
+#[derive(Default)]
+pub(super) struct AudioInventoryCache {
+    cached: RefCell<Option<CachedAudioInventory>>,
+    #[cfg(test)]
+    scans: Cell<usize>,
+}
+
+impl AudioInventoryCache {
+    pub(super) fn invalidate(&self) {
+        self.cached.borrow_mut().take();
+    }
+
+    pub(super) fn get_or_scan(&self, root: &std::path::Path) -> Option<Arc<HashMap<String, u8>>> {
+        let audio_dir = root.join("audio");
+        let meta = match fs::symlink_metadata(&audio_dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.invalidate();
+                return Some(Arc::new(HashMap::new()));
+            }
+            Err(_) => {
+                self.invalidate();
+                return None;
+            }
+        };
+        if !meta.file_type().is_dir() {
+            self.invalidate();
+            return None;
+        }
+        let stamp = DirStamp::from_metadata(&meta);
+        if let Some(cached) = self.cached.borrow().as_ref() {
+            if !cached.has_symlinks && cached.stamp == stamp {
+                return Some(Arc::clone(&cached.entries));
+            }
+        }
+        #[cfg(test)]
+        self.scans.set(self.scans.get() + 1);
+        let mut inventory = HashMap::new();
+        let mut has_symlinks = false;
+        let entries = match fs::read_dir(&audio_dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.invalidate();
+                return Some(Arc::new(inventory));
+            }
+            Err(_) => {
+                self.invalidate();
+                return None;
+            }
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let (stem, flag) = if let Some(stem) = name.strip_suffix(".opus") {
+                (stem, HAS_OPUS)
+            } else if let Some(stem) = name.strip_suffix(".wav") {
+                (stem, HAS_WAV)
+            } else {
+                continue;
+            };
+            if recording_assets::opus_path(root, stem).is_err() {
+                continue;
+            }
+            let ft = entry.file_type().ok()?;
+            if ft.is_symlink() {
+                has_symlinks = true;
+                if entry.path().is_file() {
+                    *inventory.entry(stem.to_owned()).or_default() |= flag;
+                }
+            } else if ft.is_file() {
+                *inventory.entry(stem.to_owned()).or_default() |= flag;
+            }
+        }
+        let entries = Arc::new(inventory);
+        *self.cached.borrow_mut() = Some(CachedAudioInventory {
+            stamp,
+            has_symlinks,
+            entries: Arc::clone(&entries),
+        });
+        Some(entries)
+    }
+
+    #[cfg(test)]
+    pub(super) fn scan_count(&self) -> usize {
+        self.scans.get()
+    }
+}
 
 pub(super) struct CatalogRecord<'a> {
     file: &'a OfflineFileEntry,
@@ -38,35 +195,8 @@ impl KoeRuntime {
             && exists(id, !id.starts_with("live-") || record.aggregate.spine.is_empty())
     }
 
-    fn audio_inventory(&self) -> Option<HashMap<String, u8>> {
-        let mut inventory = HashMap::new();
-        let entries = match fs::read_dir(self.root.join("audio")) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some(inventory),
-            Err(_) => return None,
-        };
-        for entry in entries {
-            let entry = entry.ok()?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            let (stem, flag) = if let Some(stem) = name.strip_suffix(".opus") {
-                (stem, HAS_OPUS)
-            } else if let Some(stem) = name.strip_suffix(".wav") {
-                (stem, HAS_WAV)
-            } else {
-                continue;
-            };
-            if recording_assets::opus_path(&self.root, stem).is_err() {
-                continue;
-            }
-            let ft = entry.file_type().ok()?;
-            if ft.is_file() || (ft.is_symlink() && entry.path().is_file()) {
-                *inventory.entry(stem.to_owned()).or_default() |= flag;
-            }
-        }
-        Some(inventory)
+    fn audio_inventory(&self) -> Option<Arc<HashMap<String, u8>>> {
+        self.device.audio_inventory(&self.root)
     }
 
     pub(crate) fn unsaved_bean_capture_record_id(&self, file_id: u32) -> Option<String> {
@@ -727,5 +857,31 @@ mod tests {
             );
         }
         assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn audio_inventory_cache_reuses_snapshot_until_directory_changes() {
+        let dir = Sandbox::new();
+        let audio = dir.0.join("audio");
+        let runtime = KoeRuntime::open(&dir.0).unwrap();
+        fs::create_dir_all(&audio).unwrap();
+        fs::write(audio.join("bean-1.opus"), b"fixture").unwrap();
+
+        let first = runtime.audio_inventory().unwrap();
+        assert_eq!(first.get("bean-1"), Some(&HAS_OPUS));
+        assert_eq!(runtime.device.audio_inventory_scan_count(), 1);
+
+        let second = runtime.audio_inventory().unwrap();
+        assert_eq!(second.get("bean-1"), Some(&HAS_OPUS));
+        assert_eq!(runtime.device.audio_inventory_scan_count(), 1);
+
+        fs::write(audio.join("bean-2.wav"), b"fixture").unwrap();
+        let third = runtime.audio_inventory().unwrap();
+        assert_eq!(third.get("bean-2"), Some(&HAS_WAV));
+        assert_eq!(runtime.device.audio_inventory_scan_count(), 2);
+
+        runtime.device.invalidate_audio_inventory_cache();
+        let _ = runtime.audio_inventory().unwrap();
+        assert_eq!(runtime.device.audio_inventory_scan_count(), 3);
     }
 }

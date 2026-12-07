@@ -201,6 +201,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn refresh_audio_storage_summary(&mut self) {
+        self.device.invalidate_audio_inventory_cache();
         let audio_dir = self.root.join("audio");
         self.capture_studio.audio_storage = AudioStorageSummary::scan(&audio_dir);
     }
