@@ -100,13 +100,11 @@ public struct SidebarSlice: Equatable, Sendable {
         deviceState = snapshot.device.state
         batteryPercent = snapshot.device.batteryPercent
         boxBatteryPercent = snapshot.device.boxBatteryPercent
-        let pendingFiles = snapshot.device.files.filter { !$0.synced }.count
-        beanPendingFileCount = pendingFiles
+        beanPendingFileCount = snapshot.device.files.filter { !$0.synced }.count
         showBeanDock = snapshot.device.connected
             || snapshot.device.phase == "scanning"
             || snapshot.device.phase == "connecting"
             || snapshot.device.phase == "handshaking"
-            || pendingFiles > 0
     }
 }
 

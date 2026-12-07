@@ -1,12 +1,20 @@
 import SwiftUI
 
+public enum SettingsTab: String, CaseIterable {
+    case hardware = "硬件与音频"
+    case models = "转写与模型"
+    case diagnostics = "诊断与更新"
+}
+
 public struct SettingsDoctorView: View {
     let store: HostSessionStore
     private let onExportDiagnostics: (() -> Void)?
+    @State private var tab: SettingsTab
     @State private var draft = ModelSettingsDraft()
     @State private var didInitialize = false
 
-    public init(store: HostSessionStore, onExportDiagnostics: (() -> Void)? = nil) {
+    public init(store: HostSessionStore, initialTab: SettingsTab = .hardware, onExportDiagnostics: (() -> Void)? = nil) {
+        _tab = State(initialValue: initialTab)
         self.store = store
         self.onExportDiagnostics = onExportDiagnostics
     }
@@ -16,24 +24,37 @@ public struct SettingsDoctorView: View {
         let speech = store.settings.speech
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                HStack(alignment: .top) {
-                    PageHeading(
-                        title: "模型设置",
-                        subtitle: "阿里云百炼（Qwen）主打语音识别（ASR），DeepSeek 官方负责文本整理（LLM）并可选语音识别。"
-                    )
-                    Spacer(minLength: 12)
-                    KoeActionButton("保存设置", isPrimary: true) { saveConfiguration() }
+                Picker("设置", selection: $tab) {
+                    ForEach(SettingsTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
-
-                presetBar(speechEngine: speech.engine)
-                ModelSettingsCredentialsCard(store: store, draft: $draft, onSave: saveConfiguration)
-                SpeechSettingsCard(store: store, draft: $draft)
-                TextServiceSettingsCard(store: store, draft: $draft, onSave: saveConfiguration)
-                footerSaveBar(speech: speech)
+                .labelsHidden().pickerStyle(.segmented).frame(maxWidth: 420)
+                switch tab {
+                case .hardware:
+                    CaptureView(store: store)
+                case .models:
+                    presetBar(speechEngine: speech.engine)
+                    ModelSettingsCredentialsCard(store: store, draft: $draft, onSave: saveConfiguration)
+                    SpeechSettingsCard(store: store, draft: $draft)
+                    TextServiceSettingsCard(store: store, draft: $draft, onSave: saveConfiguration)
+                    footerSaveBar(speech: speech)
+                case .diagnostics:
+                    AppUpdateSettingsCard(store: store)
+                    if let onExportDiagnostics {
+                        KoeActionButton("导出诊断包", systemImage: "square.and.arrow.up", action: onExportDiagnostics)
+                    }
+                }
             }
             .padding(30)
             .frame(maxWidth: 880, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .onChange(of: store.navigation.section) { _, section in
+            if section == "capture" { tab = .hardware }
+        }
+        .onChange(of: tab) { _, selection in
+            if selection != .hardware && store.navigation.section == "capture" {
+                store.send(.navigate(section: "settings"))
+            }
         }
         .onAppear {
             if !didInitialize {
@@ -93,9 +114,6 @@ public struct SettingsDoctorView: View {
                 .foregroundStyle(AppColors.textSecondary)
                 .lineLimit(2)
             Spacer(minLength: 8)
-            if let onExportDiagnostics {
-                KoeActionButton("导出诊断包", systemImage: "square.and.arrow.up", action: onExportDiagnostics)
-            }
             KoeActionButton("恢复官方默认") {
                 draft.applyPreset("hybrid", catalog: store.settings.provider.effectiveCatalog)
                 draft.qwenWorkspaceId = ""

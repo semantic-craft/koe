@@ -3,6 +3,7 @@ import SwiftUI
 struct ActiveCaptureBar: View {
     let store: HostSessionStore
     var isLiveMinutesSection: Bool = false
+    var compact = false
 
     var body: some View {
         if let capture = store.activeCapture {
@@ -16,12 +17,13 @@ struct ActiveCaptureBar: View {
                     Text(capture.error ?? "\(capture.sourceLabel)  \(TimeLabel.duration(capture.durationMs))")
                         .font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textSecondary)
                 }
-                if let level = capture.level {
+                if !compact, let level = capture.level {
                     ProgressView(value: level).frame(width: 68)
                         .accessibilityLabel("麦克风电平")
                 }
                 Spacer(minLength: 4)
-                if (capture.mode == .meeting || capture.mode == .allDay) && !isLiveMinutesSection {
+                let hasMinutes = (capture.mode == .meeting || capture.mode == .allDay) && !isLiveMinutesSection
+                if hasMinutes && !compact {
                     KoeActionButton("查看实时纪要", systemImage: "doc.text") {
                         store.send(.navigate(section: "live_minutes"))
                     }
@@ -29,8 +31,25 @@ struct ActiveCaptureBar: View {
                 if capture.phase == "recording" && capture.actions.contains(.end) {
                     KoeActionButton("标记重点", systemImage: "bookmark") { store.send(.markActiveCapture) }
                 }
-                ForEach(capture.actions, id: \.self) { action in
+                let collapseExtras = compact && capture.actions.contains(.end)
+                ForEach(collapseExtras ? [.end] : capture.actions, id: \.self) { action in
                     KoeActionButton(actionTitle(action)) { store.performCaptureAction(action) }
+                }
+                if compact && (hasMinutes || (collapseExtras && capture.actions.count > 1)) {
+                    Menu {
+                        if hasMinutes {
+                            Button("查看实时纪要") { store.send(.navigate(section: "live_minutes")) }
+                        }
+                        if collapseExtras {
+                            ForEach(capture.actions.filter { $0 != .end }, id: \.self) { action in
+                                Button(actionTitle(action)) { store.performCaptureAction(action) }
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("更多录音操作")
                 }
             }
             .padding(.horizontal, 22).padding(.vertical, 10)

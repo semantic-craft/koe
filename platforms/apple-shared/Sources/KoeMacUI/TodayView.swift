@@ -4,269 +4,175 @@ struct TodayView: View {
     let store: HostSessionStore
 
     var body: some View {
-        let today = store.today
-        let projected = today.picker?.cards ?? []
-        let cards = projected.isEmpty ? ModePickerSnapshot.defaultCards : projected
-
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                PageHeading(
-                    title: "模式选择",
-                    subtitle: "以 DJI Mic Mini 2S 为主力音源：插入接收器实时收音，或插入充电仓导入离线录音。"
-                )
-
-                sourceStrip(today)
-
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 14),
-                        GridItem(.flexible(), spacing: 14)
-                    ],
-                    spacing: 14
-                ) {
-                    ForEach(cards) { card in
-                        ModePickerCardView(card: card, store: store)
-                            .equatable()
-                    }
+            VStack(alignment: .leading, spacing: 24) {
+                if store.activeCaptureMode != nil {
+                    ActiveCaptureBar(store: store, compact: true)
+                } else {
+                    sourceStrip(store.today)
                 }
-
-                behaviorRulesCard(today)
+                TimelineView(.everyMinute) { clock in
+                    TodayTimeline(store: store, date: clock.date)
+                }
+                pendingActions
             }
-            .padding(30)
+            .padding(24)
             .frame(maxWidth: 960, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .center)
+            .frame(maxWidth: .infinity)
         }
     }
 
     func sourceStrip(_ today: TodaySlice) -> some View {
         let picker = today.picker
-        let djiBadge = picker?.djiBadge ?? "DJI 未连接"
-        let showBean = today.deviceConnected && (picker?.djiState ?? "disconnected") == "disconnected"
-        let beanBadge = picker?.beanBadge ?? "录音豆 \(today.deviceState)"
-        let guidanceText = picker?.guidanceText ?? "插入 DJI 接收器实时收音，或插入充电仓导入离线录音"
-        return KoeCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
-                    KoeBadge(picker?.sourceBadge ?? today.captureSelectedBadge, tint: AppColors.accent)
-                    Text(picker?.sourceLabel ?? today.captureSelectedLabel)
+        let dji = store.djiSlice
+        let beanOnly = today.deviceConnected && (picker?.djiState ?? "disconnected") == "disconnected"
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle().fill(beanOnly ? AppColors.success : dji.statusColor).frame(width: 7, height: 7)
+                Button {
+                    store.send(.navigate(section: "capture"))
+                } label: {
+                    Text(beanOnly ? "录音豆" : dji.displayName)
                         .font(.system(size: AppFontSizes.sm, weight: .semibold))
-                        .foregroundStyle(AppColors.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    KoeBadge(djiBadge, tint: djiBadgeTint(picker))
-                    Spacer(minLength: 0)
-                    HStack(spacing: 8) {
-                        if picker?.djiState == "case_mounted", let volumeId = picker?.djiImportVolumeId {
-                            KoeActionButton(
-                                picker?.djiImporting == true ? "导入中…" : "导入充电仓录音",
-                                systemImage: "square.and.arrow.down",
-                                isPrimary: true
-                            ) {
-                                store.importDjiVolume(volumeID: volumeId)
-                            }
-                            .disabled(picker?.djiImporting == true)
-                        } else if picker?.canSwitchToDji == true {
-                            KoeActionButton("切换为 DJI", systemImage: "mic.badge.plus", isPrimary: true) {
-                                store.send(.selectCaptureSource(source: "dji"))
-                            }
-                        }
-                        KoeActionButton("设置音源", systemImage: "slider.horizontal.3") {
-                            store.send(.navigate(section: "capture"))
-                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).help("设置音源")
+                KoeBadge(beanOnly ? today.deviceState : captureBadge(picker, dji: dji))
+                if beanOnly && picker?.canSwitchToBean == true {
+                    Button("切换为录音豆") { store.send(.selectCaptureSource(source: "bean")) }
+                        .buttonStyle(.borderless)
+                }
+                Spacer(minLength: 2)
+                KoeActionButton("开始会议", systemImage: "waveform", isPrimary: true) {
+                    store.send(.startSystemAudioMeeting)
+                }
+                KoeActionButton("记闪记", systemImage: "pencil") {
+                    store.startCapture(.quickNote, stayOnPage: true)
+                }
+            }
+            .lineLimit(1)
+            if let hint = hardwareHint(picker, dji: dji) {
+                Button { store.send(.navigate(section: "capture")) } label: {
+                    Text(hint).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).font(.system(size: AppFontSizes.xs))
+                .foregroundStyle(AppColors.textSecondary)
+            }
+        }
+        .padding(14)
+        .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
+    }
+
+    private func captureBadge(_ picker: ModePickerSnapshot?, dji: DjiSnapshot) -> String {
+        guard picker?.djiState == "rx_ready" else { return picker?.djiBadge ?? "DJI 未连接" }
+        let online = dji.transmitters.filter { $0.connected && !$0.charging }
+        let status = online.count > 1 ? "\(online.count)TX 离仓" : picker?.djiSummary ?? "已就绪"
+        return [status, dji.rxChannelMode.map(DjiHardwareSettingsSection.channelModeBadge)].compactMap { $0 }
+            .joined(separator: "  ")
+    }
+
+    private func hardwareHint(_ picker: ModePickerSnapshot?, dji: DjiSnapshot) -> String? {
+        if picker?.djiState == "case_mounted" {
+            let pending = dji.volumes.reduce(0) { $0 + $1.pendingCount }
+            let lowSpace = dji.transmitters.contains { $0.connected && ($0.recordingTimeRemainingTenths ?? .max) < 30 }
+            let summary = pending > 0 ? "\(pending) 个文件待导入" : picker?.djiSummary ?? "充电仓已连接"
+            return lowSpace ? "\(summary)  剩余空间不足 3 小时，可查看安全清理" : summary
+        }
+        if picker?.djiState == "rx_ready", dji.rxChannelMode == "stereo",
+           dji.transmitters.filter({ $0.connected && !$0.charging }).count == 2 {
+            return "双人分轨已就绪"
+        }
+        return nil
+    }
+
+    var pendingTasks: [TaskSnapshot] {
+        Array(store.tasks.lazy.filter { !$0.completed && $0.state != "dismissed" }.prefix(5))
+    }
+
+    private var pendingActions: some View {
+        let pending = pendingTasks
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("待确认行动").font(.headline)
+                Spacer()
+                Button("查看全部与记忆 ›") { store.send(.navigate(section: "tasks")) }
+                    .buttonStyle(.borderless)
+            }
+            if pending.isEmpty {
+                Text("暂无待处理行动").foregroundStyle(AppColors.textMuted)
+            }
+            ForEach(pending) { item in
+                HStack {
+                    Text(item.text).lineLimit(2)
+                    Spacer()
+                    if item.state == "proposed" {
+                        KoeActionButton("确认") { store.send(.reviewItem(itemId: item.id, decision: .accept)) }
+                    } else {
+                        KoeActionButton("完成") { store.send(.completeTask(itemId: item.id, completed: true)) }
                     }
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
                 }
-                if let summary = picker?.djiSummary, !summary.isEmpty {
-                    Text(summary)
-                        .font(.system(size: AppFontSizes.xs, weight: .medium))
-                        .foregroundStyle(AppColors.textPrimary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Text(guidanceText)
-                    .font(.system(size: AppFontSizes.xs))
-                    .foregroundStyle(AppColors.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if showBean {
-                    Divider()
-                    HStack(spacing: 10) {
-                        KoeBadge(beanBadge, tint: beanBadgeTint(today, picker: picker))
-                        Spacer(minLength: 0)
-                        HStack(spacing: 8) {
-                            beanOwnershipSwitch(today, picker: picker)
-                            if picker?.canSwitchToBean == true {
-                                KoeActionButton("切换为录音豆", systemImage: "wave.3.right") {
-                                    store.send(.selectCaptureSource(source: "bean"))
-                                }
-                            }
-                        }
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    }
-                }
-            }
-        }
-    }
-
-    private func djiBadgeTint(_ picker: ModePickerSnapshot?) -> Color {
-        switch picker?.djiBadgeTone {
-        case "success": return AppColors.success
-        case "info": return .blue
-        case "warning": return AppColors.warning
-        default: return AppColors.textMuted
-        }
-    }
-
-    private func beanBadgeTint(_ today: TodaySlice, picker: ModePickerSnapshot?) -> Color {
-        switch picker?.beanBadgeTone {
-        case "success": return AppColors.success
-        case "warning": return AppColors.warning
-        case "muted": return AppColors.textMuted
-        default:
-            if today.deviceConnected { return AppColors.success }
-            switch store.device.phase {
-            case "scanning", "connecting", "handshaking": return AppColors.warning
-            default: return AppColors.textMuted
-            }
-        }
-    }
-
-    private func beanOwnershipSwitch(_ today: TodaySlice, picker: ModePickerSnapshot?) -> some View {
-        let isMacOwner = (picker?.beanControlOwner ?? "mac") != "phone"
-        let canRelease = store.canReleaseToPhone
-        return HStack(spacing: 2) {
-            OwnershipSegmentButton(title: "Mac 使用", active: isMacOwner) {
-                if !isMacOwner {
-                    store.send(.deviceOpenGuide)
-                    store.bridgeActions.requestBleScan()
-                } else if !today.deviceConnected, store.device.phase == "disconnected" {
-                    store.bridgeActions.requestBleScan()
-                }
-            }
-            OwnershipSegmentButton(title: "手机接管", active: !isMacOwner) {
-                if isMacOwner {
-                    store.send(.deviceRelease)
-                }
-            }
-            .disabled(!canRelease)
-            .opacity(canRelease ? 1.0 : 0.45)
-        }
-        .padding(2)
-        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
-    }
-
-    private func behaviorRulesCard(_ today: TodaySlice) -> some View {
-        KoeCard {
-            HStack(spacing: 10) {
-                KoeActionButton(
-                    "浏览所有记录 (\(today.recordCount))",
-                    systemImage: "tray.full"
-                ) {
-                    store.send(.navigate(section: "records"))
-                }
-                KoeActionButton(
-                    "待确认行动 (\(today.proposedActionCount))",
-                    systemImage: "checklist"
-                ) {
-                    store.send(.navigate(section: "tasks"))
-                }
-                Spacer(minLength: 12)
-                Text("进入左侧工作区仅查看内容，不会自动开始录音。")
-                    .font(.system(size: AppFontSizes.xs))
-                    .foregroundStyle(AppColors.textMuted)
             }
         }
     }
 }
 
-private struct ModePickerCardView: View, Equatable {
-    let card: ModePickerCardSnapshot
+struct TodayTimeline: View {
     let store: HostSessionStore
+    let date: Date
 
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.card == rhs.card && lhs.store === rhs.store
-    }
-
-    private var iconName: String {
-        HostSection(rawValue: card.id)?.icon ?? "waveform"
+    var records: [RecordSnapshot] {
+        guard let day = Calendar.current.dateInterval(of: .day, for: date) else { return [] }
+        let start = day.start.timeIntervalSince1970
+        let end = day.end.timeIntervalSince1970
+        return store.records.filter { (start..<end).contains(Double($0.createdAtEpochSec)) }
     }
 
     var body: some View {
-        KoeCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 10) {
-                    Image(systemName: iconName)
-                        .font(.system(size: AppFontSizes.md))
-                        .foregroundStyle(AppColors.accent)
-                        .frame(width: 32, height: 32)
-                        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: 8))
-                    Text(card.title)
-                        .font(.system(size: AppFontSizes.md, weight: .semibold))
-                    KoeBadge(
-                        card.statusBadge,
-                        tint: card.isSessionActive ? AppColors.success : AppColors.textSecondary
-                    )
-                    Spacer(minLength: 6)
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { card.isSessionActive },
-                            set: { _ in store.toggleModeSession(card) }
-                        )
-                    )
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .disabled(!card.canToggleSession)
-                    .accessibilityLabel("\(card.title)会话开关")
-                }
-
-                Text(card.subtitle)
-                    .font(.system(size: AppFontSizes.xs))
-                    .foregroundStyle(AppColors.textSecondary)
-                    .lineLimit(2)
-
-                HStack(alignment: .center, spacing: 10) {
-                    Text(card.metricText)
-                        .font(.system(size: AppFontSizes.xs))
-                        .foregroundStyle(AppColors.textMuted)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    KoeActionButton("进入工作区", systemImage: "arrow.right", isPrimary: card.isSessionActive) {
-                        store.send(.navigate(section: card.id))
+        let today = records
+        VStack(alignment: .leading, spacing: 12) {
+            Text("今日时间轴").font(.headline)
+            if today.isEmpty {
+                HStack {
+                    Text("今天还没有记录").foregroundStyle(AppColors.textMuted)
+                    Spacer()
+                    if let latest = store.records.first {
+                        Button("最近记录  " + latest.title) { store.send(.selectRecord(recordId: latest.id)) }
+                            .lineLimit(1).buttonStyle(.borderless)
+                    } else {
+                        Button("查看记录") { store.send(.navigate(section: "records")) }.buttonStyle(.borderless)
+                    }
+                }.padding(16).background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(today) { record in
+                        timelineRow(record)
+                        Divider()
                     }
                 }
             }
         }
     }
-}
 
-private struct OwnershipSegmentButton: View {
-    @Environment(\.isFocused) private var isFocused
-    let title: String
-    let active: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: AppFontSizes.xs, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? AppColors.onAccent : AppColors.textSecondary)
-                .padding(.horizontal, 10)
-                .frame(minHeight: 28)
-                .background(
-                    active ? AppColors.accent : Color.clear,
-                    in: RoundedRectangle(cornerRadius: AppRadii.control - 2)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: AppRadii.control - 2)
-                        .stroke(isFocused ? AppColors.accent : Color.clear, lineWidth: 1.5)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(active ? [.isSelected] : [])
+    private func timelineRow(_ record: RecordSnapshot) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                store.send(.selectRecord(recordId: record.id))
+            } label: {
+                HStack(spacing: 12) {
+                    Text(Date(timeIntervalSince1970: Double(record.createdAtEpochSec)), style: .time)
+                        .monospacedDigit()
+                    KoeBadge(record.effectiveMode == "meeting" ? "会议纪要" : record.modeLabel)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(record.title).font(.body.weight(.medium)).lineLimit(1)
+                        Text("\(TimeLabel.duration(record.durationMs))  \(record.source)")
+                            .font(.caption).foregroundStyle(AppColors.textSecondary)
+                    }
+                    Spacer()
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if record.effectiveMode != "meeting" {
+                KoeActionButton("转为会议纪要") { store.promoteRecordToMeeting(recordID: record.id) }
+            }
+        }.padding(.vertical, 10)
     }
 }

@@ -28,18 +28,10 @@ public struct CaptureView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
-                PageHeading(
-                    title: "录音管理",
-                    subtitle: "以 DJI Mic Mini 2S 为专属主力硬件，管理实时音源、系统音频双路采集与充电仓离线录音导入。"
-                )
-                sourceSelectionDeck
-                compatibleBeanSectionCard
-                localAudioStorageCard
-            }
-            .padding(30).frame(maxWidth: 850, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(alignment: .leading, spacing: 24) {
+            sourceSelectionDeck
+            compatibleBeanSectionCard
+            localAudioStorageCard
         }
         .onAppear {
             showCompatibleBean = shouldAutoExpandBean

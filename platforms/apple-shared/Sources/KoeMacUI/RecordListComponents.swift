@@ -57,6 +57,9 @@ struct RecordRow: View {
             }
         }
         .contextMenu {
+            if record.effectiveMode != "meeting" {
+                Button("转为会议纪要") { store.promoteRecordToMeeting(recordID: record.id) }
+            }
             Button("重命名") {
                 onBeginRename()
             }
@@ -172,7 +175,7 @@ struct RecordRow: View {
 
     private var metadataBadges: some View {
         HStack(spacing: 8) {
-            KoeBadge(record.modeLabel, tint: AppColors.accent)
+            KoeBadge(record.effectiveMode == "meeting" ? "会议纪要" : record.modeLabel, tint: AppColors.accent)
             if let project = record.project, !project.isEmpty {
                 KoeBadge(project, tint: AppColors.textSecondary)
             } else if record.isQuickNoteInbox {

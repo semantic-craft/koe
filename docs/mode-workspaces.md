@@ -8,4 +8,6 @@ Koe 三端共享同一份 Rust `ProductWorkspace`，不按模式分库；打开�
 
 **专属硬件演进目标（DJI-First，按 Wave 1–4 分阶段落地）**：Koe 规划以 DJI Mic Mini 2S 为唯一一等专属硬件（Wave 1 切换自动音源优先级为 `DJI > 系统/蓝牙麦 > Soundcore Work 录音豆`）；桌面经 DJI RX 实时驱动 `实时纪要`（可叠加 Mac 系统音频双路）与 `随心闪记`，离桌 TX 独立内录回仓后（Wave 2）按时长智能分流至 `随心闪记` 或 `全天听记` 并支持手动升级至 `实时纪要`，详见 [ADR 0006](adr/0006-dji-first-product-architecture.md)。
 
+macOS 的「今天」直接显示设备状态、当日记录和待确认行动。记录页按类型筛选，闪记和全天听记可转为会议纪要。「行动与记忆」合并复核入口。设置分为硬件与音频、转写与模型、诊断与更新。选中闪记、全天听记或会议筛选后，可打开对应工作区。没有记录时也可进入并开启全天听记。原有工作区深链继续可用。
+
 跨端实现细节与常量以 `crates/koe-engine/src/product/` 与 `crates/koe-runtime/src/projection/` 源码为准，实机验收进度见 [progress/](../progress/)。

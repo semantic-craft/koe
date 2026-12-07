@@ -159,6 +159,12 @@ struct DjiFirstWave1Tests {
         #expect(store.sidebar.showBeanDock == false)
         #expect(store.today.picker?.showBeanControls == false)
 
+        var saved = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(HostSnapshot.empty)) as? [String: Any])
+        saved["device"] = ["connected": false, "state": "未连接", "busy": false,
+                           "files": [["id": 1, "title": "旧录音", "durationMs": 1000]]]
+        let offline = try JSONDecoder().decode(HostSnapshot.self, from: JSONSerialization.data(withJSONObject: saved))
+        #expect(SidebarSlice(snapshot: offline).showBeanDock == false)
+
         // A saved preference alone does not make the bean active.
         store.send(.selectCaptureSource(source: "bean"))
         #expect(store.today.picker?.showBeanControls == false)
