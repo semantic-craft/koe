@@ -197,7 +197,7 @@ fn snapshot_digest(mut state: Value) -> String {
         "rxChannelMode":null,"rxSafetyTrack":false,
         "micLedOff":false,"noiseCancellation":"off",
         "audioReady":false,"statusHint":null,
-        "autoImportEnabled":true,"txQuickNoteSyncEnabled":true,"primaryTxSlot":1,
+        "autoImportEnabled":true,"autoStereoOnDualTx":true,"txQuickNoteSyncEnabled":true,"primaryTxSlot":1,
         "transmitters":transmitters,"volumes":[],"pendingOutbound":[]
     }));
     koe_engine::sha256_hex(state.to_string().as_bytes())

@@ -1004,6 +1004,7 @@ impl KoeRuntime {
             _ if record.aggregate.spine.is_empty()
                 && record.origin == RecordOrigin::ImportedAudio
                 && self.dji_case.recording_source(&record.aggregate.recording_id).is_some()
+                && !self.auto_transcribe.contains(&record.aggregate.recording_id)
                 && self.record_speech_engine(&record.aggregate.recording_id) == SpeechEngine::Cloud =>
             {
                 "待手动转写"

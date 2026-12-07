@@ -236,6 +236,7 @@ extension HostSessionStore {
         if today != nextToday { today = nextToday }
         if device != snapshot.device { device = snapshot.device }
         if djiSlice != snapshot.dji { djiSlice = snapshot.dji }
+        if activeCapture != snapshot.activeCapture { activeCapture = snapshot.activeCapture }
         let nextSettings = SettingsSlice(snapshot: snapshot)
         if settings != nextSettings { settings = nextSettings }
     }

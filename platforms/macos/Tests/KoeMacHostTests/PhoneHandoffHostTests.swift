@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 @testable import KoeAppleCore
 import KoeMacUI
 import Testing
@@ -29,44 +29,75 @@ struct PhoneHandoffHostTests {
         defer { delegate.store = nil }
 
         let macMenu = delegate.buildStatusMenu()
-        #expect(macMenu.items.first?.title == store.device.state)
-        let macScanIndex = try #require(macMenu.items.firstIndex(where: { $0.title == "查找录音豆" }))
-        let releaseItem = macMenu.items[macScanIndex + 1]
-        #expect(releaseItem.title == "切回手机（释放控制权）")
-        #expect(releaseItem.isEnabled == true)
-        #expect(!macMenu.items.contains(where: { $0.title == "连回 Mac 录音豆" }))
+        #expect(macMenu.items.first?.title == "本机音源")
+        #expect(macMenu.item(withTitle: "开始会议（自动带系统音频）") != nil)
+        #expect(macMenu.item(withTitle: "记一条闪记") != nil)
+        #expect(macMenu.item(withTitle: "录音豆") == nil)
+        store.djiUsbConnected(productID: 16405)
+        delegate.menuNeedsUpdate(macMenu)
+        #expect(macMenu.items.first?.title.contains("DJI") == true)
 
         store.send(.deviceRelease)
         delegate.menuNeedsUpdate(macMenu)
-        #expect(macMenu.items.first?.title == "录音豆：已让出给手机")
-        let reconnectItem = try #require(macMenu.items.first(where: { $0.title == "连回 Mac 录音豆" }))
-        #expect(reconnectItem.isEnabled == true)
-        #expect(!macMenu.items.contains(where: { $0.title == "查找录音豆" }))
-        #expect(!macMenu.items.contains(where: { $0.title == "切回手机（释放控制权）" }))
-
+        #expect(macMenu.items.first?.title.contains("DJI") == true)
+        let reconnect = try #require(macMenu.item(withTitle: "录音豆")?.submenu?.item(withTitle: "连回 Mac 录音豆"))
+        #expect(reconnect.isEnabled)
         delegate.prepareManualScan()
-        delegate.menuNeedsUpdate(macMenu)
-        #expect(store.device.autoConnect == true)
+        #expect(store.device.autoConnect)
         #expect(store.device.guide?.mode == "connect_guide")
-        #expect(macMenu.items.first?.title == store.device.state)
-        let restoredScanIndex = try #require(macMenu.items.firstIndex(where: { $0.title == "查找录音豆" }))
-        #expect(macMenu.items[restoredScanIndex + 1].title == "切回手机（释放控制权）")
-        #expect(!macMenu.items.contains(where: { $0.title == "连回 Mac 录音豆" }))
 
         store.send(.deviceEvent(event: "scanning", connectionId: "c-handoff"))
         store.ingestBleChunk(rxFrame(group: 0x18, command: 0x81, payload: [0x93, 0x03, 0, 0]), nowEpochSec: 1_800_000_000)
         delegate.menuNeedsUpdate(macMenu)
         #expect(store.today.picker?.canReleaseToPhone == false)
-        let blockedScanIndex = try #require(macMenu.items.firstIndex(where: { $0.title == "查找录音豆" }))
-        let blockedReleaseItem = macMenu.items[blockedScanIndex + 1]
-        #expect(blockedReleaseItem.title == "切回手机（释放控制权）")
-        #expect(blockedReleaseItem.isEnabled == false)
+        let release = try #require(macMenu.item(withTitle: "录音豆")?.submenu?.item(withTitle: "切回手机（释放控制权）"))
+        #expect(!release.isEnabled)
 
         delegate.bluetoothBridge.isScanRequested = true
         store.send(.deviceRelease)
         #expect(store.device.autoConnect == true)
         #expect(delegate.bluetoothBridge.isScanRequested == true)
         #expect(store.navigation.effectiveError != nil)
+    }
+
+    @Test("Offscreen status menu starts system audio, marks the active meeting, and ends it")
+    @MainActor
+    func offscreenMeetingMenuActions() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = HostSessionStore(workspacePath: root.path)
+        let capture = NativeCapture(source: FakeMicrophone(), systemSource: FakeSystemAudio())
+        let delegate = KoeAppDelegate(
+            playback: NativePlayback(),
+            capture: capture,
+            defaultInputsProvider: { [MicrophoneInput(id: "built-in", name: "Mac", transport: "built_in", isDefault: true)] }
+        )
+        delegate.store = store
+        defer { delegate.store = nil; store.shutdown() }
+        store.setUISlicesActive(false)
+        let menu = delegate.buildStatusMenu()
+        func click(_ title: String) throws {
+            delegate.menuNeedsUpdate(menu)
+            let item = try #require(menu.item(withTitle: title))
+            let action = try #require(item.action)
+            #expect(NSApplication.shared.sendAction(action, to: item.target, from: item))
+        }
+        try click("开始会议（自动带系统音频）")
+        let ticket = try #require(store.snapshot.microphone)
+        store.send(.microphonePrepared(recordId: ticket.recordId, sessionId: ticket.sessionId, epoch: 0, clockNs: 1_000_000_000))
+        for lane in ["microphone", "system"] {
+            store.send(.microphoneStarted(recordId: ticket.recordId, sessionId: ticket.sessionId, lane: lane, sampleRate: 16_000))
+        }
+        let receipt = store.ingestMicrophonePCM(
+            recordId: ticket.recordId, sessionId: ticket.sessionId, lane: "microphone",
+            sequence: 0, epoch: 0, capturedStartNs: 1_000_000_000,
+            samples: Array(repeating: 180, count: 320)
+        )
+        #expect(receipt.status == .accepted)
+        try click("标记重点")
+        #expect(store.snapshot.notice == "已标记重点")
+        try click("结束当前录音")
+        #expect(store.snapshot.microphone?.phase == "stopping" || store.snapshot.microphone == nil)
     }
 
     @Test("Rejected deviceRelease when autoConnect is false and bean recording is active preserves error and keeps BLE bridge active")

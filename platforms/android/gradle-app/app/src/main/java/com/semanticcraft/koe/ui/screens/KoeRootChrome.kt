@@ -53,16 +53,16 @@ internal fun DeviceStatusPill(
     val connected = device.connected
     val phase = device.phase
     val batteryPercent = device.batteryPercent
-    val isReleased = today.beanControlState == "released"
+    val dji = today.picker?.takeIf { it.djiState != "disconnected" }
     val colors = KoeTheme.colors
     val label = when {
-        isReleased -> "录音豆 已让出"
+        dji != null -> if (dji.djiBadge.startsWith("DJI")) dji.djiBadge else "DJI ${dji.djiBadge}"
         connected && batteryPercent != null -> "录音豆 ${batteryPercent}%"
         connected -> "录音豆 已连接"
-        else -> "录音豆"
+        else -> "本机音源"
     }
     val dotColor = when {
-        isReleased -> colors.textMuted
+        dji != null -> if (dji.djiBadgeTone == "warning") colors.warning else colors.success
         connected -> colors.success
         phase == "disconnected" -> colors.textMuted
         else -> colors.warning

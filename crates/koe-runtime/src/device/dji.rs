@@ -68,12 +68,23 @@ pub(crate) struct DjiSnapshotDto {
     case: DjiCaseSnapshot,
     pending_outbound: VecDeque<Outbound>,
 }
+#[derive(Default, PartialEq, Eq)]
+enum AutoStereo {
+    #[default]
+    Idle,
+    AwaitingStereo(u16),
+    AwaitingMono(u16),
+    Confirmed,
+}
+
 #[derive(Default)]
 pub(crate) struct DjiRuntime {
     framer: DumlFramer,
     session: DjiSession,
     product_id: Option<u16>,
     clock_queued: bool,
+    dual_tx_active: bool,
+    auto_stereo: AutoStereo,
     duml_seq: u16,
     next_seq: u64,
     pending: VecDeque<Outbound>,
@@ -92,6 +103,8 @@ impl DjiRuntime {
         self.session = DjiSession::default();
         self.product_id = None;
         self.clock_queued = false;
+        self.dual_tx_active = false;
+        self.auto_stereo = AutoStereo::Idle;
         self.duml_seq = 0;
         self.pending.clear();
         self.status_hint = None;
@@ -112,6 +125,50 @@ impl DjiRuntime {
     }
     fn any_tx_internal_recording(&self) -> bool {
         (0..4).any(|slot| self.session.tx(slot).is_some_and(|tx| tx.internal_recording()))
+    }
+    fn update_auto_stereo(&mut self, enabled: bool, locked: bool) -> Result<bool, String> {
+        let Some(rx) = self.session.receiver().0 else {
+            return Ok(false);
+        };
+        let mode = rx.channel_mode();
+        let active = (0..4)
+            .filter(|&slot| self.session.tx(slot).is_some_and(|tx| !tx.charging()))
+            .count();
+        if !enabled {
+            self.auto_stereo = AutoStereo::Idle;
+            self.dual_tx_active = active >= 2;
+            return Ok(false);
+        }
+        match (&self.auto_stereo, mode) {
+            (AutoStereo::AwaitingStereo(_), DjiChannelMode::Stereo) => {
+                self.auto_stereo = AutoStereo::Confirmed
+            }
+            (AutoStereo::AwaitingMono(_), DjiChannelMode::Mono) => self.auto_stereo = AutoStereo::Idle,
+            (AutoStereo::AwaitingMono(_), _) => return Ok(false),
+            (AutoStereo::Confirmed, DjiChannelMode::Mono | DjiChannelMode::Quadraphonic) => {
+                self.auto_stereo = AutoStereo::Idle
+            }
+            _ => {}
+        }
+        if locked {
+            return Ok(false);
+        }
+        let was_dual = std::mem::replace(&mut self.dual_tx_active, active >= 2);
+        if active >= 2
+            && !was_dual
+            && mode == DjiChannelMode::Mono
+            && self.auto_stereo == AutoStereo::Idle
+        {
+            self.set_rx_channel_mode(DjiChannelMode::Stereo)?;
+            self.auto_stereo = AutoStereo::AwaitingStereo(self.duml_seq);
+            return Ok(true);
+        }
+        if active == 1 && self.auto_stereo == AutoStereo::Confirmed {
+            self.set_rx_channel_mode(DjiChannelMode::Mono)?;
+            self.auto_stereo = AutoStereo::AwaitingMono(self.duml_seq);
+            return Ok(true);
+        }
+        Ok(false)
     }
     fn ensure_connected(&self) -> Result<(), String> {
         if !self.is_connected() {
@@ -231,6 +288,7 @@ impl DjiRuntime {
         let seq = self.next_duml_seq();
         let frame = duml::encode_set_rx_channel_mode(seq, mode);
         self.enqueue_duml(&frame)?;
+        self.auto_stereo = AutoStereo::Idle;
         self.status_hint = Some(match mode {
             DjiChannelMode::Mono => "已下发单声道模式，等待硬件回读".into(),
             DjiChannelMode::Stereo => "已下发双人立体声模式，等待硬件回读".into(),
@@ -442,6 +500,9 @@ impl DjiRuntime {
                     DjiEvent::CommandAck { seq, status } => {
                         if status != 0 {
                             self.clear_remote_rec_by_seq(seq);
+                            if matches!(self.auto_stereo, AutoStereo::AwaitingMono(pending) | AutoStereo::AwaitingStereo(pending) if seq == pending) {
+                                self.auto_stereo = AutoStereo::Idle;
+                            }
                             self.status_hint =
                                 Some(format!("DJI 硬件拒绝了设置指令（状态码 0x{status:02x}）"));
                         }
@@ -617,6 +678,7 @@ impl KoeRuntime {
                 changed |= self.handle_dji_tx_internal_recording_changed(slot, active, now);
             }
         }
+        changed |= self.reconcile_auto_stereo();
         self.finish_runtime_step(entry, changed);
         if !safe.is_empty() {
             self.flight_recorder.record(
@@ -698,6 +760,20 @@ impl KoeRuntime {
             }
         }
     }
+    fn reconcile_auto_stereo(&mut self) -> bool {
+        let locked = !self.active_capture.is_idle() || self.is_bean_meeting_recording();
+        match self
+            .dji
+            .update_auto_stereo(self.dji_case.auto_stereo_on_dual_tx(), locked)
+        {
+            Ok(changed) => changed,
+            Err(error) => {
+                self.set_error(error);
+                true
+            }
+        }
+    }
+
     pub(crate) fn poll_dji(&mut self, elapsed: u64) -> bool {
         use crate::capture::microphone::Phase;
         let recording = self.active_capture.microphone().is_some_and(|m| {
@@ -713,6 +789,6 @@ impl KoeRuntime {
             self.notice = Some(hint.into());
             self.dji.note_hint(hint);
         }
-        changed || pause
+        self.reconcile_auto_stereo() || changed || pause
     }
 }

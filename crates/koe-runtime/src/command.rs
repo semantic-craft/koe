@@ -67,6 +67,9 @@ pub(crate) struct CaptureTiming {
 )]
 pub(crate) enum HostIntent {
     ImportDjiVolume { volume_id: String },
+    StartSystemAudioMeeting,
+    MarkActiveCapture,
+    SetDjiAutoStereoOnDualTx { enabled: bool },
     SetDjiAutoImport { enabled: bool },
     SetDjiTxQuickNoteSync { enabled: bool },
     SetDjiPrimaryTxSlot { slot: u8 },

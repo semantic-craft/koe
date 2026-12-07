@@ -78,7 +78,35 @@ impl KoeRuntime {
         stay_on_page: bool,
         now: u64,
     ) -> Result<(), String> {
-        let selection = self.capture_selection();
+        self.start_selected_capture(
+            mode,
+            stay_on_page,
+            self.capture_selection(),
+            self.capture_studio.include_system_audio,
+            now,
+        )
+    }
+
+    pub(crate) fn start_system_audio_meeting(&mut self, now: u64) -> Result<(), String> {
+        if !self.platform.supports_system_audio {
+            return Err("当前平台不支持系统音频".into());
+        }
+        let mut selection = self.capture_selection();
+        if selection.source == "bean" {
+            selection =
+                self.capture_selection_for(&super::studio::CaptureSourcePreference::SystemDefault);
+        }
+        self.start_selected_capture(CaptureMode::Meeting, true, selection, true, now)
+    }
+
+    fn start_selected_capture(
+        &mut self,
+        mode: CaptureMode,
+        stay_on_page: bool,
+        selection: CaptureSelection,
+        include_system_audio: bool,
+        now: u64,
+    ) -> Result<(), String> {
         if !self.can_start_capture_mode(&selection) {
             return Err("当前无法开始记录，请检查录音音源或结束当前记录".into());
         }
@@ -101,7 +129,7 @@ impl KoeRuntime {
         } else {
             let session = self.build_microphone_session(
                 selection.input_id,
-                self.capture_studio.include_system_audio,
+                include_system_audio,
                 None,
                 now,
                 true,

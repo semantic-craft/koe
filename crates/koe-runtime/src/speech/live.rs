@@ -1,4 +1,3 @@
-use crate::device::dji_case::DjiRecordingSource;
 use super::*;
 use koe_client_providers::{LiveEvent, TranscriptSegment};
 use koe_client_services::product_store::StoreError;
@@ -250,7 +249,6 @@ impl KoeRuntime {
                     changed |= self.auto_transcribe.insert(id.clone());
                 }
             } else if s.saved && s.phase == (SpeechPhase::Completed { succeeded: true })
-                && self.dji_case.recording_source(id) != Some(DjiRecordingSource::LocalImport)
             {
                 self.auto_summarize.insert(id.clone());
             }

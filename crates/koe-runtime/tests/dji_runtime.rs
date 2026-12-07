@@ -287,6 +287,7 @@ fn verify_case_replacement(notify: bool) {
         }]})
     };
     let mut rt = KoeRuntime::open(&tmp.0).unwrap();
+    send(&mut rt, json!({"type":"set_dji_auto_import","enabled":false}));
     send(&mut rt, mounted("case"));
     send(
         &mut rt,
@@ -514,7 +515,7 @@ fn calibration_uses_injected_clock_when_timestamp_missing() {
 }
 
 #[test]
-fn remembered_case_auto_import_respects_the_configured_speech_engine() {
+fn first_mount_auto_import_respects_the_configured_speech_engine() {
     for engine in ["cloud", "apple_speech"] {
         let tmp = Temp::new();
         let volume = Temp::new();
@@ -525,11 +526,9 @@ fn remembered_case_auto_import_respects_the_configured_speech_engine() {
         send(&mut rt, json!({"type":"local_asr_readiness","state":"ready","message":"ready"}));
         let mounted = json!({"type":"dji_volumes_changed","volumes":[{"volumeId":"case",
             "label":"DJI","mountPath":volume.0,"isRemovable":true,"relativeWavPaths":[name]}]});
-        send(&mut rt, mounted.clone());
-        send(&mut rt, json!({"type":"remember_dji_volume","volumeId":"case"}));
-        send(&mut rt, json!({"type":"dji_volumes_changed","volumes":[]}));
         send(&mut rt, mounted);
         let imported = wait_for_import(&mut rt);
+        assert_eq!(imported["dji"]["volumes"][0]["remembered"], true);
         let detail = send(&mut rt, json!({"type":"select_record","recordId":imported["records"][0]["id"]}));
         assert_eq!(detail["detail"]["source"], "DJI Mic Mini 2S");
         if engine == "cloud" {
@@ -681,18 +680,9 @@ fn imports_real_dji_no_name_tx_volumes_with_header_inclusive_pcm24_wavs() {
     assert_eq!(volumes[0]["label"], "DJI TX1");
     assert_eq!(volumes[1]["label"], "DJI TX2");
 
-    send(
-        &mut rt,
-        json!({"type":"import_dji_volume","volumeId":"3C35181C-7160-3858-9662-BFE39C09932A"}),
-    );
     let s = wait_for_import(&mut rt);
     assert_eq!(s["dji"]["volumes"][0]["lastImportedCount"], 1);
     assert_eq!(s["dji"]["volumes"][0]["lastFailedCount"], 0);
-    send(
-        &mut rt,
-        json!({"type":"import_dji_volume","volumeId":"E05A1B7C-C0E6-35B1-AAB8-5CBAA3ACA191"}),
-    );
-    let s = wait_for_import(&mut rt);
     assert_eq!(s["dji"]["volumes"][1]["lastImportedCount"], 1);
     assert_eq!(s["dji"]["volumes"][1]["lastFailedCount"], 0);
     assert_eq!(s["records"].as_array().unwrap().len(), 2);
@@ -984,14 +974,14 @@ fn mode_picker_projects_dji_ready_case_mounted_and_disconnected_states() {
     assert!(
         picker["djiSummary"]
             .as_str()
-            .is_some_and(|s| s.contains("DJI TX1") && s.contains("1 段")),
+            .is_some_and(|s| s.contains("DJI TX1") && s.contains("正在导入")),
         "unexpected djiSummary: {}",
         picker["djiSummary"]
     );
     assert!(
         picker["guidanceText"]
             .as_str()
-            .is_some_and(|s| s.contains("充电仓已挂载") && s.contains("MacBook Pro 麦克风")),
+            .is_some_and(|s| s.contains("只读导入") && s.contains("MacBook Pro 麦克风")),
         "unexpected guidanceText: {}",
         picker["guidanceText"]
     );
@@ -1120,8 +1110,72 @@ fn mode_picker_guards_missing_usb_input_active_recording_and_stale_bean_release(
         case_after_release["workspaces"]["picker"]["guidanceText"]
             .as_str()
             .unwrap()
-            .contains("充电仓已挂载"),
+            .contains("只读导入"),
         "expected case_mounted guidance after bean release, got: {}",
         case_after_release["workspaces"]["picker"]["guidanceText"]
     );
+}
+
+#[test]
+fn case_cloud_auto_upload_requires_both_an_audio_key_and_permission() {
+    for (policy, has_key) in [("cloud_allowed", false), ("local_only", true)] {
+        let tmp = Temp::new();
+        let volume = Temp::new();
+        let name = "TX01_MIC001_20261207_072209_orig.wav";
+        fs::write(volume.0.join(name), wav(1, 16, &[1; 640])).unwrap();
+        let mut rt = KoeRuntime::open(&tmp.0).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut config = json!({"type":"configure_provider","asrProvider":"deepseek",
+            "asrEndpoint":format!("http://{}/asr",listener.local_addr().unwrap()),"model":"fixture"});
+        if has_key {
+            config["deepseekApiKey"] = json!("fixture");
+        }
+        assert!(send(&mut rt, config)["error"].is_null());
+        send(&mut rt, json!({"type":"configure_speech","engine":"cloud"}));
+        send(
+            &mut rt,
+            json!({"type":"set_meeting_audio_policy","policy":policy}),
+        );
+        send(
+            &mut rt,
+            json!({"type":"dji_volumes_changed","volumes":[{"volumeId":"case","label":"NO NAME",
+            "mountPath":volume.0,"isRemovable":true,"relativeWavPaths":[name]}]}),
+        );
+        let imported = wait_for_import(&mut rt);
+        assert_eq!(imported["records"][0]["status"], "待手动转写");
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
+}
+
+#[test]
+fn auto_discovered_case_remembers_only_recorder_named_audio_across_restart() {
+    let tmp = Temp::new();
+    let volume = Temp::new();
+    let name = "TX01_MIC001_20261207_072209_orig.wav";
+    fs::write(volume.0.join(name), wav(1, 16, &[1; 640])).unwrap();
+    fs::write(volume.0.join("private.wav"), wav(1, 16, &[2; 640])).unwrap();
+    let mount = json!({"type":"dji_volumes_changed","volumes":[{"volumeId":"case","label":"NO NAME",
+        "mountPath":volume.0,"isRemovable":true,"relativeWavPaths":[name,"private.wav"]}]});
+    for _ in 0..2 {
+        let mut rt = KoeRuntime::open(&tmp.0).unwrap();
+        send(&mut rt, mount.clone());
+        let done = wait_for_import(&mut rt);
+        assert_eq!(done["records"].as_array().unwrap().len(), 1);
+        assert_eq!(done["dji"]["volumes"][0]["remembered"], true);
+    }
+}
+
+#[test]
+fn transient_dji_mount_imports_named_wav_without_persisting_identity() {
+    let root = Temp::new();
+    let volume = Temp::new();
+    let name = "TX01_MIC001_20261207_072209_orig.wav";
+    fs::write(volume.0.join(name), wav(1, 16, &[1; 640])).unwrap();
+    let mut rt = KoeRuntime::open(&root.0).unwrap();
+    send(&mut rt, json!({"type":"dji_volumes_changed","volumes":[{"volumeId":"transient:test","label":"NO NAME",
+        "mountPath":volume.0,"isRemovable":true,"relativeWavPaths":[name]}]}));
+    let done = wait_for_import(&mut rt);
+    assert_eq!(done["records"].as_array().unwrap().len(), 1);
+    assert_eq!(done["dji"]["volumes"][0]["remembered"], false);
 }

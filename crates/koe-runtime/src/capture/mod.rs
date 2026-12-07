@@ -768,21 +768,28 @@ impl KoeRuntime {
             }
         }
         if !self.auto_transcribe.is_empty() {
-            // Imported DJI audio is queued only for free local speech. A later
-            // engine switch must not silently turn that queue into paid work.
-            let cloud_imports: Vec<_> = self
+            // A later engine switch must not turn a local import into paid work.
+            let blocked_imports: Vec<_> = self
                 .auto_transcribe
                 .iter()
-                .filter(|id| self.dji_case.recording_source(id) == Some(DjiRecordingSource::LocalImport) && self.record_speech_engine(id) == SpeechEngine::Cloud)
+                .filter(|id| self.record_speech_engine(id) == SpeechEngine::Cloud
+                    && self.dji_case.recording_source(id).is_some_and(|source|
+                        source == DjiRecordingSource::LocalImport
+                            || (source == DjiRecordingSource::CaseImport && (self.active_asr_key().is_empty()
+                                || self.ensure_meeting_audio_upload().is_err()))))
                 .cloned()
                 .collect();
-            for id in cloud_imports {
+            for id in blocked_imports {
                 self.auto_transcribe.remove(&id);
             }
             let next_id = self
                 .auto_transcribe
                 .iter()
                 .find(|id| {
+                    if self.dji_case.importing() && self.dji_case.recording_source(id).is_some() {
+                        // The other TX may still be joining this record.
+                        return false;
+                    }
                     let engine = self.record_speech_engine(id);
                     if engine == SpeechEngine::Cloud {
                         !self.has_pending_in_lane(ProviderLane::Audio)

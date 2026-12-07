@@ -205,11 +205,22 @@ fn asr_server(
 
 #[test]
 fn real_wire_transcription_and_auto_summary_remain_on_the_imported_record() {
+    check_import_summary(false);
+}
+
+#[test]
+fn dji_first_mount_runs_authorized_cloud_transcription_and_summary() {
+    check_import_summary(true);
+}
+
+fn check_import_summary(case: bool) {
     let dir = Sandbox::new();
     let pcm: Vec<_> = (0..5120).flat_map(|_| [16_u8, 0]).collect();
     let mut wav = koe_engine::wav::OpusWave::wav_header_with_rate(pcm.len() as u32, 16000).to_vec();
     wav.extend_from_slice(&pcm);
-    let input = dir.0.join("planning.wav");
+    let volume = Sandbox::new();
+    let name = "TX01_MIC001_20261207_072209_orig.wav";
+    let input = volume.0.join(name);
     fs::write(&input, wav).unwrap();
 
     let (asr_endpoint, wait_audio, release_finals, asr, _asr_observer) = asr_server(pcm);
@@ -235,13 +246,19 @@ fn real_wire_transcription_and_auto_summary_remain_on_the_imported_record() {
     );
     assert_eq!(configured["provider"]["configured"], true);
     assert!(!configured.to_string().contains(TEST_KEY));
-    let imported = command(&mut runtime, json!({"type":"import_file","path":input}));
-    let recording = imported["selectedRecordId"].as_str().unwrap().to_string();
-    let started = command(
-        &mut runtime,
-        json!({"type":"transcribe","recordId":recording}),
-    );
-    assert_eq!(started["detail"]["status"], "转写中");
+    let recording = if case {
+        command(&mut runtime, json!({"type":"dji_volumes_changed","volumes":[{
+            "volumeId":"case","label":"NO NAME","mountPath":volume.0,"isRemovable":true,"relativeWavPaths":[name]
+        }]}));
+        poll_until(&mut runtime, |rt| rt.workspace().records().values().any(|r| r.has_pending_analysis()));
+        runtime.workspace().records().keys().next().unwrap().clone()
+    } else {
+        let imported = command(&mut runtime, json!({"type":"import_file","path":input}));
+        let id = imported["selectedRecordId"].as_str().unwrap().to_string();
+        let started = command(&mut runtime, json!({"type":"transcribe","recordId":id}));
+        assert_eq!(started["detail"]["status"], "转写中");
+        id
+    };
     wait_audio.recv_timeout(Duration::from_secs(5)).unwrap();
     let other = command(
         &mut runtime,

@@ -542,7 +542,7 @@ impl KoeRuntime {
             && dji_ready
             && capture_selection.active_source.is_none()
             && capture_selection.source != "dji";
-        let show_bean_controls = self.device.is_connected() || capture_selection.source == "bean";
+        let show_bean_controls = self.device.is_connected() && dji_state == "disconnected";
 
         let can_switch_to_bean = can_control
             && self.device.is_connected()

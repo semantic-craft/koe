@@ -22,6 +22,9 @@ sealed interface HostCommand {
             is SelectRecord -> "select_record"
             is OpenSource -> "open_source"
             is ImportDjiVolume -> "import_dji_volume"
+            StartSystemAudioMeeting -> "start_system_audio_meeting"
+            MarkActiveCapture -> "mark_active_capture"
+            is SetDjiAutoStereoOnDualTx -> "set_dji_auto_stereo_on_dual_tx"
             is SetDjiAutoImport -> "set_dji_auto_import"
             is SetDjiTxQuickNoteSync -> "set_dji_tx_quick_note_sync"
             is SetDjiPrimaryTxSlot -> "set_dji_primary_tx_slot"
@@ -107,6 +110,10 @@ sealed interface HostCommand {
     @Serializable @SerialName("import_dji_volume")
     data class ImportDjiVolume(val volumeId: String) : HostCommand
 
+    @Serializable @SerialName("start_system_audio_meeting") data object StartSystemAudioMeeting : HostCommand
+    @Serializable @SerialName("mark_active_capture") data object MarkActiveCapture : HostCommand
+    @Serializable @SerialName("set_dji_auto_stereo_on_dual_tx")
+    data class SetDjiAutoStereoOnDualTx(val enabled: Boolean) : HostCommand
     @Serializable @SerialName("set_dji_auto_import")
     data class SetDjiAutoImport(val enabled: Boolean) : HostCommand
 

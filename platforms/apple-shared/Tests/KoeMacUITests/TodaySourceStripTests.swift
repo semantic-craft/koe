@@ -6,7 +6,7 @@ import Testing
 @Suite("Today source strip layout")
 @MainActor
 struct TodaySourceStripTests {
-    @Test("Mounted case and connected bean keep their action rows at single-line height")
+    @Test("Mounted case hides the bean row at every card width")
     func simultaneousHardwareLayout() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -25,7 +25,10 @@ struct TodaySourceStripTests {
             snapshot.workspaces = ModeWorkspacesSnapshot(
                 picker: picker, quickNote: .empty, allDay: .empty, liveMinutes: .empty
             )
-            let card = TodayView(store: store).sourceStrip(TodaySlice(snapshot: snapshot))
+            var data = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
+            data["device"] = ["connected": showBean, "state": "已连接", "busy": false]
+            let fixture = try JSONDecoder().decode(HostSnapshot.self, from: JSONSerialization.data(withJSONObject: data))
+            let card = TodayView(store: store).sourceStrip(TodaySlice(snapshot: fixture))
                 .frame(width: width)
             let renderer = ImageRenderer(content: card)
             let image = try #require(renderer.cgImage)
@@ -34,7 +37,7 @@ struct TodaySourceStripTests {
 
         let idealHeight = try stripHeight(width: 1_200, showBean: true)
         let primaryHeight = try stripHeight(width: 1_200, showBean: false)
-        #expect(idealHeight >= primaryHeight + 34)
+        #expect(idealHeight == primaryHeight)
 
         // An 840 pt window leaves 583 pt after the sidebar, separator and page padding.
         for width: CGFloat in [583, 720, 860] {

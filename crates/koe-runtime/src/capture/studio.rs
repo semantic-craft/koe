@@ -254,6 +254,10 @@ impl KoeRuntime {
     }
 
     pub(crate) fn capture_selection(&self) -> CaptureSelection {
+        self.capture_selection_for(&self.capture_studio.preference)
+    }
+
+    pub(crate) fn capture_selection_for(&self, preference: &CaptureSourcePreference) -> CaptureSelection {
         let device_name = self
             .device
             .device_name
@@ -378,7 +382,7 @@ impl KoeRuntime {
                     )
                 }
             } else {
-                match &self.capture_studio.preference {
+                match preference {
                     CaptureSourcePreference::Auto => {
                         let (s, id, lbl, bdg) = resolve_auto();
                         (s, id, lbl, bdg, "auto")

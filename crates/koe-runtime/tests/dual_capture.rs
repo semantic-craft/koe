@@ -372,3 +372,39 @@ fn empty_failed_capture_preserves_actionable_permission_reason() {
         .contains("microphone permission denied"));
     assert!(r.workspace().records().is_empty());
 }
+
+#[test]
+fn mark_active_capture_uses_audio_position_and_survives_finalization() {
+    let p = Sandbox::new();
+    let mut r = KoeRuntime::open(&p.0).unwrap();
+    let t = begin(&mut r);
+    start(&mut r, &t, "microphone");
+    start(&mut r, &t, "system");
+    chunk(&mut r, &t, "microphone", 0, 8);
+    assert!(send(&mut r, json!({"type":"mark_active_capture"}))["error"].is_null());
+    send(&mut r, json!({"type":"capture_action","action":"end"}));
+    stop(&mut r, &t, "microphone", 1);
+    stop(&mut r, &t, "system", 0);
+    let id = t["recordId"].as_str().unwrap();
+    assert_eq!(
+        r.workspace().record(id).unwrap().aggregate.bookmarks,
+        vec![10]
+    );
+    assert!(send(&mut r, json!({"type":"mark_active_capture"}))["error"].is_string());
+}
+
+#[test]
+fn system_audio_meeting_shortcut_arms_both_lanes_without_changing_preferences() {
+    let p = Sandbox::new();
+    let mut rt = KoeRuntime::open(&p.0).unwrap();
+    send(
+        &mut rt,
+        json!({"type":"select_capture_source","source":"bean"}),
+    );
+    let started = send(&mut rt, json!({"type":"start_system_audio_meeting"}));
+    assert!(started["error"].is_null(), "{}", started["error"]);
+    assert_eq!(started["activeCapture"]["mode"], "meeting");
+    assert!(started["microphone"]["lanes"]["system"].is_object());
+    assert!(started["microphone"]["lanes"]["microphone"].is_object());
+    assert_eq!(started["capture"]["includeSystemAudio"], false);
+}
