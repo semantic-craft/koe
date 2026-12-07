@@ -174,6 +174,7 @@ impl ImportWorker {
     pub(super) fn start(
         root: PathBuf,
         descriptor: Arc<DjiVolumeDescriptor>,
+        named_only: bool,
         mounted: MountedCase,
         now: u64,
         offset: Option<i32>,
@@ -187,7 +188,9 @@ impl ImportWorker {
         let thread = thread::Builder::new()
             .name("koe-dji-import".into())
             .spawn(move || {
-                let mut paths: Vec<_> = descriptor.relative_wav_paths.iter().collect();
+                let mut paths: Vec<_> = descriptor.relative_wav_paths.iter()
+                    .filter(|path| !named_only || koe_engine::dji::import::is_dji_recording_path(path))
+                    .collect();
                 paths.sort_by_cached_key(|path| {
                     (recording_timestamp(Path::new(path), offset), *path)
                 });

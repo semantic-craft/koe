@@ -127,7 +127,13 @@ impl KoeRuntime {
 
     fn dispatch_intent(&mut self, intent: HostIntent, now: u64) -> Result<(), String> {
         match intent {
-            HostIntent::ImportDjiVolume { volume_id } => self.import_dji_volume(&volume_id, now)?,
+            HostIntent::ImportDjiVolume { volume_id } => self.queue_case_import(&volume_id, now, false)?,
+            HostIntent::StartSystemAudioMeeting => self.start_system_audio_meeting(now)?,
+            HostIntent::MarkActiveCapture => self.mark_active_capture()?,
+            HostIntent::SetDjiAutoStereoOnDualTx { enabled } => self.dji_case.set_preference(
+                &self.root,
+                crate::device::dji_case::DjiCasePreference::AutoStereoOnDualTx(enabled),
+            )?,
             HostIntent::SetDjiAutoImport { enabled } => self.dji_case.set_preference(
                 &self.root,
                 crate::device::dji_case::DjiCasePreference::AutoImport(enabled),

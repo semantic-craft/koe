@@ -399,12 +399,12 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         menu.removeAllItems()
         store?.reconcileMenuSlicesIfNeeded()
         let device = store?.device
-        let picker = store?.today.picker
-        let isPhoneOwner = picker?.beanControlOwner == "phone"
-        let statusTitle = isPhoneOwner ? "录音豆：已让出给手机" : (device?.state ?? "未连接录音豆")
-        let status = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        let isPhoneOwner = store?.today.picker?.beanControlOwner == "phone"
+        let status = NSMenuItem(title: hardwareStatusTitle, action: nil, keyEquivalent: "")
         status.isEnabled = false
         menu.addItem(status)
+        menu.addItem(.separator())
+        addCaptureItems(to: menu)
         menu.addItem(.separator())
         let activeSection = store?.navigation.section
         for section in HostSection.menuSections {
@@ -415,18 +415,18 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        if isPhoneOwner {
-            let reconnectItem = NSMenuItem(title: "连回 Mac 录音豆", action: #selector(scanFromMenu), keyEquivalent: "")
-            reconnectItem.target = self
-            menu.addItem(reconnectItem)
-        } else {
-            let scanItem = NSMenuItem(title: "查找录音豆", action: #selector(scanFromMenu), keyEquivalent: "")
-            scanItem.target = self
-            menu.addItem(scanItem)
-            let handoffItem = NSMenuItem(title: "切回手机（释放控制权）", action: #selector(releaseBleControl), keyEquivalent: "")
-            handoffItem.target = self
-            handoffItem.isEnabled = store?.canReleaseToPhone ?? (device?.transferPhase != "pulling_offline")
-            menu.addItem(handoffItem)
+        if let device, device.connected || isPhoneOwner || device.explicitDisconnectCount > 0
+            || !device.files.isEmpty || store?.today.captureSelectedSource == "bean" {
+            let beanMenu = NSMenu(title: "录音豆")
+            beanMenu.autoenablesItems = false
+            if isPhoneOwner {
+                addAction("连回 Mac 录音豆", #selector(scanFromMenu), to: beanMenu)
+            } else {
+                addAction("查找录音豆", #selector(scanFromMenu), to: beanMenu)
+                let release = addAction("切回手机（释放控制权）", #selector(releaseBleControl), to: beanMenu)
+                release.isEnabled = store?.canReleaseToPhone == true
+            }
+            menu.addItem(withTitle: "录音豆", action: nil, keyEquivalent: "").submenu = beanMenu
         }
         let open = NSMenuItem(title: "打开 Koe", action: #selector(openWindow), keyEquivalent: "o")
         open.target = self

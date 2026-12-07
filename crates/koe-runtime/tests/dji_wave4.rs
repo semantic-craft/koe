@@ -932,3 +932,250 @@ fn cloud_retry_preserves_dual_tx_tracks_lanes_and_speaker_labels() {
     );
     assert_eq!(server.join().unwrap(), 2);
 }
+
+fn channel_report(rt: &mut KoeRuntime, stereo: bool, charging: bool) {
+    send(
+        rt,
+        json!({"type":"dji_usb_packet","hex":hex(&dual_tx_rx_packet(stereo,false,charging))}),
+    );
+    rt.poll_timers(250, NOW);
+}
+
+fn channel_commands(rt: &KoeRuntime) -> Vec<String> {
+    rt.snapshot(NOW)["dji"]["pendingOutbound"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["hex"].as_str()?.get(32..40))
+        .filter(|s| s.starts_with("080001"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn late_stereo_readback_after_docking_reverts_to_mono() {
+    let dir = Temp::new();
+    let mut rt = open_rt(&dir.0);
+    send(
+        &mut rt,
+        json!({"type":"dji_usb_connected","productId":16405}),
+    );
+    channel_report(&mut rt, false, true);
+    channel_report(&mut rt, false, false);
+    channel_report(&mut rt, false, true);
+    channel_report(&mut rt, true, true);
+    assert_eq!(channel_commands(&rt), ["08000102", "08000100"]);
+}
+
+#[test]
+fn undocking_again_before_mono_readback_starts_a_new_dual_session() {
+    let dir = Temp::new();
+    let mut rt = open_rt(&dir.0);
+    send(
+        &mut rt,
+        json!({"type":"dji_usb_connected","productId":16405}),
+    );
+    channel_report(&mut rt, false, false);
+    channel_report(&mut rt, true, true);
+    channel_report(&mut rt, true, false);
+    channel_report(&mut rt, false, false);
+    assert_eq!(channel_commands(&rt), ["08000102", "08000100", "08000102"]);
+}
+
+#[test]
+fn dual_tx_channel_policy_obeys_session_edges_and_manual_override() {
+    for (enabled, manual, recording) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, false),
+        (true, false, true),
+    ] {
+        let dir = Temp::new();
+        let mut rt = open_rt(&dir.0);
+        if !enabled {
+            send(
+                &mut rt,
+                json!({"type":"set_dji_auto_stereo_on_dual_tx","enabled":false}),
+            );
+            drop(rt);
+            rt = open_rt(&dir.0);
+        }
+        let snapshot = send(
+            &mut rt,
+            json!({"type":"dji_usb_connected","productId":16405}),
+        );
+        assert_eq!(snapshot["dji"]["autoStereoOnDualTx"], enabled);
+        channel_report(&mut rt, false, true);
+        if recording {
+            let started = send(
+                &mut rt,
+                json!({"type":"start_microphone","inputId":"fixture"}),
+            );
+            assert!(started["error"].is_null());
+        }
+        channel_report(&mut rt, false, false);
+        if !enabled || recording {
+            assert!(channel_commands(&rt).is_empty());
+            continue;
+        }
+        assert_eq!(channel_commands(&rt), ["08000102"]);
+        channel_report(&mut rt, true, false);
+        if manual {
+            send(
+                &mut rt,
+                json!({"type":"set_dji_rx_channel_mode","mode":"mono"}),
+            );
+            channel_report(&mut rt, false, false);
+            channel_report(&mut rt, false, false);
+        }
+        channel_report(&mut rt, !manual, true);
+        assert_eq!(channel_commands(&rt), ["08000102", "08000100"]);
+    }
+}
+
+#[test]
+fn simultaneous_case_volumes_auto_transcribe_both_tracks_with_consent() {
+    let root = Temp::new();
+    let tx1 = Temp::new();
+    let tx2 = Temp::new();
+    let first = "TX01_MIC001_20261207_080000_orig.wav";
+    let second = "TX02_MIC001_20261207_080000_orig.wav";
+    for (dir, name, seed) in [(&tx1, first, 123), (&tx2, second, 456)] {
+        fs::write(
+            dir.0.join(name),
+            encode_mono_wav(&synth_voice(16_000, 2.0, seed), 16_000),
+        )
+        .unwrap();
+    }
+    let mut rt = open_rt(&root.0);
+    let (endpoint, server) = spawn_mock_deepseek_asr(vec!["first track", "second track"]);
+    send(
+        &mut rt,
+        json!({"type":"configure_provider","asrProvider":"deepseek","deepseekApiKey":"fixture",
+        "model":"fixture","asrEndpoint":endpoint,"chatEndpoint":endpoint}),
+    );
+    send(&mut rt, json!({"type":"configure_speech","engine":"cloud"}));
+    send(
+        &mut rt,
+        json!({"type":"set_meeting_audio_policy","policy":"cloud_allowed"}),
+    );
+    send(
+        &mut rt,
+        json!({"type":"dji_volumes_changed","volumes":[
+            {"volumeId":"tx1","label":"NO NAME","mountPath":tx1.0,"isRemovable":true,"relativeWavPaths":[first]},
+            {"volumeId":"tx2","label":"NO NAME","mountPath":tx2.0,"isRemovable":true,"relativeWavPaths":[second]}
+        ]}),
+    );
+    wait_for_import_done(&mut rt);
+    assert_eq!(rt.workspace().records().len(), 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.poll_timers(5, NOW);
+        let record = rt.workspace().records().values().next().unwrap();
+        let segments = record.aggregate.spine.segments();
+        if segments.len() == 2 {
+            for (text, speaker) in [("first track", "我"), ("second track", "对方")] {
+                assert!(segments
+                    .iter()
+                    .any(|s| s.text == text && s.speaker.as_deref() == Some(speaker)));
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing second automatic track");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.join().unwrap(), 2);
+}
+
+#[test]
+fn later_tx_preserves_finished_transcript_and_gets_its_own_transcription() {
+    let root = Temp::new();
+    let volume = Temp::new();
+    let mut rt = open_rt(&root.0);
+    send(
+        &mut rt,
+        json!({"type":"configure_speech","engine":"apple_speech"}),
+    );
+    send(
+        &mut rt,
+        json!({"type":"local_asr_readiness","state":"ready","message":"ready"}),
+    );
+    let mut first_id: Option<String> = None;
+    for slot in [1, 2] {
+        let name = format!("TX0{slot}_MIC001_20261207_080000_orig.wav");
+        fs::write(
+            volume.0.join(&name),
+            encode_mono_wav(&synth_voice(16_000, 2.0, slot), 16_000),
+        )
+        .unwrap();
+        send(
+            &mut rt,
+            json!({"type":"dji_volumes_changed","volumes":[{
+                "volumeId":format!("tx{slot}"),"label":"NO NAME","mountPath":volume.0,"isRemovable":true,"relativeWavPaths":[name]
+            }]}),
+        );
+        wait_for_import_done(&mut rt);
+        let op = next_apple_start_op(&mut rt);
+        let id = rt
+            .active_local_speech_jobs()
+            .iter()
+            .find(|j| j.operation_id == op)
+            .unwrap()
+            .record_id
+            .clone();
+        send(
+            &mut rt,
+            json!({"type":"local_asr_result","operationId":op,"text":format!("track {slot}"),"isFinal":true,"startMs":0,"endMs":1000}),
+        );
+        send(
+            &mut rt,
+            json!({"type":"local_asr_finished","operationId":op}),
+        );
+        if let Some(first) = first_id {
+            assert_ne!(first, id);
+            assert_eq!(
+                rt.workspace()
+                    .record(&first)
+                    .unwrap()
+                    .aggregate
+                    .spine
+                    .segments()[0]
+                    .text,
+                "track 1"
+            );
+        }
+        first_id = Some(id);
+    }
+    assert_eq!(rt.workspace().records().len(), 2);
+}
+
+#[test]
+fn newly_authorized_tx_does_not_upload_an_older_local_only_track() {
+    let root = Temp::new();
+    let volume = Temp::new();
+    let (endpoint, server) = spawn_mock_deepseek_asr(vec!["authorized TX2"]);
+    let mut rt = open_rt(&root.0);
+    send(&mut rt, json!({"type":"configure_speech","engine":"cloud"}));
+    send(&mut rt, json!({"type":"configure_provider","asrProvider":"deepseek","deepseekApiKey":"fixture",
+        "model":"fixture","asrEndpoint":endpoint,"chatEndpoint":endpoint}));
+    for (slot, policy) in [(1, "local_only"), (2, "cloud_allowed")] {
+        send(&mut rt, json!({"type":"set_meeting_audio_policy","policy":policy}));
+        let name = format!("TX0{slot}_MIC001_20261207_080000_orig.wav");
+        fs::write(volume.0.join(&name), encode_mono_wav(&synth_voice(16_000, 1.0, slot),16_000)).unwrap();
+        send(&mut rt, json!({"type":"dji_volumes_changed","volumes":[{
+            "volumeId":format!("tx{slot}"),"label":"NO NAME","mountPath":volume.0,"isRemovable":true,"relativeWavPaths":[name]
+        }]}));
+        wait_for_import_done(&mut rt);
+    }
+    assert_eq!(rt.workspace().records().len(), 2);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.poll_timers(5,NOW);
+        if rt.workspace().records().values().any(|r| r.title.contains("TX02") && !r.aggregate.spine.is_empty()) {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(server.join().unwrap(), 1);
+}

@@ -13,6 +13,9 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case openSource(recordId: String, segmentId: String)
     case importFile(path: String)
     case importDjiVolume(volumeId: String)
+    case startSystemAudioMeeting
+    case markActiveCapture
+    case setDjiAutoStereoOnDualTx(enabled: Bool)
     case setDjiAutoImport(enabled: Bool)
     case setDjiTxQuickNoteSync(enabled: Bool)
     case setDjiPrimaryTxSlot(slot: Int)
@@ -130,6 +133,9 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .openSource: "open_source"
         case .importFile: "import_file"
         case .importDjiVolume: "import_dji_volume"
+        case .startSystemAudioMeeting: "start_system_audio_meeting"
+        case .markActiveCapture: "mark_active_capture"
+        case .setDjiAutoStereoOnDualTx: "set_dji_auto_stereo_on_dual_tx"
         case .setDjiAutoImport: "set_dji_auto_import"
         case .setDjiTxQuickNoteSync: "set_dji_tx_quick_note_sync"
         case .setDjiPrimaryTxSlot: "set_dji_primary_tx_slot"
@@ -205,7 +211,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(commandType, forKey: .type)
         switch self {
-        case .back, .clearError, .emptyTrash, .dismissUndoTrash,
+        case .startSystemAudioMeeting, .markActiveCapture, .back, .clearError, .emptyTrash, .dismissUndoTrash,
              .deviceOpenGuide, .deviceOnboardingNext, .deviceCloseGuide, .deviceRefresh, .deviceRelease,
              .deviceDownloadAll, .cancelSpeechModel, .checkAppUpdate:
             break
@@ -228,6 +234,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case let .importDjiVolume(volumeId), let .rememberDjiVolume(volumeId):
             try c.encode(volumeId, forKey: .volumeId)
         case let .setDjiAutoImport(enabled),
+             let .setDjiAutoStereoOnDualTx(enabled),
              let .setDjiTxQuickNoteSync(enabled),
              let .setDjiMicLedOff(enabled),
              let .setDjiRxSafetyTrack(enabled):

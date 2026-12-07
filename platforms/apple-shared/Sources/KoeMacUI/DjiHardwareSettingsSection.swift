@@ -17,19 +17,28 @@ struct DjiHardwareSettingsSection: View {
     var body: some View {
         DisclosureGroup(isExpanded: $isExpanded) {
             VStack(alignment: .leading, spacing: 12) {
-                channelModeControl
-                primaryTxSlotControl
-                noiseCancellationControl
-                micLedPrivacyControl
-                if onlineTransmitters.isEmpty {
+                Toggle("充电仓插入自动只读导入", isOn: Binding(
+                    get: { dji.autoImportEnabled }, set: { store.setDjiAutoImport($0) }
+                ))
+                Toggle("2TX 离仓自动双人立体声", isOn: Binding(
+                    get: { dji.autoStereoOnDualTx }, set: { store.send(.setDjiAutoStereoOnDualTx(enabled: $0)) }
+                ))
+                if let primary = onlineTransmitters.first(where: { $0.slot + 1 == dji.primaryTxSlot }) ?? onlineTransmitters.first {
+                    sharedRecordingControls(primary)
+                    ForEach(onlineTransmitters, id: \.slot) { tx in
+                        remoteRecordingControl(tx)
+                    }
+                } else {
                     Text("取出并连接至少一颗 TX 发射器后，可调整 32-bit Float、自动内录策略与远程启停内录。")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    ForEach(onlineTransmitters, id: \.slot) { tx in
-                        transmitterControls(tx)
-                    }
+                }
+                DisclosureGroup("更多接收器设置") {
+                    channelModeControl
+                    primaryTxSlotControl
+                    noiseCancellationControl
+                    micLedPrivacyControl
                 }
                 if let hint = dji.statusHint, !hint.isEmpty {
                     Text(hint)
@@ -178,27 +187,31 @@ struct DjiHardwareSettingsSection: View {
         .disabled(!dji.connected || onlineTransmitters.isEmpty)
     }
 
-    private func transmitterControls(_ tx: DjiTransmitterSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text("TX\(tx.slot + 1) 专属控制")
-                    .font(.system(size: AppFontSizes.xs, weight: .semibold))
-                    .foregroundStyle(AppColors.textPrimary)
-                if tx.internalRecording {
-                    KoeBadge("内录中", tint: AppColors.danger)
-                } else if tx.charging {
-                    KoeBadge("在仓充电", tint: AppColors.warning)
-                }
-                Spacer()
-                KoeActionButton(
-                    tx.internalRecording ? "远程停止内录" : "远程开始内录",
-                    systemImage: tx.internalRecording ? "stop.circle.fill" : "record.circle"
-                ) {
-                    store.setDjiTxInternalRecording(slot: tx.slot, active: !tx.internalRecording)
-                }
-                .disabled(!dji.connected || (tx.charging && !tx.internalRecording))
+    private func remoteRecordingControl(_ tx: DjiTransmitterSnapshot) -> some View {
+        HStack(spacing: 6) {
+            Text("TX\(tx.slot + 1) 专属控制")
+                .font(.system(size: AppFontSizes.xs, weight: .semibold))
+                .foregroundStyle(AppColors.textPrimary)
+            if tx.internalRecording {
+                KoeBadge("内录中", tint: AppColors.danger)
+            } else if tx.charging {
+                KoeBadge("在仓充电", tint: AppColors.warning)
             }
+            Spacer()
+            KoeActionButton(
+                tx.internalRecording ? "远程停止内录" : "远程开始内录",
+                systemImage: tx.internalRecording ? "stop.circle.fill" : "record.circle"
+            ) {
+                store.setDjiTxInternalRecording(slot: tx.slot, active: !tx.internalRecording)
+            }
+            .disabled(!dji.connected || (tx.charging && !tx.internalRecording))
+        }
+    }
 
+    private func sharedRecordingControls(_ tx: DjiTransmitterSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("全部 TX 共享内录策略")
+                .font(.system(size: AppFontSizes.xs, weight: .semibold))
             Toggle("32-bit Float 内录", isOn: Binding(
                 get: { tx.float32Recording },
                 set: { next in

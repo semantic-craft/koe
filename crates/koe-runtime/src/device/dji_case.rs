@@ -86,6 +86,7 @@ struct VolumeSnapshot {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DjiCaseSnapshot {
     auto_import_enabled: bool,
+    auto_stereo_on_dual_tx: bool,
     tx_quick_note_sync_enabled: bool,
     primary_tx_slot: u8,
     volumes: Vec<VolumeSnapshot>,
@@ -132,11 +133,13 @@ impl ImportedTxMeta {
 #[serde(default, rename_all = "camelCase")]
 struct Preferences {
     auto_import_enabled: bool,
+    auto_stereo_on_dual_tx: bool,
     #[serde(default = "default_true")]
     tx_quick_note_sync_enabled: bool,
     #[serde(default = "default_primary_tx_slot")]
     primary_tx_slot: u8,
     remembered: BTreeSet<String>,
+    discovered: BTreeSet<String>,
     local_imports: BTreeSet<String>,
     #[serde(default)]
     dji_live_records: BTreeSet<String>,
@@ -149,9 +152,11 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             auto_import_enabled: true,
+            auto_stereo_on_dual_tx: true,
             tx_quick_note_sync_enabled: true,
             primary_tx_slot: 1,
             remembered: BTreeSet::new(),
+            discovered: BTreeSet::new(),
             local_imports: BTreeSet::new(),
             dji_live_records: BTreeSet::new(),
             verified_local_sha256: BTreeMap::new(),
@@ -168,6 +173,7 @@ struct ImportCounts {
 }
 
 struct ImportRequest {
+    named_only: bool,
     mount: MountedCase,
     now: u64,
     speech_engine: SpeechEngine,
@@ -183,6 +189,7 @@ struct Volume {
 }
 
 struct ActiveImport {
+    named_only: bool,
     descriptor: Arc<DjiVolumeDescriptor>,
     speech_engine: SpeechEngine,
     offset: Option<i32>,
@@ -208,6 +215,7 @@ struct ImportPoll {
 
 pub(crate) enum DjiCasePreference {
     AutoImport(bool),
+    AutoStereoOnDualTx(bool),
     TxQuickNoteSync(bool),
     PrimaryTxSlot(u8),
 }
@@ -216,7 +224,7 @@ pub(crate) enum DjiCasePreference {
 pub(crate) enum DjiRecordingSource {
     Desktop,
     LocalImport,
-    ManualImport,
+    CaseImport,
 }
 
 #[derive(Default)]
@@ -267,6 +275,7 @@ impl DjiCase {
     pub(crate) fn snapshot(&self) -> DjiCaseSnapshot {
         DjiCaseSnapshot {
             auto_import_enabled: self.preferences.auto_import_enabled,
+            auto_stereo_on_dual_tx: self.auto_stereo_on_dual_tx(),
             tx_quick_note_sync_enabled: self.preferences.tx_quick_note_sync_enabled,
             primary_tx_slot: self.primary_tx_slot(),
             volumes: self
@@ -279,7 +288,7 @@ impl DjiCase {
                         label: import::infer_dji_tx_display_label(&d.label, &d.relative_wav_paths)
                             .unwrap_or_else(|| d.label.clone()),
                         mount_path: d.mount_path.clone(),
-                        remembered: self.preferences.remembered.contains(&d.volume_id),
+                        remembered: self.preferences.remembered.contains(&d.volume_id) || self.preferences.discovered.contains(&d.volume_id),
                         wav_count: d.relative_wav_paths.len(),
                         last_imported_count: v.counts.imported,
                         last_skipped_count: v.counts.skipped,
@@ -343,7 +352,8 @@ impl DjiCase {
                 Some(volume) if *volume.descriptor == d => volume,
                 _ => {
                     if self.preferences.auto_import_enabled
-                        && self.preferences.remembered.contains(&id)
+                        && (candidate.has_recording_name()
+                            || (!id.starts_with("transient:") && self.preferences.remembered.contains(&id)))
                     {
                         auto.push(id.clone());
                     }
@@ -453,6 +463,7 @@ impl DjiCase {
         let worker = ImportWorker::start(
             root.to_path_buf(),
             Arc::clone(&descriptor),
+            request.named_only,
             request.mount,
             request.now,
             offset,
@@ -461,6 +472,7 @@ impl DjiCase {
         .map_err(|e| format!("无法启动 DJI 导入：{e}"))?;
         volume.running = true;
         Ok(Some(ActiveImport {
+            named_only: request.named_only,
             descriptor,
             speech_engine: request.speech_engine,
             offset,
@@ -499,7 +511,7 @@ impl DjiCase {
         } else if self.preferences.local_imports.contains(id) {
             Some(DjiRecordingSource::LocalImport)
         } else if self.preferences.verified_local_sha256.contains_key(id) {
-            Some(DjiRecordingSource::ManualImport)
+            Some(DjiRecordingSource::CaseImport)
         } else {
             None
         }
@@ -512,6 +524,10 @@ impl DjiCase {
         }
         Ok(())
     }
+    pub(crate) fn auto_stereo_on_dual_tx(&self) -> bool {
+        self.preferences.auto_stereo_on_dual_tx
+    }
+
     pub(crate) fn tx_quick_note_sync_enabled(&self) -> bool {
         self.preferences.tx_quick_note_sync_enabled
     }
@@ -529,6 +545,7 @@ impl DjiCase {
     ) -> Result<(), String> {
         let mut next = self.preferences.clone();
         match preference {
+            DjiCasePreference::AutoStereoOnDualTx(enabled) => next.auto_stereo_on_dual_tx = enabled,
             DjiCasePreference::AutoImport(enabled) => next.auto_import_enabled = enabled,
             DjiCasePreference::TxQuickNoteSync(enabled) => next.tx_quick_note_sync_enabled = enabled,
             DjiCasePreference::PrimaryTxSlot(slot) => {
@@ -681,14 +698,28 @@ impl DjiCase {
         Ok(())
     }
     pub(crate) fn remember(&mut self, root: &Path, id: &str) -> Result<(), String> {
+        self.remember_import_scope(root, id, false)
+    }
+
+    fn remember_import_scope(&mut self, root: &Path, id: &str, named_only: bool) -> Result<(), String> {
+        if id.starts_with("transient:") {
+            return Err("此充电仓没有稳定的卷标识".into());
+        }
         if !self.volumes.contains_key(id) {
             return Err("DJI 充电仓未挂载".into());
         }
-        if self.preferences.remembered.contains(id) {
+        if self.preferences.remembered.contains(id)
+            || (named_only && self.preferences.discovered.contains(id))
+        {
             return Ok(());
         }
         let mut next = self.preferences.clone();
-        next.remembered.insert(id.to_owned());
+        if named_only {
+            next.discovered.insert(id.to_owned());
+        } else {
+            next.discovered.remove(id);
+            next.remembered.insert(id.to_owned());
+        }
         self.save_preferences(root, next)
     }
 
@@ -697,12 +728,20 @@ impl DjiCase {
         id: &str,
         now: u64,
         speech_engine: SpeechEngine,
+        automatic: bool,
     ) -> Result<(), String> {
         let volume = self.volumes.get_mut(id).ok_or("DJI 充电仓未挂载")?;
-        if !volume.running && volume.queued.is_none() {
+        if let Some(request) = &mut volume.queued {
+            if !automatic {
+                request.named_only = false;
+            }
+            return Ok(());
+        }
+        if !volume.running {
             let mount = MountedCase::open(&volume.descriptor.mount_path)
                 .map_err(|error| format!("无法读取 DJI 充电仓：{error}"))?;
             volume.queued = Some(ImportRequest {
+                named_only: automatic && (id.starts_with("transient:") || !self.preferences.remembered.contains(id)),
                 mount,
                 now,
                 speech_engine,
@@ -783,9 +822,10 @@ impl DjiCase {
             if done
                 && current
                 && job.worker.source_is_current()
+                && !id.starts_with("transient:")
                 && job.counts.imported + job.counts.skipped > 0
             {
-                if let Err(error) = self.remember(root, id) {
+                if let Err(error) = self.remember_import_scope(root, id, job.named_only) {
                     update.error = Some(error);
                 }
             }
@@ -824,12 +864,17 @@ impl KoeRuntime {
         let auto = self.dji_case.receive_volumes(volumes, batch)?;
         if !self.is_quitting() {
             for id in auto {
-                self.import_dji_volume(&id, now)?;
+                self.queue_case_import(&id, now, true)?;
             }
         }
         Ok(())
     }
-    pub(crate) fn import_dji_volume(&mut self, id: &str, now: u64) -> Result<(), String> {
+    pub(crate) fn queue_case_import(
+        &mut self,
+        id: &str,
+        now: u64,
+        automatic: bool,
+    ) -> Result<(), String> {
         if self.env.is_replay_mode() {
             return Ok(());
         }
@@ -838,7 +883,8 @@ impl KoeRuntime {
             .provider_configuration()
             .speech_engine
             .clone();
-        self.dji_case.queue_import(id, now, speech_engine)
+        self.dji_case
+            .queue_import(id, now, speech_engine, automatic)
     }
 
     pub(crate) fn poll_dji_import(&mut self) -> bool {
@@ -981,6 +1027,10 @@ impl KoeRuntime {
             SpeechEngine::AppleSpeech | SpeechEngine::Downloaded(_)
         );
 
+        let authorized_cloud = *engine == SpeechEngine::Cloud
+            && self.ensure_meeting_audio_upload().is_ok()
+            && !self.active_asr_key().is_empty();
+
         // Wave 4: Cross-volume 2TX overlap merge (TX1 + TX2 simultaneous recordings -> ONE dual-track record).
         // Non-overlapping TX1/TX2 recordings fall through to stay independent solo-relay records.
         if let Some(incoming_info) = tx_info.filter(|info| (1..=2).contains(&info.slot)) {
@@ -991,6 +1041,8 @@ impl KoeRuntime {
                 .filter(|existing| {
                     existing.is_live()
                         && existing.origin == RecordOrigin::ImportedAudio
+                        && (!authorized_cloud || existing.speech_engine == Some(SpeechEngine::Cloud))
+                        && existing.aggregate.spine.is_empty()
                         && !existing.has_pending_analysis()
                         && !existing
                             .capture_lanes
@@ -1101,7 +1153,10 @@ impl KoeRuntime {
                     w.set_capture_lanes(&target_id, lanes)?;
                     Ok(())
                 })?;
-                if local && existing.aggregate.spine.is_empty() {
+                if local {
+                    case.remember_local_import(&self.root, &target_id)?;
+                }
+                if local || authorized_cloud {
                     self.auto_transcribe.insert(target_id);
                 }
                 self.notice = Some(match alignment.method {
@@ -1155,12 +1210,12 @@ impl KoeRuntime {
                     },
                 )?;
             }
-            if local {
+            if local || authorized_cloud {
                 w.bind_speech_engine(id, engine.clone())?;
             }
             Ok(())
         })?;
-        if local {
+        if local || authorized_cloud {
             self.auto_transcribe.insert(id.clone());
         }
         Ok(true)

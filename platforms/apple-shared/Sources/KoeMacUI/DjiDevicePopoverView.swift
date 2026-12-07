@@ -193,7 +193,7 @@ struct DjiDeviceDetails: View {
             ForEach(dji.transmitters.filter(\.connected), id: \.slot) { tx in
                 transmitter(tx)
             }
-            if dji.connected {
+            if dji.isVisible || !showHeader {
                 Divider()
                 DjiHardwareSettingsSection(store: store, dji: dji)
             }
@@ -202,20 +202,6 @@ struct DjiDeviceDetails: View {
                 ForEach(dji.volumes, id: \.volumeId) { volume in
                     volumeRow(volume)
                 }
-                let rememberable = dji.volumes.filter(\.canRemember)
-                Toggle("插入时自动导入", isOn: Binding(
-                    get: { !rememberable.isEmpty && dji.autoImportEnabled && rememberable.allSatisfy(\.remembered) },
-                    set: { enabled in
-                        if enabled {
-                            for volume in rememberable where !volume.remembered {
-                                store.rememberDjiVolume(volumeID: volume.volumeId)
-                            }
-                        }
-                        store.setDjiAutoImport(enabled)
-                    }
-                ))
-                .font(.system(size: AppFontSizes.sm))
-                .disabled(rememberable.isEmpty)
                 Text("默认只读，不自动删卡；仅经二次确认并逐文件三重核验后才清理已入库 WAV。")
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textMuted)
@@ -281,7 +267,7 @@ struct DjiDeviceDetails: View {
                     .foregroundStyle(AppColors.success)
             }
             if !volume.canRemember {
-                Text("此充电仓仅支持手动导入")
+                Text("此卷没有稳定标识，下次插入时将按 DJI 文件名识别")
                     .foregroundStyle(AppColors.textMuted)
             }
             if volume.lastFailedCount > 0 {
@@ -293,10 +279,14 @@ struct DjiDeviceDetails: View {
                     store.importDjiVolume(volumeID: volume.volumeId)
                 }
                 .disabled(volume.importing || volume.wavCount == 0)
-                KoeActionButton("清理已入库文件…", systemImage: "trash") {
-                    cleanTarget = CleanConfirmTarget(volume: volume)
+                if !showHeader || dji.transmitters.contains(where: {
+                    $0.connected && ($0.recordingTimeRemainingTenths.map { $0 < 30 } ?? false)
+                }) {
+                    KoeActionButton("清理已入库文件…", systemImage: "trash") {
+                        cleanTarget = CleanConfirmTarget(volume: volume)
+                    }
+                    .disabled(volume.importing || volume.cleanConfirmToken == nil)
                 }
-                .disabled(volume.importing || volume.cleanConfirmToken == nil)
             }
         }
         .font(.system(size: AppFontSizes.xs))

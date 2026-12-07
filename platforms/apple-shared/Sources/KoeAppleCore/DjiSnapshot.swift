@@ -145,7 +145,7 @@ public struct DjiVolumeSnapshot: Codable, Equatable, Sendable {
         cleanConfirmToken = try c.decodeIfPresent(String.self, forKey: .cleanConfirmToken)
     }
 
-    // Without a stable volume identity the host can support only a manual import.
+    // Transient identities are valid only for the current mount.
     public var canRemember: Bool { !volumeId.hasPrefix("transient:") }
 }
 
@@ -168,6 +168,7 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
     public let audioReady: Bool
     public let statusHint: String?
     public let autoImportEnabled: Bool
+    public let autoStereoOnDualTx: Bool
     public let txQuickNoteSyncEnabled: Bool
     public let primaryTxSlot: Int
     public let transmitters: [DjiTransmitterSnapshot]
@@ -188,6 +189,7 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
         audioReady: Bool,
         statusHint: String?,
         autoImportEnabled: Bool,
+        autoStereoOnDualTx: Bool = true,
         txQuickNoteSyncEnabled: Bool = true,
         primaryTxSlot: Int = 1,
         transmitters: [DjiTransmitterSnapshot],
@@ -207,6 +209,7 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
         self.audioReady = audioReady
         self.statusHint = statusHint
         self.autoImportEnabled = autoImportEnabled
+        self.autoStereoOnDualTx = autoStereoOnDualTx
         self.txQuickNoteSyncEnabled = txQuickNoteSyncEnabled
         self.primaryTxSlot = primaryTxSlot
         self.transmitters = transmitters
@@ -229,6 +232,7 @@ public struct DjiSnapshot: Codable, Equatable, Sendable {
         audioReady = try c.decodeIfPresent(Bool.self, forKey: .audioReady) ?? false
         statusHint = try c.decodeIfPresent(String.self, forKey: .statusHint)
         autoImportEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoImportEnabled) ?? true
+        autoStereoOnDualTx = try c.decodeIfPresent(Bool.self, forKey: .autoStereoOnDualTx) ?? true
         txQuickNoteSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .txQuickNoteSyncEnabled) ?? true
         primaryTxSlot = try c.decodeIfPresent(Int.self, forKey: .primaryTxSlot) ?? 1
         transmitters = try c.decodeIfPresent([DjiTransmitterSnapshot].self, forKey: .transmitters) ?? []

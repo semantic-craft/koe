@@ -29,6 +29,7 @@ import com.semanticcraft.koe.core.PcmIngestStatus
 import com.semanticcraft.koe.core.PlaybackProgressReceipt
 import com.semanticcraft.koe.core.RecordSnapshot
 import com.semanticcraft.koe.core.TaskSnapshot
+import com.semanticcraft.koe.ui.screens.DeviceStatusPill
 import com.semanticcraft.koe.ui.screens.ActionsScreen
 import com.semanticcraft.koe.ui.screens.KoeRootScreen
 import com.semanticcraft.koe.ui.theme.KoeTheme
@@ -188,6 +189,28 @@ class KoeComposeUiTest {
     private fun loadRichFixtureJson(): String {
         val stream = checkNotNull(javaClass.classLoader?.getResourceAsStream("android-rich-snapshot.json"))
         return stream.use { String(it.readBytes(), StandardCharsets.UTF_8) }
+    }
+
+    @Test
+    fun devicePillPrefersMountedDjiAndFallsBackToLocalInput() {
+        val fixture = HostJson.json.decodeFromString(HostSnapshot.serializer(), loadRichFixtureJson())
+        val workspaces = requireNotNull(fixture.workspaces)
+        val mounted = fixture.copy(workspaces = workspaces.copy(
+            picker = workspaces.picker.copy(djiState = "case_mounted", djiBadge = "充电仓已挂载"),
+        ))
+        val store = HostSessionStore("/tmp/koe-pill", bridge = FakeUiBridgeClient(), allowDebugFixture = true)
+        fun show(snapshot: HostSnapshot) = assertTrue(store.loadDebugSnapshotFixtureJson(
+            HostJson.json.encodeToString(HostSnapshot.serializer(), snapshot),
+        ))
+        show(mounted)
+        composeRule.setContent { KoeTheme { DeviceStatusPill(store) {} } }
+        composeRule.onNodeWithText("DJI 充电仓已挂载").assertIsDisplayed()
+        composeRule.runOnIdle {
+            show(fixture.copy(generation = mounted.generation + 1, workspaces = workspaces.copy(
+                picker = workspaces.picker.copy(djiState = "disconnected"),
+            ), device = fixture.device.copy(connected = false)))
+        }
+        composeRule.onNodeWithText("本机音源").assertIsDisplayed()
     }
 
     @Test

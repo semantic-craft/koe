@@ -27,6 +27,44 @@ impl VolumeCandidate {
             relative_wav_paths,
         }
     }
+
+    fn classify(&self, remembered_volume_ids: &[String]) -> VolumeMatch {
+        if !self.is_removable {
+            return VolumeMatch::Ignored;
+        }
+        if !self.volume_id.is_empty() && remembered_volume_ids.iter().any(|id| id == &self.volume_id) {
+            return VolumeMatch::RememberedUuid;
+        }
+        if self
+            .label
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case("DJI"))
+            || self.has_recording_name()
+        {
+            VolumeMatch::HeuristicMatched
+        } else {
+            VolumeMatch::Ignored
+        }
+    }
+
+    /// Whether the inventory contains a DJI recorder-named WAV.
+    pub fn has_recording_name(&self) -> bool {
+        self.relative_wav_paths
+            .iter()
+            .any(|path| is_dji_recording_path(path))
+    }
+}
+
+/// Matches a relative WAV path against the recorder filename formats.
+pub fn is_dji_recording_path(relative: &str) -> bool {
+    let path = Path::new(relative);
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_dji_recording_stem)
 }
 
 /// Result of checking the volume's removable status, identity and weak features.
@@ -45,35 +83,7 @@ pub fn classify_volume(
     candidate: &VolumeCandidate,
     remembered_volume_ids: &[String],
 ) -> VolumeMatch {
-    if !candidate.is_removable {
-        return VolumeMatch::Ignored;
-    }
-    if !candidate.volume_id.is_empty()
-        && remembered_volume_ids
-            .iter()
-            .any(|id| id == &candidate.volume_id)
-    {
-        return VolumeMatch::RememberedUuid;
-    }
-    if candidate
-        .label
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| word.eq_ignore_ascii_case("DJI"))
-        || candidate.relative_wav_paths.iter().any(|path| {
-            let path = Path::new(path);
-            path.extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
-                && path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(is_dji_recording_stem)
-        })
-    {
-        VolumeMatch::HeuristicMatched
-    } else {
-        VolumeMatch::Ignored
-    }
+    candidate.classify(remembered_volume_ids)
 }
 
 /// Optional `_orig` / `_edit` filename variant suffix on DJI TX recordings.

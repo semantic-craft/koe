@@ -1054,6 +1054,35 @@ impl KoeRuntime {
         self.active_capture.restore_microphone(m, slot);
         result
     }
+    pub(crate) fn mark_active_capture(&mut self) -> Result<(), String> {
+        let (id, position) = if let Some(mic) = self.active_capture.microphone() {
+            if mic.phase != Phase::Recording {
+                return Err("当前没有进行中的录音".into());
+            }
+            let status = self.microphone_status().ok_or("录音状态不可用")?;
+            (
+                mic.current_record_id(),
+                status
+                    .duration_ms
+                    .saturating_sub(mic.segment_offset_ns / 1_000_000),
+            )
+        } else {
+            if !self.is_bean_meeting_recording()
+                || self.device.awaiting_stop
+                || self.device.session.transfer.quiet_draining
+                || self.device.session.realtime_paused()
+            {
+                return Err("当前没有进行中的录音".into());
+            }
+            let (id, position) = self.live_bean_capture_progress();
+            (id.ok_or("当前录音尚未就绪")?, position)
+        };
+        let id = id.to_owned();
+        self.commit(|w| w.finish_capture(&id, position, &[position]))?;
+        self.notice = Some("已标记重点".into());
+        Ok(())
+    }
+
     pub(crate) fn microphone_status(&self) -> Option<MicrophoneStatus<'_>> {
         let m = self.active_capture.microphone()?;
         let duration_ms = m

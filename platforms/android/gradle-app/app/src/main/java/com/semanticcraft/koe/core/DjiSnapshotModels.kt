@@ -64,6 +64,7 @@ data class DjiSnapshot(
     val noiseCancellation: String = "off",
     val audioReady: Boolean = false,
     val statusHint: String? = null,
+    val autoStereoOnDualTx: Boolean = true,
     val autoImportEnabled: Boolean = true,
     val txQuickNoteSyncEnabled: Boolean = true,
     val primaryTxSlot: Int = 1,

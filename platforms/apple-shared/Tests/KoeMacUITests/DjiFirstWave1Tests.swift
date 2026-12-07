@@ -135,7 +135,7 @@ struct DjiFirstWave1Tests {
         #expect(mountedPicker.djiBadgeTone == "info")
         #expect(mountedPicker.djiImportVolumeId == "case-swift-1")
         #expect(mountedPicker.djiSummary?.contains("DJI TX1") == true)
-        #expect(mountedPicker.guidanceText.contains("充电仓已挂载"))
+        #expect(mountedPicker.guidanceText.contains("只读导入"))
         _ = TodayView(store: store).body
         _ = CaptureView(store: store).body
         _ = SidebarView(store: store).body
@@ -159,9 +159,9 @@ struct DjiFirstWave1Tests {
         #expect(store.sidebar.showBeanDock == false)
         #expect(store.today.picker?.showBeanControls == false)
 
-        // Manual bean selection surfaces bean controls on TodayView while keeping compatibility intact.
+        // A saved preference alone does not make the bean active.
         store.send(.selectCaptureSource(source: "bean"))
-        #expect(store.today.picker?.showBeanControls == true)
+        #expect(store.today.picker?.showBeanControls == false)
         #expect(store.captureStudio.studio.selectedSource == "bean")
 
         // Active BLE scanning surfaces the sidebar bean dock pill cleanly.

@@ -26,6 +26,9 @@ struct ActiveCaptureBar: View {
                         store.send(.navigate(section: "live_minutes"))
                     }
                 }
+                if capture.phase == "recording" && capture.actions.contains(.end) {
+                    KoeActionButton("标记重点", systemImage: "bookmark") { store.send(.markActiveCapture) }
+                }
                 ForEach(capture.actions, id: \.self) { action in
                     KoeActionButton(actionTitle(action)) { store.performCaptureAction(action) }
                 }

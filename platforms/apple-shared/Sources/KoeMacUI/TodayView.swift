@@ -41,7 +41,7 @@ struct TodayView: View {
     func sourceStrip(_ today: TodaySlice) -> some View {
         let picker = today.picker
         let djiBadge = picker?.djiBadge ?? "DJI 未连接"
-        let showBean = picker?.showBeanControls ?? (today.deviceConnected || today.captureSelectedSource == "bean")
+        let showBean = today.deviceConnected && (picker?.djiState ?? "disconnected") == "disconnected"
         let beanBadge = picker?.beanBadge ?? "录音豆 \(today.deviceState)"
         let guidanceText = picker?.guidanceText ?? "插入 DJI 接收器实时收音，或插入充电仓导入离线录音"
         return KoeCard {
