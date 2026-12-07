@@ -29,6 +29,14 @@ struct PhoneHandoffHostTests {
         defer { delegate.store = nil }
 
         let macMenu = delegate.buildStatusMenu()
+        #expect(macMenu.item(withTitle: "手动导入…")?.keyEquivalent == "o")
+        let routes = macMenu.items.filter { $0.representedObject is String }
+        #expect(routes.map(\.title) == ["今天", "记录", "行动与记忆", "问 AI", "设置"])
+        for (route, title) in [("capture", "设置"), ("memory", "行动与记忆"), ("notes", "记录")] {
+            store.send(.navigate(section: route))
+            delegate.menuNeedsUpdate(macMenu)
+            #expect(macMenu.item(withTitle: title)?.state == .on)
+        }
         #expect(macMenu.items.first?.title == "本机音源")
         #expect(macMenu.item(withTitle: "开始会议（自动带系统音频）") != nil)
         #expect(macMenu.item(withTitle: "记一条闪记") != nil)

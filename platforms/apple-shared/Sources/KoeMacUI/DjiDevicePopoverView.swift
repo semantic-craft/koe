@@ -50,11 +50,10 @@ enum DjiBatteryDisplay {
 
 struct DjiSidebarStatusView: View {
     let store: HostSessionStore
-    @State private var showDetails = false
 
     var body: some View {
         let dji = store.djiSlice
-        Button { showDetails.toggle() } label: {
+        Button { store.send(.navigate(section: "capture")) } label: {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Circle().fill(dji.statusColor).frame(width: 7, height: 7)
@@ -74,15 +73,13 @@ struct DjiSidebarStatusView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 9)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(showDetails ? AppColors.accentSoft : AppColors.surface0, in: RoundedRectangle(cornerRadius: AppRadii.control))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(showDetails ? AppColors.accent : AppColors.border))
+            .background(AppColors.surface0, in: RoundedRectangle(cornerRadius: AppRadii.control))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(dji.displayName)，\(dji.displayStatus)")
-        .popover(isPresented: $showDetails, arrowEdge: .trailing) {
-            DjiDevicePopoverView(store: store)
-        }
+        .help("设置，硬件与音频")
     }
 }
 

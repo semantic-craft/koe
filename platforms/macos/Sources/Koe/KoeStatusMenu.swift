@@ -2,6 +2,27 @@ import AppKit
 import KoeMacUI
 
 extension KoeAppDelegate {
+    func addNavigationItems(to menu: NSMenu) {
+        let activeSection = store.flatMap { HostSection(rawValue: $0.navigation.section) }?.sidebarSection
+        for section in HostSection.menuSections {
+            let item = NSMenuItem(title: section.title, action: #selector(navigate(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = section.rawValue
+            item.state = activeSection == section ? .on : .off
+            menu.addItem(item)
+        }
+    }
+
+    @objc private func navigate(_ item: NSMenuItem) {
+        if let section = item.representedObject as? String { store?.send(.navigate(section: section)) }
+        KoeWindowPresenter.presentPrimaryWorkspaceWindow()
+    }
+
+    @objc func importFromMenu() {
+        KoeWindowPresenter.presentPrimaryWorkspaceWindow()
+        files.importFile()
+    }
+
     func addCaptureItems(to menu: NSMenu) {
         if let capture = store?.activeCapture {
             if capture.actions.contains(.end) {

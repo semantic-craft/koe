@@ -12,34 +12,10 @@ public struct SidebarView: View {
         VStack(alignment: .leading, spacing: 4) {
             brandHeader(sidebar)
 
-            navigationRow(HostSection.today, section: sidebar.section)
-            modeRow(HostSection.notes, sidebar: sidebar)
-            modeRow(HostSection.allDay, sidebar: sidebar)
-            modeRow(HostSection.liveMinutes, sidebar: sidebar)
-
-            navigationRow(HostSection.ask, section: sidebar.section)
-                .padding(.top, 4)
-
-            sectionHeader("资料")
-            navigationRow(
-                HostSection.records,
-                section: sidebar.section,
-                count: sidebar.recordCount == 0 ? nil : sidebar.recordCount
-            )
-            navigationRow(
-                HostSection.tasks,
-                section: sidebar.section,
-                count: sidebar.proposedTaskCount > 0 ? sidebar.proposedTaskCount : nil
-            )
-            navigationRow(
-                HostSection.memory,
-                section: sidebar.section,
-                count: sidebar.memoryCount > 0 ? sidebar.memoryCount : nil
-            )
-
-            sectionHeader("音频与模型")
-            navigationRow(HostSection.capture, section: sidebar.section)
-            navigationRow(HostSection.settings, section: sidebar.section)
+            ForEach(HostSection.menuSections, id: \.self) { dest in
+                if dest == .settings { Divider().padding(.vertical, 6) }
+                navigationRow(dest, sidebar: sidebar)
+            }
 
             Spacer(minLength: 12)
             DjiSidebarStatusView(store: store)
@@ -106,92 +82,35 @@ public struct SidebarView: View {
         .padding(.bottom, 14)
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: AppFontSizes.xs, weight: .medium))
-            .foregroundStyle(AppColors.textMuted)
-            .padding(.horizontal, 12)
-            .padding(.top, 12)
-            .padding(.bottom, 2)
-    }
-
     private func beanDockButton(_ sidebar: SidebarSlice) -> some View {
-        let isPhone = sidebar.beanControlOwner == "phone"
-        let dotColor: Color = if isPhone {
-            AppColors.textMuted
-        } else if sidebar.deviceConnected {
-            AppColors.success
-        } else if sidebar.devicePhase == "disconnected" {
-            AppColors.textMuted
-        } else {
-            AppColors.warning
-        }
-
-        return Button {
+        Button {
             showBeanPopover.toggle()
         } label: {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 7, height: 7)
-                    Text(sidebar.deviceName)
-                        .font(.system(size: AppFontSizes.xs, weight: .semibold))
-                        .foregroundStyle(AppColors.textPrimary)
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: AppFontSizes.xs))
-                        .foregroundStyle(AppColors.textMuted)
-                }
-                HStack(spacing: 6) {
-                    if isPhone {
-                        Text("手机接管")
-                        Text("|").foregroundStyle(AppColors.border)
-                        Text("点击切回 Mac")
-                    } else if sidebar.deviceConnected {
-                        Text("已连接")
-                        if let mic = sidebar.batteryPercent {
-                            Text("|").foregroundStyle(AppColors.border)
-                            Text("麦 \(mic)%")
-                        }
-                        if let box = sidebar.boxBatteryPercent {
-                            Text("仓 \(box)%")
-                        }
-                    } else {
-                        Text(sidebar.deviceState)
-                    }
-                }
-                .font(.system(size: AppFontSizes.xs))
-                .foregroundStyle(AppColors.textSecondary)
-                .monospacedDigit()
-                .lineLimit(1)
+            HStack(spacing: 5) {
+                Circle().fill(sidebar.deviceConnected ? AppColors.success : AppColors.textMuted)
+                    .frame(width: 5, height: 5)
+                Text("录音豆  " + sidebar.deviceState)
+                    .font(.system(size: AppFontSizes.xs))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(showBeanPopover ? AppColors.accentSoft : AppColors.surface0, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(showBeanPopover ? AppColors.accent : AppColors.border))
+            .foregroundStyle(AppColors.textSecondary)
+            .lineLimit(1)
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(AppColors.bgSubtle, in: Capsule())
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("录音豆 \(sidebar.deviceName) 状态")
         .popover(isPresented: $showBeanPopover, arrowEdge: .trailing) {
             BeanDevicePopoverView(store: store)
         }
     }
 
-    private func isSelected(_ id: String, section: String) -> Bool {
-        section == id
-    }
-
-    private func navigationRow(
-        _ dest: HostSection,
-        section: String,
-        count: Int? = nil,
-        badge: String? = nil
-    ) -> some View {
-        let selected = isSelected(dest.rawValue, section: section)
+    private func navigationRow(_ dest: HostSection, sidebar: SidebarSlice) -> some View {
+        let selected = dest == (HostSection(rawValue: sidebar.section)?.sidebarSection ?? .today)
+        let count: Int? = switch dest {
+        case .records: sidebar.recordCount
+        case .tasks: sidebar.proposedTaskCount
+        default: nil
+        }
         return Button {
             store.send(.navigate(section: dest.rawValue))
         } label: {
@@ -201,9 +120,7 @@ public struct SidebarView: View {
                     .lineLimit(1)
                     .layoutPriority(1)
                 Spacer(minLength: 4)
-                if let badge {
-                    KoeBadge(badge, tint: AppColors.warning)
-                } else if let count {
+                if let count {
                     Text("\(count)")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(selected ? AppColors.accent : AppColors.textMuted)
@@ -214,36 +131,6 @@ public struct SidebarView: View {
             .foregroundStyle(selected ? AppColors.accent : AppColors.textSecondary)
             .padding(.horizontal, 12)
             .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-            .background(selected ? AppColors.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func modeRow(_ dest: HostSection, sidebar: SidebarSlice) -> some View {
-        let selected = isSelected(dest.rawValue, section: sidebar.section)
-        let active = sidebar.activeModeIds.contains(dest.rawValue)
-        return Button {
-            store.send(.navigate(section: dest.rawValue))
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: dest.icon).frame(width: 16)
-                Text(dest.title)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                Spacer(minLength: 4)
-                if active {
-                    Circle()
-                        .fill(AppColors.success)
-                        .frame(width: 6, height: 6)
-                        .accessibilityLabel("进行中")
-                }
-            }
-            .font(.system(size: AppFontSizes.sm, weight: selected ? .medium : .regular))
-            .foregroundStyle(selected ? AppColors.accent : AppColors.textSecondary)
-            .padding(.leading, 24)
-            .padding(.trailing, 12)
-            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
             .background(selected ? AppColors.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 6))
             .contentShape(Rectangle())
         }

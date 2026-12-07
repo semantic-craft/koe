@@ -69,7 +69,7 @@ struct HostCommandTests {
         #expect(syncMetaObj["updateEndpoint"] as? String == "http://127.0.0.1:8080/latest")
 
         #expect(HostSection.menuSections.map(\.rawValue) == [
-            "today", "notes", "all_day", "live_minutes", "ask", "records", "tasks", "settings"
+            "today", "records", "tasks", "ask", "settings"
         ])
         #expect(HostSection.title(for: "notes") == CaptureMode.quickNote.title)
         #expect(HostSection.title(for: "all_day") == CaptureMode.allDay.title)
@@ -78,8 +78,8 @@ struct HostCommandTests {
         #expect(HostSection.allDay.icon == CaptureMode.allDay.icon)
         #expect(HostSection.liveMinutes.icon == CaptureMode.meeting.icon)
         #expect(HostSection.title(for: "detail", detailTitle: "周会") == "周会")
-        #expect(HostSection.title(for: "settings") == "模型设置")
-        #expect(HostSection.title(for: "capture") == "录音管理")
+        #expect(HostSection.title(for: "settings") == "设置")
+        #expect(HostSection.title(for: "capture") == "设置")
 
         let cfgObj = try encodeObject(.configureProvider(
             apiKey: "qwen-k",

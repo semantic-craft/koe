@@ -1,6 +1,33 @@
 import SwiftUI
 
+enum ReviewTab {
+    case actions, memory
+}
+
 struct TasksView: View {
+    let store: HostSessionStore
+    var initialTab: ReviewTab = .actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Picker("行动与记忆", selection: Binding(
+                get: { initialTab },
+                set: { store.send(.navigate(section: $0 == .memory ? "memory" : "tasks")) }
+            )) {
+                Text("行动").tag(ReviewTab.actions)
+                Text("记忆").tag(ReviewTab.memory)
+            }
+            .labelsHidden().pickerStyle(.segmented).frame(width: 180)
+            .padding(.horizontal, 30).padding(.top, 20)
+            switch initialTab {
+            case .actions: ActionsView(store: store)
+            case .memory: MemoryView(store: store)
+            }
+        }
+    }
+}
+
+private struct ActionsView: View {
     let store: HostSessionStore
     @State private var filter = "active"
     private var items: [TaskSnapshot] {

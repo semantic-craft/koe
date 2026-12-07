@@ -44,6 +44,10 @@ struct KoeNativeSceneApp: App {
         }
         .windowResizability(.contentMinSize)
         .commands {
+            CommandGroup(after: .newItem) {
+                Button("手动导入…") { appDelegate.files.importFile() }
+                    .keyboardShortcut("o", modifiers: .command)
+            }
             CommandGroup(replacing: .appInfo) {
                 Button("关于 Koe") {
                     appDelegate.showAboutPanel()

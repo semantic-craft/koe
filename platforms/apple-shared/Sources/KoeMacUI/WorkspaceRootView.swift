@@ -47,7 +47,9 @@ public struct KoeWorkspaceRootView: View {
                         .foregroundStyle(AppColors.textSecondary).padding(12).background(AppColors.surface1)
                 }
                 page(nav.section).frame(maxWidth: .infinity, maxHeight: .infinity)
-                ActiveCaptureBar(store: store, isLiveMinutesSection: nav.section == "live_minutes")
+                if nav.section != "today" {
+                    ActiveCaptureBar(store: store, isLiveMinutesSection: nav.section == "live_minutes")
+                }
                 if let undo = nav.undoTrash {
                     UndoTrashBar(undo: undo, store: store)
                 }
@@ -87,14 +89,6 @@ public struct KoeWorkspaceRootView: View {
                 }
                 KoeActionButton("导出") { exportAction(detailId) }
             }
-            if nav.section == "records" {
-                let trashTitle = nav.trashCount > 0 ? "回收站 \(nav.trashCount)" : "回收站"
-                KoeActionButton(trashTitle, systemImage: "trash") {
-                    store.send(.navigate(section: "trash"))
-                }
-            }
-            KoeActionButton("导入", systemImage: "square.and.arrow.down", isPrimary: true, action: importAction)
-                .keyboardShortcut("o", modifiers: .command)
         }
         .padding(.horizontal, 22).frame(height: 62)
         .overlay(alignment: .bottom) { Rectangle().fill(AppColors.border).frame(height: 1) }
@@ -104,24 +98,24 @@ public struct KoeWorkspaceRootView: View {
         HostSection.title(for: nav.section, detailTitle: nav.detailTitle)
     }
 
-    @ViewBuilder private func page(_ section: String) -> some View {
+    @ViewBuilder func page(_ section: String) -> some View {
         switch section {
-        case "capture": CaptureView(store: store)
         case "notes": QuickNoteWorkspaceView(store: store, onExportWorkspace: exportWorkspaceAction)
         case "all_day": AllDayWorkspaceView(store: store, onExportWorkspace: exportWorkspaceAction)
         case "records":
             RecordListView(
                 store: store,
+                onImport: importAction,
                 onExportRecord: exportAction,
                 onExportRecords: exportRecordsAction
             )
         case "detail": RecordDetailView(store: store)
         case "tasks": TasksView(store: store)
-        case "memory": MemoryView(store: store)
+        case "memory": TasksView(store: store, initialTab: .memory)
         case "live_minutes": LiveMinutesView(store: store, onExportWorkspace: exportWorkspaceAction)
         case "ask": AskView(store: store)
         case "trash": TrashView(store: store)
-        case "settings": SettingsDoctorView(store: store, onExportDiagnostics: exportDiagnosticsAction)
+        case "settings", "capture": SettingsDoctorView(store: store, initialTab: .hardware, onExportDiagnostics: exportDiagnosticsAction)
         default: TodayView(store: store)
         }
     }

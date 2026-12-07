@@ -23,7 +23,7 @@ struct KoeMacHostTests {
         let delegate = KoeAppDelegate()
         let menu = delegate.buildStatusMenu()
         let destinations = menu.items.compactMap { $0.representedObject as? String }
-        #expect(destinations == ["today", "notes", "all_day", "live_minutes", "ask", "records", "tasks", "settings"])
+        #expect(destinations == ["today", "records", "tasks", "ask", "settings"])
     }
 
     @Test("CoreAudio transport classification and idempotent audio input sync avoid generation churn")

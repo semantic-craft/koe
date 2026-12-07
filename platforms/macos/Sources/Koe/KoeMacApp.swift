@@ -406,14 +406,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         menu.addItem(.separator())
         addCaptureItems(to: menu)
         menu.addItem(.separator())
-        let activeSection = store?.navigation.section
-        for section in HostSection.menuSections {
-            let item = NSMenuItem(title: section.title, action: #selector(navigate(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = section.rawValue
-            item.state = activeSection == section.rawValue ? .on : .off
-            menu.addItem(item)
-        }
+        addNavigationItems(to: menu)
         menu.addItem(.separator())
         if let device, device.connected || isPhoneOwner || device.explicitDisconnectCount > 0
             || !device.files.isEmpty || store?.today.captureSelectedSource == "bean" {
@@ -428,7 +421,8 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             }
             menu.addItem(withTitle: "录音豆", action: nil, keyEquivalent: "").submenu = beanMenu
         }
-        let open = NSMenuItem(title: "打开 Koe", action: #selector(openWindow), keyEquivalent: "o")
+        addAction("手动导入…", #selector(importFromMenu), to: menu).keyEquivalent = "o"
+        let open = NSMenuItem(title: "打开 Koe", action: #selector(openWindow), keyEquivalent: "")
         open.target = self
         menu.addItem(open)
         menu.addItem(.separator())
@@ -453,10 +447,6 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         let quit = NSMenuItem(title: "退出 Koe", action: #selector(quit), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
-    }
-    @objc private func navigate(_ item: NSMenuItem) {
-        if let section = item.representedObject as? String { store?.send(.navigate(section: section)) }
-        KoeWindowPresenter.presentPrimaryWorkspaceWindow()
     }
     public func requestUpdateCheck() {
         let activeStore = ensureSessionStore()

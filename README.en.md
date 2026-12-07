@@ -51,7 +51,7 @@ Cloud speech recognition defaults to Alibaba Cloud DashScope (Qwen) `qwen-audio-
 
 ## One day, three workspaces
 
-Koe centers its Today screen on three daily capture workspaces. Starting or stopping a recording session is decoupled from opening a workspace view, and switching sidebar pages never interrupts active audio capture.
+On macOS, Today opens with meeting and quick-note capture, a local-day timeline, and pending actions. Records includes type filters, manual import (⌘O), and Trash. Actions and Memory share one page. The DJI sidebar card opens Hardware and Audio in Settings.
 
 | Workspace | Built for | How it runs |
 | --- | --- | --- |

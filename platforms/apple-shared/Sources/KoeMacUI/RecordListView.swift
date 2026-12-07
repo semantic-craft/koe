@@ -2,6 +2,7 @@ import SwiftUI
 
 struct RecordListView: View {
     let store: HostSessionStore
+    private let onImport: () -> Void
     private let onExportRecord: (String) -> Void
     private let onExportRecords: ([String]) -> Void
 
@@ -17,10 +18,12 @@ struct RecordListView: View {
 
     init(
         store: HostSessionStore,
+        onImport: @escaping () -> Void = {},
         onExportRecord: @escaping (String) -> Void = { _ in },
         onExportRecords: @escaping ([String]) -> Void = { _ in }
     ) {
         self.store = store
+        self.onImport = onImport
         self.onExportRecord = onExportRecord
         self.onExportRecords = onExportRecords
     }
@@ -158,11 +161,15 @@ struct RecordListView: View {
     private var headerBar: some View {
         HStack(alignment: .top, spacing: 16) {
             PageHeading(
-                title: "所有记录",
+                title: "记录",
                 subtitle: "检索、排序、归类并清理每一条录音与资料。"
             )
             Spacer(minLength: 12)
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                KoeActionButton("手动导入…", systemImage: "square.and.arrow.down", action: onImport)
+                KoeActionButton("回收站", systemImage: "trash") {
+                    store.send(.navigate(section: "trash"))
+                }
                 if !store.records.isEmpty {
                     Text(summaryMetaText)
                         .font(.system(size: AppFontSizes.xs))
@@ -216,9 +223,9 @@ struct RecordListView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(RecordFilterCategory.allCases) { category in
+                    ForEach([RecordFilterCategory.all, .meeting, .quickNote, .allDay, .inbox, .archived]) { category in
                         filterPill(
-                            category.title,
+                            category == .meeting ? "会议纪要" : category.title,
                             count: categoryCount(category),
                             isSelected: selectedFilter == category
                         ) {
@@ -226,6 +233,12 @@ struct RecordListView: View {
                         }
                     }
                 }
+            }
+            if let section = selectedFilter.workspaceSection {
+                Button("打开" + section.title + "工作区 ›") {
+                    store.send(.navigate(section: section.rawValue))
+                }
+                .buttonStyle(.borderless)
             }
         }
     }
@@ -387,5 +400,16 @@ struct RecordListView: View {
     private func cancelRename() {
         renamingRecordId = nil
         renameDraft = ""
+    }
+}
+
+extension RecordFilterCategory {
+    var workspaceSection: HostSection? {
+        switch self {
+        case .quickNote, .inbox: .notes
+        case .allDay: .allDay
+        case .meeting: .liveMinutes
+        case .all, .archived: nil
+        }
     }
 }

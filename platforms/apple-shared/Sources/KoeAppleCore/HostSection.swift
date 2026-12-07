@@ -17,21 +17,30 @@ public enum HostSection: String, CaseIterable, Sendable {
 
     /// Ordered top-level items displayed in the sidebar and macOS menu bar menu.
     public static let menuSections: [HostSection] = [
-        .today, .notes, .allDay, .liveMinutes, .ask, .records, .tasks, .settings
+        .today, .records, .tasks, .ask, .settings
     ]
+
+    public var sidebarSection: HostSection {
+        switch self {
+        case .capture: .settings
+        case .memory: .tasks
+        case .notes, .allDay, .liveMinutes, .trash, .detail: .records
+        default: self
+        }
+    }
 
     public var title: String {
         switch self {
-        case .today: "模式选择"
+        case .today: "今天"
         case .notes: CaptureMode.quickNote.title
         case .allDay: CaptureMode.allDay.title
         case .liveMinutes: CaptureMode.meeting.title
         case .ask: "问 AI"
-        case .records: "所有记录"
-        case .tasks: "行动"
+        case .records: "记录"
+        case .tasks: "行动与记忆"
         case .memory: "记忆"
-        case .settings: "模型设置"
-        case .capture: "录音管理"
+        case .settings: "设置"
+        case .capture: "设置"
         case .trash: "回收站"
         case .detail: "记录"
         }
@@ -39,7 +48,7 @@ public enum HostSection: String, CaseIterable, Sendable {
 
     public var icon: String {
         switch self {
-        case .today: "square.grid.2x2"
+        case .today: "sun.max"
         case .notes: "bolt.horizontal"
         case .allDay: "clock"
         case .liveMinutes: "waveform.path.ecg"
@@ -47,7 +56,7 @@ public enum HostSection: String, CaseIterable, Sendable {
         case .records: "tray.full"
         case .tasks: "checklist"
         case .memory: "brain"
-        case .settings: "slider.horizontal.3"
+        case .settings: "gearshape"
         case .capture: "mic"
         case .trash: "trash"
         case .detail: "doc.text"
