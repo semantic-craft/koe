@@ -472,6 +472,7 @@ class RustSnapshotContractTest {
             capturedStartNs: Long?,
             samples: ShortArray,
             sampleCount: Int,
+            lastProjectedNowSec: Long,
             nowEpochSec: Long,
         ): PcmIngestReceipt {
             val raw = KoeNativeBridge.nativeSessionIngestPcm(
@@ -485,9 +486,22 @@ class RustSnapshotContractTest {
                 capturedStartNs != null,
                 samples,
                 sampleCount,
+                lastProjectedNowSec,
                 nowEpochSec,
-            ) ?: return PcmIngestReceipt(0L, 0L, PcmIngestStatus.REJECTED)
-            return PcmIngestReceipt(raw[0], raw[1], PcmIngestStatus.fromCode(raw[2].toInt()))
+            ) ?: return PcmIngestReceipt(0L, 0L, 0L, 0L, nowEpochSec, 0.0, PcmIngestStatus.REJECTED, true)
+            if (raw.size < 8) {
+                return PcmIngestReceipt(0L, 0L, 0L, 0L, nowEpochSec, 0.0, PcmIngestStatus.REJECTED, true)
+            }
+            return PcmIngestReceipt(
+                generation = raw[0],
+                prevGeneration = raw[1],
+                nextSequence = raw[2],
+                durationMs = raw[3],
+                nowEpochSec = raw[4],
+                level = raw[5].toDouble() / 1_000.0,
+                status = PcmIngestStatus.fromCode(raw[6].toInt()),
+                needsFullSnapshot = raw[7] != 0L,
+            )
         }
 
         override fun sessionReportPlaybackProgress(

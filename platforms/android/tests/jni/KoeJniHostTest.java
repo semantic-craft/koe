@@ -237,11 +237,36 @@ public final class KoeJniHostTest {
           true,
           pcmChunk,
           pcmChunk.length,
+          now + 6,
           now + 6);
-      assertEquals(3, accepted.length, "PCM receipt must have 3 elements");
+      assertEquals(8, accepted.length, "PCM receipt must have 8 elements");
       assertTrue(accepted[0] > 0, "accepted PCM receipt generation must be > 0");
-      assertEquals(1L, accepted[1], "accepted PCM next_sequence must be 1");
-      assertEquals(0L, accepted[2], "accepted PCM status must be 0");
+      assertEquals(accepted[0] - 1L, accepted[1], "accepted PCM prev_generation must precede generation");
+      assertEquals(1L, accepted[2], "accepted PCM next_sequence must be 1");
+      assertEquals(100L, accepted[3], "accepted PCM duration_ms must be 100");
+      assertEquals(now + 6, accepted[4], "accepted PCM now_epoch_sec must match");
+      assertEquals(0L, accepted[6], "accepted PCM status must be 0");
+      assertEquals(1L, accepted[7], "chunk 0 must require full snapshot");
+
+      long[] steady = KoeNativeBridge.nativeSessionIngestPcm(
+          handle,
+          utf8(recId),
+          utf8(sesId),
+          utf8("microphone"),
+          1L,
+          0L,
+          1_100_000_000L,
+          true,
+          pcmChunk,
+          pcmChunk.length,
+          now + 6,
+          now + 6);
+      assertEquals(8, steady.length, "steady PCM receipt must have 8 elements");
+      assertEquals(accepted[0], steady[1], "steady prev_generation must match prior generation");
+      assertEquals(2L, steady[2], "steady PCM next_sequence must be 2");
+      assertEquals(200L, steady[3], "steady PCM duration_ms must be 200");
+      assertEquals(0L, steady[6], "steady PCM status must be 0");
+      assertEquals(0L, steady[7], "steady chunk must skip full snapshot");
 
       long[] stale = KoeNativeBridge.nativeSessionIngestPcm(
           handle,
@@ -254,9 +279,11 @@ public final class KoeJniHostTest {
           true,
           pcmChunk,
           320,
+          now + 6,
           now + 6);
-      assertEquals(0L, stale[1], "stale PCM next_sequence must be 0");
-      assertEquals(1L, stale[2], "stale PCM status must be 1");
+      assertEquals(0L, stale[2], "stale PCM next_sequence must be 0");
+      assertEquals(1L, stale[6], "stale PCM status must be 1");
+      assertEquals(1L, stale[7], "stale PCM must require full snapshot");
 
       short[] oversized = new short[8193];
       long[] rejectedOversized = KoeNativeBridge.nativeSessionIngestPcm(
@@ -264,37 +291,40 @@ public final class KoeJniHostTest {
           utf8(recId),
           utf8(sesId),
           utf8("microphone"),
-          1L,
+          2L,
           0L,
-          1_100_000_000L,
+          1_200_000_000L,
           true,
           oversized,
           8193,
+          now + 6,
           now + 6);
       assertEquals(0L, rejectedOversized[0], "oversized PCM generation must be 0");
-      assertEquals(0L, rejectedOversized[1], "oversized PCM next_sequence must be 0");
-      assertEquals(2L, rejectedOversized[2], "oversized PCM status must be 2 (Rejected)");
+      assertEquals(0L, rejectedOversized[2], "oversized PCM next_sequence must be 0");
+      assertEquals(2L, rejectedOversized[6], "oversized PCM status must be 2 (Rejected)");
+      assertEquals(1L, rejectedOversized[7], "oversized PCM must require full snapshot");
 
       long[] rejectedShortLen = KoeNativeBridge.nativeSessionIngestPcm(
           handle,
           utf8(recId),
           utf8(sesId),
           utf8("microphone"),
-          1L,
+          2L,
           0L,
-          1_100_000_000L,
+          1_200_000_000L,
           true,
           new short[16],
           32,
+          now + 6,
           now + 6);
-      assertEquals(2L, rejectedShortLen[2], "sampleCount > samples.length must be rejected");
+      assertEquals(2L, rejectedShortLen[6], "sampleCount > samples.length must be rejected");
 
       dispatch(handle, "{\"type\":\"stop_microphone\"}", now + 7);
       String savedMic = dispatch(
           handle,
           "{\"type\":\"microphone_stopped\",\"recordId\":\"" + recId
               + "\",\"sessionId\":\"" + sesId
-              + "\",\"lane\":\"microphone\",\"sequence\":1,\"epoch\":0}",
+              + "\",\"lane\":\"microphone\",\"sequence\":2,\"epoch\":0}",
           now + 7);
       assertContains(savedMic, "\"error\":null", "microphone_stopped must succeed");
       assertContains(savedMic, "\"source\":\"Android 麦克风\"", "saved mic record must use Android 麦克风 label");
@@ -333,6 +363,37 @@ public final class KoeJniHostTest {
           handle, new byte[] {0x01, 0x02, 0x03, 0x04}, now + 10);
       assertTrue(bleGen > 0, "ingestBle must return generation > 0");
 
+      String djiConnected = dispatch(
+          handle, "{\"type\":\"dji_usb_connected\",\"productId\":16405}", now + 10);
+      assertContains(djiConnected, "\"error\":null", "dji_usb_connected must succeed");
+      long djiBaseGen = KoeNativeBridge.nativeSessionGeneration(handle);
+      byte[] djiRxFrame = hexBytes(
+          "5536043d5a02b4ec005b0303260003000000002080310c0000000000000000000000000000000000030000000000000012000000d290");
+      byte[] djiTxOnlineFrame = hexBytes(
+          "555604675a020100005b0303260003000000002080310c0000000000000000000000000000000000030000000000000012000000020100000000000400000000000000000000000000000000000000000000000040aa");
+      long djiRxGen = KoeNativeBridge.nativeSessionIngestDjiUsb(handle, djiRxFrame, now + 10);
+      assertEquals(djiBaseGen + 1L, djiRxGen, "first DJI RX frame must advance generation");
+      String djiRxSnap = utf8String(KoeNativeBridge.nativeSessionSnapshotJson(handle, now + 10));
+      String djiObj = extractJsonObject(djiRxSnap, "dji");
+      long outboundSeq = Long.parseLong(extractJsonString(djiObj, "\"seq\"\\s*:\\s*([0-9]+)"));
+      dispatch(handle, "{\"type\":\"dji_outbound_ack\",\"upToSeq\":" + outboundSeq + "}", now + 10);
+      long djiSteadyGen = KoeNativeBridge.nativeSessionGeneration(handle);
+      assertEquals(
+          djiSteadyGen,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(handle, djiRxFrame, now + 10),
+          "unchanged DJI RX frame must not advance generation");
+      assertEquals(
+          0L,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(handle, new byte[1025], now + 10),
+          "oversized DJI USB packet must return 0");
+      assertEquals(
+          djiSteadyGen + 1L,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(handle, djiTxOnlineFrame, now + 10),
+          "DJI TX online frame must advance generation");
+      String djiTxSnap = utf8String(KoeNativeBridge.nativeSessionSnapshotJson(handle, now + 10));
+      assertContains(djiTxSnap, "\"audioReady\":true", "DJI TX online frame must mark audioReady");
+      dispatch(handle, "{\"type\":\"dji_usb_disconnected\"}", now + 10);
+
       dispatch(
           handle,
           "{\"type\":\"local_asr_readiness\",\"state\":\"ready\",\"message\":\"ok\"}",
@@ -362,8 +423,9 @@ public final class KoeJniHostTest {
           false,
           new short[] {11, -22, 33, -44},
           4,
+          now + 11,
           now + 11);
-      assertEquals(0L, asrPcm[2], "ASR PCM chunk must be accepted");
+      assertEquals(0L, asrPcm[6], "ASR PCM chunk must be accepted");
       dispatch(handle, "{\"type\":\"capture_action\",\"action\":\"end\"}", now + 11);
       dispatch(
           handle,
@@ -501,6 +563,19 @@ public final class KoeJniHostTest {
           KoeNativeBridge.nativeSessionIngestBle(handle, new byte[] {1, 2}, -1L),
           "negative nowEpochSec ingestBle must return 0");
 
+      assertEquals(
+          0L,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(-1L, new byte[] {1, 2}, now),
+          "negative handle ingestDjiUsb must return 0");
+      assertEquals(
+          0L,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(handle, new byte[] {1, 2}, -1L),
+          "negative nowEpochSec ingestDjiUsb must return 0");
+      assertEquals(
+          0L,
+          KoeNativeBridge.nativeSessionIngestDjiUsb(handle, null, now),
+          "null bytes ingestDjiUsb must return 0");
+
       String startedMic = dispatch(
           handle,
           "{\"type\":\"start_microphone\",\"inputId\":\"mic\",\"clockNs\":1000000000}",
@@ -518,27 +593,30 @@ public final class KoeJniHostTest {
       short[] pcm = new short[] {1, 2, 3, 4};
       long[][] badPcmReceipts = new long[][] {
           KoeNativeBridge.nativeSessionIngestPcm(
-              -1L, utf8(recId), utf8(sesId), utf8("microphone"), 0L, 0L, 1L, true, pcm, 4, now),
+              -1L, utf8(recId), utf8(sesId), utf8("microphone"), 0L, 0L, 1L, true, pcm, 4, now, now),
           KoeNativeBridge.nativeSessionIngestPcm(
-              handle, utf8(recId), utf8(sesId), utf8("microphone"), -1L, 0L, 1L, true, pcm, 4, now),
+              handle, utf8(recId), utf8(sesId), utf8("microphone"), -1L, 0L, 1L, true, pcm, 4, now, now),
           KoeNativeBridge.nativeSessionIngestPcm(
-              handle, utf8(recId), utf8(sesId), utf8("microphone"), 0L, -1L, 1L, true, pcm, 4, now),
+              handle, utf8(recId), utf8(sesId), utf8("microphone"), 0L, -1L, 1L, true, pcm, 4, now, now),
           KoeNativeBridge.nativeSessionIngestPcm(
-              handle, utf8(recId), utf8(sesId), utf8("microphone"), 0L, 0L, -1L, true, pcm, 4, now),
+              handle, utf8(recId), utf8(sesId), utf8("microphone"), 0L, 0L, -1L, true, pcm, 4, now, now),
           KoeNativeBridge.nativeSessionIngestPcm(
-              handle, utf8(recId), utf8(sesId), utf8("microphone"), 0L, 0L, 1L, true, pcm, 4, -1L),
+              handle, utf8(recId), utf8(sesId), utf8("microphone"), 0L, 0L, 1L, true, pcm, 4, -1L, now),
+          KoeNativeBridge.nativeSessionIngestPcm(
+              handle, utf8(recId), utf8(sesId), utf8("microphone"), 0L, 0L, 1L, true, pcm, 4, now, -1L),
       };
       for (int i = 0; i < badPcmReceipts.length; i++) {
         long[] r = badPcmReceipts[i];
-        assertEquals(3, r.length, "rejected PCM receipt length at index " + i);
+        assertEquals(8, r.length, "rejected PCM receipt length at index " + i);
         assertEquals(0L, r[0], "rejected PCM generation must be 0 at index " + i);
-        assertEquals(0L, r[1], "rejected PCM nextSequence must be 0 at index " + i);
-        assertEquals(2L, r[2], "rejected PCM status must be 2 at index " + i);
+        assertEquals(0L, r[2], "rejected PCM nextSequence must be 0 at index " + i);
+        assertEquals(2L, r[6], "rejected PCM status must be 2 at index " + i);
+        assertEquals(1L, r[7], "rejected PCM must require full snapshot at index " + i);
       }
 
       long[] okPcm = KoeNativeBridge.nativeSessionIngestPcm(
-          handle, utf8(recId), utf8(sesId), utf8("microphone"), 0L, 0L, 1_000_000_000L, true, pcm, 4, now);
-      assertEquals(0L, okPcm[2], "valid PCM after rejected negative inputs must still succeed");
+          handle, utf8(recId), utf8(sesId), utf8("microphone"), 0L, 0L, 1_000_000_000L, true, pcm, 4, now, now);
+      assertEquals(0L, okPcm[6], "valid PCM after rejected negative inputs must still succeed");
 
       dispatch(handle, "{\"type\":\"stop_microphone\"}", now + 1);
       dispatch(
@@ -657,6 +735,14 @@ public final class KoeJniHostTest {
 
   private static byte[] utf8(String text) {
     return text.getBytes(StandardCharsets.UTF_8);
+  }
+
+  private static byte[] hexBytes(String hex) {
+    byte[] out = new byte[hex.length() / 2];
+    for (int i = 0; i < out.length; i++) {
+      out[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+    }
+    return out;
   }
 
   private static String utf8String(byte[] bytes) {

@@ -348,7 +348,9 @@ public struct MicrophoneSnapshot: Codable, Equatable, Sendable {
         case recordId, sessionId, lane, inputId, inputLabel, inputBadge, phase, nextSequence, durationMs
         case level, error, interruption, epoch, clockNs, stereoSplit, lanes
     }
+}
 
+extension MicrophoneSnapshot {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         recordId = try c.decode(String.self, forKey: .recordId)

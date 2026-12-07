@@ -922,7 +922,12 @@ impl KoeRuntime {
             .collect();
         let audio = recording_assets::audio_path(&self.root, &aggregate.recording_id)
             .ok()
-            .filter(|p| p.exists());
+            .filter(|p| p.exists())
+            .or_else(|| {
+                recording_assets::opus_path(&self.root, &aggregate.recording_id)
+                    .ok()
+                    .filter(|p| p.is_file())
+            });
         let capture_lanes: Vec<_> = record
             .capture_lanes
             .iter()

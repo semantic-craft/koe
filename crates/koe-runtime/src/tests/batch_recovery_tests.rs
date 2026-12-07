@@ -1079,6 +1079,7 @@ fn manual_transcribe_rejects_concurrent_apple_file_session_during_live_capture()
         sequence: 0,
         samples: &[64i16; 320],
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW,
     });
     let live_op = runtime

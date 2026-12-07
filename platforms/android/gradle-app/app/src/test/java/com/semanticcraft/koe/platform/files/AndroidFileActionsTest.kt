@@ -186,7 +186,7 @@ class AndroidFileActionsTest {
             capturedStartNs: Long?,
             samples: ShortArray,
             sampleCount: Int,
-            nowEpochSec: Long,
+            lastProjectedNowSec: Long, nowEpochSec: Long,
         ): PcmIngestReceipt = PcmIngestReceipt(current.generation, 0L, PcmIngestStatus.REJECTED)
 
         override fun sessionReportPlaybackProgress(

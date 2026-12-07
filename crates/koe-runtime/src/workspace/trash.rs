@@ -127,7 +127,7 @@ impl KoeRuntime {
         }
         self.summary_validation_retried
             .retain(|(rid, _)| !removed_ids.contains(rid));
-        {
+        let revealed = {
             let workspace = self.store.workspace();
             self.selection.detach_records(removed_ids, workspace);
             let purged_bean_ids = workspace.purged_bean_file_ids();
@@ -136,6 +136,14 @@ impl KoeRuntime {
                     .session
                     .retain_custody_receipts(|fid| !purged_bean_ids.contains(&fid));
             }
+            self.selection
+                .location
+                .record
+                .clone()
+                .or_else(|| self.selection.playback.record.clone())
+        };
+        if let Some(active_id) = revealed {
+            let _ = self.ensure_opus_preview(&active_id);
         }
     }
 
@@ -420,6 +428,7 @@ impl KoeRuntime {
         let mut retained = self.workspace().referenced_audio_filenames();
         retained.extend(self.active_runtime_audio_filenames());
         let result = recording_assets::reconcile_audio_directory(&self.root, &retained);
+        self.reclaim_cold_opus_wavs();
         self.refresh_audio_storage_summary();
         result
     }

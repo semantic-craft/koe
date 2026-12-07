@@ -866,6 +866,7 @@ fn non_realtime_deepseek_asr_defers_live_capture_and_transcribes_saved_audio() {
         sequence: 0,
         samples: &samples,
         timing: None,
+        last_projected_now_sec: 0,
         now: 100,
     });
     assert_eq!(r1.status, koe_runtime::PcmIngestStatus::Accepted);
@@ -1022,6 +1023,7 @@ fn deepseek_only_queued_work_holds_keep_awake() {
         sequence: 0,
         samples: &[800i16; 4000],
         timing: None,
+        last_projected_now_sec: 0,
         now: 100,
     });
     send(&mut runtime, json!({"type": "stop_microphone"}));
@@ -1614,6 +1616,7 @@ fn summary_and_live_summary_requests_include_persisted_minutes_vocabulary() {
         sequence: 0,
         samples: &vec![100i16; 3200],
         timing: None,
+        last_projected_now_sec: 0,
         now: 210,
     });
     let operation = runtime

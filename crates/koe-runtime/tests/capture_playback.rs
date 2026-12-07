@@ -56,6 +56,7 @@ fn recording(r: &mut KoeRuntime, system_only: bool) -> String {
                 sequence: seq,
                 samples: &vec![700; 160],
                 timing: Some((0, ns)),
+                last_projected_now_sec: 0,
                 now: 100,
             });
         }
@@ -67,6 +68,7 @@ fn recording(r: &mut KoeRuntime, system_only: bool) -> String {
         sequence: 0,
         samples: &vec![900; 480],
         timing: Some((0, 1_050_000_000u64)),
+        last_projected_now_sec: 0,
         now: 100,
     });
     send(r, json!({"type":"stop_microphone"}));

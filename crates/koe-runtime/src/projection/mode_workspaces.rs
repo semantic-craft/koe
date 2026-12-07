@@ -801,52 +801,96 @@ impl KoeRuntime {
                     .map(|r| r.aggregate.recording_id.as_str())
             });
 
+        let mut inspectable_ids: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(projects.len() + 2);
+        if let Some(id) = selected_record_id {
+            inspectable_ids.insert(id);
+        }
+        if let Some(first) = quick_records.first() {
+            inspectable_ids.insert(first.aggregate.recording_id.as_str());
+        }
+        let mut seen_inbox = false;
+        let mut seen_projects: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(projects.len());
+        for record in &quick_records {
+            let id = record.aggregate.recording_id.as_str();
+            if !seen_inbox && record.is_quick_note_inbox() {
+                seen_inbox = true;
+                inspectable_ids.insert(id);
+            }
+            if let Some(project) = record.project.as_deref() {
+                if seen_projects.insert(project) {
+                    inspectable_ids.insert(id);
+                }
+            }
+        }
+
         let configured = self.text_provider_configured();
         let cards: Vec<_> = quick_records
             .iter()
             .map(|record| {
                 let rec_id = record.aggregate.recording_id.as_str();
+                let is_inspectable = inspectable_ids.contains(rec_id);
                 let duration_ms = if Some(rec_id) == live_record_id {
                     record.aggregate.duration_ms.max(live_duration_ms)
                 } else {
                     record.aggregate.duration_ms
                 };
-                let segments: Vec<_> = record
-                    .aggregate
-                    .spine
-                    .segments()
-                    .iter()
-                    .map(TranscriptLine::from)
-                    .collect();
+                let segments: Vec<_> = if is_inspectable {
+                    record
+                        .aggregate
+                        .spine
+                        .segments()
+                        .iter()
+                        .map(TranscriptLine::from)
+                        .collect()
+                } else {
+                    record
+                        .aggregate
+                        .spine
+                        .segments()
+                        .iter()
+                        .take(1)
+                        .map(TranscriptLine::from)
+                        .collect()
+                };
                 let gist = record
                     .aggregate
                     .minutes
                     .as_ref()
                     .map(|m| m.overview.trim())
                     .filter(|s| !s.is_empty());
-                let topics: Vec<_> = record
-                    .aggregate
-                    .minutes
-                    .as_ref()
-                    .map(|m| {
-                        m.topics
-                            .iter()
-                            .map(|topic| {
-                                let sources: Vec<SourceView<'_>> = topic
-                                    .citations
-                                    .iter()
-                                    .filter_map(|sid| self.source_view(rec_id, *sid))
-                                    .collect();
-                                QuickNoteTopicDto {
-                                    title: &topic.title,
-                                    summary: &topic.summary,
-                                    sources,
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let next_steps = items.for_record(rec_id);
+                let topics: Vec<_> = if is_inspectable {
+                    record
+                        .aggregate
+                        .minutes
+                        .as_ref()
+                        .map(|m| {
+                            m.topics
+                                .iter()
+                                .map(|topic| {
+                                    let sources: Vec<SourceView<'_>> = topic
+                                        .citations
+                                        .iter()
+                                        .filter_map(|sid| self.source_view(rec_id, *sid))
+                                        .collect();
+                                    QuickNoteTopicDto {
+                                        title: &topic.title,
+                                        summary: &topic.summary,
+                                        sources,
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let next_steps = if is_inspectable {
+                    items.for_record(rec_id)
+                } else {
+                    Vec::new()
+                };
                 let can_summarize = !record.aggregate.spine.is_empty()
                     && configured
                     && !matches!(record.analysis, AnalysisState::Pending { .. });

@@ -231,6 +231,7 @@ fn record_can_trash_and_is_transcribing_reflect_domain_state_and_trash_guard() {
         sequence: 0,
         samples: &[120i16; 320],
         timing: Some((0, 1_000_000_000)),
+        last_projected_now_sec: 0,
         now: 1_800_000_012,
     });
     assert_eq!(receipt.status, PcmIngestStatus::Accepted);

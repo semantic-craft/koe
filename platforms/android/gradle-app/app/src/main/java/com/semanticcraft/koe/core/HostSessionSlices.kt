@@ -54,6 +54,14 @@ internal class HostSessionSliceFlows {
         _playback.value = playback
     }
 
+    fun updateMicrophoneProgress(
+        activeCapture: ActiveCaptureSnapshot?,
+        liveMinutesCoverage: MeetingCoverageSnapshot?,
+    ) {
+        _activeCapture.value = activeCapture
+        _liveMinutesCoverage.value = liveMinutesCoverage
+    }
+
     fun reconcile(snap: HostSnapshot, nativeError: String?) {
         _platform.value = snap.platform
         _navigation.value = NavigationChromeSlice.from(snap, nativeError)
@@ -78,6 +86,31 @@ internal class HostSessionSliceFlows {
         _liveCaption.value = snap.liveCaption
     }
 }
+
+internal class ApplySnapshotResult(
+    val accepted: Boolean,
+    val changed: HostSnapshot? = null,
+    val publishSequence: Long = 0L,
+    val error: String? = null,
+    val diagnostic: KoeLogger.PendingError? = null,
+)
+
+internal fun buildHostTraceEntry(
+    kind: String,
+    name: String,
+    snapshot: HostSnapshot,
+    nativeError: String?,
+    timestampEpochMs: Long,
+    errorDetail: String?,
+): HostTraceEntry = HostTraceEntry(
+    kind = kind,
+    name = name,
+    generation = snapshot.generation,
+    section = snapshot.section,
+    hasError = (nativeError ?: snapshot.error) != null,
+    timestampEpochMs = timestampEpochMs.coerceAtLeast(0L),
+    errorDetail = errorDetail?.let(KoeLogger::redact),
+)
 
 internal class ViewRequestGeneration {
     var latestRustGeneration: Long = 0L
@@ -124,9 +157,29 @@ enum class PcmIngestStatus(val code: Int) {
 
 data class PcmIngestReceipt(
     val generation: Long,
+    val prevGeneration: Long,
     val nextSequence: Long,
+    val durationMs: Long,
+    val nowEpochSec: Long,
+    val level: Double,
     val status: PcmIngestStatus,
-)
+    val needsFullSnapshot: Boolean,
+) {
+    constructor(
+        generation: Long,
+        nextSequence: Long,
+        status: PcmIngestStatus,
+    ) : this(
+        generation = generation,
+        prevGeneration = 0L,
+        nextSequence = nextSequence,
+        durationMs = 0L,
+        nowEpochSec = 0L,
+        level = 0.0,
+        status = status,
+        needsFullSnapshot = true,
+    )
+}
 
 data class PlaybackProgressReceipt(
     val generation: Long,

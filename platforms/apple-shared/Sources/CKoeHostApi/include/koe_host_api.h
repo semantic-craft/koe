@@ -26,9 +26,14 @@ char *koe_host_session_export_diagnostics_json(uint64_t handle, uint64_t now_epo
 char *koe_host_session_dispatch_json(uint64_t handle, const char *command_json, uint64_t now_epoch_sec);
 typedef struct KoePcmReceipt {
     uint64_t generation;
+    uint64_t prev_generation;
     uint64_t next_sequence;
+    uint64_t duration_ms;
+    uint64_t now_epoch_sec;
+    uint32_t level_milli;
     uint32_t status;
-    uint32_t reserved;
+    bool needs_full_snapshot;
+    uint8_t reserved[7];
 } KoePcmReceipt;
 
 typedef struct KoePlaybackReceipt {
@@ -49,10 +54,11 @@ typedef struct KoeOwnedBytes {
 } KoeOwnedBytes;
 
 uint64_t koe_host_session_ingest_ble(uint64_t handle, const uint8_t *bytes, size_t len, uint64_t now_epoch_sec);
+uint64_t koe_host_session_ingest_dji_usb(uint64_t handle, const uint8_t *bytes, size_t len, uint64_t now_epoch_sec);
 KoePcmReceipt koe_host_session_ingest_pcm(
     uint64_t handle, const char *record_id, const char *session_id, const char *lane,
     uint64_t sequence, uint64_t epoch, uint64_t captured_start_ns, bool has_timing,
-    const int16_t *samples, size_t sample_count, uint64_t now_epoch_sec);
+    const int16_t *samples, size_t sample_count, uint64_t last_projected_now_sec, uint64_t now_epoch_sec);
 KoePlaybackReceipt koe_host_session_report_playback_progress(
     uint64_t handle, const char *record_id, uint64_t request_id,
     uint64_t position_ms, bool is_playing, uint64_t last_projected_now_sec, uint64_t now_epoch_sec);

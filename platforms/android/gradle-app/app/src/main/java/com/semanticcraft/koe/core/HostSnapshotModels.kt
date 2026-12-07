@@ -366,6 +366,81 @@ data class HostSnapshot(
             playback = playback.updatingProgress(positionMs = positionMs, isPlaying = isPlaying),
         )
 
+    fun updatingMicrophoneProgress(
+        generation: Long,
+        lane: String,
+        nextSequence: Long,
+        durationMs: Long,
+        level: Double,
+    ): HostSnapshot {
+        val nextMicrophone = microphone?.updatingProgress(
+            lane = lane,
+            nextSequence = nextSequence,
+            durationMs = durationMs,
+            level = level,
+        )
+        val nextActiveCapture = activeCapture?.updatingProgress(
+            durationMs = durationMs,
+            level = level,
+        )
+        val ws = workspaces
+        val liveMinutes = ws?.liveMinutes
+        val coverage = liveMinutes?.coverage
+        val nextWorkspaces = if (ws != null &&
+            liveMinutes != null &&
+            coverage != null &&
+            nextActiveCapture?.mode == CaptureMode.MEETING &&
+            liveMinutes.isActive &&
+            liveMinutes.activeRecordId != null &&
+            liveMinutes.activeRecordId == liveMinutes.selectedRecordId &&
+            liveMinutes.activeRecordId == nextMicrophone?.recordId
+        ) {
+            val nextAudioDurationMs = maxOf(coverage.audioDurationMs, durationMs)
+            val maxEndMs = liveMinutes.segments.maxOfOrNull { it.endMs } ?: 0L
+            val nextTranscribedMs: Long
+            val nextTranscriptPercent: Int
+            if (nextAudioDurationMs > 0L) {
+                if (liveMinutes.segments.isNotEmpty() && maxEndMs == 0L) {
+                    nextTranscribedMs = nextAudioDurationMs
+                    nextTranscriptPercent = 100
+                } else {
+                    val covered = minOf(maxEndMs, nextAudioDurationMs)
+                    val pct = if (covered > Long.MAX_VALUE / 100L) {
+                        100
+                    } else {
+                        ((covered * 100L) / nextAudioDurationMs).coerceAtMost(100L).toInt()
+                    }
+                    nextTranscribedMs = covered
+                    nextTranscriptPercent = pct
+                }
+            } else if (liveMinutes.segments.isEmpty()) {
+                nextTranscribedMs = 0L
+                nextTranscriptPercent = 0
+            } else {
+                nextTranscribedMs = 0L
+                nextTranscriptPercent = 100
+            }
+            val nextCoverage = coverage.copy(
+                audioDurationMs = nextAudioDurationMs,
+                transcribedDurationMs = nextTranscribedMs,
+                transcriptPercent = nextTranscriptPercent,
+            )
+            if (nextCoverage != coverage) {
+                ws.copy(liveMinutes = liveMinutes.copy(coverage = nextCoverage))
+            } else {
+                ws
+            }
+        } else {
+            ws
+        }
+        return copy(
+            generation = generation,
+            microphone = nextMicrophone,
+            activeCapture = nextActiveCapture,
+            workspaces = nextWorkspaces,
+        )
+    }
+
     companion object {
         val empty = HostSnapshot()
     }

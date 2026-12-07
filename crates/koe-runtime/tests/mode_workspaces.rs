@@ -86,6 +86,7 @@ fn finish_mic_capture(runtime: &mut KoeRuntime, snap: &Value, now: u64) -> Value
         sequence: 0,
         samples: &vec![120_i16; 320],
         timing: Some((0, 1_000_000_000_u64)),
+        last_projected_now_sec: 0,
         now,
     });
     assert_eq!(receipt.status, koe_runtime::PcmIngestStatus::Accepted);

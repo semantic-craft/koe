@@ -85,6 +85,7 @@ fn verify_all_day(runtime: &mut KoeRuntime, audio: &std::path::Path) -> Result<V
                 sequence,
                 samples: &chunk,
                 timing: None,
+                last_projected_now_sec: 0,
                 now: now(),
             });
             if receipt.status != koe_runtime::PcmIngestStatus::Accepted {

@@ -230,7 +230,7 @@ internal class StatefulCaptureBridgeClient : HostBridgeClient {
         capturedStartNs: Long?,
         samples: ShortArray,
         sampleCount: Int,
-        nowEpochSec: Long,
+        lastProjectedNowSec: Long, nowEpochSec: Long,
     ): PcmIngestReceipt {
         val mic = snapshot.microphone ?: return PcmIngestReceipt(snapshot.generation, 0L, PcmIngestStatus.STALE_SESSION)
         val laneState = mic.lanes[lane] ?: return PcmIngestReceipt(snapshot.generation, 0L, PcmIngestStatus.STALE_SESSION)

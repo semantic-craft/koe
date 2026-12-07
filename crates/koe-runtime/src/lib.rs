@@ -67,6 +67,8 @@ pub struct MicrophonePcmChunk<'a> {
     pub samples: &'a [i16],
     /// Optional `(epoch, captured_start_ns)` capture clock timestamp.
     pub timing: Option<(u64, u64)>,
+    /// Last projected Unix epoch second cached by the host (`0` when unknown).
+    pub last_projected_now_sec: u64,
     /// Wall-clock timestamp in Unix epoch seconds.
     pub now: u64,
 }
@@ -88,10 +90,20 @@ pub enum PcmIngestStatus {
 pub struct PcmIngestReceipt {
     /// Resulting runtime view generation after processing the chunk.
     pub generation: u64,
+    /// Runtime view generation immediately prior to this chunk.
+    pub prev_generation: u64,
     /// Current expected sequence number for the addressed lane (`0` when stale).
     pub next_sequence: u64,
+    /// Session recording duration in milliseconds after processing the chunk (`0` when stale).
+    pub duration_ms: u64,
+    /// Effective wall-clock timestamp in epoch seconds resolved for this receipt.
+    pub now_epoch_sec: u64,
+    /// Normalized microphone input level scaled to `0..=1000`.
+    pub level_milli: u32,
     /// Acceptance classification for the chunk.
     pub status: PcmIngestStatus,
+    /// Whether workspace, session, error, notice, draft, or clock changes require a full snapshot.
+    pub needs_full_snapshot: bool,
 }
 
 /// Summary receipt returned by [`KoeRuntime::report_playback_progress`].
@@ -165,6 +177,16 @@ impl RuntimeError {
     pub(crate) const fn is_ingest(&self) -> bool {
         matches!(self, Self::Ingest(_))
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct SpeechSessionFingerprint {
+    id: String,
+    source: Option<u8>,
+    terminal: bool,
+    deferred_batch: bool,
+    draining: bool,
+    drafts: Vec<String>,
 }
 
 pub(crate) struct RuntimeStepEntry {
@@ -277,6 +299,7 @@ impl KoeRuntime {
         };
         runtime.recover_local_captures()?;
         runtime.reconcile_orphan_audio();
+        runtime.reclaim_cold_opus_wavs();
         runtime.refresh_audio_storage_summary();
         if let Err(error) = runtime.load_credentials() {
             runtime.set_error(error);
@@ -396,6 +419,21 @@ impl KoeRuntime {
         self.snapshot_json(now)
     }
 
+    fn captures_projection_fingerprint(&self) -> Vec<SpeechSessionFingerprint> {
+        self.captures
+            .sessions
+            .iter()
+            .map(|(id, s)| SpeechSessionFingerprint {
+                id: id.clone(),
+                source: s.capture_source().map(|source| source as u8),
+                terminal: s.is_terminal(),
+                deferred_batch: s.is_deferred_batch(),
+                draining: s.is_draining(),
+                drafts: s.drafts().map(str::to_owned).collect(),
+            })
+            .collect()
+    }
+
     /// Appends a microphone PCM16 chunk without JSON command serialization or full snapshot projection.
     pub fn ingest_microphone_pcm(&mut self, chunk: MicrophonePcmChunk<'_>) -> PcmIngestReceipt {
         let MicrophonePcmChunk {
@@ -405,6 +443,7 @@ impl KoeRuntime {
             sequence,
             samples,
             timing,
+            last_projected_now_sec,
             now,
         } = chunk;
         self.env.note_now_sec(now);
@@ -417,7 +456,28 @@ impl KoeRuntime {
             timing,
             now,
         };
-        let _ = self.enter_runtime_step(now);
+        let prev_generation = self.generation;
+        let prev_error = self.error.clone();
+        let prev_notice = self.notice.clone();
+        let prev_mic_meta = self
+            .active_capture
+            .microphone()
+            .map(|m| m.pcm_meta(lane));
+        let prev_drafts = self.captures_projection_fingerprint();
+        let entry = self.enter_runtime_step(now);
+        let eff_now = if now > 0 { now } else { self.last_now_sec };
+        let today = self.local_date(eff_now);
+        let prev_day = if last_projected_now_sec > 0 {
+            self.local_date(last_projected_now_sec)
+        } else {
+            None
+        };
+        let trash_countdown_dirty = self.workspace().records().values().any(|r| {
+            r.is_trashed()
+                && (last_projected_now_sec == 0
+                    || projection::trash_remaining_days(r, eff_now)
+                        != projection::trash_remaining_days(r, last_projected_now_sec))
+        });
         let capture_timing = timing.map(|(epoch, captured_start_ns)| command::CaptureTiming {
             epoch,
             captured_start_ns,
@@ -428,14 +488,13 @@ impl KoeRuntime {
             samples,
             capture_timing,
         );
-        match result {
-            Ok(()) => {
-                self.reconcile_capture_session();
-            }
+        let session_reconciled = match result {
+            Ok(()) => self.reconcile_capture_session(),
             Err(ref error) => {
                 self.set_ingest_error(error.clone());
+                false
             }
-        }
+        };
         self.generation = self.generation.saturating_add(1);
         self.flight_recorder.record(recorded_input, self.generation);
         let Some((next_sequence, has_lane_error)) = self
@@ -448,8 +507,13 @@ impl KoeRuntime {
             }
             return PcmIngestReceipt {
                 generation: self.generation,
+                prev_generation,
                 next_sequence: 0,
+                duration_ms: 0,
+                now_epoch_sec: eff_now,
+                level_milli: 0,
                 status: PcmIngestStatus::StaleSession,
+                needs_full_snapshot: true,
             };
         };
         let status = if result.is_ok()
@@ -461,10 +525,41 @@ impl KoeRuntime {
         } else {
             PcmIngestStatus::Rejected
         };
+        let (duration_ms, level_milli, mic_unchanged) = self
+            .active_capture
+            .microphone()
+            .map_or((0, 0, false), |m| {
+                (
+                    m.duration_ms(),
+                    m.level_milli(),
+                    prev_mic_meta.as_ref().is_some_and(|prev| *prev == m.pcm_meta(lane)),
+                )
+            });
+        let clean = status == PcmIngestStatus::Accepted
+            && last_projected_now_sec > 0
+            && eff_now > 0
+            && today.is_some()
+            && today == prev_day
+            && !entry.trash_reconciled
+            && !trash_countdown_dirty
+            && self.workspace().revision() == entry.revision
+            && self.captures.caption_revision == entry.caption_revision
+            && self.lifecycle_state() == entry.lifecycle
+            && !session_reconciled
+            && self.active_capture.state_fingerprint() == entry.capture_state
+            && mic_unchanged
+            && self.error == prev_error
+            && self.notice == prev_notice
+            && self.captures_projection_fingerprint() == prev_drafts;
         PcmIngestReceipt {
             generation: self.generation,
+            prev_generation,
             next_sequence,
+            duration_ms,
+            now_epoch_sec: eff_now,
+            level_milli,
             status,
+            needs_full_snapshot: !clean,
         }
     }
 
@@ -651,6 +746,7 @@ impl KoeRuntime {
             record: Some(id.into()),
             segment,
         });
+        let _ = self.ensure_opus_preview(id);
         Ok(())
     }
 
@@ -790,6 +886,12 @@ impl KoeRuntime {
             self.generation,
             initializes_clock,
         );
+    }
+
+    /// Ingests a raw DJI USB Bulk DUML packet without JSON dispatch or snapshot projection.
+    pub fn ingest_dji_usb_packet(&mut self, bytes: &[u8], now: u64) -> u64 {
+        let _ = self.ingest_dji_usb_bytes_inner(bytes, now);
+        self.generation
     }
     /// Advances protocol deadlines and consumes completed provider work.
     pub fn poll_timers(&mut self, elapsed_ms: u64, now: u64) {

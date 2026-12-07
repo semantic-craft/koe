@@ -291,6 +291,7 @@ fn model_trace_refines_to_pause_retry_and_stop_on_koe_runtime() -> Result<(), St
                 sequence,
                 samples,
                 timing: Some((epoch, clock)),
+                last_projected_now_sec: 0,
                 now: 100,
             })
             .status

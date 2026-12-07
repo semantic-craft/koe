@@ -22,6 +22,7 @@ pub struct CaptureAsset {
     target: PathBuf,
     sample_rate: u32,
     samples: u64,
+    samples_since_sync: u64,
     published: bool,
 }
 impl CaptureAsset {
@@ -45,6 +46,7 @@ impl CaptureAsset {
             target,
             sample_rate,
             samples: 0,
+            samples_since_sync: 0,
             published: false,
         })
     }
@@ -70,27 +72,58 @@ impl CaptureAsset {
             koe_engine::wav::OpusWave::wav_header_with_rate((next * 2) as u32, self.sample_rate);
         self.file.seek(SeekFrom::Start(0)).map_err(io_error)?;
         self.file.write_all(&header).map_err(io_error)?;
-        self.file.sync_data().map_err(io_error)?;
+        let pending_sync = self.samples_since_sync.saturating_add(samples.len() as u64);
+        let sync_threshold = u64::from(self.sample_rate).saturating_mul(2);
+        if pending_sync >= sync_threshold {
+            if let Err(err) = self.file.sync_data() {
+                let prev_header = koe_engine::wav::OpusWave::wav_header_with_rate(
+                    (self.samples * 2) as u32,
+                    self.sample_rate,
+                );
+                let _ = self.file.set_len(offset);
+                let _ = self.file.seek(SeekFrom::Start(0));
+                let _ = self.file.write_all(&prev_header);
+                return Err(io_error(err));
+            }
+            self.samples_since_sync = 0;
+        } else {
+            self.samples_since_sync = pending_sync;
+        }
         self.samples = next;
         Ok(AppendOutcome::Written)
+    }
+    /// Flushes any buffered writes since the last periodic barrier to durable storage.
+    pub fn flush_durable(&mut self) -> Result<(), String> {
+        if !self.published && self.samples_since_sync > 0 {
+            self.file.sync_data().map_err(io_error)?;
+            self.samples_since_sync = 0;
+        }
+        Ok(())
     }
     /// Recovers a validated, durably checkpointed stream after its producer has exited.
     pub fn recover(root: &Path, id: &str) -> Result<Option<u64>, String> {
         let target = audio_path(root, id)?;
         let staging = target.with_extension("capture");
-        let mut file = match File::open(&staging) {
+        let mut file = match OpenOptions::new().read(true).write(true).open(&staging) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(io_error(e)),
         };
-        let file_len = file.metadata().map_err(io_error)?.len();
-        let duration = koe_engine::wav::pcm_wave_duration(&mut file, file_len).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::InvalidData {
-                format!("未完成录音格式无效：{:?}", e.to_string())
-            } else {
-                io_error(e)
+        let mut file_len = file.metadata().map_err(io_error)?.len();
+        let duration = match koe_engine::wav::pcm_wave_duration(&mut file, file_len) {
+            Ok(duration) => duration,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                if let Some((repaired_len, repaired_ms)) =
+                    salvage_truncated_capture_prefix(&mut file, file_len).map_err(io_error)?
+                {
+                    file_len = repaired_len;
+                    repaired_ms
+                } else {
+                    return Err(format!("未完成录音格式无效：{:?}", e.to_string()));
+                }
             }
-        })?;
+            Err(e) => return Err(io_error(e)),
+        };
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_file() => {
                 let mut existing = File::open(&target).map_err(io_error)?;
@@ -148,6 +181,7 @@ impl CaptureAsset {
             self.file.write_all(&header).map_err(io_error)?;
             self.file.set_len(44 + u64::from(size)).map_err(io_error)?;
             self.file.sync_all().map_err(io_error)?;
+            self.samples_since_sync = 0;
             publish_staging_file(&self.staging, &self.target).map_err(io_error)?;
             self.published = true;
         }
@@ -238,6 +272,51 @@ fn copy_staging_atomically(staging: &Path, target: &Path) -> std::io::Result<()>
     result
 }
 
+fn salvage_truncated_capture_prefix(
+    file: &mut File,
+    file_len: u64,
+) -> std::io::Result<Option<(u64, u64)>> {
+    use std::io::Read;
+    if file_len < 46 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut hdr = [0u8; 44];
+    file.read_exact(&mut hdr)?;
+    let fmt_len = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let audio_fmt = u16::from_le_bytes([hdr[20], hdr[21]]);
+    let channels = u16::from_le_bytes([hdr[22], hdr[23]]);
+    let sample_rate = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+    let bits_per_sample = u16::from_le_bytes([hdr[34], hdr[35]]);
+    let declared_data = u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]);
+    if &hdr[0..4] != b"RIFF"
+        || &hdr[8..12] != b"WAVE"
+        || &hdr[12..16] != b"fmt "
+        || fmt_len != 16
+        || audio_fmt != 1
+        || channels != 1
+        || !(8_000..=96_000).contains(&sample_rate)
+        || bits_per_sample != 16
+        || &hdr[36..40] != b"data"
+    {
+        return Ok(None);
+    }
+    let actual_pcm = (file_len - 44) & !1;
+    if actual_pcm == 0 || u64::from(declared_data) <= actual_pcm || actual_pcm > u64::from(u32::MAX - 36) {
+        return Ok(None);
+    }
+    let repaired_len = 44 + actual_pcm;
+    let repaired_header =
+        koe_engine::wav::OpusWave::wav_header_with_rate(actual_pcm as u32, sample_rate);
+    file.set_len(repaired_len)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&repaired_header)?;
+    file.sync_all()?;
+    file.seek(SeekFrom::Start(0))?;
+    let duration_ms = koe_engine::wav::pcm_wave_duration(file, repaired_len)?;
+    Ok(Some((repaired_len, duration_ms)))
+}
+
 fn io_error(e: std::io::Error) -> String {
     format!("麦克风录音保存失败：{e}")
 }
@@ -314,6 +393,58 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         assert!(!target.exists());
         assert!(!stale_tmp.exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn periodic_sync_resets_every_two_seconds_and_flush_durable_recovers_unsynced_chunks() {
+        let root = std::env::temp_dir().join(format!(
+            "koe-periodic-sync-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let id = "mic-periodic-sync";
+        let mut asset = CaptureAsset::create(&root, id, 16_000).unwrap();
+        let chunk = vec![123i16; 4_000];
+        for i in 1..=7u64 {
+            assert_eq!(asset.append(&chunk).unwrap(), AppendOutcome::Written);
+            assert_eq!(asset.samples_since_sync, i * 4_000);
+        }
+        assert_eq!(asset.append(&chunk).unwrap(), AppendOutcome::Written);
+        assert_eq!(asset.samples_since_sync, 0);
+
+        assert_eq!(asset.append(&chunk).unwrap(), AppendOutcome::Written);
+        assert_eq!(asset.samples_since_sync, 4_000);
+        asset.flush_durable().unwrap();
+        assert_eq!(asset.samples_since_sync, 0);
+        asset.flush_durable().unwrap();
+        assert_eq!(asset.samples_since_sync, 0);
+
+        assert_eq!(asset.append(&chunk).unwrap(), AppendOutcome::Written);
+        assert_eq!(asset.samples_since_sync, 4_000);
+        drop(asset);
+
+        let recovered_ms = CaptureAsset::recover(&root, id)
+            .unwrap()
+            .expect("unsynced written chunks must still recover after process exit");
+        assert_eq!(recovered_ms, 2_500);
+        CaptureAsset::release_recovered(&root, id).unwrap();
+
+        let id_trunc = "mic-power-loss-header-ahead";
+        let mut trunc_asset = CaptureAsset::create(&root, id_trunc, 16_000).unwrap();
+        trunc_asset.append(&chunk).unwrap();
+        let staging_path = trunc_asset.staging.clone();
+        drop(trunc_asset);
+        let ahead_header = koe_engine::wav::OpusWave::wav_header_with_rate(32_000, 16_000);
+        let mut f = OpenOptions::new().write(true).open(&staging_path).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(&ahead_header).unwrap();
+        drop(f);
+        assert_eq!(CaptureAsset::recover(&root, id_trunc).unwrap(), Some(250));
+        CaptureAsset::release_recovered(&root, id_trunc).unwrap();
 
         fs::remove_dir_all(&root).unwrap();
     }

@@ -69,6 +69,7 @@ fn record_short_microphone_clip(runtime: &mut KoeRuntime, input_id: &str, now: u
         sequence: 0,
         samples: &samples,
         timing: Some((0, 1_000_000_000)),
+        last_projected_now_sec: 0,
         now,
     });
     assert_eq!(receipt.status, koe_runtime::PcmIngestStatus::Accepted);

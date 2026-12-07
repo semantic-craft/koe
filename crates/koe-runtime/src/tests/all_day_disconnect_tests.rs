@@ -670,6 +670,7 @@ fn all_day_microphone_cross_segment_pause_and_resume_preserves_valid_timelines()
                 sequence: *sequence,
                 samples: &chunk_samples,
                 timing: Some((epoch, captured_start_ns)),
+                last_projected_now_sec: 0,
                 now: NOW,
             });
             assert_eq!(receipt.status, crate::PcmIngestStatus::Accepted);

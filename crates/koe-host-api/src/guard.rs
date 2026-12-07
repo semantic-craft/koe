@@ -5,7 +5,7 @@ use crate::{
     koe_host_session_create, koe_host_session_destroy, koe_host_session_dispatch_json,
     koe_host_session_drain_ble_tx, koe_host_session_drain_local_asr,
     koe_host_session_export_diagnostics_json, koe_host_session_ingest_ble,
-    koe_host_session_ingest_pcm, koe_host_session_poll_timers,
+    koe_host_session_ingest_dji_usb, koe_host_session_ingest_pcm, koe_host_session_poll_timers,
     koe_host_session_report_playback_progress, koe_host_session_snapshot_json,
 };
 use koe_runtime::KoeRuntime;
@@ -69,6 +69,28 @@ pub(crate) fn with_session<R>(
         Arc::clone(table.entries.get(&handle)?)
     };
     crate::with_runtime(&entry, op)
+}
+
+#[allow(unsafe_code)]
+pub(crate) unsafe fn ingest_bounded_bytes(
+    handle: u64,
+    bytes: *const u8,
+    length: usize,
+    max_len: usize,
+    op: impl FnOnce(&mut KoeRuntime, &[u8]) -> u64,
+) -> u64 {
+    guarded(|| {
+        if length > max_len || (length > 0 && bytes.is_null()) {
+            return 0;
+        }
+        let slice = if length == 0 {
+            &[]
+        } else {
+            // SAFETY: `bytes` was checked non-null above and caller guarantees `length` initialized bytes.
+            unsafe { std::slice::from_raw_parts(bytes, length) }
+        };
+        with_session(handle, |rt| op(rt, slice)).unwrap_or(0)
+    })
 }
 
 pub(crate) fn register_session(workspace: &Path, runtime: KoeRuntime) -> u64 {
@@ -160,6 +182,8 @@ pub struct PcmIngestInput<'a> {
     pub timing: Option<(u64, u64)>,
     /// PCM16 sample slice.
     pub samples: &'a [i16],
+    /// Last projected Unix epoch second cached by the host (`0` when unknown).
+    pub last_projected_now_sec: u64,
     /// Wall-clock timestamp in Unix epoch seconds.
     pub now: u64,
 }
@@ -223,6 +247,19 @@ impl HostSessionGuard {
         unsafe { koe_host_session_ingest_ble(self.0, ptr, bytes.len(), now) }
     }
 
+    /// Feeds a raw DJI USB Bulk DUML packet into the session and returns the resulting generation.
+    #[must_use]
+    pub fn ingest_dji_usb(&self, bytes: &[u8], now: u64) -> u64 {
+        let ptr = if bytes.is_empty() {
+            std::ptr::null()
+        } else {
+            bytes.as_ptr()
+        };
+        // SAFETY: `ptr` addresses `bytes.len()` initialized bytes (or is null when length is zero).
+        #[allow(unsafe_code)]
+        unsafe { koe_host_session_ingest_dji_usb(self.0, ptr, bytes.len(), now) }
+    }
+
     /// Feeds one PCM16 microphone/system audio chunk through the fast-path C ABI.
     #[must_use]
     pub fn ingest_pcm(&self, chunk: PcmIngestInput<'_>) -> KoePcmReceipt {
@@ -253,6 +290,7 @@ impl HostSessionGuard {
                 chunk.timing.is_some(),
                 ptr,
                 chunk.samples.len(),
+                chunk.last_projected_now_sec,
                 chunk.now,
             )
         }

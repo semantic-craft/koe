@@ -198,3 +198,56 @@ fn structured_errors_cover_invalid_rates_empty_and_corrupted_packets() {
     );
     assert_eq!(out.len(), 640);
 }
+
+#[test]
+fn streaming_ogg_opus_decoders_are_bit_exact_with_raw_frame_decoders() {
+    use std::io::Cursor;
+
+    let frame_count = 65usize;
+    let mut raw = vec![0u8; frame_count * 160];
+    for frame_idx in 0..frame_count {
+        let start = frame_idx * 160;
+        raw[start..start + REAL_OPUS_20MS_440HZ_PACKET.len()]
+            .copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+    }
+    let ogg = OggOpus::mux_raw_frames(&raw);
+    let factory = Some(create_libopus_decoder as koe_engine::wav::OpusDecoderFactory);
+
+    for sr in [ASR_SAMPLE_RATE, WAV_SAMPLE_RATE] {
+        let raw_pcm = OpusWave::decode_raw_frames_to_pcm16(&raw, sr, factory)
+            .expect("raw frames decode");
+        let ogg_pcm = OpusWave::decode_ogg_opus_to_pcm16(&mut Cursor::new(&ogg), sr, factory)
+            .expect("ogg stream decodes");
+        assert_eq!(ogg_pcm, raw_pcm, "PCM16 mismatch at {sr} Hz");
+    }
+
+    let marks = [40u64, 1_000, 1_240];
+    let raw_wav = OpusWave::decode_raw_frames_to_wav(&raw, WAV_SAMPLE_RATE, &marks, factory)
+        .expect("raw wav decodes");
+    let mut ogg_wav = Cursor::new(Vec::new());
+    assert!(OpusWave::decode_ogg_opus_to_wav_writer(
+        &mut Cursor::new(&ogg),
+        WAV_SAMPLE_RATE,
+        &marks,
+        factory,
+        &mut ogg_wav,
+    )
+    .expect("ogg wav writer decodes"));
+    assert_eq!(ogg_wav.into_inner(), raw_wav);
+
+    assert!(OpusWave::verify_ogg_opus_decodable(
+        &mut Cursor::new(&ogg),
+        WAV_SAMPLE_RATE,
+        factory,
+    )
+    .expect("valid real Opus verifies"));
+
+    let mut corrupt_tail = ogg.clone();
+    *corrupt_tail.last_mut().unwrap() ^= 0x01;
+    assert!(!OpusWave::verify_ogg_opus_decodable(
+        &mut Cursor::new(&corrupt_tail),
+        WAV_SAMPLE_RATE,
+        factory,
+    )
+    .expect("corrupt trailing CRC fails verification"));
+}

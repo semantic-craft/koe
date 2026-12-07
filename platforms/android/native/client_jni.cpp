@@ -20,6 +20,7 @@ namespace {
 constexpr size_t kMaxIdentifierBytes = 64 * 1024;
 constexpr size_t kMaxCommandJsonBytes = 2 * 1024 * 1024;
 constexpr size_t kMaxBleChunkBytes = 1024 * 1024;
+constexpr size_t kMaxDjiUsbPacketBytes = 1024;
 constexpr jint kMaxPcmSamples = 8192;
 constexpr uint32_t kPcmStatusRejected = 2;
 
@@ -149,16 +150,21 @@ jbyteArray owned_bytes_to_byte_array(JNIEnv *env, KoeOwnedBytes bytes) {
 }
 
 jlongArray make_pcm_receipt_array(JNIEnv *env, const KoePcmReceipt &receipt) {
-  jlongArray out = env->NewLongArray(3);
+  jlongArray out = env->NewLongArray(8);
   if (out == nullptr || env->ExceptionCheck()) {
     return nullptr;
   }
-  const jlong values[3] = {
+  const jlong values[8] = {
       static_cast<jlong>(receipt.generation),
+      static_cast<jlong>(receipt.prev_generation),
       static_cast<jlong>(receipt.next_sequence),
+      static_cast<jlong>(receipt.duration_ms),
+      static_cast<jlong>(receipt.now_epoch_sec),
+      static_cast<jlong>(receipt.level_milli),
       static_cast<jlong>(receipt.status),
+      receipt.needs_full_snapshot ? 1 : 0,
   };
-  env->SetLongArrayRegion(out, 0, 3, values);
+  env->SetLongArrayRegion(out, 0, 8, values);
   if (env->ExceptionCheck()) {
     return nullptr;
   }
@@ -185,6 +191,44 @@ jlongArray make_playback_receipt_array(JNIEnv *env,
     return nullptr;
   }
   return out;
+}
+
+jlong ingest_bounded_bytes_jni(
+    JNIEnv *env, jlong handle, jbyteArray bytes, jlong nowEpochSec,
+    size_t max_bytes,
+    uint64_t (*ingest_fn)(uint64_t, const uint8_t *, size_t, uint64_t),
+    const char *error_message) {
+  if (env == nullptr || bytes == nullptr || handle <= 0 || nowEpochSec < 0) {
+    return 0;
+  }
+  try {
+    const jsize raw_len = env->GetArrayLength(bytes);
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return 0;
+    }
+    if (raw_len < 0 || static_cast<size_t>(raw_len) > max_bytes) {
+      return 0;
+    }
+    if (raw_len == 0) {
+      return static_cast<jlong>(ingest_fn(
+          static_cast<uint64_t>(handle), nullptr, 0,
+          static_cast<uint64_t>(nowEpochSec)));
+    }
+    std::vector<uint8_t> buffer(static_cast<size_t>(raw_len));
+    env->GetByteArrayRegion(bytes, 0, raw_len,
+                            reinterpret_cast<jbyte *>(buffer.data()));
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+      return 0;
+    }
+    return static_cast<jlong>(ingest_fn(
+        static_cast<uint64_t>(handle), buffer.data(), buffer.size(),
+        static_cast<uint64_t>(nowEpochSec)));
+  } catch (...) {
+    log_bridge_error(error_message);
+    return 0;
+  }
 }
 
 }  // namespace
@@ -348,37 +392,17 @@ Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionDispatchJson(
 JNIEXPORT jlong JNICALL
 Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionIngestBle(
     JNIEnv *env, jclass, jlong handle, jbyteArray bytes, jlong nowEpochSec) {
-  if (env == nullptr || bytes == nullptr || handle <= 0 || nowEpochSec < 0) {
-    return 0;
-  }
-  try {
-    const jsize raw_len = env->GetArrayLength(bytes);
-    if (env->ExceptionCheck()) {
-      env->ExceptionClear();
-      return 0;
-    }
-    if (raw_len < 0 || static_cast<size_t>(raw_len) > kMaxBleChunkBytes) {
-      return 0;
-    }
-    if (raw_len == 0) {
-      return static_cast<jlong>(koe_host_session_ingest_ble(
-          static_cast<uint64_t>(handle), nullptr, 0,
-          static_cast<uint64_t>(nowEpochSec)));
-    }
-    std::vector<uint8_t> buffer(static_cast<size_t>(raw_len));
-    env->GetByteArrayRegion(bytes, 0, raw_len,
-                            reinterpret_cast<jbyte *>(buffer.data()));
-    if (env->ExceptionCheck()) {
-      env->ExceptionClear();
-      return 0;
-    }
-    return static_cast<jlong>(koe_host_session_ingest_ble(
-        static_cast<uint64_t>(handle), buffer.data(), buffer.size(),
-        static_cast<uint64_t>(nowEpochSec)));
-  } catch (...) {
-    log_bridge_error("nativeSessionIngestBle failed");
-    return 0;
-  }
+  return ingest_bounded_bytes_jni(
+      env, handle, bytes, nowEpochSec, kMaxBleChunkBytes,
+      &koe_host_session_ingest_ble, "nativeSessionIngestBle failed");
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionIngestDjiUsb(
+    JNIEnv *env, jclass, jlong handle, jbyteArray bytes, jlong nowEpochSec) {
+  return ingest_bounded_bytes_jni(
+      env, handle, bytes, nowEpochSec, kMaxDjiUsbPacketBytes,
+      &koe_host_session_ingest_dji_usb, "nativeSessionIngestDjiUsb failed");
 }
 
 JNIEXPORT jlongArray JNICALL
@@ -386,10 +410,11 @@ Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionIngestPcm(
     JNIEnv *env, jclass, jlong handle, jbyteArray recordId,
     jbyteArray sessionId, jbyteArray lane, jlong sequence, jlong epoch,
     jlong capturedStartNs, jboolean hasTiming, jshortArray samples,
-    jint sampleCount, jlong nowEpochSec) {
-  const KoePcmReceipt rejected{0, 0, kPcmStatusRejected, 0};
+    jint sampleCount, jlong lastProjectedNowSec, jlong nowEpochSec) {
+  const KoePcmReceipt rejected{0, 0, 0, 0, 0, 0, kPcmStatusRejected, true, {0}};
   if (handle <= 0 || sequence < 0 || epoch < 0 || capturedStartNs < 0 ||
-      nowEpochSec < 0 || sampleCount < 0 || sampleCount > kMaxPcmSamples) {
+      lastProjectedNowSec < 0 || nowEpochSec < 0 || sampleCount < 0 ||
+      sampleCount > kMaxPcmSamples) {
     return make_pcm_receipt_array(env, rejected);
   }
   try {
@@ -432,6 +457,7 @@ Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionIngestPcm(
         lane_name.c_str(), static_cast<uint64_t>(sequence),
         static_cast<uint64_t>(epoch), static_cast<uint64_t>(capturedStartNs),
         hasTiming == JNI_TRUE, pcm_ptr, static_cast<size_t>(sampleCount),
+        static_cast<uint64_t>(lastProjectedNowSec),
         static_cast<uint64_t>(nowEpochSec));
     return make_pcm_receipt_array(env, receipt);
   } catch (...) {

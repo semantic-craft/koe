@@ -198,7 +198,12 @@ impl KoeRuntime {
                 page: section,
                 ..self.selection.location.clone()
             }),
-            HostIntent::Back => self.selection.pop_back(),
+            HostIntent::Back => {
+                self.selection.pop_back();
+                if let Some(id) = self.selection.location.record.clone() {
+                    let _ = self.ensure_opus_preview(&id);
+                }
+            }
             HostIntent::SelectRecord { record_id } => self.open_record(&record_id, None)?,
             HostIntent::OpenSource {
                 record_id,

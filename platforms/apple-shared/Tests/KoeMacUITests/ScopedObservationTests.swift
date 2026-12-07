@@ -209,7 +209,7 @@ struct ScopedObservationTests {
         #expect(store.records.contains { $0.title == "Bridge Note" })
     }
 
-    @Test("PCM ingest + batched refresh updates activeCapture and liveMinutesCoverage without invalidating unrelated or stripped workspace slices")
+    @Test("PCM ingest fast path updates activeCapture and liveMinutesCoverage with zero snapshot refreshes and preserves parity")
     @MainActor
     func pcmIngestAndCoverageIsolation() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -235,6 +235,7 @@ struct ScopedObservationTests {
         )
         #expect(bootstrap.status == .accepted)
         #expect(bootstrap.nextSequence == 1)
+        #expect(bootstrap.needsFullSnapshot)
         store.refreshSnapshotIfNeeded(minGeneration: bootstrap.generation, nowEpochSec: nowSec)
         #expect(store.activeCapture != nil)
         #expect(store.liveMinutesWorkspace.isActive)
@@ -251,10 +252,13 @@ struct ScopedObservationTests {
         let captureStudioFires = armObservation { _ = store.captureStudio }
         let actionsFires = armObservation { _ = store.activeCaptureActions }
 
-        let preBatchCaptureProbe = armObservation { _ = store.activeCapture }
-        let snapshotGenBeforeBatch = store.snapshot.generation
+        let snapshotTracesBefore = store.recentTraceEntries.filter { $0.kind == "snapshot" }.count
+        var activeCaptureFireCount = 0
+        var coverageFireCount = 0
         var latestReceipt = bootstrap
         for seq: UInt64 in 1...3 {
+            let captureProbe = armObservation { _ = store.activeCapture }
+            let coverageProbe = armObservation { _ = store.liveMinutesCoverage }
             latestReceipt = store.ingestMicrophonePCM(
                 recordId: mic.recordId,
                 sessionId: mic.sessionId,
@@ -265,11 +269,29 @@ struct ScopedObservationTests {
                 samples: [Int16](repeating: Int16(600 + seq * 300), count: 4_000),
                 nowEpochSec: nowSec
             )
+            store.refreshSnapshotIfNeeded(minGeneration: latestReceipt.generation, nowEpochSec: nowSec)
+            activeCaptureFireCount += captureProbe.count
+            coverageFireCount += coverageProbe.count
             #expect(latestReceipt.status == .accepted)
+            #expect(!latestReceipt.needsFullSnapshot)
             #expect(latestReceipt.nextSequence == seq + 1)
+            #expect(store.snapshot.generation == latestReceipt.generation)
+            #expect(store.activeCapture?.durationMs == (seq + 1) * 250)
+            #expect(store.activeCapture?.level == latestReceipt.level)
+            #expect(store.liveMinutesCoverage?.audioDurationMs == (seq + 1) * 250)
         }
-        #expect(store.snapshot.generation == snapshotGenBeforeBatch)
-        #expect(preBatchCaptureProbe.count == 0)
+        #expect(activeCaptureFireCount == 3)
+        #expect(coverageFireCount == 3)
+        #expect(store.recentTraceEntries.filter { $0.kind == "snapshot" }.count == snapshotTracesBefore)
+
+        let fastPathSnapshot = store.snapshot
+        let rawPtr = try #require(koe_host_session_snapshot_json(store.handle, nowSec))
+        defer { koe_host_string_free(rawPtr) }
+        let authoritative = try JSONDecoder().decode(
+            HostSnapshot.self,
+            from: Data(String(cString: rawPtr).utf8)
+        )
+        #expect(fastPathSnapshot == authoritative)
 
         let staleReceipt = store.ingestMicrophonePCM(
             recordId: mic.recordId,
@@ -282,12 +304,12 @@ struct ScopedObservationTests {
             nowEpochSec: nowSec
         )
         #expect(staleReceipt.status == .staleSession)
+        #expect(staleReceipt.needsFullSnapshot)
+        #expect(store.snapshot.generation == latestReceipt.generation)
 
-        let coverageProbe = armObservation { _ = store.liveMinutesCoverage }
         store.refreshSnapshotIfNeeded(minGeneration: staleReceipt.generation, nowEpochSec: nowSec)
-
-        #expect(preBatchCaptureProbe.count == 1)
-        #expect(coverageProbe.count == 1)
+        #expect(store.snapshot.generation == staleReceipt.generation)
+        #expect(store.recentTraceEntries.filter { $0.kind == "snapshot" }.count == snapshotTracesBefore + 1)
         #expect(store.activeCapture?.durationMs == 1_000)
         #expect(store.liveMinutesCoverage?.audioDurationMs == 1_000)
         #expect(store.liveMinutesWorkspace.coverage == nil)

@@ -751,6 +751,7 @@ fn ingest_microphone_pcm_preserves_active_error_and_notice() {
         sequence: 0,
         samples: &samples,
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW,
     });
     assert_eq!(r0.status, PcmIngestStatus::Accepted);
@@ -773,6 +774,7 @@ fn ingest_microphone_pcm_preserves_active_error_and_notice() {
         sequence: 1,
         samples: &samples,
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW + 1,
     });
     assert_eq!(r1.status, PcmIngestStatus::Accepted);
@@ -913,6 +915,7 @@ fn ingest_microphone_pcm_clears_ingest_owned_error_on_recovery_while_preserving_
         sequence: 9,
         samples: &samples,
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW,
     });
     assert_eq!(bad.status, PcmIngestStatus::Rejected);
@@ -925,6 +928,7 @@ fn ingest_microphone_pcm_clears_ingest_owned_error_on_recovery_while_preserving_
         sequence: 0,
         samples: &samples,
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW + 1,
     });
     assert_eq!(recovered.status, PcmIngestStatus::Accepted);
@@ -946,6 +950,7 @@ fn ingest_microphone_pcm_clears_ingest_owned_error_on_recovery_while_preserving_
         sequence: 1,
         samples: &samples,
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW + 2,
     });
     assert_eq!(next.status, PcmIngestStatus::Accepted);
@@ -985,6 +990,7 @@ fn ending_all_day_microphone_run_stays_on_all_day_page() {
         sequence: 0,
         samples: &samples,
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW,
     });
     assert_eq!(receipt.status, PcmIngestStatus::Accepted);
@@ -1000,4 +1006,157 @@ fn ending_all_day_microphone_run_stays_on_all_day_page() {
         ended["section"], "all_day",
         "ending an all-day microphone run must stay on all_day instead of navigating to detail"
     );
+}
+
+#[test]
+fn ingest_microphone_pcm_fast_path_receipt_tracks_clean_and_dirty_transitions() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open_with_env(
+        &dir.0,
+        Box::new(credentials::IsolatedCredentials::deterministic(7)),
+        RuntimeEnv::deterministic(NOW, 7, Some(0)),
+    )
+    .unwrap();
+    dispatch(
+        &mut runtime,
+        json!({"type":"local_asr_readiness","state":"ready","message":"ready"}),
+    );
+    let note = dispatch(
+        &mut runtime,
+        json!({"type":"create_note","title":"Trash Note","text":"ephemeral","stayOnPage":true}),
+    );
+    let note_id = note["records"][0]["id"].as_str().unwrap().to_owned();
+    let trashed = dispatch(&mut runtime, json!({"type":"trash_record","recordId":note_id}));
+    assert_eq!(trashed["trashRecords"][0]["remainingDays"], 30);
+
+    let started = dispatch(
+        &mut runtime,
+        json!({"type":"start_microphone","inputId":"","clockNs":1_000_000_000u64}),
+    );
+    let record_id = started["microphone"]["recordId"].as_str().unwrap().to_owned();
+    let session_id = started["microphone"]["sessionId"].as_str().unwrap().to_owned();
+    let ready = dispatch(
+        &mut runtime,
+        json!({"type":"microphone_started","recordId":record_id,"sessionId":session_id,"lane":"microphone","sampleRate":16_000}),
+    );
+    let gen0 = ready["generation"].as_u64().unwrap();
+
+    let chunk = vec![4096i16; 4_000];
+    let r0 = runtime.ingest_microphone_pcm(MicrophonePcmChunk {
+        record_id: &record_id,
+        session_id: &session_id,
+        lane: "microphone",
+        sequence: 0,
+        samples: &chunk,
+        timing: Some((0, 1_000_000_000)),
+        last_projected_now_sec: NOW,
+        now: NOW,
+    });
+    assert_eq!(r0.status, PcmIngestStatus::Accepted);
+    assert_eq!(r0.prev_generation, gen0);
+    assert_eq!(r0.generation, gen0 + 1);
+    assert_eq!(r0.next_sequence, 1);
+    assert_eq!(r0.duration_ms, 250);
+    assert_eq!(r0.now_epoch_sec, NOW);
+    assert_eq!(r0.level_milli, 500);
+    assert!(r0.needs_full_snapshot, "chunk 0 inserts workspace record");
+
+    let r1 = runtime.ingest_microphone_pcm(MicrophonePcmChunk {
+        record_id: &record_id,
+        session_id: &session_id,
+        lane: "microphone",
+        sequence: 1,
+        samples: &chunk,
+        timing: Some((0, 1_250_000_000)),
+        last_projected_now_sec: NOW,
+        now: NOW + 1,
+    });
+    assert_eq!(r1.status, PcmIngestStatus::Accepted);
+    assert_eq!(r1.prev_generation, r0.generation);
+    assert_eq!(r1.generation, r0.generation + 1);
+    assert_eq!(r1.next_sequence, 2);
+    assert_eq!(r1.duration_ms, 500);
+    assert_eq!(r1.now_epoch_sec, NOW + 1);
+    assert_eq!(r1.level_milli, 500);
+    assert!(!r1.needs_full_snapshot, "steady-state chunk must skip full snapshot");
+
+    let snap = runtime.snapshot(NOW + 1);
+    assert_eq!(snap["microphone"]["durationMs"], 500);
+    assert_eq!(snap["activeCapture"]["durationMs"], 500);
+    assert_eq!(snap["microphone"]["level"], 0.5);
+    assert_eq!(snap["activeCapture"]["level"], 0.5);
+
+    let uninitialized = runtime.ingest_microphone_pcm(MicrophonePcmChunk {
+        record_id: &record_id,
+        session_id: &session_id,
+        lane: "microphone",
+        sequence: 2,
+        samples: &chunk,
+        timing: Some((0, 1_500_000_000)),
+        last_projected_now_sec: 0,
+        now: NOW + 2,
+    });
+    assert_eq!(uninitialized.status, PcmIngestStatus::Accepted);
+    assert!(uninitialized.needs_full_snapshot, "missing watermark must force full snapshot");
+
+    let rejected = runtime.ingest_microphone_pcm(MicrophonePcmChunk {
+        record_id: &record_id,
+        session_id: &session_id,
+        lane: "microphone",
+        sequence: 9,
+        samples: &chunk,
+        timing: Some((0, 1_750_000_000)),
+        last_projected_now_sec: NOW + 2,
+        now: NOW + 2,
+    });
+    assert_eq!(rejected.status, PcmIngestStatus::Rejected);
+    assert!(rejected.needs_full_snapshot, "rejected chunk must force full snapshot");
+
+    let cleared_err = runtime.ingest_microphone_pcm(MicrophonePcmChunk {
+        record_id: &record_id,
+        session_id: &session_id,
+        lane: "microphone",
+        sequence: 3,
+        samples: &chunk,
+        timing: Some((0, 1_750_000_000)),
+        last_projected_now_sec: NOW + 2,
+        now: NOW + 3,
+    });
+    assert_eq!(cleared_err.status, PcmIngestStatus::Accepted);
+    assert!(cleared_err.needs_full_snapshot, "clearing ingest error must force full snapshot");
+
+    let steady_again = runtime.ingest_microphone_pcm(MicrophonePcmChunk {
+        record_id: &record_id,
+        session_id: &session_id,
+        lane: "microphone",
+        sequence: 4,
+        samples: &chunk,
+        timing: Some((0, 2_000_000_000)),
+        last_projected_now_sec: NOW + 3,
+        now: NOW + 4,
+    });
+    assert_eq!(steady_again.status, PcmIngestStatus::Accepted);
+    assert!(!steady_again.needs_full_snapshot);
+
+    let next_day = runtime.ingest_microphone_pcm(MicrophonePcmChunk {
+        record_id: &record_id,
+        session_id: &session_id,
+        lane: "microphone",
+        sequence: 5,
+        samples: &chunk,
+        timing: Some((0, 2_250_000_000)),
+        last_projected_now_sec: NOW + 4,
+        now: NOW + 86_400,
+    });
+    assert_eq!(next_day.status, PcmIngestStatus::Accepted);
+    assert!(next_day.needs_full_snapshot, "day rollover must force full snapshot");
+
+    let pause_req = dispatch(&mut runtime, json!({"type":"pause_microphone"}));
+    assert!(pause_req["error"].is_null(), "{pause_req}");
+    let paused = dispatch(
+        &mut runtime,
+        json!({"type":"microphone_paused","recordId":record_id,"sessionId":session_id,"lane":"microphone","sequence":6,"epoch":0}),
+    );
+    assert!(paused["error"].is_null(), "{paused}");
+    assert_eq!(paused["microphone"]["phase"], "paused");
 }

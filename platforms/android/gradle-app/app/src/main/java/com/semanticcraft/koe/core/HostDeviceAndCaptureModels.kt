@@ -30,7 +30,27 @@ data class MicrophoneSnapshot(
     val clockNs: Long? = null,
     val stereoSplit: Boolean = false,
     val lanes: Map<String, CaptureLaneSnapshot> = emptyMap(),
-)
+) {
+    fun updatingProgress(
+        lane: String,
+        nextSequence: Long,
+        durationMs: Long,
+        level: Double,
+    ): MicrophoneSnapshot {
+        val existingLane = lanes[lane]
+        val updatedLanes = if (existingLane != null) {
+            lanes + (lane to existingLane.copy(nextSequence = nextSequence))
+        } else {
+            lanes
+        }
+        return copy(
+            nextSequence = if (lane == this.lane) nextSequence else this.nextSequence,
+            durationMs = durationMs,
+            level = level,
+            lanes = updatedLanes,
+        )
+    }
+}
 
 @Serializable
 data class AudioInputSnapshot(
@@ -78,7 +98,10 @@ data class ActiveCaptureSnapshot(
     val actions: List<CaptureAction> = emptyList(),
     val error: String? = null,
     val level: Double? = null,
-)
+) {
+    fun updatingProgress(durationMs: Long, level: Double): ActiveCaptureSnapshot =
+        copy(durationMs = durationMs, level = level)
+}
 
 @Serializable
 data class DeviceFileSnapshot(

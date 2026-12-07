@@ -469,6 +469,7 @@ fn mutual_exclusion_source_lock_and_microphone_rms_level_reset() {
         sequence: 0,
         samples: &vec![4096i16; 320],
         timing: Some((0, 1_000_000_000u64)),
+        last_projected_now_sec: 0,
         now: NOW + 3,
     });
     let after_speech = runtime.snapshot(NOW + 3);
@@ -508,6 +509,7 @@ fn mutual_exclusion_source_lock_and_microphone_rms_level_reset() {
         sequence: 1,
         samples: &vec![8192i16; 320],
         timing: Some((1, 2_000_000_000u64)),
+        last_projected_now_sec: 0,
         now: NOW + 5,
     });
     let resumed_chunk = runtime.snapshot(NOW + 5);

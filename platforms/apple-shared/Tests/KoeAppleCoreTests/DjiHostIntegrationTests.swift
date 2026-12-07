@@ -104,6 +104,66 @@ struct DjiHostIntegrationTests {
         store.djiUsbDisconnected()
         #expect(!store.djiSlice.connected)
     }
+
+    @Test @MainActor func binaryUsbIngestElidesUnchangedSnapshotsAndAppliesStateChanges() throws {
+        let root = URL(fileURLWithPath: "/tmp/koe-dji-bin-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = HostSessionStore(workspacePath: root.appendingPathComponent("workspace").path)
+        defer { store.shutdown() }
+        var sent: [DjiOutboundPacket] = []
+        store.bridgeActions = HostBridgeActions(flushDjiOutbound: { sent = $0 })
+        let now: UInt64 = 1_800_000_000
+
+        store.send(.djiUsbConnected(productId: 0x4015), nowEpochSec: now)
+        #expect(store.djiSlice.connected)
+
+        let rxBytes = hexData("5536043d5a02b4ec005b0303260003000000002080310c0000000000000000000000000000000000030000000000000012000000d290")
+        let txOnlineBytes = hexData("555604675a020100005b0303260003000000002080310c0000000000000000000000000000000000030000000000000012000000020100000000000400000000000000000000000000000000000000000000000040aa")
+
+        let genBeforeRx = store.snapshot.generation
+        let snapshotsBeforeRx = store.recentTraceEntries.filter { $0.kind == "snapshot" }.count
+        store.ingestDjiUsbPacket(rxBytes, nowEpochSec: now)
+        #expect(store.snapshot.generation == genBeforeRx + 1)
+        #expect(store.recentTraceEntries.filter { $0.kind == "snapshot" }.count == snapshotsBeforeRx + 1)
+        #expect(!store.djiSlice.audioReady)
+        let outbound = try #require(sent.last)
+        #expect(store.djiSlice.pendingOutbound.contains(outbound))
+        store.send(.djiOutboundAck(upToSeq: outbound.seq), nowEpochSec: now)
+        #expect(store.djiSlice.pendingOutbound.isEmpty)
+
+        let steadyGen = store.snapshot.generation
+        let snapshotsBeforeSteady = store.recentTraceEntries.filter { $0.kind == "snapshot" }.count
+        for _ in 0..<5 {
+            store.ingestDjiUsbPacket(rxBytes, nowEpochSec: now)
+        }
+        store.ingestDjiUsbPacket(Data(), nowEpochSec: now)
+        store.ingestDjiUsbPacket(Data(repeating: 0, count: 1025), nowEpochSec: now)
+        #expect(store.snapshot.generation == steadyGen)
+        #expect(store.recentTraceEntries.filter { $0.kind == "snapshot" }.count == snapshotsBeforeSteady)
+
+        store.ingestDjiUsbPacket(txOnlineBytes, nowEpochSec: now)
+        #expect(store.snapshot.generation == steadyGen + 1)
+        #expect(store.recentTraceEntries.filter { $0.kind == "snapshot" }.count == snapshotsBeforeSteady + 1)
+        #expect(store.djiSlice.audioReady)
+        #expect(store.djiSlice.transmitters.contains { $0.connected })
+
+        let postTxGen = store.snapshot.generation
+        let snapshotsAfterTx = store.recentTraceEntries.filter { $0.kind == "snapshot" }.count
+        store.ingestDjiUsbPacket(txOnlineBytes, nowEpochSec: now)
+        #expect(store.snapshot.generation == postTxGen)
+        #expect(store.recentTraceEntries.filter { $0.kind == "snapshot" }.count == snapshotsAfterTx)
+    }
+
+    private func hexData(_ hex: String) -> Data {
+        let chars = Array(hex.utf8)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(chars.count / 2)
+        for index in stride(from: 0, to: chars.count, by: 2) {
+            let pair = String(bytes: chars[index...index + 1], encoding: .utf8)!
+            bytes.append(UInt8(pair, radix: 16)!)
+        }
+        return Data(bytes)
+    }
     @Test @MainActor func discoversAndImportsRecordingsPastFirstVolumeBatch() async throws {
         let root = URL(fileURLWithPath: "/tmp/koe-dji-pages-\(UUID().uuidString.prefix(8))")
         let volume = root.appendingPathComponent("case")

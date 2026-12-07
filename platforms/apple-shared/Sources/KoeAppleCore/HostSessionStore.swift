@@ -248,42 +248,43 @@ public final class HostSessionStore {
     }
 
     public func ingestMicrophonePCM(
-        recordId: String,
-        sessionId: String,
-        lane: String,
-        sequence: UInt64,
-        epoch: UInt64,
-        capturedStartNs: UInt64?,
-        samples: [Int16],
-        nowEpochSec: UInt64 = 0
+        recordId: String, sessionId: String, lane: String, sequence: UInt64,
+        epoch: UInt64, capturedStartNs: UInt64?, samples: [Int16], nowEpochSec: UInt64 = 0
     ) -> PcmIngestReceipt {
-        guard handle != 0 else {
-            return PcmIngestReceipt(generation: 0, nextSequence: 0, status: .rejected)
-        }
+        guard handle != 0 else { return PcmIngestReceipt(generation: 0, nextSequence: 0, status: .rejected) }
         if nativeError != nil { nativeError = nil }
         let raw = recordId.withCString { recordPtr in
             sessionId.withCString { sessionPtr in
                 lane.withCString { lanePtr in
-                    samples.withUnsafeBufferPointer { buffer in
+                    samples.withUnsafeBufferPointer { buf in
                         koe_host_session_ingest_pcm(
-                            handle,
-                            recordPtr,
-                            sessionPtr,
-                            lanePtr,
-                            sequence,
-                            epoch,
-                            capturedStartNs ?? 0,
-                            capturedStartNs != nil,
-                            buffer.baseAddress,
-                            buffer.count,
-                            nowEpochSec
+                            handle, recordPtr, sessionPtr, lanePtr, sequence, epoch,
+                            capturedStartNs ?? 0, capturedStartNs != nil, buf.baseAddress, buf.count,
+                            lastProjectedNowSec, nowEpochSec
                         )
                     }
                 }
             }
         }
         let status = PcmIngestStatus(rawValue: raw.status) ?? .rejected
-        return PcmIngestReceipt(generation: raw.generation, nextSequence: raw.next_sequence, status: status)
+        let level = Double(raw.level_milli) / 1000.0
+        if status == .accepted, !raw.needs_full_snapshot,
+           raw.prev_generation == snapshot.generation, requestGate.acceptRustGeneration(raw.generation) {
+            let next = snapshot.updatingMicrophoneProgress(
+                generation: raw.generation, lane: lane, nextSequence: raw.next_sequence,
+                durationMs: raw.duration_ms, level: level
+            )
+            snapshot = next
+            if raw.now_epoch_sec > 0 { lastProjectedNowSec = raw.now_epoch_sec }
+            syncMicrophoneProgressSlices()
+            onSnapshotChanged?(next)
+        }
+        return PcmIngestReceipt(
+            generation: raw.generation, prevGeneration: raw.prev_generation,
+            nextSequence: raw.next_sequence, durationMs: raw.duration_ms,
+            nowEpochSec: raw.now_epoch_sec, level: level,
+            status: status, needsFullSnapshot: raw.needs_full_snapshot
+        )
     }
 
     public func reportPlaybackProgress(
@@ -337,6 +338,14 @@ public final class HostSessionStore {
         guard handle != 0 else { return }
         let generation = data.withUnsafeBytes { buffer in
             koe_host_session_ingest_ble(handle, buffer.bindMemory(to: UInt8.self).baseAddress, data.count, nowEpochSec)
+        }
+        if generation > snapshot.generation { refreshSnapshot(nowEpochSec: nowEpochSec) }
+    }
+
+    public func ingestDjiUsbPacket(_ data: Data, nowEpochSec: UInt64 = 0) {
+        guard handle != 0 else { return }
+        let generation = data.withUnsafeBytes { buffer in
+            koe_host_session_ingest_dji_usb(handle, buffer.bindMemory(to: UInt8.self).baseAddress, data.count, nowEpochSec)
         }
         if generation > snapshot.generation { refreshSnapshot(nowEpochSec: nowEpochSec) }
     }

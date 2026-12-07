@@ -9,7 +9,8 @@ mod local_bridge;
 pub use credentials::KoeCredentialCallback;
 pub use guard::{HostSessionGuard, PcmIngestInput};
 pub(crate) use guard::{
-    guarded, read_string, register_session, remove_session, string, with_session,
+    guarded, ingest_bounded_bytes, read_string, register_session, remove_session, string,
+    with_session,
 };
 use koe_runtime::{KoeRuntime, PcmIngestStatus};
 use std::{
@@ -48,21 +49,36 @@ pub const KOE_HOST_API_VERSION: u32 = koe_runtime::KOE_HOST_SNAPSHOT_VERSION;
 pub struct KoePcmReceipt {
     /// Resulting session view generation (`0` when handle or pointer is invalid).
     pub generation: u64,
+    /// Session view generation immediately before attempting chunk ingestion.
+    pub prev_generation: u64,
     /// Lane `next_sequence` after attempting chunk ingestion (`0` when stale or invalid).
     pub next_sequence: u64,
+    /// Session recording duration in milliseconds after ingestion (`0` when stale or invalid).
+    pub duration_ms: u64,
+    /// Effective wall-clock timestamp in epoch seconds resolved by the runtime.
+    pub now_epoch_sec: u64,
+    /// Normalized microphone input level scaled to `0..=1000`.
+    pub level_milli: u32,
     /// `0` accepted, `1` stale session/lane, `2` rejected.
     pub status: u32,
+    /// Whether workspace, session, error, notice, draft, or clock changes require a full snapshot.
+    pub needs_full_snapshot: bool,
     /// Explicit padding to 8-byte alignment.
-    pub reserved: u32,
+    pub reserved: [u8; 7],
 }
 
 impl Default for KoePcmReceipt {
     fn default() -> Self {
         Self {
             generation: 0,
+            prev_generation: 0,
             next_sequence: 0,
+            duration_ms: 0,
+            now_epoch_sec: 0,
+            level_milli: 0,
             status: PcmIngestStatus::Rejected as u32,
-            reserved: 0,
+            needs_full_snapshot: true,
+            reserved: [0; 7],
         }
     }
 }
@@ -257,6 +273,7 @@ pub unsafe extern "C" fn koe_host_session_ingest_pcm(
     has_timing: bool,
     samples: *const i16,
     sample_count: usize,
+    last_projected_now_sec: u64,
     now_epoch_sec: u64,
 ) -> KoePcmReceipt {
     guarded(|| {
@@ -288,6 +305,7 @@ pub unsafe extern "C" fn koe_host_session_ingest_pcm(
                 sequence,
                 samples: slice,
                 timing,
+                last_projected_now_sec,
                 now: now(now_epoch_sec),
             })
         }) else {
@@ -295,9 +313,14 @@ pub unsafe extern "C" fn koe_host_session_ingest_pcm(
         };
         KoePcmReceipt {
             generation: receipt.generation,
+            prev_generation: receipt.prev_generation,
             next_sequence: receipt.next_sequence,
+            duration_ms: receipt.duration_ms,
+            now_epoch_sec: receipt.now_epoch_sec,
+            level_milli: receipt.level_milli,
             status: receipt.status as u32,
-            reserved: 0,
+            needs_full_snapshot: receipt.needs_full_snapshot,
+            reserved: [0; 7],
         }
     })
 }
@@ -357,22 +380,32 @@ pub unsafe extern "C" fn koe_host_session_ingest_ble(
     length: usize,
     epoch: u64,
 ) -> u64 {
-    guarded(|| {
-        if length > 1024 * 1024 || (length > 0 && bytes.is_null()) {
-            return 0;
-        }
-        let bytes = if length == 0 {
-            &[]
-        } else {
-            // SAFETY: `bytes` was checked non-null above and caller guarantees `length` initialized bytes.
-            unsafe { std::slice::from_raw_parts(bytes, length) }
-        };
-        with_session(handle, |rt| {
-            rt.ingest_ble_chunk(bytes, now(epoch));
+    // SAFETY: Forwarded caller contract for `bytes` and `length`.
+    unsafe {
+        ingest_bounded_bytes(handle, bytes, length, 1024 * 1024, |rt, slice| {
+            rt.ingest_ble_chunk(slice, now(epoch));
             rt.generation()
         })
-        .unwrap_or(0)
-    })
+    }
+}
+
+/// Accepts a bounded DJI USB Bulk DUML packet; returns the resulting view generation.
+/// # Safety
+/// `bytes` must address `length` initialized bytes when length is nonzero.
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn koe_host_session_ingest_dji_usb(
+    handle: u64,
+    bytes: *const u8,
+    length: usize,
+    epoch: u64,
+) -> u64 {
+    // SAFETY: Forwarded caller contract for `bytes` and `length`.
+    unsafe {
+        ingest_bounded_bytes(handle, bytes, length, 1024, |rt, slice| {
+            rt.ingest_dji_usb_packet(slice, now(epoch))
+        })
+    }
 }
 
 /// Transfers queued BLE frames as length-prefixed binary records (`[u32 le len][bytes]`).

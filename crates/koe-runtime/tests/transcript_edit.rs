@@ -706,6 +706,7 @@ fn custody_guards_reject_edits_across_trash_archive_mic_ble_and_cloud_transcript
         sequence: 0,
         samples: &vec![12; 320],
         timing: None,
+        last_projected_now_sec: 0,
         now: NOW,
     });
     assert_eq!(receipt.status, koe_runtime::PcmIngestStatus::Accepted);

@@ -73,6 +73,7 @@ fn append_retry_preserves_forced_stop_reason() {
         sequence: 0,
         samples: &vec![7; 160],
         timing: None,
+        last_projected_now_sec: 0,
         now: 100,
     });
     // SAFETY: previous was initialized by getrlimit above and restores the child's original RLIMIT_FSIZE.
@@ -93,6 +94,7 @@ fn append_retry_preserves_forced_stop_reason() {
             sequence: 0,
             samples: &vec![7; 160],
             timing: None,
+            last_projected_now_sec: 0,
             now: 100,
         });
         let s = r.snapshot(100);
@@ -195,6 +197,7 @@ fn assert_crash_recovery(microphone: bool, empty_microphone: bool, published_wav
             sequence: 0,
             samples: &vec![sample; count],
             timing: None,
+            last_projected_now_sec: 0,
             now: 100,
         });
         assert!(runtime.snapshot(100)["error"].is_null());
