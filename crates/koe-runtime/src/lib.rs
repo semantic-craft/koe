@@ -122,6 +122,7 @@ pub(crate) struct TrackTranscriptionSpec {
 
 #[derive(Clone)]
 pub(crate) struct DualTranscriptionPlan {
+    pub energy: Vec<processing::dji_bleed::SpeakerEnergy>,
     pub tracks: Vec<TrackTranscriptionSpec>,
     pub current_index: usize,
     pub collected: Vec<koe_client_providers::TranscriptSegment>,

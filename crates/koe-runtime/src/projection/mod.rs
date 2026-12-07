@@ -467,12 +467,12 @@ impl KoeRuntime {
             title: &record.title,
             created_at_epoch_sec: record.aggregate.created_at_epoch_sec,
             duration_ms,
-            source: self.origin_label(record.origin),
+            source: self.record_source_label(record),
             mode: record.mode.as_str(),
             project: record.project.as_deref(),
             run_id: record.all_day.as_ref().map(|s| s.run_id.as_str()),
             ordinal: record.all_day.as_ref().map(|s| s.ordinal),
-            status: status(record),
+            status: self.record_status(record),
             segment_count: record.aggregate.spine.len(),
             preview,
             archived: record.is_archived(),
@@ -755,7 +755,7 @@ impl KoeRuntime {
                     title: &record.title,
                     created_at_epoch_sec: record.aggregate.created_at_epoch_sec,
                     duration_ms: record.aggregate.duration_ms,
-                    source: self.origin_label(record.origin),
+                    source: self.record_source_label(record),
                     segment_count: record.aggregate.spine.len(),
                     preview,
                     trashed_at_ms,
@@ -961,12 +961,12 @@ impl KoeRuntime {
             title: &record.title,
             created_at_epoch_sec: aggregate.created_at_epoch_sec,
             duration_ms,
-            source: self.origin_label(record.origin),
+            source: self.record_source_label(record),
             mode: record.mode.as_str(),
             project: record.project.as_deref(),
             run_id: record.all_day.as_ref().map(|s| s.run_id.as_str()),
             ordinal: record.all_day.as_ref().map(|s| s.ordinal),
-            status: status(record),
+            status: self.record_status(record),
             archived: record.is_archived(),
             segments,
             speakers,
@@ -982,8 +982,46 @@ impl KoeRuntime {
         }
     }
 
-    pub(crate) fn origin_label(&self, source: RecordOrigin) -> String {
-        match source {
+    pub(crate) fn record_status(&self, record: &ProductRecord) -> &'static str {
+        match &record.analysis {
+            AnalysisState::Pending {
+                stage: AnalysisStage::Transcribing,
+                ..
+            } => "转写中",
+            AnalysisState::Pending {
+                stage: AnalysisStage::Summarizing,
+                ..
+            } => "整理中",
+            AnalysisState::Failed { .. } => "处理失败",
+            AnalysisState::Interrupted { .. } => "处理已中断",
+            _ if record
+                .capture_lanes
+                .iter()
+                .any(|l| l.interruption.is_some()) =>
+            {
+                "采集不完整"
+            }
+            _ if record.aggregate.spine.is_empty()
+                && record.origin == RecordOrigin::ImportedAudio
+                && self.dji_case.recording_source(&record.aggregate.recording_id).is_some()
+                && self.record_speech_engine(&record.aggregate.recording_id) == SpeechEngine::Cloud =>
+            {
+                "待手动转写"
+            }
+            _ if record.aggregate.spine.is_empty() => "等待转写",
+            _ if record.is_minutes_stale() => "原文已变更待重算",
+            _ if record.aggregate.minutes.is_some() => "已整理",
+            _ => "已有文字",
+        }
+    }
+
+    pub(crate) fn record_source_label(&self, record: &ProductRecord) -> String {
+        if record.has_dji_tx_lanes()
+            || self.dji_case.recording_source(&record.aggregate.recording_id).is_some()
+        {
+            return "DJI Mic Mini 2S".into();
+        }
+        match record.origin {
             RecordOrigin::Microphone => self.platform.mic_label(),
             RecordOrigin::Bean => "录音豆".into(),
             RecordOrigin::ImportedAudio => "导入音频".into(),
@@ -1090,30 +1128,4 @@ pub(crate) fn record_is_transcribing(record: &ProductRecord) -> bool {
             .capture_lanes
             .iter()
             .any(|l| l.interruption.is_some()))
-}
-
-pub(crate) fn status(record: &ProductRecord) -> &'static str {
-    match &record.analysis {
-        AnalysisState::Pending {
-            stage: AnalysisStage::Transcribing,
-            ..
-        } => "转写中",
-        AnalysisState::Pending {
-            stage: AnalysisStage::Summarizing,
-            ..
-        } => "整理中",
-        AnalysisState::Failed { .. } => "处理失败",
-        AnalysisState::Interrupted { .. } => "处理已中断",
-        _ if record
-            .capture_lanes
-            .iter()
-            .any(|l| l.interruption.is_some()) =>
-        {
-            "采集不完整"
-        }
-        _ if record.aggregate.spine.is_empty() => "等待转写",
-        _ if record.is_minutes_stale() => "原文已变更待重算",
-        _ if record.aggregate.minutes.is_some() => "已整理",
-        _ => "已有文字",
-    }
 }

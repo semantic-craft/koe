@@ -91,6 +91,8 @@ struct DjiFirstWave2Tests {
 
         let backupLane = PlaybackLaneSnapshot(id: "dji_backup", available: true, interruption: nil)
         #expect(backupLane.label == "DJI 内录备份")
+        let tx2Backup = PlaybackLaneSnapshot(id: "dji_backup_tx2", available: true, interruption: nil)
+        #expect(tx2Backup.label == "DJI TX2 内录备份")
     }
 
     @Test("TX button toggles QuickNote and cleanVerifiedDjiVolume verifies, deletes only imported WAVs, and rescans")

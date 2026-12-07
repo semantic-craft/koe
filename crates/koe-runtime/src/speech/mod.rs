@@ -86,7 +86,7 @@ pub(crate) struct SpeechSession {
     pub(in crate::speech) active_speaker: Option<String>,
     pub(in crate::speech) track_base_offset_ms: u64,
     pub(in crate::speech) queued_file_tracks: VecDeque<FileSpeechTrack>,
-    pub(in crate::speech) collect_ordered_finals: bool,
+    pub(in crate::speech) track_energy: Vec<crate::processing::dji_bleed::SpeakerEnergy>,
     pub(in crate::speech) collected_finals: Vec<koe_client_providers::TranscriptSegment>,
     pub(in crate::speech) results: VecDeque<LiveEvent>,
     pub(crate) minutes_schedule: crate::capture::live_minutes::LiveMinutesSchedule,
@@ -472,7 +472,7 @@ impl KoeRuntime {
                 active_speaker: None,
                 track_base_offset_ms: 0,
                 queued_file_tracks: VecDeque::new(),
-                collect_ordered_finals: false,
+                track_energy: Vec::new(),
                 collected_finals: Vec::new(),
                 results: VecDeque::new(),
                 minutes_schedule: Default::default(),
@@ -538,7 +538,7 @@ impl KoeRuntime {
             active_speaker: None,
             track_base_offset_ms: 0,
             queued_file_tracks: VecDeque::new(),
-            collect_ordered_finals: false,
+            track_energy: Vec::new(),
             collected_finals: Vec::new(),
             results,
             minutes_schedule: Default::default(),
@@ -574,6 +574,11 @@ impl KoeRuntime {
             }
         }
         let multi_track = tracks.len() > 1;
+        let track_energy = tracks.iter().filter(|_| multi_track).filter_map(|track| {
+            Some(crate::processing::dji_bleed::SpeakerEnergy::new(
+                track.speaker.as_deref()?, track.offset_ms, &track.pcm,
+            ))
+        }).collect();
         let first = tracks.remove(0);
         let offset = if multi_track {
             0
@@ -596,7 +601,7 @@ impl KoeRuntime {
             s.active_speaker = first.speaker;
             s.track_base_offset_ms = first.offset_ms;
             s.queued_file_tracks = tracks.into();
-            s.collect_ordered_finals = multi_track;
+            s.track_energy = track_energy;
             s.collected_finals.clear();
             s.set_consumed_samples(offset.saturating_mul(16));
             s.captured_pcm_bytes = offset.saturating_mul(32);

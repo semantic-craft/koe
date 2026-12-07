@@ -613,7 +613,7 @@ fn wave2_smart_routing_overlap_dedup_and_backup_lane_validation() {
                 timeline: Vec::new(),
             },
             CaptureLaneRecord {
-                lane: "dji_backup".into(),
+                lane: "dji_backup_tx2".into(),
                 asset_id: Some(format!("import-{valid_sha}")),
                 sample_rate: Some(48_000),
                 duration_ms: 25_000,
@@ -627,11 +627,16 @@ fn wave2_smart_routing_overlap_dedup_and_backup_lane_validation() {
         .referenced_audio_filenames()
         .contains(&format!("import-{valid_sha}.wav")));
 
+    w.finish_capture("mic-1", 25_000, &[]).unwrap();
+    let desktop = LiveRecordingWindow::from_capture(w.record("mic-1").unwrap(), true);
+    assert_eq!(desktop.duration_ms, 10_000);
+    assert!(match_overlapping_live_recording(1_012, 3_000, &[desktop]).is_none());
+
     assert_eq!(
         w.set_capture_lanes(
             "mic-1",
             vec![CaptureLaneRecord {
-                lane: "dji_backup".into(),
+                lane: "dji_backup_tx2".into(),
                 asset_id: Some("../escape".into()),
                 sample_rate: Some(48_000),
                 duration_ms: 10_000,

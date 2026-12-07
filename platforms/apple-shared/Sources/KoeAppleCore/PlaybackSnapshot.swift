@@ -31,11 +31,15 @@ public struct PlaybackLaneSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let available: Bool
     public let interruption: String?
-    public var label: String {
+    public var label: String { Self.label(for: id) }
+
+    public static func label(for id: String) -> String {
         switch id {
         case "microphone": return "麦克风"
         case "system": return "系统音频"
         case "dji_backup": return "DJI 内录备份"
+        case "dji_backup_tx1": return "DJI TX1 内录备份"
+        case "dji_backup_tx2": return "DJI TX2 内录备份"
         case "dji_tx1": return "DJI TX1"
         case "dji_tx2": return "DJI TX2"
         default: return "原音频"

@@ -477,6 +477,8 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
     // TX onboard WAV started at the same time (08:00:00) but continued for 20s (15s walk-away tail!).
     let overlap_wav = "TX01_MIC001_20260101_080000_orig.wav";
     fs::write(case.0.join(overlap_wav), make_pcm16_wav(8_000, 20, 777)).unwrap();
+    let second = "TX02_MIC001_20260101_080001_orig.wav";
+    fs::write(case.0.join(second), make_pcm16_wav(8_000, 4, 222)).unwrap();
     // Separate non-overlapping WAV at 08:10:00 (4s) must still import as a new QuickNote.
     let separate_wav = "TX01_MIC002_20260101_081000_orig.wav";
     fs::write(case.0.join(separate_wav), make_pcm16_wav(8_000, 4, 888)).unwrap();
@@ -490,7 +492,7 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
                 "label": "NO NAME",
                 "mountPath": case.0,
                 "isRemovable": true,
-                "relativeWavPaths": [overlap_wav, separate_wav]
+                "relativeWavPaths": [overlap_wav, second, separate_wav]
             }]
         }),
     );
@@ -499,7 +501,7 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
         json!({"type": "import_dji_volume", "volumeId": "case-dedup"}),
     );
     let done = wait_for_import(&mut rt);
-    assert_eq!(done["dji"]["volumes"][0]["lastImportedCount"], 2);
+    assert_eq!(done["dji"]["volumes"][0]["lastImportedCount"], 3);
     assert_eq!(done["dji"]["volumes"][0]["lastFailedCount"], 0);
 
     // Must have 2 records total (existing live record + separate WAV), NOT 3!
@@ -527,20 +529,22 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
 
     // Playback exposes both microphone and dji_backup lanes and allows switching!
     let opened = send(&mut rt, json!({"type": "select_record", "recordId": live_id}));
+    assert_eq!(opened["detail"]["source"], "DJI Mic Mini 2S");
     let lane_ids: Vec<_> = opened["playback"]["lanes"]
         .as_array()
         .unwrap()
         .iter()
         .map(|l| l["id"].as_str().unwrap())
         .collect();
+    assert!(lane_ids.contains(&"dji_backup_tx2"));
     assert!(lane_ids.contains(&"microphone"));
     assert!(lane_ids.contains(&"dji_backup"));
     let switched = send(
         &mut rt,
-        json!({"type": "select_playback_lane", "lane": "dji_backup"}),
+        json!({"type": "select_playback_lane", "lane": "dji_backup_tx2"}),
     );
     assert!(switched["error"].is_null());
-    assert_eq!(switched["playback"]["lane"], "dji_backup");
+    assert_eq!(switched["playback"]["lane"], "dji_backup_tx2");
 
     // Re-importing the same volume must recognize the attached backup and skip it (no duplicate).
     send(
@@ -549,13 +553,15 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
     );
     let repeated = wait_for_import(&mut rt);
     assert_eq!(repeated["dji"]["volumes"][0]["lastImportedCount"], 0);
-    assert_eq!(repeated["dji"]["volumes"][0]["lastSkippedCount"], 2);
+    assert_eq!(repeated["dji"]["volumes"][0]["lastSkippedCount"], 3);
     assert_eq!(rt.workspace().records().len(), 2);
 
     // Reopening workspace preserves dji_backup lane and does NOT delete its audio as orphan.
     drop(rt);
     let rt = open_rt(&tmp.0);
     let reopened = rt.workspace().record(&live_id).unwrap();
+    let second_asset = reopened.capture_lanes.iter().find(|lane| lane.lane == "dji_backup_tx2").unwrap().asset_id.as_ref().unwrap();
+    assert!(tmp.0.join("audio").join(format!("{second_asset}.wav")).is_file());
     assert!(reopened
         .capture_lanes
         .iter()
@@ -565,6 +571,42 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
         .join("audio")
         .join(format!("{backup_asset_id}.wav"))
         .is_file());
+}
+
+#[test]
+fn legacy_slotless_tx2_accepts_a_later_tx1_backup() {
+    let tmp = Temp::new();
+    let case = Temp::new();
+    let mut rt = open_rt(&tmp.0);
+    connect_dji_ready(&mut rt);
+    packet(&mut rt, &tx_packet(false, false));
+    let id = record_live_dji_quicknote(&mut rt, NOW, 5);
+    let import = |rt: &mut KoeRuntime, name: &str, sample| {
+        fs::write(case.0.join(name), make_pcm16_wav(8_000, 5, sample)).unwrap();
+        send(rt, json!({"type":"dji_volumes_changed","volumes":[{
+            "volumeId":"case","label":"DJI","mountPath":case.0,
+            "isRemovable":true,"relativeWavPaths":[name]}]}));
+        send(rt, json!({"type":"import_dji_volume","volumeId":"case"}));
+        wait_for_import(rt);
+    };
+    import(&mut rt, "TX02_MIC001_20260101_080000_orig.wav", 123);
+    drop(rt);
+
+    // Pre-upgrade stores named even a TX2 backup dji_backup and had no slot metadata.
+    let store = tmp.0.join("product-workspace.json");
+    let json = fs::read_to_string(&store).unwrap().replace("dji_backup_tx2", "dji_backup");
+    fs::write(store, json).unwrap();
+    let prefs = tmp.0.join("dji-preferences.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&prefs).unwrap()).unwrap();
+    saved["importedTxMeta"] = json!({});
+    fs::write(prefs, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let mut rt = open_rt(&tmp.0);
+    import(&mut rt, "TX01_MIC002_20260101_080000_orig.wav", 456);
+    assert_eq!(rt.workspace().records().len(), 1);
+    let record = rt.workspace().record(&id).unwrap();
+    assert!(record.capture_lanes.iter().any(|l| l.lane == "dji_backup_tx1"));
+    assert!(record.capture_lanes.iter().any(|l| l.lane == "dji_backup"));
 }
 
 #[test]
@@ -581,7 +623,7 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
     // Create a live desktop recording at NOW (08:00:00, 5s) so one WAV attaches as dji_backup.
     let _live_id = record_live_dji_quicknote(&mut rt, NOW, 5);
 
-    let f_backup = "TX01_MIC001_20260101_080000_orig.wav";
+    let f_backup = "TX02_MIC001_20260101_080000_orig.wav";
     let f_standalone = "TX01_MIC002_20260101_081500_orig.wav";
     let f_corrupted_local = "TX01_MIC003_20260101_082000_orig.wav";
     let f_trashed = "TX01_MIC004_20260101_082500_orig.wav";

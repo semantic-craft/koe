@@ -81,6 +81,7 @@ class SmokeTest(unittest.TestCase):
                                      dict(lane='dji_tx2', asset_id=second)],
                       segments=[{'speaker': '我'}, {'speaker': '同事'}]),
                  dict(id='live', origin='microphone', created_at=80, capture_lanes=[
+                     dict(lane='dji_backup_tx2', asset_id=first),
                      dict(lane='dji_backup', asset_id=second, interruption='已补全离桌断连尾段（+3 秒）')]),
                  dict(id='other', origin='audio', mode='quick_note', created_at=50),
                  dict(id=second, origin='audio', mode='quick_note', trashed_at_ms=10)]
@@ -89,7 +90,7 @@ class SmokeTest(unittest.TestCase):
             importedTxMeta={first: {'slot': 1}}, verifiedLocalSha256={second: 'f' * 64})))
         result = probe.workspace_data(self.root)
         self.assertEqual(result['recent'], [{'created_at': 100, 'mode': 'all_day'}])
-        self.assertEqual((result['backup'], result['tail'], result['pairs']), (1, 1, 1))
+        self.assertEqual((result['backup'], result['tail'], result['pairs']), (2, 1, 1))
         self.assertEqual(result['speakers'], ['同事', '我'])
         self.assertEqual(result['linked_hashes'], 1)
         (audio / (second + '.wav')).unlink()

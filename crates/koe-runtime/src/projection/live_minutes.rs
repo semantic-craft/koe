@@ -1,6 +1,6 @@
 use crate::{
     capture::{live_minutes::TranscriptLine, microphone::Phase, SingleShotMode},
-    projection::{status, MinutesSections, Shared, WorkspaceItemDto, WorkspaceProjection},
+    projection::{MinutesSections, Shared, WorkspaceItemDto, WorkspaceProjection},
     *,
 };
 
@@ -106,8 +106,8 @@ impl KoeRuntime {
                     title: &r.title,
                     created_at_epoch_sec: r.aggregate.created_at_epoch_sec,
                     duration_ms,
-                    source: self.origin_label(r.origin),
-                    status: status(r),
+                    source: self.record_source_label(r),
+                    status: self.record_status(r),
                     segment_count: r.aggregate.spine.len(),
                     decision_count: r
                         .aggregate
@@ -182,7 +182,7 @@ impl KoeRuntime {
                     .unwrap_or_else(|| "Soundcore Work".into())
             }
         } else if let Some(r) = selected_record {
-            self.origin_label(r.origin)
+            self.record_source_label(r)
         } else {
             capture_selection.label.clone()
         };

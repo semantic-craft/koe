@@ -1,4 +1,5 @@
 pub(crate) mod app_update;
+pub(crate) mod dji_bleed;
 pub mod credentials;
 pub(crate) mod provider_settings;
 
@@ -289,6 +290,11 @@ impl KoeRuntime {
             self.dual_transcriptions.insert(
                 (key.record_id.clone(), key.attempt),
                 DualTranscriptionPlan {
+                    energy: if tracks.len() == 2 {
+                        vec![dji_bleed::SpeakerEnergy::new(&tracks[0].speaker, tracks[0].offset_ms, &pcm16)]
+                    } else {
+                        Vec::new()
+                    },
                     tracks,
                     current_index: 0,
                     collected: Vec::new(),
@@ -687,6 +693,7 @@ impl KoeRuntime {
                                 .map_err(CompletionError::Invalid)?;
                         let timeout =
                             Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
+                        plan.energy.push(dji_bleed::SpeakerEnergy::new(&next_track.speaker, next_track.offset_ms, &pcm16));
                         let config = self.asr_config();
                         self.dual_transcriptions.insert(dual_key.clone(), plan);
                         if let Err(error) = self.submit(
@@ -706,18 +713,7 @@ impl KoeRuntime {
                             "未识别到语音，录音仍已保留".into(),
                         ));
                     }
-                    plan.collected.sort_by(|a, b| {
-                        (
-                            a.start_ms,
-                            a.end_ms,
-                            a.speaker.as_deref().unwrap_or(""),
-                        )
-                            .cmp(&(
-                                b.start_ms,
-                                b.end_ms,
-                                b.speaker.as_deref().unwrap_or(""),
-                            ))
-                    });
+                    dji_bleed::merge_segments(&plan.energy, &mut plan.collected);
                     for (index, segment) in plan.collected.iter().enumerate() {
                         self.accept_speech_final(key, &index.to_string(), segment, provider_tag)?;
                     }

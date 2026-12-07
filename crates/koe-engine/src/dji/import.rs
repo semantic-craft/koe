@@ -413,6 +413,37 @@ pub struct LiveRecordingWindow {
     pub is_dji_live: bool,
 }
 
+impl LiveRecordingWindow {
+    /// The desktop capture interval, excluding any subsequently attached onboard tail.
+    pub fn from_capture(record: &crate::product::ProductRecord, marked_dji: bool) -> Self {
+        let elapsed = record
+            .capture_lanes
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l.lane.as_str(),
+                    "microphone" | "system" | "dji_tx1" | "dji_tx2"
+                )
+            })
+            .map(|l| {
+                l.timeline
+                    .last()
+                    .and_then(|span| span.end_ns(l.sample_rate?))
+                    .map_or(l.duration_ms, |ns| ns.div_ceil(1_000_000))
+            })
+            .max()
+            .filter(|&ms| ms > 0)
+            .unwrap_or(record.aggregate.duration_ms);
+        Self {
+            record_id: record.aggregate.recording_id.clone(),
+            start_epoch_sec: record.aggregate.created_at_epoch_sec,
+            duration_ms: elapsed,
+            is_dji_live: marked_dji || record.has_dji_tx_lanes(),
+        }
+    }
+}
+
+
 /// Match result when a charging-case WAV overlaps an existing live desktop recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OverlapMatch {

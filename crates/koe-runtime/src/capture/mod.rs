@@ -1,3 +1,4 @@
+use crate::device::dji_case::DjiRecordingSource;
 pub(crate) mod all_day;
 pub(crate) mod audio_policy;
 pub(crate) mod flow;
@@ -417,7 +418,7 @@ impl KoeRuntime {
                         recording_assets::audio_path(&self.root, &record.aggregate.recording_id)
                             .is_ok_and(|path| path.is_file());
                     should_recover_local_transcription(record, &configured_engine, has_wav)
-                        || (self.dji_case.is_local_import(&record.aggregate.recording_id)
+                        || (self.dji_case.recording_source(&record.aggregate.recording_id) == Some(DjiRecordingSource::LocalImport)
                             && record.is_live() && has_wav
                             && matches!(record.analysis, AnalysisState::Idle)
                             && record.aggregate.spine.is_empty()
@@ -772,7 +773,7 @@ impl KoeRuntime {
             let cloud_imports: Vec<_> = self
                 .auto_transcribe
                 .iter()
-                .filter(|id| self.dji_case.is_local_import(id) && self.record_speech_engine(id) == SpeechEngine::Cloud)
+                .filter(|id| self.dji_case.recording_source(id) == Some(DjiRecordingSource::LocalImport) && self.record_speech_engine(id) == SpeechEngine::Cloud)
                 .cloned()
                 .collect();
             for id in cloud_imports {

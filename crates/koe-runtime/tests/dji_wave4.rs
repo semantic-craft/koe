@@ -370,6 +370,11 @@ fn cross_volume_overlapping_tx1_tx2_auto_merges_with_ncc_alignment_speakers_rena
             "isFinal": true
         }),
     );
+    send(
+        &mut rt,
+        json!({"type":"local_asr_result","operationId":op2,"text":"房间串音",
+            "startMs":700,"endMs":1500,"isFinal":true}),
+    );
     send(&mut rt, json!({"type": "local_asr_finished", "operationId": op2}));
 
     let segs = rt.workspace().record(&record_id).unwrap().aggregate.spine.segments();
@@ -613,6 +618,7 @@ fn live_desktop_rx_stereo_lr_split_persists_both_lanes_respects_primary_tx_and_k
 
     // Playback exposes both dji_tx1 and dji_tx2 lanes and allows switching.
     let selected = send(&mut rt, json!({"type": "select_record", "recordId": rec_id}));
+    assert_eq!(selected["detail"]["source"], "DJI Mic Mini 2S");
     let lane_ids: Vec<&str> = selected["playback"]["lanes"]
         .as_array()
         .unwrap()
