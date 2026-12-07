@@ -109,6 +109,10 @@ impl DeviceRuntime {
         self.audio_inventory_cache.invalidate();
     }
 
+    pub(crate) fn decoder_factory(&self) -> Option<koe_engine::wav::OpusDecoderFactory> {
+        self.session.decoder_factory()
+    }
+
     pub(super) fn audio_inventory(
         &self,
         root: &std::path::Path,

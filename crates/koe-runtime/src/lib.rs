@@ -299,6 +299,7 @@ impl KoeRuntime {
         };
         runtime.recover_local_captures()?;
         runtime.reconcile_orphan_audio();
+        runtime.reclaim_cold_opus_wavs();
         runtime.refresh_audio_storage_summary();
         if let Err(error) = runtime.load_credentials() {
             runtime.set_error(error);
@@ -745,6 +746,7 @@ impl KoeRuntime {
             record: Some(id.into()),
             segment,
         });
+        let _ = self.ensure_opus_preview(id);
         Ok(())
     }
 

@@ -420,6 +420,7 @@ impl KoeRuntime {
         let mut retained = self.workspace().referenced_audio_filenames();
         retained.extend(self.active_runtime_audio_filenames());
         let result = recording_assets::reconcile_audio_directory(&self.root, &retained);
+        self.reclaim_cold_opus_wavs();
         self.refresh_audio_storage_summary();
         result
     }

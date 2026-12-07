@@ -12,7 +12,7 @@
 //! assert!(OggOpus::is_wav(&hdr));
 //! ```
 
-use crate::ogg_opus::{OggOpus, FRAME_SIZE};
+use crate::ogg_opus::{read_audio_packets, OggOpus, FRAME_SIZE};
 use std::{
     fmt,
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
@@ -718,6 +718,17 @@ fn raw_frame_decoder(
     factory?(sample_rate)
 }
 
+fn decode_packet_into(
+    decoder: &mut dyn OpusStreamDecoder,
+    packet: &[u8],
+    out_pcm16_le: &mut Vec<u8>,
+) -> bool {
+    if packet.is_empty() || (packet.len() == 1 && packet[0] == 0) {
+        return false;
+    }
+    decoder.decode_trimmed_packet(packet, out_pcm16_le)
+}
+
 fn decode_frames_into(
     decoder: &mut dyn OpusStreamDecoder,
     raw_opus: &[u8],
@@ -856,11 +867,7 @@ impl OpusWave {
         if raw_frame.is_empty() {
             return false;
         }
-        let trimmed = OggOpus::trim_trailing_zeros(raw_frame);
-        if trimmed.is_empty() || (trimmed.len() == 1 && trimmed[0] == 0) {
-            return false;
-        }
-        decoder.decode_trimmed_packet(trimmed, out_pcm16_le)
+        decode_packet_into(decoder, OggOpus::trim_trailing_zeros(raw_frame), out_pcm16_le)
     }
 
     /// Splits `raw_opus` into 160-byte D3200 frames (plus any non-empty tail), trims
@@ -999,6 +1006,128 @@ impl OpusWave {
         writer.seek(SeekFrom::Start(0))?;
         writer.write_all(&Self::wav_header_with_rate(written, sample_rate))?;
         Ok(true)
+    }
+
+    /// Streams an Ogg Opus bitstream from `reader` and decodes all packets into contiguous
+    /// mono PCM16 LE bytes at `sample_rate`.
+    pub fn decode_ogg_opus_to_pcm16<R: Read>(
+        reader: &mut R,
+        sample_rate: u32,
+        factory: Option<OpusDecoderFactory>,
+    ) -> io::Result<Vec<u8>> {
+        if !Self::is_valid_sample_rate(sample_rate) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "无效的 Opus 采样率",
+            ));
+        }
+        let Some(mut decoder) = factory.and_then(|f| f(sample_rate)) else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "缺少 Opus 解码器",
+            ));
+        };
+        let mut pcm = Vec::new();
+        read_audio_packets(reader, |packet| {
+            decode_packet_into(decoder.as_mut(), packet, &mut pcm);
+            Ok(true)
+        })?;
+        if pcm.is_empty() {
+            return Err(invalid_wave("Ogg Opus 未解码出有效音频"));
+        }
+        Ok(pcm)
+    }
+
+    /// Streams an Ogg Opus bitstream into a marked PCM16 WAV using one reused batch buffer.
+    /// Returns `Ok(false)` without writing when no packets decode. An overflow carries
+    /// [`WavCapacityExceeded`] as the I/O error's inner error. Discard partial output on error.
+    pub fn decode_ogg_opus_to_wav_writer<R: Read, W: Write + Seek>(
+        reader: &mut R,
+        sample_rate: u32,
+        mark_positions_ms: &[u64],
+        factory: Option<OpusDecoderFactory>,
+        writer: &mut W,
+    ) -> io::Result<bool> {
+        if !Self::is_valid_sample_rate(sample_rate) {
+            return Ok(false);
+        }
+        let Some(mut decoder) = factory.and_then(|f| f(sample_rate)) else {
+            return Ok(false);
+        };
+        let batch_cap = WAV_BATCH_FRAMES * (sample_rate as usize / 50) * 2;
+        let mut pcm = Vec::with_capacity(batch_cap);
+        let marks = mark_samples(sample_rate, mark_positions_ms);
+        let mut written = 0u32;
+        let mut batch_packets = 0usize;
+
+        let flush = |pcm: &mut Vec<u8>, written: &mut u32, writer: &mut W| -> io::Result<()> {
+            if pcm.is_empty() {
+                return Ok(());
+            }
+            let next = checked_pcm_len(u64::from(*written) + pcm.len() as u64, MAX_WAV_PCM_BYTES)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, WavCapacityExceeded))?;
+            if *written == 0 {
+                writer.write_all(&[0; WAV_HEADER_BYTES])?;
+            }
+            mix_mark_chimes(pcm, sample_rate, &marks, *written as usize / 2);
+            writer.write_all(pcm)?;
+            *written = next;
+            pcm.clear();
+            Ok(())
+        };
+
+        read_audio_packets(reader, |packet| {
+            decode_packet_into(decoder.as_mut(), packet, &mut pcm);
+            batch_packets += 1;
+            if batch_packets >= WAV_BATCH_FRAMES || pcm.len() >= batch_cap {
+                flush(&mut pcm, &mut written, writer)?;
+                batch_packets = 0;
+            }
+            Ok(true)
+        })?;
+        flush(&mut pcm, &mut written, writer)?;
+        if written == 0 {
+            return Ok(false);
+        }
+        writer.seek(SeekFrom::Start(0))?;
+        writer.write_all(&Self::wav_header_with_rate(written, sample_rate))?;
+        Ok(true)
+    }
+
+    /// Validates every OggS page magic, sequence, and CRC-32 through EOF along with
+    /// `OpusHead`/`OpusTags`, and confirms at least one audio packet decodes to non-empty PCM.
+    pub fn verify_ogg_opus_decodable<R: Read>(
+        reader: &mut R,
+        sample_rate: u32,
+        factory: Option<OpusDecoderFactory>,
+    ) -> io::Result<bool> {
+        if !Self::is_valid_sample_rate(sample_rate) {
+            return Ok(false);
+        }
+        let Some(mut decoder) = factory.and_then(|f| f(sample_rate)) else {
+            return Ok(false);
+        };
+        let mut pcm = Vec::new();
+        let mut decoded_any = false;
+        match read_audio_packets(reader, |packet| {
+            pcm.clear();
+            if decode_packet_into(decoder.as_mut(), packet, &mut pcm) && !pcm.is_empty() {
+                decoded_any = true;
+                return Ok(false);
+            }
+            Ok(true)
+        }) {
+            Ok(_) => Ok(decoded_any),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Synthesizes a 48 kHz mono PCM16 RIFF/WAVE preview file of `duration_ms`
@@ -1304,5 +1433,74 @@ mod tests {
         }
         assert!(resample_mono_to_16khz(&[], 48_000).is_empty());
         assert!(resample_mono_to_16khz(&[100, 200], 0).is_empty());
+    }
+
+    #[test]
+    fn decode_ogg_opus_matches_raw_frame_decoders_and_verifies_stream_integrity() {
+        let mut raw = vec![0u8; 65 * FRAME_SIZE];
+        for idx in 0..65 {
+            let start = idx * FRAME_SIZE;
+            raw[start] = 0x78;
+            raw[start + 1] = (idx as u8).wrapping_add(1);
+        }
+        let ogg = OggOpus::mux_raw_frames(&raw);
+        let factory = Some(mock_decoder_factory as OpusDecoderFactory);
+
+        let expected_pcm = OpusWave::decode_raw_frames_to_pcm16(&raw, ASR_SAMPLE_RATE, factory)
+            .expect("raw pcm");
+        let streamed_pcm =
+            OpusWave::decode_ogg_opus_to_pcm16(&mut io::Cursor::new(&ogg), ASR_SAMPLE_RATE, factory)
+                .expect("ogg pcm");
+        assert_eq!(streamed_pcm, expected_pcm);
+
+        let marks = [40u64, 1020];
+        let expected_wav =
+            OpusWave::decode_raw_frames_to_wav(&raw, WAV_SAMPLE_RATE, &marks, factory)
+                .expect("raw wav");
+        let mut streamed_wav = io::Cursor::new(Vec::new());
+        assert!(OpusWave::decode_ogg_opus_to_wav_writer(
+            &mut io::Cursor::new(&ogg),
+            WAV_SAMPLE_RATE,
+            &marks,
+            factory,
+            &mut streamed_wav,
+        )
+        .expect("ogg wav writer"));
+        assert_eq!(streamed_wav.into_inner(), expected_wav);
+
+        assert!(OpusWave::verify_ogg_opus_decodable(
+            &mut io::Cursor::new(&ogg),
+            WAV_SAMPLE_RATE,
+            factory,
+        )
+        .expect("valid stream verifies"));
+
+        let mut corrupted = ogg.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x80;
+        assert!(!OpusWave::verify_ogg_opus_decodable(
+            &mut io::Cursor::new(&corrupted),
+            WAV_SAMPLE_RATE,
+            factory,
+        )
+        .expect("corrupted stream fails verification cleanly"));
+
+        let all_zero_ogg = OggOpus::mux_raw_frames(&vec![0u8; 3 * FRAME_SIZE]);
+        assert!(!OpusWave::verify_ogg_opus_decodable(
+            &mut io::Cursor::new(&all_zero_ogg),
+            WAV_SAMPLE_RATE,
+            factory,
+        )
+        .expect("undecodable frames fail verification"));
+        let mut empty_out = io::Cursor::new(Vec::new());
+        assert!(!OpusWave::decode_ogg_opus_to_wav_writer(
+            &mut io::Cursor::new(&all_zero_ogg),
+            WAV_SAMPLE_RATE,
+            &[],
+            factory,
+            &mut empty_out,
+        )
+        .expect("undecodable ogg writes nothing"));
+        assert!(empty_out.into_inner().is_empty());
     }
 }

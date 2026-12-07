@@ -40,6 +40,13 @@ impl WorkspaceSelection {
         }
     }
 
+    pub(crate) fn active_record_ids(&self) -> [Option<&str>; 2] {
+        [
+            self.location.record.as_deref(),
+            self.playback.record.as_deref(),
+        ]
+    }
+
     pub(crate) fn detach_records(
         &mut self,
         removed_ids: &BTreeSet<String>,

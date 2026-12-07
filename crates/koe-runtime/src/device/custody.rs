@@ -5,7 +5,7 @@ use koe_engine::session::{CustodyReceipt, TransferPhaseTag, TRANSFER_ERR_BUFFER_
 use koe_engine::wav::{OpusWave, WAV_SAMPLE_RATE};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs, io,
     sync::Arc,
 };
@@ -197,6 +197,87 @@ impl KoeRuntime {
 
     fn audio_inventory(&self) -> Option<Arc<HashMap<String, u8>>> {
         self.device.audio_inventory(&self.root)
+    }
+
+    pub(crate) fn reclaim_cold_opus_wavs(&mut self) {
+        let _ = self.reclaim_cold_opus_wavs_with_budget(
+            recording_assets::OPUS_WAV_HOT_BUDGET_BYTES,
+            None,
+        );
+    }
+
+    pub(crate) fn reclaim_cold_opus_wavs_protecting(&mut self, protected_id: &str) {
+        let _ = self.reclaim_cold_opus_wavs_with_budget(
+            recording_assets::OPUS_WAV_HOT_BUDGET_BYTES,
+            Some(protected_id),
+        );
+    }
+
+    pub(crate) fn reclaim_cold_opus_wavs_with_budget(
+        &mut self,
+        hot_budget_bytes: u64,
+        extra_protected: Option<&str>,
+    ) -> recording_assets::AudioReclaimSummary {
+        let mut protected_ids = BTreeSet::new();
+        for filename in self.active_runtime_audio_filenames() {
+            let stem = filename
+                .strip_suffix(".wav")
+                .or_else(|| filename.strip_suffix(".opus"))
+                .or_else(|| filename.strip_suffix(".capture"))
+                .unwrap_or(&filename);
+            if !stem.is_empty() {
+                protected_ids.insert(stem.to_owned());
+            }
+        }
+        for id in self.selection.active_record_ids().into_iter().flatten() {
+            protected_ids.insert(id.to_owned());
+        }
+        if let Some(id) = extra_protected {
+            protected_ids.insert(id.to_owned());
+        }
+        let mut trashed_ids = BTreeSet::new();
+        for (id, record) in self.workspace().records() {
+            if matches!(record.analysis, AnalysisState::Pending { .. }) {
+                protected_ids.insert(id.clone());
+            }
+            if record.is_trashed() {
+                trashed_ids.insert(id.clone());
+            }
+        }
+        match recording_assets::reclaim_redundant_opus_wavs(
+            &self.root,
+            &protected_ids,
+            &trashed_ids,
+            hot_budget_bytes,
+            self.device.decoder_factory(),
+        ) {
+            Ok(summary) => {
+                if summary.removed_files > 0 {
+                    self.device.invalidate_audio_inventory_cache();
+                }
+                summary
+            }
+            Err(_) => recording_assets::AudioReclaimSummary::default(),
+        }
+    }
+
+    pub(crate) fn ensure_opus_preview(&mut self, id: &str) -> Result<bool, String> {
+        let marks_ms: Vec<u64> = self
+            .workspace()
+            .record(id)
+            .map(|r| r.aggregate.bookmarks.clone())
+            .unwrap_or_default();
+        let materialized = recording_assets::ensure_opus_wav_preview(
+            &self.root,
+            id,
+            &marks_ms,
+            self.device.decoder_factory(),
+        )?;
+        if materialized {
+            self.reclaim_cold_opus_wavs_protecting(id);
+            self.refresh_audio_storage_summary();
+        }
+        Ok(materialized)
     }
 
     pub(crate) fn unsaved_bean_capture_record_id(&self, file_id: u32) -> Option<String> {
@@ -479,6 +560,8 @@ impl KoeRuntime {
                 .into(),
             );
             let had_live = self.capture_saved(&id);
+            self.reclaim_cold_opus_wavs_protecting(&id);
+            self.refresh_audio_storage_summary();
             if has_audio && !had_live && (is_new || capture_id.is_some()) {
                 self.auto_transcribe.insert(id);
             }
@@ -883,5 +966,198 @@ mod tests {
         runtime.device.invalidate_audio_inventory_cache();
         let _ = runtime.audio_inventory().unwrap();
         assert_eq!(runtime.device.audio_inventory_scan_count(), 3);
+    }
+
+    #[test]
+    fn cold_opus_only_record_materializes_on_demand_for_playback_and_transcribes_without_wav() {
+        use koe_engine::wav::{parse_pcm_wave, ASR_SAMPLE_RATE};
+
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let id = "bean-cold-e2e";
+        let mut raw = vec![0u8; 5 * OPUS_FRAME_BYTES];
+        for i in 0..5 {
+            let start = i * OPUS_FRAME_BYTES;
+            raw[start..start + REAL_OPUS_20MS_440HZ_PACKET.len()]
+                .copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+        }
+        let ogg = OggOpus::mux_raw_frames(&raw);
+        recording_assets::save_opus(&dir.0, id, &ogg).unwrap();
+        runtime
+            .commit(|w| {
+                w.insert_record(id.into(), "Cold Opus".into(), RecordOrigin::Bean, 70, 1_800_000_000, 100)?;
+                w.finish_capture(id, 100, &[40])?;
+                let mut cfg = w.provider_configuration().clone();
+                cfg.speech_engine = SpeechEngine::AppleSpeech;
+                w.configure_provider(cfg)
+            })
+            .unwrap();
+        let wav_path = recording_assets::audio_path(&dir.0, id).unwrap();
+        let opus_path = recording_assets::opus_path(&dir.0, id).unwrap();
+        assert!(!wav_path.exists());
+        assert!(opus_path.is_file());
+
+        // Start local transcription directly from .opus without writing any .wav shadow.
+        runtime.dispatch_json(
+            &json!({"type": "local_asr_readiness", "state": "ready", "message": "ready"})
+                .to_string(),
+            1_800_000_001,
+        );
+        runtime.start_transcription(id).unwrap();
+        assert!(!wav_path.exists(), "transcription must not materialize .wav on disk");
+        assert!(
+            !runtime.drain_local_asr_effects().is_empty(),
+            "AppleSpeech file transcription must enqueue decoded PCM from .opus"
+        );
+        let direct_pcm = recording_assets::transcription_pcm_with_decoder(
+            &dir.0,
+            id,
+            runtime.device.decoder_factory(),
+        )
+        .unwrap();
+        assert_eq!(
+            direct_pcm,
+            OpusWave::decode_raw_frames_to_pcm16(&raw, ASR_SAMPLE_RATE, runtime.device.decoder_factory())
+                .unwrap()
+        );
+
+        // Selecting the cold Opus record lazily materializes a valid playable .wav with bookmarks.
+        let snap: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({"type": "select_record", "recordId": id}).to_string(),
+            1_800_000_010,
+        ))
+        .unwrap();
+        assert!(snap["error"].is_null(), "{}", snap["error"]);
+        assert!(wav_path.is_file());
+        let expected_wav = OpusWave::decode_raw_frames_to_wav(
+            &raw,
+            WAV_SAMPLE_RATE,
+            &[40],
+            runtime.device.decoder_factory(),
+        )
+        .unwrap();
+        let materialized = fs::read(&wav_path).unwrap();
+        assert_eq!(materialized, expected_wav);
+        assert_eq!(parse_pcm_wave(&materialized).unwrap().duration_ms(), 100);
+        assert_eq!(snap["detail"]["audioPath"], wav_path.to_string_lossy().as_ref());
+        assert_eq!(snap["playback"]["lanes"][0]["available"], true);
+        assert_eq!(
+            snap["playback"]["asset"]["audioPath"],
+            wav_path.to_string_lossy().as_ref()
+        );
+
+        // Removing .wav while selected still allows playback & seek via on-demand re-materialization.
+        fs::remove_file(&wav_path).unwrap();
+        let play_snap: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({"type": "playback", "isPlaying": true}).to_string(),
+            1_800_000_011,
+        ))
+        .unwrap();
+        assert!(play_snap["error"].is_null(), "{}", play_snap["error"]);
+        assert_eq!(play_snap["playback"]["isPlaying"], true);
+        assert!(wav_path.is_file());
+
+        fs::remove_file(&wav_path).unwrap();
+        let seek_snap: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({"type": "seek", "positionMs": 40}).to_string(),
+            1_800_000_012,
+        ))
+        .unwrap();
+        assert!(seek_snap["error"].is_null(), "{}", seek_snap["error"]);
+        assert_eq!(seek_snap["playback"]["positionMs"], 40);
+        assert!(wav_path.is_file());
+    }
+
+    #[test]
+    fn runtime_reclaim_protects_selected_pending_and_wav_only_while_evicting_cold_and_trashed() {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let mut raw = vec![0u8; 3 * OPUS_FRAME_BYTES];
+        for i in 0..3 {
+            let start = i * OPUS_FRAME_BYTES;
+            raw[start..start + REAL_OPUS_20MS_440HZ_PACKET.len()]
+                .copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+        }
+        let ogg = OggOpus::mux_raw_frames(&raw);
+        let wav = OpusWave::decode_raw_frames_to_wav(
+            &raw,
+            WAV_SAMPLE_RATE,
+            &[],
+            runtime.device.decoder_factory(),
+        )
+        .unwrap();
+
+        for (id, file_id) in [
+            ("bean-selected", 101u32),
+            ("bean-pending", 102),
+            ("bean-trashed", 103),
+            ("bean-cold", 104),
+        ] {
+            recording_assets::save_opus(&dir.0, id, &ogg).unwrap();
+            recording_assets::save_audio(&dir.0, id, &wav).unwrap();
+            runtime
+                .commit(|w| {
+                    w.insert_record(id.into(), id.into(), RecordOrigin::Bean, file_id, 1_800_000_000, 60)
+                })
+                .unwrap();
+        }
+        recording_assets::save_audio(&dir.0, "mic-only", &wav).unwrap();
+        runtime
+            .commit(|w| {
+                w.insert_record("mic-only".into(), "Mic".into(), RecordOrigin::Microphone, 0, 1_800_000_000, 60)?;
+                w.begin_analysis("bean-pending", AnalysisStage::Transcribing)?;
+                w.trash_record("bean-trashed", 1_800_000_000_000)?;
+                Ok(())
+            })
+            .unwrap();
+        runtime.open_record("bean-selected", None).unwrap();
+
+        let summary = runtime.reclaim_cold_opus_wavs_with_budget(1, None);
+        assert_eq!(summary.removed_files, 2);
+        assert_eq!(summary.reclaimed_bytes, (wav.len() as u64) * 2);
+
+        for evicted in ["bean-trashed", "bean-cold"] {
+            assert!(!recording_assets::audio_path(&dir.0, evicted).unwrap().exists());
+            assert!(recording_assets::opus_path(&dir.0, evicted).unwrap().is_file());
+        }
+        for kept in ["bean-selected", "bean-pending", "mic-only"] {
+            assert!(recording_assets::audio_path(&dir.0, kept).unwrap().is_file());
+        }
+
+        // Undecodable Opus-only record opens without crashing playback asset contract.
+        let bad_ogg = OggOpus::mux_raw_frames(&vec![0u8; 2 * OPUS_FRAME_BYTES]);
+        recording_assets::save_opus(&dir.0, "bean-undecodable", &bad_ogg).unwrap();
+        runtime
+            .commit(|w| {
+                w.insert_record(
+                    "bean-undecodable".into(),
+                    "Bad".into(),
+                    RecordOrigin::Bean,
+                    105,
+                    1_800_000_000,
+                    40,
+                )
+            })
+            .unwrap();
+        let bad_snap: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({"type": "select_record", "recordId": "bean-undecodable"}).to_string(),
+            1_800_000_020,
+        ))
+        .unwrap();
+        assert!(bad_snap["error"].is_null(), "{}", bad_snap["error"]);
+        assert_eq!(
+            bad_snap["detail"]["audioPath"],
+            recording_assets::opus_path(&dir.0, "bean-undecodable")
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        );
+        assert!(bad_snap["playback"]["asset"].is_null());
+        let bad_play: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({"type": "playback", "isPlaying": true}).to_string(),
+            1_800_000_021,
+        ))
+        .unwrap();
+        assert_eq!(bad_play["error"], "这条记录没有可播放的音频");
     }
 }

@@ -552,3 +552,184 @@ fn wav_import_refuses_source_and_destination_symlinks() {
         .is_symlink());
     assert_eq!(fs::read(source).unwrap(), bytes);
 }
+
+struct MockOpusDecoder {
+    sample_rate: u32,
+    step: i16,
+}
+
+impl koe_engine::wav::OpusStreamDecoder for MockOpusDecoder {
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn decode_trimmed_packet(&mut self, packet: &[u8], out_pcm16_le: &mut Vec<u8>) -> bool {
+        if packet.is_empty() || packet[0] != 0x78 {
+            return false;
+        }
+        self.step = self.step.saturating_add(1);
+        let samples = (self.sample_rate as usize) / 50;
+        out_pcm16_le.reserve(samples * 2);
+        for i in 0..samples {
+            let val = self.step.saturating_mul(100).saturating_add(i as i16);
+            out_pcm16_le.extend_from_slice(&val.to_le_bytes());
+        }
+        true
+    }
+
+    fn reset(&mut self) {
+        self.step = 0;
+    }
+}
+
+fn mock_opus_factory(sample_rate: u32) -> Option<Box<dyn koe_engine::wav::OpusStreamDecoder>> {
+    if !OpusWave::is_valid_sample_rate(sample_rate) {
+        return None;
+    }
+    Some(Box::new(MockOpusDecoder {
+        sample_rate,
+        step: 0,
+    }))
+}
+
+fn sample_raw_opus(frames: usize) -> Vec<u8> {
+    let mut raw = vec![0u8; frames * koe_engine::ogg_opus::FRAME_SIZE];
+    for idx in 0..frames {
+        let start = idx * koe_engine::ogg_opus::FRAME_SIZE;
+        raw[start] = 0x78;
+        raw[start + 1] = (idx as u8).wrapping_add(1);
+    }
+    raw
+}
+
+fn write_paired_opus_wav(
+    root: &std::path::Path,
+    id: &str,
+    frames: usize,
+    wav_payload_len: usize,
+    mtime_secs: u64,
+    corrupt_opus: bool,
+) -> u64 {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let raw = sample_raw_opus(frames);
+    let mut ogg = koe_engine::ogg_opus::OggOpus::mux_raw_frames(&raw);
+    if corrupt_opus {
+        *ogg.last_mut().unwrap() ^= 0xFF;
+    }
+    koe_client_services::recording_assets::save_opus(root, id, &ogg).unwrap();
+    let wav_path = audio_path(root, id).unwrap();
+    let mut wav = OpusWave::wav_header(wav_payload_len as u32).to_vec();
+    wav.resize(44 + wav_payload_len, 0x11);
+    fs::write(&wav_path, &wav).unwrap();
+    let ts = UNIX_EPOCH + Duration::from_secs(mtime_secs);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&wav_path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(ts))
+        .unwrap();
+    wav.len() as u64
+}
+
+#[test]
+fn reclaim_redundant_opus_wavs_respects_priority_protection_wav_only_and_corrupt_opus() {
+    use koe_client_services::recording_assets::{
+        opus_path, reclaim_redundant_opus_wavs, AudioReclaimSummary,
+    };
+    use std::collections::BTreeSet;
+
+    let dir = Sandbox::new();
+    let root = &dir.0;
+    let factory = Some(mock_opus_factory as koe_engine::wav::OpusDecoderFactory);
+
+    // WAV-only files (DJI import / Mac mic capture) must never be touched.
+    let wav_only_ids = ["import-dji1", "import-dji1-dji-tx2", "mic-1", "mic-1-system"];
+    for id in wav_only_ids {
+        fs::write(audio_path(root, id).unwrap(), valid_wave()).unwrap();
+    }
+
+    let trash_small = write_paired_opus_wav(root, "bean-trash-small", 2, 1000, 100, false);
+    let trash_big = write_paired_opus_wav(root, "bean-trash-big", 2, 5000, 200, false);
+    let live_corrupt = write_paired_opus_wav(root, "bean-corrupt", 2, 4000, 50, true);
+    let live_oldest = write_paired_opus_wav(root, "bean-live-old", 2, 3000, 150, false);
+    let live_newest = write_paired_opus_wav(root, "bean-live-new", 2, 2000, 300, false);
+    let protected_sz = write_paired_opus_wav(root, "bean-protected", 2, 6000, 10, false);
+
+    let protected = BTreeSet::from(["bean-protected".to_string()]);
+    let trashed = BTreeSet::from([
+        "bean-trash-small".to_string(),
+        "bean-trash-big".to_string(),
+    ]);
+
+    // Fast path: when total paired WAV bytes <= budget, nothing is removed.
+    let total = trash_small + trash_big + live_corrupt + live_oldest + live_newest + protected_sz;
+    assert_eq!(
+        reclaim_redundant_opus_wavs(root, &protected, &trashed, total, factory).unwrap(),
+        AudioReclaimSummary::default()
+    );
+
+    // Budget = protected + corrupt + live_newest => must evict trash_big, trash_small, live_oldest (in order),
+    // stopping before live_newest, skipping corrupt & protected, and leaving WAV-only untouched.
+    let budget = protected_sz + live_corrupt + live_newest;
+    let summary =
+        reclaim_redundant_opus_wavs(root, &protected, &trashed, budget, factory).unwrap();
+    assert_eq!(summary.removed_files, 3);
+    assert_eq!(summary.reclaimed_bytes, trash_big + trash_small + live_oldest);
+
+    for evicted in ["bean-trash-big", "bean-trash-small", "bean-live-old"] {
+        assert!(!audio_path(root, evicted).unwrap().exists(), "{evicted}.wav should be evicted");
+        assert!(opus_path(root, evicted).unwrap().is_file(), "{evicted}.opus must remain");
+    }
+    for kept in ["bean-protected", "bean-corrupt", "bean-live-new"] {
+        assert!(audio_path(root, kept).unwrap().is_file(), "{kept}.wav must stay");
+        assert!(opus_path(root, kept).unwrap().is_file(), "{kept}.opus must stay");
+    }
+    for wav_only in wav_only_ids {
+        assert!(audio_path(root, wav_only).unwrap().is_file(), "{wav_only}.wav must never be evicted");
+    }
+}
+
+#[test]
+fn ensure_opus_wav_preview_and_transcription_pcm_with_decoder_work_from_opus_only() {
+    use koe_client_services::recording_assets::{
+        ensure_opus_wav_preview, save_opus, transcription_pcm_with_decoder,
+    };
+    use koe_engine::wav::{ASR_SAMPLE_RATE, WAV_SAMPLE_RATE};
+
+    let dir = Sandbox::new();
+    let root = &dir.0;
+    let factory = Some(mock_opus_factory as koe_engine::wav::OpusDecoderFactory);
+
+    let raw = sample_raw_opus(5);
+    let ogg = koe_engine::ogg_opus::OggOpus::mux_raw_frames(&raw);
+    save_opus(root, "bean-cold", &ogg).unwrap();
+    let wav_path = audio_path(root, "bean-cold").unwrap();
+    assert!(!wav_path.exists());
+
+    // Transcription streams directly from .opus without writing any .wav shadow.
+    let pcm = transcription_pcm_with_decoder(root, "bean-cold", factory).unwrap();
+    let expected_pcm = OpusWave::decode_raw_frames_to_pcm16(&raw, ASR_SAMPLE_RATE, factory).unwrap();
+    assert_eq!(pcm, expected_pcm);
+    assert!(!wav_path.exists(), "transcription must not materialize .wav on disk");
+
+    // On-demand preview materialization creates a valid atomic WAV matching raw decode.
+    assert!(ensure_opus_wav_preview(root, "bean-cold", &[40], factory).unwrap());
+    assert!(wav_path.is_file());
+    let expected_wav =
+        OpusWave::decode_raw_frames_to_wav(&raw, WAV_SAMPLE_RATE, &[40], factory).unwrap();
+    assert_eq!(fs::read(&wav_path).unwrap(), expected_wav);
+
+    // Calling again when already materialized is a no-op returning false.
+    assert!(!ensure_opus_wav_preview(root, "bean-cold", &[40], factory).unwrap());
+    // Missing asset returns false without error.
+    assert!(!ensure_opus_wav_preview(root, "bean-missing", &[], factory).unwrap());
+
+    // Atomic fault leaves no stray .wav or .tmp files.
+    fs::remove_file(&wav_path).unwrap();
+    let guard = arm_fs_fault(FsFaultPoint::AtomicRename, 0, "injected rename failure");
+    assert!(ensure_opus_wav_preview(root, "bean-cold", &[40], factory).is_err());
+    drop(guard);
+    assert!(!wav_path.exists());
+    assert_eq!(fs::read_dir(root.join("audio")).unwrap().count(), 1);
+}

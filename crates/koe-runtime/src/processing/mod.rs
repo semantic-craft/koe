@@ -165,9 +165,14 @@ impl KoeRuntime {
                 return Err("本机转写保留已有原文，请导入新副本后重新转写".into());
             }
             if let Some(specs) = self.dji_transcription_tracks(record) {
+                let factory = self.device.decoder_factory();
                 let mut tracks = Vec::with_capacity(specs.len());
                 for spec in specs {
-                    let pcm = recording_assets::transcription_pcm(&self.root, &spec.asset_id)?;
+                    let pcm = recording_assets::transcription_pcm_with_decoder(
+                        &self.root,
+                        &spec.asset_id,
+                        factory,
+                    )?;
                     tracks.push(crate::speech::FileSpeechTrack {
                         pcm,
                         offset_ms: spec.offset_ms,
@@ -178,7 +183,11 @@ impl KoeRuntime {
                 self.auto_transcribe.remove(id);
                 return Ok(());
             }
-            let pcm = recording_assets::transcription_pcm(&self.root, id)?;
+            let pcm = recording_assets::transcription_pcm_with_decoder(
+                &self.root,
+                id,
+                self.device.decoder_factory(),
+            )?;
             self.start_file_speech(id, pcm)?;
             self.auto_transcribe.remove(id);
             return Ok(());
@@ -231,15 +240,18 @@ impl KoeRuntime {
                         } else {
                             format!("{new_id}-dji-tx2")
                         };
+                        let _ = self.ensure_opus_preview(src_asset)?;
                         recording_assets::clone_audio(&self.root, src_asset, &dst_asset)?;
                         lane.asset_id = Some(dst_asset);
                     }
                     cloned_tx_lanes.push(lane);
                 }
                 if !cloned_primary {
+                    let _ = self.ensure_opus_preview(id)?;
                     recording_assets::clone_audio(&self.root, id, &new_id)?;
                 }
             } else {
+                let _ = self.ensure_opus_preview(id)?;
                 recording_assets::clone_audio(&self.root, id, &new_id)?;
             }
             self.refresh_audio_storage_summary();
@@ -283,10 +295,15 @@ impl KoeRuntime {
                     tracks
                 })
             });
+        let factory = self.device.decoder_factory();
         let pcm16 = if let Some(tracks) = &dji_tracks {
-            recording_assets::transcription_pcm(&self.root, &tracks[0].asset_id)?
+            recording_assets::transcription_pcm_with_decoder(
+                &self.root,
+                &tracks[0].asset_id,
+                factory,
+            )?
         } else {
-            recording_assets::transcription_pcm(&self.root, id)?
+            recording_assets::transcription_pcm_with_decoder(&self.root, id, factory)?
         };
         let timeout = Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
         let key = self.store.transact(|w| {
@@ -725,9 +742,12 @@ impl KoeRuntime {
                     }
                     plan.current_index += 1;
                     if let Some(next_track) = plan.tracks.get(plan.current_index) {
-                        let pcm16 =
-                            recording_assets::transcription_pcm(&self.root, &next_track.asset_id)
-                                .map_err(CompletionError::Invalid)?;
+                        let pcm16 = recording_assets::transcription_pcm_with_decoder(
+                            &self.root,
+                            &next_track.asset_id,
+                            self.device.decoder_factory(),
+                        )
+                        .map_err(CompletionError::Invalid)?;
                         let timeout =
                             Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
                         plan.energy.push(dji_bleed::SpeakerEnergy::new(&next_track.speaker, next_track.offset_ms, &pcm16));
