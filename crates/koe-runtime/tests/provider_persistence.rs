@@ -883,9 +883,8 @@ fn non_realtime_deepseek_asr_defers_live_capture_and_transcribes_saved_audio() {
     while Instant::now() < deadline {
         runtime.poll_timers(50, 105);
         if runtime
-            .workspace()
             .record(&rec_id)
-            .is_some_and(|r| r.aggregate.spine.segments().iter().any(|s| s.text == "DeepSeek 静音切段转写结果"))
+            .is_some_and(|r| r.aggregate.spine.iter().any(|s| s.text == "DeepSeek 静音切段转写结果"))
         {
             transcribed = true;
             break;
@@ -1569,7 +1568,7 @@ fn summary_and_live_summary_requests_include_persisted_minutes_vocabulary() {
     while Instant::now() < deadline {
         runtime.poll_timers(50, 200);
         if matches!(
-            runtime.workspace().record(&record_id).unwrap().analysis,
+            runtime.record(&record_id).unwrap().analysis,
             koe_engine::product::AnalysisState::Ready { .. }
         ) {
             break;
@@ -1577,7 +1576,7 @@ fn summary_and_live_summary_requests_include_persisted_minutes_vocabulary() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(matches!(
-        runtime.workspace().record(&record_id).unwrap().analysis,
+        runtime.record(&record_id).unwrap().analysis,
         koe_engine::product::AnalysisState::Ready { .. }
     ));
 
@@ -1649,7 +1648,7 @@ fn summary_and_live_summary_requests_include_persisted_minutes_vocabulary() {
     while Instant::now() < live_deadline {
         runtime.poll_timers(50, 220);
         if matches!(
-            runtime.workspace().record(&live_record_id).unwrap().live_summary,
+            runtime.record(&live_record_id).unwrap().live_summary,
             koe_engine::product::AnalysisState::Ready { .. }
         ) {
             break;
@@ -1657,7 +1656,7 @@ fn summary_and_live_summary_requests_include_persisted_minutes_vocabulary() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(matches!(
-        runtime.workspace().record(&live_record_id).unwrap().live_summary,
+        runtime.record(&live_record_id).unwrap().live_summary,
         koe_engine::product::AnalysisState::Ready { .. }
     ));
 

@@ -30,7 +30,7 @@ pub use transcript_edit::{
     TranscriptEditReceipt, sanitize_speaker_lossy,
 };
 mod trash;
-pub use trash::{PurgeReceipt, RecordRetention, TRASH_RETENTION_MS};
+pub use trash::PurgeReceipt;
 mod day_timeline;
 pub use day_timeline::{
     ADJOINING_EVENT_MERGE_GAP_SEC, DayEventBlock, DayPauseSpan, DayTimeline, DayTimelineSpan,
@@ -43,6 +43,7 @@ pub use markdown_export::{MarkdownExportOptions, format_day_markdown, format_rec
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::NonZeroU64;
 use std::ops::Index;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -284,6 +285,88 @@ pub struct AllDaySegment {
     pub ordinal: u64,
 }
 
+/// Retention window for soft-deleted recordings in milliseconds (30 days).
+pub const TRASH_RETENTION_MS: u64 = 30 * 86_400_000;
+
+/// Exclusive retention and accidental-deletion protection state of a recording.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RecordRetention {
+    /// Normal live recording visible across workspace views and search.
+    #[default]
+    Active,
+    /// Live recording locked against soft-delete and permanent purge.
+    Archived,
+    /// Soft-deleted recording held in the 30-day trash.
+    Trashed {
+        /// Non-zero soft-deletion timestamp in Unix milliseconds.
+        trashed_at_ms: NonZeroU64,
+    },
+}
+
+impl RecordRetention {
+    /// Constructs a validated retention state from persisted boundary values.
+    pub fn from_persisted(
+        archived: bool,
+        trashed_at_ms: Option<u64>,
+    ) -> Result<Self, ProductError> {
+        match (archived, trashed_at_ms) {
+            (false, None) => Ok(Self::Active),
+            (true, None) => Ok(Self::Archived),
+            (false, Some(ms)) => NonZeroU64::new(ms)
+                .map(|trashed_at_ms| Self::Trashed { trashed_at_ms })
+                .ok_or(ProductError::InvalidPersistedState),
+            (true, Some(_)) => Err(ProductError::InvalidPersistedState),
+        }
+    }
+
+    /// Returns `true` when the recording is `Active` or `Archived`.
+    #[must_use]
+    pub const fn is_live(self) -> bool {
+        !matches!(self, Self::Trashed { .. })
+    }
+
+    /// Returns `true` when archive protection is enabled.
+    #[must_use]
+    pub const fn is_archived(self) -> bool {
+        matches!(self, Self::Archived)
+    }
+
+    /// Returns `true` when the recording is currently in the 30-day trash.
+    #[must_use]
+    pub const fn is_trashed(self) -> bool {
+        matches!(self, Self::Trashed { .. })
+    }
+
+    /// Returns the soft-deletion timestamp in Unix milliseconds if trashed.
+    #[must_use]
+    pub const fn trashed_at_ms(self) -> Option<u64> {
+        match self {
+            Self::Trashed { trashed_at_ms } => Some(trashed_at_ms.get()),
+            Self::Active | Self::Archived => None,
+        }
+    }
+
+    /// Returns the Unix millisecond timestamp when 30-day trash retention expires.
+    #[must_use]
+    pub const fn expires_at_ms(self) -> Option<u64> {
+        match self {
+            Self::Trashed { trashed_at_ms } => {
+                Some(trashed_at_ms.get().saturating_add(TRASH_RETENTION_MS))
+            }
+            Self::Active | Self::Archived => None,
+        }
+    }
+
+    /// Returns `true` when the recording is trashed and `now_ms >= expires_at_ms`.
+    #[must_use]
+    pub const fn is_expired_at(self, now_ms: u64) -> bool {
+        match self.expires_at_ms() {
+            Some(expires_at_ms) => now_ms >= expires_at_ms,
+            None => false,
+        }
+    }
+}
+
 /// One recording's content and processing state. Mutations belong to ProductWorkspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductRecord {
@@ -315,6 +398,46 @@ pub struct ProductRecord {
     retention: RecordRetention,
     final_keys: BTreeMap<String, SegmentId>,
     completed_request: Option<RequestKey>,
+}
+
+impl ProductRecord {
+    /// Current retention state of this recording.
+    #[must_use]
+    pub const fn retention(&self) -> RecordRetention {
+        self.retention
+    }
+
+    /// Returns `true` when this recording is not in the trash.
+    #[must_use]
+    pub const fn is_live(&self) -> bool {
+        self.retention.is_live()
+    }
+
+    /// Returns `true` when this recording is locked by archive protection.
+    #[must_use]
+    pub const fn is_archived(&self) -> bool {
+        self.retention.is_archived()
+    }
+
+    /// Returns `true` when this recording is in the 30-day trash.
+    #[must_use]
+    pub const fn is_trashed(&self) -> bool {
+        self.retention.is_trashed()
+    }
+
+    /// Restores validated retention state during workspace reconstruction.
+    pub fn restore_retention(&mut self, retention: RecordRetention) {
+        self.retention = retention;
+    }
+
+    /// Rejects live mutations when this recording is in the trash.
+    pub fn ensure_live(&self) -> Result<(), ProductError> {
+        if self.is_trashed() {
+            Err(ProductError::RecordTrashed)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// An immutable, source-scoped provider request produced by a question.
@@ -491,6 +614,10 @@ impl VersionedRecords {
         self.values.values().map(Arc::as_ref)
     }
 
+    pub(super) fn version(&self, id: &str) -> Option<u64> {
+        self.versions.get(id).copied()
+    }
+
     fn insert(&mut self, id: RecordId, record: ProductRecord) -> Option<Arc<ProductRecord>> {
         self.versions.insert(id.clone(), next_record_version());
         self.values.insert(id, Arc::new(record))
@@ -591,7 +718,7 @@ impl ProductWorkspace {
     /// unknown recordings return `None`. Versions are never persisted.
     #[must_use]
     pub fn record_version(&self, id: &str) -> Option<u64> {
-        self.records.versions.get(id).copied()
+        self.records.version(id)
     }
 
     /// One immutable recording.
@@ -623,6 +750,16 @@ impl ProductWorkspace {
             quote: segment.text.clone(),
             start_ms: segment.start_ms,
         })
+    }
+
+    /// Resolves a source only when its owning recording is live.
+    pub fn resolve_live_source(&self, source: &SourceRef) -> Result<Evidence, ProductError> {
+        let record = self
+            .records
+            .get(&source.record_id)
+            .ok_or(ProductError::InvalidSource)?;
+        record.ensure_live()?;
+        self.resolve_source(source)
     }
 
     /// Creates a review candidate, preserving an existing equivalent candidate and its decision.
@@ -775,7 +912,7 @@ impl ProductWorkspace {
         let mut index = WorkspaceSearchIndex::default();
         for (id, record) in &self.records {
             if record.is_live() && scope.is_none_or(|wanted| id == wanted) {
-                index.upsert_transcript(id, &record.title, record.aggregate.spine.segments());
+                index.upsert_spine(id, &record.title, &record.aggregate.spine);
             }
         }
         index

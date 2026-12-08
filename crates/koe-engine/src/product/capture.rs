@@ -99,6 +99,21 @@ impl ProductRecord {
         self.capture_lanes = lanes;
         Ok(())
     }
+
+    /// Returns all candidate audio basenames owned by this recording.
+    #[must_use]
+    pub fn owned_audio_filenames(&self) -> BTreeSet<String> {
+        let mut files = BTreeSet::new();
+        let id = &self.aggregate.recording_id;
+        files.insert(format!("{id}.wav"));
+        files.insert(format!("{id}.opus"));
+        for lane in &self.capture_lanes {
+            if let Some(asset_id) = &lane.asset_id {
+                files.insert(format!("{asset_id}.wav"));
+            }
+        }
+        files
+    }
 }
 impl ProductWorkspace {
     /// Attaches durable per-lane outcomes within the same transaction as record creation.

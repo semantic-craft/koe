@@ -11,8 +11,9 @@ impl KoeRuntime {
             return Err(error.clone());
         }
         match self
-            .workspace()
-            .provider_configuration()
+            .store
+            .state()
+            .provider
             .meeting_audio_policy
         {
             MeetingAudioPolicy::CloudAllowed => Ok(()),
@@ -29,10 +30,10 @@ impl KoeRuntime {
         let revoke = policy == MeetingAudioPolicy::LocalOnly || self.audio_policy_error.is_some();
         if revoke {
             self.audio_policy_error = Some("音频上传已暂停；策略尚未保存，请重新设置。".into());
-            let workspace = self.store.workspace();
-            let configured = &workspace.provider_configuration().speech_engine;
+            let store = &self.store;
+            let configured = &store.state().provider.speech_engine;
             self.auto_transcribe.retain(|id| {
-                workspace.record(id).is_some_and(|record| {
+                store.record(id).is_some_and(|record| {
                     super::is_free_local_speech_engine(crate::speech::record_effective_speech_engine(record, configured))
                 })
             });

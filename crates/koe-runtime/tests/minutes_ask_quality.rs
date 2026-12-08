@@ -148,7 +148,7 @@ fn summarize_fixture(
     let request = requests.recv_timeout(WAIT).unwrap();
     wait_for(runtime, |runtime| {
         !matches!(
-            runtime.workspace().record(&id).unwrap().analysis,
+            runtime.record(&id).unwrap().analysis,
             AnalysisState::Pending { .. }
         )
     });
@@ -190,7 +190,7 @@ fn summary_rejection_reports_a_safe_grounding_category() {
     let (id, _) = summarize_fixture(&mut runtime, &requests, "private transcript 80%");
     worker.join().unwrap();
     assert!(matches!(
-        runtime.workspace().record(&id).unwrap().analysis,
+        runtime.record(&id).unwrap().analysis,
         AnalysisState::Failed { .. }
     ));
     let error = runtime.snapshot(NOW)["error"].as_str().unwrap().to_owned();
@@ -235,7 +235,7 @@ fn ask_recovers_title_hits_neighbors_and_combined_citations() {
             json!({"type":"ask","question":question,"scope":"all"}),
         );
         assert!(
-            runtime.workspace().pending_ask().is_some(),
+            runtime.store_state().pending_ask.is_some(),
             "no provider request for {question}"
         );
         let request = requests.recv_timeout(WAIT).unwrap();
@@ -248,7 +248,7 @@ fn ask_recovers_title_hits_neighbors_and_combined_citations() {
         wait_for(&mut runtime, |runtime| {
             runtime.snapshot(NOW)["ask"]["phase"] == phase
         });
-        let last = runtime.workspace().ask_session().messages.last().unwrap();
+        let last = runtime.store_state().ask_session.messages.last().unwrap();
         assert_eq!(last.sources.len(), if phase == "ready" { 2 } else { 0 });
     }
     worker.join().unwrap();
@@ -463,7 +463,7 @@ fn scoped_cloud_ask_excludes_prior_local_turns_from_other_records() {
             &mut runtime,
             json!({"type":"ask","scope":"record","recordId":id,"question":question}),
         );
-        let answer = runtime.workspace().ask_session().messages.last().unwrap();
+        let answer = runtime.store_state().ask_session.messages.last().unwrap();
         assert_eq!(answer.text.contains(private), contains_private);
         assert!(answer
             .sources
@@ -579,14 +579,14 @@ fn scoped_cloud_ask_does_not_send_purged_quotes_from_local_all_history() {
         &mut runtime,
         json!({"type":"ask","scope":"all","question":"delivery"}),
     );
-    let original = runtime.workspace().ask_session().messages.last().unwrap();
+    let original = runtime.store_state().ask_session.messages.last().unwrap();
     assert_eq!(original.sources.len(), 2);
     assert!(original.text.contains(private) && original.text.contains(retained));
     send(&mut runtime, json!({"type":"trash_record","recordId":"a"}));
     send(&mut runtime, json!({"type":"purge_record","recordId":"a"}));
-    assert!(runtime.workspace().record("a").is_none());
+    assert!(runtime.record("a").is_none());
     assert_eq!(
-        runtime.workspace().ask_session().messages[1].sources[0]
+        runtime.store_state().ask_session.messages[1].sources[0]
             .source
             .recording_key,
         "b"

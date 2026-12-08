@@ -17,7 +17,6 @@ use crate::*;
 use koe_engine::{
     context::{AskRole, AskStatus},
     session::TransferPhaseTag,
-    transport::OPUS_FRAME_BYTES,
 };
 use serde::{ser::SerializeSeq, Serialize, Serializer};
 use serde_json::value::{to_raw_value, RawValue};
@@ -417,7 +416,7 @@ fn serialize_value<T: Serialize>(value: T) -> Value {
 
 impl KoeRuntime {
     pub(crate) fn sorted_records(&self) -> Vec<&ProductRecord> {
-        let mut records: Vec<_> = self.workspace().records().values().collect();
+        let mut records = self.store.query_records(RecordQuery::All);
         records.sort_by(|a, b| {
             b.aggregate
                 .created_at_epoch_sec
@@ -443,14 +442,12 @@ impl KoeRuntime {
             record
                 .aggregate
                 .spine
-                .segments()
                 .last()
                 .map(|s| s.text.as_str())
         } else {
             record
                 .aggregate
                 .spine
-                .segments()
                 .first()
                 .map(|s| s.text.as_str())
         }
@@ -501,7 +498,7 @@ impl KoeRuntime {
 
     fn sourced_items(&self) -> SourcedItems<'_> {
         let mut projected = SourcedItems::default();
-        for item in self.workspace().items().values() {
+        for item in self.store.state().items.values() {
             let sources: Vec<_> = item
                 .sources
                 .iter()
@@ -557,7 +554,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn ask_phase(&self) -> &'static str {
-        let ask = self.workspace().ask_session();
+        let ask = self.store.state().ask_session;
         if ask.in_flight {
             "pending"
         } else if ask
@@ -574,7 +571,8 @@ impl KoeRuntime {
     }
 
     fn ask_dto(&self) -> AskSnapshotDto<'_> {
-        let ask = self.workspace().ask_session();
+        let state = self.store.state();
+        let ask = state.ask_session;
         let messages: Vec<_> = ask
             .messages
             .iter()
@@ -599,7 +597,7 @@ impl KoeRuntime {
                 }
             })
             .collect();
-        let (scope, record_id) = match self.workspace().ask_scope() {
+        let (scope, record_id) = match state.ask_scope {
             SearchScope::All => ("all", None),
             SearchScope::Record(id) => ("record", Some(id.as_str())),
         };
@@ -616,7 +614,7 @@ impl KoeRuntime {
     }
 
     fn provider_dto(&self) -> ProviderSnapshotDto<'_> {
-        let config = self.workspace().provider_configuration();
+        let config = self.store.state().provider;
         ProviderSnapshotDto {
             meeting_audio_policy: config.meeting_audio_policy.as_str(),
             meeting_audio_policy_error: self.audio_policy_error.as_deref(),
@@ -668,7 +666,8 @@ impl KoeRuntime {
         selection: &CaptureSelection,
     ) -> ProjectionKey {
         let device = &self.device.session;
-        let rows = self.workspace().records().values().map(|r| {
+        let store_state = self.store.state();
+        let rows = self.store.query_records(RecordQuery::All).into_iter().map(|r| {
             let date = (self.env.tz_offset_secs().is_none() && r.is_live() && r.mode == RecordMode::AllDay)
                 .then(|| self.local_date(r.aggregate.created_at_epoch_sec)).flatten();
             (trash_remaining_days(r, now), r.is_live() && self.record_can_trash(r), date)
@@ -683,7 +682,7 @@ impl KoeRuntime {
         let active_captures: Vec<_> = self.captures.active.iter().collect();
         let dji_case_summary = self.dji_case.picker_summary();
         let state = serde_json::json!([
-            [self.workspace().revision(), now == 0, self.env.tz_offset_secs(), self.local_date(now).map(|d| d.to_string())],
+            [store_state.revision, now == 0, self.env.tz_offset_secs(), self.local_date(now).map(|d| d.to_string())],
             live, self.selection.selected_quick_note_record,
             self.selection.selected_all_day_date, self.selection.selected_live_minutes_record,
             [self.is_quitting(), self.store.requires_reopen(), self.text_provider_configured()],
@@ -709,7 +708,7 @@ impl KoeRuntime {
     ) -> FragmentResult {
         let key = self.projection_key(now, (live_record_id, live_duration_ms), microphone, capture_selection);
         if let Some((old, cached)) = self.projection_cache.0.borrow().as_ref() {
-            if self.workspace().revision() != u64::MAX && *old == key {
+            if self.store.state().revision != u64::MAX && *old == key {
                 return Ok(cached.clone());
             }
         }
@@ -720,12 +719,7 @@ impl KoeRuntime {
             .filter(|r| r.is_live())
             .map(|record| self.live_record_row_dto(record, live_record_id, live_duration_ms))
             .collect();
-        let mut trashed_records: Vec<_> = self
-            .workspace()
-            .records()
-            .values()
-            .filter(|r| r.is_trashed())
-            .collect();
+        let mut trashed_records = self.store.query_records(RecordQuery::Trashed);
         trashed_records.sort_by(|a, b| {
             b.retention()
                 .trashed_at_ms()
@@ -746,7 +740,6 @@ impl KoeRuntime {
                 let preview = record
                     .aggregate
                     .spine
-                    .segments()
                     .first()
                     .map(|s| s.text.chars().take(100).collect::<String>())
                     .unwrap_or_default();
@@ -827,7 +820,7 @@ impl KoeRuntime {
             .location
             .record
             .as_deref()
-            .and_then(|id| self.workspace().record(id))
+            .and_then(|id| self.store.record(id))
             .filter(|r| r.is_live())
             .map(|r| {
                 self.detail_dto(
@@ -880,7 +873,6 @@ impl KoeRuntime {
         };
         let segments: Vec<_> = aggregate
             .spine
-            .segments()
             .iter()
             .map(TranscriptLine::from)
             .collect();
@@ -894,8 +886,9 @@ impl KoeRuntime {
             })
             .collect();
         let imported = self
-            .workspace()
-            .migrations()
+            .store
+            .state()
+            .migrations
             .iter()
             .flat_map(|migration| &migration.summaries)
             .filter(|summary| summary.record_id == aggregate.recording_id)
@@ -907,12 +900,7 @@ impl KoeRuntime {
             .collect();
         let mut highlighted = record.highlighted_segments.clone();
         for mark in &aggregate.bookmarks {
-            if let Some(segment) = aggregate
-                .spine
-                .segments()
-                .iter()
-                .find(|s| s.start_ms <= *mark && *mark <= s.end_ms)
-            {
+            if let Some(segment) = aggregate.spine.segment_covering_ms(*mark) {
                 highlighted.insert(segment.id);
             }
         }
@@ -1038,20 +1026,23 @@ impl KoeRuntime {
 
     pub(crate) fn live_bean_capture_progress(&self) -> (Option<&str>, u64) {
         let device = &self.device.session;
-        let live_record_id = device
-            .active_file_id
-            .and_then(|fid| self.captures.active.get(&fid))
+        let live_record_id = self
+            .captures
+            .active
+            .iter()
+            .find(|&(&fid, _)| device.is_file_in_flight(fid))
+            .map(|(_, id)| id)
             .or_else(|| self.captures.active.values().next())
             .map(String::as_str);
         let live_duration_ms = if device.device_recording_active
             || matches!(device.transfer.phase, TransferPhaseTag::StreamingRealtime)
         {
-            let opus_ms = ((device.opus_buffer.len() / OPUS_FRAME_BYTES) as u64) * 20;
+            let opus_ms = u64::from(device.received_slice_count()) * 20;
             let pcm_ms = live_record_id
                 .and_then(|id| self.captures.sessions.get(id))
                 .map_or(0, |c| c.captured_pcm_bytes / 32);
             let record_ms = live_record_id
-                .and_then(|id| self.workspace().record(id))
+                .and_then(|id| self.store.record(id))
                 .map_or(0, |r| r.aggregate.duration_ms);
             opus_ms.max(pcm_ms).max(record_ms)
         } else {
@@ -1061,7 +1052,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn record_detail_json(&self, id: &str) -> Result<Value, String> {
-        let record = self.workspace().record(id).ok_or("记录不存在")?;
+        let record = self.store.record(id).ok_or("记录不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
         let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
         Ok(serialize_value(self.detail_dto(

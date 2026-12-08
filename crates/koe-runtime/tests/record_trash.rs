@@ -13,7 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use koe_client_services::recording_assets;
 use koe_engine::crypto::DeviceCrypto;
 use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
-use koe_engine::product::{AnalysisState, SearchScope};
+use koe_engine::product::AnalysisState;
 use koe_engine::session::REAL_OPUS_20MS_440HZ_PACKET;
 use koe_engine::transport::OPUS_FRAME_BYTES;
 use koe_engine::wav::OpusWave;
@@ -501,15 +501,15 @@ fn soft_delete_stops_playback_hides_across_views_and_restores_tasks_and_audio_in
         dispatch_raw(&mut runtime, json!({"type": "playback", "isPlaying": true}), NOW)["error"]
             .is_string()
     );
-    assert!(runtime
-        .workspace()
-        .search(&SearchScope::All, "原型方案", 10)
-        .unwrap()
-        .is_empty());
-    assert!(runtime
-        .workspace()
-        .search(&SearchScope::Record(id.clone()), "原型方案", 10)
-        .is_err());
+    assert!(matches!(
+        runtime.call_mcp_tool_step("search", &json!({"query": "原型方案"}), NOW),
+        Ok(koe_runtime::McpToolCallState::Completed(Ok(ref v)))
+            if v["sources"].as_array().is_some_and(Vec::is_empty)
+    ));
+    assert!(matches!(
+        runtime.call_mcp_tool_step("search", &json!({"query": "原型方案", "record_id": id}), NOW),
+        Ok(koe_runtime::McpToolCallState::Completed(Err(_)))
+    ));
     let scoped_ask = dispatch_raw(
         &mut runtime,
         json!({"type": "ask", "question": "原型方案", "scope": "record", "recordId": id}),
@@ -795,7 +795,7 @@ fn active_microphone_ble_and_cloud_guards_block_trash_and_preserve_staging_asset
     release_chat.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !matches!(
-        runtime.workspace().record(&cloud_id).unwrap().analysis,
+        runtime.record(&cloud_id).unwrap().analysis,
         AnalysisState::Ready { .. }
     ) {
         assert!(Instant::now() < deadline);
@@ -986,7 +986,7 @@ fn permanent_purge_empty_trash_and_30_day_expiry_unlink_assets_and_survive_reope
     let reopened = dir.open();
     assert_eq!(reopened.snapshot(at_expiry)["records"], json!([]));
     assert_eq!(reopened.snapshot(at_expiry)["trashRecords"], json!([]));
-    assert!(!reopened.workspace().ask_session().messages.is_empty());
+    assert!(!reopened.store_state().ask_session.messages.is_empty());
 }
 
 #[test]
@@ -1038,11 +1038,11 @@ fn bean_tombstone_anti_resurrection_opus_custody_and_reimport_restore() {
         NOW + 3,
     );
     assert!(!bean_opus.exists());
-    assert!(runtime.workspace().is_bean_file_purged(501));
+    assert!(runtime.store_state().is_bean_file_purged(501));
 
     drop(runtime);
     let mut runtime = dir.open();
-    assert!(runtime.workspace().is_bean_file_purged(501));
+    assert!(runtime.store_state().is_bean_file_purged(501));
     connect_bean(&mut runtime, "c3", NOW + 4);
     runtime.ingest_ble_chunk(&catalog_1b0e_rx(501, 40, NOW as u32), NOW + 4);
     runtime.poll_timers(250, NOW + 4);
@@ -1059,7 +1059,7 @@ fn bean_tombstone_anti_resurrection_opus_custody_and_reimport_restore() {
         json!({"type": "device_download", "fileId": 501}),
         NOW + 5,
     );
-    assert!(!runtime.workspace().is_bean_file_purged(501));
+    assert!(!runtime.store_state().is_bean_file_purged(501));
     assert!(runtime
         .drain_outbound_ble_frames()
         .iter()
@@ -1879,14 +1879,14 @@ fn late_cloud_summary_and_stale_ask_completions_on_trashed_or_purged_records_con
             .iter()
             .any(|r| r["id"] == id));
         if purge {
-            assert!(runtime.workspace().record(&id).is_none());
+            assert!(runtime.record(&id).is_none());
             assert!(!snap["trashRecords"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|r| r["id"] == id));
         } else {
-            let record = runtime.workspace().record(&id).unwrap();
+            let record = runtime.record(&id).unwrap();
             assert!(record.is_trashed());
             assert!(record.aggregate.minutes.is_none());
         }

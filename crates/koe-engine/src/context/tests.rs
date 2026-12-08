@@ -493,7 +493,7 @@ fn append_transcript_suffix_matches_rebuild_and_rejects_invalid_suffix_atomicall
             .unwrap();
         spine.set_speaker(id, speaker.map(str::to_owned));
     }
-    let mut segments = spine.segments().to_vec();
+    let mut segments: Vec<_> = spine.iter().cloned().collect();
     segments[5].speaker = Some(String::new());
     for (segment, ordinal) in segments.iter_mut().zip([2, 3, 5, 6, 9, u32::MAX]) {
         segment.id = SegmentId::new(ordinal).unwrap();
@@ -569,4 +569,16 @@ fn append_transcript_suffix_matches_rebuild_and_rejects_invalid_suffix_atomicall
         incremental.try_to_bytes(&digest),
         rebuilt.try_to_bytes(&digest)
     );
+}
+
+#[test]
+fn sync_transcript_ignores_empty_spines() {
+    let mut index = WorkspaceSearchIndex::default();
+    let empty = crate::UtteranceSpine::default();
+    assert!(!index.sync_transcript("rec-1", None, Some(("Empty", &empty))));
+    assert!(!index.sync_transcript("rec-1", Some(("Empty", &empty)), None));
+    assert!(!index.sync_transcript("rec-1", Some(("Old", &empty)), Some(("New", &empty))));
+    assert!(index
+        .search_scoped(None, "Empty", 10, ScoringMode::default())
+        .is_empty());
 }

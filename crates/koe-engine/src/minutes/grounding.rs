@@ -428,7 +428,7 @@ pub fn validate_minutes_grounding(
     #[cfg(test)]
     record_validation_pass();
     if !spine.is_empty() && !minutes.overview.trim().is_empty() {
-        let all_ids: Vec<SegmentId> = spine.segments().iter().map(|s| s.id).collect();
+        let all_ids = spine.segment_ids();
         validate_claim_grounding_inner(&minutes.overview, &all_ids, spine, false)?;
     }
 

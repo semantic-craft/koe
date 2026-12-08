@@ -23,25 +23,21 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-pub mod commands;
+pub mod audio;
 pub mod context;
-pub mod crypto;
 pub mod dji;
 pub mod domain;
-pub mod frame;
-pub mod hash;
 pub mod koepack;
 pub mod minutes;
-pub mod models;
-pub mod ogg_opus;
-pub mod prng;
 pub mod product;
+pub mod protocol;
+pub mod security;
 pub mod session;
-pub mod slice_marks;
-pub mod transport;
-pub mod vad;
 pub mod version;
-pub mod wav;
+
+pub use audio::{ogg_opus, vad, wav};
+pub use protocol::{commands, frame, models, slice_marks, transport};
+pub use security::{crypto, hash, prng};
 
 pub use koepack::{
     decode_koepack, MaterialPack, MaterialPackError, PackMaterialMeta, PackMinutes,

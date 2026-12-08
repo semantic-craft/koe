@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use koe_engine::product::AnalysisState;
-use koe_runtime::KoeRuntime;
+use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -250,8 +250,8 @@ fn check_import_summary(case: bool) {
         command(&mut runtime, json!({"type":"dji_volumes_changed","volumes":[{
             "volumeId":"case","label":"NO NAME","mountPath":volume.0,"isRemovable":true,"relativeWavPaths":[name]
         }]}));
-        poll_until(&mut runtime, |rt| rt.workspace().records().values().any(|r| r.has_pending_analysis()));
-        runtime.workspace().records().keys().next().unwrap().clone()
+        poll_until(&mut runtime, |rt| rt.query_records(RecordQuery::All).into_iter().any(|r| r.has_pending_analysis()));
+        runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone()
     } else {
         let imported = command(&mut runtime, json!({"type":"import_file","path":input}));
         let id = imported["selectedRecordId"].as_str().unwrap().to_string();
@@ -269,7 +269,7 @@ fn check_import_summary(case: bool) {
     release_finals.send(()).unwrap();
     let completed = poll_until(&mut runtime, |runtime| {
         matches!(
-            runtime.workspace().record(&recording).unwrap().analysis,
+            runtime.record(&recording).unwrap().analysis,
             AnalysisState::Ready { .. }
         )
     });
@@ -351,7 +351,7 @@ fn invalid_cloud_citations_fail_without_mutating_recording_evidence() {
         &mut runtime,
         json!({"type":"configure_provider","apiKey":TEST_KEY,"model":"wire-fixture-model","chatEndpoint":chat_endpoint}),
     );
-    let before = runtime.workspace().record(&recording).unwrap().clone();
+    let before = runtime.record(&recording).unwrap().clone();
     command(
         &mut runtime,
         json!({"type":"ask","question":"Mina","scope":"record","recordId":recording}),
@@ -367,13 +367,13 @@ fn invalid_cloud_citations_fail_without_mutating_recording_evidence() {
         .unwrap();
     assert!(last["sources"].as_array().unwrap().is_empty());
     assert!(!last["text"].as_str().unwrap().contains("S999"));
-    assert_eq!(runtime.workspace().record(&recording).unwrap(), &before);
-    assert!(runtime.workspace().items().is_empty());
+    assert_eq!(runtime.record(&recording).unwrap(), &before);
+    assert!(runtime.store_state().items.is_empty());
     chat.join().unwrap();
     drop(runtime);
     let reopened = KoeRuntime::open(&dir.0).unwrap();
     assert_eq!(reopened.snapshot(NOW)["ask"]["phase"], "failed");
-    assert_eq!(reopened.workspace().record(&recording).unwrap(), &before);
+    assert_eq!(reopened.record(&recording).unwrap(), &before);
 }
 
 #[test]
@@ -420,13 +420,13 @@ fn successful_paid_result_survives_local_save_failure_without_resending() {
         runtime.snapshot(NOW)["error"].is_string()
     });
     assert!(blocked["error"].as_str().unwrap().contains("等待保存"));
-    let record = runtime.workspace().record(&recording).unwrap();
+    let record = runtime.record(&recording).unwrap();
     assert!(
         record.aggregate.spine.is_empty(),
         "uncommitted provider text became visible"
     );
     assert!(record.aggregate.minutes.is_none());
-    assert!(runtime.workspace().items().is_empty());
+    assert!(runtime.store_state().items.is_empty());
     assert!(
         matches!(record.analysis, AnalysisState::Pending { .. }),
         "a successful cloud result was converted to a failed provider job"
@@ -438,7 +438,7 @@ fn successful_paid_result_survives_local_save_failure_without_resending() {
     // process restart, or network retry can supply the lost result.
     let completed = poll_until(&mut runtime, |runtime| {
         matches!(
-            runtime.workspace().record(&recording).unwrap().analysis,
+            runtime.record(&recording).unwrap().analysis,
             AnalysisState::Ready { .. }
         )
     });
@@ -547,7 +547,7 @@ fn summary_validation_failure_retries_once_and_stops_after_second_invalid_respon
         command(&mut runtime, json!({"type":"summarize","recordId":id}));
         let completed = poll_until(&mut runtime, |rt| {
             matches!(
-                rt.workspace().record(&id).unwrap().analysis,
+                rt.record(&id).unwrap().analysis,
                 AnalysisState::Ready { .. }
             )
         });
@@ -576,7 +576,7 @@ fn summary_validation_failure_retries_once_and_stops_after_second_invalid_respon
         loop {
             runtime.poll_timers(5, NOW);
             if matches!(
-                runtime.workspace().record(&id).unwrap().analysis,
+                runtime.record(&id).unwrap().analysis,
                 AnalysisState::Failed { .. }
             ) && seen.load(Ordering::Relaxed) >= 2
             {

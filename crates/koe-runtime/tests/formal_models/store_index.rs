@@ -578,10 +578,9 @@ fn product_store_refines_index_model_through_failures_and_restart() {
         );
         assert_eq!(
             store
-                .workspace()
                 .record("a")
                 .map(|record| {
-                    let text = &record.aggregate.spine.segments()[0].text;
+                    let text = &record.aggregate.spine.first().unwrap().text;
                     let text = if text == "alpha" {
                         Text::Alpha
                     } else {

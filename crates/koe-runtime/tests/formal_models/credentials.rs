@@ -731,7 +731,7 @@ fn credentials_real_code_trace_replay() {
     assert!(rot1["error"].is_string());
     assert_eq!(rot1["provider"]["credentialState"], "ready");
     assert_eq!(
-        rt.workspace().provider_configuration().retired_credentials,
+        rt.store_state().provider.retired_credentials,
         vec!["kc-ref-1".to_string()]
     );
 
@@ -752,7 +752,7 @@ fn credentials_real_code_trace_replay() {
         json!({"type":"configure_provider","apiKey":"secret-3","model":"deepseek-chat"}),
     );
     assert_eq!(
-        rt.workspace().provider_configuration().retired_credentials,
+        rt.store_state().provider.retired_credentials,
         vec!["kc-ref-1".to_string(), "kc-ref-2".to_string()]
     );
     shared.lock().unwrap().fail_delete.remove("kc-ref-1");
@@ -762,7 +762,7 @@ fn credentials_real_code_trace_replay() {
     );
     assert!(partial["error"].is_string());
     assert_eq!(
-        rt.workspace().provider_configuration().retired_credentials,
+        rt.store_state().provider.retired_credentials,
         vec!["kc-ref-2".to_string()],
         "PR #605 invariant: partial cleanup must commit already-deleted retired ref"
     );
@@ -777,8 +777,7 @@ fn credentials_real_code_trace_replay() {
     );
     assert!(crash_sim["error"].is_string());
     assert!(
-        rt.workspace()
-            .provider_configuration()
+        rt.store_state().provider
             .pending_credentials
             .contains(&"kc-ref-4".to_string()),
         "failed create with blocked discard keeps ref recorded for reopen reclamation"
@@ -788,8 +787,8 @@ fn credentials_real_code_trace_replay() {
     shared.lock().unwrap().fail_delete.clear();
     let mut rt = KoeRuntime::open_with_credentials(&dir.0, Box::new(MockKeystore(shared.clone())))
         .unwrap();
-    assert!(rt.workspace().provider_configuration().pending_credentials.is_empty());
-    assert!(rt.workspace().provider_configuration().retired_credentials.is_empty());
+    assert!(rt.store_state().provider.pending_credentials.is_empty());
+    assert!(rt.store_state().provider.retired_credentials.is_empty());
     assert!(!shared.lock().unwrap().items.contains_key("kc-ref-4"));
     assert!(!shared.lock().unwrap().items.contains_key("kc-ref-2"));
     assert!(shared.lock().unwrap().items.contains_key("kc-ref-3"));
@@ -798,7 +797,7 @@ fn credentials_real_code_trace_replay() {
     assert!(cleared["error"].is_null());
     assert_eq!(cleared["provider"]["credentialState"], "cleared");
     assert_eq!(
-        rt.workspace().provider_configuration().credential,
+        rt.store_state().provider.credential,
         CredentialBinding::Cleared
     );
     drop(rt);
@@ -839,6 +838,6 @@ fn credentials_real_code_trace_replay() {
         drop(store);
         let reopened = ProductStore::open(&latch_dir.0).unwrap();
         assert!(!reopened.requires_reopen());
-        assert!(reopened.workspace().record("rec-1").is_some());
+        assert!(reopened.record("rec-1").is_some());
     }
 }

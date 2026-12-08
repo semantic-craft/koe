@@ -493,7 +493,7 @@ impl KoeRuntime {
                 break;
             }
             if progress.delivered_samples < progress.written_samples {
-                if lane == "microphone" || self.workspace().record(m.current_record_id()).is_none() {
+                if lane == "microphone" || self.store.record(m.current_record_id()).is_none() {
                     let pending = &samples[progress.delivered_samples..progress.written_samples];
                     if let Err(error) = self.deliver_microphone_pcm(lane, rate, pending) {
                         let m = self.active_capture.microphone_mut().ok_or("没有活动录音")?;
@@ -697,7 +697,7 @@ impl KoeRuntime {
         let dji_stereo_split = m.dji_stereo_split;
         let dji_tx_slot = m.dji_tx_slot;
         let uses_dji_input = m.uses_dji_input();
-        if self.workspace().record(&id).is_none() {
+        if self.store.record(&id).is_none() {
             let group = self.all_day_group(CaptureOrigin::Microphone);
             let record_title = if dji_stereo_split {
                 "DJI 双人分轨录音".to_owned()
@@ -871,7 +871,7 @@ impl KoeRuntime {
                     }
                     let id = &m.current_record_id;
                     // Rollover may have committed the old segment before opening the next spool.
-                    committed = self.workspace().record(id).is_some_and(|record| {
+                    committed = self.store.record(id).is_some_and(|record| {
                         record.capture_lanes.iter().any(|lane| lane.asset_id.is_some())
                     });
                     if committed {
@@ -880,7 +880,7 @@ impl KoeRuntime {
                         self.poll_captures();
                     } else {
                         self.cancel_capture_speech(id);
-                        if self.workspace().record(id).is_some() {
+                        if self.store.record(id).is_some() {
                             self.commit(|w| {
                                 w.trash_record(id, 1)?;
                                 w.purge_record(id).map(|_| ())

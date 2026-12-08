@@ -5,7 +5,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use koe_client_services::product_store::{ProductStore, StoreError, PRODUCT_WORKSPACE_FILE};
+use koe_client_services::product_store::{
+    ProductStore, RecordQuery, StoreError, PRODUCT_WORKSPACE_FILE,
+};
 use koe_client_services::recording_assets::reconcile_audio_directory;
 use koe_engine::domain::SegmentId;
 use koe_engine::product::*;
@@ -70,7 +72,7 @@ fn live_minutes_and_independent_paid_requests_survive_reopen_without_retry() {
     }).unwrap();
     drop(store);
     let mut store = ProductStore::open(&dir.0).unwrap();
-    let record = store.workspace().record("a").unwrap();
+    let record = store.record("a").unwrap();
     assert_eq!(
         record.analysis,
         AnalysisState::Interrupted {
@@ -87,7 +89,7 @@ fn live_minutes_and_independent_paid_requests_survive_reopen_without_retry() {
     );
     assert!(record.aggregate.minutes.is_some());
     assert!(record.is_minutes_stale());
-    assert!(store.workspace().items().is_empty());
+    assert!(store.state().items.is_empty());
     let next = store.transact(|w| w.begin_live_summary("a")).unwrap();
     assert!(next.attempt > live.attempt);
     store
@@ -96,7 +98,7 @@ fn live_minutes_and_independent_paid_requests_survive_reopen_without_retry() {
     drop(store);
     let reopened_failed = ProductStore::open(&dir.0).unwrap();
     assert_eq!(
-        reopened_failed.workspace().record("a").unwrap().live_summary,
+        reopened_failed.record("a").unwrap().live_summary,
         AnalysisState::Failed {
             key: next.clone(),
             message: "known failure".into(),
@@ -146,7 +148,7 @@ fn live_minutes_and_independent_paid_requests_survive_reopen_without_retry() {
     }
     fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     let legacy_store = ProductStore::open(&dir.0).unwrap();
-    let legacy_rec = legacy_store.workspace().record("a").unwrap();
+    let legacy_rec = legacy_store.record("a").unwrap();
     assert!(matches!(
         legacy_rec.analysis,
         AnalysisState::Interrupted { stage: None, .. }
@@ -163,7 +165,7 @@ fn live_minutes_and_independent_paid_requests_survive_reopen_without_retry() {
     fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
     let store = ProductStore::open(&dir.0).unwrap();
     assert_eq!(
-        store.workspace().record("a").unwrap().live_summary,
+        store.record("a").unwrap().live_summary,
         AnalysisState::Idle
     );
 }
@@ -195,17 +197,21 @@ fn reviews_and_cross_record_sources_survive_reopening() {
         .unwrap();
     drop(store);
     let store = ProductStore::open(&dir.0).unwrap();
-    let w = store.workspace();
-    assert_eq!(w.records().len(), 2);
+    let state = store.state();
+    assert_eq!(store.query_records(RecordQuery::All).len(), 2);
     assert_eq!(
-        w.resolve_source(&source("a")).unwrap().quote,
+        store.resolve_live_source(&source("a")).unwrap().quote,
         "alpha decision"
     );
-    assert_eq!(w.resolve_source(&source("b")).unwrap().quote, "beta report");
-    assert!(w.items()[&task].completed);
-    assert_eq!(w.items()[&memory].review, ReviewState::Accepted);
     assert_eq!(
-        w.record("a")
+        store.resolve_live_source(&source("b")).unwrap().quote,
+        "beta report"
+    );
+    assert!(state.items[&task].completed);
+    assert_eq!(state.items[&memory].review, ReviewState::Accepted);
+    assert_eq!(
+        store
+            .record("a")
             .unwrap()
             .highlighted_segments
             .iter()
@@ -214,7 +220,7 @@ fn reviews_and_cross_record_sources_survive_reopening() {
         vec![SegmentId::new(2).unwrap()]
     );
     assert_eq!(
-        w.ask_session().messages.last().unwrap().sources[0]
+        state.ask_session.messages.last().unwrap().sources[0]
             .source
             .recording_key,
         "b"
@@ -233,14 +239,13 @@ fn failed_persistence_rolls_back_memory_and_does_not_report_saved() {
     assert!(store
         .transact(|w| w.rename_record("a", "not saved"))
         .is_err());
-    assert_eq!(store.workspace().record("a").unwrap().title, "a");
+    assert_eq!(store.record("a").unwrap().title, "a");
     fs::remove_dir(&path).unwrap();
     fs::write(&path, &before).unwrap();
     drop(store);
     assert_eq!(
         ProductStore::open(&dir.0)
             .unwrap()
-            .workspace()
             .record("a")
             .unwrap()
             .title,
@@ -274,17 +279,17 @@ fn restart_preserves_partial_finals_and_marks_unknown_requests_interrupted() {
     drop(store);
     let mut store = ProductStore::open(&dir.0).unwrap();
     assert!(matches!(
-        &store.workspace().record("a").unwrap().analysis,
+        &store.record("a").unwrap().analysis,
         AnalysisState::Interrupted {
             key: current,
             stage: Some(AnalysisStage::Transcribing),
         } if current == &key
     ));
     assert_eq!(
-        store.workspace().record("a").unwrap().aggregate.spine.len(),
+        store.record("a").unwrap().aggregate.spine.len(),
         2
     );
-    assert!(store.workspace().pending_ask().is_none());
+    assert!(store.state().pending_ask.is_none());
     assert!(store
         .transact(|w| w.accept_transcript(&key, "two", "stale", 2000, 3000, "asr"))
         .is_err());
@@ -322,13 +327,12 @@ fn changed_inflight_evidence_does_not_make_the_store_unreadable() {
         ProductStore::open(&dir.0).expect("a legitimate in-flight edit must remain recoverable");
     assert_eq!(
         store
-            .workspace()
-            .resolve_source(&source("a"))
+            .resolve_live_source(&source("a"))
             .unwrap()
             .quote,
         "alpha revised"
     );
-    assert!(store.workspace().pending_ask().is_none());
+    assert!(store.state().pending_ask.is_none());
 }
 
 #[test]
@@ -371,14 +375,13 @@ fn retention_and_tombstones_round_trip_with_legacy_compatibility_and_corruption_
     drop(store);
 
     let reopened = ProductStore::open(&dir.0).unwrap();
-    let ws = reopened.workspace();
-    assert!(ws.record("arch").unwrap().is_archived());
-    assert!(ws.record("trash").unwrap().is_trashed());
+    assert!(reopened.record("arch").unwrap().is_archived());
+    assert!(reopened.record("trash").unwrap().is_trashed());
     assert_eq!(
-        ws.record("trash").unwrap().retention().trashed_at_ms(),
+        reopened.record("trash").unwrap().retention().trashed_at_ms(),
         Some(77_000)
     );
-    assert!(ws.is_bean_file_purged(42));
+    assert!(reopened.state().is_bean_file_purged(42));
     drop(reopened);
 
     let json_path = dir.0.join(PRODUCT_WORKSPACE_FILE);
@@ -397,18 +400,17 @@ fn retention_and_tombstones_round_trip_with_legacy_compatibility_and_corruption_
     fs::write(&json_path, serde_json::to_string(&legacy_val).unwrap()).unwrap();
     let legacy_store = ProductStore::open(&dir.0).unwrap();
     assert_eq!(
-        legacy_store.workspace().record("arch").unwrap().retention(),
+        legacy_store.record("arch").unwrap().retention(),
         RecordRetention::Active
     );
     assert_eq!(
         legacy_store
-            .workspace()
             .record("trash")
             .unwrap()
             .retention(),
         RecordRetention::Active
     );
-    assert!(legacy_store.workspace().purged_bean_file_ids().is_empty());
+    assert!(legacy_store.state().purged_bean_file_ids.is_empty());
     drop(legacy_store);
 
     let mut contradictory: serde_json::Value = serde_json::from_str(&baseline_raw).unwrap();
@@ -533,9 +535,9 @@ fn edited_segments_stale_minutes_and_legacy_v1_records_round_trip_cleanly() {
     assert!(saved_val["records"][0]["minutes_revision"].is_u64());
 
     let reopened = ProductStore::open(&dir.0).unwrap();
-    let rec = reopened.workspace().record("m1").unwrap();
+    let rec = reopened.record("m1").unwrap();
     assert!(rec.is_minutes_stale());
-    let seg0 = &rec.aggregate.spine.segments()[0];
+    let seg0 = rec.aggregate.spine.first().unwrap();
     assert!(seg0.is_edited());
     assert_eq!(seg0.text, "Cicada 模块按85%灰度上线。");
     assert_eq!(seg0.asr_text(), "西卡达模块按80%灰度上线。");
@@ -576,7 +578,7 @@ fn edited_segments_stale_minutes_and_legacy_v1_records_round_trip_cleanly() {
     fs::write(&json_path, serde_json::to_string(&legacy_val).unwrap()).unwrap();
 
     let legacy_reopened = ProductStore::open(&dir.0).unwrap();
-    let legacy_rec = legacy_reopened.workspace().record("m1").unwrap();
+    let legacy_rec = legacy_reopened.record("m1").unwrap();
     assert!(!legacy_rec.is_minutes_stale());
     assert_eq!(
         legacy_rec.minutes_revision(),
@@ -601,23 +603,24 @@ fn edited_segments_stale_minutes_and_legacy_v1_records_round_trip_cleanly() {
     fs::write(&json_path, serde_json::to_string(&redundant_orig).unwrap()).unwrap();
 
     let mut healed_store = ProductStore::open(&dir.0).unwrap();
-    let healed_seg0 = &healed_store
-        .workspace()
+    let healed_seg0 = healed_store
         .record("m1")
         .unwrap()
         .aggregate
         .spine
-        .segments()[0];
+        .first()
+        .unwrap();
     assert!(!healed_seg0.is_edited());
     assert_eq!(healed_seg0.original_text, None);
     assert_eq!(healed_seg0.speaker.as_deref(), Some("发言人 1"));
-    let healed_seg1 = &healed_store
-        .workspace()
+    let healed_seg1 = healed_store
         .record("m1")
         .unwrap()
         .aggregate
         .spine
-        .segments()[1];
+        .iter()
+        .nth(1)
+        .unwrap();
     assert_eq!(
         healed_seg1.speaker.as_deref(),
         Some("长".repeat(MAX_SPEAKER_NAME_CHARS).as_str())
@@ -627,12 +630,12 @@ fn edited_segments_stale_minutes_and_legacy_v1_records_round_trip_cleanly() {
         .unwrap();
     assert_eq!(
         healed_store
-            .workspace()
             .record("m1")
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .speaker
             .as_deref(),
         Some("张工")
@@ -703,10 +706,10 @@ fn rename_speaker_keeps_near_cap_minutes_immutable_without_corrupting_numbers_or
     drop(store);
 
     let reopened = ProductStore::open(&dir.0).unwrap();
-    let rec = reopened.workspace().record("m-cap").unwrap();
+    let rec = reopened.record("m-cap").unwrap();
     assert!(rec.is_minutes_stale());
     assert_eq!(
-        rec.aggregate.spine.segments()[0].speaker.as_deref(),
+        rec.aggregate.spine.first().unwrap().speaker.as_deref(),
         Some("Alexandria_Product_Lead")
     );
     let mins = rec.aggregate.minutes.as_ref().unwrap();
@@ -737,13 +740,12 @@ fn ble_auto_connect_and_edited_segments_round_trip_and_accept_legacy_json() {
     drop(store);
 
     let reopened = ProductStore::open(&dir.0).unwrap();
-    let ws = reopened.workspace();
-    assert!(!ws.ble_auto_connect());
+    assert!(!reopened.state().ble_auto_connect);
     assert_eq!(
-        ws.resolve_source(&source("a")).unwrap().quote,
+        reopened.resolve_live_source(&source("a")).unwrap().quote,
         "alpha decision edited"
     );
-    assert!(ws.record("a").unwrap().is_minutes_stale());
+    assert!(reopened.record("a").unwrap().is_minutes_stale());
     drop(reopened);
 
     let json_path = dir.0.join(PRODUCT_WORKSPACE_FILE);
@@ -767,11 +769,11 @@ fn ble_auto_connect_and_edited_segments_round_trip_and_accept_legacy_json() {
     fs::write(&json_path, serde_json::to_string(&legacy_val).unwrap()).unwrap();
 
     let mut legacy = ProductStore::open(&dir.0).unwrap();
-    assert!(legacy.workspace().ble_auto_connect());
-    assert!(legacy.workspace().is_bean_file_purged(9101));
-    assert!(legacy.workspace().is_bean_file_purged(9102));
-    assert!(legacy.workspace().is_bean_file_purged(9103));
-    assert!(!legacy.workspace().purged_bean_file_ids().contains(&0));
+    assert!(legacy.state().ble_auto_connect);
+    assert!(legacy.state().is_bean_file_purged(9101));
+    assert!(legacy.state().is_bean_file_purged(9102));
+    assert!(legacy.state().is_bean_file_purged(9103));
+    assert!(!legacy.state().purged_bean_file_ids.contains(&0));
     legacy
         .transact(|w| {
             w.set_ble_auto_connect(false);
@@ -836,12 +838,11 @@ fn reopen_heals_persisted_bookmark_exceeding_duration() {
 
     let reopened = ProductStore::open(&dir.0).expect("open must succeed and heal bookmarks");
     let record = reopened
-        .workspace()
         .record("live-1794444326-1794444325-32")
         .expect("record must be preserved");
     assert_eq!(record.aggregate.duration_ms, 27_660);
     assert_eq!(record.aggregate.bookmarks, vec![12_000, 27_660]);
-    assert_eq!(record.aggregate.spine.segments().len(), 1);
+    assert_eq!(record.aggregate.spine.len(), 1);
 }
 
 #[test]
@@ -865,7 +866,7 @@ fn zero_duration_preserves_bookmarks_across_reopen_and_subsequent_finish_clamps(
             .unwrap();
     }
     let mut reopened = ProductStore::open(&dir.0).unwrap();
-    let record = reopened.workspace().record("rec-zero").unwrap();
+    let record = reopened.record("rec-zero").unwrap();
     assert_eq!(record.aggregate.duration_ms, 0);
     assert_eq!(record.aggregate.bookmarks, vec![12_000, 27_680]);
 
@@ -875,7 +876,7 @@ fn zero_duration_preserves_bookmarks_across_reopen_and_subsequent_finish_clamps(
             Ok(())
         })
         .unwrap();
-    let updated = reopened.workspace().record("rec-zero").unwrap();
+    let updated = reopened.record("rec-zero").unwrap();
     assert_eq!(updated.aggregate.duration_ms, 27_660);
     assert_eq!(updated.aggregate.bookmarks, vec![12_000, 27_660]);
 }
@@ -929,7 +930,7 @@ fn persisted_legacy_coarse_place_and_selected_format_load_cleanly_and_omit_on_sa
 
     let mut store = ProductStore::open(&dir.0).unwrap();
     {
-        let record = store.workspace().record("rec-legacy").unwrap();
+        let record = store.record("rec-legacy").unwrap();
         assert_eq!(record.title, "Legacy Record");
         assert_eq!(record.origin, RecordOrigin::Bean);
         assert_eq!(record.aggregate.file_id, 77);
@@ -938,7 +939,7 @@ fn persisted_legacy_coarse_place_and_selected_format_load_cleanly_and_omit_on_sa
         assert_eq!(record.aggregate.bookmarks, vec![0, 4_000]);
         assert_eq!(record.aggregate.spine.len(), 1);
         assert_eq!(
-            record.aggregate.spine.segments()[0].text,
+            record.aggregate.spine.first().unwrap().text,
             "legacy utterance"
         );
         assert_eq!(record.highlighted_segments.len(), 1);
@@ -956,13 +957,13 @@ fn persisted_legacy_coarse_place_and_selected_format_load_cleanly_and_omit_on_sa
     assert!(!saved_obj.contains_key("selected_format"));
 
     let reloaded = ProductStore::open(&dir.0).unwrap();
-    let record = reloaded.workspace().record("rec-legacy").unwrap();
+    let record = reloaded.record("rec-legacy").unwrap();
     assert_eq!(record.title, "Legacy Record Updated");
     assert_eq!(record.aggregate.file_id, 77);
     assert_eq!(record.aggregate.duration_ms, 15_000);
     assert_eq!(record.aggregate.bookmarks, vec![0, 4_000]);
     assert_eq!(
-        record.aggregate.spine.segments()[0].text,
+        record.aggregate.spine.first().unwrap().text,
         "legacy utterance"
     );
     assert_eq!(record.highlighted_segments.len(), 1);
@@ -1017,12 +1018,11 @@ fn record_mode_and_project_roundtrip_and_legacy_fallback_on_reopen() {
 
     let reopened = ProductStore::open(&dir.0).unwrap();
     assert_eq!(
-        reopened.workspace().record("rec-qn").unwrap().mode,
+        reopened.record("rec-qn").unwrap().mode,
         RecordMode::QuickNote
     );
     assert_eq!(
         reopened
-            .workspace()
             .record("rec-qn")
             .unwrap()
             .project
@@ -1030,11 +1030,11 @@ fn record_mode_and_project_roundtrip_and_legacy_fallback_on_reopen() {
         Some("Koe 工作区")
     );
     assert_eq!(
-        reopened.workspace().record("rec-meeting").unwrap().mode,
+        reopened.record("rec-meeting").unwrap().mode,
         RecordMode::Meeting
     );
     assert_eq!(
-        reopened.workspace().record("rec-allday").unwrap().mode,
+        reopened.record("rec-allday").unwrap().mode,
         RecordMode::AllDay
     );
     drop(reopened);
@@ -1057,7 +1057,6 @@ fn record_mode_and_project_roundtrip_and_legacy_fallback_on_reopen() {
     let mut legacy_dictation_store = ProductStore::open(&dir.0).unwrap();
     assert_eq!(
         legacy_dictation_store
-            .workspace()
             .record("rec-qn")
             .unwrap()
             .mode,
@@ -1088,17 +1087,15 @@ fn record_mode_and_project_roundtrip_and_legacy_fallback_on_reopen() {
 
     let legacy_reopened = ProductStore::open(&dir.0).unwrap();
     assert_eq!(
-        legacy_reopened.workspace().record("rec-qn").unwrap().mode,
+        legacy_reopened.record("rec-qn").unwrap().mode,
         RecordMode::QuickNote
     );
     assert!(legacy_reopened
-        .workspace()
         .record("rec-qn")
         .unwrap()
         .is_quick_note_inbox());
     assert_eq!(
         legacy_reopened
-            .workspace()
             .record("rec-allday")
             .unwrap()
             .mode,
@@ -1175,14 +1172,13 @@ fn leftover_atomic_tmp_file_does_not_prevent_reopen_or_corrupt_workspace() {
     fs::write(&suffix_residue, b"corrupt crash residue").unwrap();
 
     let mut reopened = ProductStore::open(&dir.0).unwrap();
-    assert!(!reopened.workspace().ble_auto_connect());
-    assert_eq!(reopened.workspace().records().len(), 2);
+    assert!(!reopened.state().ble_auto_connect);
+    assert_eq!(reopened.query_records(RecordQuery::All).len(), 2);
     assert_eq!(
-        reopened.workspace().resolve_source(&source("a")).unwrap().quote,
+        reopened.resolve_live_source(&source("a")).unwrap().quote,
         "alpha decision"
     );
     assert!(reopened
-        .workspace()
         .record("a")
         .unwrap()
         .highlighted_segments
@@ -1195,10 +1191,10 @@ fn leftover_atomic_tmp_file_does_not_prevent_reopen_or_corrupt_workspace() {
 
     let verified = ProductStore::open(&dir.0).unwrap();
     assert_eq!(
-        verified.workspace().record("a").unwrap().title,
+        verified.record("a").unwrap().title,
         "alpha durable"
     );
-    assert!(!verified.workspace().ble_auto_connect());
+    assert!(!verified.state().ble_auto_connect);
 }
 
 #[test]
@@ -1362,9 +1358,9 @@ fn historical_schema_corpus_round_trip_is_idempotent() {
 
     let mut store = ProductStore::open(&dir.0).unwrap();
     {
-        let ws = store.workspace();
-        assert_eq!(ws.purged_bean_file_ids(), &BTreeSet::from([401, 501, 502]));
-        let provider = ws.provider_configuration();
+        let state = store.state();
+        assert_eq!(state.purged_bean_file_ids, &BTreeSet::from([401, 501, 502]));
+        let provider = state.provider;
         assert_eq!(provider.llm_provider, LlmProvider::DeepSeek);
         assert_eq!(provider.model, DEFAULT_TEXT_MODEL);
         assert_eq!(provider.chat_endpoint, DEFAULT_DEEPSEEK_CHAT_URL);
@@ -1385,7 +1381,7 @@ fn historical_schema_corpus_round_trip_is_idempotent() {
             vec!["cred-pending-crash".to_string()]
         );
 
-        let rec = ws.record("rec-corpus-dual").unwrap();
+        let rec = store.record("rec-corpus-dual").unwrap();
         assert_eq!(rec.mode, RecordMode::QuickNote);
         assert_eq!(rec.project.as_deref(), Some("核心项目"));
         assert!(rec.is_minutes_stale());
@@ -1397,15 +1393,35 @@ fn historical_schema_corpus_round_trip_is_idempotent() {
         assert_eq!(rec.capture_lanes[1].lane, "system");
         assert_eq!(rec.capture_lanes[1].sample_rate, Some(48_000));
         assert_eq!(
-            rec.aggregate.spine.segments()[0].speaker.as_deref(),
+            rec.aggregate.spine.first().unwrap().speaker.as_deref(),
             Some("发言人 1")
         );
-        assert!(rec.aggregate.spine.segments()[0].is_edited());
+        assert!(rec.aggregate.spine.first().unwrap().is_edited());
         assert_eq!(
-            rec.aggregate.spine.segments()[1].translation.as_deref(),
+            rec.aggregate.spine.iter().nth(1).unwrap().translation.as_deref(),
             Some("Finish dual-lane playback verification by Friday.")
         );
     }
+
+    let snapshot_tuple = |store: &ProductStore| {
+        let state = store.state();
+        (
+            state.revision,
+            state.ble_auto_connect,
+            state.provider.clone(),
+            state.ask_scope.clone(),
+            state.ask_session.clone(),
+            state.pending_ask.cloned(),
+            state.purged_bean_file_ids.clone(),
+            state.items.clone(),
+            state.migrations.to_vec(),
+            store
+                .query_records(RecordQuery::All)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    };
 
     store
         .transact(|w| {
@@ -1413,7 +1429,7 @@ fn historical_schema_corpus_round_trip_is_idempotent() {
             Ok(())
         })
         .unwrap();
-    let after_commit = store.workspace().clone();
+    let after_commit = snapshot_tuple(&store);
     drop(store);
 
     let on_disk: serde_json::Value =
@@ -1427,7 +1443,7 @@ fn historical_schema_corpus_round_trip_is_idempotent() {
     assert_eq!(disk_rec["bookmarks"], serde_json::json!([4_500, 12_000]));
 
     let mut reopened = ProductStore::open(&dir.0).unwrap();
-    assert_eq!(reopened.workspace(), &after_commit);
+    assert_eq!(snapshot_tuple(&reopened), after_commit);
     reopened
         .transact(|w| {
             w.set_ble_auto_connect(false);
@@ -1438,7 +1454,7 @@ fn historical_schema_corpus_round_trip_is_idempotent() {
     drop(reopened);
 
     let reopened_again = ProductStore::open(&dir.0).unwrap();
-    assert_eq!(reopened_again.workspace(), &after_commit);
+    assert_eq!(snapshot_tuple(&reopened_again), after_commit);
     assert_eq!(fs::read_to_string(&json_path).unwrap(), second_disk_raw);
 }
 
@@ -1569,26 +1585,22 @@ fn koepack_v2_on_disk_round_trip_and_trailing_bytes_rejection() {
     );
 }
 
-fn a1_seed_fresh_percentage_minutes(store: &mut ProductStore) {
-    store
-        .transact(|w| {
-            w.insert_record("historical".into(), "旧纪要".into(), RecordOrigin::Note, 0, 100, 0)?;
-            w.append_transcript("historical", "完成率 180%", 0, 100, "manual")?;
-            let key = w.begin_analysis("historical", AnalysisStage::Summarizing)?;
-            let minutes = koe_engine::minutes::parse_meeting_minutes_json(
-                r#"{"schemaVersion":2,"title":"旧纪要","overview":"核对","topics":[],"decisions":[{"text":"完成率 180%","sources":["S1"]}],"actions":[],"questions":[]}"#,
-                &w.record("historical").unwrap().aggregate.spine,
-            ).unwrap();
-            w.complete_summary(&key, minutes)
-        })
-        .unwrap();
+fn a1_seed_fresh_percentage_minutes(w: &mut ProductWorkspace) -> Result<(), ProductError> {
+    w.insert_record("historical".into(), "旧纪要".into(), RecordOrigin::Note, 0, 100, 0)?;
+    w.append_transcript("historical", "完成率 180%", 0, 100, "manual")?;
+    let key = w.begin_analysis("historical", AnalysisStage::Summarizing)?;
+    let minutes = koe_engine::minutes::parse_meeting_minutes_json(
+        r#"{"schemaVersion":2,"title":"旧纪要","overview":"核对","topics":[],"decisions":[{"text":"完成率 180%","sources":["S1"]}],"actions":[],"questions":[]}"#,
+        &w.record("historical").unwrap().aggregate.spine,
+    ).unwrap();
+    w.complete_summary(&key, minutes)
 }
 
 #[test]
 fn a1_historical_minutes_reopen_without_current_lexical_validation() {
     let dir = Directory::new();
     let mut store = ProductStore::open(&dir.0).unwrap();
-    a1_seed_fresh_percentage_minutes(&mut store);
+    store.transact(a1_seed_fresh_percentage_minutes).unwrap();
     drop(store);
 
     let path = dir.0.join(PRODUCT_WORKSPACE_FILE);
@@ -1600,7 +1612,7 @@ fn a1_historical_minutes_reopen_without_current_lexical_validation() {
     fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
 
     let reopened = ProductStore::open(&dir.0).unwrap();
-    let record = reopened.workspace().record("historical").unwrap();
+    let record = reopened.record("historical").unwrap();
     assert!(!record.is_minutes_stale());
     let minutes = record.aggregate.minutes.as_ref().unwrap();
     assert_eq!(minutes.decisions[0].claim, "完成率 80%");
@@ -1619,10 +1631,9 @@ fn a1_historical_minutes_reopen_without_current_lexical_validation() {
 
 #[test]
 fn a1_preparsed_historical_minutes_restore_without_current_lexical_validation() {
-    let dir = Directory::new();
-    let mut store = ProductStore::open(&dir.0).unwrap();
-    a1_seed_fresh_percentage_minutes(&mut store);
-    let mut state = store.workspace().export_state();
+    let mut workspace = ProductWorkspace::new();
+    a1_seed_fresh_percentage_minutes(&mut workspace).unwrap();
+    let mut state = workspace.export_state();
     let minutes = state.records[0].aggregate.minutes.as_mut().unwrap();
     minutes.decisions[0].claim = "完成率 80%".into();
     let restored = ProductWorkspace::restore(state.clone()).unwrap();
@@ -1641,138 +1652,4 @@ fn a1_preparsed_historical_minutes_restore_without_current_lexical_validation() 
         .decisions[0]
         .citations = vec![SegmentId::new(99).unwrap()];
     assert!(ProductWorkspace::restore(state).is_err());
-}
-
-#[test]
-fn workspace_transaction_shares_untouched_records_and_preserves_snapshots() {
-    let dir = Directory::new();
-    let mut store = ProductStore::open(&dir.0).unwrap();
-    seed(&mut store);
-    let before = store.workspace().clone();
-    let a_version = before.record_version("a");
-    let b_version = before.record_version("b");
-
-    store.transact(|_| Ok(())).unwrap();
-    assert_eq!(store.workspace(), &before);
-    assert!(std::ptr::eq(
-        before.record("a").unwrap(),
-        store.workspace().record("a").unwrap()
-    ));
-    // A mutable access with no content change must still compare equal.
-    let mut unchanged = before.clone();
-    unchanged.rename_record("a", "a").unwrap();
-    assert_ne!(unchanged.record_version("a"), a_version);
-    assert_eq!(unchanged, before);
-    store.transact(|w| w.rename_record("a", "a")).unwrap();
-    assert_eq!(store.workspace().record_version("a"), a_version);
-
-    store.transact(|w| w.rename_record("a", "renamed")).unwrap();
-    let after = store.workspace();
-    // Compare the pointees exposed by the read-only API, without exposing Arc.
-    assert!(std::ptr::eq(
-        before.record("b").unwrap(),
-        after.record("b").unwrap()
-    ));
-    assert!(!std::ptr::eq(
-        before.record("a").unwrap(),
-        after.record("a").unwrap()
-    ));
-    assert_eq!(before.record("a").unwrap().title, "a");
-    assert_eq!(after.record("a").unwrap().title, "renamed");
-    assert_ne!(after.record_version("a"), a_version);
-    assert_eq!(after.record_version("b"), b_version);
-    assert_eq!(before.record_version("a"), a_version);
-
-    drop(store);
-    assert_eq!(
-        ProductStore::open(&dir.0)
-            .unwrap()
-            .workspace()
-            .record("a")
-            .unwrap()
-            .title,
-        "renamed"
-    );
-}
-
-#[test]
-#[ignore = "release benchmark: 3000 records x 100 segments, writes a large disposable workspace"]
-fn wave_b1_workspace_benchmark() {
-    use std::hint::black_box;
-    use std::time::Instant;
-
-    let dir = Directory::new();
-    let mut store = ProductStore::open(&dir.0).unwrap();
-    store
-        .transact(|w| {
-            for i in 0..3000 {
-                let id = format!("record-{i:04}");
-                w.insert_record(
-                    id.clone(),
-                    id.clone(),
-                    RecordOrigin::Note,
-                    0,
-                    1_800_000_000,
-                    100_000,
-                )?;
-                for j in 0..100 {
-                    w.append_transcript(
-                        &id,
-                        &format!(
-                            "Record {i} segment {j}: meeting transcript and decision evidence"
-                        ),
-                        j * 1000,
-                        (j + 1) * 1000,
-                        "manual",
-                    )?;
-                }
-            }
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(store.workspace().records().len(), 3000);
-    assert_eq!(
-        store
-            .workspace()
-            .records()
-            .values()
-            .map(|r| r.aggregate.spine.len())
-            .sum::<usize>(),
-        300_000
-    );
-
-    fn measure(case: &str, iterations: usize, mut action: impl FnMut(usize)) {
-        let mut samples = Vec::with_capacity(iterations);
-        for i in 0..iterations {
-            let start = Instant::now();
-            action(i);
-            samples.push(start.elapsed().as_secs_f64() * 1000.0);
-        }
-        samples.sort_by(f64::total_cmp);
-        println!(
-            "{case} n={iterations} p50_ms={:.3} p95_ms={:.3} samples_ms={samples:?}",
-            samples[(iterations * 50).div_ceil(100) - 1],
-            samples[(iterations * 95).div_ceil(100) - 1]
-        );
-    }
-
-    measure("clone_rename_eq", 50, |i| {
-        let original = store.workspace();
-        let mut candidate = black_box(original).clone();
-        candidate
-            .rename_record("record-1500", &format!("memory {i}"))
-            .unwrap();
-        assert_ne!(black_box(&candidate), black_box(original));
-        black_box(candidate);
-    });
-    measure("store_rename", 30, |i| {
-        store
-            .transact(|w| w.rename_record("record-1500", &format!("disk {i}")))
-            .unwrap();
-    });
-    let revision = store.workspace().revision();
-    measure("store_noop", 30, |_| {
-        black_box(&mut store).transact(|_| Ok(())).unwrap();
-    });
-    assert_eq!(store.workspace().revision(), revision);
 }

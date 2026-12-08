@@ -893,7 +893,7 @@ fn local_batch_recovery_real_code_trace_replay() {
     rt.poll_timers(0, 1_800_000_011);
     assert!(rt.active_local_speech_jobs().is_empty());
     assert!(matches!(
-        rt.workspace().record("cloud-interrupted").unwrap().analysis,
+        rt.record("cloud-interrupted").unwrap().analysis,
         AnalysisState::Interrupted { .. }
     ));
 }

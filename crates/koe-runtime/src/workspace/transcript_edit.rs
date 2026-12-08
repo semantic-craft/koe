@@ -25,7 +25,7 @@ impl KoeRuntime {
             }
         }
         let bean_file_id = self
-            .workspace()
+            .store
             .record(id)
             .filter(|r| r.origin == RecordOrigin::Bean && r.aggregate.file_id > 0)
             .map(|r| r.aggregate.file_id);
@@ -52,7 +52,7 @@ impl KoeRuntime {
             return Err(format!("{prefix}编辑原文"));
         }
         let record = self
-            .workspace()
+            .store
             .record(id)
             .ok_or_else(|| ProductError::UnknownRecord.to_string())?;
         record

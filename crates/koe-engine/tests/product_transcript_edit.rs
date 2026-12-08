@@ -51,7 +51,7 @@ fn repeated_segment_edits_preserve_asr_provenance_citations_and_collapse_on_reve
     ws.complete_ask(ask_req.operation, "按70%灰度推进 [S1]")
         .unwrap();
 
-    let seg_before = ws.record("rec-1").unwrap().aggregate.spine.segments()[0].clone();
+    let seg_before = ws.record("rec-1").unwrap().aggregate.spine.first().unwrap().clone();
     assert!(!seg_before.is_edited());
     assert_eq!(seg_before.asr_text(), "西卡达模块按70%灰度推进。");
     assert_eq!(seg_before.original_text, None);
@@ -77,7 +77,7 @@ fn repeated_segment_edits_preserve_asr_provenance_citations_and_collapse_on_reve
     assert_eq!(second_edit.updated_segments, 1);
     assert_eq!(second_edit.content_revision, rev_after_first + 1);
 
-    let seg_after = &ws.record("rec-1").unwrap().aggregate.spine.segments()[0];
+    let seg_after = ws.record("rec-1").unwrap().aggregate.spine.first().unwrap();
     assert_eq!(seg_after.id, seg_before.id);
     assert_eq!(seg_after.start_ms, 1_000);
     assert_eq!(seg_after.end_ms, 4_500);
@@ -105,7 +105,7 @@ fn repeated_segment_edits_preserve_asr_provenance_citations_and_collapse_on_reve
 
     let revert = ws.edit_segment_text(&s1, "西卡达模块按70%灰度推进。").unwrap();
     assert_eq!(revert.updated_segments, 1);
-    let seg_reverted = &ws.record("rec-1").unwrap().aggregate.spine.segments()[0];
+    let seg_reverted = ws.record("rec-1").unwrap().aggregate.spine.first().unwrap();
     assert!(!seg_reverted.is_edited());
     assert_eq!(seg_reverted.original_text, None);
     assert_eq!(seg_reverted.asr_text(), "西卡达模块按70%灰度推进。");
@@ -178,7 +178,7 @@ fn speaker_attribution_normalizes_colons_validates_bounds_and_merges_batches() {
     let r1 = ws.set_segment_speaker(&s1, Some("  发言人 1：: ")).unwrap();
     assert_eq!(r1.updated_segments, 1);
     assert_eq!(
-        ws.record("rec-1").unwrap().aggregate.spine.segments()[0]
+        ws.record("rec-1").unwrap().aggregate.spine.first().unwrap()
             .speaker
             .as_deref(),
         Some("发言人 1")
@@ -229,7 +229,13 @@ fn speaker_attribution_normalizes_colons_validates_bounds_and_merges_batches() {
     let cleared = ws.set_segment_speaker(&s2, Some("   ")).unwrap();
     assert_eq!(cleared.updated_segments, 1);
     assert_eq!(
-        ws.record("rec-1").unwrap().aggregate.spine.segments()[1].speaker,
+        ws.record("rec-1")
+            .unwrap()
+            .aggregate
+            .spine
+            .get(SegmentId::new(2).unwrap())
+            .unwrap()
+            .speaker,
         None
     );
     let cleared_again = ws.set_segment_speaker(&s2, None).unwrap();

@@ -352,10 +352,9 @@ fn should_recover_local_transcription(
 impl KoeRuntime {
     pub(crate) fn recover_local_captures(&mut self) -> Result<(), String> {
         let ids: Vec<_> = self
-            .workspace()
-            .records()
-            .values()
-            .filter(|record| record.is_live())
+            .store
+            .query_records(RecordQuery::Live)
+            .into_iter()
             .map(|r| {
                 (r.aggregate.recording_id.clone(), r.origin == RecordOrigin::Microphone, !r.capture_lanes.is_empty())
             })
@@ -405,14 +404,15 @@ impl KoeRuntime {
         }
         if !self.env.is_replay_mode() {
             let configured_engine = self
-                .workspace()
-                .provider_configuration()
+                .store
+                .state()
+                .provider
                 .speech_engine
                 .clone();
             let recoverable: Vec<String> = self
-                .workspace()
-                .records()
-                .values()
+                .store
+                .query_records(RecordQuery::Live)
+                .into_iter()
                 .filter(|record| {
                     let has_audio =
                         recording_assets::audio_path(&self.root, &record.aggregate.recording_id)
@@ -524,10 +524,11 @@ impl KoeRuntime {
         }
         // Raw Opus may advance without emitting a decoded audio event.
         while self.active_capture.all_day_is_bean()
-            && self.device.session.active_is_realtime
             && self.device.session.received_slice_count() >= BEAN_HARD_CAP_SLICES
         {
-            let file_id = self.device.session.active_file_id.ok_or("录音豆缺少实时文件")?;
+            let Some(file_id) = self.device.session.status().realtime_file_id else {
+                break;
+            };
             let id = self.ensure_capture(file_id, now)?;
             let recording = self
                 .device
@@ -542,13 +543,13 @@ impl KoeRuntime {
     fn can_salvage_bean(&self, id: &str) -> bool {
         self.device.is_connected()
             && self
-                .workspace()
+                .store
                 .record(id)
                 .is_some_and(|r| r.is_live() && r.all_day.is_none())
     }
 
     fn catalog_can_salvage_bean(&self, file_id: u32) -> bool {
-        self.device.session.catalog.iter().any(|entry| {
+        self.device.session.iter_catalog().any(|entry| {
             entry.file_id == file_id && entry.has_duration() && entry.end_time != Some(0)
         })
     }
@@ -585,7 +586,7 @@ impl KoeRuntime {
                 continue;
             }
             if !has_recording_asset(&self.root, &id).unwrap_or(true)
-                && self.workspace().record(&id).is_some_and(|r| {
+                && self.store.record(&id).is_some_and(|r| {
                     r.is_live() && r.aggregate.duration_ms == 0 && r.aggregate.spine.is_empty()
                 })
             {
@@ -609,8 +610,8 @@ impl KoeRuntime {
     fn checkpoint_deferred_bean(&mut self, now: u64) {
         let session = &mut self.device.session;
         let slices = session.received_slice_count();
-        if let Some(file_id) = session.active_file_id {
-            if session.active_is_realtime && slices >= BEAN_HARD_CAP_SLICES {
+        if let Some(file_id) = session.status().realtime_file_id {
+            if slices >= BEAN_HARD_CAP_SLICES {
                 let suffix_bytes = session.realtime_suffix_pcm_bytes(slices - BEAN_HARD_CAP_SLICES);
                 if let Some(recording) = session.checkpoint_realtime_prefix(BEAN_HARD_CAP_SLICES, now)
                 {
@@ -655,8 +656,7 @@ impl KoeRuntime {
         pcm16: &[u8],
     ) -> Result<Option<(u32, usize)>, String> {
         if !self.active_capture.all_day_is_bean()
-            || self.device.session.active_file_id != Some(file_id)
-            || !self.device.session.active_is_realtime
+            || self.device.session.status().realtime_file_id != Some(file_id)
         {
             return Ok(None);
         }
@@ -735,7 +735,7 @@ impl KoeRuntime {
         if let Some(id) = self.captures.active.get(&file_id) {
             return Ok(id.clone());
         }
-        let id = format!("live-{file_id}-{now}-{}", self.workspace().revision() + 1);
+        let id = format!("live-{file_id}-{now}-{}", self.store.state().revision + 1);
         let group = self.all_day_group(CaptureOrigin::Bean);
         let bean_mode = self.active_capture.bean_single_shot_mode();
         self.commit(|w| {
@@ -810,7 +810,7 @@ impl KoeRuntime {
     }
 
     fn drive_next_auto_item(&mut self, id: &str, summary: bool) {
-        let needed = self.workspace().record(id).is_some_and(|record| {
+        let needed = self.store.record(id).is_some_and(|record| {
             record.is_live()
                 && if summary {
                     !record.aggregate.spine.is_empty()

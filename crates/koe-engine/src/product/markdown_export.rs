@@ -39,7 +39,7 @@ pub fn format_record_markdown(
         out.push_str(&format!("- 项目：{}\n", sanitize_middle_dots(project)));
     }
     out.push_str("\n## 原文\n\n");
-    for segment in record.aggregate.spine.segments() {
+    for segment in &record.aggregate.spine {
         append_raw_segment(&mut out, segment);
     }
 
@@ -166,7 +166,7 @@ pub fn format_day_markdown(
                     let is_last = *count_so_far
                         >= event_refs_per_record.get(rid.as_str()).copied().unwrap_or(1);
                     if let Some(rec) = record_by_id.get(rid.as_str()) {
-                        for segment in rec.aggregate.spine.segments() {
+                        for segment in &rec.aggregate.spine {
                             let key = (rid.as_str(), segment.id);
                             if emitted_segments.contains(&key) {
                                 continue;

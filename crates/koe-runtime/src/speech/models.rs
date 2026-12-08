@@ -118,7 +118,7 @@ impl KoeRuntime {
         }
     }
     pub(crate) fn speech_json(&self) -> Value {
-        let engine = &self.workspace().provider_configuration().speech_engine;
+        let engine = &self.store.state().provider.speech_engine;
         json!({"engine":engine.as_str(),"modelId":match engine { SpeechEngine::Downloaded(id)=>Some(id),_=>None },
             "models":offline_speech_models().iter().map(|m| {let s=self.speech.models.get(m.id);json!({"id":m.id,"name":m.name,"sizeBytes":m.size_bytes,"languages":m.languages,"state":s.map_or("missing",|s|s.state.as_str()),"downloadedBytes":s.map_or(0,|s|s.bytes),"message":s.and_then(|s|s.message.as_ref())})}).collect::<Vec<_>>(),
             "appleState":self.local_asr.state,"appleMessage":self.local_asr.message})

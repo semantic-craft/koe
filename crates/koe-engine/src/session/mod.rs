@@ -73,18 +73,13 @@ enum RealtimePause {
 pub struct TransportSession {
     pub(in crate::session) capture_events: VecDeque<CaptureEvent>,
     pub(in crate::session) file_decryption: BTreeMap<u32, FileDecryption>,
-    /// Streaming packet reassembler.
-    pub reassembler: FrameReassembler,
+    pub(in crate::session) reassembler: FrameReassembler,
     /// Current connection phase.
     pub connection_phase: ConnectionPhaseTag,
-    /// Latest parsed device telemetry (`01/01`).
-    pub telemetry: Option<DeviceInfoModel>,
-    /// Ephemeral 32-byte NIST P-256 private scalar for the active `2E/01` ECDH handshake.
-    pub ecdh_private_key: Option<[u8; 32]>,
-    /// Unwrapped 32-byte HKDF session key (`2E/01`).
-    pub session_key: Option<[u8; 32]>,
-    /// Latest offline catalog entries (`1A/01`/`1A/0D`/`1B/0E`).
-    pub catalog: Vec<OfflineFileEntry>,
+    pub(in crate::session) telemetry: Option<DeviceInfoModel>,
+    pub(in crate::session) ecdh_private_key: Option<[u8; 32]>,
+    pub(in crate::session) session_key: Option<[u8; 32]>,
+    pub(in crate::session) catalog: Vec<OfflineFileEntry>,
     /// All deduplicated offline file entries from the most recent completed listing, including zero-duration entries.
     pub raw_catalog: Vec<OfflineFileEntry>,
     /// Snapshot of raw catalog entries captured at realtime recording start.
@@ -119,12 +114,9 @@ pub struct TransportSession {
     pub transfer: TransferProgress,
     /// Algebraic runtime state governing transfer supervision, retries, and suspension.
     pub runtime_state: TransferRuntimeState,
-    /// Active file ID being transferred or streamed.
-    pub active_file_id: Option<u32>,
-    /// Unwrapped 32-byte per-file AES-256 key (`1A/07`).
-    pub active_file_key: Option<[u8; 32]>,
-    /// 16-byte per-file AES-CTR nonce (`1A/07`).
-    pub active_nonce: Option<[u8; 16]>,
+    pub(in crate::session) active_file_id: Option<u32>,
+    pub(in crate::session) active_file_key: Option<[u8; 32]>,
+    pub(in crate::session) active_nonce: Option<[u8; 16]>,
     /// Whether the active transfer is a live stream (`unfinished == true`).
     pub active_is_realtime: bool,
     /// Whether the recording bean hardware is currently recording (`01/01`, `18/81`, `18/82`, or `1A/06` state `1`).
@@ -132,8 +124,7 @@ pub struct TransportSession {
     realtime_pause: RealtimePause,
     /// Whether the session is awaiting the next `1A/0E` or `1B/0E` catalog response to subscribe to the newest active file in realtime mode.
     pub pending_realtime_subscribe: bool,
-    /// Accumulated decrypted 160-byte Opus frames.
-    pub opus_buffer: Vec<u8>,
+    pub(in crate::session) opus_buffer: Vec<u8>,
     /// Sorted, deduplicated double-tap mark positions in milliseconds.
     pub marks_ms: Vec<u64>,
     /// FIFO queue of finalized recordings produced during multi-file batches.
@@ -349,9 +340,46 @@ impl TransportSession {
         self.finalized_queue.pop_front()
     }
 
-    /// Drains audio and finalization events in protocol order.
-    pub fn take_capture_events(&mut self) -> VecDeque<CaptureEvent> {
-        std::mem::take(&mut self.capture_events)
+    /// Drains queued capture events into `out`, returning `true` when any stream started or finished.
+    pub fn drain_capture_events(&mut self, out: &mut VecDeque<CaptureEvent>) -> bool {
+        let mut lifecycle_changed = false;
+        while let Some(event) = self.capture_events.pop_front() {
+            lifecycle_changed |= matches!(
+                event,
+                CaptureEvent::Started { .. } | CaptureEvent::Finished { .. }
+            );
+            out.push_back(event);
+        }
+        lifecycle_changed
+    }
+
+    /// Synchronizes `target` with this session's BLE frame reassembler if their buffered lengths diverge.
+    pub fn sync_reassembler(&self, target: &mut FrameReassembler) {
+        if target.buffered_len() != self.reassembler.buffered_len() {
+            *target = self.reassembler.clone();
+        }
+    }
+
+    pub(in crate::session) fn telemetry_summary(&self) -> Option<DeviceTelemetrySummary> {
+        let telemetry = self.telemetry.as_ref()?;
+        let storage_used_ratio = telemetry
+            .total_memory_kb
+            .zip(telemetry.free_memory_kb)
+            .and_then(|(total_kb, free_kb)| {
+                let total = u64::from(total_kb);
+                let free = u64::from(free_kb).min(total);
+                (total > 0).then_some(((total - free) as f64 / total as f64).clamp(0.0, 1.0))
+            });
+        Some(DeviceTelemetrySummary {
+            battery_percent: telemetry.battery,
+            charging: telemetry.charging,
+            box_battery_percent: telemetry.box_battery,
+            box_charging: telemetry.box_charging,
+            serial_number: telemetry.serial_number.clone(),
+            firmware_version: telemetry.firmware_version.clone(),
+            storage_label: telemetry.storage_label(),
+            storage_used_ratio,
+        })
     }
 
     /// Returns the number of complete 160-byte Opus slices currently buffered for the active file.
@@ -367,6 +395,14 @@ impl TransportSession {
             .saturating_add(self.received_slice_count())
     }
 
+    pub(in crate::session) fn reset_staged_catalog(&mut self) {
+        self.catalog_page_elapsed_ms = 0;
+        self.staged_catalog_entries.clear();
+        self.staged_seen_wire_ids.clear();
+        self.staged_first_page_head = None;
+        self.staged_transport_timestamp = None;
+    }
+
     /// Resets catalog pagination state and returns a `0x1B 0x0E` page-0 query frame.
     pub fn request_full_catalog(&mut self) -> Vec<u8> {
         if self.is_catalog_loading() {
@@ -374,11 +410,7 @@ impl TransportSession {
             return Vec::new();
         }
         self.catalog_load_phase = CatalogLoadPhase::AwaitingFirstPage;
-        self.catalog_page_elapsed_ms = 0;
-        self.staged_catalog_entries.clear();
-        self.staged_seen_wire_ids.clear();
-        self.staged_first_page_head = None;
-        self.staged_transport_timestamp = None;
+        self.reset_staged_catalog();
         self.staged_with_end_time = true;
         DeviceCommands::list_files_with_end_time(0)
     }
@@ -402,7 +434,7 @@ impl TransportSession {
     }
 
     /// Removes a file entry from both the public catalog and raw catalog by `file_id`.
-    pub fn remove_catalog_entry(&mut self, fid: u32) {
+    pub(in crate::session) fn remove_catalog_entry(&mut self, fid: u32) {
         if fid == 0 {
             return;
         }
@@ -413,7 +445,7 @@ impl TransportSession {
 
     /// Returns `true` when the active realtime stream is in its post-stop 2-second quiet-drain window.
     #[must_use]
-    pub fn is_realtime_quiet_draining(&self) -> bool {
+    pub(in crate::session) fn is_realtime_quiet_draining(&self) -> bool {
         matches!(
             self.runtime_state,
             TransferRuntimeState::StreamingRealtime {

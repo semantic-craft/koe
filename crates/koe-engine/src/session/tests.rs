@@ -123,9 +123,14 @@
         );
     }
 
+    fn take_events(session: &mut TransportSession) -> VecDeque<CaptureEvent> {
+        let mut events = VecDeque::new();
+        session.drain_capture_events(&mut events);
+        events
+    }
+
     fn drain_audio_pcm(session: &mut TransportSession) -> Vec<u8> {
-        session
-            .take_capture_events()
+        take_events(session)
             .into_iter()
             .filter_map(|event| match event {
                 CaptureEvent::Audio { pcm16, .. } => Some(pcm16),
@@ -145,7 +150,7 @@
                 .len(),
             44 + 60 * 960 * 2
         );
-        let events: Vec<_> = session.take_capture_events().into_iter().collect();
+        let events: Vec<_> = take_events(&mut session).into_iter().collect();
         assert!(matches!(
             events.first(),
             Some(CaptureEvent::Started { file_id: 20_261_107 })
@@ -169,7 +174,7 @@
             .flatten()
             .collect();
         assert_eq!(live_pcm.len(), 60 * 320 * 2);
-        assert!(session.take_capture_events().is_empty());
+        assert!(take_events(&mut session).is_empty());
     }
 
     #[test]
@@ -190,7 +195,7 @@
         let file_id = session.finalize_active_transfer(1_700_000_101);
         let fin = take_finalized(&mut session, file_id);
         assert!(fin.decode_preview_wav(Some(test_decoder_factory)).is_some());
-        let events: Vec<_> = session.take_capture_events().into_iter().collect();
+        let events: Vec<_> = take_events(&mut session).into_iter().collect();
         assert!(!events
             .iter()
             .any(|event| matches!(event, CaptureEvent::Audio { .. })));
@@ -708,7 +713,7 @@
         let _ = session.ingest_ble_chunk(&repeated_head, 1_700_000_722);
         assert_eq!(session.received_slice_count(), 2);
         assert_eq!(session.marks_ms, vec![20]);
-        assert!(session.take_capture_events().is_empty());
+        assert!(take_events(&mut session).is_empty());
         assert_eq!(session.transfer.received_wire_bytes, 2 * 166);
         let next_slice = build_test_slice_frame(&fk, &fn_iv, &[(2, 0x00)]);
         let _ = session.ingest_ble_chunk(&next_slice, 1_700_000_723);
@@ -743,7 +748,7 @@
             &build_test_slice_frame(&fk, &nonce, &[(0, 0), (1, 1)]),
             1_700_000_720,
         );
-        session.take_capture_events();
+        take_events(&mut session);
         if after_stop {
             session.stop_realtime_recording();
             assert!(
@@ -759,14 +764,14 @@
         );
         assert_eq!(session.transfer.error_code, error_code);
         assert_eq!(session.transfer.phase, TransferPhaseTag::StreamingRealtime);
-        assert!(session.take_capture_events().is_empty());
+        assert!(take_events(&mut session).is_empty());
         if !after_stop {
             session.ingest_ble_chunk(
                 &build_test_slice_frame(&fk, &nonce, &[(2, 0)]),
                 1_700_000_721,
             );
             assert!(matches!(
-                session.take_capture_events().back(),
+                take_events(&mut session).back(),
                 Some(CaptureEvent::Audio { file_id: 4001, .. })
             ));
             session.stop_realtime_recording();
@@ -790,7 +795,7 @@
             })
         );
         assert_eq!(
-            Vec::from(session.take_capture_events()),
+            Vec::from(take_events(&mut session)),
             vec![CaptureEvent::Finished {
                 file_id: 4001,
                 saved: true,
@@ -932,7 +937,7 @@
         let start_rx = TransportSession::build_rx_frame(0x1A, 0x06, &7001u32.to_le_bytes());
         let _ = session.ingest_ble_chunk(&start_rx, 1_700_001_000);
         assert_eq!(
-            Vec::from(session.take_capture_events()),
+            Vec::from(take_events(&mut session)),
             vec![CaptureEvent::Started { file_id: 7001 }]
         );
 
@@ -940,7 +945,7 @@
         let _ = session.ingest_ble_chunk(&head_finite, 1_700_001_001);
         assert!(session.active_is_realtime);
         assert_eq!(session.transfer.phase, TransferPhaseTag::StreamingRealtime);
-        assert!(session.take_capture_events().is_empty());
+        assert!(take_events(&mut session).is_empty());
 
         let stop_rx = TransportSession::build_rx_frame(0x18, 0x82, &[0x00]);
         let stop_out = session.ingest_ble_chunk(&stop_rx, 1_700_001_002);
@@ -958,7 +963,7 @@
             vec![DeviceCommands::list_files_with_end_time(0)]
         );
         assert_eq!(
-            Vec::from(session.take_capture_events()),
+            Vec::from(take_events(&mut session)),
             vec![CaptureEvent::Finished {
                 file_id: 7001,
                 saved: false,

@@ -123,19 +123,7 @@ impl TransportSession {
                             }
                         }
                     } else {
-                        self.pending_realtime_subscribe = true;
-                        if self.is_catalog_loading() {
-                            if !self.catalog_started_for_subscribe {
-                                self.catalog_refresh_queued = true;
-                            }
-                        } else {
-                            self.catalog_started_for_subscribe = true;
-                            let tx = self.request_full_catalog();
-                            if !tx.is_empty() {
-                                outcome.outbound_tx_frames.push(tx);
-                            }
-                        }
-                        outcome.transfer_updated = true;
+                        self.queue_realtime_subscribe(outcome);
                     }
                 } else if state == 0 || state == 2 {
                     self.device_recording_active = false;
@@ -143,11 +131,7 @@ impl TransportSession {
                     self.pending_realtime_subscribe = false;
                     if self.active_is_realtime {
                         if let Some(active_fid) = self.active_file_id.filter(|&id| id > 0) {
-                            self.runtime_state = TransferRuntimeState::StreamingRealtime {
-                                file_id: active_fid,
-                                quiet_drain_elapsed_ms: Some(0),
-                            };
-                            self.transfer.quiet_draining = true;
+                            self.enter_realtime_quiet_drain(active_fid);
                         }
                     }
                     if state == 0 {
@@ -163,6 +147,30 @@ impl TransportSession {
                 }
             }
 
+    }
+
+    fn queue_realtime_subscribe(&mut self, outcome: &mut SessionIngestOutcome) {
+        self.pending_realtime_subscribe = true;
+        if self.is_catalog_loading() {
+            if !self.catalog_started_for_subscribe {
+                self.catalog_refresh_queued = true;
+            }
+        } else {
+            self.catalog_started_for_subscribe = true;
+            let tx = self.request_full_catalog();
+            if !tx.is_empty() {
+                outcome.outbound_tx_frames.push(tx);
+            }
+        }
+        outcome.transfer_updated = true;
+    }
+
+    fn enter_realtime_quiet_drain(&mut self, active_fid: u32) {
+        self.runtime_state = TransferRuntimeState::StreamingRealtime {
+            file_id: active_fid,
+            quiet_drain_elapsed_ms: Some(0),
+        };
+        self.transfer.quiet_draining = true;
     }
 
     pub(super) fn handle_record_status_packet(
@@ -207,19 +215,7 @@ impl TransportSession {
                             outcome.transfer_updated = true;
                         }
                     } else {
-                        self.pending_realtime_subscribe = true;
-                        if self.is_catalog_loading() {
-                            if !self.catalog_started_for_subscribe {
-                                self.catalog_refresh_queued = true;
-                            }
-                        } else {
-                            self.catalog_started_for_subscribe = true;
-                            let tx = self.request_full_catalog();
-                            if !tx.is_empty() {
-                                outcome.outbound_tx_frames.push(tx);
-                            }
-                        }
-                        outcome.transfer_updated = true;
+                        self.queue_realtime_subscribe(outcome);
                     }
                 } else if state == 0 || state == 2 {
                     self.device_recording_active = false;
@@ -229,11 +225,7 @@ impl TransportSession {
                         if let Some(active_fid) =
                             self.active_file_id.or_else(|| (fid > 0).then_some(fid))
                         {
-                            self.runtime_state = TransferRuntimeState::StreamingRealtime {
-                                file_id: active_fid,
-                                quiet_drain_elapsed_ms: Some(0),
-                            };
-                            self.transfer.quiet_draining = true;
+                            self.enter_realtime_quiet_drain(active_fid);
                         }
                     }
                     if state == 0 {
@@ -265,19 +257,7 @@ impl TransportSession {
                             outcome.transfer_updated = true;
                         }
                     } else {
-                        self.pending_realtime_subscribe = true;
-                        if self.is_catalog_loading() {
-                            if !self.catalog_started_for_subscribe {
-                                self.catalog_refresh_queued = true;
-                            }
-                        } else {
-                            self.catalog_started_for_subscribe = true;
-                            let frame = self.request_full_catalog();
-                            if !frame.is_empty() {
-                                outcome.outbound_tx_frames.push(frame);
-                            }
-                        }
-                        outcome.transfer_updated = true;
+                        self.queue_realtime_subscribe(outcome);
                     }
                 } else if state == 0 || state == 2 {
                     self.device_recording_active = false;
@@ -285,11 +265,7 @@ impl TransportSession {
                     self.pending_realtime_subscribe = false;
                     if self.active_is_realtime {
                         if let Some(fid) = self.active_file_id {
-                            self.runtime_state = TransferRuntimeState::StreamingRealtime {
-                                file_id: fid,
-                                quiet_drain_elapsed_ms: Some(0),
-                            };
-                            self.transfer.quiet_draining = true;
+                            self.enter_realtime_quiet_drain(fid);
                         }
                     }
                     if state == 0 {
@@ -318,20 +294,7 @@ impl TransportSession {
                     return;
                 }
                 if err != 0 && err != 0xFF {
-                    self.runtime_state = TransferRuntimeState::Failed {
-                        file_id: head.secret.file_id,
-                        error_code: err,
-                    };
-                    self.active_file_id = None;
-                    self.active_is_realtime = false;
-                    self.active_file_key = None;
-                    self.active_nonce = None;
-                    self.clear_active_file_decryptor();
-                    self.opus_buffer.clear();
-                    self.marks_ms.clear();
-                    self.stream_base_slices = 0;
-                    self.transfer.phase = TransferPhaseTag::Failed;
-                    self.transfer.error_code = err;
+                    self.fail_active_transfer(head.secret.file_id, err, self.transfer.retry_count);
                     outcome.transfer_updated = true;
                     return;
                 }
@@ -525,21 +488,8 @@ impl TransportSession {
                     > MAX_OPUS_BUFFER_BYTES
                 {
                     let was_realtime = self.active_is_realtime;
-                    self.runtime_state = TransferRuntimeState::Failed {
-                        file_id: fid,
-                        error_code: TRANSFER_ERR_BUFFER_LIMIT,
-                    };
-                    self.active_file_id = None;
-                    self.active_is_realtime = false;
-                    self.active_file_key = None;
-                    self.active_nonce = None;
-                    self.clear_active_file_decryptor();
+                    self.fail_active_transfer(fid, TRANSFER_ERR_BUFFER_LIMIT, self.transfer.retry_count);
                     self.opus_buffer = Vec::new();
-                    self.marks_ms.clear();
-                    self.stream_base_slices = 0;
-                    self.transfer.phase = TransferPhaseTag::Failed;
-                    self.transfer.error_code = TRANSFER_ERR_BUFFER_LIMIT;
-                    self.transfer.quiet_draining = false;
                     if was_realtime {
                         self.capture_events.push_back(CaptureEvent::Finished {
                             file_id: fid,

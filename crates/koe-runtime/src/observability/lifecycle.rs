@@ -43,8 +43,7 @@ impl KoeRuntime {
         let session = &self.device.session;
         let owned_work = self.active_capture.microphone().is_some()
             || self.is_device_busy()
-            || session.active_file_id.is_some()
-            || session.pending_realtime_subscribe
+            || session.status().has_pending_transfer_or_subscribe
             || !self.device.finalized.is_empty()
             || !self.device.captures.is_empty()
             || !self.captures.sessions.is_empty()
@@ -131,10 +130,7 @@ impl KoeRuntime {
         if self.active_capture.microphone().is_some() {
             blockers.push("active_microphone");
         }
-        if self.is_device_busy()
-            || session.active_file_id.is_some()
-            || session.pending_realtime_subscribe
-        {
+        if self.is_device_busy() || session.status().has_pending_transfer_or_subscribe {
             blockers.push("device_busy");
         }
         if !self.device.finalized.is_empty()

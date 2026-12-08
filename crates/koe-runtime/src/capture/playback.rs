@@ -54,7 +54,7 @@ impl KoeRuntime {
 
     fn selected_playback_lane(&self) -> Option<PlaybackLane<'_>> {
         let record = self
-            .workspace()
+            .store
             .record(self.selection.playback.record.as_deref()?)
             .filter(|r| r.is_live())?;
         let lanes = self.playback_lanes(record);
@@ -75,7 +75,7 @@ impl KoeRuntime {
             .clone()
             .ok_or("先选择一条录音")?;
         let (found_available, asset_to_materialize) = {
-            let record = self.workspace().record(&record_id).ok_or("录音不存在")?;
+            let record = self.store.record(&record_id).ok_or("录音不存在")?;
             record.ensure_live().map_err(|e| e.to_string())?;
             let found = self
                 .playback_lanes(record)
@@ -98,7 +98,7 @@ impl KoeRuntime {
         if let Some(asset_id) = asset_to_materialize {
             self.ensure_opus_preview(&asset_id)?;
         }
-        let record = self.workspace().record(&record_id).ok_or("录音不存在")?;
+        let record = self.store.record(&record_id).ok_or("录音不存在")?;
         if !self
             .playback_lanes(record)
             .iter()
@@ -118,7 +118,7 @@ impl KoeRuntime {
             .record
             .clone()
             .ok_or("先选择一条录音")?;
-        let record = self.workspace().record(&id).ok_or("录音不存在")?;
+        let record = self.store.record(&id).ok_or("录音不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
         let duration = record.aggregate.duration_ms;
         self.selection.playback.record = Some(id.clone());
@@ -130,7 +130,7 @@ impl KoeRuntime {
 
     pub(crate) fn set_playback(&mut self, playing: bool) -> Result<(), String> {
         if let Some(id) = self.selection.playback.record.as_deref() {
-            if let Some(record) = self.workspace().record(id) {
+            if let Some(record) = self.store.record(id) {
                 record.ensure_live().map_err(|e| e.to_string())?;
             }
         }
@@ -167,7 +167,7 @@ impl KoeRuntime {
         {
             return None;
         }
-        let record = self.workspace().record(record_id).filter(|r| r.is_live())?;
+        let record = self.store.record(record_id).filter(|r| r.is_live())?;
         Some(position_ms.min(record.aggregate.duration_ms))
     }
 
@@ -176,7 +176,7 @@ impl KoeRuntime {
         let record = playback
             .record
             .as_deref()
-            .and_then(|id| self.workspace().record(id))
+            .and_then(|id| self.store.record(id))
             .filter(|r| r.is_live());
         let lanes: Vec<_> = record
             .map(|r| self.playback_lanes(r))

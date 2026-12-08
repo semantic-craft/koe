@@ -30,15 +30,10 @@ impl KoeRuntime {
         if let Some(prefix) = self.record_custody_busy_reason(id) {
             return Err(format!("{prefix}删除"));
         }
-        let ask_cites_id = |op: Option<u64>| -> bool {
-            self.workspace().pending_ask().is_some_and(|req| {
-                op.is_none_or(|wanted| req.operation == wanted)
-                    && (matches!(&req.scope, SearchScope::Record(rid) if rid == id)
-                        || req.evidence.iter().any(|e| e.source.record_id == id))
-            })
-        };
+        let ask_cites_id =
+            |op: Option<u64>| -> bool { self.store.state().pending_ask_references(id, op) };
         let record_pending = self
-            .workspace()
+            .store
             .record(id)
             .is_some_and(ProductRecord::has_pending_analysis);
         let pending_work_busy = self.pending.values().any(|work| match work {
@@ -108,7 +103,7 @@ impl KoeRuntime {
         };
         if let Some(primary_id) = next_primary {
             let title = self
-                .workspace()
+                .store
                 .record(&primary_id)
                 .map(|r| r.title.clone());
             if let (Some(banner), Some(title)) = (&mut self.undo_trash, title) {
@@ -128,9 +123,11 @@ impl KoeRuntime {
         self.summary_validation_retried
             .retain(|(rid, _)| !removed_ids.contains(rid));
         let revealed = {
-            let workspace = self.store.workspace();
-            self.selection.detach_records(removed_ids, workspace);
-            let purged_bean_ids = workspace.purged_bean_file_ids();
+            let store = &self.store;
+            self.selection.detach_records(removed_ids, |id| {
+                store.record(id).is_some_and(ProductRecord::is_live)
+            });
+            let purged_bean_ids = store.state().purged_bean_file_ids;
             if !purged_bean_ids.is_empty() {
                 self.device
                     .session
@@ -175,7 +172,7 @@ impl KoeRuntime {
         }
         let live_ids: Vec<String> = ids
             .into_iter()
-            .filter(|id| self.workspace().record(id).is_some_and(|r| r.is_live()))
+            .filter(|id| self.store.record(id).is_some_and(|r| r.is_live()))
             .collect();
         if live_ids.is_empty() {
             return Err("所选记录不存在或已在回收站中".into());
@@ -228,7 +225,7 @@ impl KoeRuntime {
         let mut deletable = Vec::new();
         let mut skipped_protected = 0usize;
         for id in &ids {
-            let Some(record) = self.workspace().record(id) else {
+            let Some(record) = self.store.record(id) else {
                 continue;
             };
             if record.is_trashed() {
@@ -293,7 +290,7 @@ impl KoeRuntime {
         }
         let restorable: Vec<String> = ids
             .into_iter()
-            .filter(|id| self.workspace().record(id).is_some_and(|r| r.is_trashed()))
+            .filter(|id| self.store.record(id).is_some_and(|r| r.is_trashed()))
             .collect();
         if restorable.is_empty() {
             return Err("所选记录不在回收站中".into());
@@ -332,11 +329,10 @@ impl KoeRuntime {
     pub(crate) fn handle_empty_trash(&mut self) -> Result<(), String> {
         let _ = self.reclaim_stale_summaries();
         let trashed_ids: Vec<String> = self
-            .workspace()
-            .records()
-            .iter()
-            .filter(|(_, r)| r.is_trashed())
-            .map(|(id, _)| id.clone())
+            .store
+            .query_records(RecordQuery::Trashed)
+            .into_iter()
+            .map(|r| r.aggregate.recording_id.clone())
             .collect();
         for id in &trashed_ids {
             self.ensure_record_deletable(id)?;
@@ -374,18 +370,22 @@ impl KoeRuntime {
             return false;
         }
         let now_ms = now_epoch_sec.saturating_mul(1000);
-        if !self.workspace().has_expired_trash(now_ms) {
+        if self
+            .store
+            .state()
+            .next_trashed_expiry_ms
+            .is_none_or(|exp| now_ms < exp)
+        {
             return false;
         }
         let mut deletable_expired = Vec::new();
         let mut any_runtime_blocked = false;
-        for (id, record) in self.workspace().records() {
-            if record.retention().is_expired_at(now_ms) {
-                if self.ensure_record_deletable(id).is_ok() {
-                    deletable_expired.push(id.clone());
-                } else {
-                    any_runtime_blocked = true;
-                }
+        for record in self.store.query_records(RecordQuery::ExpiredTrash(now_ms)) {
+            let id = &record.aggregate.recording_id;
+            if self.ensure_record_deletable(id).is_ok() {
+                deletable_expired.push(id.clone());
+            } else {
+                any_runtime_blocked = true;
             }
         }
         if deletable_expired.is_empty() {
@@ -425,7 +425,12 @@ impl KoeRuntime {
         if self.dji_case.defer_audio_cleanup() {
             return Ok(0);
         }
-        let mut retained = self.workspace().referenced_audio_filenames();
+        let mut retained: BTreeSet<String> = self
+            .store
+            .query_records(RecordQuery::All)
+            .into_iter()
+            .flat_map(ProductRecord::owned_audio_filenames)
+            .collect();
         retained.extend(self.active_runtime_audio_filenames());
         let result = recording_assets::reconcile_audio_directory(&self.root, &retained);
         self.reclaim_cold_opus_wavs();
@@ -507,7 +512,7 @@ mod tests {
         ))
         .unwrap();
         assert!(snap["error"].is_null(), "{}", snap["error"]);
-        assert!(runtime.workspace().record("rec-busy").unwrap().is_live());
-        assert!(runtime.workspace().record("rec-idle").unwrap().is_trashed());
+        assert!(runtime.record("rec-busy").unwrap().is_live());
+        assert!(runtime.record("rec-idle").unwrap().is_trashed());
     }
 }

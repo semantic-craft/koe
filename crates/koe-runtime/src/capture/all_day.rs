@@ -18,7 +18,7 @@ impl KoeRuntime {
         match source {
             "microphone" => {
                 let session = self.build_microphone_session(input_id, false, None, now, false)?;
-                let id = format!("day-{now}-{}", self.workspace().revision() + 1);
+                let id = format!("day-{now}-{}", self.store.state().revision + 1);
                 self.active_capture = ActiveCaptureSession::AllDay {
                     run: AllDayRun {
                         id,
@@ -29,7 +29,7 @@ impl KoeRuntime {
             }
             "bean" => {
                 self.start_device_recording(now)?;
-                let id = format!("day-{now}-{}", self.workspace().revision() + 1);
+                let id = format!("day-{now}-{}", self.store.state().revision + 1);
                 self.active_capture = ActiveCaptureSession::AllDay {
                     run: AllDayRun {
                         id,
@@ -81,9 +81,9 @@ impl KoeRuntime {
     pub(crate) fn all_day_group(&self, origin: CaptureOrigin) -> Option<AllDaySegment> {
         let run = self.active_capture.all_day_run_for(origin)?;
         let ordinal = self
-            .workspace()
-            .records()
-            .values()
+            .store
+            .query_records(RecordQuery::All)
+            .into_iter()
             .filter_map(|r| r.all_day.as_ref())
             .filter(|s| s.run_id == run.id)
             .map(|s| s.ordinal)
@@ -132,7 +132,7 @@ impl KoeRuntime {
                             }
                             && self.captures.active.is_empty()
                             && !self.captures.sessions.iter().any(|(id, _)| {
-                                self.workspace()
+                                self.store
                                     .record(id)
                                     .and_then(|r| r.all_day.as_ref())
                                     .is_some_and(|s| s.run_id == run.id)

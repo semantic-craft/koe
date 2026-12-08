@@ -512,11 +512,7 @@ impl ProductWorkspace {
         if !matches!(&record.live_summary, AnalysisState::Pending { key: current, stage: AnalysisStage::Summarizing } if current == key)
             || snapshot.session_id() != key.record_id
             || snapshot.is_empty()
-            || !record
-                .aggregate
-                .spine
-                .segments()
-                .starts_with(snapshot.segments())
+            || !record.aggregate.spine.starts_with_spine(snapshot)
             || record
                 .minutes_revision
                 .is_some_and(|revision| key.input_revision < revision)

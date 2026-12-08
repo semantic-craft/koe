@@ -687,7 +687,7 @@ fn dual_capture_real_code_trace_replay() {
         json!({"type":"microphone_stopped","sequence":3,"epoch":1}),
     );
     assert!(rt.snapshot(1_800_000_001)["microphone"].is_null());
-    let rec = rt.workspace().record(&record_id).unwrap();
+    let rec = rt.record(&record_id).unwrap();
     assert_eq!(rec.capture_lanes.len(), 2);
     assert!(dir.0.join("audio").join(format!("{record_id}.wav")).exists());
     drop(rt);
@@ -720,7 +720,6 @@ fn dual_capture_real_code_trace_replay() {
     let reopened = KoeRuntime::open(&rec_dir.0).unwrap();
     assert_eq!(
         reopened
-            .workspace()
             .record(&crashed_id)
             .unwrap()
             .aggregate

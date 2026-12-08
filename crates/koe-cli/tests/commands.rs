@@ -101,7 +101,7 @@ fn cli_reads_native_store_and_returns_navigable_sources() {
         "retrieval"
     );
     let reopened = KoeRuntime::open(&workspace.0).unwrap();
-    assert!(!reopened.workspace().ask_session().messages.is_empty());
+    assert!(!reopened.store_state().ask_session.messages.is_empty());
 }
 
 #[test]
@@ -1463,8 +1463,8 @@ fn mcp_stdio_online_ask_polls_live_host_session_over_unix_socket() {
     drop(host);
     let reopened = KoeRuntime::open(&workspace.0).unwrap();
     let persisted = reopened
-        .workspace()
-        .ask_session()
+        .store_state()
+        .ask_session
         .messages
         .last()
         .expect("grounded ask answer must persist across reopen");
@@ -1641,7 +1641,6 @@ fn wave_a3_list_records_filters_trashed_origins() {
         )
         .unwrap();
     assert!(runtime
-        .workspace()
         .record(note["id"].as_str().unwrap())
         .unwrap()
         .is_trashed());
@@ -1697,7 +1696,7 @@ fn wave_a3_mcp_ask_bounds_history_and_keeps_latest_pair() {
     assert_eq!(messages.len(), 5);
     assert_eq!(messages[1]["text"], "前".repeat(240_000));
     assert_eq!(messages[3]["text"], question);
-    let persisted = &runtime.workspace().ask_session().messages;
+    let persisted = &runtime.store_state().ask_session.messages;
     assert_eq!(messages[4]["text"], persisted.last().unwrap().text);
     assert_eq!(
         persisted.len(),
@@ -1730,5 +1729,5 @@ fn wave_a3_mcp_ask_trims_standalone_notices() {
     assert!(latest.to_string().len() <= 1_200_000);
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0]["text"], "最新问题");
-    assert_eq!(runtime.workspace().ask_session().messages.len(), 3);
+    assert_eq!(runtime.store_state().ask_session.messages.len(), 3);
 }

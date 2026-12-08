@@ -36,6 +36,7 @@ pub use speech::LocalSpeechJobView;
 use device::DeviceRuntime;
 use koe_client_providers::{ProviderLane, ProviderPool};
 use koe_client_services::{product_store::ProductStore, recording_assets};
+pub use koe_client_services::product_store::{RecordQuery, StoreState};
 use koe_engine::{domain::SegmentId, product::*};
 use processing::provider_settings::ProviderSettings;
 #[cfg(test)]
@@ -305,8 +306,9 @@ impl KoeRuntime {
             runtime.set_error(error);
         }
         if let SpeechEngine::Downloaded(id) = runtime
-            .workspace()
-            .provider_configuration()
+            .store
+            .state()
+            .provider
             .speech_engine
             .clone()
         {
@@ -337,9 +339,35 @@ impl KoeRuntime {
         }
     }
 
-    /// Immutable facts for trusted query callers.
-    pub fn workspace(&self) -> &ProductWorkspace {
-        self.store.workspace()
+    /// Zero-copy view of committed non-record workspace state.
+    #[must_use]
+    pub fn store_state(&self) -> StoreState<'_> {
+        self.store.state()
+    }
+
+    /// Returns one committed recording by identifier.
+    #[must_use]
+    pub fn record(&self, id: &str) -> Option<&ProductRecord> {
+        self.store.record(id)
+    }
+
+    /// Queries committed recordings matching `query` in deterministic identifier order.
+    #[must_use]
+    pub fn query_records(&self, query: RecordQuery) -> Vec<&ProductRecord> {
+        self.store.query_records(query)
+    }
+
+    fn trash_countdown_dirty(&self, eff_now: u64, last_projected_now_sec: u64) -> bool {
+        self.store.state().has_trashed_records
+            && self
+                .store
+                .query_records(RecordQuery::Trashed)
+                .into_iter()
+                .any(|r| {
+                    last_projected_now_sec == 0
+                        || projection::trash_remaining_days(r, eff_now)
+                            != projection::trash_remaining_days(r, last_projected_now_sec)
+                })
     }
     /// UI change generation, independent of wall-clock time.
     pub fn generation(&self) -> u64 {
@@ -472,12 +500,7 @@ impl KoeRuntime {
         } else {
             None
         };
-        let trash_countdown_dirty = self.workspace().records().values().any(|r| {
-            r.is_trashed()
-                && (last_projected_now_sec == 0
-                    || projection::trash_remaining_days(r, eff_now)
-                        != projection::trash_remaining_days(r, last_projected_now_sec))
-        });
+        let trash_countdown_dirty = self.trash_countdown_dirty(eff_now, last_projected_now_sec);
         let capture_timing = timing.map(|(epoch, captured_start_ns)| command::CaptureTiming {
             epoch,
             captured_start_ns,
@@ -542,7 +565,7 @@ impl KoeRuntime {
             && today == prev_day
             && !entry.trash_reconciled
             && !trash_countdown_dirty
-            && self.workspace().revision() == entry.revision
+            && self.store.state().revision == entry.revision
             && self.captures.caption_revision == entry.caption_revision
             && self.lifecycle_state() == entry.lifecycle
             && !session_reconciled
@@ -591,12 +614,7 @@ impl KoeRuntime {
         } else {
             None
         };
-        let trash_countdown_dirty = self.workspace().records().values().any(|r| {
-            r.is_trashed()
-                && (last_projected_now_sec == 0
-                    || projection::trash_remaining_days(r, eff_now)
-                        != projection::trash_remaining_days(r, last_projected_now_sec))
-        });
+        let trash_countdown_dirty = self.trash_countdown_dirty(eff_now, last_projected_now_sec);
         let session_reconciled = self.reconcile_capture_session();
         let post_hook_changed =
             session_reconciled || self.active_capture.state_fingerprint() != entry.capture_state;
@@ -606,7 +624,7 @@ impl KoeRuntime {
             || today != prev_day
             || entry.trash_reconciled
             || trash_countdown_dirty
-            || self.workspace().revision() != entry.revision
+            || self.store.state().revision != entry.revision
             || post_hook_changed;
 
         let Some(clamped_pos) = self.clamped_playback_position(record_id, request_id, position_ms)
@@ -739,7 +757,7 @@ impl KoeRuntime {
     }
 
     fn open_record(&mut self, id: &str, segment: Option<String>) -> Result<(), String> {
-        let record = self.workspace().record(id).ok_or("记录不存在")?;
+        let record = self.store.record(id).ok_or("记录不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
         self.go(Location {
             page: Page::Detail,
@@ -760,7 +778,7 @@ impl KoeRuntime {
         if text.trim().is_empty() {
             return Err("先写下一段内容".into());
         }
-        let id = format!("note-{now}-{}", self.workspace().revision() + 1);
+        let id = format!("note-{now}-{}", self.store.state().revision + 1);
         self.commit(|workspace| {
             workspace.insert_record(id.clone(), title, RecordOrigin::Note, 0, now, 0)?;
             for paragraph in text.lines().map(str::trim).filter(|v| !v.is_empty()) {
@@ -804,7 +822,7 @@ impl KoeRuntime {
     pub(crate) fn enter_runtime_step(&mut self, now: u64) -> RuntimeStepEntry {
         let day_changed = self.advance_clock(now);
         let lifecycle = self.lifecycle_state();
-        let revision = self.workspace().revision();
+        let revision = self.store.state().revision;
         let error = self.error.clone();
         let capture_state = self.active_capture.state_fingerprint();
         let trash_reconciled = if !self.is_quitting() {
@@ -834,7 +852,7 @@ impl KoeRuntime {
             || entry.trash_reconciled
             || session_reconciled
             || entry.capture_state != self.active_capture.state_fingerprint()
-            || entry.revision != self.workspace().revision()
+            || entry.revision != self.store.state().revision
             || entry.caption_revision != self.captures.caption_revision
             || entry.error != self.error
             || entry.lifecycle != self.lifecycle_state();

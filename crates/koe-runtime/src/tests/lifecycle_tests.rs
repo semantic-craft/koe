@@ -55,11 +55,10 @@ fn audio(sequence: u32) -> Vec<u8> {
     rx(0x1a, 0x08, &payload)
 }
 fn live(runtime: &mut KoeRuntime) -> String {
-    runtime.device.session.active_file_id = Some(912);
-    runtime.device.session.active_is_realtime = true;
-    runtime.device.session.device_recording_active = true;
+    runtime.ingest_ble_chunk(&rx(0x1a, 0x06, &912u32.to_le_bytes()), NOW);
+    runtime.drain_outbound_ble_frames();
     runtime.ingest_ble_chunk(&audio(0), NOW);
-    runtime.workspace().records().keys().next().unwrap().clone()
+    runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone()
 }
 fn keep_awake(runtime: &KoeRuntime) -> bool {
     runtime.snapshot(NOW)["lifecycle"]["keepAwake"]
@@ -119,12 +118,12 @@ fn overlapping_capture_and_provider_hold_activity_until_both_are_durable() {
     let reopened = KoeRuntime::open(&dir.0).unwrap();
     assert_eq!(
         reopened
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text,
         "Persist this result"
     );
@@ -200,7 +199,6 @@ fn quit_preserves_completed_result_until_metadata_save_succeeds() {
     assert_eq!(quit_phase(&runtime), "blocked");
     assert!(keep_awake(&runtime));
     assert!(runtime
-        .workspace()
         .record("r")
         .unwrap()
         .aggregate
@@ -214,12 +212,12 @@ fn quit_preserves_completed_result_until_metadata_save_succeeds() {
     let reopened = KoeRuntime::open(&dir.0).unwrap();
     assert_eq!(
         reopened
-            .workspace()
             .record("r")
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text,
         "Late durable result"
     );
@@ -261,23 +259,23 @@ fn cancelling_quit_allows_work_and_keeps_late_results_on_original_record() {
     assert_eq!(quit_phase(&runtime), "running");
     assert_eq!(
         runtime
-            .workspace()
             .record("r")
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text,
         "Original record only"
     );
     assert_eq!(
         runtime
-            .workspace()
             .record(allowed["selectedRecordId"].as_str().unwrap())
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text,
         "new record"
     );
@@ -343,7 +341,7 @@ fn quit_salvages_zero_live_audio_without_starting_unrelated_catalog_work() {
     runtime.device.session.set_session_key(SESSION_KEY);
     dispatch(&mut runtime, json!({"type":"device_start"}));
     runtime.ingest_ble_chunk(&file_head(913, 0), NOW);
-    let id = runtime.workspace().records().keys().next().unwrap().clone();
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW);
     runtime.ingest_ble_chunk(&catalog(913), NOW + 1);
@@ -361,14 +359,14 @@ fn quit_salvages_zero_live_audio_without_starting_unrelated_catalog_work() {
         "ready",
         "unrelated next file must wait for next launch"
     );
-    assert!(runtime.device.session.active_file_id.is_none());
+    assert!(!runtime.device.session.status().has_active_file);
 }
 
 fn stop_empty_live_before_catalog(runtime: &mut KoeRuntime, file_id: u32) -> String {
     runtime.device.session.set_session_key(SESSION_KEY);
     dispatch(runtime, json!({"type":"device_start"}));
     runtime.ingest_ble_chunk(&file_head(file_id, 0), NOW);
-    let id = runtime.workspace().records().keys().next().unwrap().clone();
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
     dispatch(runtime, json!({"type":"request_quit"}));
     runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW);
     id
@@ -390,7 +388,7 @@ fn quiet_drain_before_catalog_reply_waits_for_salvage_and_preserves_record_ident
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
     let id = stop_empty_live_before_catalog(&mut runtime, 913);
     runtime.poll_timers(2_000, NOW + 2);
-    assert!(runtime.device.session.active_file_id.is_none());
+    assert!(!runtime.device.session.status().has_active_file);
     assert!(
         runtime.captures.sessions.is_empty(),
         "fixture must rely on catalog custody, not an ASR session"
@@ -404,7 +402,7 @@ fn quiet_drain_before_catalog_reply_waits_for_salvage_and_preserves_record_ident
     assert!(runtime.device.session.is_catalog_loading());
 
     reply_to_pending_catalog(&mut runtime, &catalog(913));
-    assert_eq!(runtime.device.session.active_file_id, Some(913));
+    assert!(runtime.device.session.is_file_in_flight(913));
     assert_eq!(quit_phase(&runtime), "draining");
     runtime.ingest_ble_chunk(&file_head(913, 166), NOW + 2);
     runtime.ingest_ble_chunk(&encrypted_audio(0), NOW + 2);
@@ -418,28 +416,20 @@ fn fresh_catalog_without_match_reaps_empty_record_despite_stale_matching_entry()
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
     let id = stop_empty_live_before_catalog(&mut runtime, 913);
+    runtime.ingest_ble_chunk(&catalog(913), NOW);
     runtime.device.refresh();
     assert!(runtime.device.session.is_catalog_loading());
-    runtime
-        .device
-        .session
-        .catalog
-        .push(koe_engine::models::OfflineFileEntry {
-            file_id: 913,
-            duration_ms: 40,
-            end_time: Some(NOW as u32 - 1),
-        });
     runtime.poll_timers(2_000, NOW + 2);
     assert!(runtime.device.session.is_catalog_loading());
-    assert!(runtime.workspace().record(&id).is_some());
+    assert!(runtime.record(&id).is_some());
 
     reply_to_pending_catalog(&mut runtime, &rx(0x1b, 0x0e, &[0, 0]));
-    assert!(runtime.device.session.active_file_id.is_none());
+    assert!(!runtime.device.session.status().has_active_file);
     assert!(
-        runtime.workspace().record(&id).is_none(),
+        runtime.record(&id).is_none(),
         "fresh catalog excludes the old placeholder"
     );
-    assert!(!runtime.workspace().is_bean_file_purged(913));
+    assert!(!runtime.store_state().is_bean_file_purged(913));
     assert_eq!(quit_phase(&runtime), "ready");
 }
 
@@ -468,7 +458,7 @@ fn disconnected_offline_pull_blocks_quit_until_reconnected_and_saved() {
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     assert_eq!(quit_phase(&runtime), "ready");
     assert!(runtime.device.session.has_disk_custody(914));
-    let id = runtime.workspace().records().keys().next().unwrap();
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap();
     let mut packet = [0; OPUS_FRAME_BYTES];
     packet[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
     assert_eq!(
@@ -531,12 +521,12 @@ fn cancel_then_new_request_rejects_late_old_success_and_failure() {
         );
         assert_eq!(
             runtime
-                .workspace()
                 .record("r")
                 .unwrap()
                 .aggregate
                 .spine
-                .segments()[0]
+                .first()
+                .unwrap()
                 .text,
             "Only current result"
         );
@@ -635,11 +625,11 @@ fn lost_stop_reply_is_retried_after_reconnect_and_cancel_remains_usable() {
     );
     runtime.ingest_ble_chunk(&catalog(999), NOW);
     assert!(
-        runtime.device.session.active_file_id.is_none(),
+        !runtime.device.session.status().has_active_file,
         "automatic pull must also wait for stop confirmation"
     );
     runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW);
-    assert_eq!(runtime.device.session.active_file_id, Some(999));
+    assert!(runtime.device.session.is_file_in_flight(999));
     runtime.ingest_ble_chunk(&file_head(999, 166), NOW);
     runtime.ingest_ble_chunk(&encrypted_audio(0), NOW);
     runtime.ingest_ble_chunk(&rx(0x1a, 0x0a, &999u32.to_le_bytes()), NOW);
@@ -673,7 +663,7 @@ fn retrying_unconfirmed_stop_does_not_reset_audio_drain() {
 fn failed_bean_save_keeps_the_active_mode_until_audio_is_durable() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.session_key = Some([1; 32]);
+    runtime.device.session.set_session_key([1; 32]);
     let started = dispatch(&mut runtime, json!({"type":"start_capture_mode","mode":"quick_note"}));
     assert_eq!(started["activeCapture"]["mode"], "quick_note");
     let id = live(&mut runtime);
@@ -794,7 +784,7 @@ fn poll_timers_during_quit_does_not_purge_expired_trash() {
     );
     let record_id = created["selectedRecordId"].as_str().unwrap().to_owned();
     dispatch(&mut runtime, json!({"type":"trash_record","recordId":record_id}));
-    assert!(runtime.workspace().record(&record_id).unwrap().is_trashed());
+    assert!(runtime.record(&record_id).unwrap().is_trashed());
 
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     assert!(runtime.is_quitting());
@@ -802,7 +792,7 @@ fn poll_timers_during_quit_does_not_purge_expired_trash() {
     let after_retention = NOW + (31 * 86_400);
     runtime.poll_timers(250, after_retention);
     assert!(
-        runtime.workspace().record(&record_id).is_some(),
+        runtime.record(&record_id).is_some(),
         "poll_timers must not purge expired trash records while quitting"
     );
 }
@@ -815,7 +805,7 @@ fn suspended_offline_pull_reports_device_busy_consistently() {
         &mut runtime,
         json!({"type":"device_event","event":"connecting","connectionId":"c-1","deviceName":"Bean"}),
     );
-    runtime.device.session.session_key = Some(SESSION_KEY);
+    runtime.device.session.set_session_key(SESSION_KEY);
     runtime.device.session.connection_phase = koe_engine::session::ConnectionPhaseTag::Connected;
     let _ = runtime.device.session.begin_offline_pull(501, 4_000);
     runtime.ingest_ble_chunk(&file_head(501, 332), NOW);
@@ -832,7 +822,7 @@ fn suspended_offline_pull_reports_device_busy_consistently() {
     assert!(runtime.ensure_device_idle().is_err());
     assert_eq!(snap["workspaces"]["picker"]["canSwitchToBean"], false);
 
-    runtime.device.session.session_key = Some(SESSION_KEY);
+    runtime.device.session.set_session_key(SESSION_KEY);
     runtime.device.session.connection_phase = koe_engine::session::ConnectionPhaseTag::Connected;
     runtime.device.session.transfer.phase = koe_engine::session::TransferPhaseTag::Idle;
     let reconnected_suspended = runtime.snapshot(NOW + 1);

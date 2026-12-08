@@ -13,7 +13,7 @@ use koe_engine::{
     session::REAL_OPUS_20MS_440HZ_PACKET,
     transport::{OPUS_FRAME_BYTES, SLICE_RECORD_BYTES},
 };
-use koe_runtime::{credentials::IsolatedCredentials, KoeRuntime, LocalAsrEffect, RuntimeEnv};
+use koe_runtime::{credentials::IsolatedCredentials, KoeRuntime, LocalAsrEffect, RuntimeEnv, RecordQuery};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -315,7 +315,7 @@ fn offline_progress_is_throttled_and_replays_with_original_notification_boundari
         assert_eq!(row["downloading"], false);
         let record_id = row["recordId"].as_str().unwrap();
         assert_eq!(
-            rt.workspace().record(record_id).unwrap().aggregate.file_id,
+            rt.record(record_id).unwrap().aggregate.file_id,
             FILE
         );
         let saved = fs::read(recording_assets::opus_path(&live.0, record_id).unwrap()).unwrap();
@@ -732,7 +732,7 @@ fn catalog_audio_inventory_preserves_file_and_live_custody_semantics() {
     assert_eq!(synced(), expected);
 
     // New arrivals and removals must be visible even without a workspace revision change.
-    let revision = rt.workspace().revision();
+    let revision = rt.store_state().revision;
     fs::remove_file(audio.join("opus.opus")).unwrap();
     fs::remove_file(audio.join("live-opus.opus")).unwrap();
     fs::remove_file(audio.join("both.opus")).unwrap();
@@ -742,7 +742,7 @@ fn catalog_audio_inventory_preserves_file_and_live_custody_semantics() {
     expected[5] = true;
     expected[10] = false;
     assert_eq!(synced(), expected);
-    assert_eq!(rt.workspace().revision(), revision);
+    assert_eq!(rt.store_state().revision, revision);
 
     // A searchable but unreadable directory still permits direct file checks.
     use std::os::unix::fs::PermissionsExt;
@@ -775,7 +775,7 @@ fn snapshot_fragments_follow_runtime_selection_and_trash_time_without_revision_c
         .unwrap();
     drop(store);
     let mut rt = runtime(&dir);
-    let revision = rt.workspace().revision();
+    let revision = rt.store_state().revision;
     let first = snapshot(&rt);
     assert_eq!(first["trashRecords"][0]["remainingDays"], 30);
     assert_eq!(first["workspaces"]["quickNote"]["selectedRecordId"], "note-b");
@@ -784,7 +784,7 @@ fn snapshot_fragments_follow_runtime_selection_and_trash_time_without_revision_c
         json!({"type":"select_quick_note_record","recordId":"note-a"}),
     );
     assert_eq!(selected["workspaces"]["quickNote"]["selectedRecordId"], "note-a");
-    assert_eq!(rt.workspace().revision(), revision);
+    assert_eq!(rt.store_state().revision, revision);
     let before_threshold = NOW + 82_799;
     let after_threshold = before_threshold + 1;
     let before: Value = serde_json::from_str(&rt.snapshot_json(before_threshold)).unwrap();
@@ -792,7 +792,7 @@ fn snapshot_fragments_follow_runtime_selection_and_trash_time_without_revision_c
     assert_eq!(before["trashRecords"][0]["remainingDays"], 30);
     assert_eq!(after["trashRecords"][0]["remainingDays"], 29);
     assert_eq!(before["workspaces"], after["workspaces"]);
-    assert_eq!(rt.workspace().revision(), revision);
+    assert_eq!(rt.store_state().revision, revision);
     let next_day: Value = serde_json::from_str(&rt.snapshot_json(NOW + 86_400)).unwrap();
     assert_ne!(
         next_day["workspaces"]["allDay"]["selectedDate"],
@@ -868,18 +868,16 @@ fn snapshot_json_benchmark() {
     let state = snapshot(&rt);
     assert_eq!(state["device"]["files"].as_array().unwrap().len(), 100);
     assert_eq!(state["records"].as_array().unwrap().len(), 2_500);
-    assert_eq!(rt.workspace().items().len(), 1_000);
+    assert_eq!(rt.store_state().items.len(), 1_000);
     assert_eq!(
-        rt.workspace()
-            .records()
-            .values()
+        rt.query_records(RecordQuery::All).into_iter()
             .map(|r| r.aggregate.spine.len())
             .sum::<usize>(),
         100_000
     );
     let audio = dir.0.join("audio");
     fs::create_dir_all(&audio).unwrap();
-    let revision = rt.workspace().revision();
+    let revision = rt.store_state().revision;
     for directory in ["empty", "partial"] {
         if directory == "partial" {
             for index in (0..2_500).filter(|index| index % 100 < 30) {
@@ -905,7 +903,7 @@ fn snapshot_json_benchmark() {
             let start = Instant::now();
             let response = black_box(rt.dispatch_json(&cmd, NOW));
             let navigation_ms = start.elapsed().as_secs_f64() * 1_000.0;
-            assert_eq!(rt.workspace().revision(), revision);
+            assert_eq!(rt.store_state().revision, revision);
             let start = Instant::now();
             let snapshot = black_box(rt.snapshot_json(NOW));
             let snapshot_ms = start.elapsed().as_secs_f64() * 1_000.0;
@@ -955,7 +953,7 @@ fn host_timer_cadence_preserves_compact_realtime_replay() {
     }
     let now = NOW + 275;
     rt.ingest_ble_chunk(&build_rx_frame(0x1a, 0x0a, &FILE.to_le_bytes()), now);
-    assert_eq!(rt.workspace().records().len(), 1);
+    assert_eq!(rt.query_records(RecordQuery::All).len(), 1);
     let bundle = rt.export_diagnostics_bundle(now);
     let replay = TempWorkspace::new("timer-cadence-replay");
     let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();
@@ -1016,11 +1014,9 @@ fn all_day_bean_silence_checkpoint_replays_in_single_and_coalesced_notifications
         }
         send(&mut rt, json!({"type":"stop_all_day"}));
         finish_offline(&mut rt, FILE);
-        assert_eq!(rt.workspace().records().len(), 2);
+        assert_eq!(rt.query_records(RecordQuery::All).len(), 2);
         let durations = |rt: &KoeRuntime| {
-            rt.workspace()
-                .records()
-                .values()
+            rt.query_records(RecordQuery::All).into_iter()
                 .map(|record| {
                     (
                         record.all_day.as_ref().unwrap().ordinal,
@@ -1037,7 +1033,7 @@ fn all_day_bean_silence_checkpoint_replays_in_single_and_coalesced_notifications
             "VAD coalesced={coalesced} recorded={} replay={} records={}/{}",
             rt.generation(),
             report.final_generation,
-            rt.workspace().records().len(),
+            rt.query_records(RecordQuery::All).len(),
             report.snapshot_summary.record_count
         );
         let replayed = runtime(&replay);
@@ -1236,13 +1232,13 @@ fn cloud_interim_publishes_on_a_same_bucket_ble_notification() {
     rt.ingest_ble_chunk(&audio(0x12, 0, false, true), NOW);
     delivered.recv_timeout(WAIT).unwrap();
     let before = rt.generation();
-    let revision = rt.workspace().revision();
+    let revision = rt.store_state().revision;
     rt.ingest_ble_chunk(&audio(0x12, 1, false, true), NOW);
     let state = snapshot(&rt);
     finished.send(()).unwrap();
     server.join().unwrap();
     assert_eq!(state["liveCaption"]["text"], TEXT);
-    assert_eq!(rt.workspace().revision(), revision);
+    assert_eq!(rt.store_state().revision, revision);
     assert_eq!(rt.generation(), before + 1);
 }
 
@@ -1405,11 +1401,9 @@ fn all_day_bean_checkpoint_survives_initial_save_failure_and_replays() {
         .as_str()
         .unwrap()
         .contains("VAD checkpoint save retry"));
-    assert_eq!(rt.workspace().records().len(), 1);
+    assert_eq!(rt.query_records(RecordQuery::All).len(), 1);
     assert_eq!(
-        rt.workspace()
-            .records()
-            .values()
+        rt.query_records(RecordQuery::All).into_iter()
             .next()
             .unwrap()
             .aggregate
@@ -1421,13 +1415,11 @@ fn all_day_bean_checkpoint_survives_initial_save_failure_and_replays() {
     rt.ingest_ble_chunk(&frame(6625, 35, &silence), NOW);
     assert!(snapshot(&rt)["error"].is_null());
     assert!(rt
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .any(|record| record.aggregate.duration_ms >= 120_000));
     send(&mut rt, json!({"type":"stop_all_day"}));
     finish_offline(&mut rt, FILE);
-    assert_eq!(rt.workspace().records().len(), 2);
+    assert_eq!(rt.query_records(RecordQuery::All).len(), 2);
     let bundle = rt.export_diagnostics_bundle(NOW);
     let replay = TempWorkspace::new("vad-save-replay");
     let report = KoeRuntime::replay_bundle(&replay.0, &bundle).unwrap();

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use koe_engine::context::{AskMessage, AskRole, AskSession, AskStatus, SourceLine, SourcePointer};
-use koe_engine::domain::{MeetingMinutes, RecordingAggregate, SegmentId, UtteranceSegment};
+use koe_engine::domain::{MeetingMinutes, RecordingAggregate, SegmentId, UtteranceSpine};
 use koe_engine::minutes::encode_meeting_minutes_json;
 use koe_engine::product::*;
 use serde::ser::{SerializeMap, SerializeSeq, Serializer};
@@ -600,7 +600,7 @@ impl<'a> RecordRef<'a> {
             duration_ms: a.duration_ms,
             content_revision: record.content_revision,
             minutes_revision: record.minutes_revision(),
-            segments: SegmentsSeq(a.spine.segments()),
+            segments: SegmentsSeq(&a.spine),
             minutes: MinutesJsonRef(a.minutes.as_ref()),
             bookmarks: a.bookmarks.as_slice(),
             highlighted_segments: HighlightedSegmentsSeq(&record.highlighted_segments),
@@ -665,7 +665,7 @@ struct CaptureSpanRef {
     sample_count: u64,
 }
 
-struct SegmentsSeq<'a>(&'a [UtteranceSegment]);
+struct SegmentsSeq<'a>(&'a UtteranceSpine);
 impl Serialize for SegmentsSeq<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
