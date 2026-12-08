@@ -1,11 +1,6 @@
 use serde_json::{json, Value};
 
-use crate::KoeRuntime;
-
-impl KoeRuntime {
-    /// Returns the canonical 17-tool MCP schema array exposed by Koe.
-    #[must_use]
-    pub fn mcp_tool_definitions() -> Vec<Value> {
+pub(in crate::mcp_surface) fn tool_definitions() -> Vec<Value> {
         vec![
             json!({
                 "name": "search",
@@ -287,11 +282,8 @@ impl KoeRuntime {
                 }
             }),
         ]
-    }
+}
 
-    /// Returns the JSON-RPC `tools/list` result payload (`{"tools": [...]}`).
-    #[must_use]
-    pub fn mcp_tools_list() -> Value {
-        json!({ "tools": Self::mcp_tool_definitions() })
-    }
+pub(in crate::mcp_surface) fn tools_list() -> Value {
+    json!({ "tools": tool_definitions() })
 }

@@ -146,53 +146,62 @@ impl LiveMinutesSchedule {
         }
     }
 
-    pub(crate) fn requested(&mut self, revision: u64) {
+    pub(crate) fn advance_and_check_due(
+        &mut self,
+        elapsed_ms: u64,
+        candidate: Option<(u64, usize)>,
+    ) -> bool {
+        self.elapsed_ms = self.elapsed_ms.saturating_add(elapsed_ms);
+        let Some((revision, segments)) = candidate else {
+            return false;
+        };
+        self.ready(revision, segments)
+    }
+
+    pub(crate) fn record_summary_dispatched(&mut self, key: &RequestKey) -> bool {
+        let advanced = key.input_revision > self.requested_revision;
         self.last_request_at = Some(self.elapsed_ms);
-        self.requested_revision = revision;
+        if advanced {
+            self.requested_revision = key.input_revision;
+        }
+        advanced
     }
 }
 
 impl KoeRuntime {
     pub(crate) fn drive_live_minutes(&mut self, elapsed_ms: u64) {
-        for session in self.captures.sessions.values_mut() {
-            session.minutes_schedule.elapsed_ms = session
-                .minutes_schedule
-                .elapsed_ms
-                .saturating_add(elapsed_ms);
-        }
-        if self.is_quitting()
-            || !self.text_provider_configured()
-            || self.has_pending_in_lane(ProviderLane::Summary)
-        {
-            return;
-        }
+        let can_dispatch = !self.is_quitting()
+            && self.text_provider_configured()
+            && !self.has_pending_in_lane(ProviderLane::Summary);
         let active_all_day_run = self
             .active_capture
             .all_day_run()
             .map(|run| run.id.as_str());
-        let candidate = self.captures.sessions.iter().find_map(|(id, session)| {
-            if session.is_terminal()
-                || !matches!(
-                    session.capture_source(),
-                    Some(CaptureOrigin::Microphone | CaptureOrigin::Bean)
-                )
-            {
-                return None;
+        let mut candidate = None;
+        for (id, session) in &mut self.captures.sessions {
+            let target = (can_dispatch && candidate.is_none())
+                .then(|| {
+                    if session.is_terminal()
+                        || !matches!(
+                            session.capture_source(),
+                            Some(CaptureOrigin::Microphone | CaptureOrigin::Bean)
+                        )
+                    {
+                        return None;
+                    }
+                    let record = self.store.record(id)?;
+                    let included = record.is_live()
+                        && (record.mode == RecordMode::Meeting
+                            || record.all_day.as_ref().is_some_and(|group| {
+                                active_all_day_run == Some(group.run_id.as_str())
+                            }));
+                    included.then_some((record.content_revision, record.aggregate.spine.len()))
+                })
+                .flatten();
+            if session.minutes_schedule.advance_and_check_due(elapsed_ms, target) {
+                candidate = Some(id.clone());
             }
-            let record = self.store.record(id)?;
-            let included = record.is_live()
-                && (record.mode == RecordMode::Meeting
-                    || record.all_day.as_ref().is_some_and(|group| {
-                        active_all_day_run == Some(group.run_id.as_str())
-                    }));
-            if !included {
-                return None;
-            }
-            session
-                .minutes_schedule
-                .ready(record.content_revision, record.aggregate.spine.len())
-                .then(|| id.clone())
-        });
+        }
         let Some(id) = candidate else {
             return;
         };

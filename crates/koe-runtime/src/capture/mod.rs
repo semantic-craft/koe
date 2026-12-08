@@ -80,6 +80,15 @@ impl ActiveCaptureSession {
         matches!(self, Self::Idle)
     }
 
+    pub(crate) fn has_microphone(&self) -> bool {
+        self.microphone().is_some()
+    }
+
+    pub(crate) fn active_mic_source(&self) -> Option<(&str, bool)> {
+        self.microphone()
+            .map(|m| (m.input_id.as_str(), m.uses_dji_input()))
+    }
+
     pub(crate) fn microphone(&self) -> Option<&MicrophoneSession> {
         match self {
             Self::SingleShotMic { session, .. }

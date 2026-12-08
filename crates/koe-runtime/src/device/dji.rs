@@ -690,11 +690,7 @@ impl KoeRuntime {
     ) -> (bool, u64) {
         self.env.note_now_sec(now);
         let entry = self.enter_runtime_step(now);
-        let now = if now == 0 {
-            self.env.clock().now_sec()
-        } else {
-            now
-        };
+        let now = self.env.effective_now(now, 0);
         let (mut changed, safe, events) = match ingest(&mut self.dji, now, self.env.tz_offset_secs()) {
             Ok(result) => result,
             Err(error) => {

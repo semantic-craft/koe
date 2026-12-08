@@ -416,7 +416,7 @@ impl KoeRuntime {
         let source_text = sources.format_cited_sources().join("\n");
         let key = self.store.transact(|w| w.begin_live_summary(id))?;
         if let Some(session) = self.captures.sessions.get_mut(id) {
-            session.minutes_schedule.requested(key.input_revision);
+            let _ = session.minutes_schedule.record_summary_dispatched(&key);
         }
         let pending = PendingWork::LiveSummary { key, sources };
         let config = self.chat_config();

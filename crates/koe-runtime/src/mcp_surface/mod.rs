@@ -19,7 +19,7 @@ pub struct McpToolError {
 }
 
 impl McpToolError {
-    pub(super) fn invalid_params(message: impl Into<String>) -> Self {
+    fn invalid_params(message: impl Into<String>) -> Self {
         Self {
             code: -32602,
             message: message.into(),
@@ -36,24 +36,38 @@ pub enum McpToolCallState {
     PendingAsk(String, crate::SearchScope),
 }
 
+pub(crate) fn dispatch_tool_step(
+    rt: &mut KoeRuntime,
+    name: &str,
+    args: &Value,
+    now: u64,
+) -> Result<McpToolCallState, McpToolError> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| McpToolError::invalid_params("工具参数必须是对象"))?;
+    rt.poll_timers(0, now);
 
-impl KoeRuntime {
-    /// Validates and executes a single MCP tool call step without blocking on network I/O.
-    pub fn call_mcp_tool_step(
-        &mut self,
-        name: &str,
-        args: &Value,
-        now: u64,
-    ) -> Result<McpToolCallState, McpToolError> {
-        let obj = args
-            .as_object()
-            .ok_or_else(|| McpToolError::invalid_params("工具参数必须是对象"))?;
-        self.poll_timers(0, now);
-
-        if Self::is_mcp_read_tool(name) {
-            self.call_mcp_read_tool(name, obj, now)
-        } else {
-            self.call_mcp_write_tool(name, obj, now)
-        }
+    if read_tools::is_read_tool(name) {
+        read_tools::call_read_tool(rt, name, obj, now)
+    } else {
+        write_tools::call_write_tool(rt, name, obj, now)
     }
+}
+
+pub(crate) fn poll_ask_for(
+    rt: &mut KoeRuntime,
+    message_id: &str,
+    scope: &crate::SearchScope,
+    elapsed_ms: u64,
+    now: u64,
+) -> Option<Result<Value, String>> {
+    read_tools::poll_ask_for(rt, message_id, scope, elapsed_ms, now)
+}
+
+pub(crate) fn tool_definitions() -> Vec<Value> {
+    definitions::tool_definitions()
+}
+
+pub(crate) fn tools_list() -> Value {
+    definitions::tools_list()
 }

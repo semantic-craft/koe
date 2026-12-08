@@ -5,6 +5,7 @@
 mod capture;
 mod command;
 mod device;
+mod diagnostics;
 mod dispatch;
 /// Centralized 17-tool MCP registry and step/poll dispatcher shared by native host and CLI.
 pub mod mcp_surface;
@@ -957,22 +958,12 @@ impl KoeRuntime {
                 || (self.device.throttle_ble_progress
                     && transfer_before != self.device.transfer_state()),
         );
-        if self.generation != gen_before {
-            let carried_ms = self.flight_recorder.take_pending_poll_elapsed_ms();
-            let total_elapsed = carried_ms
-                .saturating_add(elapsed_ms.min(60_000))
-                .min(60_000);
-            self.flight_recorder.record(
-                RuntimeInput::PollTimers {
-                    elapsed_ms: total_elapsed,
-                    now,
-                },
-                self.generation,
-            );
-        } else {
-            self.flight_recorder
-                .accumulate_noop_poll(elapsed_ms.min(60_000));
-        }
+        self.flight_recorder.record_poll_step(
+            self.generation != gen_before,
+            elapsed_ms,
+            now,
+            self.generation,
+        );
     }
 
     fn advance_clock(&mut self, now: u64) -> bool {
@@ -1017,5 +1008,218 @@ impl KoeRuntime {
     pub fn doctor_snapshot(&mut self, now: u64) -> Value {
         self.poll_timers(0, now);
         self.doctor_snapshot_readonly()
+    }
+    pub(crate) fn effective_now_sec(&self, now: u64) -> u64 {
+        if now > 0 {
+            now
+        } else {
+            self.last_now_sec
+        }
+    }
+
+    pub(crate) fn notice_str(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    pub(crate) fn search_evidence(
+        &self,
+        scope: &SearchScope,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Evidence>, String> {
+        self.store.search(scope, query, limit).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn pending_mcp_jobs(&self) -> Vec<Value> {
+        let mut pending_jobs: Vec<Value> = self
+            .pending
+            .iter()
+            .map(|(op_id, work)| match work {
+                PendingWork::Transcription(key) => {
+                    serde_json::json!({"operationId": op_id, "kind": "transcription", "recordId": key.record_id})
+                }
+                PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. } => {
+                    serde_json::json!({"operationId": op_id, "kind": "summary", "recordId": key.record_id})
+                }
+                PendingWork::Ask(op) => {
+                    serde_json::json!({"operationId": op_id, "kind": "ask", "askOperation": op})
+                }
+            })
+            .collect();
+        pending_jobs.extend(self.active_local_speech_jobs().into_iter().map(|job| {
+            serde_json::json!({
+                "operationId": job.operation_id,
+                "kind": "local_transcription",
+                "recordId": job.record_id,
+                "engine": job.engine
+            })
+        }));
+        pending_jobs
+    }
+
+    pub(crate) fn manage_record_if_idle_skip_reason(
+        &self,
+        record_id: &str,
+        action: &str,
+    ) -> Option<&'static str> {
+        let record = self.store.record(record_id).filter(|r| r.is_live())?;
+        match action {
+            "transcribe" => {
+                if matches!(record.analysis, AnalysisState::Pending { .. })
+                    || self
+                        .captures
+                        .sessions
+                        .get(record_id)
+                        .is_some_and(|s| !s.is_terminal())
+                    || self.pending.values().any(|work| {
+                        matches!(work, PendingWork::Transcription(key) if key.record_id == record_id)
+                    })
+                {
+                    return Some("already_processing");
+                }
+                if self.auto_transcribe.contains(record_id) {
+                    return Some("already_queued");
+                }
+                let can_resume_local_partial = self.record_speech_engine(record_id)
+                    != SpeechEngine::Cloud
+                    && has_recoverable_partial_transcription(record);
+                if !record.aggregate.spine.is_empty() && !can_resume_local_partial {
+                    return Some("already_transcribed");
+                }
+                None
+            }
+            "summarize" => {
+                if matches!(record.analysis, AnalysisState::Pending { .. })
+                    || self.pending.values().any(|work| {
+                        matches!(
+                            work,
+                            PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. }
+                                if key.record_id == record_id
+                        )
+                    })
+                {
+                    return Some("already_processing");
+                }
+                if self.auto_summarize.contains(record_id) {
+                    return Some("already_queued");
+                }
+                if record.aggregate.minutes.is_some() && !record.is_minutes_stale() {
+                    return Some("already_summarized");
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn begin_mcp_ask(
+        &mut self,
+        scope: &SearchScope,
+        question: &str,
+        now: u64,
+    ) -> Result<String, String> {
+        self.prepare_mcp_write(now)?;
+        let start_res = self.start_ask(scope.clone(), question, now);
+        self.generation = self.generation.saturating_add(1);
+        if let Err(err) = start_res {
+            self.set_error(err.clone());
+            return Err(err);
+        }
+        self.store
+            .state()
+            .ask_session
+            .messages
+            .last()
+            .map(|m| m.id.clone())
+            .ok_or_else(|| "缺少问答消息".to_owned())
+    }
+
+    fn prepare_mcp_write(&mut self, now: u64) -> Result<(), String> {
+        if self.is_quitting() {
+            let _ = self.enter_runtime_step(now);
+            return Err("正在退出，请先取消退出再开始新操作".into());
+        }
+        self.clear_error();
+        self.notice = None;
+        let _ = self.enter_runtime_step(now);
+        Ok(())
+    }
+
+    pub(crate) fn run_mcp_message(
+        &mut self,
+        message: DispatchMessage,
+        now: u64,
+    ) -> Result<u64, String> {
+        self.clear_error();
+        self.notice = None;
+        let result = self.dispatch_message(message, now);
+        if let Err(error) = &result {
+            self.set_error(error.clone());
+        }
+        self.generation = self.generation.saturating_add(1);
+        result.map(|()| self.generation)
+    }
+
+    pub(crate) fn run_mcp_write<T>(
+        &mut self,
+        now: u64,
+        op: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<(T, u64), String> {
+        self.prepare_mcp_write(now)?;
+        let result = op(self);
+        self.generation = self.generation.saturating_add(1);
+        match result {
+            Ok(value) => Ok((value, self.generation)),
+            Err(error) => {
+                self.set_error(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Validates and executes a single MCP tool call step without blocking on network I/O.
+    pub fn call_mcp_tool_step(
+        &mut self,
+        name: &str,
+        args: &Value,
+        now: u64,
+    ) -> Result<McpToolCallState, McpToolError> {
+        mcp_surface::dispatch_tool_step(self, name, args, now)
+    }
+    /// Advances timers and resolves only the assistant message belonging to this MCP call.
+    pub fn poll_mcp_ask_for(
+        &mut self,
+        message_id: &str,
+        scope: &SearchScope,
+        elapsed_ms: u64,
+        now: u64,
+    ) -> Option<Result<Value, String>> {
+        mcp_surface::poll_ask_for(self, message_id, scope, elapsed_ms, now)
+    }
+    /// Returns the canonical 17-tool MCP schema array exposed by Koe.
+    #[must_use]
+    pub fn mcp_tool_definitions() -> Vec<Value> {
+        mcp_surface::tool_definitions()
+    }
+    /// Returns the JSON-RPC `tools/list` result payload (`{"tools": [...]}`).
+    #[must_use]
+    pub fn mcp_tools_list() -> Value {
+        mcp_surface::tools_list()
+    }
+}
+
+fn has_recoverable_partial_transcription(record: &ProductRecord) -> bool {
+    match &record.analysis {
+        AnalysisState::Interrupted { key, stage } | AnalysisState::Failed { key, stage, .. } => {
+            match stage {
+                Some(AnalysisStage::Transcribing) => true,
+                Some(AnalysisStage::Summarizing) => false,
+                None => {
+                    record.completed_request().is_none()
+                        && key.input_revision < record.content_revision
+                }
+            }
+        }
+        AnalysisState::Idle | AnalysisState::Pending { .. } | AnalysisState::Ready { .. } => false,
     }
 }
