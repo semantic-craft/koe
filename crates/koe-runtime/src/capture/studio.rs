@@ -94,7 +94,6 @@ fn scan_audio_storage(audio_dir: &Path) -> AudioStorageSummary {
 pub(super) struct CaptureStudioState {
     preference: CaptureSourcePreference,
     pub(super) inputs: Vec<AudioInputDescriptor>,
-    /// Mac meeting and quick-note captures add a system audio lane; local mic only by default.
     pub(super) include_system_audio: bool,
     audio_storage: AudioStorageSummary,
 }

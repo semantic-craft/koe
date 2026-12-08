@@ -133,20 +133,28 @@ impl CredentialSlot {
 }
 
 impl ProcessingHub {
-    pub(super) fn commit_provider<T>(
+    pub(super) fn commit_provider_store<T>(
         &mut self,
         store: &mut ProductStore,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
-    ) -> Result<T, String> {
-        store.transact(change).map_err(|e| {
+    ) -> Result<T, StoreError> {
+        store.transact(change).inspect_err(|e| {
             if matches!(
                 e,
                 StoreError::CommitUncertain(_) | StoreError::Unavailable
             ) {
                 self.settings.mark_all_reopen_required();
             }
-            e.to_string()
         })
+    }
+
+    pub(super) fn commit_provider<T>(
+        &mut self,
+        store: &mut ProductStore,
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, String> {
+        self.commit_provider_store(store, change)
+            .map_err(|e| e.to_string())
     }
 
     pub(super) fn qwen_ready(&self) -> bool {

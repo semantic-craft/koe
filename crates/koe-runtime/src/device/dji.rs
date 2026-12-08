@@ -397,8 +397,6 @@ impl DjiRuntime {
     pub(super) fn is_audio_ready(&self) -> bool {
         self.session.is_audio_ready()
     }
-    /// Returns `true` when RX is connected in Stereo mode with at least two online
-    /// non-charging transmitters ready for live desktop L/R physical track separation.
     pub(super) fn is_stereo_split_ready(&self) -> bool {
         let (rx, _) = self.session.receiver();
         let stereo = rx.is_some_and(|r| r.stereo());
@@ -449,7 +447,6 @@ impl DjiRuntime {
         }
     }
 
-    /// Returns sanitized complete frames for the boundary recorder and any DUML events.
     fn ingest_usb_packet(
         &mut self,
         hex: &str,

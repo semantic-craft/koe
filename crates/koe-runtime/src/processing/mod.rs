@@ -548,12 +548,10 @@ impl ProcessingHub {
         dji_tracks: Option<Vec<TrackTranscriptionSpec>>,
     ) -> Result<(), StartError> {
         let timeout = Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
-        let key = self
-            .commit_provider(store, |w| {
-                w.bind_speech_engine(id, SpeechEngine::Cloud)?;
-                w.begin_analysis(id, AnalysisStage::Transcribing)
-            })
-            .map_err(StartError::Other)?;
+        let key = self.commit_provider_store(store, |w| {
+            w.bind_speech_engine(id, SpeechEngine::Cloud)?;
+            w.begin_analysis(id, AnalysisStage::Transcribing)
+        })?;
         if let Some(tracks) = dji_tracks {
             self.dual_transcriptions.insert(
                 (key.record_id.clone(), key.attempt),
@@ -617,7 +615,9 @@ impl ProcessingHub {
             return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
         }
         let system = Self::minutes_system_prompt(store);
-        let key = store.transact(|w| w.begin_analysis(id, AnalysisStage::Summarizing))?;
+        let key = self.commit_provider_store(store, |w| {
+            w.begin_analysis(id, AnalysisStage::Summarizing)
+        })?;
         let config = self.chat_config(store);
         let result = self.submit(
             job_seq,
@@ -663,7 +663,7 @@ impl ProcessingHub {
         let sources = record.aggregate.spine.clone();
         let source_text = sources.format_cited_sources().join("\n");
         let system = Self::minutes_system_prompt(store);
-        let key = store.transact(|w| w.begin_live_summary(id))?;
+        let key = self.commit_provider_store(store, |w| w.begin_live_summary(id))?;
         on_dispatched(&key);
         let pending = PendingWork::LiveSummary { key, sources };
         let config = self.chat_config(store);
@@ -890,6 +890,9 @@ impl ProcessingHub {
                     }
                 }
             }
+        }
+        if ctx.store.requires_reopen() {
+            self.settings.mark_all_reopen_required();
         }
         changed
     }
@@ -1242,7 +1245,7 @@ impl KoeRuntime {
                 recording_assets::clone_audio(&self.root, id, &new_id)?;
             }
             self.refresh_audio_storage_summary();
-            self.processing.commit_provider(&mut self.store, |w| {
+            self.processing.commit_provider_store(&mut self.store, |w| {
                 w.insert_record(
                     new_id.clone(),
                     title,
@@ -1596,5 +1599,114 @@ fn should_recover_local_transcription(
         AnalysisState::Pending { .. }
         | AnalysisState::Ready { .. }
         | AnalysisState::Failed { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let path = std::env::temp_dir().join(format!(
+                "koe-processing-{label}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn seed_cloud_audio_record(runtime: &mut KoeRuntime, root: &Path, id: &str, with_spine: bool) {
+        let mut wav = koe_engine::wav::OpusWave::wav_header_with_rate(640, 16_000).to_vec();
+        wav.extend(vec![0u8; 640]);
+        recording_assets::save_audio(root, id, &wav).unwrap();
+        runtime
+            .commit(|w| {
+                w.insert_record(
+                    id.into(),
+                    id.into(),
+                    RecordOrigin::ImportedAudio,
+                    0,
+                    1_800_000_000,
+                    20,
+                )?;
+                w.bind_speech_engine(id, SpeechEngine::Cloud)?;
+                if with_spine {
+                    let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
+                    w.accept_transcript(&key, "partial-1", "existing text", 0, 20, "dashscope")?;
+                    w.interrupt_pending();
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn cloud_transcription_transient_store_error_is_retryable_and_stays_queued() {
+        for (label, with_spine, skip_atomic_renames) in [
+            ("submit-cloud", false, 0usize),
+            ("retry-copy", true, 1usize),
+        ] {
+            let dir = TempDir::new(label);
+            let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+            let configured: Value = serde_json::from_str(&runtime.dispatch_json(
+                &json!({
+                    "type": "configure_provider",
+                    "apiKey": "transient-store-test-key",
+                    "model": "deepseek-chat",
+                    "asrEndpoint": "https://dashscope.aliyuncs.com/api-ws/v1/inference"
+                })
+                .to_string(),
+                1_800_000_000,
+            ))
+            .unwrap();
+            assert!(configured["error"].is_null(), "{configured}");
+            runtime.configure_speech("cloud", None).unwrap();
+            runtime.set_meeting_audio_policy("cloud_allowed").unwrap();
+
+            let id = format!("rec-{label}");
+            seed_cloud_audio_record(&mut runtime, &dir.0, &id, with_spine);
+            runtime.processing.enqueue_auto_transcribe([id.clone()]);
+
+            {
+                let _fault = arm_fs_fault(
+                    FsFaultPoint::AtomicRename,
+                    skip_atomic_renames,
+                    "transient store rename fault",
+                );
+                let err = runtime.try_start_transcription(&id).unwrap_err();
+                assert!(
+                    matches!(err, StartError::Storage(StoreError::Io(_))),
+                    "{label}: expected StartError::Storage(StoreError::Io), got {}",
+                    err.message()
+                );
+                assert!(err.retryable(), "{label}: expected retryable StartError");
+            }
+
+            {
+                let _fault = arm_fs_fault(
+                    FsFaultPoint::AtomicRename,
+                    skip_atomic_renames,
+                    "transient store rename fault",
+                );
+                runtime.drive_analysis_queue();
+            }
+            assert!(
+                runtime.processing.is_auto_transcribe_queued(&id),
+                "{label}: transient StoreError must keep record in auto_transcribe"
+            );
+        }
     }
 }

@@ -812,13 +812,6 @@ impl KoeRuntime {
         update.changed
     }
 
-    /// Manually deletes ONLY verified-imported WAV files on a mounted DJI volume after
-    /// explicit two-step user confirmation. Every file must pass all 3 safety checks
-    /// immediately prior to unlinking:
-    /// (a) mounted volume continuity + anti-symlink `safe_wav` validation,
-    /// (b) fresh streaming SHA-256 of the source file on the TX volume,
-    /// (c) live Koe record (standalone or `dji_backup` lane) exists for `import-<sha256>`
-    ///     AND local `audio/import-<sha256>.wav` exists and passes `pcm_wave_duration`.
     pub(crate) fn clean_verified_dji_volume(
         &mut self,
         volume_id: &str,
@@ -1072,14 +1065,14 @@ impl KoeRuntime {
     }
 
     pub(crate) fn save_microphone(&mut self) -> Result<(), String> {
-        match self.capture.prepare_mic_save(&self.root, &self.store)? {
+        let cancel_uncommitted_id = match self.capture.prepare_mic_save(&self.root, &self.store)? {
             MicSavePrep::Done => return Ok(()),
             MicSavePrep::CancelUncommitted(id) => {
                 self.cancel_capture_speech(&id);
-                self.detach_records_from_session(&BTreeSet::from([id]));
+                Some(id)
             }
-            MicSavePrep::Continue => {}
-        }
+            MicSavePrep::Continue => None,
+        };
         let mut reopen_required = false;
         let (storage_changed, result) = self.capture.complete_mic_save(
             &self.root,
@@ -1094,6 +1087,11 @@ impl KoeRuntime {
         }
         if storage_changed {
             self.refresh_audio_storage_summary();
+        }
+        if let Some(id) = cancel_uncommitted_id {
+            if self.store.record(&id).is_none() {
+                self.detach_records_from_session(&BTreeSet::from([id]));
+            }
         }
         let outcome = result?;
         if let Some(id) = outcome.finish_speech_id {

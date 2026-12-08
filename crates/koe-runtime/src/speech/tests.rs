@@ -846,3 +846,71 @@ fn slow_live_downloaded_worker_keeps_its_model_and_finishes_after_twenty_seconds
     assert_eq!(record.aggregate.spine.last().unwrap().text, "slow result 3");
     assert!(matches!(record.analysis, AnalysisState::Idle));
 }
+
+#[test]
+fn speech_store_uncertain_failure_marks_processing_reopen_required() {
+    use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
+
+    for test_ensure_session in [false, true] {
+        let (_root, mut runtime) = SpeechTestRoot::open(if test_ensure_session {
+            "store-dir-sync-ensure-session"
+        } else {
+            "store-dir-sync-configure-speech"
+        });
+        let configured: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({
+                "type": "configure_provider",
+                "apiKey": "test-qwen-key",
+                "deepseekApiKey": "test-ds-key",
+                "model": "deepseek-chat",
+                "asrEndpoint": "https://dashscope.aliyuncs.com/api-ws/v1/inference",
+                "chatEndpoint": "https://api.deepseek.com/chat/completions"
+            })
+            .to_string(),
+            NOW,
+        ))
+        .unwrap();
+        assert!(configured["error"].is_null(), "{configured}");
+        assert_eq!(configured["provider"]["configured"], true);
+        assert_eq!(configured["provider"]["asrConfigured"], true);
+        assert_eq!(configured["provider"]["credentialState"], "ready");
+
+        if test_ensure_session {
+            runtime.configure_speech("apple_speech", None).unwrap();
+            runtime
+                .local_asr_readiness(Readiness::Ready, String::new())
+                .unwrap();
+            seed_record(&mut runtime);
+            let _fault =
+                arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "injected speech store dir sync");
+            let err = runtime.start_file_speech(RECORD, vec![1; 320]).unwrap_err();
+            assert!(err.contains("无法确认保存结果"), "{err}");
+        } else {
+            let _fault =
+                arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "injected speech store dir sync");
+            let failed: Value = serde_json::from_str(
+                &runtime.dispatch_json(r#"{"type":"configure_speech","engine":"cloud"}"#, NOW),
+            )
+            .unwrap();
+            assert!(
+                failed["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("无法确认保存结果")),
+                "{failed}"
+            );
+        }
+
+        assert!(runtime.store.requires_reopen());
+        let snap = runtime.snapshot(NOW);
+        assert_eq!(snap["provider"]["configured"], false, "{snap}");
+        assert_eq!(snap["provider"]["asrConfigured"], false, "{snap}");
+        assert_eq!(snap["provider"]["qwenConfigured"], false, "{snap}");
+        assert_eq!(snap["provider"]["deepseekConfigured"], false, "{snap}");
+        assert_eq!(snap["provider"]["credentialState"], "reopen_required", "{snap}");
+        assert_eq!(
+            snap["provider"]["deepseekCredentialState"],
+            "reopen_required",
+            "{snap}"
+        );
+    }
+}

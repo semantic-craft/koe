@@ -6,7 +6,9 @@ use crate::host::platform::HostPlatformProfile;
 use crate::host::selection::WorkspaceSelection;
 use koe_client_services::capture_asset::{AppendOutcome, CaptureAsset};
 use koe_client_services::product_store::ProductStore;
-use koe_engine::product::{place_capture_span, CaptureLaneRecord, CaptureSpan, RecordMode, RecordOrigin};
+use koe_engine::product::{
+    place_capture_span, AnalysisState, CaptureLaneRecord, CaptureSpan, RecordMode, RecordOrigin,
+};
 use koe_engine::session::TransferPhaseTag;
 use koe_engine::SegmentDecision;
 use serde_json::{json, Value};
@@ -1028,7 +1030,7 @@ impl CaptureHub {
         };
         if !m.lanes.values().all(|l| l.producer_stopped) {
             let mut recreated = false;
-            let result: Result<(), String> = (|| {
+            let result: Result<MicSavePrep, String> = (|| {
                 for l in m
                     .lanes
                     .values_mut()
@@ -1040,25 +1042,20 @@ impl CaptureHub {
                         recreated = true;
                     }
                 }
-                Ok(())
+                m.refresh_error();
+                if recreated {
+                    Ok(MicSavePrep::Done)
+                } else {
+                    Err("正在等待音源停止并排空音频".into())
+                }
             })();
-            m.refresh_error();
             if let Err(error) = &result {
                 m.save_error = Some(error.clone());
             }
             self.active.restore_microphone(m, slot);
-            result?;
-            return if recreated {
-                Ok(MicSavePrep::Done)
-            } else {
-                Err("正在等待音源停止并排空音频".into())
-            };
+            return result;
         }
-        let is_empty = m
-            .lanes
-            .values()
-            .all(|l| l.asset.as_ref().is_none_or(|a| a.is_empty()));
-        if m.phase == Phase::Cancelling && is_empty {
+        if m.phase == Phase::Cancelling {
             if store.requires_reopen() {
                 let error = "无法确认录音保存结果，请重新打开工作区".to_owned();
                 m.save_error = Some(error.clone());
@@ -1126,6 +1123,22 @@ impl CaptureHub {
                         finish_speech_id = Some(id.clone());
                     } else if store.record(id).is_some() {
                         super::transact_capture_store(store, reopen_required, |w| {
+                            if let Some(record) = w.record(id).filter(|r| r.is_live()) {
+                                let analysis_key = match &record.analysis {
+                                    AnalysisState::Pending { key, .. } => Some(key.clone()),
+                                    _ => None,
+                                };
+                                let live_summary_key = match &record.live_summary {
+                                    AnalysisState::Pending { key, .. } => Some(key.clone()),
+                                    _ => None,
+                                };
+                                if let Some(key) = analysis_key {
+                                    w.fail_analysis(&key, "已取消录音")?;
+                                }
+                                if let Some(key) = live_summary_key {
+                                    w.fail_live_summary(&key, "已取消录音")?;
+                                }
+                            }
                             w.trash_record(id, 1)?;
                             w.purge_record(id).map(|_| ())
                         })?;

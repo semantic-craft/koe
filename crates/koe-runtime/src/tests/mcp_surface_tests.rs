@@ -1700,4 +1700,5 @@ fn manage_record_if_idle_skips_cloud_partial_transcriptions_without_creating_ret
     assert_eq!(skip_completed_apple["ok"], true);
     assert_eq!(skip_completed_apple["skipped"], true);
     assert_eq!(skip_completed_apple["reason"], "already_transcribed");
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), count_before_apple);
 }

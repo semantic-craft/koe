@@ -401,6 +401,9 @@ impl KoeRuntime {
             };
             op(&mut self.speech, &mut host)
         };
+        if self.store.requires_reopen() {
+            self.processing.mark_reopen_required();
+        }
         if let Some(err) = error_out {
             self.set_error(err);
         }
@@ -417,6 +420,9 @@ impl KoeRuntime {
 
     pub(crate) fn poll_captures(&mut self) -> bool {
         let outcome = self.speech.poll_sessions(&mut self.store, &self.root);
+        if self.store.requires_reopen() {
+            self.processing.mark_reopen_required();
+        }
         let mut changed = outcome.changed;
         for id in outcome.final_record_ids {
             self.capture.observe_live_minutes_final(&id);
@@ -481,7 +487,7 @@ impl KoeRuntime {
         model_id: Option<String>,
     ) -> Result<(), String> {
         let replay_mode = self.env.is_replay_mode();
-        self.speech.apply_model_command(
+        let result = self.speech.apply_model_command(
             &mut self.store,
             SpeechModelCommand::Configure {
                 engine,
@@ -489,7 +495,11 @@ impl KoeRuntime {
                 replay_mode,
             },
             &mut self.notice,
-        )
+        );
+        if self.store.requires_reopen() {
+            self.processing.mark_reopen_required();
+        }
+        result
     }
 
     pub(crate) fn prepare_speech_model(&mut self, id: &str) -> Result<(), String> {
