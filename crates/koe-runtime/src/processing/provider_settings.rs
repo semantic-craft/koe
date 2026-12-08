@@ -1,14 +1,16 @@
+use super::ProcessingHub;
 use crate::KoeRuntime;
-use koe_client_services::product_store::StoreError;
+use koe_client_services::product_store::{ProductStore, StoreError};
 use koe_engine::product::{
     is_loopback_http_endpoint, normalize_minutes_vocabulary, valid_reference, CloudAsrProvider,
-    CredentialBinding, LlmProvider, ProviderConfiguration, DEFAULT_ASR_MODEL,
+    CredentialBinding, LlmProvider, ProductError, ProductWorkspace, ProviderConfiguration,
+    DEFAULT_ASR_MODEL,
 };
 
 const STORAGE_ERROR: &str = "无法读取或保存安全凭据，请重试读取安全配置。";
 
 #[derive(Default, PartialEq, Eq)]
-pub(crate) enum CredentialSlotState {
+pub(super) enum CredentialSlotState {
     #[default]
     Uninitialized,
     Cleared,
@@ -34,7 +36,7 @@ impl std::fmt::Debug for CredentialSlotState {
 }
 
 impl CredentialSlotState {
-    pub(crate) fn secret(&self) -> &str {
+    fn secret(&self) -> &str {
         match self {
             Self::Ready { secret } => secret.as_str(),
             Self::Uninitialized
@@ -45,15 +47,15 @@ impl CredentialSlotState {
         }
     }
 
-    pub(crate) fn is_ready(&self) -> bool {
+    fn is_ready(&self) -> bool {
         matches!(self, Self::Ready { secret } if !secret.is_empty())
     }
 
-    pub(crate) const fn is_unavailable(&self) -> bool {
+    const fn is_unavailable(&self) -> bool {
         matches!(self, Self::Unavailable | Self::ReopenRequired)
     }
 
-    pub(crate) const fn as_snapshot_str(&self) -> &'static str {
+    const fn as_snapshot_str(&self) -> &'static str {
         match self {
             Self::Uninitialized => "missing",
             Self::Cleared => "cleared",
@@ -66,23 +68,23 @@ impl CredentialSlotState {
 }
 
 #[derive(Default, Debug)]
-pub(crate) struct ProviderSettings {
-    pub(crate) qwen: CredentialSlotState,
-    pub(crate) deepseek: CredentialSlotState,
+pub(super) struct ProviderSettings {
+    qwen: CredentialSlotState,
+    deepseek: CredentialSlotState,
 }
 
 impl ProviderSettings {
-    pub(crate) fn mark_all_unavailable(&mut self) {
+    fn mark_all_unavailable(&mut self) {
         self.qwen = CredentialSlotState::Unavailable;
         self.deepseek = CredentialSlotState::Unavailable;
     }
 
-    pub(crate) fn mark_all_reopen_required(&mut self) {
+    pub(super) fn mark_all_reopen_required(&mut self) {
         self.qwen = CredentialSlotState::ReopenRequired;
         self.deepseek = CredentialSlotState::ReopenRequired;
     }
 
-    pub(crate) const fn any_unavailable(&self) -> bool {
+    const fn any_unavailable(&self) -> bool {
         self.qwen.is_unavailable() || self.deepseek.is_unavailable()
     }
 
@@ -120,6 +122,7 @@ enum CredentialSlot {
     Qwen,
     DeepSeek,
 }
+
 impl CredentialSlot {
     const fn as_str(self) -> &'static str {
         match self {
@@ -129,32 +132,60 @@ impl CredentialSlot {
     }
 }
 
-impl KoeRuntime {
-    pub(crate) fn credential_state(&self) -> &'static str {
-        self.slot_credential_state(CredentialSlot::Qwen)
+impl ProcessingHub {
+    pub(super) fn commit_provider<T>(
+        &mut self,
+        store: &mut ProductStore,
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, String> {
+        store.transact(change).map_err(|e| {
+            if matches!(
+                e,
+                StoreError::CommitUncertain(_) | StoreError::Unavailable
+            ) {
+                self.settings.mark_all_reopen_required();
+            }
+            e.to_string()
+        })
     }
 
-    pub(crate) fn deepseek_credential_state(&self) -> &'static str {
-        self.slot_credential_state(CredentialSlot::DeepSeek)
+    pub(super) fn qwen_ready(&self) -> bool {
+        self.settings.qwen.is_ready()
     }
 
-    fn slot_credential_state(&self, slot: CredentialSlot) -> &'static str {
-        if self.store.requires_reopen() {
+    pub(super) fn deepseek_ready(&self) -> bool {
+        self.settings.deepseek.is_ready()
+    }
+
+    pub(super) fn credentials_isolated(&self) -> bool {
+        self.credentials.isolated()
+    }
+
+    pub(super) fn credential_state(&self, store: &ProductStore) -> &'static str {
+        self.slot_credential_state(store, CredentialSlot::Qwen)
+    }
+
+    pub(super) fn deepseek_credential_state(&self, store: &ProductStore) -> &'static str {
+        self.slot_credential_state(store, CredentialSlot::DeepSeek)
+    }
+
+    fn slot_credential_state(&self, store: &ProductStore, slot: CredentialSlot) -> &'static str {
+        if store.requires_reopen() {
             "reopen_required"
         } else {
             self.settings.slot(slot).as_snapshot_str()
         }
     }
 
-    pub(crate) fn active_asr_key(&self) -> &str {
-        match self.store.state().provider.asr_provider {
+    pub(super) fn active_asr_key_for(&self, store: &ProductStore) -> &str {
+        match store.state().provider.asr_provider {
             CloudAsrProvider::Qwen => self.settings.qwen.secret(),
             CloudAsrProvider::DeepSeek => self.settings.deepseek.secret(),
         }
     }
 
-    pub(crate) fn active_llm_key(&self) -> &str {
-        match self.store.state().provider.llm_provider {
+    pub(super) fn active_llm_key_for(&self, store: &ProductStore) -> &str {
+        match store.state().provider.llm_provider {
             LlmProvider::DeepSeek => self.settings.deepseek.secret(),
             LlmProvider::Custom => {
                 if self.settings.deepseek.is_ready() {
@@ -166,27 +197,34 @@ impl KoeRuntime {
         }
     }
 
-    pub(crate) fn cloud_asr_configured(&self) -> bool {
-        if !self.active_asr_key().is_empty() {
+    pub(super) fn cloud_asr_configured_for(&self, store: &ProductStore) -> bool {
+        if !self.active_asr_key_for(store).is_empty() {
             return true;
         }
-        is_loopback_http_endpoint(&self.store.state().provider.asr_endpoint)
+        is_loopback_http_endpoint(&store.state().provider.asr_endpoint)
     }
 
-    pub(crate) fn load_credentials(&mut self) -> Result<(), String> {
-        if self.store.requires_reopen() {
+    pub(super) fn text_provider_configured_for(&self, store: &ProductStore) -> bool {
+        if !self.active_llm_key_for(store).is_empty() {
+            return true;
+        }
+        is_loopback_http_endpoint(&store.state().provider.chat_endpoint)
+    }
+
+    pub(crate) fn load_credentials(&mut self, store: &mut ProductStore) -> Result<(), String> {
+        if store.requires_reopen() {
             self.settings.mark_all_reopen_required();
             return Err("工作区保存结果尚未确认，请退出并重新打开 Koe。".into());
         }
         self.settings.mark_all_unavailable();
 
         let (qwen_binding, ds_binding) = {
-            let provider = self.store.state().provider;
+            let provider = store.state().provider;
             (provider.credential.clone(), provider.deepseek_credential.clone())
         };
         let need_legacy_qwen = matches!(qwen_binding, CredentialBinding::Uninitialized);
-        let need_legacy_ds = self.credentials.isolated()
-            && matches!(ds_binding, CredentialBinding::Uninitialized);
+        let need_legacy_ds =
+            self.credentials.isolated() && matches!(ds_binding, CredentialBinding::Uninitialized);
         let legacy_values: Option<std::collections::BTreeMap<String, Option<String>>> =
             if need_legacy_qwen || need_legacy_ds {
                 match self.credentials.read_legacy().map_err(|_| STORAGE_ERROR)? {
@@ -215,11 +253,7 @@ impl KoeRuntime {
 
         match qwen_binding {
             CredentialBinding::Saved(reference) => {
-                match self
-                    .credentials
-                    .read(&reference)
-                    .map_err(|_| STORAGE_ERROR)?
-                {
+                match self.credentials.read(&reference).map_err(|_| STORAGE_ERROR)? {
                     Some(key) => {
                         validate_key(&key)?;
                         self.settings.qwen = CredentialSlotState::Ready { secret: key };
@@ -236,13 +270,18 @@ impl KoeRuntime {
                 match legacy_values.as_ref().and_then(|v| v.get("qwen")) {
                     Some(Some(key)) if !key.trim().is_empty() => {
                         validate_key(key)?;
-                        let configuration = self.store.state().provider.clone();
-                        self.save_credential_slot(configuration, CredentialSlot::Qwen, key.trim())?;
+                        let configuration = store.state().provider.clone();
+                        self.save_credential_slot(
+                            store,
+                            configuration,
+                            CredentialSlot::Qwen,
+                            key.trim(),
+                        )?;
                     }
                     Some(None) => {
-                        let mut configuration = self.store.state().provider.clone();
+                        let mut configuration = store.state().provider.clone();
                         configuration.credential = CredentialBinding::Cleared;
-                        self.commit(|w| w.configure_provider(configuration))?;
+                        self.commit_provider(store, |w| w.configure_provider(configuration))?;
                         self.settings.qwen = CredentialSlotState::Cleared;
                     }
                     _ => {
@@ -254,11 +293,7 @@ impl KoeRuntime {
 
         match ds_binding {
             CredentialBinding::Saved(reference) => {
-                match self
-                    .credentials
-                    .read(&reference)
-                    .map_err(|_| STORAGE_ERROR)?
-                {
+                match self.credentials.read(&reference).map_err(|_| STORAGE_ERROR)? {
                     Some(key) => {
                         validate_key(&key)?;
                         self.settings.deepseek = CredentialSlotState::Ready { secret: key };
@@ -276,8 +311,9 @@ impl KoeRuntime {
                     match legacy_values.as_ref().and_then(|v| v.get("deepseek")) {
                         Some(Some(key)) if !key.trim().is_empty() => {
                             validate_key(key)?;
-                            let configuration = self.store.state().provider.clone();
+                            let configuration = store.state().provider.clone();
                             self.save_credential_slot(
+                                store,
                                 configuration,
                                 CredentialSlot::DeepSeek,
                                 key.trim(),
@@ -292,16 +328,20 @@ impl KoeRuntime {
                 }
             }
         }
-        self.cleanup_credentials()
+        self.cleanup_credentials(store)
     }
 
-    pub(crate) fn retry_credentials(&mut self, authorize: bool) -> Result<(), String> {
-        if self.store.requires_reopen() {
+    fn retry_credentials(
+        &mut self,
+        store: &mut ProductStore,
+        authorize: bool,
+    ) -> Result<(), String> {
+        if store.requires_reopen() {
             self.settings.mark_all_reopen_required();
             return Err("工作区保存结果尚未确认，请退出并重新打开 Koe。".into());
         }
         if authorize {
-            let configuration = self.store.state().provider;
+            let configuration = store.state().provider;
             let reclaimable = configuration
                 .retired_credentials
                 .iter()
@@ -345,17 +385,18 @@ impl KoeRuntime {
                 }
             }
         }
-        self.load_credentials()
+        self.load_credentials(store)
     }
 
-    pub(crate) fn configure_provider(
+    fn configure_provider(
         &mut self,
+        store: &mut ProductStore,
         params: ConfigureProviderParams,
-    ) -> Result<(), String> {
+    ) -> Result<&'static str, String> {
         if self.settings.any_unavailable() {
             return Err(STORAGE_ERROR.into());
         }
-        let mut configuration = self.store.state().provider.clone();
+        let mut configuration = store.state().provider.clone();
         let workspace_changed = params.qwen_workspace_id.is_some();
         if let Some(ws_id) = params.qwen_workspace_id {
             configuration.qwen_workspace_id = ws_id.trim().into();
@@ -458,23 +499,31 @@ impl KoeRuntime {
         if let Some(key) = params.api_key {
             if key.trim().is_empty() {
                 self.clear_credential_slot_with_configuration(
+                    store,
                     configuration.clone(),
                     CredentialSlot::Qwen,
                 )?;
             } else {
-                self.save_credential_slot(configuration.clone(), CredentialSlot::Qwen, key.trim())?;
+                self.save_credential_slot(
+                    store,
+                    configuration.clone(),
+                    CredentialSlot::Qwen,
+                    key.trim(),
+                )?;
             }
-            configuration = self.store.state().provider.clone();
+            configuration = store.state().provider.clone();
             committed = true;
         }
         if let Some(ds_key) = params.deepseek_api_key {
             if ds_key.trim().is_empty() {
                 self.clear_credential_slot_with_configuration(
+                    store,
                     configuration.clone(),
                     CredentialSlot::DeepSeek,
                 )?;
             } else {
                 self.save_credential_slot(
+                    store,
                     configuration.clone(),
                     CredentialSlot::DeepSeek,
                     ds_key.trim(),
@@ -483,25 +532,22 @@ impl KoeRuntime {
             committed = true;
         }
         if !committed {
-            self.commit(|w| w.configure_provider(configuration))?;
+            self.commit_provider(store, |w| w.configure_provider(configuration))?;
         }
 
-        self.cleanup_credentials()?;
-        self.notice = Some(
-            if self.credentials.isolated() {
-                "配置已保存；隔离运行的密钥仅在本次会话使用。"
-            } else {
-                "模型配置与安全凭据已保存。"
-            }
-            .into(),
-        );
-        Ok(())
+        self.cleanup_credentials(store)?;
+        Ok(if self.credentials.isolated() {
+            "配置已保存；隔离运行的密钥仅在本次会话使用。"
+        } else {
+            "模型配置与安全凭据已保存。"
+        })
     }
 
     /// Records the new reference before creating its item, so termination at
     /// any point leaves either a committed binding or a reclaimable reference.
     fn save_credential_slot(
         &mut self,
+        store: &mut ProductStore,
         mut configuration: ProviderConfiguration,
         slot: CredentialSlot,
         key: &str,
@@ -514,13 +560,13 @@ impl KoeRuntime {
             self.mark_slot_unavailable(slot);
             return Err(STORAGE_ERROR.into());
         }
-        let mut staged = self.store.state().provider.clone();
+        let mut staged = store.state().provider.clone();
         staged.pending_credentials.push(candidate.clone());
-        self.commit(|w| w.configure_provider(staged))?;
+        self.commit_provider(store, |w| w.configure_provider(staged))?;
         let created = self.credentials.create(&candidate, key).is_ok()
             && self.credentials.read(&candidate).ok().flatten().as_deref() == Some(key);
         if !created {
-            self.discard_pending(&candidate);
+            self.discard_pending(store, &candidate);
             return Err(STORAGE_ERROR.into());
         }
         let binding = match slot {
@@ -531,8 +577,7 @@ impl KoeRuntime {
             configuration.retired_credentials.push(previous.clone());
         }
         *binding = CredentialBinding::Saved(candidate.clone());
-        configuration.pending_credentials = self
-            .store
+        configuration.pending_credentials = store
             .state()
             .provider
             .pending_credentials
@@ -540,14 +585,14 @@ impl KoeRuntime {
             .filter(|r| **r != candidate)
             .cloned()
             .collect();
-        if let Err(error) = self.store.transact(|w| w.configure_provider(configuration)) {
+        if let Err(error) = store.transact(|w| w.configure_provider(configuration)) {
             if matches!(
                 error,
                 StoreError::CommitUncertain(_) | StoreError::Unavailable
             ) {
                 self.settings.mark_all_reopen_required();
             } else {
-                self.discard_pending(&candidate);
+                self.discard_pending(store, &candidate);
             }
             return Err(error.to_string());
         }
@@ -565,37 +610,39 @@ impl KoeRuntime {
     }
 
     /// Best effort; a reference whose deletion is unconfirmed stays recorded.
-    fn discard_pending(&mut self, candidate: &str) {
+    fn discard_pending(&mut self, store: &mut ProductStore, candidate: &str) {
         if self.credentials.delete(candidate).is_ok() {
-            let mut configuration = self.store.state().provider.clone();
+            let mut configuration = store.state().provider.clone();
             configuration.pending_credentials.retain(|r| r != candidate);
-            let _ = self.commit(|w| w.configure_provider(configuration));
+            let _ = self.commit_provider(store, |w| w.configure_provider(configuration));
         }
     }
 
-    pub(crate) fn clear_credential(&mut self, provider: Option<&str>) -> Result<(), String> {
+    fn clear_credential(
+        &mut self,
+        store: &mut ProductStore,
+        provider: Option<&str>,
+    ) -> Result<&'static str, String> {
         let slot = match provider.map(str::trim) {
             None | Some("") | Some("qwen") => CredentialSlot::Qwen,
             Some("deepseek") => CredentialSlot::DeepSeek,
             _ => return Err("无法识别要清除的服务商凭据".into()),
         };
         self.clear_credential_slot_with_configuration(
-            self.store.state().provider.clone(),
+            store,
+            store.state().provider.clone(),
             slot,
         )?;
-        self.cleanup_credentials()?;
-        self.notice = Some(
-            match slot {
-                CredentialSlot::Qwen => "Qwen 凭据已清除，旧版密钥不会再次恢复。",
-                CredentialSlot::DeepSeek => "DeepSeek 凭据已清除。",
-            }
-            .into(),
-        );
-        Ok(())
+        self.cleanup_credentials(store)?;
+        Ok(match slot {
+            CredentialSlot::Qwen => "Qwen 凭据已清除，旧版密钥不会再次恢复。",
+            CredentialSlot::DeepSeek => "DeepSeek 凭据已清除。",
+        })
     }
 
     fn clear_credential_slot_with_configuration(
         &mut self,
+        store: &mut ProductStore,
         mut configuration: ProviderConfiguration,
         slot: CredentialSlot,
     ) -> Result<(), String> {
@@ -607,13 +654,13 @@ impl KoeRuntime {
             configuration.retired_credentials.push(reference.clone());
         }
         *binding = CredentialBinding::Cleared;
-        self.commit(|w| w.configure_provider(configuration))?;
+        self.commit_provider(store, |w| w.configure_provider(configuration))?;
         self.settings.set_slot(slot, CredentialSlotState::Cleared);
         Ok(())
     }
 
-    fn cleanup_credentials(&mut self) -> Result<(), String> {
-        let mut configuration = self.store.state().provider.clone();
+    fn cleanup_credentials(&mut self, store: &mut ProductStore) -> Result<(), String> {
+        let mut configuration = store.state().provider.clone();
         if configuration.retired_credentials.is_empty()
             && configuration.pending_credentials.is_empty()
         {
@@ -634,12 +681,56 @@ impl KoeRuntime {
                 retained
             });
         }
-        self.commit(|w| w.configure_provider(configuration))?;
+        self.commit_provider(store, |w| w.configure_provider(configuration))?;
         if failed {
             Err("配置已保存，但旧的或未使用的安全凭据尚未删除；重试读取安全配置可继续清理。".into())
         } else {
             Ok(())
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_deepseek_ready_secret(&mut self, secret: impl Into<String>) {
+        self.settings.deepseek = CredentialSlotState::Ready {
+            secret: secret.into(),
+        };
+    }
+}
+
+impl KoeRuntime {
+    pub(crate) fn active_asr_key(&self) -> &str {
+        self.processing.active_asr_key_for(&self.store)
+    }
+
+    pub(crate) fn cloud_asr_configured(&self) -> bool {
+        self.processing.cloud_asr_configured_for(&self.store)
+    }
+
+    pub(crate) fn text_provider_configured(&self) -> bool {
+        self.processing.text_provider_configured_for(&self.store)
+    }
+
+    pub(crate) fn load_credentials(&mut self) -> Result<(), String> {
+        self.processing.load_credentials(&mut self.store)
+    }
+
+    pub(crate) fn retry_credentials(&mut self, authorize: bool) -> Result<(), String> {
+        self.processing.retry_credentials(&mut self.store, authorize)
+    }
+
+    pub(crate) fn configure_provider(
+        &mut self,
+        params: ConfigureProviderParams,
+    ) -> Result<(), String> {
+        let notice = self.processing.configure_provider(&mut self.store, params)?;
+        self.notice = Some(notice.into());
+        Ok(())
+    }
+
+    pub(crate) fn clear_credential(&mut self, provider: Option<&str>) -> Result<(), String> {
+        let notice = self.processing.clear_credential(&mut self.store, provider)?;
+        self.notice = Some(notice.into());
+        Ok(())
     }
 }
 

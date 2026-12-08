@@ -1,10 +1,11 @@
+use super::CaptureHub;
 use crate::speech::CaptureOrigin;
 use crate::*;
 use koe_engine::{AllDayVadSegmenter, VadSegmenterConfig};
 
 pub(crate) const SEGMENT_MS: u64 = 5 * 60 * 1000;
 
-impl KoeRuntime {
+impl CaptureHub {
     pub(super) fn all_day_vad(
         &mut self,
         sample_rate: u32,
@@ -22,10 +23,13 @@ impl KoeRuntime {
         }
     }
 
-    pub(crate) fn all_day_group(&self, origin: CaptureOrigin) -> Option<AllDaySegment> {
-        let run = self.active_capture.all_day_run_for(origin)?;
-        let ordinal = self
-            .store
+    pub(crate) fn all_day_group(
+        &self,
+        store: &ProductStore,
+        origin: CaptureOrigin,
+    ) -> Option<AllDaySegment> {
+        let run = self.active.all_day_run_for(origin)?;
+        let ordinal = store
             .query_records(RecordQuery::All)
             .into_iter()
             .filter_map(|r| r.all_day.as_ref())

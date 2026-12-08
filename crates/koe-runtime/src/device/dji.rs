@@ -892,7 +892,7 @@ impl KoeRuntime {
                 changed |= self.handle_dji_tx_internal_recording_changed(slot, active, now);
             }
         }
-        let locked = !self.active_capture.is_idle() || self.is_bean_meeting_recording();
+        let locked = !self.capture.view().is_idle || self.is_bean_meeting_recording();
         match self.device.reconcile_dji_auto_stereo(locked) {
             Ok(stereo_changed) => changed |= stereo_changed,
             Err(error) => {
@@ -928,55 +928,41 @@ impl KoeRuntime {
         active: bool,
         now: u64,
     ) -> bool {
-        use crate::capture::{ActiveCaptureSession, SingleShotMode};
         use crate::command::CaptureAction;
 
-        let active_idle = self.active_capture.is_idle();
+        let cap = self.capture.view();
+        let bean_recording = self.is_bean_meeting_recording();
+        let active_idle = cap.is_idle;
         let can_start = !self.is_quitting()
             && !self.store.requires_reopen()
-            && self.dji_ready()
+            && self.device.view().dji_audio_ready
+            && cap.dji_audio_input_id.is_some()
             && active_idle
-            && !self.is_bean_meeting_recording();
-        let dji_input_id = can_start
-            .then(|| self.dji_audio_input().map(|input| input.id.clone()))
-            .flatten();
-        let quicknote_record_id = (self.active_capture.single_shot_mic_mode()
-            == Some(SingleShotMode::QuickNote))
-        .then(|| {
-            self.active_capture
-                .microphone()
-                .filter(|m| m.uses_dji_input())
-                .map(|m| m.current_record_id().to_owned())
-        })
-        .flatten();
+            && !bean_recording;
+        let quicknote_record_id = cap.dji_quicknote_record_id.map(str::to_owned);
 
         match self.device.begin_dji_tx_recording_step(
             slot,
             active,
             active_idle,
-            can_start && dji_input_id.is_some(),
+            can_start,
             quicknote_record_id.as_deref(),
         ) {
             DjiTxRecordingIntent::None => false,
             DjiTxRecordingIntent::StartQuickNote => {
-                let Some(dji_input_id) = dji_input_id else {
-                    return false;
-                };
-                let include_system =
-                    self.platform.supports_system_audio && self.capture_studio.include_system_audio;
-                match self.build_microphone_session(dji_input_id, include_system, None, now, true)
-                {
-                    Ok(mut session) => {
-                        session.set_dji_tx_slot(slot);
-                        let record_id = session.current_record_id().to_owned();
-                        self.active_capture = ActiveCaptureSession::SingleShotMic {
-                            session: Box::new(session),
-                            mode: Some(SingleShotMode::QuickNote),
-                        };
-                        self.notice = Some(self.device.complete_dji_quicknote_start(slot, record_id));
-                        true
-                    }
-                    Err(_) => false,
+                let dev = self.device.view();
+                if let Some(record_id) = self.capture.start_dji_quicknote(
+                    slot,
+                    now,
+                    &dev,
+                    &self.platform,
+                    self.store.requires_reopen(),
+                    self.env.next_nonce(),
+                ) {
+                    self.notice = Some(self.device.complete_dji_quicknote_start(slot, record_id));
+                    true
+                } else {
+                    false
                 }
             }
             DjiTxRecordingIntent::EndQuickNote => {
@@ -991,13 +977,10 @@ impl KoeRuntime {
     }
 
     pub(crate) fn poll_dji(&mut self, elapsed: u64) -> bool {
-        use crate::capture::microphone::Phase;
-        let recording = self.active_capture.microphone().is_some_and(|m| {
-            matches!(m.phase, Phase::Starting | Phase::Recording) && m.uses_dji_input()
-        });
+        let recording = self.capture.view().mic_recording_for_dji;
         let (changed, pause) = self.device.poll_dji_tick(elapsed, recording);
-        let pause_ok = pause.then(|| self.pause_microphone().is_ok());
-        let locked = !self.active_capture.is_idle() || self.is_bean_meeting_recording();
+        let pause_ok = pause.then(|| self.capture.pause_microphone().is_ok());
+        let locked = !self.capture.view().is_idle || self.is_bean_meeting_recording();
         let outcome = self.device.finish_dji_poll(locked, pause_ok);
         if let Some(error) = outcome.error {
             self.set_error(error);

@@ -188,7 +188,7 @@ fn coalesced_empty_and_non_empty_transfers() {
         "952 audio must be saved under live-952, not hijacked onto live-951"
     );
     assert_eq!(rec_952.all_day.as_ref().unwrap().ordinal, 1);
-    assert!(runtime.captures.targets.is_empty());
+    assert!(runtime.capture.test_targets().is_empty());
 }
 
 #[test]
@@ -234,7 +234,7 @@ fn queued_offline_pull_not_hijacked_by_aborted_live_capture() {
         "aborted empty live capture 200 must not hijack offline pull 100 or leave shell: {ids:?}"
     );
     assert!(runtime.is_device_file_synced(100));
-    assert!(runtime.captures.targets.is_empty());
+    assert!(runtime.capture.test_targets().is_empty());
 }
 
 #[test]
@@ -493,8 +493,8 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
             runtime.snapshot(NOW + 1)["workspaces"]["allDay"]["isActive"],
             false
         );
-        assert!(runtime.captures.active.is_empty());
-        assert!(runtime.captures.targets.is_empty());
+        assert!(runtime.capture.test_active_captures().is_empty());
+        assert!(runtime.capture.test_targets().is_empty());
         assert!(!runtime.is_device_file_synced(951));
 
         connect_bean_session(&mut runtime, "conn-b2", false, NOW + 2);
@@ -524,8 +524,8 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
             runtime.snapshot(NOW + 3)["workspaces"]["allDay"]["isActive"],
             false
         );
-        assert!(runtime.captures.active.is_empty());
-        assert!(runtime.captures.targets.is_empty());
+        assert!(runtime.capture.test_active_captures().is_empty());
+        assert!(runtime.capture.test_targets().is_empty());
         assert!(runtime.record(&shell_953_id).is_none());
 
         let sk3 = connect_bean_session(&mut runtime, "conn-b3", false, NOW + 4);

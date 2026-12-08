@@ -49,10 +49,8 @@ fn enqueue_answer_after_source_changed(runtime: &mut KoeRuntime) -> u64 {
             Ok(request.operation)
         })
         .unwrap();
-    let job = runtime.next_job;
-    runtime.next_job += 1;
-    runtime.pending.insert(job, PendingWork::Ask(operation));
-    runtime.completed.push_back(ProviderEvent {
+    let job = runtime.processing.test_queue_pending_ask(operation);
+    runtime.processing.test_push_completed(ProviderEvent {
         operation_id: job,
         record_id: "ask".into(),
         result: Ok(ProviderOutput::Chat {
@@ -114,7 +112,7 @@ fn changed_ask_evidence_records_failure_and_allows_the_next_question() {
     enqueue_answer_after_source_changed(&mut runtime);
     runtime.poll_provider();
     assert_failed_and_unlocked(&runtime);
-    assert!(runtime.completed.is_empty());
+    assert!(runtime.processing.test_completed_is_empty());
     drop(runtime);
     let mut reopened = KoeRuntime::open(&dir.0).unwrap();
     assert_failed_and_unlocked(&reopened);
@@ -138,7 +136,7 @@ fn changed_ask_failure_waits_for_local_storage_then_unlocks_without_a_new_respon
     assert!(runtime.store_state().ask_session.in_flight);
     assert!(runtime.error.is_some());
     assert!(
-        !runtime.completed.is_empty(),
+        !runtime.processing.test_completed_is_empty(),
         "the received answer was discarded before its failure status could be saved"
     );
 
@@ -146,7 +144,7 @@ fn changed_ask_failure_waits_for_local_storage_then_unlocks_without_a_new_respon
     fs::rename(&backup, &state).unwrap();
     runtime.poll_provider();
     assert_failed_and_unlocked(&runtime);
-    assert!(runtime.completed.is_empty());
+    assert!(runtime.processing.test_completed_is_empty());
     assert!(
         runtime.error.is_none(),
         "a resolved storage error remains visible after the failure status was committed"

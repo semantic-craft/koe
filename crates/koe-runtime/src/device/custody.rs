@@ -877,13 +877,10 @@ impl KoeRuntime {
 
     pub(crate) fn maybe_start_auto_offline_pull(&mut self) -> bool {
         let quitting = self.is_quitting();
-        let (started, skip_error) = self.device.maybe_start_auto_offline_pull(
-            &self.root,
-            &self.store,
-            quitting,
-            &self.captures.active,
-            &self.captures.targets,
-        );
+        let (started, skip_error) = self.capture.with_bean_queues_mut(|active, targets| {
+            self.device
+                .maybe_start_auto_offline_pull(&self.root, &self.store, quitting, active, targets)
+        });
         if let Some(error) = skip_error {
             self.set_error(error);
         }
@@ -892,22 +889,27 @@ impl KoeRuntime {
 
     pub(crate) fn save_device_recordings(&mut self, now: u64) -> Result<(), String> {
         loop {
-            let realtime_group = self.all_day_group(crate::speech::CaptureOrigin::Bean);
+            let realtime_group = self
+                .capture
+                .all_day_group(&self.store, crate::speech::CaptureOrigin::Bean);
             let realtime_mode = self
-                .active_capture
-                .bean_single_shot_mode()
-                .map(|m| m.to_record_mode());
-            let result = self.device.save_next_device_recording(SaveRecordingContext {
-                root: &self.root,
-                store: &mut self.store,
-                active: &self.captures.active,
-                targets: &mut self.captures.targets,
-                realtime_group,
-                realtime_mode,
-                now,
+                .capture
+                .view()
+                .bean_single_shot_mode
+                .map(crate::command::CaptureMode::to_record_mode);
+            let result = self.capture.with_bean_queues_mut(|active, targets| {
+                self.device.save_next_device_recording(SaveRecordingContext {
+                    root: &self.root,
+                    store: &mut self.store,
+                    active,
+                    targets,
+                    realtime_group,
+                    realtime_mode,
+                    now,
+                })
             });
             if result.reopen_required {
-                self.settings.mark_all_reopen_required();
+                self.processing.mark_reopen_required();
             }
             if result.storage_dirty {
                 self.refresh_audio_storage_summary();
@@ -924,7 +926,7 @@ impl KoeRuntime {
             self.reclaim_cold_opus_wavs_protecting(&saved.id);
             self.refresh_audio_storage_summary();
             if saved.should_auto_transcribe && !had_live {
-                self.auto_transcribe.insert(saved.id);
+                self.processing.enqueue_auto_transcribe([saved.id]);
             }
         }
         Ok(())
@@ -1240,7 +1242,7 @@ mod tests {
         runtime
             .commit(|w| w.insert_record(id.into(), "Bean".into(), RecordOrigin::Bean, 90, 100, 0))
             .unwrap();
-        runtime.captures.targets.push_back((90, id.into()));
+        runtime.capture.test_push_target(90, id.into());
         let mut raw = vec![0; OPUS_FRAME_BYTES];
         raw[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
         let queued = recording(90, raw, 7);
@@ -1284,7 +1286,7 @@ mod tests {
         runtime
             .commit(|w| w.insert_record(id.into(), "Bean".into(), RecordOrigin::Bean, 91, 100, 400))
             .unwrap();
-        runtime.captures.targets.push_back((91, id.into()));
+        runtime.capture.test_push_target(91, id.into());
         let queued = recording(91, vec![0; OPUS_FRAME_BYTES], 7);
         let opus = queued.ogg_opus_bytes.clone();
         runtime.device.test_finalized_mut().push(queued);

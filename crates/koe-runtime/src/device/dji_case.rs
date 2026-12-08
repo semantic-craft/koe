@@ -1296,8 +1296,7 @@ impl KoeRuntime {
     pub(crate) fn poll_dji_import(&mut self) -> bool {
         let cloud_asr_authorized =
             self.ensure_meeting_audio_upload().is_ok() && !self.active_asr_key().is_empty();
-        let active_mic = self.active_capture.microphone();
-        let is_active_mic_record = |id: &str| active_mic.is_some_and(|m| m.owns_id(id));
+        let is_active_mic_record = |id: &str| self.capture.is_active_mic_record(id);
         let update = self.device.poll_dji_case_import(DjiImportContext {
             root: &self.root,
             store: &mut self.store,
@@ -1306,7 +1305,7 @@ impl KoeRuntime {
             cloud_asr_authorized,
         });
         if update.store_reopen_required {
-            self.settings.mark_all_reopen_required();
+            self.processing.mark_reopen_required();
         }
         if let Some(error) = update.error {
             self.set_error(error);
@@ -1314,7 +1313,7 @@ impl KoeRuntime {
         if let Some(notice) = update.notice {
             self.notice = Some(notice);
         }
-        self.auto_transcribe.extend(update.auto_transcribe_ids);
+        self.processing.enqueue_auto_transcribe(update.auto_transcribe_ids);
         match update.inventory {
             AudioInventoryUpdate::Reconcile => self.reconcile_orphan_audio(),
             AudioInventoryUpdate::Refresh => self.refresh_audio_storage_summary(),

@@ -11,13 +11,14 @@ use koe_engine::{
 };
 use serde_json::{json, Value};
 
+use super::ProcessingHub;
 use crate::speech::local_asr::Readiness;
 use crate::{KoeRuntime, SpeechEngine};
 
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum AppUpdateOutcome {
+pub(super) enum AppUpdateOutcome {
     Idle,
     Checking,
     UpToDate {
@@ -43,14 +44,14 @@ pub(crate) enum AppUpdateOutcome {
     },
 }
 
-pub(crate) struct AppUpdateState {
-    pub(crate) current_version: SemanticVersion,
-    pub(crate) current_build: String,
-    pub(crate) endpoint: String,
-    pub(crate) pending_operation_id: Option<u64>,
-    pub(crate) last_remote: Option<RemoteRelease>,
-    pub(crate) active_notice: Option<String>,
-    pub(crate) outcome: AppUpdateOutcome,
+pub(super) struct AppUpdateState {
+    current_version: SemanticVersion,
+    current_build: String,
+    endpoint: String,
+    pending_operation_id: Option<u64>,
+    last_remote: Option<RemoteRelease>,
+    active_notice: Option<String>,
+    outcome: AppUpdateOutcome,
 }
 
 impl Default for AppUpdateState {
@@ -90,7 +91,7 @@ impl AppUpdateState {
         }
     }
 
-    pub(crate) fn apply_remote_release(
+    fn apply_remote_release(
         &mut self,
         remote: RemoteRelease,
         checked_at_epoch_sec: Option<u64>,
@@ -151,47 +152,40 @@ fn parse_bundle_version_or_current(raw: &str) -> SemanticVersion {
     SemanticVersion::current()
 }
 
-impl KoeRuntime {
-    fn clear_app_update_notice(&mut self) {
-        if let Some(expected) = self.app_update.active_notice.take() {
-            if self.notice.as_deref() == Some(expected.as_str()) {
-                self.notice = None;
-            }
+fn clear_matching_notice(notice: &mut Option<String>, expected: Option<String>) {
+    if let Some(expected) = expected {
+        if notice.as_deref() == Some(expected.as_str()) {
+            *notice = None;
         }
     }
+}
 
-    pub(crate) fn sync_app_metadata(
+impl ProcessingHub {
+    pub(super) fn current_app_version(&self) -> String {
+        self.app_update.current_version.to_string()
+    }
+
+    pub(super) fn current_app_build(&self) -> &str {
+        &self.app_update.current_build
+    }
+
+    fn sync_app_metadata(
         &mut self,
         version: &str,
         build: &str,
-        update_endpoint: Option<&str>,
-        platform_patch: crate::workspace::platform::PlatformMetadataPatch<'_>,
-    ) -> Result<(), String> {
-        let next_platform = self.platform.apply_patch(platform_patch)?;
-        let endpoint = update_endpoint.map(str::trim);
-        if let Some(endpoint) = endpoint {
-            validate_update_endpoint(endpoint)?;
-        }
-        if !next_platform.supports_native_speech
-            && self.local_asr.state == Readiness::Unavailable
-            && !self.store.requires_reopen()
-            && self.store.state().provider.speech_engine == SpeechEngine::AppleSpeech
-        {
-            self.configure_speech("cloud", None)?;
-        }
+        endpoint: Option<&str>,
+        supports_self_update: bool,
+        notice: &mut Option<String>,
+    ) {
         if let Some(endpoint) = endpoint.filter(|value| *value != self.app_update.endpoint) {
-            self.cancel_app_update_check();
+            self.cancel_app_update_check(notice);
             self.app_update.last_remote = None;
             self.app_update.outcome = AppUpdateOutcome::Idle;
             self.app_update.endpoint = endpoint.to_owned();
-            self.clear_app_update_notice();
+            clear_matching_notice(notice, self.app_update.active_notice.take());
         }
-        self.platform = next_platform;
-        if !self.platform.supports_system_audio {
-            self.capture_studio.include_system_audio = false;
-        }
-        if !self.platform.supports_self_update {
-            self.cancel_app_update_check();
+        if !supports_self_update {
+            self.cancel_app_update_check(notice);
             self.app_update.last_remote = None;
         }
         let parsed_version = parse_bundle_version_or_current(version);
@@ -204,32 +198,35 @@ impl KoeRuntime {
             if let Some(remote) = self.app_update.last_remote.clone() {
                 let checked_at = self.app_update.checked_timestamp();
                 if !self.app_update.apply_remote_release(remote, checked_at) {
-                    self.clear_app_update_notice();
+                    clear_matching_notice(notice, self.app_update.active_notice.take());
                 }
             }
         }
-        Ok(())
     }
 
-    pub(crate) fn check_app_update(&mut self, now: u64) -> Result<(), String> {
-        let eff_now = if now > 0 { now } else { self.last_now_sec };
+    fn check_app_update(
+        &mut self,
+        supports_self_update: bool,
+        replay_mode: bool,
+        eff_now: u64,
+        notice: &mut Option<String>,
+    ) {
         let checked_at = (eff_now > 0).then_some(eff_now);
-        if !self.platform.supports_self_update {
-            self.cancel_app_update_check();
+        if !supports_self_update {
+            self.cancel_app_update_check(notice);
             self.app_update.last_remote = None;
-            self.clear_app_update_notice();
+            clear_matching_notice(notice, self.app_update.active_notice.take());
             self.app_update.outcome = AppUpdateOutcome::Unavailable {
                 message: "当前分发渠道不提供应用内更新".into(),
                 release_url: KOE_GITHUB_RELEASES_URL.to_owned(),
                 checked_at_epoch_sec: checked_at,
             };
-            return Ok(());
+            return;
         }
-        if self.app_update.pending_operation_id.is_some() || self.env.is_replay_mode() {
-            return Ok(());
+        if self.app_update.pending_operation_id.is_some() || replay_mode {
+            return;
         }
-        let operation_id = self.next_job;
-        self.next_job += 1;
+        let operation_id = self.alloc_job_id();
         let request = ProviderRequest {
             operation_id,
             record_id: "app-update".into(),
@@ -244,11 +241,11 @@ impl KoeRuntime {
             Ok(()) => {
                 self.app_update.pending_operation_id = Some(operation_id);
                 self.app_update.outcome = AppUpdateOutcome::Checking;
-                self.clear_app_update_notice();
+                clear_matching_notice(notice, self.app_update.active_notice.take());
             }
             Err(error) => {
                 self.app_update.last_remote = None;
-                self.clear_app_update_notice();
+                clear_matching_notice(notice, self.app_update.active_notice.take());
                 self.app_update.outcome = AppUpdateOutcome::Failed {
                     message: error,
                     release_url: KOE_GITHUB_RELEASES_URL.to_owned(),
@@ -256,25 +253,28 @@ impl KoeRuntime {
                 };
             }
         }
-        Ok(())
     }
 
-    pub(crate) fn cancel_app_update_check(&mut self) {
+    fn cancel_app_update_check(&mut self, notice: &mut Option<String>) {
         if let Some(operation_id) = self.app_update.pending_operation_id.take() {
             self.provider.cancel(ProviderLane::Update, operation_id);
         }
         if matches!(self.app_update.outcome, AppUpdateOutcome::Checking) {
             self.app_update.outcome = AppUpdateOutcome::Idle;
         }
-        self.clear_app_update_notice();
+        clear_matching_notice(notice, self.app_update.active_notice.take());
     }
 
-    pub(crate) fn handle_app_update_event(&mut self, event: &ProviderEvent, now: u64) -> bool {
+    pub(super) fn handle_app_update_event(
+        &mut self,
+        event: &ProviderEvent,
+        eff_now: u64,
+        notice: &mut Option<String>,
+    ) -> bool {
         if self.app_update.pending_operation_id != Some(event.operation_id) {
             return false;
         }
         self.app_update.pending_operation_id = None;
-        let eff_now = if now > 0 { now } else { self.last_now_sec };
         let checked_at = (eff_now > 0).then_some(eff_now);
         match &event.result {
             Ok(ProviderOutput::UpdateCheck(UpdateCheckOutcome::Release(remote))) => {
@@ -285,14 +285,14 @@ impl KoeRuntime {
                 if is_newer {
                     let msg = format!("发现新版本 v{}，可在设置中查看更新说明", remote.version);
                     self.app_update.active_notice = Some(msg.clone());
-                    self.notice = Some(msg);
+                    *notice = Some(msg);
                 } else {
-                    self.clear_app_update_notice();
+                    clear_matching_notice(notice, self.app_update.active_notice.take());
                 }
             }
             Ok(ProviderOutput::UpdateCheck(UpdateCheckOutcome::Unavailable { message })) => {
                 self.app_update.last_remote = None;
-                self.clear_app_update_notice();
+                clear_matching_notice(notice, self.app_update.active_notice.take());
                 self.app_update.outcome = AppUpdateOutcome::Unavailable {
                     message: message.clone(),
                     release_url: KOE_GITHUB_RELEASES_URL.to_owned(),
@@ -301,7 +301,7 @@ impl KoeRuntime {
             }
             Ok(_) => {
                 self.app_update.last_remote = None;
-                self.clear_app_update_notice();
+                clear_matching_notice(notice, self.app_update.active_notice.take());
                 self.app_update.outcome = AppUpdateOutcome::Failed {
                     message: "更新响应类型不匹配".into(),
                     release_url: KOE_GITHUB_RELEASES_URL.to_owned(),
@@ -310,7 +310,7 @@ impl KoeRuntime {
             }
             Err(error) => {
                 self.app_update.last_remote = None;
-                self.clear_app_update_notice();
+                clear_matching_notice(notice, self.app_update.active_notice.take());
                 self.app_update.outcome = AppUpdateOutcome::Failed {
                     message: error.clone(),
                     release_url: KOE_GITHUB_RELEASES_URL.to_owned(),
@@ -433,5 +433,60 @@ impl KoeRuntime {
                 "message": message,
             }),
         }
+    }
+}
+
+impl KoeRuntime {
+    pub(crate) fn sync_app_metadata(
+        &mut self,
+        version: &str,
+        build: &str,
+        update_endpoint: Option<&str>,
+        platform_patch: crate::workspace::platform::PlatformMetadataPatch<'_>,
+    ) -> Result<(), String> {
+        let next_platform = self.platform.apply_patch(platform_patch)?;
+        let endpoint = update_endpoint.map(str::trim);
+        if let Some(endpoint) = endpoint {
+            validate_update_endpoint(endpoint)?;
+        }
+        if !next_platform.supports_native_speech
+            && self.local_asr.state == Readiness::Unavailable
+            && !self.store.requires_reopen()
+            && self.store.state().provider.speech_engine == SpeechEngine::AppleSpeech
+        {
+            self.configure_speech("cloud", None)?;
+        }
+        self.processing.sync_app_metadata(
+            version,
+            build,
+            endpoint,
+            next_platform.supports_self_update,
+            &mut self.notice,
+        );
+        self.platform = next_platform;
+        if !self.platform.supports_system_audio {
+            self.capture.disable_system_audio();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_app_update(&mut self, now: u64) -> Result<(), String> {
+        let eff_now = self.effective_now_sec(now);
+        let replay_mode = self.env.is_replay_mode();
+        self.processing.check_app_update(
+            self.platform.supports_self_update,
+            replay_mode,
+            eff_now,
+            &mut self.notice,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn cancel_app_update_check(&mut self) {
+        self.processing.cancel_app_update_check(&mut self.notice);
+    }
+
+    pub(crate) fn app_update_json(&self) -> Value {
+        self.processing.app_update_json()
     }
 }

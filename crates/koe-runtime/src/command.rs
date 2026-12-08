@@ -373,7 +373,7 @@ pub(crate) enum AdapterEvent {
         batch: Option<crate::device::DjiVolumeBatch>,
     },
     SyncAudioInputs {
-        inputs: Vec<crate::capture::studio::AudioInputDescriptor>,
+        inputs: Vec<crate::capture::AudioInputDescriptor>,
     },
     SyncAppMetadata {
         version: String,

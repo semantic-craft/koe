@@ -39,33 +39,28 @@ impl KoeRuntime {
 
     pub(crate) fn lifecycle_state(&self) -> LifecycleState {
         let dev = self.device.view();
-        let owned_work = self.active_capture.microphone().is_some()
+        let proc_view = self.processing.view(&self.store);
+        let cap = self.capture.view();
+        let owned_work = cap.has_microphone
             || dev.ble_busy
             || dev.ble_has_pending_transfer_or_subscribe
             || dev.ble_has_pending_captures_or_finalized
-            || !self.captures.sessions.is_empty()
-            || self.has_pending_bean_salvage()
+            || cap.has_sessions
+            || self.capture.has_pending_bean_salvage(&self.device, &self.store)
             || dev.dji_case_importing
-            || !self.pending.is_empty()
-            || !self.completed.is_empty()
+            || proc_view.has_pending_or_completed
             || (self.is_quitting() && dev.ble_transfer_phase == TransferPhaseTag::Failed);
+        let cloud_upload_ok = self.ensure_meeting_audio_upload().is_ok();
         let queued_work = !self.is_quitting()
-            && ((!self.auto_summarize.is_empty() && self.text_provider_configured())
-                || (!self.auto_transcribe.is_empty()
-                    && self.auto_transcribe.iter().any(|id| {
-                        let engine = self.record_speech_engine(id);
-                        engine != SpeechEngine::Cloud
-                            || (self.cloud_asr_configured()
-                                && self.ensure_meeting_audio_upload().is_ok())
-                    })));
+            && self.processing.has_queued_auto_work(
+                &self.store,
+                |id| self.record_speech_engine(id),
+                cloud_upload_ok,
+            );
         let failure = if self.store.requires_reopen() {
             Some("无法确认保存结果，退出已暂停。请保留应用并恢复存储后处理。".to_string())
-        } else if let Some(error) = self
-            .active_capture
-            .microphone()
-            .and_then(|m| m.save_error.as_ref())
-        {
-            Some(error.clone())
+        } else if let Some(error) = cap.mic_save_error {
+            Some(error.to_owned())
         } else if let Some(error) = &self.drain_error {
             Some(error.clone())
         } else if dev.ble_offline_pull_suspended {
@@ -101,15 +96,12 @@ impl KoeRuntime {
 
     pub(crate) fn quit_blocker_codes(&self) -> Vec<&'static str> {
         let dev = self.device.view();
+        let cap = self.capture.view();
         let mut blockers = Vec::new();
         if self.store.requires_reopen() {
             blockers.push("store_requires_reopen");
         }
-        if self
-            .active_capture
-            .microphone()
-            .is_some_and(|m| m.save_error.is_some())
-        {
+        if cap.mic_save_error.is_some() {
             blockers.push("microphone_save_error");
         }
         if self.drain_error.is_some() {
@@ -124,22 +116,23 @@ impl KoeRuntime {
         if dev.ble_awaiting_stop && !dev.ble_connected {
             blockers.push("awaiting_stop_disconnected");
         }
-        if self.active_capture.microphone().is_some() {
+        if cap.has_microphone {
             blockers.push("active_microphone");
         }
         if dev.ble_busy || dev.ble_has_pending_transfer_or_subscribe {
             blockers.push("device_busy");
         }
         if dev.ble_has_pending_captures_or_finalized
-            || !self.captures.sessions.is_empty()
-            || self.has_pending_bean_salvage()
+            || cap.has_sessions
+            || self.capture.has_pending_bean_salvage(&self.device, &self.store)
         {
             blockers.push("pending_captures");
         }
-        if !self.pending.is_empty() {
+        let proc_view = self.processing.view(&self.store);
+        if proc_view.pending_count > 0 {
             blockers.push("pending_provider_work");
         }
-        if !self.completed.is_empty() {
+        if proc_view.completed_count > 0 {
             blockers.push("completed_queue_nonempty");
         }
         if dev.dji_case_importing {

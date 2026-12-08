@@ -1,6 +1,6 @@
+use super::CaptureHub;
 use crate::speech::CaptureOrigin;
 use crate::*;
-use koe_client_providers::ProviderLane;
 use koe_engine::domain::UtteranceSegment;
 use serde::Serialize;
 
@@ -49,6 +49,121 @@ pub(crate) struct SummarySection<'a> {
     pub sources: Vec<SourceView<'a>>,
 }
 
+#[derive(Default)]
+pub(super) struct LiveMinutesSchedule {
+    elapsed_ms: u64,
+    first_final_at: Option<u64>,
+    last_request_at: Option<u64>,
+    requested_revision: u64,
+}
+
+impl LiveMinutesSchedule {
+    fn observe_final(&mut self) {
+        self.first_final_at.get_or_insert(self.elapsed_ms);
+    }
+
+    fn ready(&self, revision: u64, segments: usize) -> bool {
+        if revision <= self.requested_revision || segments == 0 {
+            return false;
+        }
+        match self.last_request_at {
+            Some(last) => self.elapsed_ms.saturating_sub(last) >= 45_000,
+            None => {
+                segments >= 3
+                    || self
+                        .first_final_at
+                        .is_some_and(|first| self.elapsed_ms.saturating_sub(first) >= 20_000)
+            }
+        }
+    }
+
+    fn advance_and_check_due(&mut self, elapsed_ms: u64, candidate: Option<(u64, usize)>) -> bool {
+        self.elapsed_ms = self.elapsed_ms.saturating_add(elapsed_ms);
+        let Some((revision, segments)) = candidate else {
+            return false;
+        };
+        self.ready(revision, segments)
+    }
+
+    fn record_summary_dispatched(&mut self, key: &RequestKey) {
+        self.last_request_at = Some(self.elapsed_ms);
+        if key.input_revision > self.requested_revision {
+            self.requested_revision = key.input_revision;
+        }
+    }
+}
+
+impl CaptureHub {
+    pub(crate) fn observe_live_minutes_final(&mut self, id: &str) {
+        self.minutes_schedules
+            .entry(id.to_owned())
+            .or_default()
+            .observe_final();
+    }
+
+    pub(crate) fn record_live_summary_dispatched(&mut self, id: &str, key: &RequestKey) {
+        if self.captures.sessions.contains_key(id) {
+            self.minutes_schedules
+                .entry(id.to_owned())
+                .or_default()
+                .record_summary_dispatched(key);
+        }
+    }
+
+    pub(crate) fn capture_speech_state<'a>(&'a self, record: &ProductRecord) -> (bool, Vec<&'a str>) {
+        let source = match record.origin {
+            RecordOrigin::Microphone => CaptureOrigin::Microphone,
+            RecordOrigin::Bean => CaptureOrigin::Bean,
+            _ => return (false, Vec::new()),
+        };
+        self.captures
+            .sessions
+            .get(&record.aggregate.recording_id)
+            .filter(|s| s.capture_source() == Some(source))
+            .map_or((false, Vec::new()), |s| (!s.is_terminal(), s.drafts().collect()))
+    }
+
+    fn advance_live_minutes(
+        &mut self,
+        store: &ProductStore,
+        elapsed_ms: u64,
+        can_dispatch: bool,
+    ) -> Option<String> {
+        let active_all_day_run = self.active.all_day_run().map(|run| run.id.as_str());
+        let mut candidate = None;
+        for (id, session) in &self.captures.sessions {
+            let target = (can_dispatch && candidate.is_none())
+                .then(|| {
+                    if session.is_terminal()
+                        || !matches!(
+                            session.capture_source(),
+                            Some(CaptureOrigin::Microphone | CaptureOrigin::Bean)
+                        )
+                    {
+                        return None;
+                    }
+                    let record = store.record(id)?;
+                    let included = record.is_live()
+                        && (record.mode == RecordMode::Meeting
+                            || record.all_day.as_ref().is_some_and(|group| {
+                                active_all_day_run == Some(group.run_id.as_str())
+                            }));
+                    included.then_some((record.content_revision, record.aggregate.spine.len()))
+                })
+                .flatten();
+            let due = self
+                .minutes_schedules
+                .entry(id.clone())
+                .or_default()
+                .advance_and_check_due(elapsed_ms, target);
+            if due {
+                candidate = Some(id.clone());
+            }
+        }
+        candidate
+    }
+}
+
 impl KoeRuntime {
     pub(crate) fn source_view<'a>(
         &self,
@@ -71,10 +186,7 @@ impl KoeRuntime {
         })
     }
 
-    pub(crate) fn minutes_sections<'a>(
-        &self,
-        record: &'a ProductRecord,
-    ) -> Vec<SummarySection<'a>> {
+    pub(crate) fn minutes_sections<'a>(&self, record: &'a ProductRecord) -> Vec<SummarySection<'a>> {
         let aggregate = &record.aggregate;
         let Some(minutes) = &aggregate.minutes else {
             return Vec::new();
@@ -105,106 +217,19 @@ impl KoeRuntime {
         sections
     }
 
-    pub(crate) fn capture_speech(&self, record: &ProductRecord) -> Option<&speech::SpeechSession> {
-        let source = match record.origin {
-            RecordOrigin::Microphone => CaptureOrigin::Microphone,
-            RecordOrigin::Bean => CaptureOrigin::Bean,
-            _ => return None,
-        };
-        self.captures
-            .sessions
-            .get(&record.aggregate.recording_id)
-            .filter(|s| s.capture_source() == Some(source))
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct LiveMinutesSchedule {
-    elapsed_ms: u64,
-    first_final_at: Option<u64>,
-    last_request_at: Option<u64>,
-    requested_revision: u64,
-}
-
-impl LiveMinutesSchedule {
-    pub(crate) fn observe_final(&mut self) {
-        self.first_final_at.get_or_insert(self.elapsed_ms);
-    }
-
-    fn ready(&self, revision: u64, segments: usize) -> bool {
-        if revision <= self.requested_revision || segments == 0 {
-            return false;
-        }
-        match self.last_request_at {
-            Some(last) => self.elapsed_ms.saturating_sub(last) >= 45_000,
-            None => {
-                segments >= 3
-                    || self
-                        .first_final_at
-                        .is_some_and(|first| self.elapsed_ms.saturating_sub(first) >= 20_000)
-            }
-        }
-    }
-
-    pub(crate) fn advance_and_check_due(
-        &mut self,
-        elapsed_ms: u64,
-        candidate: Option<(u64, usize)>,
-    ) -> bool {
-        self.elapsed_ms = self.elapsed_ms.saturating_add(elapsed_ms);
-        let Some((revision, segments)) = candidate else {
-            return false;
-        };
-        self.ready(revision, segments)
-    }
-
-    pub(crate) fn record_summary_dispatched(&mut self, key: &RequestKey) {
-        self.last_request_at = Some(self.elapsed_ms);
-        if key.input_revision > self.requested_revision {
-            self.requested_revision = key.input_revision;
-        }
-    }
-}
-
-impl KoeRuntime {
     pub(crate) fn drive_live_minutes(&mut self, elapsed_ms: u64) {
+        let processing = self.processing.view(&self.store);
         let can_dispatch = !self.is_quitting()
-            && self.text_provider_configured()
-            && !self.has_pending_in_lane(ProviderLane::Summary);
-        let active_all_day_run = self
-            .active_capture
-            .all_day_run()
-            .map(|run| run.id.as_str());
-        let mut candidate = None;
-        for (id, session) in &mut self.captures.sessions {
-            let target = (can_dispatch && candidate.is_none())
-                .then(|| {
-                    if session.is_terminal()
-                        || !matches!(
-                            session.capture_source(),
-                            Some(CaptureOrigin::Microphone | CaptureOrigin::Bean)
-                        )
-                    {
-                        return None;
-                    }
-                    let record = self.store.record(id)?;
-                    let included = record.is_live()
-                        && (record.mode == RecordMode::Meeting
-                            || record.all_day.as_ref().is_some_and(|group| {
-                                active_all_day_run == Some(group.run_id.as_str())
-                            }));
-                    included.then_some((record.content_revision, record.aggregate.spine.len()))
-                })
-                .flatten();
-            if session.minutes_schedule.advance_and_check_due(elapsed_ms, target) {
-                candidate = Some(id.clone());
-            }
-        }
-        let Some(id) = candidate else {
+            && processing.text_provider_configured
+            && !processing.summary_busy;
+        let Some(id) = self
+            .capture
+            .advance_live_minutes(&self.store, elapsed_ms, can_dispatch)
+        else {
             return;
         };
         if let Err(error) = self.try_start_live_summary(&id) {
-            self.set_error(error.message());
+            self.set_error(error);
         }
     }
 }

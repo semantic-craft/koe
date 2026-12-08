@@ -139,27 +139,29 @@ impl KoeRuntime {
             .and_then(|v| v.as_str().map(str::to_owned))
             .unwrap_or_else(|| "today".to_owned());
         let quit_blockers = self.quit_blocker_codes();
+        let proc_view = self.processing.view(&self.store);
+        let cap = self.capture.view();
         let runtime_state = json!({
             "generation": self.generation,
             "section": section,
-            "activeCaptureTag": self.active_capture.tag(),
+            "activeCaptureTag": cap.active_tag,
             "devicePhase": device["phase"],
             "transferPhase": device["transferPhase"],
             "deviceBusy": self.is_device_busy(),
             "quitting": self.is_quitting(),
             "quitBlockers": quit_blockers,
             "requiresReopen": self.store.requires_reopen(),
-            "pendingWorkCount": self.pending.len(),
-            "completedQueueDepth": self.completed.len(),
-            "speechSessionCount": self.captures.sessions.len(),
-            "captureLaneCount": self.active_capture.microphone().map_or(0, |m| m.lane_count()),
+            "pendingWorkCount": proc_view.pending_count,
+            "completedQueueDepth": proc_view.completed_count,
+            "speechSessionCount": cap.session_count,
+            "captureLaneCount": cap.mic_lane_count,
             "flightRecorderEntries": self.flight_recorder.len(),
             "flightRecorderDropped": self.flight_recorder.dropped_count(),
         });
         json!({
             "workspaceReadable": true,
-            "version": self.app_update.current_version.to_string(),
-            "build": self.app_update.current_build,
+            "version": proc_view.app_version,
+            "build": proc_view.app_build,
             "generation": self.generation,
             "appUpdate": self.app_update_json(),
             "device": device,
@@ -177,7 +179,7 @@ impl KoeRuntime {
         DiagnosticsBundle {
             bundle_version: DIAGNOSTICS_BUNDLE_VERSION,
             ble_generation_policy: BleGenerationPolicy::ThrottledV1,
-            app_version: self.app_update.current_version.to_string(),
+            app_version: self.processing.view(&self.store).app_version,
             exported_at_epoch_sec: eff_now,
             env: self.env.metadata(),
             doctor,
@@ -369,8 +371,9 @@ impl KoeRuntime {
                 } => {
                     let active_bean_file = |runtime: &Self| {
                         runtime
-                            .active_capture
-                            .all_day_is_bean()
+                            .capture
+                            .view()
+                            .all_day_is_bean
                             .then(|| runtime.device.view().ble_realtime_file_id)
                             .flatten()
                     };

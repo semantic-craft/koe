@@ -1,5 +1,5 @@
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-#[path = "formal_models/checker.rs"]
+#[path = "../../formal_models/checker.rs"]
 mod checker;
 
 use checker::{

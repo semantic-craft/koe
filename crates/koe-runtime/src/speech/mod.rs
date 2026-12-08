@@ -86,10 +86,9 @@ pub(crate) struct SpeechSession {
     pub(in crate::speech) active_speaker: Option<String>,
     pub(in crate::speech) track_base_offset_ms: u64,
     pub(in crate::speech) queued_file_tracks: VecDeque<FileSpeechTrack>,
-    pub(in crate::speech) track_energy: Vec<crate::processing::dji_bleed::SpeakerEnergy>,
+    pub(in crate::speech) track_energy: Vec<SpeakerEnergy>,
     pub(in crate::speech) collected_finals: Vec<koe_client_providers::TranscriptSegment>,
     pub(in crate::speech) results: VecDeque<LiveEvent>,
-    pub(crate) minutes_schedule: crate::capture::live_minutes::LiveMinutesSchedule,
     pub saved: bool,
     pub captured_pcm_bytes: u64,
 }
@@ -312,18 +311,20 @@ impl KoeRuntime {
     /// Returns read-only views of all active on-device speech transcription sessions.
     #[must_use]
     pub fn active_local_speech_jobs(&self) -> Vec<LocalSpeechJobView> {
-        self.captures
-            .sessions
-            .iter()
-            .filter_map(|(record_id, session)| session.local_job_view(record_id))
-            .collect()
+        self.capture.with_speech_sessions(|sessions| {
+            sessions
+                .iter()
+                .filter_map(|(record_id, session)| session.local_job_view(record_id))
+                .collect()
+        })
     }
 
     pub(crate) fn has_active_file_speech_session(&self) -> bool {
-        self.captures
-            .sessions
-            .values()
-            .any(|s| !s.is_terminal() && s.is_local() && s.is_file_backed())
+        self.capture.with_speech_sessions(|sessions| {
+            sessions
+                .values()
+                .any(|s| !s.is_terminal() && s.is_local() && s.is_file_backed())
+        })
     }
 
     fn downloaded_worker_outstanding(&self) -> usize {
@@ -334,12 +335,13 @@ impl KoeRuntime {
     }
 
     pub(super) fn tracked_downloaded_operation_count(&self) -> usize {
-        self.captures
-            .sessions
-            .values()
-            .filter(|s| s.is_downloaded())
-            .map(|s| s.local_operations().map_or(0, BTreeMap::len))
-            .sum()
+        self.capture.with_speech_sessions(|sessions| {
+            sessions
+                .values()
+                .filter(|s| s.is_downloaded())
+                .map(|s| s.local_operations().map_or(0, BTreeMap::len))
+                .sum()
+        })
     }
 
     fn active_downloaded_operation_count(&self) -> usize {
@@ -350,11 +352,11 @@ impl KoeRuntime {
     fn is_downloaded_speech_busy(&self) -> bool {
         self.speech.preparation.is_some()
             || self.active_downloaded_operation_count() > 0
-            || self
-                .captures
-                .sessions
-                .values()
-                .any(|s| !s.is_terminal() && s.is_downloaded())
+            || self.capture.with_speech_sessions(|sessions| {
+                sessions
+                    .values()
+                    .any(|s| !s.is_terminal() && s.is_downloaded())
+            })
     }
 
     pub(crate) fn can_admit_local_file_speech(&self, engine: &SpeechEngine) -> bool {
@@ -364,11 +366,11 @@ impl KoeRuntime {
         match engine {
             SpeechEngine::AppleSpeech => {
                 self.speech.apple_owner.is_none()
-                    && !self
-                        .captures
-                        .sessions
-                        .values()
-                        .any(|s| !s.is_terminal() && s.is_apple())
+                    && !self.capture.with_speech_sessions(|sessions| {
+                        sessions
+                            .values()
+                            .any(|s| !s.is_terminal() && s.is_apple())
+                    })
             }
             SpeechEngine::Downloaded(_) => !self.is_downloaded_speech_busy(),
             SpeechEngine::Cloud => false,
@@ -432,7 +434,10 @@ impl KoeRuntime {
         }
     }
     pub(in crate::speech) fn ensure_speech_session(&mut self, id: &str, source: Option<CaptureOrigin>) -> Result<(), String> {
-        if self.captures.sessions.contains_key(id) {
+        if self
+            .capture
+            .with_speech_sessions(|sessions| sessions.contains_key(id))
+        {
             return Ok(());
         }
         if self.store.requires_reopen() {
@@ -480,11 +485,11 @@ impl KoeRuntime {
                 track_energy: Vec::new(),
                 collected_finals: Vec::new(),
                 results: VecDeque::new(),
-                minutes_schedule: Default::default(),
                 saved: false,
                 captured_pcm_bytes: 0,
             };
-            self.captures.sessions.insert(id.into(), session);
+            self.capture
+                .with_speech_sessions_mut(|sessions| sessions.insert(id.into(), session));
             return Ok(());
         }
         let key = self.commit(|w| {
@@ -546,11 +551,11 @@ impl KoeRuntime {
             track_energy: Vec::new(),
             collected_finals: Vec::new(),
             results,
-            minutes_schedule: Default::default(),
             saved: false,
             captured_pcm_bytes: 0,
         };
-        self.captures.sessions.insert(id.into(), session);
+        self.capture
+            .with_speech_sessions_mut(|sessions| sessions.insert(id.into(), session));
         Ok(())
     }
     pub(crate) fn start_file_speech(&mut self, id: &str, pcm: Vec<u8>) -> Result<(), String> {
@@ -572,7 +577,10 @@ impl KoeRuntime {
         if tracks.is_empty() {
             return Err("没有可转写的音频轨".into());
         }
-        if !self.captures.sessions.contains_key(id) {
+        if !self
+            .capture
+            .with_speech_sessions(|sessions| sessions.contains_key(id))
+        {
             let engine = self.record_speech_engine(id);
             if !self.can_admit_local_file_speech(&engine) {
                 return Err(self.local_file_speech_rejection(&engine));
@@ -580,7 +588,7 @@ impl KoeRuntime {
         }
         let multi_track = tracks.len() > 1;
         let track_energy = tracks.iter().filter(|_| multi_track).filter_map(|track| {
-            Some(crate::processing::dji_bleed::SpeakerEnergy::new(
+            Some(SpeakerEnergy::new(
                 track.speaker.as_deref()?, track.offset_ms, &track.pcm,
             ))
         }).collect();
@@ -593,18 +601,20 @@ impl KoeRuntime {
                 .map_or(0, |r| r.aggregate.spine.max_end_ms())
         };
         self.ensure_speech_session(id, None)?;
-        if let Some(s) = self.captures.sessions.get_mut(id) {
-            s.saved = true;
-            let skip = (offset as usize).saturating_mul(32).min(first.pcm.len());
-            s.file_audio = Some(first.pcm[skip..].to_vec().into());
-            s.active_speaker = first.speaker;
-            s.track_base_offset_ms = first.offset_ms;
-            s.queued_file_tracks = tracks.into();
-            s.track_energy = track_energy;
-            s.collected_finals.clear();
-            s.set_consumed_samples(offset.saturating_mul(16));
-            s.captured_pcm_bytes = offset.saturating_mul(32);
-        }
+        self.capture.with_speech_sessions_mut(|sessions| {
+            if let Some(s) = sessions.get_mut(id) {
+                s.saved = true;
+                let skip = (offset as usize).saturating_mul(32).min(first.pcm.len());
+                s.file_audio = Some(first.pcm[skip..].to_vec().into());
+                s.active_speaker = first.speaker;
+                s.track_base_offset_ms = first.offset_ms;
+                s.queued_file_tracks = tracks.into();
+                s.track_energy = track_energy;
+                s.collected_finals.clear();
+                s.set_consumed_samples(offset.saturating_mul(16));
+                s.captured_pcm_bytes = offset.saturating_mul(32);
+            }
+        });
         self.drive_speech_files();
         Ok(())
     }
@@ -621,25 +631,24 @@ impl KoeRuntime {
         true
     }
     pub(crate) fn drive_speech_files(&mut self) -> bool {
-        let ids: Vec<_> = self
-            .captures
-            .sessions
-            .iter()
-            .filter(|(_, s)| {
-                !s.is_terminal()
-                    && s.file_audio.is_some()
-                    && s.local_operations().map_or(0, BTreeMap::len) < MAX_PENDING_WINDOWS
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
+        let ids: Vec<_> = self.capture.with_speech_sessions(|sessions| {
+            sessions
+                .iter()
+                .filter(|(_, s)| {
+                    !s.is_terminal()
+                        && s.file_audio.is_some()
+                        && s.local_operations().map_or(0, BTreeMap::len) < MAX_PENDING_WINDOWS
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        });
         let mut changed = false;
         for id in ids {
-            let Some((is_apple, is_downloaded)) = self
-                .captures
-                .sessions
-                .get(&id)
-                .map(|s| (s.is_apple(), s.is_downloaded()))
-            else {
+            let Some((is_apple, is_downloaded)) = self.capture.with_speech_sessions(|sessions| {
+                sessions
+                    .get(&id)
+                    .map(|s| (s.is_apple(), s.is_downloaded()))
+            }) else {
                 continue;
             };
             if is_apple && self.speech.apple_owner.is_some() {
@@ -651,19 +660,20 @@ impl KoeRuntime {
             {
                 continue;
             }
-            let Some(s) = self.captures.sessions.get_mut(&id) else {
-                continue;
-            };
-            let Some(audio) = s.file_audio.as_mut() else {
+            let Some((chunk, finished)) = self.capture.with_speech_sessions_mut(|sessions| {
+                let s = sessions.get_mut(&id)?;
+                let audio = s.file_audio.as_mut()?;
+                let n = audio.len().min(WINDOW_SAMPLES * 2);
+                let chunk: Vec<u8> = audio.drain(..n).collect();
+                let finished = audio.is_empty();
+                if finished {
+                    s.file_audio = None;
+                }
+                Some((chunk, finished))
+            }) else {
                 continue;
             };
             changed = true;
-            let n = audio.len().min(WINDOW_SAMPLES * 2);
-            let chunk: Vec<u8> = audio.drain(..n).collect();
-            let finished = audio.is_empty();
-            if finished {
-                s.file_audio = None;
-            }
             if let Err(error) = self.feed_speech(&id, &chunk, None) {
                 self.set_error(error);
             }
@@ -674,14 +684,15 @@ impl KoeRuntime {
         changed
     }
     fn queued_downloaded_samples(&self) -> usize {
-        self.captures
-            .sessions
-            .values()
-            .filter_map(|session| match &session.backend {
-                SpeechBackend::DownloadedLocal { pcm, .. } => Some(pcm.len()),
-                _ => None,
-            })
-            .sum()
+        self.capture.with_speech_sessions(|sessions| {
+            sessions
+                .values()
+                .filter_map(|session| match &session.backend {
+                    SpeechBackend::DownloadedLocal { pcm, .. } => Some(pcm.len()),
+                    _ => None,
+                })
+                .sum()
+        })
     }
     pub(crate) fn feed_speech(
         &mut self,
@@ -693,7 +704,10 @@ impl KoeRuntime {
             self.notice = Some(error);
             return Ok(());
         }
-        let Some(mut session) = self.captures.sessions.remove(id) else {
+        let Some(mut session) = self
+            .capture
+            .with_speech_sessions_mut(|sessions| sessions.remove(id))
+        else {
             return Ok(());
         };
         session.captured_pcm_bytes = session
@@ -749,7 +763,8 @@ impl KoeRuntime {
                 }
             }
         }
-        self.captures.sessions.insert(id.into(), session);
+        self.capture
+            .with_speech_sessions_mut(|sessions| sessions.insert(id.into(), session));
         self.poll_captures();
         Ok(())
     }
@@ -768,8 +783,7 @@ impl KoeRuntime {
                     return Ok(());
                 }
                 if active_operation.is_none() && !pcm.is_empty() {
-                    let op = self.next_job;
-                    self.next_job += 1;
+                    let op = self.processing.alloc_job_id();
                     self.local_asr.start(op);
                     self.speech.apple_owner = Some(op);
                     operations.insert(
@@ -825,8 +839,7 @@ impl KoeRuntime {
                     } else {
                         pcm.drain(..n).collect()
                     };
-                    let op = self.next_job;
-                    self.next_job += 1;
+                    let op = self.processing.alloc_job_id();
                     self.speech
                         .worker
                         .as_ref()
@@ -870,11 +883,11 @@ impl KoeRuntime {
         let preparing = self.speech.preparation.is_some();
         if self.speech.worker.is_none()
             && !preparing
-            && !self
-                .captures
-                .sessions
-                .values()
-                .any(|s| s.is_downloaded() && !s.is_terminal())
+            && !self.capture.with_speech_sessions(|sessions| {
+                sessions
+                    .values()
+                    .any(|s| s.is_downloaded() && !s.is_terminal())
+            })
         {
             return false;
         }
@@ -893,56 +906,64 @@ impl KoeRuntime {
             model.state = "failed".into();
             model.message = Some(error.into());
         }
-        for s in self
-            .captures
-            .sessions
-            .values_mut()
-            .filter(|s| s.is_downloaded() && !s.is_terminal())
-        {
-            if let Some(ops) = s.local_operations_mut() {
-                ops.clear();
-            }
-            s.clear_local_pcm();
-            if !s
-                .results
-                .iter()
-                .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+        changed |= self.capture.with_speech_sessions_mut(|sessions| {
+            let mut updated = false;
+            for s in sessions
+                .values_mut()
+                .filter(|s| s.is_downloaded() && !s.is_terminal())
             {
-                s.results.push_back(LiveEvent::Failed(error.into()));
-                changed = true;
+                if let Some(ops) = s.local_operations_mut() {
+                    ops.clear();
+                }
+                s.clear_local_pcm();
+                if !s
+                    .results
+                    .iter()
+                    .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+                {
+                    s.results.push_back(LiveEvent::Failed(error.into()));
+                    updated = true;
+                }
             }
-        }
+            updated
+        });
         changed
     }
 
     pub(crate) fn drive_downloaded_speech(&mut self) -> bool {
         let mut changed = false;
         while self.active_downloaded_operation_count() < MAX_PENDING_WINDOWS {
-            let id = self.captures.sessions.iter()
-                .filter(|(_, s)| {
-                    !s.is_terminal()
-                        && matches!(&s.backend, SpeechBackend::DownloadedLocal { pcm, .. }
-                            if pcm.len() >= WINDOW_SAMPLES || (s.phase == SpeechPhase::Draining && !pcm.is_empty()))
-                        && !s.results.iter().any(|e| matches!(e, LiveEvent::Failed(_)))
-                })
-                .min_by_key(|(_, s)| s.key.attempt)
-                .map(|(id, _)| id.clone());
-            let Some((id, mut s)) = id.and_then(|id| self.captures.sessions.remove_entry(&id))
-            else {
+            let Some((id, mut s)) = self.capture.with_speech_sessions_mut(|sessions| {
+                let id = sessions
+                    .iter()
+                    .filter(|(_, s)| {
+                        !s.is_terminal()
+                            && matches!(&s.backend, SpeechBackend::DownloadedLocal { pcm, .. }
+                                if pcm.len() >= WINDOW_SAMPLES || (s.phase == SpeechPhase::Draining && !pcm.is_empty()))
+                            && !s.results.iter().any(|e| matches!(e, LiveEvent::Failed(_)))
+                    })
+                    .min_by_key(|(_, s)| s.key.attempt)
+                    .map(|(id, _)| id.clone())?;
+                sessions.remove_entry(&id)
+            }) else {
                 break;
             };
             let finish = s.phase == SpeechPhase::Draining;
             if let Err(error) = self.flush_speech_window(&mut s, finish) {
                 s.results.push_back(LiveEvent::Failed(error));
             }
-            self.captures.sessions.insert(id, s);
+            self.capture
+                .with_speech_sessions_mut(|sessions| sessions.insert(id, s));
             changed = true;
         }
         changed
     }
 
     pub(crate) fn finish_speech(&mut self, id: &str) {
-        if let Some(mut s) = self.captures.sessions.remove(id) {
+        if let Some(mut s) = self
+            .capture
+            .with_speech_sessions_mut(|sessions| sessions.remove(id))
+        {
             if !s.phase.is_terminal() {
                 if s.is_deferred_batch() {
                     s.phase = SpeechPhase::DeferredReady;
@@ -977,7 +998,9 @@ impl KoeRuntime {
                             .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
                     {
                         if Self::advance_queued_file_track(&mut s) {
-                            self.captures.sessions.insert(id.into(), s);
+                            self.capture.with_speech_sessions_mut(|sessions| {
+                                sessions.insert(id.into(), s);
+                            });
                             self.drive_speech_files();
                             self.poll_captures();
                             return;
@@ -986,7 +1009,8 @@ impl KoeRuntime {
                     }
                 }
             }
-            self.captures.sessions.insert(id.into(), s);
+            self.capture
+                .with_speech_sessions_mut(|sessions| sessions.insert(id.into(), s));
         }
         self.poll_captures();
     }

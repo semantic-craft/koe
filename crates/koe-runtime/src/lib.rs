@@ -35,11 +35,10 @@ pub use speech::local_asr::LocalAsrEffect;
 pub use speech::LocalSpeechJobView;
 
 use device::{BleCommand, DeviceHub};
-use koe_client_providers::{ProviderLane, ProviderPool};
 use koe_client_services::{product_store::ProductStore, recording_assets};
 pub use koe_client_services::product_store::{RecordQuery, StoreState};
 use koe_engine::{domain::SegmentId, product::*};
-use processing::provider_settings::ProviderSettings;
+use processing::{ProcessingHub, SpeakerEnergy};
 #[cfg(test)]
 use serde_json::json;
 use serde_json::Value;
@@ -134,35 +133,6 @@ pub(crate) struct TrackTranscriptionSpec {
     pub speaker: String,
 }
 
-#[derive(Clone)]
-pub(crate) struct DualTranscriptionPlan {
-    pub energy: Vec<processing::dji_bleed::SpeakerEnergy>,
-    pub tracks: Vec<TrackTranscriptionSpec>,
-    pub current_index: usize,
-    pub collected: Vec<koe_client_providers::TranscriptSegment>,
-}
-
-#[derive(Clone)]
-enum PendingWork {
-    Transcription(RequestKey),
-    Summary(RequestKey),
-    LiveSummary {
-        key: RequestKey,
-        sources: koe_engine::domain::UtteranceSpine,
-    },
-    Ask(u64),
-}
-
-impl PendingWork {
-    const fn lane(&self) -> ProviderLane {
-        match self {
-            Self::Transcription(_) => ProviderLane::Audio,
-            Self::Summary(_) | Self::LiveSummary { .. } => ProviderLane::Summary,
-            Self::Ask(_) => ProviderLane::Ask,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RuntimeError {
     External(String),
@@ -198,7 +168,7 @@ pub(crate) struct RuntimeStepEntry {
     caption_revision: u64,
     error: Option<RuntimeError>,
     lifecycle: observability::lifecycle::LifecycleState,
-    capture_state: (u8, bool, Option<capture::SingleShotMode>),
+    capture_state: capture::CaptureStateFingerprint,
 }
 
 /// Serialized application session. Network I/O runs on an owned background worker.
@@ -210,26 +180,13 @@ pub struct KoeRuntime {
     generation: u64,
     projection_cache: projection::ProjectionCache,
     selection: workspace::selection::WorkspaceSelection,
-    provider: ProviderPool,
+    processing: ProcessingHub,
     platform: workspace::platform::HostPlatformProfile,
-    app_update: processing::app_update::AppUpdateState,
-    settings: ProviderSettings,
-    credentials: Box<dyn credentials::CredentialStore>,
-    pending: BTreeMap<u64, PendingWork>,
-    dual_transcriptions: BTreeMap<(String, u64), DualTranscriptionPlan>,
-    completed: std::collections::VecDeque<koe_client_providers::ProviderEvent>,
-    captures: capture::Captures,
+    capture: capture::CaptureHub,
     local_asr: speech::local_asr::LocalAsr,
     speech: speech::SpeechState,
-    capture_studio: capture::studio::CaptureStudioState,
-    active_capture: capture::ActiveCaptureSession,
-    auto_transcribe: std::collections::BTreeSet<String>,
-    auto_summarize: std::collections::BTreeSet<String>,
-    summary_validation_retried: std::collections::BTreeSet<(String, u64)>,
-    next_job: u64,
     error: Option<RuntimeError>,
     notice: Option<String>,
-    audio_policy_error: Option<String>,
     quit: observability::lifecycle::QuitState,
     drain_error: Option<String>,
     undo_trash: Option<workspace::trash::UndoTrashBanner>,
@@ -261,6 +218,7 @@ impl KoeRuntime {
         let root = path.as_ref().to_path_buf();
         let store = ProductStore::open(&root).map_err(|e| e.to_string())?;
         let device = DeviceHub::open(&root)?;
+        let processing = ProcessingHub::open(credentials)?;
         let mut runtime = Self {
             device,
             store,
@@ -269,25 +227,12 @@ impl KoeRuntime {
             generation: 1,
             projection_cache: Default::default(),
             selection: Default::default(),
-            provider: ProviderPool::new()?,
+            processing,
             platform: workspace::platform::HostPlatformProfile::default(),
-            app_update: Default::default(),
-            settings: ProviderSettings::default(),
-            credentials,
-            pending: BTreeMap::new(),
-            dual_transcriptions: BTreeMap::new(),
-            completed: std::collections::VecDeque::new(),
-            captures: Default::default(),
+            capture: Default::default(),
             local_asr: Default::default(),
-            capture_studio: Default::default(),
-            active_capture: capture::ActiveCaptureSession::Idle,
-            auto_transcribe: Default::default(),
-            auto_summarize: Default::default(),
-            summary_validation_retried: Default::default(),
-            next_job: 1,
             error: None,
             notice: None,
-            audio_policy_error: None,
             quit: Default::default(),
             drain_error: None,
             undo_trash: None,
@@ -435,21 +380,6 @@ impl KoeRuntime {
         self.snapshot_json(now)
     }
 
-    fn captures_projection_fingerprint(&self) -> Vec<SpeechSessionFingerprint> {
-        self.captures
-            .sessions
-            .iter()
-            .map(|(id, s)| SpeechSessionFingerprint {
-                id: id.clone(),
-                source: s.capture_source().map(|source| source as u8),
-                terminal: s.is_terminal(),
-                deferred_batch: s.is_deferred_batch(),
-                draining: s.is_draining(),
-                drafts: s.drafts().map(str::to_owned).collect(),
-            })
-            .collect()
-    }
-
     /// Appends a microphone PCM16 chunk without JSON command serialization or full snapshot projection.
     pub fn ingest_microphone_pcm(&mut self, chunk: MicrophonePcmChunk<'_>) -> PcmIngestReceipt {
         let MicrophonePcmChunk {
@@ -475,11 +405,8 @@ impl KoeRuntime {
         let prev_generation = self.generation;
         let prev_error = self.error.clone();
         let prev_notice = self.notice.clone();
-        let prev_mic_meta = self
-            .active_capture
-            .microphone()
-            .map(|m| m.pcm_meta(lane));
-        let prev_drafts = self.captures_projection_fingerprint();
+        let prev_mic_meta = self.capture.mic_pcm_meta(lane);
+        let prev_drafts = self.capture.speech_projection_fingerprint();
         let entry = self.enter_runtime_step(now);
         let eff_now = if now > 0 { now } else { self.last_now_sec };
         let today = self.local_date(eff_now);
@@ -500,7 +427,9 @@ impl KoeRuntime {
             capture_timing,
         );
         let session_reconciled = match result {
-            Ok(()) => self.reconcile_capture_session(),
+            Ok(()) => self
+                .capture
+                .reconcile_session(&self.root, &self.store, &self.device),
             Err(ref error) => {
                 self.set_ingest_error(error.clone());
                 false
@@ -508,11 +437,12 @@ impl KoeRuntime {
         };
         self.generation = self.generation.saturating_add(1);
         self.flight_recorder.record(recorded_input, self.generation);
-        let Some((next_sequence, has_lane_error)) = self
-            .active_capture
-            .microphone()
-            .and_then(|m| m.lane_receipt_state(record_id, session_id, lane))
-        else {
+        let Some(mic_receipt) = self.capture.mic_pcm_receipt(
+            record_id,
+            session_id,
+            lane,
+            prev_mic_meta.as_ref(),
+        ) else {
             if result.is_ok() {
                 self.clear_ingest_error();
             }
@@ -528,24 +458,15 @@ impl KoeRuntime {
             };
         };
         let status = if result.is_ok()
-            && sequence.checked_add(1) == Some(next_sequence)
-            && !has_lane_error
+            && sequence.checked_add(1) == Some(mic_receipt.next_sequence)
+            && !mic_receipt.has_lane_error
         {
             self.clear_ingest_error();
             PcmIngestStatus::Accepted
         } else {
             PcmIngestStatus::Rejected
         };
-        let (duration_ms, level_milli, mic_unchanged) = self
-            .active_capture
-            .microphone()
-            .map_or((0, 0, false), |m| {
-                (
-                    m.duration_ms(),
-                    m.level_milli(),
-                    prev_mic_meta.as_ref().is_some_and(|prev| *prev == m.pcm_meta(lane)),
-                )
-            });
+        let cap = self.capture.view();
         let clean = status == PcmIngestStatus::Accepted
             && last_projected_now_sec > 0
             && eff_now > 0
@@ -554,21 +475,21 @@ impl KoeRuntime {
             && !entry.trash_reconciled
             && !trash_countdown_dirty
             && self.store.state().revision == entry.revision
-            && self.captures.caption_revision == entry.caption_revision
+            && cap.caption_revision == entry.caption_revision
             && self.lifecycle_state() == entry.lifecycle
             && !session_reconciled
-            && self.active_capture.state_fingerprint() == entry.capture_state
-            && mic_unchanged
+            && cap.state_fingerprint == entry.capture_state
+            && mic_receipt.unchanged
             && self.error == prev_error
             && self.notice == prev_notice
-            && self.captures_projection_fingerprint() == prev_drafts;
+            && self.capture.speech_projection_fingerprint() == prev_drafts;
         PcmIngestReceipt {
             generation: self.generation,
             prev_generation,
-            next_sequence,
-            duration_ms,
+            next_sequence: mic_receipt.next_sequence,
+            duration_ms: mic_receipt.duration_ms,
             now_epoch_sec: eff_now,
-            level_milli,
+            level_milli: mic_receipt.level_milli,
             status,
             needs_full_snapshot: !clean,
         }
@@ -603,9 +524,11 @@ impl KoeRuntime {
             None
         };
         let trash_countdown_dirty = self.trash_countdown_dirty(eff_now, last_projected_now_sec);
-        let session_reconciled = self.reconcile_capture_session();
+        let session_reconciled = self
+            .capture
+            .reconcile_session(&self.root, &self.store, &self.device);
         let post_hook_changed =
-            session_reconciled || self.active_capture.state_fingerprint() != entry.capture_state;
+            session_reconciled || self.capture.view().state_fingerprint != entry.capture_state;
         let clock_dirty = last_projected_now_sec == 0
             || eff_now == 0
             || today.is_none()
@@ -684,7 +607,7 @@ impl KoeRuntime {
                 koe_client_services::product_store::StoreError::CommitUncertain(_)
                     | koe_client_services::product_store::StoreError::Unavailable
             ) {
-                self.settings.mark_all_reopen_required();
+                self.processing.mark_reopen_required();
             }
             e.to_string()
         })
@@ -707,10 +630,11 @@ impl KoeRuntime {
                 "正在从录音豆拉取离线录音，请等待完成后再释放蓝牙控制"
             });
         }
+        let cap = self.capture.view();
         if self.is_bean_meeting_recording()
             || dev.ble_recording_active
-            || self.active_capture.bean_single_shot_mode().is_some()
-            || self.active_capture.all_day_is_bean()
+            || cap.bean_single_shot_mode.is_some()
+            || cap.all_day_is_bean
             || dev.ble_pending_realtime_subscribe
         {
             return Some(if is_macos {
@@ -727,9 +651,7 @@ impl KoeRuntime {
     }
 
     fn reset_bean_preference_if_needed(&mut self) {
-        if self.capture_studio.preference == capture::studio::CaptureSourcePreference::Bean {
-            self.capture_studio.preference = capture::studio::CaptureSourcePreference::Auto;
-        }
+        self.capture.reset_bean_preference_if_needed();
     }
 
     fn disconnect_device_session(&mut self, now: u64) -> Result<(), String> {
@@ -811,7 +733,9 @@ impl KoeRuntime {
         let lifecycle = self.lifecycle_state();
         let revision = self.store.state().revision;
         let error = self.error.clone();
-        let capture_state = self.active_capture.state_fingerprint();
+        let cap = self.capture.view();
+        let capture_state = cap.state_fingerprint;
+        let caption_revision = cap.caption_revision;
         let trash_reconciled = if !self.is_quitting() {
             self.reconcile_expired_trash(now)
         } else {
@@ -821,7 +745,7 @@ impl KoeRuntime {
             day_changed,
             trash_reconciled,
             revision,
-            caption_revision: self.captures.caption_revision,
+            caption_revision,
             error,
             lifecycle,
             capture_state,
@@ -833,14 +757,17 @@ impl KoeRuntime {
         entry: RuntimeStepEntry,
         extra_changed: bool,
     ) -> bool {
-        let session_reconciled = self.reconcile_capture_session();
+        let session_reconciled = self
+            .capture
+            .reconcile_session(&self.root, &self.store, &self.device);
+        let cap = self.capture.view();
         let changed = extra_changed
             || entry.day_changed
             || entry.trash_reconciled
             || session_reconciled
-            || entry.capture_state != self.active_capture.state_fingerprint()
+            || entry.capture_state != cap.state_fingerprint
             || entry.revision != self.store.state().revision
-            || entry.caption_revision != self.captures.caption_revision
+            || entry.caption_revision != cap.caption_revision
             || entry.error != self.error
             || entry.lifecycle != self.lifecycle_state();
         if changed {
@@ -860,7 +787,7 @@ impl KoeRuntime {
         let entry = self.enter_runtime_step(now);
         let transfer_before = self.device.begin_ble_step();
         let notice_before = self.notice.clone();
-        let changed = if self.active_capture.all_day_is_bean() {
+        let changed = if self.capture.view().all_day_is_bean {
             self.flight_recorder.begin_bean_checkpoints();
             self.ingest_all_day_bean_ble(bytes, now)
         } else {
@@ -905,7 +832,7 @@ impl KoeRuntime {
         let entry = self.enter_runtime_step(now);
         self.drain_error = None;
         let undo_expired = self.tick_undo_trash(elapsed_ms);
-        let (mut changed, drained) = if self.active_capture.all_day_is_bean() {
+        let (mut changed, drained) = if self.capture.view().all_day_is_bean {
             self.drain_all_day_bean_ble(now)
         } else {
             (false, true)
@@ -1009,21 +936,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn pending_mcp_jobs(&self) -> Vec<Value> {
-        let mut pending_jobs: Vec<Value> = self
-            .pending
-            .iter()
-            .map(|(op_id, work)| match work {
-                PendingWork::Transcription(key) => {
-                    serde_json::json!({"operationId": op_id, "kind": "transcription", "recordId": key.record_id})
-                }
-                PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. } => {
-                    serde_json::json!({"operationId": op_id, "kind": "summary", "recordId": key.record_id})
-                }
-                PendingWork::Ask(op) => {
-                    serde_json::json!({"operationId": op_id, "kind": "ask", "askOperation": op})
-                }
-            })
-            .collect();
+        let mut pending_jobs = self.processing.pending_mcp_jobs();
         pending_jobs.extend(self.active_local_speech_jobs().into_iter().map(|job| {
             serde_json::json!({
                 "operationId": job.operation_id,
@@ -1044,18 +957,12 @@ impl KoeRuntime {
         match action {
             "transcribe" => {
                 if matches!(record.analysis, AnalysisState::Pending { .. })
-                    || self
-                        .captures
-                        .sessions
-                        .get(record_id)
-                        .is_some_and(|s| !s.is_terminal())
-                    || self.pending.values().any(|work| {
-                        matches!(work, PendingWork::Transcription(key) if key.record_id == record_id)
-                    })
+                    || self.capture.is_session_active(record_id)
+                    || self.processing.has_pending_transcription(record_id)
                 {
                     return Some("already_processing");
                 }
-                if self.auto_transcribe.contains(record_id) {
+                if self.processing.is_auto_transcribe_queued(record_id) {
                     return Some("already_queued");
                 }
                 let can_resume_local_partial = self.record_speech_engine(record_id)
@@ -1068,17 +975,11 @@ impl KoeRuntime {
             }
             "summarize" => {
                 if matches!(record.analysis, AnalysisState::Pending { .. })
-                    || self.pending.values().any(|work| {
-                        matches!(
-                            work,
-                            PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. }
-                                if key.record_id == record_id
-                        )
-                    })
+                    || self.processing.has_pending_summary(record_id)
                 {
                     return Some("already_processing");
                 }
-                if self.auto_summarize.contains(record_id) {
+                if self.processing.is_auto_summarize_queued(record_id) {
                     return Some("already_queued");
                 }
                 if record.aggregate.minutes.is_some() && !record.is_minutes_stale() {

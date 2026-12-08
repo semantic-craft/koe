@@ -234,7 +234,7 @@ impl BeanCheckpoint {
         let duration_ms = SliceMark::position_ms(self.prefix_slices);
         self.file_id != 0
             && self.prefix_slices <= self.wire_end
-            && (VadSegmenterConfig::default().soft_min_ms..crate::capture::all_day::SEGMENT_MS)
+            && (VadSegmenterConfig::default().soft_min_ms..crate::capture::ALL_DAY_SEGMENT_MS)
                 .contains(&duration_ms)
     }
 }

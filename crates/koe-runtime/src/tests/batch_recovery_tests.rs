@@ -142,7 +142,7 @@ fn downloaded_batch_serializes_file_sessions_without_overflowing_offline_worker(
     let ids: Vec<String> = (0..count).map(|i| format!("bean-{i:02}")).collect();
     for (idx, id) in ids.iter().enumerate() {
         seed_bean_record(&mut runtime, &dir.0, id, (idx + 1) as u32, true);
-        runtime.auto_transcribe.insert(id.clone());
+        runtime.processing.test_auto_transcribe_insert(id.clone());
     }
 
     for _ in 0..count {
@@ -216,7 +216,7 @@ fn downloaded_batch_serializes_file_sessions_without_overflowing_offline_worker(
     assert_eq!(peak_active, 1);
     assert_eq!(completed_order, ids);
     assert!(runtime.active_local_speech_jobs().is_empty());
-    assert!(runtime.auto_transcribe.is_empty());
+    assert!(runtime.processing.test_auto_transcribe_snapshot().is_empty());
     for id in &ids {
         let record = runtime.record(id).unwrap();
         assert_eq!(record.aggregate.spine.len(), 1);
@@ -292,7 +292,7 @@ fn apple_batch_serializes_file_sessions_and_auto_summarizes_serially() {
     let ids: Vec<String> = (0..count).map(|i| format!("apple-{i:02}")).collect();
     for (idx, id) in ids.iter().enumerate() {
         seed_bean_record(&mut runtime, &dir.0, id, (idx + 1) as u32, true);
-        runtime.auto_transcribe.insert(id.clone());
+        runtime.processing.test_auto_transcribe_insert(id.clone());
     }
 
     for _ in 0..6 {
@@ -350,10 +350,10 @@ fn apple_batch_serializes_file_sessions_and_auto_summarizes_serially() {
         }
         if idx == 2 {
             assert!(
-                runtime.auto_summarize.contains("apple-01")
-                    && runtime.auto_summarize.contains("apple-02"),
+                runtime.processing.is_auto_summarize_queued("apple-01")
+                    && runtime.processing.is_auto_summarize_queued("apple-02"),
                 "queued summaries must wait in auto_summarize while slot 0 is busy: {:?}",
-                runtime.auto_summarize
+                runtime.processing.test_auto_summarize_snapshot()
             );
             release_first_tx.send(()).unwrap();
             released_first_summary = true;
@@ -391,7 +391,7 @@ fn apple_batch_serializes_file_sessions_and_auto_summarizes_serially() {
         assert!(
             Instant::now() < deadline,
             "not all batch summaries completed: auto_summarize={:?} error={:?}",
-            runtime.auto_summarize,
+            runtime.processing.test_auto_summarize_snapshot(),
             runtime.error_str()
         );
         thread::sleep(Duration::from_millis(5));
@@ -401,8 +401,8 @@ fn apple_batch_serializes_file_sessions_and_auto_summarizes_serially() {
     assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
     assert_eq!(served.load(Ordering::SeqCst), count);
     assert!(runtime.active_local_speech_jobs().is_empty());
-    assert!(runtime.auto_transcribe.is_empty());
-    assert!(runtime.auto_summarize.is_empty());
+    assert!(runtime.processing.test_auto_transcribe_snapshot().is_empty());
+    assert!(runtime.processing.test_auto_summarize_snapshot().is_empty());
 }
 
 #[test]
@@ -498,7 +498,7 @@ fn reopen_recovers_unstarted_idle_and_interrupted_local_bean_records_idempotentl
     drop(replay_rt);
 
     let mut quitting_rt = KoeRuntime::open(&dir.0).unwrap();
-    assert_eq!(quitting_rt.auto_transcribe, expected);
+    assert_eq!(quitting_rt.processing.test_auto_transcribe_snapshot(), expected);
     assert!(
         dispatch(
             &mut quitting_rt,
@@ -515,7 +515,7 @@ fn reopen_recovers_unstarted_idle_and_interrupted_local_bean_records_idempotentl
     drop(quitting_rt);
 
     let mut reopened = KoeRuntime::open(&dir.0).unwrap();
-    assert_eq!(reopened.auto_transcribe, expected);
+    assert_eq!(reopened.processing.test_auto_transcribe_snapshot(), expected);
     assert!(
         dispatch(
             &mut reopened,
@@ -559,15 +559,15 @@ fn reopen_recovers_unstarted_idle_and_interrupted_local_bean_records_idempotentl
                 .is_null()
         );
     }
-    assert!(reopened.auto_transcribe.is_empty());
+    assert!(reopened.processing.test_auto_transcribe_snapshot().is_empty());
     assert!(reopened.active_local_speech_jobs().is_empty());
     drop(reopened);
 
     let mut second_reopen = KoeRuntime::open(&dir.0).unwrap();
     assert!(
-        second_reopen.auto_transcribe.is_empty(),
+        second_reopen.processing.test_auto_transcribe_snapshot().is_empty(),
         "completed batch must not re-enqueue on subsequent reopen: {:?}",
-        second_reopen.auto_transcribe
+        second_reopen.processing.test_auto_transcribe_snapshot()
     );
     assert!(
         dispatch(
@@ -606,7 +606,7 @@ fn reopen_recovers_unstarted_idle_and_interrupted_local_bean_records_idempotentl
     fs::write(dl_dir.0.join("speech-models"), b"offline-test-guard").unwrap();
     let dl_reopened = KoeRuntime::open(&dl_dir.0).unwrap();
     assert_eq!(
-        dl_reopened.auto_transcribe,
+        dl_reopened.processing.test_auto_transcribe_snapshot(),
         ["dl-idle", "dl-interrupted"]
             .into_iter()
             .map(String::from)
@@ -669,8 +669,8 @@ fn reopen_never_auto_retries_cloud_asr_or_interrupted_summary() {
     }
 
     let mut reopened_cloud = KoeRuntime::open(&cloud_dir.0).unwrap();
-    assert!(reopened_cloud.auto_transcribe.is_empty());
-    assert!(reopened_cloud.auto_summarize.is_empty());
+    assert!(reopened_cloud.processing.test_auto_transcribe_snapshot().is_empty());
+    assert!(reopened_cloud.processing.test_auto_summarize_snapshot().is_empty());
     for _ in 0..5 {
         reopened_cloud.poll_timers(10, NOW + 1);
     }
@@ -758,11 +758,11 @@ fn reopen_never_auto_retries_cloud_asr_or_interrupted_summary() {
 
     let mut reopened_local = KoeRuntime::open(&local_dir.0).unwrap();
     assert!(
-        reopened_local.auto_transcribe.is_empty(),
+        reopened_local.processing.test_auto_transcribe_snapshot().is_empty(),
         "interrupted Summary or Cloud ASR must never enter auto_transcribe: {:?}",
-        reopened_local.auto_transcribe
+        reopened_local.processing.test_auto_transcribe_snapshot()
     );
-    assert!(reopened_local.auto_summarize.is_empty());
+    assert!(reopened_local.processing.test_auto_summarize_snapshot().is_empty());
     assert!(
         dispatch(
             &mut reopened_local,
@@ -774,7 +774,7 @@ fn reopen_never_auto_retries_cloud_asr_or_interrupted_summary() {
         reopened_local.poll_timers(10, NOW + 2);
     }
     assert!(reopened_local.drain_local_asr_effects().is_empty());
-    assert!(reopened_local.auto_summarize.is_empty());
+    assert!(reopened_local.processing.test_auto_summarize_snapshot().is_empty());
     assert!(matches!(
         reopened_local
             .record("summary-interrupted")
@@ -817,7 +817,7 @@ fn active_local_speech_jobs_reports_single_inflight_job_and_clears_on_completion
     let ids = ["job-0", "job-1", "job-2"];
     for (idx, id) in ids.iter().enumerate() {
         seed_bean_record(&mut runtime, &dir.0, id, (idx + 1) as u32, true);
-        runtime.auto_transcribe.insert((*id).into());
+        runtime.processing.test_auto_transcribe_insert((*id).into());
     }
 
     assert!(runtime.active_local_speech_jobs().is_empty());
@@ -893,7 +893,7 @@ fn downloaded_batch_waits_for_leaked_worker_slots_after_failure_and_cancellation
     for (id, file_id, windows) in specs {
         seed_bean_record(&mut runtime, &dir.0, id, file_id, false);
         save_test_wav(&dir.0, id, WINDOW_SAMPLES * windows);
-        runtime.auto_transcribe.insert(id.into());
+        runtime.processing.test_auto_transcribe_insert(id.into());
     }
 
     runtime.drive_analysis_queue();
@@ -1023,7 +1023,7 @@ fn downloaded_batch_waits_for_leaked_worker_slots_after_failure_and_cancellation
     }
 
     assert!(runtime.active_local_speech_jobs().is_empty());
-    assert!(runtime.auto_transcribe.is_empty());
+    assert!(runtime.processing.test_auto_transcribe_snapshot().is_empty());
     assert!(runtime.error_str().is_none());
 }
 
@@ -1318,9 +1318,9 @@ fn interrupted_cloud_retry_over_failed_local_record_never_auto_recovers() {
 
     let mut local_reopen = KoeRuntime::open(&dir.0).unwrap();
     assert!(
-        local_reopen.auto_transcribe.is_empty(),
+        local_reopen.processing.test_auto_transcribe_snapshot().is_empty(),
         "interrupted cloud retry must not auto-recover after switching back to local: {:?}",
-        local_reopen.auto_transcribe
+        local_reopen.processing.test_auto_transcribe_snapshot()
     );
     let rec = local_reopen.record("rec-cloud-retry").unwrap();
     assert_eq!(
@@ -1340,7 +1340,7 @@ fn interrupted_cloud_retry_over_failed_local_record_never_auto_recovers() {
     }
     assert!(local_reopen.active_local_speech_jobs().is_empty());
     assert!(local_reopen.drain_local_asr_effects().is_empty());
-    assert!(local_reopen.auto_summarize.is_empty());
+    assert!(local_reopen.processing.test_auto_summarize_snapshot().is_empty());
     assert!(matches!(
         local_reopen
             .record("rec-cloud-retry")
@@ -1440,7 +1440,7 @@ fn reopen_recovers_bound_local_interrupted_job_even_after_switching_default_engi
 
     let mut reopened = KoeRuntime::open(&dir.0).unwrap();
     assert_eq!(
-        reopened.auto_transcribe,
+        reopened.processing.test_auto_transcribe_snapshot(),
         ["bound-apple-running"]
             .into_iter()
             .map(String::from)
@@ -1498,7 +1498,7 @@ fn reopen_recovers_bound_local_interrupted_job_even_after_switching_default_engi
         "Recovered on AppleSpeech after cloud switch"
     );
     assert!(matches!(recovered.analysis, AnalysisState::Idle));
-    assert!(reopened.auto_transcribe.is_empty());
+    assert!(reopened.processing.test_auto_transcribe_snapshot().is_empty());
     assert!(matches!(
         reopened.record("unbound-bean-idle").unwrap().analysis,
         AnalysisState::Idle
@@ -1579,7 +1579,7 @@ fn reopen_recovers_partial_local_transcription_across_two_consecutive_interrupti
     {
         let mut reopen1 = KoeRuntime::open(&dir.0).unwrap();
         assert_eq!(
-            reopen1.auto_transcribe,
+            reopen1.processing.test_auto_transcribe_snapshot(),
             ["partial-double-crash"]
                 .into_iter()
                 .map(String::from)
@@ -1627,7 +1627,7 @@ fn reopen_recovers_partial_local_transcription_across_two_consecutive_interrupti
         }
     ));
     assert_eq!(
-        reopen2.auto_transcribe,
+        reopen2.processing.test_auto_transcribe_snapshot(),
         ["partial-double-crash"]
             .into_iter()
             .map(String::from)
@@ -1686,7 +1686,7 @@ fn reopen_recovers_partial_local_transcription_across_two_consecutive_interrupti
         finished.aggregate.spine.iter().nth(1).unwrap().text,
         "Second half after crash 2"
     );
-    assert!(reopen2.auto_transcribe.is_empty());
+    assert!(reopen2.processing.test_auto_transcribe_snapshot().is_empty());
 }
 
 #[test]
@@ -1784,10 +1784,10 @@ fn reopen_handles_legacy_interrupted_json_without_stage_safely() {
         .map(String::from)
         .collect();
         assert_eq!(
-            reopened.auto_transcribe, expected_local,
+            reopened.processing.test_auto_transcribe_snapshot(), expected_local,
             "legacy interrupted JSON without stage must recover empty/partial local transcriptions and refuse legacy interrupted summary"
         );
-        assert!(reopened.auto_summarize.is_empty());
+        assert!(reopened.processing.test_auto_summarize_snapshot().is_empty());
         assert!(matches!(
             reopened.record("legacy-bound-empty").unwrap().analysis,
             AnalysisState::Interrupted { stage: None, .. }
@@ -1812,10 +1812,10 @@ fn reopen_handles_legacy_interrupted_json_without_stage_safely() {
             .map(String::from)
             .collect();
     assert_eq!(
-        reopened_cloud.auto_transcribe, expected_cloud,
+        reopened_cloud.processing.test_auto_transcribe_snapshot(), expected_cloud,
         "legacy JSON under Cloud default must recover explicitly bound local records and never recover unbound or summary records"
     );
-    assert!(reopened_cloud.auto_summarize.is_empty());
+    assert!(reopened_cloud.processing.test_auto_summarize_snapshot().is_empty());
     assert_eq!(
         summary_listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

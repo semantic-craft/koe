@@ -1,9 +1,5 @@
 use crate::{
-    capture::{
-        live_minutes::{SourceView, TranscriptLine},
-        microphone::Phase,
-        studio::CaptureSelection,
-    },
+    capture::{CaptureSelection, SourceView, TranscriptLine},
     command::CaptureMode,
     projection::{
         all_day::AllDayWorkspaceDto, live_minutes::LiveMinutesWorkspaceDto,
@@ -158,11 +154,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn promote_record_to_meeting(&mut self, record_id: &str) -> Result<(), String> {
-        if self
-            .active_capture
-            .microphone()
-            .is_some_and(|m| m.owns_id(record_id))
-        {
+        if self.capture.is_active_mic_record(record_id) {
             return Err("正在录制中的记录暂不可切换模式".into());
         }
         self.commit(|w| w.promote_record_to_meeting(record_id))?;
@@ -358,8 +350,10 @@ impl KoeRuntime {
     }
 
     pub(super) fn active_capture_mode_tag(&self) -> Option<CaptureMode> {
-        self.active_capture
-            .active_capture_mode_tag(self.is_bean_meeting_recording())
+        self.capture
+            .view()
+            .active_mode_non_bean
+            .or_else(|| self.is_bean_meeting_recording().then_some(CaptureMode::QuickNote))
     }
 
     pub(super) fn live_sourced_items(&self) -> Vec<&SourcedItem> {
@@ -446,15 +440,12 @@ impl KoeRuntime {
             past_meeting_count,
         } = counts;
         let can_control = !self.is_quitting() && !self.store.requires_reopen();
-        let can_start = self.can_start_capture_mode(capture_selection);
+        let cap = self.capture.view();
+        let can_start = capture_selection.can_start && cap.is_idle;
         let notes_active = active_mode == Some(CaptureMode::QuickNote);
         let all_day_active =
-            self.active_capture.all_day_run().is_some() || active_mode == Some(CaptureMode::AllDay);
-        let all_day_paused = self.active_capture.all_day_run().is_some()
-            && self
-                .active_capture
-                .microphone()
-                .is_some_and(|m| m.phase == Phase::Paused);
+            cap.all_day_active || active_mode == Some(CaptureMode::AllDay);
+        let all_day_paused = cap.all_day_active && cap.mic_is_paused;
         let meeting_active = active_mode == Some(CaptureMode::Meeting);
 
         let dev = self.device.view();
@@ -491,7 +482,7 @@ impl KoeRuntime {
         };
 
         let dji_volumes_mounted = dev.dji_case_has_volumes;
-        let dji_ready = self.dji_ready();
+        let dji_ready = dev.dji_audio_ready && cap.dji_audio_input_id.is_some();
         let dji_importing = dev.dji_case_importing;
         let (dji_state, dji_badge, dji_badge_tone, dji_summary, dji_import_volume_id) =
             if dji_volumes_mounted {
@@ -912,7 +903,7 @@ impl KoeRuntime {
 
         QuickNoteDto {
             is_active,
-            can_start: self.can_start_capture_mode(capture_selection),
+            can_start: capture_selection.can_start && self.capture.view().is_idle,
             source_label,
             inbox_count,
             total_count: quick_records.len(),

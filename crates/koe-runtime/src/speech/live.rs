@@ -8,64 +8,54 @@ const MAX_PENDING_CLOUD_RESULTS: usize = 64;
 
 impl KoeRuntime {
     pub(crate) fn live_caption_json(&self) -> Value {
-        let Some((id, s)) = self
-            .captures
-            .sessions
-            .iter()
-            .find(|(_, s)| !s.is_terminal())
-        else {
-            return Value::Null;
-        };
-        let text = s
-            .drafts()
-            .next()
-            .or_else(|| {
-                self.store
-                    .record(id)?
-                    .aggregate
-                    .spine
-                    .last()
-                    .map(|s| s.text.as_str())
-            })
-            .unwrap_or("");
-        let status = if s.is_deferred_batch() {
-            "录音结束后自动转写（非实时模型）"
-        } else if s.phase == SpeechPhase::Draining {
-            "正在保存最后的字幕"
-        } else {
-            "正在转写"
-        };
-        json!({"recordId":id,"text":text.chars().rev().take(120).collect::<Vec<_>>().into_iter().rev().collect::<String>(),"status":status})
+        let store = &self.store;
+        self.capture.with_speech_sessions(|sessions| {
+            let Some((id, s)) = sessions.iter().find(|(_, s)| !s.is_terminal()) else {
+                return Value::Null;
+            };
+            let text = s
+                .drafts()
+                .next()
+                .or_else(|| {
+                    store
+                        .record(id)?
+                        .aggregate
+                        .spine
+                        .last()
+                        .map(|s| s.text.as_str())
+                })
+                .unwrap_or("");
+            let status = if s.is_deferred_batch() {
+                "录音结束后自动转写（非实时模型）"
+            } else if s.phase == SpeechPhase::Draining {
+                "正在保存最后的字幕"
+            } else {
+                "正在转写"
+            };
+            json!({"recordId":id,"text":text.chars().rev().take(120).collect::<Vec<_>>().into_iter().rev().collect::<String>(),"status":status})
+        })
     }
     pub(crate) fn capture_saved(&mut self, id: &str) -> bool {
-        self.captures.clear_unsaved_bean_cleanup(id);
-        if let Some(s) = self.captures.sessions.get_mut(id) {
-            s.saved = true;
-            true
-        } else {
-            false
-        }
+        self.capture.capture_saved(id)
     }
     pub(crate) fn local_capture_record_ids(&self) -> BTreeSet<String> {
-        self.captures
-            .sessions
-            .iter()
-            .filter(|(_, s)| !s.is_cloud())
-            .map(|(id, _)| id.clone())
-            .collect()
+        self.capture.with_speech_sessions(|sessions| {
+            sessions
+                .iter()
+                .filter(|(_, s)| !s.is_cloud())
+                .map(|(id, _)| id.clone())
+                .collect()
+        })
     }
     pub(crate) fn cancel_cloud_captures(&mut self) {
-        for session in self
-            .captures
-            .sessions
-            .values_mut()
-            .filter(|s| s.is_cloud())
-        {
-            session.drop_cloud_stream();
-            session.clear_live_draft();
-            session.results.clear();
-            session.phase = SpeechPhase::Cancelled;
-        }
+        self.capture.with_speech_sessions_mut(|sessions| {
+            for session in sessions.values_mut().filter(|s| s.is_cloud()) {
+                session.drop_cloud_stream();
+                session.clear_live_draft();
+                session.results.clear();
+                session.phase = SpeechPhase::Cancelled;
+            }
+        });
     }
     pub(crate) fn accept_speech_final(
         &mut self,
@@ -89,7 +79,7 @@ impl KoeRuntime {
         })
     }
     pub(crate) fn poll_captures(&mut self) -> bool {
-        let mut sessions = std::mem::take(&mut self.captures.sessions);
+        let mut sessions = self.capture.take_speech_sessions();
         let active_downloaded_sessions = sessions
             .values()
             .filter(|s| !s.is_terminal() && s.is_downloaded())
@@ -139,7 +129,7 @@ impl KoeRuntime {
                     LiveEvent::Finished => {
                         if !s.track_energy.is_empty() && !s.collected_finals.is_empty() {
                             let mut ordered = std::mem::take(&mut s.collected_finals);
-                            crate::processing::dji_bleed::merge_segments(&s.track_energy, &mut ordered);
+                            crate::processing::merge_segments(&s.track_energy, &mut ordered);
                             let provider = s.provider_label();
                             let mut commit_res = Ok(());
                             for (index, segment) in ordered.iter().enumerate() {
@@ -196,7 +186,7 @@ impl KoeRuntime {
                             LiveEvent::Interim { .. } => {}
                             LiveEvent::Final { .. } => {
                                 s.clear_live_draft();
-                                s.minutes_schedule.observe_final();
+                                self.capture.observe_live_minutes_final(id);
                             }
                             LiveEvent::Finished => {
                                 s.clear_live_draft();
@@ -244,22 +234,19 @@ impl KoeRuntime {
                 }
             }
             if s.saved && s.phase == SpeechPhase::DeferredReady {
-                if recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.exists())
-                    || recording_assets::opus_path(&self.root, id).is_ok_and(|p| p.is_file())
+                if (recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.exists())
+                    || recording_assets::opus_path(&self.root, id).is_ok_and(|p| p.is_file()))
+                    && !self.processing.is_auto_transcribe_queued(id)
                 {
-                    changed |= self.auto_transcribe.insert(id.clone());
+                    self.processing.enqueue_auto_transcribe([id.clone()]);
+                    changed = true;
                 }
-            } else if s.saved && s.phase == (SpeechPhase::Completed { succeeded: true })
-            {
-                self.auto_summarize.insert(id.clone());
+            } else if s.saved && s.phase == (SpeechPhase::Completed { succeeded: true }) {
+                self.processing.queue_auto_summarize(id.clone());
             }
         }
         sessions.retain(|_, s| !(s.saved && s.phase.is_terminal() && s.results.is_empty()));
-        self.captures.sessions = sessions;
-        // BLE audio can consume these events from feed_speech inside a runtime step.
-        if changed {
-            self.captures.caption_revision = self.captures.caption_revision.wrapping_add(1);
-        }
+        self.capture.restore_speech_sessions(sessions, changed);
         changed
     }
 }

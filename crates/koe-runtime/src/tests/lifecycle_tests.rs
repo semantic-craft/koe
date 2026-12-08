@@ -77,9 +77,9 @@ fn queue_transcript(runtime: &mut KoeRuntime, id: &str, operation: u64, text: &s
         .transact(|w| w.begin_analysis(id, AnalysisStage::Transcribing))
         .unwrap();
     runtime
-        .pending
-        .insert(operation, PendingWork::Transcription(key));
-    runtime.completed.push_back(ProviderEvent {
+        .processing
+        .test_queue_pending_transcription(operation, key);
+    runtime.processing.test_push_completed(ProviderEvent {
         operation_id: operation,
         record_id: id.into(),
         result: Ok(ProviderOutput::Transcript {
@@ -390,7 +390,7 @@ fn quiet_drain_before_catalog_reply_waits_for_salvage_and_preserves_record_ident
     runtime.poll_timers(2_000, NOW + 2);
     assert!(!runtime.device.test_session().status().has_active_file);
     assert!(
-        runtime.captures.sessions.is_empty(),
+        runtime.capture.test_sessions().is_empty(),
         "fixture must rely on catalog custody, not an ASR session"
     );
     assert_eq!(
@@ -501,13 +501,16 @@ fn cancel_then_new_request_rejects_late_old_success_and_failure() {
             .unwrap();
         queue_transcript(&mut runtime, "r", 20, "Must be ignored");
         if late_failure {
-            runtime.completed.front_mut().unwrap().result = Err("Old request failed".into());
+            runtime
+                .processing
+                .test_fail_front_completed("Old request failed");
         }
         dispatch(&mut runtime, json!({"type":"request_quit"}));
         dispatch(&mut runtime, json!({"type":"cancel_quit"}));
-        let PendingWork::Transcription(old_key) = runtime.pending[&20].clone() else {
-            panic!()
-        };
+        let old_key = runtime
+            .processing
+            .test_pending_transcription_key(20)
+            .unwrap();
         runtime
             .commit(|w| w.fail_analysis(&old_key, "Cancelled for retry"))
             .unwrap();
@@ -537,7 +540,9 @@ fn cancel_then_new_request_rejects_late_old_success_and_failure() {
 fn idle_quit_does_not_start_unconfigured_automatic_work() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.auto_summarize.insert("absent".into());
+    runtime
+        .processing
+        .test_auto_summarize_insert("absent".into());
     assert!(!keep_awake(&runtime));
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     assert_eq!(quit_phase(&runtime), "ready");

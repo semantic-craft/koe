@@ -1,6 +1,4 @@
 //! Real partial-write regression in a disposable child: never change the test runner's limits.
-#![cfg(unix)]
-#![allow(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use koe_runtime::KoeRuntime;
 use serde_json::{json, Value};
@@ -19,7 +17,7 @@ fn append_retry_preserves_forced_stop_reason() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "append_retry_preserves_forced_stop_reason",
+                "dual_capture_fault::append_retry_preserves_forced_stop_reason",
                 "--nocapture",
             ])
             .env("KOE_APPEND_FAILURE_CHILD", "1")

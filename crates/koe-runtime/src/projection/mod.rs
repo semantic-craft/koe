@@ -9,9 +9,7 @@ use std::{
 };
 
 use crate::capture::{
-    live_minutes::{SourceView, SummarySection, TranscriptLine},
-    microphone::MicrophoneStatus,
-    studio::CaptureSelection,
+    CaptureSelection, MicrophoneStatus, SourceView, SummarySection, TranscriptLine,
 };
 use crate::*;
 use koe_engine::{
@@ -451,12 +449,7 @@ impl KoeRuntime {
                 .first()
                 .map(|s| s.text.as_str())
         }
-        .or_else(|| {
-            self.captures
-                .sessions
-                .get(&record.aggregate.recording_id)
-                .and_then(|s| s.drafts().next())
-        })
+        .or_else(|| self.capture.session_draft(&record.aggregate.recording_id))
         .map(|text| text.chars().take(100).collect::<String>())
         .unwrap_or_default();
         LiveRecordRowDto {
@@ -615,18 +608,19 @@ impl KoeRuntime {
 
     fn provider_dto(&self) -> ProviderSnapshotDto<'_> {
         let config = self.store.state().provider;
+        let proc_view = self.processing.view(&self.store);
         ProviderSnapshotDto {
             meeting_audio_policy: config.meeting_audio_policy.as_str(),
-            meeting_audio_policy_error: self.audio_policy_error.as_deref(),
+            meeting_audio_policy_error: proc_view.audio_policy_error,
             meeting_audio_status: if config.meeting_audio_policy == MeetingAudioPolicy::LocalOnly {
                 Some("音频只保存在本机；云端语音上传已关闭。".to_string())
             } else {
                 self.ensure_meeting_audio_upload().err()
             },
-            configured: self.text_provider_configured(),
-            qwen_configured: self.settings.qwen.is_ready(),
-            deepseek_configured: self.settings.deepseek.is_ready(),
-            asr_configured: self.cloud_asr_configured(),
+            configured: proc_view.text_provider_configured,
+            qwen_configured: proc_view.qwen_ready,
+            deepseek_configured: proc_view.deepseek_ready,
+            asr_configured: proc_view.cloud_asr_configured,
             asr_is_realtime: config.is_realtime_cloud_asr(),
             asr_provider: config.asr_provider.as_str(),
             asr_model: &config.asr_model,
@@ -645,9 +639,9 @@ impl KoeRuntime {
                 config.llm_provider,
             ),
             catalog: ProviderCatalogDto::from_domain(provider_catalog()),
-            credential_state: self.credential_state(),
-            deepseek_credential_state: self.deepseek_credential_state(),
-            isolated: self.credentials.isolated(),
+            credential_state: proc_view.credential_state,
+            deepseek_credential_state: proc_view.deepseek_credential_state,
+            isolated: proc_view.credentials_isolated,
         }
     }
 
@@ -672,26 +666,29 @@ impl KoeRuntime {
                 .then(|| self.local_date(r.aggregate.created_at_epoch_sec)).flatten();
             (trash_remaining_days(r, now), r.is_live() && self.record_can_trash(r), date)
         }).collect();
-        let drafts: Vec<_> = self.captures.sessions.iter().map(|(id, s)| (
-            id, s.capture_source().map(|source| source as u8), s.is_terminal(),
-            s.drafts().collect::<Vec<_>>(),
-        )).collect();
-        let active_mic = self.active_capture.microphone().zip(mic).map(|(m, status)| (
-            m.current_record_id(), m.can_pause(), status.phase, status.duration_ms, &status.input_label
-        ));
-        let active_captures: Vec<_> = self.captures.active.iter().collect();
+        let cap = self.capture.view();
+        let crate::capture::ProjectionCaptureKey {
+            active_mic,
+            drafts,
+            active_captures,
+        } = self.capture.projection_key_fragments(mic);
+        let dji_ready = dev.dji_audio_ready && cap.dji_audio_input_id.is_some();
+        let bean_pending = cap.bean_single_shot_mode.is_some()
+            && self
+                .capture
+                .bean_capture_pending(&self.root, &self.store, &self.device);
         let state = serde_json::json!([
             [store_state.revision, now == 0, self.env.tz_offset_secs(), self.local_date(now).map(|d| d.to_string())],
             live, self.selection.selected_quick_note_record,
             self.selection.selected_all_day_date, self.selection.selected_live_minutes_record,
             [self.is_quitting(), self.store.requires_reopen(), self.text_provider_configured()],
             [self.platform.kind.as_str(), self.platform.host_display_name],
-            self.active_capture.tag(), self.active_capture_mode_tag(), active_mic, drafts, active_captures,
-            self.active_capture.bean_single_shot_mode().is_some() && self.bean_capture_pending(),
+            cap.active_tag, self.active_capture_mode_tag(), active_mic, drafts, active_captures,
+            bean_pending,
             dev.ble_device_name, dev.ble_connection_phase as u8, dev.ble_transfer_phase as u8,
             [dev.ble_quiet_draining, dev.ble_awaiting_stop, dev.ble_recording_active],
             [dev.ble_connected, dev.ble_busy, self.can_release_to_phone()],
-            [dev.dji_connected, dev.dji_audio_ready, dev.dji_has_charging_tx, self.dji_ready()],
+            [dev.dji_connected, dev.dji_audio_ready, dev.dji_has_charging_tx, dji_ready],
             dev.dji_online_tx_summary,
             [dev.dji_case_has_volumes, dev.dji_case_importing],
             dev.dji_case_picker_summary,
@@ -804,7 +801,10 @@ impl KoeRuntime {
     pub(crate) fn project_dto(&self, now: u64) -> SnapshotDto<'_> {
         let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
         let now = if now > 0 { now } else { self.last_now_sec };
-        let microphone = self.microphone_status();
+        let dev = self.device.view();
+        let microphone = self
+            .capture
+            .microphone_status(&dev.dji_display_name, &self.platform);
         let capture_selection = self.capture_selection();
         let fragments = self.projection_fragments(
             now, (live_record_id, live_duration_ms), microphone.as_ref(), &capture_selection,
@@ -832,13 +832,23 @@ impl KoeRuntime {
         let (device, dji) =
             self.device
                 .snapshot_dtos(&self.root, &self.store, live_record_id, live_duration_ms);
+        let can_control = !self.is_quitting() && !self.store.requires_reopen();
         SnapshotDto {
             platform: self.platform.to_json(),
             speech: self.speech_json(),
             lifecycle: self.lifecycle_json(),
-            active_capture: self.active_capture_json(microphone.as_ref(), live_duration_ms),
-            microphone: self.microphone_json(microphone.as_ref()),
-            capture: self.capture_studio_json(&capture_selection),
+            active_capture: self.capture.active_capture_json(
+                microphone.as_ref(),
+                live_duration_ms,
+                &dev,
+                &self.platform,
+                can_control,
+                self.drain_error.as_deref(),
+            ),
+            microphone: self.capture.microphone_json(microphone.as_ref()),
+            capture: self
+                .capture
+                .studio_json(&capture_selection, &self.platform, &self.root),
             version: KOE_HOST_SNAPSHOT_VERSION,
             generation: self.generation,
             section: self.selection.location.page,
@@ -1002,7 +1012,9 @@ impl KoeRuntime {
                     .device
                     .dji_recording_source(&record.aggregate.recording_id)
                     .is_some()
-                && !self.auto_transcribe.contains(&record.aggregate.recording_id)
+                && !self
+                    .processing
+                    .is_auto_transcribe_queued(&record.aggregate.recording_id)
                 && self.record_speech_engine(&record.aggregate.recording_id) == SpeechEngine::Cloud =>
             {
                 "待手动转写"
@@ -1034,14 +1046,11 @@ impl KoeRuntime {
 
     pub(crate) fn live_bean_capture_progress(&self) -> (Option<&str>, u64) {
         let dev = self.device.view();
-        let live_record_id = self.device.live_bean_record_id(&self.captures.active);
+        let (live_record_id, pcm_ms) = self.capture.live_bean_progress(&self.device);
         let live_duration_ms = if dev.ble_recording_active
             || matches!(dev.ble_transfer_phase, TransferPhaseTag::StreamingRealtime)
         {
             let opus_ms = u64::from(dev.ble_received_slices) * 20;
-            let pcm_ms = live_record_id
-                .and_then(|id| self.captures.sessions.get(id))
-                .map_or(0, |c| c.captured_pcm_bytes / 32);
             let record_ms = live_record_id
                 .and_then(|id| self.store.record(id))
                 .map_or(0, |r| r.aggregate.duration_ms);

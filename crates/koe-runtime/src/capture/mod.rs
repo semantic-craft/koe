@@ -1,64 +1,73 @@
-use crate::device::{BeanCaptureStepInfo, DjiRecordingSource};
-pub(crate) mod all_day;
-pub(crate) mod audio_policy;
-pub(crate) mod flow;
-pub(crate) mod live_minutes;
-pub(crate) mod microphone;
-pub(crate) mod playback;
-pub(crate) mod studio;
+mod all_day;
+mod audio_policy;
+mod flow;
+mod live_minutes;
+mod microphone;
+mod playback;
+mod studio;
 
+pub(crate) use all_day::SEGMENT_MS as ALL_DAY_SEGMENT_MS;
+pub(crate) use flow::CaptureFlowDeps;
+pub(crate) use live_minutes::{SourceView, SummarySection, TranscriptLine};
+pub(crate) use microphone::MicrophoneStatus;
+pub(crate) use studio::{AudioInputDescriptor, CaptureSelection};
+
+use self::microphone::MicrophoneSession;
 use crate::command::CaptureMode;
-use crate::speech::CaptureOrigin;
+use crate::device::{BeanCaptureStepInfo, DeviceHub, DjiRecordingSource};
+use crate::observability::flight_recorder::FlightRecorder;
+use crate::processing::ProcessingHub;
+use crate::speech::{CaptureOrigin, SpeechSession};
+use crate::workspace::selection::WorkspaceSelection;
 use crate::*;
-use koe_client_providers::ProviderLane;
 use koe_client_services::capture_asset::CaptureAsset;
+use koe_client_services::product_store::ProductStore;
 use koe_engine::frame::DecodedPacket;
+use koe_engine::product::{ProductError, ProductWorkspace};
 use koe_engine::session::CaptureEvent;
 use koe_engine::slice_marks::SliceMark;
 use koe_engine::wav::ASR_SAMPLE_RATE;
 use koe_engine::{AllDayVadSegmenter, SegmentDecision};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use self::microphone::MicrophoneSession;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SingleShotMode {
+enum SingleShotMode {
     QuickNote,
     Meeting,
 }
 
 impl SingleShotMode {
-    pub(crate) const fn to_capture_mode(self) -> CaptureMode {
+    const fn to_capture_mode(self) -> CaptureMode {
         match self {
             Self::QuickNote => CaptureMode::QuickNote,
             Self::Meeting => CaptureMode::Meeting,
         }
     }
 
-    pub(crate) const fn to_record_mode(self) -> RecordMode {
+    const fn to_record_mode(self) -> RecordMode {
         self.to_capture_mode().to_record_mode()
     }
 }
 
-pub(crate) struct AllDayRun {
-    pub id: String,
-    pub stopping: bool,
+struct AllDayRun {
+    id: String,
+    stopping: bool,
 }
 
-pub(crate) enum AllDayActiveSource {
+enum AllDayActiveSource {
     Bean,
     Microphone(Box<MicrophoneSession>),
     DrainingMicrophone,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TakenMicSlot {
+enum TakenMicSlot {
     SingleShot(Option<SingleShotMode>),
     AllDay,
 }
 
 #[derive(Default)]
-pub(crate) enum ActiveCaptureSession {
+enum ActiveCaptureSession {
     #[default]
     Idle,
     SingleShotMic {
@@ -74,21 +83,24 @@ pub(crate) enum ActiveCaptureSession {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CaptureStateFingerprint(u8, bool, u8);
+
 impl ActiveCaptureSession {
-    pub(crate) const fn is_idle(&self) -> bool {
+    const fn is_idle(&self) -> bool {
         matches!(self, Self::Idle)
     }
 
-    pub(crate) fn has_microphone(&self) -> bool {
+    fn has_microphone(&self) -> bool {
         self.microphone().is_some()
     }
 
-    pub(crate) fn active_mic_source(&self) -> Option<(&str, bool)> {
+    fn active_mic_source(&self) -> Option<(&str, bool)> {
         self.microphone()
-            .map(|m| (m.input_id.as_str(), m.uses_dji_input()))
+            .map(|m| (m.input_id(), m.uses_dji_input()))
     }
 
-    pub(crate) fn microphone(&self) -> Option<&MicrophoneSession> {
+    fn microphone(&self) -> Option<&MicrophoneSession> {
         match self {
             Self::SingleShotMic { session, .. }
             | Self::AllDay {
@@ -104,7 +116,7 @@ impl ActiveCaptureSession {
         }
     }
 
-    pub(crate) fn microphone_mut(&mut self) -> Option<&mut MicrophoneSession> {
+    fn microphone_mut(&mut self) -> Option<&mut MicrophoneSession> {
         match self {
             Self::SingleShotMic { session, .. }
             | Self::AllDay {
@@ -120,9 +132,11 @@ impl ActiveCaptureSession {
         }
     }
 
-    pub(crate) fn take_microphone(&mut self) -> Option<(MicrophoneSession, TakenMicSlot)> {
+    fn take_microphone(&mut self) -> Option<(MicrophoneSession, TakenMicSlot)> {
         match std::mem::replace(self, Self::Idle) {
-            Self::SingleShotMic { session, mode } => Some((*session, TakenMicSlot::SingleShot(mode))),
+            Self::SingleShotMic { session, mode } => {
+                Some((*session, TakenMicSlot::SingleShot(mode)))
+            }
             Self::AllDay {
                 run,
                 source: AllDayActiveSource::Microphone(session),
@@ -140,7 +154,7 @@ impl ActiveCaptureSession {
         }
     }
 
-    pub(crate) fn restore_microphone(&mut self, session: MicrophoneSession, slot: TakenMicSlot) {
+    fn restore_microphone(&mut self, session: MicrophoneSession, slot: TakenMicSlot) {
         match slot {
             TakenMicSlot::SingleShot(mode) => {
                 *self = Self::SingleShotMic {
@@ -156,14 +170,14 @@ impl ActiveCaptureSession {
         }
     }
 
-    pub(crate) fn all_day_run(&self) -> Option<&AllDayRun> {
+    fn all_day_run(&self) -> Option<&AllDayRun> {
         match self {
             Self::AllDay { run, .. } => Some(run),
             _ => None,
         }
     }
 
-    pub(crate) fn all_day_run_for(&self, origin: CaptureOrigin) -> Option<&AllDayRun> {
+    fn all_day_run_for(&self, origin: CaptureOrigin) -> Option<&AllDayRun> {
         match (self, origin) {
             (
                 Self::AllDay {
@@ -184,7 +198,7 @@ impl ActiveCaptureSession {
         }
     }
 
-    pub(crate) const fn all_day_is_bean(&self) -> bool {
+    const fn all_day_is_bean(&self) -> bool {
         matches!(
             self,
             Self::AllDay {
@@ -194,7 +208,7 @@ impl ActiveCaptureSession {
         )
     }
 
-    pub(crate) const fn all_day_is_microphone(&self) -> bool {
+    const fn all_day_is_microphone(&self) -> bool {
         matches!(
             self,
             Self::AllDay {
@@ -204,7 +218,7 @@ impl ActiveCaptureSession {
         )
     }
 
-    pub(crate) const fn is_active_all_day_microphone(&self) -> bool {
+    const fn is_active_all_day_microphone(&self) -> bool {
         matches!(
             self,
             Self::AllDay {
@@ -214,24 +228,21 @@ impl ActiveCaptureSession {
         )
     }
 
-    pub(crate) const fn single_shot_mic_mode(&self) -> Option<SingleShotMode> {
+    const fn single_shot_mic_mode(&self) -> Option<SingleShotMode> {
         match self {
             Self::SingleShotMic { mode, .. } => *mode,
             _ => None,
         }
     }
 
-    pub(crate) const fn bean_single_shot_mode(&self) -> Option<SingleShotMode> {
+    const fn bean_single_shot_mode(&self) -> Option<SingleShotMode> {
         match self {
             Self::BeanSingleShot { mode } => Some(*mode),
             _ => None,
         }
     }
 
-    pub(crate) const fn active_capture_mode_tag(
-        &self,
-        bean_recording: bool,
-    ) -> Option<CaptureMode> {
+    const fn active_capture_mode_tag(&self, bean_recording: bool) -> Option<CaptureMode> {
         match self {
             Self::AllDay { .. } => Some(CaptureMode::AllDay),
             Self::SingleShotMic { mode, .. } => Some(match mode {
@@ -244,7 +255,7 @@ impl ActiveCaptureSession {
         }
     }
 
-    pub(crate) const fn tag(&self) -> &'static str {
+    const fn tag(&self) -> &'static str {
         match self {
             Self::Idle => "idle",
             Self::SingleShotMic { .. } => "single_shot_mic",
@@ -264,42 +275,653 @@ impl ActiveCaptureSession {
         }
     }
 
-    pub(crate) const fn state_fingerprint(&self) -> (u8, bool, Option<SingleShotMode>) {
+    const fn state_fingerprint(&self) -> CaptureStateFingerprint {
+        const fn mode_code(m: Option<SingleShotMode>) -> u8 {
+            match m {
+                None => 0,
+                Some(SingleShotMode::QuickNote) => 1,
+                Some(SingleShotMode::Meeting) => 2,
+            }
+        }
         match self {
-            Self::Idle => (0, false, None),
-            Self::SingleShotMic { mode, .. } => (1, false, *mode),
-            Self::AllDay { run, source } => (
+            Self::Idle => CaptureStateFingerprint(0, false, 0),
+            Self::SingleShotMic { mode, .. } => CaptureStateFingerprint(1, false, mode_code(*mode)),
+            Self::AllDay { run, source } => CaptureStateFingerprint(
                 match source {
                     AllDayActiveSource::Bean => 2,
                     AllDayActiveSource::Microphone(_) => 3,
                     AllDayActiveSource::DrainingMicrophone => 4,
                 },
                 run.stopping,
-                None,
+                0,
             ),
-            Self::BeanSingleShot { mode } => (5, false, Some(*mode)),
+            Self::BeanSingleShot { mode } => {
+                CaptureStateFingerprint(5, false, mode_code(Some(*mode)))
+            }
         }
     }
 }
 
 #[derive(Default)]
-pub(crate) struct Captures {
-    pub(crate) caption_revision: u64,
-    pub(crate) active: BTreeMap<u32, String>,
-    pub(crate) sessions: BTreeMap<String, crate::speech::SpeechSession>,
-    pub(crate) targets: VecDeque<(u32, String)>,
+struct Captures {
+    caption_revision: u64,
+    active: BTreeMap<u32, String>,
+    sessions: BTreeMap<String, SpeechSession>,
+    targets: VecDeque<(u32, String)>,
     // Unsaved Bean records whose speech or possible catalog recovery is still draining.
     unsaved_cleanup: BTreeMap<String, u32>,
-    pub(super) all_day_vad: Option<AllDayVadSegmenter>,
-    pub(super) bean_frames: VecDeque<DecodedPacket>,
+    all_day_vad: Option<AllDayVadSegmenter>,
+    bean_frames: VecDeque<DecodedPacket>,
     bean_backpressured: bool,
     // The prefix of capture events whose wire boundaries were sealed without storage.
     bean_sealed_events: usize,
 }
 
 impl Captures {
-    pub(crate) fn clear_unsaved_bean_cleanup(&mut self, id: &str) {
+    fn clear_unsaved_bean_cleanup(&mut self, id: &str) {
         self.unsaved_cleanup.remove(id);
+    }
+}
+
+pub(crate) struct CaptureView<'a> {
+    pub is_idle: bool,
+    pub has_microphone: bool,
+    pub active_tag: &'static str,
+    pub active_mode_non_bean: Option<CaptureMode>,
+    pub all_day_active: bool,
+    pub all_day_is_bean: bool,
+    pub all_day_is_mic: bool,
+    pub single_shot_mic_mode: Option<CaptureMode>,
+    pub bean_single_shot_mode: Option<CaptureMode>,
+    pub active_mic_record_id: Option<&'a str>,
+    pub dji_quicknote_record_id: Option<&'a str>,
+    pub mic_is_paused: bool,
+    pub mic_can_pause: bool,
+    pub mic_recording_for_dji: bool,
+    pub mic_lane_count: usize,
+    pub mic_save_error: Option<&'a str>,
+    pub mic_live_phase: Option<&'static str>,
+    pub dji_audio_input_id: Option<&'a str>,
+    pub session_count: usize,
+    pub has_sessions: bool,
+    pub active_captures_empty: bool,
+    pub caption_revision: u64,
+    pub state_fingerprint: CaptureStateFingerprint,
+    pub first_active_bean_record_id: Option<&'a str>,
+}
+
+pub(crate) struct ProjectionCaptureKey<'a> {
+    pub active_mic: Option<(&'a str, bool, &'a str, u64, &'a str)>,
+    pub drafts: Vec<(&'a String, Option<u8>, bool, Vec<&'a str>)>,
+    pub active_captures: Vec<(&'a u32, &'a String)>,
+}
+
+#[derive(Default)]
+pub(crate) struct CaptureHub {
+    active: ActiveCaptureSession,
+    studio: studio::CaptureStudioState,
+    captures: Captures,
+    minutes_schedules: BTreeMap<String, live_minutes::LiveMinutesSchedule>,
+}
+
+fn transact_capture_store<T>(
+    store: &mut ProductStore,
+    processing: &mut ProcessingHub,
+    change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+) -> Result<T, String> {
+    store.transact(change).map_err(|e| {
+        if matches!(
+            e,
+            koe_client_services::product_store::StoreError::CommitUncertain(_)
+                | koe_client_services::product_store::StoreError::Unavailable
+        ) {
+            processing.mark_reopen_required();
+        }
+        e.to_string()
+    })
+}
+
+enum BeanCaptureAction {
+    Done,
+    Continue,
+    Feed {
+        id: String,
+        prefix: Vec<u8>,
+        tail: Vec<u8>,
+        checkpoint_finish: bool,
+    },
+    Finish {
+        id: String,
+    },
+}
+
+enum UnsavedBeanAction {
+    Done,
+    PollSpeech,
+    DetachedPurged(String),
+}
+
+impl CaptureHub {
+    pub(crate) fn view(&self) -> CaptureView<'_> {
+        let mic = self.active.microphone();
+        let single_shot_mic_mode = self
+            .active
+            .single_shot_mic_mode()
+            .map(SingleShotMode::to_capture_mode);
+        let bean_single_shot_mode = self
+            .active
+            .bean_single_shot_mode()
+            .map(SingleShotMode::to_capture_mode);
+        let dji_quicknote_record_id = (self.active.single_shot_mic_mode()
+            == Some(SingleShotMode::QuickNote))
+        .then(|| {
+            mic.filter(|m| m.uses_dji_input())
+                .map(|m| m.current_record_id())
+        })
+        .flatten();
+
+        CaptureView {
+            is_idle: self.active.is_idle(),
+            has_microphone: mic.is_some(),
+            active_tag: self.active.tag(),
+            active_mode_non_bean: self.active.active_capture_mode_tag(false),
+            all_day_active: self.active.all_day_run().is_some(),
+            all_day_is_bean: self.active.all_day_is_bean(),
+            all_day_is_mic: self.active.all_day_is_microphone(),
+            single_shot_mic_mode,
+            bean_single_shot_mode,
+            active_mic_record_id: mic.map(|m| m.current_record_id()),
+            dji_quicknote_record_id,
+            mic_is_paused: mic.is_some_and(|m| m.is_paused()),
+            mic_can_pause: mic.is_some_and(|m| m.can_pause()),
+            mic_recording_for_dji: mic
+                .is_some_and(|m| m.is_recording_or_starting() && m.uses_dji_input()),
+            mic_lane_count: mic.map_or(0, |m| m.lane_count()),
+            mic_save_error: mic.and_then(|m| m.save_error()),
+            mic_live_phase: mic.map(|m| m.live_minutes_phase()),
+            dji_audio_input_id: self.dji_audio_input().map(|i| i.id.as_str()),
+            session_count: self.captures.sessions.len(),
+            has_sessions: !self.captures.sessions.is_empty(),
+            active_captures_empty: self.captures.active.is_empty(),
+            caption_revision: self.captures.caption_revision,
+            state_fingerprint: self.active.state_fingerprint(),
+            first_active_bean_record_id: self.captures.active.values().next().map(String::as_str),
+        }
+    }
+
+    pub(crate) fn is_active_mic_record(&self, id: &str) -> bool {
+        self.active.microphone().is_some_and(|m| m.owns_id(id))
+    }
+
+    pub(crate) fn active_audio_filenames(&self) -> BTreeSet<String> {
+        let mut files = BTreeSet::new();
+        if let Some(m) = self.active.microphone() {
+            files.extend(m.audio_filenames());
+        }
+        for id in self
+            .captures
+            .active
+            .values()
+            .chain(self.captures.sessions.keys())
+            .chain(self.captures.targets.iter().map(|(_, rid)| rid))
+        {
+            files.insert(format!("{id}.wav"));
+            files.insert(format!("{id}.opus"));
+        }
+        files
+    }
+
+    pub(crate) fn custody_busy_reason(
+        &self,
+        id: &str,
+        bean_file_id: Option<u32>,
+    ) -> Option<&'static str> {
+        if self.active.microphone().is_some_and(|m| m.owns_id(id)) {
+            return Some("录音仍在进行或等待保存，完成后才能");
+        }
+        let in_captures = self.captures.active.values().any(|rid| rid == id)
+            || self.captures.sessions.contains_key(id)
+            || self.captures.targets.iter().any(|(_, rid)| rid == id);
+        if in_captures {
+            return Some("这条录音正在同步或保存中，请等待完成后再");
+        }
+        let capture_busy = bean_file_id.is_some_and(|fid| {
+            self.captures.active.contains_key(&fid)
+                || self.captures.targets.iter().any(|(f, _)| *f == fid)
+        });
+        capture_busy.then_some("这条录音正在同步或保存中，请等待完成后再")
+    }
+
+    pub(crate) fn session_draft(&self, id: &str) -> Option<&str> {
+        self.captures
+            .sessions
+            .get(id)
+            .and_then(|s| s.drafts().next())
+    }
+
+    pub(crate) fn is_session_active(&self, id: &str) -> bool {
+        self.captures
+            .sessions
+            .get(id)
+            .is_some_and(|s| !s.is_terminal())
+    }
+
+    pub(crate) fn is_active_capture_session(&self, id: &str) -> bool {
+        self.captures
+            .sessions
+            .get(id)
+            .is_some_and(|s| !s.is_terminal() && s.capture_source().is_some())
+    }
+
+    pub(crate) fn speech_projection_fingerprint(&self) -> Vec<crate::SpeechSessionFingerprint> {
+        self.captures
+            .sessions
+            .iter()
+            .map(|(id, s)| crate::SpeechSessionFingerprint {
+                id: id.clone(),
+                source: s.capture_source().map(|source| source as u8),
+                terminal: s.is_terminal(),
+                deferred_batch: s.is_deferred_batch(),
+                draining: s.is_draining(),
+                drafts: s.drafts().map(str::to_owned).collect(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn projection_key_fragments<'a>(
+        &'a self,
+        mic: Option<&'a MicrophoneStatus<'a>>,
+    ) -> ProjectionCaptureKey<'a> {
+        let active_mic = self.active.microphone().zip(mic).map(|(m, status)| {
+            (
+                m.current_record_id(),
+                m.can_pause(),
+                status.phase,
+                status.duration_ms,
+                status.input_label.as_str(),
+            )
+        });
+        let drafts = self
+            .captures
+            .sessions
+            .iter()
+            .map(|(id, s)| {
+                (
+                    id,
+                    s.capture_source().map(|source| source as u8),
+                    s.is_terminal(),
+                    s.drafts().collect(),
+                )
+            })
+            .collect();
+        let active_captures = self.captures.active.iter().collect();
+        ProjectionCaptureKey {
+            active_mic,
+            drafts,
+            active_captures,
+        }
+    }
+
+    pub(crate) fn live_bean_progress<'a>(&'a self, device: &DeviceHub) -> (Option<&'a str>, u64) {
+        let live_record_id = device.live_bean_record_id(&self.captures.active);
+        let pcm_ms = live_record_id
+            .and_then(|id| self.captures.sessions.get(id))
+            .map_or(0, |c| c.captured_pcm_bytes / 32);
+        (live_record_id, pcm_ms)
+    }
+
+    pub(crate) fn with_speech_sessions<R>(
+        &self,
+        f: impl FnOnce(&BTreeMap<String, SpeechSession>) -> R,
+    ) -> R {
+        f(&self.captures.sessions)
+    }
+
+    pub(crate) fn with_speech_sessions_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut BTreeMap<String, SpeechSession>) -> R,
+    ) -> R {
+        let res = f(&mut self.captures.sessions);
+        self.minutes_schedules
+            .retain(|id, _| self.captures.sessions.contains_key(id));
+        res
+    }
+
+    pub(crate) fn take_speech_sessions(&mut self) -> BTreeMap<String, SpeechSession> {
+        std::mem::take(&mut self.captures.sessions)
+    }
+
+    pub(crate) fn restore_speech_sessions(
+        &mut self,
+        sessions: BTreeMap<String, SpeechSession>,
+        changed: bool,
+    ) {
+        self.captures.sessions = sessions;
+        self.minutes_schedules
+            .retain(|id, _| self.captures.sessions.contains_key(id));
+        if changed {
+            self.captures.caption_revision = self.captures.caption_revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn capture_saved(&mut self, id: &str) -> bool {
+        self.captures.clear_unsaved_bean_cleanup(id);
+        if let Some(s) = self.captures.sessions.get_mut(id) {
+            s.saved = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn with_bean_queues_mut<R>(
+        &mut self,
+        f: impl FnOnce(&BTreeMap<u32, String>, &mut VecDeque<(u32, String)>) -> R,
+    ) -> R {
+        f(&self.captures.active, &mut self.captures.targets)
+    }
+
+    fn can_salvage_bean(&self, device: &DeviceHub, store: &ProductStore, id: &str) -> bool {
+        device.view().ble_connected
+            && store
+                .record(id)
+                .is_some_and(|r| r.is_live() && r.all_day.is_none())
+    }
+
+    pub(crate) fn has_pending_bean_salvage(&self, device: &DeviceHub, store: &ProductStore) -> bool {
+        self.captures
+            .unsaved_cleanup
+            .keys()
+            .any(|id| self.can_salvage_bean(device, store, id))
+    }
+
+    fn checkpoint_deferred_bean(&mut self, device: &mut DeviceHub, now: u64) {
+        self.captures.bean_sealed_events = device.checkpoint_deferred_bean(
+            BEAN_HARD_CAP_SLICES,
+            now,
+            self.captures.bean_sealed_events,
+        );
+    }
+
+    fn stage_bean_checkpoint_state(&mut self, file_id: u32, id: String) {
+        if let Some(vad) = &mut self.captures.all_day_vad {
+            vad.reset_segment();
+        }
+        self.captures.active.remove(&file_id);
+        self.captures.targets.push_back((file_id, id));
+    }
+
+    fn bean_rollover(
+        &mut self,
+        file_id: u32,
+        pcm16: &[u8],
+        info: &BeanCaptureStepInfo,
+        device: &DeviceHub,
+        flight_recorder: &mut FlightRecorder,
+    ) -> Result<Option<(u32, usize)>, String> {
+        if !self.active.all_day_is_bean() || !info.realtime_file_matches {
+            return Ok(None);
+        }
+        const SAMPLES_PER_SLICE: u64 = ASR_SAMPLE_RATE as u64 * SliceMark::SLICE_DURATION_MS / 1000;
+        let slices = info.received_slices;
+        if let Some(cut) = flight_recorder.replay_bean_cut(
+            file_id,
+            info.total_slice_offset,
+            slices,
+            (pcm16.len() / (2 * SAMPLES_PER_SLICE as usize)) as u32,
+        ) {
+            // The recorded prefix is authoritative for replay's synthetic audio.
+            // A stream without a recorded silence cut still uses the wire hard cap.
+            let cut =
+                cut.or_else(|| (slices >= BEAN_HARD_CAP_SLICES).then_some(BEAN_HARD_CAP_SLICES));
+            return Ok(cut.map(|prefix| {
+                let tail_bytes = device.bean_realtime_suffix_pcm_bytes(slices - prefix);
+                (prefix, pcm16.len().saturating_sub(tail_bytes))
+            }));
+        }
+        let samples: Vec<_> = pcm16
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&bytes| i16::from_le_bytes(bytes))
+            .collect();
+
+        let vad = self.all_day_vad(ASR_SAMPLE_RATE)?;
+        let (used, decision) = vad.feed_until_rotation(&samples);
+        let boundary = vad.segment_samples();
+        let hard_cap = slices >= BEAN_HARD_CAP_SLICES;
+        if boundary != 0
+            && boundary.is_multiple_of(SAMPLES_PER_SLICE)
+            && boundary + (samples.len() - used) as u64 + info.queued_samples
+                == u64::from(slices) * SAMPLES_PER_SLICE
+        {
+            let boundary_slices = (boundary / SAMPLES_PER_SLICE) as u32;
+            if decision == SegmentDecision::RotateOnSilence
+                || (hard_cap && boundary_slices == BEAN_HARD_CAP_SLICES)
+            {
+                return Ok(Some((boundary_slices, used * 2)));
+            }
+        }
+        // Decoding gaps can invalidate PCM alignment. The raw slice clock still seals the prefix.
+        if info.is_last_audio_for_file && hard_cap {
+            let overflow_slices = slices - BEAN_HARD_CAP_SLICES;
+            let tail_bytes = device
+                .bean_realtime_suffix_pcm_bytes(overflow_slices)
+                .min(overflow_slices as usize * SAMPLES_PER_SLICE as usize * 2)
+                .min(pcm16.len());
+            return Ok(Some((BEAN_HARD_CAP_SLICES, pcm16.len() - tail_bytes)));
+        }
+        self.all_day_vad(ASR_SAMPLE_RATE)?
+            .feed_pcm16(&samples[used..], SliceMark::position_ms(slices));
+        Ok(None)
+    }
+
+    fn ensure_capture(
+        &mut self,
+        file_id: u32,
+        now: u64,
+        store: &mut ProductStore,
+        processing: &mut ProcessingHub,
+        selection: &mut WorkspaceSelection,
+    ) -> Result<String, String> {
+        if let Some(id) = self.captures.active.get(&file_id) {
+            return Ok(id.clone());
+        }
+        let id = format!("live-{file_id}-{now}-{}", store.state().revision + 1);
+        let group = self.all_day_group(store, CaptureOrigin::Bean);
+        let bean_mode = self.active.bean_single_shot_mode();
+        transact_capture_store(store, processing, |w| {
+            w.insert_record(
+                id.clone(),
+                format!("录音 {file_id}"),
+                RecordOrigin::Bean,
+                file_id,
+                now,
+                0,
+            )?;
+            if let Some(group) = &group {
+                w.group_all_day(&id, group.clone())?;
+            } else if let Some(cm) = bean_mode {
+                w.set_record_mode(&id, cm.to_record_mode())?;
+            }
+            Ok(())
+        })?;
+        if group.is_none() && bean_mode == Some(SingleShotMode::QuickNote) {
+            selection.selected_quick_note_record = Some(id.clone());
+        } else if group.is_none() && bean_mode == Some(SingleShotMode::Meeting) {
+            selection.selected_live_minutes_record = Some(id.clone());
+        }
+        self.captures.active.insert(file_id, id.clone());
+        Ok(id)
+    }
+
+    fn step_bean_capture_event(
+        &mut self,
+        device: &mut DeviceHub,
+        store: &mut ProductStore,
+        processing: &mut ProcessingHub,
+        selection: &mut WorkspaceSelection,
+        flight_recorder: &mut FlightRecorder,
+        now: u64,
+    ) -> Result<BeanCaptureAction, String> {
+        if let Some((event, info)) = device.peek_bean_capture() {
+            match event {
+                CaptureEvent::Started { file_id } => {
+                    self.ensure_capture(file_id, now, store, processing, selection)?;
+                    device.pop_bean_capture();
+                    self.captures.bean_sealed_events =
+                        self.captures.bean_sealed_events.saturating_sub(1);
+                    return Ok(BeanCaptureAction::Continue);
+                }
+                CaptureEvent::Audio { file_id, mut pcm16 } => {
+                    let id = self.ensure_capture(file_id, now, store, processing, selection)?;
+                    let rollover = if self.captures.bean_sealed_events == 0 {
+                        self.bean_rollover(file_id, &pcm16, &info, device, flight_recorder)?
+                    } else {
+                        None
+                    };
+                    let tail = rollover
+                        .map(|(_, prefix_bytes)| pcm16.split_off(prefix_bytes))
+                        .unwrap_or_default();
+                    if let Some((slices, _)) = rollover {
+                        if let Some(wire_end) =
+                            device.checkpoint_bean_rollover(file_id, slices, tail.clone(), now)
+                        {
+                            self.stage_bean_checkpoint_state(file_id, id.clone());
+                            if slices < BEAN_HARD_CAP_SLICES {
+                                flight_recorder.record_bean_checkpoint(file_id, wire_end, slices);
+                            }
+                            return Ok(BeanCaptureAction::Feed {
+                                id,
+                                prefix: pcm16,
+                                tail: Vec::new(),
+                                checkpoint_finish: true,
+                            });
+                        }
+                    }
+                    device.pop_bean_capture();
+                    self.captures.bean_sealed_events =
+                        self.captures.bean_sealed_events.saturating_sub(1);
+                    return Ok(BeanCaptureAction::Feed {
+                        id,
+                        prefix: pcm16,
+                        tail,
+                        checkpoint_finish: false,
+                    });
+                }
+                CaptureEvent::Finished { file_id, saved } => {
+                    if saved
+                        && self.active.all_day_is_bean()
+                        && !self.captures.active.contains_key(&file_id)
+                        && info.has_realtime_finalized_for_file
+                    {
+                        // Zero-only segments may have neither a Started nor an Audio event.
+                        self.ensure_capture(file_id, now, store, processing, selection)?;
+                    }
+                    let id = self.captures.active.remove(&file_id);
+                    if id.is_some() && self.active.all_day_is_bean() {
+                        if let Some(vad) = &mut self.captures.all_day_vad {
+                            vad.reset_segment();
+                            vad.on_pause_resume();
+                        }
+                    }
+                    if saved {
+                        if let Some(id) = &id {
+                            self.captures.targets.push_back((file_id, id.clone()));
+                        }
+                    } else if let Some(id) = &id {
+                        // The quiet-drain timer can queue a catalog query without entering the
+                        // catalog load phase. Adopt it for this unresolved recording, not twice on wire.
+                        if self.can_salvage_bean(device, store, id) {
+                            device.adopt_pending_catalog_for_salvage(file_id);
+                        }
+                        self.captures.unsaved_cleanup.insert(id.clone(), file_id);
+                    }
+                    device.pop_bean_capture();
+                    self.captures.bean_sealed_events =
+                        self.captures.bean_sealed_events.saturating_sub(1);
+                    if let Some(id) = id {
+                        return Ok(BeanCaptureAction::Finish { id });
+                    }
+                    return Ok(BeanCaptureAction::Continue);
+                }
+            }
+        }
+        // Raw Opus may advance without emitting a decoded audio event.
+        if self.active.all_day_is_bean() {
+            let dev = device.view();
+            if dev.ble_received_slices >= BEAN_HARD_CAP_SLICES {
+                if let Some(file_id) = dev.ble_realtime_file_id {
+                    let id = self.ensure_capture(file_id, now, store, processing, selection)?;
+                    device.checkpoint_hard_cap_bean(BEAN_HARD_CAP_SLICES, now)?;
+                    self.stage_bean_checkpoint_state(file_id, id.clone());
+                    return Ok(BeanCaptureAction::Finish { id });
+                }
+            }
+        }
+        Ok(BeanCaptureAction::Done)
+    }
+
+    fn unsaved_cleanup_candidates(&self) -> Vec<(String, u32)> {
+        self.captures
+            .unsaved_cleanup
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect()
+    }
+
+    fn step_unsaved_bean_cleanup(
+        &mut self,
+        root: &Path,
+        store: &mut ProductStore,
+        processing: &mut ProcessingHub,
+        device: &DeviceHub,
+        cursor: (&[(String, u32)], &mut usize, u64),
+    ) -> Result<UnsavedBeanAction, String> {
+        let (candidates, cursor, now) = cursor;
+        while *cursor < candidates.len() {
+            let (id, file_id) = &candidates[*cursor];
+            let can_salvage = self.can_salvage_bean(device, store, id);
+            if device.is_bean_record_pending_or_salvageable(*file_id, can_salvage) {
+                // Do not use a stale catalog during refresh. Actual disk custody clears the marker.
+                *cursor += 1;
+                continue;
+            }
+            if let Some(session) = self.captures.sessions.get_mut(id) {
+                if !session.saved {
+                    session.saved = true;
+                    return Ok(UnsavedBeanAction::PollSpeech);
+                }
+            }
+            *cursor += 1;
+            if self.captures.sessions.contains_key(id) {
+                continue;
+            }
+            let mut purged = false;
+            if !has_recording_asset(root, id).unwrap_or(true)
+                && store.record(id).is_some_and(|r| {
+                    r.is_live() && r.aggregate.duration_ms == 0 && r.aggregate.spine.is_empty()
+                })
+            {
+                let now_ms = now.max(1).saturating_mul(1000);
+                let fid = *file_id;
+                transact_capture_store(store, processing, |w| {
+                    let was_purged = w.is_bean_file_purged(fid);
+                    w.trash_record(id, now_ms)?;
+                    let _ = w.purge_record(id)?;
+                    if !was_purged {
+                        w.clear_purged_bean_file_id(fid);
+                    }
+                    Ok(())
+                })?;
+                purged = true;
+            }
+            self.captures.unsaved_cleanup.remove(id);
+            if purged {
+                return Ok(UnsavedBeanAction::DetachedPurged(id.clone()));
+            }
+        }
+        Ok(UnsavedBeanAction::Done)
     }
 }
 
@@ -364,16 +986,22 @@ impl KoeRuntime {
             .query_records(RecordQuery::Live)
             .into_iter()
             .map(|r| {
-                (r.aggregate.recording_id.clone(), r.origin == RecordOrigin::Microphone, !r.capture_lanes.is_empty())
+                (
+                    r.aggregate.recording_id.clone(),
+                    r.origin == RecordOrigin::Microphone,
+                    !r.capture_lanes.is_empty(),
+                )
             })
             .collect();
         for (id, microphone, committed) in ids {
             let system_id = format!("{id}-system");
             let assets = [("microphone", &id), ("system", &system_id)]
-                .into_iter().take(if microphone { 2 } else { 1 });
+                .into_iter()
+                .take(if microphone { 2 } else { 1 });
             let mut outcomes = Vec::new();
             for (lane, asset_id) in assets.clone().filter(|_| !committed) {
-                let staging = recording_assets::audio_path(&self.root, asset_id)?.with_extension("capture");
+                let staging =
+                    recording_assets::audio_path(&self.root, asset_id)?.with_extension("capture");
                 if microphone && staging.metadata().is_ok_and(|m| m.len() == 0) {
                     continue;
                 }
@@ -388,7 +1016,9 @@ impl KoeRuntime {
                 outcomes.push(CaptureLaneRecord {
                     lane: lane.into(),
                     asset_id: Some(asset_id.clone()),
-                    sample_rate: Some(u32::from_le_bytes([header[24], header[25], header[26], header[27]])),
+                    sample_rate: Some(u32::from_le_bytes([
+                        header[24], header[25], header[26], header[27],
+                    ])),
                     duration_ms,
                     interruption: Some("录音意外中断，已恢复本机音频".into()),
                     timeline: Vec::new(),
@@ -411,12 +1041,7 @@ impl KoeRuntime {
             }
         }
         if !self.env.is_replay_mode() {
-            let configured_engine = self
-                .store
-                .state()
-                .provider
-                .speech_engine
-                .clone();
+            let configured_engine = self.store.state().provider.speech_engine.clone();
             let recoverable: Vec<String> = self
                 .store
                 .query_records(RecordQuery::Live)
@@ -431,363 +1056,110 @@ impl KoeRuntime {
                             )
                             .is_ok_and(|path| path.is_file());
                     should_recover_local_transcription(record, &configured_engine, has_audio)
-                        || (self.device.dji_recording_source(&record.aggregate.recording_id)
+                        || (self
+                            .device
+                            .dji_recording_source(&record.aggregate.recording_id)
                             == Some(DjiRecordingSource::LocalImport)
-                            && record.is_live() && has_audio
+                            && record.is_live()
+                            && has_audio
                             && matches!(record.analysis, AnalysisState::Idle)
                             && record.aggregate.spine.is_empty()
                             && is_free_local_speech_engine(&configured_engine))
                 })
                 .map(|record| record.aggregate.recording_id.clone())
                 .collect();
-            self.auto_transcribe.extend(recoverable);
+            self.processing.enqueue_auto_transcribe(recoverable);
         }
         Ok(())
     }
 
     pub(crate) fn process_capture_events(&mut self, now: u64) -> Result<(), String> {
-        while let Some((event, info)) = self.device.peek_bean_capture() {
-            match event {
-                CaptureEvent::Started { file_id } => {
-                    self.ensure_capture(file_id, now)?;
-                }
-                CaptureEvent::Audio { file_id, mut pcm16 } => {
-                    let id = self.ensure_capture(file_id, now)?;
-                    let rollover = if self.captures.bean_sealed_events == 0 {
-                        self.bean_rollover(file_id, &pcm16, &info)?
-                    } else {
-                        None
-                    };
-                    let tail = rollover
-                        .map(|(_, prefix_bytes)| pcm16.split_off(prefix_bytes))
-                        .unwrap_or_default();
-                    self.feed_speech(&id, &pcm16, Some(CaptureOrigin::Bean))?;
-                    if let Some((slices, _)) = rollover {
-                        if let Some(wire_end) =
-                            self.device
-                                .checkpoint_bean_rollover(file_id, slices, tail.clone(), now)
-                        {
-                            self.stage_bean_checkpoint_state(file_id, id);
-                            if slices < BEAN_HARD_CAP_SLICES {
-                                self.flight_recorder
-                                    .record_bean_checkpoint(file_id, wire_end, slices);
-                            }
-                            self.save_device_recordings(now)?;
-                            continue;
-                        }
+        loop {
+            match self.capture.step_bean_capture_event(
+                &mut self.device,
+                &mut self.store,
+                &mut self.processing,
+                &mut self.selection,
+                &mut self.flight_recorder,
+                now,
+            )? {
+                BeanCaptureAction::Done => break,
+                BeanCaptureAction::Continue => {}
+                BeanCaptureAction::Feed {
+                    id,
+                    prefix,
+                    tail,
+                    checkpoint_finish,
+                } => {
+                    self.feed_speech(&id, &prefix, Some(CaptureOrigin::Bean))?;
+                    if checkpoint_finish {
+                        self.finish_speech(&id);
+                        self.save_device_recordings(now)?;
+                    } else if !tail.is_empty() {
                         self.feed_speech(&id, &tail, Some(CaptureOrigin::Bean))?;
                     }
                 }
-                CaptureEvent::Finished { file_id, saved } => {
-                    if saved
-                        && self.active_capture.all_day_is_bean()
-                        && !self.captures.active.contains_key(&file_id)
-                        && info.has_realtime_finalized_for_file
-                    {
-                        // Zero-only segments may have neither a Started nor an Audio event.
-                        self.ensure_capture(file_id, now)?;
-                    }
-                    let id = self.captures.active.remove(&file_id);
-                    if let Some(id) = &id {
-                        self.finish_speech(id);
-                        if self.active_capture.all_day_is_bean() {
-                            if let Some(vad) = &mut self.captures.all_day_vad {
-                                vad.reset_segment();
-                                vad.on_pause_resume();
-                            }
-                        }
-                    }
-                    if saved {
-                        if let Some(id) = id {
-                            self.captures.targets.push_back((file_id, id));
-                        }
-                    } else if let Some(id) = id {
-                        // The quiet-drain timer can queue a catalog query without entering the
-                        // catalog load phase. Adopt it for this unresolved recording, not twice on wire.
-                        if self.can_salvage_bean(&id) {
-                            self.device.adopt_pending_catalog_for_salvage(file_id);
-                        }
-                        self.captures.unsaved_cleanup.insert(id, file_id);
-                    }
+                BeanCaptureAction::Finish { id } => {
+                    self.finish_speech(&id);
                 }
             }
-            self.device.pop_bean_capture();
-            self.captures.bean_sealed_events = self.captures.bean_sealed_events.saturating_sub(1);
-        }
-        // Raw Opus may advance without emitting a decoded audio event.
-        while self.active_capture.all_day_is_bean() {
-            let dev = self.device.view();
-            if dev.ble_received_slices < BEAN_HARD_CAP_SLICES {
-                break;
-            }
-            let Some(file_id) = dev.ble_realtime_file_id else {
-                break;
-            };
-            let id = self.ensure_capture(file_id, now)?;
-            self.device
-                .checkpoint_hard_cap_bean(BEAN_HARD_CAP_SLICES, now)?;
-            self.stage_bean_checkpoint_state(file_id, id);
         }
         self.clean_unsaved_bean_records(now)
     }
 
-    fn can_salvage_bean(&self, id: &str) -> bool {
-        self.device.view().ble_connected
-            && self
-                .store
-                .record(id)
-                .is_some_and(|r| r.is_live() && r.all_day.is_none())
-    }
-
-    pub(crate) fn has_pending_bean_salvage(&self) -> bool {
-        self.captures
-            .unsaved_cleanup
-            .keys()
-            .any(|id| self.can_salvage_bean(id))
-    }
-
     fn clean_unsaved_bean_records(&mut self, now: u64) -> Result<(), String> {
-        for (id, file_id) in self.captures.unsaved_cleanup.clone() {
-            let can_salvage = self.can_salvage_bean(&id);
-            if self
-                .device
-                .is_bean_record_pending_or_salvageable(file_id, can_salvage)
-            {
-                // Do not use a stale catalog during refresh. Actual disk custody clears the marker.
-                continue;
-            }
-            if let Some(session) = self.captures.sessions.get_mut(&id) {
-                if !session.saved {
-                    session.saved = true;
+        let candidates = self.capture.unsaved_cleanup_candidates();
+        let mut cursor = 0;
+        loop {
+            match self.capture.step_unsaved_bean_cleanup(
+                &self.root,
+                &mut self.store,
+                &mut self.processing,
+                &self.device,
+                (&candidates, &mut cursor, now),
+            )? {
+                UnsavedBeanAction::Done => return Ok(()),
+                UnsavedBeanAction::PollSpeech => {
                     self.poll_captures();
                 }
+                UnsavedBeanAction::DetachedPurged(id) => {
+                    self.detach_records_from_session(&BTreeSet::from([id]));
+                }
             }
-            if self.captures.sessions.contains_key(&id) {
-                continue;
-            }
-            if !has_recording_asset(&self.root, &id).unwrap_or(true)
-                && self.store.record(&id).is_some_and(|r| {
-                    r.is_live() && r.aggregate.duration_ms == 0 && r.aggregate.spine.is_empty()
-                })
-            {
-                let now_ms = now.max(1).saturating_mul(1000);
-                self.commit(|w| {
-                    let was_purged = w.is_bean_file_purged(file_id);
-                    w.trash_record(&id, now_ms)?;
-                    let _ = w.purge_record(&id)?;
-                    if !was_purged {
-                        w.clear_purged_bean_file_id(file_id);
-                    }
-                    Ok(())
-                })?;
-                self.detach_records_from_session(&BTreeSet::from([id.clone()]));
-            }
-            self.captures.unsaved_cleanup.remove(&id);
         }
-        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl CaptureHub {
+    pub(crate) fn test_sessions(&self) -> &BTreeMap<String, SpeechSession> {
+        &self.captures.sessions
     }
 
-    fn checkpoint_deferred_bean(&mut self, now: u64) {
-        self.captures.bean_sealed_events = self.device.checkpoint_deferred_bean(
-            BEAN_HARD_CAP_SLICES,
-            now,
-            self.captures.bean_sealed_events,
-        );
+    pub(crate) fn test_sessions_mut(&mut self) -> &mut BTreeMap<String, SpeechSession> {
+        &mut self.captures.sessions
     }
 
-    fn stage_bean_checkpoint_state(&mut self, file_id: u32, id: String) {
-        if let Some(vad) = &mut self.captures.all_day_vad {
-            vad.reset_segment();
-        }
-        self.finish_speech(&id);
-        self.captures.active.remove(&file_id);
+    pub(crate) fn test_active_captures(&self) -> &BTreeMap<u32, String> {
+        &self.captures.active
+    }
+
+    pub(crate) fn test_targets(&self) -> &VecDeque<(u32, String)> {
+        &self.captures.targets
+    }
+
+    pub(crate) fn test_push_target(&mut self, file_id: u32, id: String) {
         self.captures.targets.push_back((file_id, id));
     }
 
-    fn bean_rollover(
-        &mut self,
-        file_id: u32,
-        pcm16: &[u8],
-        info: &BeanCaptureStepInfo,
-    ) -> Result<Option<(u32, usize)>, String> {
-        if !self.active_capture.all_day_is_bean() || !info.realtime_file_matches {
-            return Ok(None);
-        }
-        const SAMPLES_PER_SLICE: u64 = ASR_SAMPLE_RATE as u64 * SliceMark::SLICE_DURATION_MS / 1000;
-        let slices = info.received_slices;
-        if let Some(cut) = self.flight_recorder.replay_bean_cut(
-            file_id,
-            info.total_slice_offset,
-            slices,
-            (pcm16.len() / (2 * SAMPLES_PER_SLICE as usize)) as u32,
-        ) {
-            // The recorded prefix is authoritative for replay's synthetic audio.
-            // A stream without a recorded silence cut still uses the wire hard cap.
-            let cut =
-                cut.or_else(|| (slices >= BEAN_HARD_CAP_SLICES).then_some(BEAN_HARD_CAP_SLICES));
-            return Ok(cut.map(|prefix| {
-                let tail_bytes = self.device.bean_realtime_suffix_pcm_bytes(slices - prefix);
-                (prefix, pcm16.len().saturating_sub(tail_bytes))
-            }));
-        }
-        let samples: Vec<_> = pcm16
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&bytes| i16::from_le_bytes(bytes))
-            .collect();
-
-        let vad = self.all_day_vad(ASR_SAMPLE_RATE)?;
-        let (used, decision) = vad.feed_until_rotation(&samples);
-        let boundary = vad.segment_samples();
-        let hard_cap = slices >= BEAN_HARD_CAP_SLICES;
-        if boundary != 0
-            && boundary.is_multiple_of(SAMPLES_PER_SLICE)
-            && boundary + (samples.len() - used) as u64 + info.queued_samples
-                == u64::from(slices) * SAMPLES_PER_SLICE
-        {
-            let boundary_slices = (boundary / SAMPLES_PER_SLICE) as u32;
-            if decision == SegmentDecision::RotateOnSilence
-                || (hard_cap && boundary_slices == BEAN_HARD_CAP_SLICES)
-            {
-                return Ok(Some((boundary_slices, used * 2)));
-            }
-        }
-        // Decoding gaps can invalidate PCM alignment. The raw slice clock still seals the prefix.
-        if info.is_last_audio_for_file && hard_cap {
-            let overflow_slices = slices - BEAN_HARD_CAP_SLICES;
-            let tail_bytes = self
-                .device
-                .bean_realtime_suffix_pcm_bytes(overflow_slices)
-                .min(overflow_slices as usize * SAMPLES_PER_SLICE as usize * 2)
-                .min(pcm16.len());
-            return Ok(Some((BEAN_HARD_CAP_SLICES, pcm16.len() - tail_bytes)));
-        }
-        self.all_day_vad(ASR_SAMPLE_RATE)?
-            .feed_pcm16(&samples[used..], SliceMark::position_ms(slices));
-        Ok(None)
-    }
-
-    fn ensure_capture(&mut self, file_id: u32, now: u64) -> Result<String, String> {
-        if let Some(id) = self.captures.active.get(&file_id) {
-            return Ok(id.clone());
-        }
-        let id = format!("live-{file_id}-{now}-{}", self.store.state().revision + 1);
-        let group = self.all_day_group(CaptureOrigin::Bean);
-        let bean_mode = self.active_capture.bean_single_shot_mode();
-        self.commit(|w| {
-            w.insert_record(
-                id.clone(),
-                format!("录音 {file_id}"),
-                RecordOrigin::Bean,
-                file_id,
-                now,
-                0,
-            )?;
-            if let Some(group) = &group {
-                w.group_all_day(&id, group.clone())?;
-            } else if let Some(cm) = bean_mode {
-                w.set_record_mode(&id, cm.to_record_mode())?;
-            }
-            Ok(())
-        })?;
-        if group.is_none() && bean_mode == Some(SingleShotMode::QuickNote) {
-            self.selection.selected_quick_note_record = Some(id.clone());
-        } else if group.is_none() && bean_mode == Some(SingleShotMode::Meeting) {
-            self.selection.selected_live_minutes_record = Some(id.clone());
-        }
-        self.captures.active.insert(file_id, id.clone());
-        Ok(id)
-    }
-    pub(crate) fn drive_analysis_queue(&mut self) {
-        if self.is_quitting() || self.env.is_replay_mode() {
-            return;
-        }
-        let _ = self.reclaim_stale_summaries();
-        if self.text_provider_configured() && !self.has_pending_in_lane(ProviderLane::Summary) {
-            if let Some(id) = self.auto_summarize.first().cloned() {
-                self.drive_next_auto_item(&id, true);
-            }
-        }
-        if !self.auto_transcribe.is_empty() {
-            // A later engine switch must not turn a local import into paid work.
-            let blocked_imports: Vec<_> = self
-                .auto_transcribe
-                .iter()
-                .filter(|id| self.record_speech_engine(id) == SpeechEngine::Cloud
-                    && self.device.dji_recording_source(id).is_some_and(|source|
-                        source == DjiRecordingSource::LocalImport
-                            || (source == DjiRecordingSource::CaseImport && (self.active_asr_key().is_empty()
-                                || self.ensure_meeting_audio_upload().is_err()))))
-                .cloned()
-                .collect();
-            for id in blocked_imports {
-                self.auto_transcribe.remove(&id);
-            }
-            let dji_importing = self.device.view().dji_case_importing;
-            let next_id = self
-                .auto_transcribe
-                .iter()
-                .find(|id| {
-                    if dji_importing && self.device.dji_recording_source(id).is_some() {
-                        // The other TX may still be joining this record.
-                        return false;
-                    }
-                    let engine = self.record_speech_engine(id);
-                    if engine == SpeechEngine::Cloud {
-                        !self.has_pending_in_lane(ProviderLane::Audio)
-                    } else {
-                        self.can_admit_local_file_speech(&engine)
-                    }
-                })
-                .cloned();
-            if let Some(id) = next_id {
-                self.drive_next_auto_item(&id, false);
-            }
-        }
-    }
-
-    fn drive_next_auto_item(&mut self, id: &str, summary: bool) {
-        let needed = self.store.record(id).is_some_and(|record| {
-            record.is_live()
-                && if summary {
-                    !record.aggregate.spine.is_empty()
-                        && (!matches!(record.analysis, AnalysisState::Ready { input_revision } if input_revision == record.content_revision)
-                            || record.is_minutes_stale())
-                } else {
-                    record.aggregate.spine.is_empty()
-                        || matches!(
-                            record.analysis,
-                            AnalysisState::Interrupted {
-                                stage: None | Some(AnalysisStage::Transcribing),
-                                ..
-                            }
-                        )
-                }
-        });
-        let result = if !needed {
-            Ok(())
-        } else if summary {
-            self.try_start_summary(id)
-        } else {
-            self.try_start_transcription(id)
+    pub(crate) fn test_set_all_day_bean(&mut self, run_id: &str) {
+        self.active = ActiveCaptureSession::AllDay {
+            run: AllDayRun {
+                id: run_id.to_owned(),
+                stopping: false,
+            },
+            source: AllDayActiveSource::Bean,
         };
-        let started = self.pending.values().any(|work| match work {
-            PendingWork::Transcription(key)
-            | PendingWork::Summary(key)
-            | PendingWork::LiveSummary { key, .. } => key.record_id == id,
-            PendingWork::Ask(_) => false,
-        });
-        if result.is_ok() || result.as_ref().is_err_and(|e| !e.retryable()) || started {
-            if summary {
-                self.auto_summarize.remove(id);
-            } else {
-                self.auto_transcribe.remove(id);
-            }
-        }
-        if let Err(error) = result {
-            self.set_error(error.message());
-        }
     }
 }
 
@@ -806,27 +1178,44 @@ mod tests {
         let mut runtime = KoeRuntime::open(&dir).unwrap();
         let now = 1_800_000_000;
 
-        runtime.start_all_day("microphone", String::new(), now).unwrap();
-        assert!(runtime.active_capture.all_day_is_microphone());
-        assert!(!runtime.active_capture.all_day_is_bean());
-        assert!(runtime.active_capture.microphone().is_some());
-        assert!(runtime.start_device_recording(now).is_err());
+        let deps = CaptureFlowDeps {
+            device: &mut runtime.device,
+            store: &runtime.store,
+            selection: &mut runtime.selection,
+            platform: &runtime.platform,
+            env: &runtime.env,
+            quitting: false,
+            now,
+        };
+        runtime
+            .capture
+            .start_all_day("microphone", String::new(), deps)
+            .unwrap();
+        assert!(runtime.capture.active.all_day_is_microphone());
+        assert!(!runtime.capture.active.all_day_is_bean());
+        assert!(runtime.capture.active.microphone().is_some());
+        assert!(runtime
+            .capture
+            .start_device_recording(&mut runtime.device, &runtime.env, false, false, now)
+            .is_err());
 
         let (session, slot) = runtime
-            .active_capture
+            .capture
+            .active
             .take_microphone()
             .expect("all-day microphone session");
         assert_eq!(slot, TakenMicSlot::AllDay);
-        assert!(runtime.active_capture.microphone().is_none());
-        assert!(runtime.active_capture.all_day_is_microphone());
+        assert!(runtime.capture.active.microphone().is_none());
+        assert!(runtime.capture.active.all_day_is_microphone());
         assert!(runtime
-            .active_capture
+            .capture
+            .active
             .all_day_run_for(CaptureOrigin::Microphone)
             .is_some());
 
-        runtime.active_capture.restore_microphone(session, slot);
-        assert!(runtime.active_capture.microphone().is_some());
-        assert!(runtime.active_capture.is_active_all_day_microphone());
+        runtime.capture.active.restore_microphone(session, slot);
+        assert!(runtime.capture.active.microphone().is_some());
+        assert!(runtime.capture.active.is_active_all_day_microphone());
 
         drop(runtime);
         let _ = std::fs::remove_dir_all(&dir);

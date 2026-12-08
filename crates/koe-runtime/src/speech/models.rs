@@ -44,12 +44,11 @@ impl KoeRuntime {
         if self.speech.preparation.is_some() {
             return Err("请等待当前模型准备结束；取消后也需等待后台确认".into());
         }
-        if self
-            .captures
-            .sessions
-            .values()
-            .any(|s| s.is_downloaded() && !s.is_terminal())
-        {
+        if self.capture.with_speech_sessions(|sessions| {
+            sessions
+                .values()
+                .any(|s| s.is_downloaded() && !s.is_terminal())
+        }) {
             return Err("请等待当前本机转写结束后切换模型".into());
         }
         let worker = self.speech.worker.as_ref().ok_or_else(|| {
@@ -83,12 +82,11 @@ impl KoeRuntime {
         Ok(())
     }
     pub(crate) fn cancel_speech_model(&mut self) {
-        if self
-            .captures
-            .sessions
-            .values()
-            .any(|s| s.is_downloaded() && !s.is_terminal())
-        {
+        if self.capture.with_speech_sessions(|sessions| {
+            sessions
+                .values()
+                .any(|s| s.is_downloaded() && !s.is_terminal())
+        }) {
             self.notice = Some("请先结束当前本机转写".into());
             return;
         }
@@ -209,21 +207,17 @@ impl KoeRuntime {
                 segments,
             } => {
                 if segments.is_empty() && !text.trim().is_empty() {
-                    let _ = self.local_asr_result(
-                        operation_id,
-                        text,
-                        0,
-                        self.captures
-                            .sessions
+                    let duration_ms = self.capture.with_speech_sessions(|sessions| {
+                        sessions
                             .values()
                             .find_map(|s| {
                                 s.local_operations()
                                     .and_then(|ops| ops.get(&operation_id))
                                     .map(|o| o.duration_ms)
                             })
-                            .unwrap_or(0),
-                        true,
-                    );
+                            .unwrap_or(0)
+                    });
+                    let _ = self.local_asr_result(operation_id, text, 0, duration_ms, true);
                 } else {
                     for segment in segments {
                         let _ = self.local_asr_result(

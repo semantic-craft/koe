@@ -28,47 +28,24 @@ impl KoeRuntime {
         if let Some(prefix) = self.record_custody_busy_reason(id) {
             return Err(format!("{prefix}删除"));
         }
-        let ask_cites_id =
-            |op: Option<u64>| -> bool { self.store.state().pending_ask_references(id, op) };
         let record_pending = self
             .store
             .record(id)
             .is_some_and(ProductRecord::has_pending_analysis);
-        let pending_work_busy = self.pending.values().any(|work| match work {
-            PendingWork::Transcription(key)
-            | PendingWork::Summary(key)
-            | PendingWork::LiveSummary { key, .. } => key.record_id == id,
-            PendingWork::Ask(op) => ask_cites_id(Some(*op)),
-        });
-        let completed_busy = self.completed.iter().any(|event| {
-            event.record_id == id
-                || (event.record_id == "ask"
-                    && match self.pending.get(&event.operation_id) {
-                        Some(PendingWork::Ask(op)) => ask_cites_id(Some(*op)),
-                        _ => ask_cites_id(None),
-                    })
-        });
-        if record_pending || ask_cites_id(None) || pending_work_busy || completed_busy {
+        let processing_busy = self
+            .processing
+            .has_pending_or_completed_work_for(id, &self.store);
+        if record_pending
+            || self.store.state().pending_ask_references(id, None)
+            || processing_busy
+        {
             return Err("这条记录仍在云端处理中，请等待完成后再删除".into());
         }
         Ok(())
     }
 
     pub(crate) fn active_runtime_audio_filenames(&self) -> BTreeSet<String> {
-        let mut files = BTreeSet::new();
-        if let Some(m) = self.active_capture.microphone() {
-            files.extend(m.audio_filenames());
-        }
-        for id in self
-            .captures
-            .active
-            .values()
-            .chain(self.captures.sessions.keys())
-            .chain(self.captures.targets.iter().map(|(_, rid)| rid))
-        {
-            files.insert(format!("{id}.wav"));
-            files.insert(format!("{id}.opus"));
-        }
+        let mut files = self.capture.active_audio_filenames();
         for filename in self.device.active_finalized_audio_filenames() {
             files.insert(filename);
         }
@@ -111,12 +88,7 @@ impl KoeRuntime {
         if removed_ids.is_empty() {
             return;
         }
-        for id in removed_ids {
-            self.auto_transcribe.remove(id);
-            self.auto_summarize.remove(id);
-        }
-        self.summary_validation_retried
-            .retain(|(rid, _)| !removed_ids.contains(rid));
+        self.processing.detach_records(removed_ids);
         let revealed = {
             let store = &self.store;
             self.selection.detach_records(removed_ids, |id| {

@@ -22,7 +22,8 @@ impl KoeRuntime {
             DispatchMessage::Intent(intent) => self.dispatch_intent(intent, now)?,
             DispatchMessage::Adapter(event) => self.dispatch_adapter_event(event, now)?,
         }
-        self.reconcile_capture_session();
+        self.capture
+            .reconcile_session(&self.root, &self.store, &self.device);
         Ok(())
     }
 
@@ -42,7 +43,7 @@ impl KoeRuntime {
                     .handle_dji_usb_event(DjiUsbAdapterEvent::OutboundAck { up_to_seq });
             }
             AdapterEvent::DjiVolumesChanged { volumes, batch } => self.dji_volumes_changed(volumes, batch, now)?,
-            AdapterEvent::SyncAudioInputs { inputs } => self.sync_audio_inputs(inputs)?,
+            AdapterEvent::SyncAudioInputs { inputs } => self.capture.sync_audio_inputs(inputs)?,
             AdapterEvent::SyncAppMetadata {
                 version,
                 build,
@@ -69,21 +70,29 @@ impl KoeRuntime {
                 session_id,
                 epoch,
                 clock_ns,
-            } => self.microphone_prepared(&record_id, &session_id, epoch, clock_ns)?,
-            AdapterEvent::ResumeMicrophone { clock_ns } => self.resume_microphone(clock_ns)?,
+            } => self
+                .capture
+                .microphone_prepared(&record_id, &session_id, epoch, clock_ns)?,
+            AdapterEvent::ResumeMicrophone { clock_ns } => {
+                self.capture.resume_microphone(clock_ns)?
+            }
             AdapterEvent::MicrophoneStarted {
                 record_id,
                 session_id,
                 lane,
                 sample_rate,
-            } => self.microphone_started(&record_id, &session_id, &lane, sample_rate)?,
+            } => self
+                .capture
+                .microphone_started(&self.root, &record_id, &session_id, &lane, sample_rate)?,
             AdapterEvent::MicrophonePaused {
                 record_id,
                 session_id,
                 lane,
                 sequence,
                 epoch,
-            } => self.microphone_paused(&record_id, &session_id, &lane, sequence, epoch)?,
+            } => self
+                .capture
+                .microphone_paused(&record_id, &session_id, &lane, sequence, epoch)?,
             AdapterEvent::MicrophoneStopped {
                 record_id,
                 session_id,
@@ -97,7 +106,9 @@ impl KoeRuntime {
                 lane,
                 message,
                 epoch,
-            } => self.microphone_failed(&record_id, &session_id, &lane, message, epoch),
+            } => self
+                .capture
+                .microphone_failed(&record_id, &session_id, &lane, message, epoch),
             AdapterEvent::LocalAsrReadiness { state, message } => {
                 self.local_asr_readiness(state, message)?
             }
@@ -145,7 +156,20 @@ impl KoeRuntime {
     fn dispatch_intent(&mut self, intent: HostIntent, now: u64) -> Result<(), String> {
         match intent {
             HostIntent::ImportDjiVolume { volume_id } => self.queue_case_import(&volume_id, now)?,
-            HostIntent::StartSystemAudioMeeting => self.start_system_audio_meeting(now)?,
+            HostIntent::StartSystemAudioMeeting => {
+                let quitting = self.is_quitting();
+                self.capture.start_system_audio_meeting(
+                    crate::capture::CaptureFlowDeps {
+                        device: &mut self.device,
+                        store: &self.store,
+                        selection: &mut self.selection,
+                        platform: &self.platform,
+                        env: &self.env,
+                        quitting,
+                        now,
+                    },
+                )?;
+            }
             HostIntent::MarkActiveCapture => self.mark_active_capture()?,
             HostIntent::SetDjiAutoStereoOnDualTx { enabled } => self.apply_dji_setting_intent(
                 DjiSettingInput::AutoStereoOnDualTx(enabled),
@@ -203,7 +227,20 @@ impl KoeRuntime {
                 self.promote_record_to_meeting(&record_id)?
             }
             HostIntent::StartCaptureMode { mode, stay_on_page } => {
-                self.start_capture_mode(mode, stay_on_page, now)?
+                let quitting = self.is_quitting();
+                self.capture.start_capture_mode(
+                    mode,
+                    stay_on_page,
+                    crate::capture::CaptureFlowDeps {
+                        device: &mut self.device,
+                        store: &self.store,
+                        selection: &mut self.selection,
+                        platform: &self.platform,
+                        env: &self.env,
+                        quitting,
+                        now,
+                    },
+                )?;
             }
             HostIntent::CaptureAction { action, clock_ns } => {
                 self.capture_action(action, clock_ns)?
@@ -213,11 +250,19 @@ impl KoeRuntime {
                 include_system,
                 clock_ns,
             } => self.start_microphone(input_id, include_system, clock_ns, now)?,
-            HostIntent::SelectCaptureSource { source } => self.select_capture_source(&source)?,
-            HostIntent::SetCaptureSystemAudio { enabled } => {
-                self.set_capture_system_audio(enabled)?
+            HostIntent::SelectCaptureSource { source } => {
+                let bean_recording = self.is_bean_meeting_recording();
+                self.capture.select_capture_source(&source, bean_recording)?;
             }
-            HostIntent::PauseMicrophone => self.pause_microphone()?,
+            HostIntent::SetCaptureSystemAudio { enabled } => {
+                let bean_recording = self.is_bean_meeting_recording();
+                self.capture.set_capture_system_audio(
+                    enabled,
+                    self.platform.supports_system_audio,
+                    bean_recording,
+                )?;
+            }
+            HostIntent::PauseMicrophone => self.capture.pause_microphone()?,
             HostIntent::StopMicrophone => self.stop_microphone(false)?,
             HostIntent::CancelMicrophone => self.stop_microphone(true)?,
             HostIntent::RetryMicrophoneSave => self.save_microphone()?,
@@ -425,9 +470,22 @@ impl KoeRuntime {
             HostIntent::PrepareSpeechModel { model_id } => self.prepare_speech_model(&model_id)?,
             HostIntent::CancelSpeechModel => self.cancel_speech_model(),
             HostIntent::StartAllDay { source, input_id } => {
-                self.start_all_day(&source, input_id.unwrap_or_default(), now)?
+                let quitting = self.is_quitting();
+                self.capture.start_all_day(
+                    &source,
+                    input_id.unwrap_or_default(),
+                    crate::capture::CaptureFlowDeps {
+                        device: &mut self.device,
+                        store: &self.store,
+                        selection: &mut self.selection,
+                        platform: &self.platform,
+                        env: &self.env,
+                        quitting,
+                        now,
+                    },
+                )?;
             }
-            HostIntent::StopAllDay => self.stop_all_day()?,
+            HostIntent::StopAllDay => self.capture.stop_all_day(&mut self.device, &self.env)?,
             HostIntent::Transcribe { record_id } => self.start_transcription(&record_id)?,
             HostIntent::SetMeetingAudioPolicy { policy } => self.set_meeting_audio_policy(&policy)?,
             HostIntent::Summarize { record_id } => self.start_summary(&record_id)?,
@@ -444,7 +502,7 @@ impl KoeRuntime {
                 chat_endpoint,
                 minutes_vocabulary,
             } => self.configure_provider(
-                crate::processing::provider_settings::ConfigureProviderParams {
+                crate::processing::ConfigureProviderParams {
                     api_key,
                     deepseek_api_key,
                     asr_provider,
@@ -521,7 +579,7 @@ impl KoeRuntime {
             HostIntent::DeviceDownload { file_id } => {
                 let quitting = self.is_quitting();
                 let store = &mut self.store;
-                let settings = &mut self.settings;
+                let processing = &mut self.processing;
                 self.device.download_ble_file(file_id, quitting, |fid| {
                     if store.state().is_bean_file_purged(fid) {
                         store
@@ -535,7 +593,7 @@ impl KoeRuntime {
                                     koe_client_services::product_store::StoreError::CommitUncertain(_)
                                         | koe_client_services::product_store::StoreError::Unavailable
                                 ) {
-                                    settings.mark_all_reopen_required();
+                                    processing.mark_reopen_required();
                                 }
                                 e.to_string()
                             })?;
@@ -560,7 +618,14 @@ impl KoeRuntime {
                 }
             }
             HostIntent::DeviceStart => {
-                self.start_device_recording(now)?;
+                let quitting = self.is_quitting();
+                self.capture.start_device_recording(
+                    &mut self.device,
+                    &self.env,
+                    quitting,
+                    self.store.requires_reopen(),
+                    now,
+                )?;
             }
             HostIntent::DeviceStop => {
                 self.stop_device_recording();
@@ -574,7 +639,7 @@ impl KoeRuntime {
         setting: DjiSettingInput<'_>,
         now: u64,
     ) -> Result<(), String> {
-        let locked = !self.active_capture.is_idle() || self.is_bean_meeting_recording();
+        let locked = !self.capture.view().is_idle || self.is_bean_meeting_recording();
         self.device
             .apply_dji_setting(&self.root, setting, locked, now)
     }

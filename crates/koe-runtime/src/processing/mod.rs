@@ -1,24 +1,61 @@
-pub(crate) mod app_update;
-pub(crate) mod dji_bleed;
+mod app_update;
 pub mod credentials;
-pub(crate) mod provider_settings;
+mod dji_bleed;
+mod provider_settings;
 
+pub(crate) use dji_bleed::{merge_segments, SpeakerEnergy};
+pub(crate) use provider_settings::ConfigureProviderParams;
+
+use crate::device::DeviceHub;
 use crate::*;
 use koe_client_providers::{
-    AsrTransportMode, ProviderConfig, ProviderLane, ProviderOutput, ProviderRequest, ProviderTask,
-    ThinkingMode,
+    AsrTransportMode, ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput, ProviderPool,
+    ProviderRequest, ProviderTask, ThinkingMode,
 };
-use koe_client_services::product_store::StoreError;
+use koe_client_services::product_store::{ProductStore, StoreError};
 use koe_engine::minutes::{
     build_meeting_minutes_system_prompt, parse_meeting_minutes_json, MinutesValidationError,
 };
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
 use std::time::Duration;
+
+#[derive(Clone)]
+struct DualTranscriptionPlan {
+    energy: Vec<SpeakerEnergy>,
+    tracks: Vec<TrackTranscriptionSpec>,
+    current_index: usize,
+    collected: Vec<koe_client_providers::TranscriptSegment>,
+}
+
+#[derive(Clone)]
+enum PendingWork {
+    Transcription(RequestKey),
+    Summary(RequestKey),
+    LiveSummary {
+        key: RequestKey,
+        sources: koe_engine::domain::UtteranceSpine,
+    },
+    Ask(u64),
+}
+
+impl PendingWork {
+    const fn lane(&self) -> ProviderLane {
+        match self {
+            Self::Transcription(_) => ProviderLane::Audio,
+            Self::Summary(_) | Self::LiveSummary { .. } => ProviderLane::Summary,
+            Self::Ask(_) => ProviderLane::Ask,
+        }
+    }
+}
 
 enum CompletionError {
     Save(StoreError),
     Invalid(String),
     InvalidMinutesJson(String),
 }
+
 impl From<StoreError> for CompletionError {
     fn from(error: StoreError) -> Self {
         Self::Save(error)
@@ -47,30 +84,35 @@ fn invalid_minutes(error: MinutesValidationError) -> CompletionError {
     }
 }
 
-pub(crate) enum StartError {
+enum StartError {
     Storage(StoreError),
     Other(String),
 }
+
 impl From<StoreError> for StartError {
     fn from(error: StoreError) -> Self {
         Self::Storage(error)
     }
 }
+
 impl From<String> for StartError {
     fn from(error: String) -> Self {
         Self::Other(error)
     }
 }
+
 impl From<&str> for StartError {
     fn from(error: &str) -> Self {
         Self::Other(error.into())
     }
 }
+
 impl StartError {
-    pub fn retryable(&self) -> bool {
+    fn retryable(&self) -> bool {
         matches!(self, Self::Storage(error) if !matches!(error, StoreError::Domain(_)))
     }
-    pub fn message(&self) -> String {
+
+    fn message(&self) -> String {
         match self {
             Self::Storage(error) => error.to_string(),
             Self::Other(error) => error.clone(),
@@ -78,28 +120,297 @@ impl StartError {
     }
 }
 
-impl KoeRuntime {
-    pub(crate) fn text_provider_configured(&self) -> bool {
-        if !self.active_llm_key().is_empty() {
-            return true;
-        }
-        is_loopback_http_endpoint(&self.store.state().provider.chat_endpoint)
+pub(crate) struct ProcessingView<'a> {
+    pub pending_count: usize,
+    pub completed_count: usize,
+    pub has_pending_or_completed: bool,
+    pub summary_busy: bool,
+    pub audio_policy_error: Option<&'a str>,
+    pub qwen_ready: bool,
+    pub deepseek_ready: bool,
+    pub credentials_isolated: bool,
+    pub credential_state: &'static str,
+    pub deepseek_credential_state: &'static str,
+    pub text_provider_configured: bool,
+    pub cloud_asr_configured: bool,
+    pub app_version: String,
+    pub app_build: &'a str,
+}
+
+pub(crate) struct ProcessingHub {
+    provider: ProviderPool,
+    app_update: app_update::AppUpdateState,
+    settings: provider_settings::ProviderSettings,
+    credentials: Box<dyn credentials::CredentialStore>,
+    pending: BTreeMap<u64, PendingWork>,
+    dual_transcriptions: BTreeMap<(String, u64), DualTranscriptionPlan>,
+    completed: VecDeque<ProviderEvent>,
+    auto_transcribe: BTreeSet<String>,
+    auto_summarize: BTreeSet<String>,
+    summary_validation_retried: BTreeSet<(String, u64)>,
+    next_job: u64,
+    audio_policy_error: Option<String>,
+}
+
+struct PollContext<'a> {
+    store: &'a mut ProductStore,
+    device: &'a DeviceHub,
+    root: &'a Path,
+    quitting: bool,
+    eff_now: u64,
+    replay_mode: bool,
+    error: &'a mut Option<RuntimeError>,
+    notice: &'a mut Option<String>,
+    drain_error: &'a mut Option<String>,
+}
+
+impl ProcessingHub {
+    pub(crate) fn open(credentials: Box<dyn credentials::CredentialStore>) -> Result<Self, String> {
+        Ok(Self {
+            provider: ProviderPool::new()?,
+            app_update: Default::default(),
+            settings: Default::default(),
+            credentials,
+            pending: BTreeMap::new(),
+            dual_transcriptions: BTreeMap::new(),
+            completed: VecDeque::new(),
+            auto_transcribe: BTreeSet::new(),
+            auto_summarize: BTreeSet::new(),
+            summary_validation_retried: BTreeSet::new(),
+            next_job: 1,
+            audio_policy_error: None,
+        })
     }
-    fn ensure_configured(&self) -> Result<(), String> {
-        if !self.text_provider_configured() {
+
+    pub(crate) fn view<'a>(&'a self, store: &'a ProductStore) -> ProcessingView<'a> {
+        ProcessingView {
+            pending_count: self.pending.len(),
+            completed_count: self.completed.len(),
+            has_pending_or_completed: !self.pending.is_empty() || !self.completed.is_empty(),
+            summary_busy: self.has_pending_in_lane(ProviderLane::Summary),
+            audio_policy_error: self.audio_policy_error.as_deref(),
+            qwen_ready: self.qwen_ready(),
+            deepseek_ready: self.deepseek_ready(),
+            credentials_isolated: self.credentials_isolated(),
+            credential_state: self.credential_state(store),
+            deepseek_credential_state: self.deepseek_credential_state(store),
+            text_provider_configured: self.text_provider_configured_for(store),
+            cloud_asr_configured: self.cloud_asr_configured_for(store),
+            app_version: self.current_app_version(),
+            app_build: self.current_app_build(),
+        }
+    }
+
+    pub(crate) fn alloc_job_id(&mut self) -> u64 {
+        let id = self.next_job;
+        self.next_job += 1;
+        id
+    }
+
+    pub(crate) fn mark_reopen_required(&mut self) {
+        self.settings.mark_all_reopen_required();
+    }
+
+    pub(crate) fn enqueue_auto_transcribe(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.auto_transcribe.extend(ids);
+    }
+
+    pub(crate) fn queue_auto_summarize(&mut self, id: String) {
+        self.auto_summarize.insert(id);
+    }
+
+    pub(crate) fn is_auto_transcribe_queued(&self, id: &str) -> bool {
+        self.auto_transcribe.contains(id)
+    }
+
+    pub(crate) fn is_auto_summarize_queued(&self, id: &str) -> bool {
+        self.auto_summarize.contains(id)
+    }
+
+    pub(crate) fn has_pending_transcription(&self, id: &str) -> bool {
+        self.pending
+            .values()
+            .any(|work| matches!(work, PendingWork::Transcription(key) if key.record_id == id))
+    }
+
+    pub(crate) fn has_pending_summary(&self, id: &str) -> bool {
+        self.pending.values().any(|work| {
+            matches!(
+                work,
+                PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. }
+                    if key.record_id == id
+            )
+        })
+    }
+
+    pub(crate) fn is_transcription_pending(&self, id: &str) -> bool {
+        self.has_pending_transcription(id)
+            || self.completed.iter().any(|event| {
+                event.record_id == id
+                    && matches!(
+                        self.pending.get(&event.operation_id),
+                        Some(PendingWork::Transcription(_))
+                    )
+            })
+            || self.auto_transcribe.contains(id)
+    }
+
+    pub(crate) fn has_pending_or_completed_work_for(&self, id: &str, store: &ProductStore) -> bool {
+        let ask_cites_id = |op: Option<u64>| store.state().pending_ask_references(id, op);
+        let pending_work_busy = self.pending.values().any(|work| match work {
+            PendingWork::Transcription(key)
+            | PendingWork::Summary(key)
+            | PendingWork::LiveSummary { key, .. } => key.record_id == id,
+            PendingWork::Ask(op) => ask_cites_id(Some(*op)),
+        });
+        let completed_busy = self.completed.iter().any(|event| {
+            event.record_id == id
+                || (event.record_id == "ask"
+                    && match self.pending.get(&event.operation_id) {
+                        Some(PendingWork::Ask(op)) => ask_cites_id(Some(*op)),
+                        _ => ask_cites_id(None),
+                    })
+        });
+        pending_work_busy || completed_busy
+    }
+
+    pub(crate) fn has_queued_auto_work(
+        &self,
+        store: &ProductStore,
+        record_engine: impl Fn(&str) -> SpeechEngine,
+        cloud_upload_ok: bool,
+    ) -> bool {
+        (!self.auto_summarize.is_empty() && self.text_provider_configured_for(store))
+            || (!self.auto_transcribe.is_empty()
+                && self.auto_transcribe.iter().any(|id| {
+                    let engine = record_engine(id);
+                    engine != SpeechEngine::Cloud
+                        || (self.cloud_asr_configured_for(store) && cloud_upload_ok)
+                }))
+    }
+
+    pub(crate) fn detach_records(&mut self, removed_ids: &BTreeSet<String>) {
+        for id in removed_ids {
+            self.auto_transcribe.remove(id);
+            self.auto_summarize.remove(id);
+        }
+        self.summary_validation_retried
+            .retain(|(rid, _)| !removed_ids.contains(rid));
+    }
+
+    pub(crate) fn pending_mcp_jobs(&self) -> Vec<Value> {
+        self.pending
+            .iter()
+            .map(|(op_id, work)| match work {
+                PendingWork::Transcription(key) => {
+                    json!({"operationId": op_id, "kind": "transcription", "recordId": key.record_id})
+                }
+                PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. } => {
+                    json!({"operationId": op_id, "kind": "summary", "recordId": key.record_id})
+                }
+                PendingWork::Ask(op) => {
+                    json!({"operationId": op_id, "kind": "ask", "askOperation": op})
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn revoke_cloud_for_audio_policy(
+        &mut self,
+        keep_auto_transcribe: impl Fn(&str) -> bool,
+    ) -> Result<(), String> {
+        self.audio_policy_error = Some("音频上传已暂停；策略尚未保存，请重新设置。".into());
+        self.auto_transcribe.retain(|id| keep_auto_transcribe(id));
+        let jobs: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(id, work)| matches!(work, PendingWork::Transcription(_)).then_some(*id))
+            .collect();
+        if !jobs.is_empty() {
+            let cancelled = self.provider.cancel_audio();
+            self.pending.retain(|id, _| !jobs.contains(id));
+            self.completed
+                .retain(|event| !jobs.contains(&event.operation_id));
+            cancelled?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_audio_policy_error(&mut self) {
+        self.audio_policy_error = None;
+    }
+
+    pub(crate) fn dequeue_auto_transcribe(&mut self, id: &str) {
+        self.auto_transcribe.remove(id);
+    }
+
+    fn next_auto_summarize_id(&self, store: &ProductStore) -> Option<String> {
+        if self.text_provider_configured_for(store)
+            && !self.has_pending_in_lane(ProviderLane::Summary)
+        {
+            self.auto_summarize.first().cloned()
+        } else {
+            None
+        }
+    }
+
+    fn retain_and_list_auto_transcribe(
+        &mut self,
+        is_blocked_cloud_import: impl Fn(&str) -> bool,
+    ) -> (bool, Vec<String>) {
+        if self.auto_transcribe.is_empty() {
+            return (false, Vec::new());
+        }
+        let blocked_imports: Vec<_> = self
+            .auto_transcribe
+            .iter()
+            .filter(|id| is_blocked_cloud_import(id))
+            .cloned()
+            .collect();
+        for id in blocked_imports {
+            self.auto_transcribe.remove(&id);
+        }
+        (
+            self.has_pending_in_lane(ProviderLane::Audio),
+            self.auto_transcribe.iter().cloned().collect(),
+        )
+    }
+
+    fn commit_auto_item_result(&mut self, id: &str, summary: bool, result: &Result<(), StartError>) {
+        let started = self.pending.values().any(|work| match work {
+            PendingWork::Transcription(key)
+            | PendingWork::Summary(key)
+            | PendingWork::LiveSummary { key, .. } => key.record_id == id,
+            PendingWork::Ask(_) => false,
+        });
+        if result.is_ok() || result.as_ref().is_err_and(|e| !e.retryable()) || started {
+            if summary {
+                self.auto_summarize.remove(id);
+            } else {
+                self.auto_transcribe.remove(id);
+            }
+        }
+    }
+
+    fn audio_lane_busy(&self) -> bool {
+        self.has_pending_in_lane(ProviderLane::Audio)
+    }
+
+    fn ensure_configured(&self, store: &ProductStore) -> Result<(), String> {
+        if !self.text_provider_configured_for(store) {
             Err("请先在模型设置中配置服务与 API Key；录音和文字已保存在本机".into())
         } else {
             Ok(())
         }
     }
 
-    pub(crate) fn has_pending_in_lane(&self, lane: ProviderLane) -> bool {
+    fn has_pending_in_lane(&self, lane: ProviderLane) -> bool {
         self.pending.values().any(|work| work.lane() == lane)
     }
 
-    fn is_stale_summary(&self, work: &PendingWork) -> bool {
+    fn is_stale_summary(&self, store: &ProductStore, work: &PendingWork) -> bool {
         match work {
-            PendingWork::Summary(key) => self.store.record(&key.record_id).is_none_or(|r| {
+            PendingWork::Summary(key) => store.record(&key.record_id).is_none_or(|r| {
                 !r.is_live()
                     || r.content_revision != key.input_revision
                     || !matches!(
@@ -110,22 +421,21 @@ impl KoeRuntime {
                         } if cur == key
                     )
             }),
-            PendingWork::LiveSummary { key, .. } => self
-                .store
-                .record(&key.record_id)
-                .is_none_or(|r| !r.is_live()),
+            PendingWork::LiveSummary { key, .. } => {
+                store.record(&key.record_id).is_none_or(|r| !r.is_live())
+            }
             PendingWork::Transcription(_) | PendingWork::Ask(_) => false,
         }
     }
 
-    pub(crate) fn reclaim_stale_summaries(&mut self) -> Result<(), String> {
+    pub(crate) fn reclaim_stale_summaries(&mut self, store: &ProductStore) {
         let stale_ids: Vec<u64> = self
             .pending
             .iter()
-            .filter_map(|(&id, work)| self.is_stale_summary(work).then_some(id))
+            .filter_map(|(&id, work)| self.is_stale_summary(store, work).then_some(id))
             .collect();
         if stale_ids.is_empty() {
-            return Ok(());
+            return;
         }
         for &id in &stale_ids {
             self.provider.cancel(ProviderLane::Summary, id);
@@ -133,6 +443,663 @@ impl KoeRuntime {
         }
         self.completed
             .retain(|event| !stale_ids.contains(&event.operation_id));
+    }
+
+    fn minutes_system_prompt(store: &ProductStore) -> String {
+        build_meeting_minutes_system_prompt(
+            "zh",
+            &[],
+            Some(MINUTES_INSTRUCTIONS),
+            &store.state().provider.minutes_vocabulary,
+        )
+    }
+
+    fn asr_config(&self, store: &ProductStore) -> ProviderConfig {
+        let cfg = store.state().provider;
+        let asr_mode = match cfg.asr_provider {
+            CloudAsrProvider::DeepSeek => AsrTransportMode::DeepSeekHttp,
+            CloudAsrProvider::Qwen => match cfg.asr_model.trim() {
+                QWEN_FLASH_ASR_MODEL => AsrTransportMode::DashScopeFlashHttp,
+                QWEN_FILETRANS_ASR_MODEL => AsrTransportMode::DashScopeFiletransHttp,
+                _ => AsrTransportMode::DashScopeWebSocket,
+            },
+        };
+        let model = if cfg.asr_provider == CloudAsrProvider::DeepSeek {
+            String::new()
+        } else if cfg.asr_model.trim().is_empty() {
+            DEFAULT_ASR_MODEL.into()
+        } else {
+            cfg.asr_model.clone()
+        };
+        ProviderConfig::new(
+            cfg.asr_endpoint.clone(),
+            model,
+            self.active_asr_key_for(store).to_owned(),
+        )
+        .with_asr_mode(asr_mode)
+    }
+
+    fn chat_config(&self, store: &ProductStore) -> ProviderConfig {
+        let cfg = store.state().provider;
+        let thinking = match cfg.llm_provider {
+            LlmProvider::DeepSeek => Some(ThinkingMode::DeepSeek(cfg.enable_thinking)),
+            LlmProvider::Custom => None,
+        };
+        ProviderConfig::new(
+            cfg.chat_endpoint.clone(),
+            cfg.model.clone(),
+            self.active_llm_key_for(store).to_owned(),
+        )
+        .with_thinking(thinking)
+    }
+
+    fn defer_failure(&mut self, id: &str, pending: PendingWork, error: &str) {
+        let operation_id = self.alloc_job_id();
+        self.pending.insert(operation_id, pending);
+        self.completed.push_back(ProviderEvent {
+            operation_id,
+            record_id: id.into(),
+            result: Err(error.into()),
+        });
+    }
+
+    fn submit(
+        &mut self,
+        replay_mode: bool,
+        id: &str,
+        config: ProviderConfig,
+        task: ProviderTask,
+        timeout: Duration,
+        pending: PendingWork,
+    ) -> Result<(), String> {
+        if replay_mode {
+            return Ok(());
+        }
+        let operation_id = self.alloc_job_id();
+        let lane = pending.lane();
+        self.provider.submit(
+            lane,
+            ProviderRequest {
+                operation_id,
+                record_id: id.into(),
+                config,
+                task,
+                timeout,
+            },
+        )?;
+        self.pending.insert(operation_id, pending);
+        Ok(())
+    }
+
+    fn submit_cloud_transcription(
+        &mut self,
+        store: &mut ProductStore,
+        replay_mode: bool,
+        id: &str,
+        pcm16: Vec<u8>,
+        dji_tracks: Option<Vec<TrackTranscriptionSpec>>,
+    ) -> Result<(), StartError> {
+        let timeout = Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
+        let key = self
+            .commit_provider(store, |w| {
+                w.bind_speech_engine(id, SpeechEngine::Cloud)?;
+                w.begin_analysis(id, AnalysisStage::Transcribing)
+            })
+            .map_err(StartError::Other)?;
+        if let Some(tracks) = dji_tracks {
+            self.dual_transcriptions.insert(
+                (key.record_id.clone(), key.attempt),
+                DualTranscriptionPlan {
+                    energy: if tracks.len() == 2 {
+                        vec![SpeakerEnergy::new(
+                            &tracks[0].speaker,
+                            tracks[0].offset_ms,
+                            &pcm16,
+                        )]
+                    } else {
+                        Vec::new()
+                    },
+                    tracks,
+                    current_index: 0,
+                    collected: Vec::new(),
+                },
+            );
+        }
+        let config = self.asr_config(store);
+        let result = self.submit(
+            replay_mode,
+            id,
+            config,
+            ProviderTask::TranscribePcm16 { pcm16 },
+            timeout,
+            PendingWork::Transcription(key.clone()),
+        );
+        if let Err(error) = &result {
+            self.dual_transcriptions
+                .remove(&(key.record_id.clone(), key.attempt));
+            self.defer_failure(id, PendingWork::Transcription(key), error);
+        } else {
+            self.auto_transcribe.remove(id);
+        }
+        result.map_err(StartError::Other)
+    }
+
+    fn start_summary_job(
+        &mut self,
+        store: &mut ProductStore,
+        replay_mode: bool,
+        id: &str,
+    ) -> Result<(), StartError> {
+        if replay_mode {
+            return Ok(());
+        }
+        self.ensure_configured(store)?;
+        let record = store.record(id).ok_or("记录不存在")?;
+        record.ensure_live().map_err(|e| e.to_string())?;
+        if record.aggregate.spine.is_empty() {
+            return Err("这条录音还没有文字，请先转写".into());
+        }
+        let sources = record.aggregate.spine.format_cited_sources().join("\n");
+        self.reclaim_stale_summaries(store);
+        if self.has_pending_in_lane(ProviderLane::Summary) {
+            return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
+        }
+        let system = Self::minutes_system_prompt(store);
+        let key = store.transact(|w| w.begin_analysis(id, AnalysisStage::Summarizing))?;
+        let config = self.chat_config(store);
+        let result = self.submit(
+            replay_mode,
+            id,
+            config,
+            ProviderTask::Chat {
+                system,
+                user: format!("带编号原话：\n{sources}"),
+            },
+            Duration::from_secs(180),
+            PendingWork::Summary(key.clone()),
+        );
+        if let Err(error) = &result {
+            self.defer_failure(id, PendingWork::Summary(key), error);
+        }
+        result.map_err(StartError::Other)
+    }
+
+    fn start_live_summary_job(
+        &mut self,
+        store: &mut ProductStore,
+        replay_mode: bool,
+        id: &str,
+        on_dispatched: impl FnOnce(&RequestKey),
+    ) -> Result<(), StartError> {
+        if replay_mode {
+            return Ok(());
+        }
+        self.ensure_configured(store)?;
+        self.reclaim_stale_summaries(store);
+        if self.has_pending_in_lane(ProviderLane::Summary) {
+            return Err("已有云端任务正在处理，请稍后重试".into());
+        }
+        let record = store.record(id).ok_or("记录不存在")?;
+        record.ensure_live().map_err(|e| e.to_string())?;
+        if record.aggregate.spine.is_empty() {
+            return Err("这条录音还没有文字，请先转写".into());
+        }
+        let sources = record.aggregate.spine.clone();
+        let source_text = sources.format_cited_sources().join("\n");
+        let system = Self::minutes_system_prompt(store);
+        let key = store.transact(|w| w.begin_live_summary(id))?;
+        on_dispatched(&key);
+        let pending = PendingWork::LiveSummary { key, sources };
+        let config = self.chat_config(store);
+        let result = self.submit(
+            replay_mode,
+            id,
+            config,
+            ProviderTask::Chat {
+                system,
+                user: format!("录音仍在继续。\n\n带编号原话：\n{source_text}"),
+            },
+            Duration::from_secs(180),
+            pending.clone(),
+        );
+        if let Err(error) = &result {
+            self.defer_failure(id, pending, error);
+        }
+        result.map_err(StartError::Other)
+    }
+
+    fn start_ask_job(
+        &mut self,
+        store: &mut ProductStore,
+        replay_mode: bool,
+        scope: SearchScope,
+        question: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        let local = !self.text_provider_configured_for(store) || replay_mode;
+        if !local && self.has_pending_in_lane(ProviderLane::Ask) {
+            return Err("已有云端问答正在处理，请稍后重试".into());
+        }
+        let request = store
+            .begin_ask(scope, question, now, local)
+            .map_err(|error| {
+                if store.requires_reopen() {
+                    self.settings.mark_all_reopen_required();
+                }
+                error.to_string()
+            })?;
+        let Some(request) = request else {
+            return Ok(());
+        };
+        let config = self.chat_config(store);
+        let result = self.submit(
+            replay_mode,
+            "ask",
+            config,
+            ProviderTask::Chat {
+                system: request.system_prompt,
+                user: format!("{}\n\n{}", request.source_text, request.instruction),
+            },
+            Duration::from_secs(180),
+            PendingWork::Ask(request.operation),
+        );
+        if let Err(error) = &result {
+            self.defer_failure("ask", PendingWork::Ask(request.operation), error);
+        }
+        result
+    }
+
+    fn poll(&mut self, mut ctx: PollContext<'_>) -> bool {
+        let events = self.provider.poll();
+        let mut changed = false;
+        for event in events {
+            if self.handle_app_update_event(&event, ctx.eff_now, ctx.notice) {
+                changed = true;
+            } else {
+                changed = true;
+                self.completed.push_back(event);
+            }
+        }
+        while let Some(event) = self.completed.front().cloned() {
+            let Some(work) = self.pending.get(&event.operation_id).cloned() else {
+                self.completed.pop_front();
+                continue;
+            };
+            let result = match &event.result {
+                Ok(output) => self.apply_output(&mut ctx, &work, &event.record_id, output.clone()),
+                Err(error) => Err(CompletionError::Invalid(error.clone())),
+            };
+            let succeeded = result.is_ok();
+            match result {
+                Err(CompletionError::Save(error)) if !matches!(error, StoreError::Domain(_)) => {
+                    let message = format!("结果等待保存，正在保留本次云端返回：{error}");
+                    *ctx.drain_error = Some(message.clone());
+                    *ctx.error = Some(RuntimeError::External(message));
+                    break;
+                }
+                Err(CompletionError::Save(StoreError::Domain(
+                    ProductError::StaleRequest
+                    | ProductError::UnknownRecord
+                    | ProductError::RecordTrashed,
+                ))) => {
+                    if let PendingWork::Ask(operation) = work {
+                        if ctx
+                            .store
+                            .state()
+                            .pending_ask
+                            .is_some_and(|request| request.operation == operation)
+                        {
+                            if let Err(error) = self.commit_provider(ctx.store, |w| {
+                                w.fail_ask(operation, "来源在回答期间更新，请重新提问")
+                            }) {
+                                *ctx.error = Some(RuntimeError::External(error));
+                                break;
+                            }
+                        }
+                    }
+                    if let PendingWork::LiveSummary { ref key, .. } = work {
+                        match ctx
+                            .store
+                            .transact(|w| w.fail_live_summary(key, "原文已更新，等待下一轮整理"))
+                        {
+                            Ok(())
+                            | Err(StoreError::Domain(
+                                ProductError::StaleRequest
+                                | ProductError::UnknownRecord
+                                | ProductError::RecordTrashed,
+                            )) => {}
+                            Err(error) => {
+                                let message = error.to_string();
+                                *ctx.drain_error = Some(message.clone());
+                                *ctx.error = Some(RuntimeError::External(message));
+                                break;
+                            }
+                        }
+                    }
+                    if let PendingWork::Transcription(ref key) = work {
+                        self.dual_transcriptions
+                            .remove(&(key.record_id.clone(), key.attempt));
+                    }
+                    *ctx.error = None;
+                    *ctx.notice = Some("记录已更新，过期的处理结果已忽略".into());
+                }
+                Err(error) => {
+                    if let PendingWork::Transcription(ref key) = work {
+                        self.dual_transcriptions
+                            .remove(&(key.record_id.clone(), key.attempt));
+                    }
+                    let is_invalid_minutes_json =
+                        matches!(error, CompletionError::InvalidMinutesJson(_));
+                    let error = match error {
+                        CompletionError::Save(e) => e.to_string(),
+                        CompletionError::Invalid(e) | CompletionError::InvalidMinutesJson(e) => e,
+                    };
+                    let recorded = match &work {
+                        PendingWork::Transcription(key) | PendingWork::Summary(key) => {
+                            ctx.store.transact(|w| w.fail_analysis(key, &error))
+                        }
+                        PendingWork::LiveSummary { key, .. } => {
+                            ctx.store.transact(|w| w.fail_live_summary(key, &error))
+                        }
+                        PendingWork::Ask(operation) => {
+                            ctx.store.transact(|w| w.fail_ask(*operation, &error))
+                        }
+                    };
+                    match recorded {
+                        Err(StoreError::Domain(
+                            ProductError::StaleRequest
+                            | ProductError::UnknownRecord
+                            | ProductError::RecordTrashed,
+                        )) => {
+                            *ctx.notice = Some("已忽略过期请求的失败结果".into());
+                        }
+                        Err(save_error) => {
+                            let message = save_error.to_string();
+                            *ctx.drain_error = Some(message.clone());
+                            *ctx.error = Some(RuntimeError::External(message));
+                            break;
+                        }
+                        Ok(()) => {
+                            if is_invalid_minutes_json {
+                                if let PendingWork::Summary(ref key) = work {
+                                    if !ctx.quitting
+                                        && self.text_provider_configured_for(ctx.store)
+                                        && self.summary_validation_retried.insert((
+                                            key.record_id.clone(),
+                                            key.input_revision,
+                                        ))
+                                    {
+                                        *ctx.error = None;
+                                        *ctx.notice = Some(
+                                            "模型返回的纪要格式异常，正在自动重试一次…".into(),
+                                        );
+                                        self.auto_summarize.insert(key.record_id.clone());
+                                    } else {
+                                        *ctx.error = Some(RuntimeError::External(error));
+                                    }
+                                } else {
+                                    *ctx.error = Some(RuntimeError::External(error));
+                                }
+                            } else {
+                                *ctx.error = Some(RuntimeError::External(error));
+                            }
+                        }
+                    }
+                }
+                Ok(()) => {
+                    if let PendingWork::Summary(ref key) = work {
+                        self.summary_validation_retried
+                            .remove(&(key.record_id.clone(), key.input_revision));
+                    }
+                    *ctx.error = None;
+                }
+            }
+            self.completed.pop_front();
+            self.pending.remove(&event.operation_id);
+            changed = true;
+            if succeeded {
+                if let PendingWork::Transcription(key) = work {
+                    if !self
+                        .dual_transcriptions
+                        .contains_key(&(key.record_id.clone(), key.attempt))
+                    {
+                        self.auto_summarize.insert(key.record_id);
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn apply_output(
+        &mut self,
+        ctx: &mut PollContext<'_>,
+        work: &PendingWork,
+        id: &str,
+        output: ProviderOutput,
+    ) -> Result<(), CompletionError> {
+        match (work, output) {
+            (PendingWork::Transcription(key), ProviderOutput::Transcript { segments })
+                if id == key.record_id =>
+            {
+                let provider_tag = match ctx.store.state().provider.asr_provider {
+                    CloudAsrProvider::DeepSeek => "deepseek",
+                    CloudAsrProvider::Qwen => "dashscope",
+                };
+                let dual_key = (key.record_id.clone(), key.attempt);
+                if let Some(mut plan) = self.dual_transcriptions.remove(&dual_key) {
+                    if let Some(track) = plan.tracks.get(plan.current_index) {
+                        for mut seg in segments {
+                            seg.start_ms = seg.start_ms.saturating_add(track.offset_ms);
+                            seg.end_ms = seg.end_ms.saturating_add(track.offset_ms);
+                            seg.speaker = Some(track.speaker.clone());
+                            plan.collected.push(seg);
+                        }
+                    }
+                    plan.current_index += 1;
+                    if let Some(next_track) = plan.tracks.get(plan.current_index) {
+                        let pcm16 = ctx
+                            .device
+                            .decode_transcription_pcm(ctx.root, &next_track.asset_id)
+                            .map_err(CompletionError::Invalid)?;
+                        let timeout =
+                            Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
+                        plan.energy.push(SpeakerEnergy::new(
+                            &next_track.speaker,
+                            next_track.offset_ms,
+                            &pcm16,
+                        ));
+                        let config = self.asr_config(ctx.store);
+                        self.dual_transcriptions.insert(dual_key.clone(), plan);
+                        if let Err(error) = self.submit(
+                            ctx.replay_mode,
+                            id,
+                            config,
+                            ProviderTask::TranscribePcm16 { pcm16 },
+                            timeout,
+                            PendingWork::Transcription(key.clone()),
+                        ) {
+                            self.dual_transcriptions.remove(&dual_key);
+                            return Err(CompletionError::Invalid(error));
+                        }
+                        return Ok(());
+                    }
+                    if plan.collected.is_empty() {
+                        return Err(CompletionError::Invalid(
+                            "未识别到语音，录音仍已保留".into(),
+                        ));
+                    }
+                    merge_segments(&plan.energy, &mut plan.collected);
+                    for (index, segment) in plan.collected.iter().enumerate() {
+                        accept_transcript_segment(
+                            ctx.store,
+                            key,
+                            &index.to_string(),
+                            segment,
+                            provider_tag,
+                        )?;
+                    }
+                    ctx.store.transact(|w| w.finish_transcription(key))?;
+                    *ctx.notice = Some("转写完成".into());
+                    return Ok(());
+                }
+                if segments.is_empty() {
+                    return Err(CompletionError::Invalid(
+                        "未识别到语音，录音仍已保留".into(),
+                    ));
+                }
+                for (index, segment) in segments.iter().enumerate() {
+                    accept_transcript_segment(
+                        ctx.store,
+                        key,
+                        &index.to_string(),
+                        segment,
+                        provider_tag,
+                    )?;
+                }
+                ctx.store.transact(|w| w.finish_transcription(key))?;
+                *ctx.notice = Some("转写完成".into());
+            }
+            (PendingWork::Summary(key), ProviderOutput::Chat { text }) if id == key.record_id => {
+                let record = ctx
+                    .store
+                    .record(id)
+                    .ok_or(StoreError::Domain(ProductError::UnknownRecord))?;
+                record.ensure_live().map_err(StoreError::Domain)?;
+                if record.content_revision != key.input_revision
+                    || !matches!(
+                        &record.analysis,
+                        AnalysisState::Pending {
+                            key: cur,
+                            stage: AnalysisStage::Summarizing,
+                        } if cur == key
+                    )
+                {
+                    return Err(CompletionError::Save(StoreError::Domain(
+                        ProductError::StaleRequest,
+                    )));
+                }
+                let minutes = parse_meeting_minutes_json(&text, &record.aggregate.spine)
+                    .map_err(invalid_minutes)?;
+                ctx.store.transact(|w| w.complete_summary(key, minutes))?;
+                *ctx.notice = Some("整理完成，待办与记忆等待你的确认".into());
+            }
+            (PendingWork::LiveSummary { key, sources }, ProviderOutput::Chat { text })
+                if id == key.record_id =>
+            {
+                let minutes =
+                    parse_meeting_minutes_json(&text, sources).map_err(invalid_minutes)?;
+                ctx.store
+                    .transact(|w| w.complete_live_summary(key, sources, minutes))?;
+                *ctx.notice = Some("实时纪要已更新".into());
+            }
+            (PendingWork::Ask(operation), ProviderOutput::Chat { text }) if id == "ask" => {
+                ctx.store.transact(|w| w.complete_ask(*operation, &text))?
+            }
+            _ => return Err(CompletionError::Invalid("处理结果与原始请求不匹配".into())),
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_completed_is_empty(&self) -> bool {
+        self.completed.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_queue_pending_ask(&mut self, operation: u64) -> u64 {
+        let job = self.alloc_job_id();
+        self.pending.insert(job, PendingWork::Ask(operation));
+        job
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_queue_pending_transcription(&mut self, operation: u64, key: RequestKey) {
+        self.pending
+            .insert(operation, PendingWork::Transcription(key));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_push_completed(&mut self, event: ProviderEvent) {
+        self.completed.push_back(event);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_fail_front_completed(&mut self, msg: &str) {
+        if let Some(front) = self.completed.front_mut() {
+            front.result = Err(msg.to_owned());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_pending_transcription_key(&self, operation: u64) -> Option<RequestKey> {
+        match self.pending.get(&operation) {
+            Some(PendingWork::Transcription(key)) => Some(key.clone()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_auto_transcribe_insert(&mut self, id: String) {
+        self.auto_transcribe.insert(id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_auto_transcribe_remove(&mut self, id: &str) {
+        self.auto_transcribe.remove(id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_auto_transcribe_len(&self) -> usize {
+        self.auto_transcribe.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_auto_transcribe_snapshot(&self) -> BTreeSet<String> {
+        self.auto_transcribe.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_auto_summarize_insert(&mut self, id: String) {
+        self.auto_summarize.insert(id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_auto_summarize_snapshot(&self) -> BTreeSet<String> {
+        self.auto_summarize.clone()
+    }
+}
+
+fn accept_transcript_segment(
+    store: &mut ProductStore,
+    key: &RequestKey,
+    delivery: &str,
+    segment: &koe_client_providers::TranscriptSegment,
+    provider: &str,
+) -> Result<SegmentId, StoreError> {
+    store.transact(|w| {
+        w.accept_transcript_with_speaker(
+            key,
+            TranscriptFinal {
+                final_id: delivery,
+                text: &segment.text,
+                start_ms: segment.start_ms,
+                end_ms: segment.end_ms,
+                provider,
+                speaker: segment.speaker.as_deref(),
+            },
+        )
+    })
+}
+
+impl KoeRuntime {
+    pub(crate) fn reclaim_stale_summaries(&mut self) -> Result<(), String> {
+        self.processing.reclaim_stale_summaries(&self.store);
         Ok(())
     }
 
@@ -143,7 +1110,8 @@ impl KoeRuntime {
     pub(crate) fn start_transcription(&mut self, id: &str) -> Result<(), String> {
         self.try_start_transcription(id).map_err(|e| e.message())
     }
-    pub(crate) fn try_start_transcription(&mut self, id: &str) -> Result<(), StartError> {
+
+    fn try_start_transcription(&mut self, id: &str) -> Result<(), StartError> {
         if self.record_speech_engine(id) != SpeechEngine::Cloud {
             let record = self.store.record(id).ok_or("记录不存在")?;
             record.ensure_live().map_err(|e| e.to_string())?;
@@ -177,12 +1145,12 @@ impl KoeRuntime {
                     });
                 }
                 self.start_file_speech_tracks(id, tracks)?;
-                self.auto_transcribe.remove(id);
+                self.processing.dequeue_auto_transcribe(id);
                 return Ok(());
             }
             let pcm = self.device.decode_transcription_pcm(&self.root, id)?;
             self.start_file_speech(id, pcm)?;
-            self.auto_transcribe.remove(id);
+            self.processing.dequeue_auto_transcribe(id);
             return Ok(());
         }
         if self.env.is_replay_mode() {
@@ -192,7 +1160,7 @@ impl KoeRuntime {
         if !self.cloud_asr_configured() {
             return Err("请先配置云端语音凭据；原始录音已保留".into());
         }
-        if self.has_pending_in_lane(ProviderLane::Audio) {
+        if self.processing.audio_lane_busy() {
             return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
         }
         let record = self.store.record(id).ok_or("记录不存在")?;
@@ -248,7 +1216,7 @@ impl KoeRuntime {
                 recording_assets::clone_audio(&self.root, id, &new_id)?;
             }
             self.refresh_audio_storage_summary();
-            self.store.transact(|w| {
+            self.processing.commit_provider(&mut self.store, |w| {
                 w.insert_record(
                     new_id.clone(),
                     title,
@@ -294,135 +1262,39 @@ impl KoeRuntime {
         } else {
             self.device.decode_transcription_pcm(&self.root, id)?
         };
-        let timeout = Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
-        let key = self.store.transact(|w| {
-            w.bind_speech_engine(id, SpeechEngine::Cloud)?;
-            w.begin_analysis(id, AnalysisStage::Transcribing)
-        })?;
-        if let Some(tracks) = dji_tracks {
-            self.dual_transcriptions.insert(
-                (key.record_id.clone(), key.attempt),
-                DualTranscriptionPlan {
-                    energy: if tracks.len() == 2 {
-                        vec![dji_bleed::SpeakerEnergy::new(&tracks[0].speaker, tracks[0].offset_ms, &pcm16)]
-                    } else {
-                        Vec::new()
-                    },
-                    tracks,
-                    current_index: 0,
-                    collected: Vec::new(),
-                },
-            );
-        }
-        let config = self.asr_config();
-        let result = self.submit(
+        self.processing.submit_cloud_transcription(
+            &mut self.store,
+            self.env.is_replay_mode(),
             id,
-            config,
-            ProviderTask::TranscribePcm16 { pcm16 },
-            timeout,
-            PendingWork::Transcription(key.clone()),
-        );
-        if let Err(error) = &result {
-            self.dual_transcriptions
-                .remove(&(key.record_id.clone(), key.attempt));
-            self.defer_failure(id, PendingWork::Transcription(key), error);
-        } else {
-            self.auto_transcribe.remove(id);
-        }
-        result.map_err(StartError::Other)
-    }
-
-    fn minutes_system_prompt(&self) -> String {
-        build_meeting_minutes_system_prompt(
-            "zh",
-            &[],
-            Some(MINUTES_INSTRUCTIONS),
-            &self.store.state().provider.minutes_vocabulary,
+            pcm16,
+            dji_tracks,
         )
     }
 
     pub(crate) fn start_summary(&mut self, id: &str) -> Result<(), String> {
         self.try_start_summary(id).map_err(|e| e.message())
     }
-    pub(crate) fn try_start_summary(&mut self, id: &str) -> Result<(), StartError> {
-        if self
-            .captures
-            .sessions
-            .get(id)
-            .is_some_and(|s| !s.is_terminal() && s.capture_source().is_some())
-        {
-            return self.try_start_live_summary(id);
+
+    fn try_start_summary(&mut self, id: &str) -> Result<(), StartError> {
+        if self.capture.is_active_capture_session(id) {
+            return self.try_start_live_summary_inner(id);
         }
-        if self.env.is_replay_mode() {
-            return Ok(());
-        }
-        self.ensure_configured()?;
-        let record = self.store.record(id).ok_or("记录不存在")?;
-        record.ensure_live().map_err(|e| e.to_string())?;
-        if record.aggregate.spine.is_empty() {
-            return Err("这条录音还没有文字，请先转写".into());
-        }
-        let sources = record.aggregate.spine.format_cited_sources().join("\n");
-        self.reclaim_stale_summaries()?;
-        if self.has_pending_in_lane(ProviderLane::Summary) {
-            return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
-        }
-        let key = self
-            .store
-            .transact(|w| w.begin_analysis(id, AnalysisStage::Summarizing))?;
-        let config = self.chat_config();
-        let result = self.submit(
-            id,
-            config,
-            ProviderTask::Chat {
-                system: self.minutes_system_prompt(),
-                user: format!("带编号原话：\n{sources}"),
-            },
-            Duration::from_secs(180),
-            PendingWork::Summary(key.clone()),
-        );
-        if let Err(error) = &result {
-            self.defer_failure(id, PendingWork::Summary(key), error);
-        }
-        result.map_err(StartError::Other)
+        self.processing
+            .start_summary_job(&mut self.store, self.env.is_replay_mode(), id)
     }
 
-    pub(crate) fn try_start_live_summary(&mut self, id: &str) -> Result<(), StartError> {
-        if self.env.is_replay_mode() {
-            return Ok(());
-        }
-        self.ensure_configured()?;
-        self.reclaim_stale_summaries()?;
-        if self.has_pending_in_lane(ProviderLane::Summary) {
-            return Err("已有云端任务正在处理，请稍后重试".into());
-        }
-        let record = self.store.record(id).ok_or("记录不存在")?;
-        record.ensure_live().map_err(|e| e.to_string())?;
-        if record.aggregate.spine.is_empty() {
-            return Err("这条录音还没有文字，请先转写".into());
-        }
-        let sources = record.aggregate.spine.clone();
-        let source_text = sources.format_cited_sources().join("\n");
-        let key = self.store.transact(|w| w.begin_live_summary(id))?;
-        if let Some(session) = self.captures.sessions.get_mut(id) {
-            session.minutes_schedule.record_summary_dispatched(&key);
-        }
-        let pending = PendingWork::LiveSummary { key, sources };
-        let config = self.chat_config();
-        let result = self.submit(
+    pub(crate) fn try_start_live_summary(&mut self, id: &str) -> Result<(), String> {
+        self.try_start_live_summary_inner(id).map_err(|e| e.message())
+    }
+
+    fn try_start_live_summary_inner(&mut self, id: &str) -> Result<(), StartError> {
+        let capture = &mut self.capture;
+        self.processing.start_live_summary_job(
+            &mut self.store,
+            self.env.is_replay_mode(),
             id,
-            config,
-            ProviderTask::Chat {
-                system: self.minutes_system_prompt(),
-                user: format!("录音仍在继续。\n\n带编号原话：\n{source_text}"),
-            },
-            Duration::from_secs(180),
-            pending.clone(),
-        );
-        if let Err(error) = &result {
-            self.defer_failure(id, pending, error);
-        }
-        result.map_err(StartError::Other)
+            |key| capture.record_live_summary_dispatched(id, key),
+        )
     }
 
     pub(crate) fn start_ask(
@@ -431,390 +1303,107 @@ impl KoeRuntime {
         question: &str,
         now: u64,
     ) -> Result<(), String> {
-        let local = !self.text_provider_configured() || self.env.is_replay_mode();
-        if !local && self.has_pending_in_lane(ProviderLane::Ask) {
-            return Err("已有云端问答正在处理，请稍后重试".into());
-        }
-        let request = self
-            .store
-            .begin_ask(scope, question, now, local)
-            .map_err(|error| {
-                if self.store.requires_reopen() {
-                    self.settings.mark_all_reopen_required();
-                }
-                error.to_string()
-            })?;
-        let Some(request) = request else {
-            return Ok(());
-        };
-        let config = self.chat_config();
-        let result = self.submit(
-            "ask",
-            config,
-            ProviderTask::Chat {
-                system: request.system_prompt,
-                user: format!("{}\n\n{}", request.source_text, request.instruction),
-            },
-            Duration::from_secs(180),
-            PendingWork::Ask(request.operation),
-        );
-        if let Err(error) = &result {
-            self.defer_failure("ask", PendingWork::Ask(request.operation), error);
-        }
-        result
-    }
-
-    fn asr_config(&self) -> ProviderConfig {
-        let cfg = self.store.state().provider;
-        let asr_mode = match cfg.asr_provider {
-            CloudAsrProvider::DeepSeek => AsrTransportMode::DeepSeekHttp,
-            CloudAsrProvider::Qwen => match cfg.asr_model.trim() {
-                QWEN_FLASH_ASR_MODEL => AsrTransportMode::DashScopeFlashHttp,
-                QWEN_FILETRANS_ASR_MODEL => AsrTransportMode::DashScopeFiletransHttp,
-                _ => AsrTransportMode::DashScopeWebSocket,
-            },
-        };
-        let model = if cfg.asr_provider == CloudAsrProvider::DeepSeek {
-            String::new()
-        } else if cfg.asr_model.trim().is_empty() {
-            DEFAULT_ASR_MODEL.into()
-        } else {
-            cfg.asr_model.clone()
-        };
-        ProviderConfig::new(
-            cfg.asr_endpoint.clone(),
-            model,
-            self.active_asr_key().to_owned(),
+        self.processing.start_ask_job(
+            &mut self.store,
+            self.env.is_replay_mode(),
+            scope,
+            question,
+            now,
         )
-        .with_asr_mode(asr_mode)
-    }
-
-    fn chat_config(&self) -> ProviderConfig {
-        let cfg = self.store.state().provider;
-        let thinking = match cfg.llm_provider {
-            LlmProvider::DeepSeek => Some(ThinkingMode::DeepSeek(cfg.enable_thinking)),
-            LlmProvider::Custom => None,
-        };
-        ProviderConfig::new(
-            cfg.chat_endpoint.clone(),
-            cfg.model.clone(),
-            self.active_llm_key().to_owned(),
-        )
-        .with_thinking(thinking)
-    }
-
-    fn defer_failure(&mut self, id: &str, pending: PendingWork, error: &str) {
-        let operation_id = self.next_job;
-        self.next_job += 1;
-        self.pending.insert(operation_id, pending);
-        self.completed
-            .push_back(koe_client_providers::ProviderEvent {
-                operation_id,
-                record_id: id.into(),
-                result: Err(error.into()),
-            });
-    }
-
-    fn submit(
-        &mut self,
-        id: &str,
-        config: ProviderConfig,
-        task: ProviderTask,
-        timeout: Duration,
-        pending: PendingWork,
-    ) -> Result<(), String> {
-        if self.env.is_replay_mode() {
-            return Ok(());
-        }
-        let operation_id = self.next_job;
-        self.next_job += 1;
-        let lane = pending.lane();
-        self.provider.submit(
-            lane,
-            ProviderRequest {
-                operation_id,
-                record_id: id.into(),
-                config,
-                task,
-                timeout,
-            },
-        )?;
-        self.pending.insert(operation_id, pending);
-        Ok(())
     }
 
     pub(crate) fn poll_provider(&mut self) -> bool {
-        let events = self.provider.poll();
-        let mut changed = false;
-        let now = self.last_now_sec;
-        for event in events {
-            if self.handle_app_update_event(&event, now) {
-                changed = true;
-            } else {
-                changed = true;
-                self.completed.push_back(event);
-            }
-        }
-        while let Some(event) = self.completed.front().cloned() {
-            let Some(work) = self.pending.get(&event.operation_id).cloned() else {
-                self.completed.pop_front();
-                continue;
-            };
-            let result = match &event.result {
-                Ok(output) => self.apply_output(&work, &event.record_id, output.clone()),
-                Err(error) => Err(CompletionError::Invalid(error.clone())),
-            };
-            let succeeded = result.is_ok();
-            match result {
-                Err(CompletionError::Save(error)) if !matches!(error, StoreError::Domain(_)) => {
-                    let message = format!("结果等待保存，正在保留本次云端返回：{error}");
-                    self.drain_error = Some(message.clone());
-                    self.set_error(message);
-                    break;
-                }
-                Err(CompletionError::Save(StoreError::Domain(
-                    ProductError::StaleRequest
-                    | ProductError::UnknownRecord
-                    | ProductError::RecordTrashed,
-                ))) => {
-                    if let PendingWork::Ask(operation) = work {
-                        if self
-                            .store
-                            .state()
-                            .pending_ask
-                            .is_some_and(|request| request.operation == operation)
-                        {
-                            if let Err(error) = self
-                                .commit(|w| w.fail_ask(operation, "来源在回答期间更新，请重新提问"))
-                            {
-                                self.set_error(error);
-                                break;
-                            }
-                        }
-                    }
-                    if let PendingWork::LiveSummary { ref key, .. } = work {
-                        match self
-                            .store
-                            .transact(|w| w.fail_live_summary(key, "原文已更新，等待下一轮整理"))
-                        {
-                            Ok(())
-                            | Err(StoreError::Domain(
-                                ProductError::StaleRequest
-                                | ProductError::UnknownRecord
-                                | ProductError::RecordTrashed,
-                            )) => {}
-                            Err(error) => {
-                                let message = error.to_string();
-                                self.drain_error = Some(message.clone());
-                                self.set_error(message);
-                                break;
-                            }
-                        }
-                    }
-                    if let PendingWork::Transcription(ref key) = work {
-                        self.dual_transcriptions
-                            .remove(&(key.record_id.clone(), key.attempt));
-                    }
-                    self.clear_error();
-                    self.notice = Some("记录已更新，过期的处理结果已忽略".into());
-                }
-                Err(error) => {
-                    if let PendingWork::Transcription(ref key) = work {
-                        self.dual_transcriptions
-                            .remove(&(key.record_id.clone(), key.attempt));
-                    }
-                    let is_invalid_minutes_json =
-                        matches!(error, CompletionError::InvalidMinutesJson(_));
-                    let error = match error {
-                        CompletionError::Save(e) => e.to_string(),
-                        CompletionError::Invalid(e) | CompletionError::InvalidMinutesJson(e) => e,
-                    };
-                    let recorded = match &work {
-                        PendingWork::Transcription(key) | PendingWork::Summary(key) => {
-                            self.store.transact(|w| w.fail_analysis(key, &error))
-                        }
-                        PendingWork::LiveSummary { key, .. } => {
-                            self.store.transact(|w| w.fail_live_summary(key, &error))
-                        }
-                        PendingWork::Ask(operation) => {
-                            self.store.transact(|w| w.fail_ask(*operation, &error))
-                        }
-                    };
-                    match recorded {
-                        Err(StoreError::Domain(
-                            ProductError::StaleRequest
-                            | ProductError::UnknownRecord
-                            | ProductError::RecordTrashed,
-                        )) => {
-                            self.notice = Some("已忽略过期请求的失败结果".into());
-                        }
-                        Err(save_error) => {
-                            let message = save_error.to_string();
-                            self.drain_error = Some(message.clone());
-                            self.set_error(message);
-                            break;
-                        }
-                        Ok(()) => {
-                            if is_invalid_minutes_json {
-                                if let PendingWork::Summary(ref key) = work {
-                                    if !self.is_quitting()
-                                        && self.text_provider_configured()
-                                        && self.summary_validation_retried.insert((
-                                            key.record_id.clone(),
-                                            key.input_revision,
-                                        ))
-                                    {
-                                        self.clear_error();
-                                        self.notice = Some(
-                                            "模型返回的纪要格式异常，正在自动重试一次…".into(),
-                                        );
-                                        self.auto_summarize.insert(key.record_id.clone());
-                                    } else {
-                                        self.set_error(error);
-                                    }
-                                } else {
-                                    self.set_error(error);
-                                }
-                            } else {
-                                self.set_error(error);
-                            }
-                        }
-                    }
-                }
-                Ok(()) => {
-                    if let PendingWork::Summary(ref key) = work {
-                        self.summary_validation_retried
-                            .remove(&(key.record_id.clone(), key.input_revision));
-                    }
-                    self.clear_error();
-                }
-            }
-            self.completed.pop_front();
-            self.pending.remove(&event.operation_id);
-            changed = true;
-            if succeeded {
-                if let PendingWork::Transcription(key) = work {
-                    if !self
-                        .dual_transcriptions
-                        .contains_key(&(key.record_id.clone(), key.attempt))
-                    {
-                        self.auto_summarize.insert(key.record_id);
-                    }
-                }
-            }
-        }
-        changed
+        let eff_now = self.last_now_sec;
+        let quitting = self.is_quitting();
+        let replay_mode = self.env.is_replay_mode();
+        self.processing.poll(PollContext {
+            store: &mut self.store,
+            device: &self.device,
+            root: &self.root,
+            quitting,
+            eff_now,
+            replay_mode,
+            error: &mut self.error,
+            notice: &mut self.notice,
+            drain_error: &mut self.drain_error,
+        })
     }
 
-    fn apply_output(
-        &mut self,
-        work: &PendingWork,
-        id: &str,
-        output: ProviderOutput,
-    ) -> Result<(), CompletionError> {
-        match (work, output) {
-            (PendingWork::Transcription(key), ProviderOutput::Transcript { segments })
-                if id == key.record_id =>
-            {
-                let provider_tag = match self.store.state().provider.asr_provider {
-                    CloudAsrProvider::DeepSeek => "deepseek",
-                    CloudAsrProvider::Qwen => "dashscope",
-                };
-                let dual_key = (key.record_id.clone(), key.attempt);
-                if let Some(mut plan) = self.dual_transcriptions.remove(&dual_key) {
-                    if let Some(track) = plan.tracks.get(plan.current_index) {
-                        for mut seg in segments {
-                            seg.start_ms = seg.start_ms.saturating_add(track.offset_ms);
-                            seg.end_ms = seg.end_ms.saturating_add(track.offset_ms);
-                            seg.speaker = Some(track.speaker.clone());
-                            plan.collected.push(seg);
-                        }
-                    }
-                    plan.current_index += 1;
-                    if let Some(next_track) = plan.tracks.get(plan.current_index) {
-                        let pcm16 = self
-                            .device
-                            .decode_transcription_pcm(&self.root, &next_track.asset_id)
-                            .map_err(CompletionError::Invalid)?;
-                        let timeout =
-                            Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
-                        plan.energy.push(dji_bleed::SpeakerEnergy::new(&next_track.speaker, next_track.offset_ms, &pcm16));
-                        let config = self.asr_config();
-                        self.dual_transcriptions.insert(dual_key.clone(), plan);
-                        if let Err(error) = self.submit(
-                            id,
-                            config,
-                            ProviderTask::TranscribePcm16 { pcm16 },
-                            timeout,
-                            PendingWork::Transcription(key.clone()),
-                        ) {
-                            self.dual_transcriptions.remove(&dual_key);
-                            return Err(CompletionError::Invalid(error));
-                        }
-                        return Ok(());
-                    }
-                    if plan.collected.is_empty() {
-                        return Err(CompletionError::Invalid(
-                            "未识别到语音，录音仍已保留".into(),
-                        ));
-                    }
-                    dji_bleed::merge_segments(&plan.energy, &mut plan.collected);
-                    for (index, segment) in plan.collected.iter().enumerate() {
-                        self.accept_speech_final(key, &index.to_string(), segment, provider_tag)?;
-                    }
-                    self.store.transact(|w| w.finish_transcription(key))?;
-                    self.notice = Some("转写完成".into());
-                    return Ok(());
-                }
-                if segments.is_empty() {
-                    return Err(CompletionError::Invalid(
-                        "未识别到语音，录音仍已保留".into(),
-                    ));
-                }
-                for (index, segment) in segments.iter().enumerate() {
-                    self.accept_speech_final(key, &index.to_string(), segment, provider_tag)?;
-                }
-                self.store.transact(|w| w.finish_transcription(key))?;
-                self.notice = Some("转写完成".into());
-            }
-            (PendingWork::Summary(key), ProviderOutput::Chat { text }) if id == key.record_id => {
-                let record = self
-                    .store
-                    .record(id)
-                    .ok_or(StoreError::Domain(ProductError::UnknownRecord))?;
-                record.ensure_live().map_err(StoreError::Domain)?;
-                if record.content_revision != key.input_revision
-                    || !matches!(
-                        &record.analysis,
-                        AnalysisState::Pending {
-                            key: cur,
-                            stage: AnalysisStage::Summarizing,
-                        } if cur == key
-                    )
-                {
-                    return Err(CompletionError::Save(StoreError::Domain(
-                        ProductError::StaleRequest,
-                    )));
-                }
-                let minutes = parse_meeting_minutes_json(&text, &record.aggregate.spine)
-                    .map_err(invalid_minutes)?;
-                self.store.transact(|w| w.complete_summary(key, minutes))?;
-                self.notice = Some("整理完成，待办与记忆等待你的确认".into());
-            }
-            (PendingWork::LiveSummary { key, sources }, ProviderOutput::Chat { text })
-                if id == key.record_id =>
-            {
-                let minutes =
-                    parse_meeting_minutes_json(&text, sources).map_err(invalid_minutes)?;
-                self.store
-                    .transact(|w| w.complete_live_summary(key, sources, minutes))?;
-                self.notice = Some("实时纪要已更新".into());
-            }
-            (PendingWork::Ask(operation), ProviderOutput::Chat { text }) if id == "ask" => {
-                self.store.transact(|w| w.complete_ask(*operation, &text))?
-            }
-            _ => return Err(CompletionError::Invalid("处理结果与原始请求不匹配".into())),
+    pub(crate) fn drive_analysis_queue(&mut self) {
+        if self.is_quitting() || self.env.is_replay_mode() {
+            return;
         }
-        Ok(())
+        let _ = self.reclaim_stale_summaries();
+        if let Some(id) = self.processing.next_auto_summarize_id(&self.store) {
+            self.drive_next_auto_item(&id, true);
+        }
+        let active_asr_key_empty = self.active_asr_key().is_empty();
+        let cloud_upload_err = self.ensure_meeting_audio_upload().is_err();
+        let (audio_lane_busy, candidates) = {
+            let store = &self.store;
+            let device = &self.device;
+            self.processing.retain_and_list_auto_transcribe(|id| {
+                let configured = &store.state().provider.speech_engine;
+                let engine = store.record(id).map_or(configured, |record| {
+                    crate::speech::record_effective_speech_engine(record, configured)
+                });
+                // A later engine switch must not turn a local import into paid work.
+                *engine == SpeechEngine::Cloud
+                    && device.dji_recording_source(id).is_some_and(|source| {
+                        source == crate::device::DjiRecordingSource::LocalImport
+                            || (source == crate::device::DjiRecordingSource::CaseImport
+                                && (active_asr_key_empty || cloud_upload_err))
+                    })
+            })
+        };
+        if !candidates.is_empty() {
+            let dji_importing = self.device.view().dji_case_importing;
+            let next_id = candidates.into_iter().find(|id| {
+                if dji_importing && self.device.dji_recording_source(id).is_some() {
+                    // The other TX may still be joining this record.
+                    return false;
+                }
+                let engine = self.record_speech_engine(id);
+                if engine == SpeechEngine::Cloud {
+                    !audio_lane_busy
+                } else {
+                    self.can_admit_local_file_speech(&engine)
+                }
+            });
+            if let Some(id) = next_id {
+                self.drive_next_auto_item(&id, false);
+            }
+        }
+    }
+
+    fn drive_next_auto_item(&mut self, id: &str, summary: bool) {
+        let needed = self.store.record(id).is_some_and(|record| {
+            record.is_live()
+                && if summary {
+                    !record.aggregate.spine.is_empty()
+                        && (!matches!(record.analysis, AnalysisState::Ready { input_revision } if input_revision == record.content_revision)
+                            || record.is_minutes_stale())
+                } else {
+                    record.aggregate.spine.is_empty()
+                        || matches!(
+                            record.analysis,
+                            AnalysisState::Interrupted {
+                                stage: None | Some(AnalysisStage::Transcribing),
+                                ..
+                            }
+                        )
+                }
+        });
+        let result = if !needed {
+            Ok(())
+        } else if summary {
+            self.try_start_summary(id)
+        } else {
+            self.try_start_transcription(id)
+        };
+        self.processing.commit_auto_item_result(id, summary, &result);
+        if let Err(error) = result {
+            self.set_error(error.message());
+        }
     }
 }
