@@ -977,6 +977,11 @@ impl DjiSession {
         }
     }
 
+    /// Whether the link is connected and has room for `count` more outbound writes.
+    pub fn can_queue_commands(&self, count: usize) -> bool {
+        self.connected && self.outbound.len().saturating_add(count) <= MAX_OUTBOUND
+    }
+
     /// Enqueues a valid outbound write, returning false if disconnected, malformed,
     /// prohibited (`cmd 0x07` format/wipe TX storage), or the bounded queue is full.
     pub fn queue_command(&mut self, command: &[u8]) -> bool {

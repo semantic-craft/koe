@@ -77,7 +77,7 @@ extension KoeAppDelegate {
             guard let store else { return }
             store.reconcileMenuSlicesIfNeeded()
             for volume in store.djiSlice.volumes where volume.pendingCount > 0 && !volume.importing {
-                store.send(.importDjiVolume(volumeId: volume.volumeId))
+                store.send(.djiAction(action: .importVolume, volumeId: volume.volumeId))
             }
         }
     }

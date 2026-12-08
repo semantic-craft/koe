@@ -81,7 +81,7 @@ struct DjiHostIntegrationTests {
         let wav = pcmFixture()
         let file = volume.appendingPathComponent(name)
         try wav.write(to: file)
-        store.setDjiAutoImport(false)
+        store.configureDji(DjiConfigPatch(autoImport: false))
         store.djiVolumesChanged([HostDjiVolumeDescriptor(volumeId: "case", label: "DJI", mountPath: volume.path,
                                                         isRemovable: true, relativeWavPaths: [name])])
         #expect(store.djiSlice.volumes.first?.wavCount == 1)
@@ -96,7 +96,7 @@ struct DjiHostIntegrationTests {
         #expect(store.djiSlice.volumes.first?.lastSkippedCount == 1)
         #expect(store.records.count == 1)
         #expect(try Data(contentsOf: file) == wav)
-        store.rememberDjiVolume(volumeID: "case")
+        store.djiAction(.rememberVolume, volumeID: "case")
         #expect(store.djiSlice.volumes.first?.remembered == true)
         store.djiVolumesChanged([HostDjiVolumeDescriptor(volumeId: "transient:mount-test", label: "DJI", mountPath: volume.path,
                                                         isRemovable: true, relativeWavPaths: [name])])

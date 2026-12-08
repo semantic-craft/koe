@@ -179,7 +179,7 @@ struct DjiDeviceDetails: View {
             if dji.connected {
                 Toggle("按 TX 内录键联动桌面随心闪记", isOn: Binding(
                     get: { dji.txQuickNoteSyncEnabled },
-                    set: { store.setDjiTxQuickNoteSync($0) }
+                    set: { store.configureDji(DjiConfigPatch(txQuickNoteSync: $0)) }
                 ))
                 .font(.system(size: AppFontSizes.sm))
                 Text("桌面空闲且接收器就绪时，短按 TX 内录键启停随心闪记；不打断进行中的会议或全天听记。")

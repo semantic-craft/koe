@@ -40,10 +40,10 @@ struct DjiFirstWave4Tests {
 
     @Test("Wave 4 command encoding, snapshot defaults, and PlaybackLaneSnapshot TX1/TX2 labels")
     func commandEncodingSnapshotCompatibilityAndLaneLabels() throws {
-        let encoded = try JSONEncoder().encode(HostCommand.setDjiPrimaryTxSlot(slot: 2))
+        let encoded = try JSONEncoder().encode(HostCommand.configureDji(DjiConfigPatch(primaryTxSlot: 2)))
         let obj = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        #expect(obj["type"] as? String == "set_dji_primary_tx_slot")
-        #expect(obj["slot"] as? Int == 2)
+        #expect(obj["type"] as? String == "configure_dji")
+        #expect(obj["primaryTxSlot"] as? Int == 2)
 
         // Legacy DjiSnapshot without primaryTxSlot decodes cleanly defaulting to TX1 (1).
         let legacyDji = try JSONDecoder().decode(DjiSnapshot.self, from: Data("{}".utf8))
@@ -74,7 +74,7 @@ struct DjiFirstWave4Tests {
         let store = HostSessionStore(workspacePath: dir.path)
         #expect(store.djiSlice.primaryTxSlot == 1)
 
-        store.setDjiPrimaryTxSlot(2)
+        store.configureDji(DjiConfigPatch(primaryTxSlot: 2))
         #expect(store.snapshot.error == nil)
         #expect(store.djiSlice.primaryTxSlot == 2)
     }

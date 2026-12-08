@@ -209,9 +209,9 @@ fn cross_volume_non_overlapping_tx1_tx2_stay_independent_solo_relay_with_primary
         }),
     );
 
-    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx1"}));
+    send(&mut rt, json!({"type": "dji_action", "action": "import_volume", "volumeId": "vol-tx1"}));
     wait_for_import_done(&mut rt);
-    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx2"}));
+    send(&mut rt, json!({"type": "dji_action", "action": "import_volume", "volumeId": "vol-tx2"}));
     wait_for_import_done(&mut rt);
 
     // Non-overlapping TX1 & TX2 MUST remain two independent solo-relay records.
@@ -300,11 +300,11 @@ fn cross_volume_overlapping_tx1_tx2_auto_merges_with_ncc_alignment_speakers_rena
         }),
     );
 
-    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx1"}));
+    send(&mut rt, json!({"type": "dji_action", "action": "import_volume", "volumeId": "vol-tx1"}));
     wait_for_import_done(&mut rt);
     assert_eq!(rt.query_records(RecordQuery::All).len(), 1);
 
-    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx2"}));
+    send(&mut rt, json!({"type": "dji_action", "action": "import_volume", "volumeId": "vol-tx2"}));
     let snap = wait_for_import_done(&mut rt);
 
     // Overlapping TX1 + TX2 MUST merge into ONE conversation record!
@@ -403,7 +403,7 @@ fn cross_volume_overlapping_tx1_tx2_auto_merges_with_ncc_alignment_speakers_rena
     assert_eq!(segs[1].speaker.as_deref(), Some("我"));
 
     // Safe cleanup MUST recognize WAVs owned via dji_tx1 and dji_tx2 lanes, while preserving unimported files!
-    send(&mut rt, json!({"type": "set_dji_auto_import", "enabled": false}));
+    send(&mut rt, json!({"type": "configure_dji", "autoImport": false}));
     let remounted = send(
         &mut rt,
         json!({
@@ -445,7 +445,8 @@ fn cross_volume_overlapping_tx1_tx2_auto_merges_with_ncc_alignment_speakers_rena
     let clean1 = send(
         &mut rt,
         json!({
-            "type": "clean_verified_dji_volume",
+            "type": "dji_action",
+            "action": "clean_verified_volume",
             "volumeId": "vol-tx1",
             "confirmToken": token_tx1
         }),
@@ -456,7 +457,8 @@ fn cross_volume_overlapping_tx1_tx2_auto_merges_with_ncc_alignment_speakers_rena
     let clean2 = send(
         &mut rt,
         json!({
-            "type": "clean_verified_dji_volume",
+            "type": "dji_action",
+            "action": "clean_verified_volume",
             "volumeId": "vol-tx2",
             "confirmToken": token_tx2
         }),
@@ -515,9 +517,9 @@ fn live_desktop_rx_stereo_lr_split_persists_both_lanes_respects_primary_tx_and_k
     );
 
     // 2. Switch primary TX preference to TX2 ("我" = TX2, "对方" = TX1) and verify validation.
-    let bad_slot = send(&mut rt, json!({"type": "set_dji_primary_tx_slot", "slot": 3}));
+    let bad_slot = send(&mut rt, json!({"type": "configure_dji", "primaryTxSlot": 3}));
     assert!(bad_slot["error"].is_string());
-    let primary2 = send(&mut rt, json!({"type": "set_dji_primary_tx_slot", "slot": 2}));
+    let primary2 = send(&mut rt, json!({"type": "configure_dji", "primaryTxSlot": 2}));
     assert!(primary2["error"].is_null());
     assert_eq!(primary2["dji"]["primaryTxSlot"], 2);
 
@@ -724,9 +726,9 @@ fn uncorrelated_overlapping_tx1_tx2_falls_back_to_timestamp_with_explicit_low_co
         }),
     );
 
-    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx1"}));
+    send(&mut rt, json!({"type": "dji_action", "action": "import_volume", "volumeId": "vol-tx1"}));
     wait_for_import_done(&mut rt);
-    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx2"}));
+    send(&mut rt, json!({"type": "dji_action", "action": "import_volume", "volumeId": "vol-tx2"}));
     wait_for_import_done(&mut rt);
 
     assert_eq!(rt.query_records(RecordQuery::All).len(), 1);
@@ -743,7 +745,7 @@ fn uncorrelated_overlapping_tx1_tx2_falls_back_to_timestamp_with_explicit_low_co
     );
 
     // Re-importing vol-tx2 MUST be idempotent (0 newly imported, 1 skipped, still 1 record).
-    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx2"}));
+    send(&mut rt, json!({"type": "dji_action", "action": "import_volume", "volumeId": "vol-tx2"}));
     let reimport = wait_for_import_done(&mut rt);
     let vol2 = reimport["dji"]["volumes"]
         .as_array()
@@ -852,9 +854,9 @@ fn cloud_retry_preserves_dual_tx_tracks_lanes_and_speaker_labels() {
             ]
         }),
     );
-    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx1"}));
+    send(&mut rt, json!({"type": "dji_action", "action": "import_volume", "volumeId": "vol-tx1"}));
     wait_for_import_done(&mut rt);
-    send(&mut rt, json!({"type": "import_dji_volume", "volumeId": "vol-tx2"}));
+    send(&mut rt, json!({"type": "dji_action", "action": "import_volume", "volumeId": "vol-tx2"}));
     wait_for_import_done(&mut rt);
 
     let orig_id = rt.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
@@ -997,7 +999,7 @@ fn dual_tx_channel_policy_obeys_session_edges_and_manual_override() {
         if !enabled {
             send(
                 &mut rt,
-                json!({"type":"set_dji_auto_stereo_on_dual_tx","enabled":false}),
+                json!({"type":"configure_dji","autoStereoOnDualTx":false}),
             );
             drop(rt);
             rt = open_rt(&dir.0);
@@ -1025,7 +1027,7 @@ fn dual_tx_channel_policy_obeys_session_edges_and_manual_override() {
         if manual {
             send(
                 &mut rt,
-                json!({"type":"set_dji_rx_channel_mode","mode":"mono"}),
+                json!({"type":"configure_dji","rxChannelMode":"mono"}),
             );
             channel_report(&mut rt, false, false);
             channel_report(&mut rt, false, false);

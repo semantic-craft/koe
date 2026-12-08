@@ -70,16 +70,18 @@ struct DjiFirstWave2Tests {
 
     @Test("Wave 2 HostCommand encoding and PlaybackLaneSnapshot dji_backup label")
     func wave2CommandAndLaneContracts() throws {
-        let syncData = try JSONEncoder().encode(HostCommand.setDjiTxQuickNoteSync(enabled: false))
+        let syncData = try JSONEncoder().encode(HostCommand.configureDji(DjiConfigPatch(txQuickNoteSync: false)))
         let syncObj = try #require(JSONSerialization.jsonObject(with: syncData) as? [String: Any])
-        #expect(syncObj["type"] as? String == "set_dji_tx_quick_note_sync")
-        #expect(syncObj["enabled"] as? Bool == false)
+        #expect(syncObj["type"] as? String == "configure_dji")
+        #expect(syncObj["txQuickNoteSync"] as? Bool == false)
+        #expect(syncObj["autoImport"] == nil)
 
         let cleanData = try JSONEncoder().encode(
-            HostCommand.cleanVerifiedDjiVolume(volumeId: "vol-1", expectedCount: 2, confirmToken: "clean:vol-1:1")
+            HostCommand.djiAction(action: .cleanVerifiedVolume, volumeId: "vol-1", expectedCount: 2, confirmToken: "clean:vol-1:1")
         )
         let cleanObj = try #require(JSONSerialization.jsonObject(with: cleanData) as? [String: Any])
-        #expect(cleanObj["type"] as? String == "clean_verified_dji_volume")
+        #expect(cleanObj["type"] as? String == "dji_action")
+        #expect(cleanObj["action"] as? String == "clean_verified_volume")
         #expect(cleanObj["volumeId"] as? String == "vol-1")
         #expect(cleanObj["expectedCount"] as? Int == 2)
         #expect(cleanObj["confirmToken"] as? String == "clean:vol-1:1")
@@ -124,11 +126,11 @@ struct DjiFirstWave2Tests {
         }
 
         // Disable TX QuickNote sync toggle and verify snapshot updates.
-        store.setDjiTxQuickNoteSync(false)
+        store.configureDji(DjiConfigPatch(txQuickNoteSync: false))
         #expect(store.djiSlice.txQuickNoteSyncEnabled == false)
 
         // Mount volume, import one WAV, promote it to Meeting, then add an unimported WAV and run safe cleanup.
-        store.setDjiAutoImport(false)
+        store.configureDji(DjiConfigPatch(autoImport: false))
         let importedName = "TX01_MIC001_20261206_100000_orig.wav"
         let unimportedName = "TX01_MIC002_20261206_101500_orig.wav"
         try Self.pcmFixture(sample: 11).write(to: mount.appendingPathComponent(importedName))

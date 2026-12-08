@@ -4,6 +4,56 @@ public enum ReviewDecision: String, Codable, Sendable, Equatable {
     case accept, dismiss, reset
 }
 
+public enum DjiActionKind: String, Codable, Sendable, Equatable {
+    case setTxInternalRecording = "set_tx_internal_recording"
+    case importVolume = "import_volume"
+    case rememberVolume = "remember_volume"
+    case cleanVerifiedVolume = "clean_verified_volume"
+}
+
+public struct DjiConfigPatch: Equatable, Sendable {
+    public var autoStereoOnDualTx: Bool?
+    public var autoImport: Bool?
+    public var txQuickNoteSync: Bool?
+    public var primaryTxSlot: Int?
+    public var txSlot: Int?
+    public var txFloat32: Bool?
+    public var micLedOff: Bool?
+    public var noiseCancellation: String?
+    public var txAutoRecordMode: String?
+    public var txLowBatteryAutoRecord: Bool?
+    public var rxChannelMode: String?
+    public var rxSafetyTrack: Bool?
+
+    public init(
+        autoStereoOnDualTx: Bool? = nil,
+        autoImport: Bool? = nil,
+        txQuickNoteSync: Bool? = nil,
+        primaryTxSlot: Int? = nil,
+        txSlot: Int? = nil,
+        txFloat32: Bool? = nil,
+        micLedOff: Bool? = nil,
+        noiseCancellation: String? = nil,
+        txAutoRecordMode: String? = nil,
+        txLowBatteryAutoRecord: Bool? = nil,
+        rxChannelMode: String? = nil,
+        rxSafetyTrack: Bool? = nil
+    ) {
+        self.autoStereoOnDualTx = autoStereoOnDualTx
+        self.autoImport = autoImport
+        self.txQuickNoteSync = txQuickNoteSync
+        self.primaryTxSlot = primaryTxSlot
+        self.txSlot = txSlot
+        self.txFloat32 = txFloat32
+        self.micLedOff = micLedOff
+        self.noiseCancellation = noiseCancellation
+        self.txAutoRecordMode = txAutoRecordMode
+        self.txLowBatteryAutoRecord = txLowBatteryAutoRecord
+        self.rxChannelMode = rxChannelMode
+        self.rxSafetyTrack = rxSafetyTrack
+    }
+}
+
 public enum HostCommand: Encodable, Equatable, Sendable {
     case navigate(section: String)
     case back
@@ -12,23 +62,17 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case selectRecord(recordId: String)
     case openSource(recordId: String, segmentId: String)
     case importFile(path: String)
-    case importDjiVolume(volumeId: String)
+    case configureDji(DjiConfigPatch)
+    case djiAction(
+        action: DjiActionKind,
+        slot: Int? = nil,
+        active: Bool? = nil,
+        volumeId: String? = nil,
+        expectedCount: Int? = nil,
+        confirmToken: String? = nil
+    )
     case startSystemAudioMeeting
     case markActiveCapture
-    case setDjiAutoStereoOnDualTx(enabled: Bool)
-    case setDjiAutoImport(enabled: Bool)
-    case setDjiTxQuickNoteSync(enabled: Bool)
-    case setDjiPrimaryTxSlot(slot: Int)
-    case setDjiTxFloat32(slot: Int, enabled: Bool)
-    case setDjiMicLedOff(enabled: Bool)
-    case setDjiNoiseCancellation(level: String)
-    case setDjiTxAutoRecordMode(slot: Int, mode: String)
-    case setDjiTxLowBatteryAutoRecord(slot: Int, enabled: Bool)
-    case setDjiRxChannelMode(mode: String)
-    case setDjiRxSafetyTrack(enabled: Bool)
-    case setDjiTxInternalRecording(slot: Int, active: Bool)
-    case rememberDjiVolume(volumeId: String)
-    case cleanVerifiedDjiVolume(volumeId: String, expectedCount: Int? = nil, confirmToken: String)
     case promoteRecordToMeeting(recordId: String)
     case createNote(title: String, text: String, stayOnPage: Bool = false)
     case renameRecord(recordId: String, title: String)
@@ -114,7 +158,9 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case checkAppUpdate
 
     private enum CodingKeys: String, CodingKey {
-        case volumeId, expectedCount, confirmToken, slot, level, active
+        case autoStereoOnDualTx, autoImport, txQuickNoteSync, primaryTxSlot, txSlot, txFloat32
+        case micLedOff, noiseCancellation, txAutoRecordMode, txLowBatteryAutoRecord, rxChannelMode, rxSafetyTrack
+        case volumeId, expectedCount, confirmToken, slot, active
         case type, section, recordId, recordIds, segmentId, path, directory, title, text, stayOnPage
         case project, date, archived, includeAnalysis, includeSources
         case itemId, decision, completed, due, speaker, fromSpeaker, toSpeaker
@@ -132,23 +178,10 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .selectRecord: "select_record"
         case .openSource: "open_source"
         case .importFile: "import_file"
-        case .importDjiVolume: "import_dji_volume"
+        case .configureDji: "configure_dji"
+        case .djiAction: "dji_action"
         case .startSystemAudioMeeting: "start_system_audio_meeting"
         case .markActiveCapture: "mark_active_capture"
-        case .setDjiAutoStereoOnDualTx: "set_dji_auto_stereo_on_dual_tx"
-        case .setDjiAutoImport: "set_dji_auto_import"
-        case .setDjiTxQuickNoteSync: "set_dji_tx_quick_note_sync"
-        case .setDjiPrimaryTxSlot: "set_dji_primary_tx_slot"
-        case .setDjiTxFloat32: "set_dji_tx_float32"
-        case .setDjiMicLedOff: "set_dji_mic_led_off"
-        case .setDjiNoiseCancellation: "set_dji_noise_cancellation"
-        case .setDjiTxAutoRecordMode: "set_dji_tx_auto_record_mode"
-        case .setDjiTxLowBatteryAutoRecord: "set_dji_tx_low_battery_auto_record"
-        case .setDjiRxChannelMode: "set_dji_rx_channel_mode"
-        case .setDjiRxSafetyTrack: "set_dji_rx_safety_track"
-        case .setDjiTxInternalRecording: "set_dji_tx_internal_recording"
-        case .rememberDjiVolume: "remember_dji_volume"
-        case .cleanVerifiedDjiVolume: "clean_verified_dji_volume"
         case .promoteRecordToMeeting: "promote_record_to_meeting"
         case .createNote: "create_note"
         case .renameRecord: "rename_record"
@@ -231,34 +264,26 @@ public enum HostCommand: Encodable, Equatable, Sendable {
              let .addHighlight(recordId, segmentId):
             try c.encode(recordId, forKey: .recordId)
             try c.encode(segmentId, forKey: .segmentId)
-        case let .importDjiVolume(volumeId), let .rememberDjiVolume(volumeId):
-            try c.encode(volumeId, forKey: .volumeId)
-        case let .setDjiAutoImport(enabled),
-             let .setDjiAutoStereoOnDualTx(enabled),
-             let .setDjiTxQuickNoteSync(enabled),
-             let .setDjiMicLedOff(enabled),
-             let .setDjiRxSafetyTrack(enabled):
-            try c.encode(enabled, forKey: .enabled)
-        case let .setDjiTxFloat32(slot, enabled),
-             let .setDjiTxLowBatteryAutoRecord(slot, enabled):
-            try c.encode(slot, forKey: .slot)
-            try c.encode(enabled, forKey: .enabled)
-        case let .setDjiNoiseCancellation(level):
-            try c.encode(level, forKey: .level)
-        case let .setDjiTxAutoRecordMode(slot, mode):
-            try c.encode(slot, forKey: .slot)
-            try c.encode(mode, forKey: .mode)
-        case let .setDjiRxChannelMode(mode):
-            try c.encode(mode, forKey: .mode)
-        case let .setDjiPrimaryTxSlot(slot):
-            try c.encode(slot, forKey: .slot)
-        case let .setDjiTxInternalRecording(slot, active):
-            try c.encode(slot, forKey: .slot)
-            try c.encode(active, forKey: .active)
-        case let .cleanVerifiedDjiVolume(volumeId, expectedCount, confirmToken):
-            try c.encode(volumeId, forKey: .volumeId)
+        case let .configureDji(patch):
+            try c.encodeIfPresent(patch.autoStereoOnDualTx, forKey: .autoStereoOnDualTx)
+            try c.encodeIfPresent(patch.autoImport, forKey: .autoImport)
+            try c.encodeIfPresent(patch.txQuickNoteSync, forKey: .txQuickNoteSync)
+            try c.encodeIfPresent(patch.primaryTxSlot, forKey: .primaryTxSlot)
+            try c.encodeIfPresent(patch.txSlot, forKey: .txSlot)
+            try c.encodeIfPresent(patch.txFloat32, forKey: .txFloat32)
+            try c.encodeIfPresent(patch.micLedOff, forKey: .micLedOff)
+            try c.encodeIfPresent(patch.noiseCancellation, forKey: .noiseCancellation)
+            try c.encodeIfPresent(patch.txAutoRecordMode, forKey: .txAutoRecordMode)
+            try c.encodeIfPresent(patch.txLowBatteryAutoRecord, forKey: .txLowBatteryAutoRecord)
+            try c.encodeIfPresent(patch.rxChannelMode, forKey: .rxChannelMode)
+            try c.encodeIfPresent(patch.rxSafetyTrack, forKey: .rxSafetyTrack)
+        case let .djiAction(action, slot, active, volumeId, expectedCount, confirmToken):
+            try c.encode(action, forKey: .action)
+            try c.encodeIfPresent(slot, forKey: .slot)
+            try c.encodeIfPresent(active, forKey: .active)
+            try c.encodeIfPresent(volumeId, forKey: .volumeId)
             try c.encodeIfPresent(expectedCount, forKey: .expectedCount)
-            try c.encode(confirmToken, forKey: .confirmToken)
+            try c.encodeIfPresent(confirmToken, forKey: .confirmToken)
         case let .importFile(path):
             try c.encode(path, forKey: .path)
         case let .createNote(title, text, stayOnPage):

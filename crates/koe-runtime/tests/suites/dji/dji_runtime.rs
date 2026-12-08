@@ -194,7 +194,7 @@ fn remembered_case_dispatch_defers_io_and_skips_unchanged_wav() {
     send(&mut rt, volumes.clone());
     send(
         &mut rt,
-        json!({"type":"remember_dji_volume","volumeId":"case"}),
+        json!({"type":"dji_action","action":"remember_volume","volumeId":"case"}),
     );
     send(&mut rt, json!({"type":"dji_volumes_changed","volumes":[]}));
     let accepted = send(&mut rt, volumes);
@@ -214,7 +214,7 @@ fn remembered_case_dispatch_defers_io_and_skips_unchanged_wav() {
     assert!(File::open(&owned).is_err());
     send(
         &mut rt,
-        json!({"type":"import_dji_volume","volumeId":"case"}),
+        json!({"type":"dji_action","action":"import_volume","volumeId":"case"}),
     );
     let repeated = wait_for_import(&mut rt);
     assert_eq!(repeated["dji"]["volumes"][0]["lastSkippedCount"], 1);
@@ -232,7 +232,7 @@ fn remembered_case_dispatch_defers_io_and_skips_unchanged_wav() {
         .unwrap();
     send(
         &mut rt,
-        json!({"type":"import_dji_volume","volumeId":"case"}),
+        json!({"type":"dji_action","action":"import_volume","volumeId":"case"}),
     );
     let changed_snapshot = wait_for_import(&mut rt);
     assert_eq!(
@@ -287,11 +287,11 @@ fn verify_case_replacement(notify: bool) {
         }]})
     };
     let mut rt = KoeRuntime::open(&tmp.0).unwrap();
-    send(&mut rt, json!({"type":"set_dji_auto_import","enabled":false}));
+    send(&mut rt, json!({"type":"configure_dji","autoImport":false}));
     send(&mut rt, mounted("case"));
     send(
         &mut rt,
-        json!({"type":"import_dji_volume","volumeId":"case"}),
+        json!({"type":"dji_action","action":"import_volume","volumeId":"case"}),
     );
     rt.poll_timers(0, NOW);
     wait_for_prepared_asset(&tmp.0);
@@ -340,7 +340,7 @@ fn queued_case_does_not_adopt_a_replacement_mount() {
     );
     send(
         &mut rt,
-        json!({"type":"import_dji_volume","volumeId":"case"}),
+        json!({"type":"dji_action","action":"import_volume","volumeId":"case"}),
     );
 
     fs::rename(&mount, volumes.0.join("removed")).unwrap();
@@ -373,7 +373,7 @@ fn append_only_import_and_persistence() {
     send(&mut rt, volumes.clone());
     send(
         &mut rt,
-        json!({"type":"import_dji_volume","volumeId":"case"}),
+        json!({"type":"dji_action","action":"import_volume","volumeId":"case"}),
     );
     let s = wait_for_import(&mut rt);
     assert_eq!(s["dji"]["volumes"][0]["lastImportedCount"], 2);
@@ -385,7 +385,7 @@ fn append_only_import_and_persistence() {
     );
     send(
         &mut rt,
-        json!({"type":"import_dji_volume","volumeId":"case"}),
+        json!({"type":"dji_action","action":"import_volume","volumeId":"case"}),
     );
     let s = wait_for_import(&mut rt);
     assert_eq!(s["dji"]["volumes"][0]["lastImportedCount"], 0);
@@ -399,7 +399,7 @@ fn append_only_import_and_persistence() {
     assert_eq!(fs::read(volume.join(b)).unwrap(), y);
     send(
         &mut rt,
-        json!({"type":"set_dji_auto_import","enabled":false}),
+        json!({"type":"configure_dji","autoImport":false}),
     );
     drop(rt);
     let mut rt = KoeRuntime::open(&tmp.0).unwrap();
@@ -408,7 +408,7 @@ fn append_only_import_and_persistence() {
     assert_eq!(s["dji"]["volumes"][0]["remembered"], true);
     send(
         &mut rt,
-        json!({"type":"set_dji_auto_import","enabled":true}),
+        json!({"type":"configure_dji","autoImport":true}),
     );
     send(&mut rt, json!({"type":"dji_volumes_changed","volumes":[]}));
     let c = "DJI_01_20261120_103002.wav";
@@ -556,7 +556,7 @@ fn automatic_local_transcription_recovers_without_switching_to_cloud() {
     );
     send(
         &mut rt,
-        json!({"type":"import_dji_volume","volumeId":"case"}),
+        json!({"type":"dji_action","action":"import_volume","volumeId":"case"}),
     );
     let s = wait_for_import(&mut rt);
     let id = s["records"][0]["id"].as_str().unwrap().to_owned();

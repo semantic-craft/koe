@@ -11,6 +11,14 @@ enum class ReviewDecision {
 }
 
 @Serializable
+enum class DjiActionKind {
+    @SerialName("set_tx_internal_recording") SET_TX_INTERNAL_RECORDING,
+    @SerialName("import_volume") IMPORT_VOLUME,
+    @SerialName("remember_volume") REMEMBER_VOLUME,
+    @SerialName("clean_verified_volume") CLEAN_VERIFIED_VOLUME,
+}
+
+@Serializable
 sealed interface HostCommand {
     fun toJsonString(): String = HostJson.json.encodeToString(serializer(), this)
 
@@ -21,23 +29,10 @@ sealed interface HostCommand {
             ClearError -> "clear_error"
             is SelectRecord -> "select_record"
             is OpenSource -> "open_source"
-            is ImportDjiVolume -> "import_dji_volume"
+            is ConfigureDji -> "configure_dji"
+            is DjiAction -> "dji_action"
             StartSystemAudioMeeting -> "start_system_audio_meeting"
             MarkActiveCapture -> "mark_active_capture"
-            is SetDjiAutoStereoOnDualTx -> "set_dji_auto_stereo_on_dual_tx"
-            is SetDjiAutoImport -> "set_dji_auto_import"
-            is SetDjiTxQuickNoteSync -> "set_dji_tx_quick_note_sync"
-            is SetDjiPrimaryTxSlot -> "set_dji_primary_tx_slot"
-            is SetDjiTxFloat32 -> "set_dji_tx_float32"
-            is SetDjiMicLedOff -> "set_dji_mic_led_off"
-            is SetDjiNoiseCancellation -> "set_dji_noise_cancellation"
-            is SetDjiTxAutoRecordMode -> "set_dji_tx_auto_record_mode"
-            is SetDjiTxLowBatteryAutoRecord -> "set_dji_tx_low_battery_auto_record"
-            is SetDjiRxChannelMode -> "set_dji_rx_channel_mode"
-            is SetDjiRxSafetyTrack -> "set_dji_rx_safety_track"
-            is SetDjiTxInternalRecording -> "set_dji_tx_internal_recording"
-            is RememberDjiVolume -> "remember_dji_volume"
-            is CleanVerifiedDjiVolume -> "clean_verified_dji_volume"
             is PromoteRecordToMeeting -> "promote_record_to_meeting"
             is ImportFile -> "import_file"
             is CreateNote -> "create_note"
@@ -107,55 +102,34 @@ sealed interface HostCommand {
 
     @Serializable @SerialName("select_record") data class SelectRecord(val recordId: String) : HostCommand
     @Serializable @SerialName("open_source") data class OpenSource(val recordId: String, val segmentId: String) : HostCommand
-    @Serializable @SerialName("import_dji_volume")
-    data class ImportDjiVolume(val volumeId: String) : HostCommand
+    @Serializable @SerialName("configure_dji")
+    data class ConfigureDji(
+        val autoStereoOnDualTx: Boolean? = null,
+        val autoImport: Boolean? = null,
+        val txQuickNoteSync: Boolean? = null,
+        val primaryTxSlot: Int? = null,
+        val txSlot: Int? = null,
+        val txFloat32: Boolean? = null,
+        val micLedOff: Boolean? = null,
+        val noiseCancellation: String? = null,
+        val txAutoRecordMode: String? = null,
+        val txLowBatteryAutoRecord: Boolean? = null,
+        val rxChannelMode: String? = null,
+        val rxSafetyTrack: Boolean? = null,
+    ) : HostCommand
+
+    @Serializable @SerialName("dji_action")
+    data class DjiAction(
+        val action: DjiActionKind,
+        val slot: Int? = null,
+        val active: Boolean? = null,
+        val volumeId: String? = null,
+        val expectedCount: Int? = null,
+        val confirmToken: String? = null,
+    ) : HostCommand
 
     @Serializable @SerialName("start_system_audio_meeting") data object StartSystemAudioMeeting : HostCommand
     @Serializable @SerialName("mark_active_capture") data object MarkActiveCapture : HostCommand
-    @Serializable @SerialName("set_dji_auto_stereo_on_dual_tx")
-    data class SetDjiAutoStereoOnDualTx(val enabled: Boolean) : HostCommand
-    @Serializable @SerialName("set_dji_auto_import")
-    data class SetDjiAutoImport(val enabled: Boolean) : HostCommand
-
-    @Serializable @SerialName("set_dji_tx_quick_note_sync")
-    data class SetDjiTxQuickNoteSync(val enabled: Boolean) : HostCommand
-
-    @Serializable @SerialName("set_dji_primary_tx_slot")
-    data class SetDjiPrimaryTxSlot(val slot: Int) : HostCommand
-
-    @Serializable @SerialName("set_dji_tx_float32")
-    data class SetDjiTxFloat32(val slot: Int, val enabled: Boolean) : HostCommand
-
-    @Serializable @SerialName("set_dji_mic_led_off")
-    data class SetDjiMicLedOff(val enabled: Boolean) : HostCommand
-
-    @Serializable @SerialName("set_dji_noise_cancellation")
-    data class SetDjiNoiseCancellation(val level: String) : HostCommand
-
-    @Serializable @SerialName("set_dji_tx_auto_record_mode")
-    data class SetDjiTxAutoRecordMode(val slot: Int, val mode: String) : HostCommand
-
-    @Serializable @SerialName("set_dji_tx_low_battery_auto_record")
-    data class SetDjiTxLowBatteryAutoRecord(val slot: Int, val enabled: Boolean) : HostCommand
-
-    @Serializable @SerialName("set_dji_rx_channel_mode")
-    data class SetDjiRxChannelMode(val mode: String) : HostCommand
-
-    @Serializable @SerialName("set_dji_rx_safety_track")
-    data class SetDjiRxSafetyTrack(val enabled: Boolean) : HostCommand
-
-    @Serializable @SerialName("set_dji_tx_internal_recording")
-    data class SetDjiTxInternalRecording(val slot: Int, val active: Boolean) : HostCommand
-
-    @Serializable @SerialName("remember_dji_volume")
-    data class RememberDjiVolume(val volumeId: String) : HostCommand
-
-    @Serializable @SerialName("clean_verified_dji_volume")
-    data class CleanVerifiedDjiVolume(
-        val volumeId: String,
-        val expectedCount: Int? = null,
-        val confirmToken: String,
-    ) : HostCommand
 
     @Serializable @SerialName("promote_record_to_meeting")
     data class PromoteRecordToMeeting(val recordId: String) : HostCommand

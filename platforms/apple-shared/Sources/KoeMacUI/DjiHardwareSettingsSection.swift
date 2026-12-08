@@ -18,10 +18,10 @@ struct DjiHardwareSettingsSection: View {
         DisclosureGroup(isExpanded: $isExpanded) {
             VStack(alignment: .leading, spacing: 12) {
                 Toggle("充电仓插入自动只读导入", isOn: Binding(
-                    get: { dji.autoImportEnabled }, set: { store.setDjiAutoImport($0) }
+                    get: { dji.autoImportEnabled }, set: { store.configureDji(DjiConfigPatch(autoImport: $0)) }
                 ))
                 Toggle("2TX 离仓自动双人立体声", isOn: Binding(
-                    get: { dji.autoStereoOnDualTx }, set: { store.send(.setDjiAutoStereoOnDualTx(enabled: $0)) }
+                    get: { dji.autoStereoOnDualTx }, set: { store.configureDji(DjiConfigPatch(autoStereoOnDualTx: $0)) }
                 ))
                 if let primary = onlineTransmitters.first(where: { $0.slot + 1 == dji.primaryTxSlot }) ?? onlineTransmitters.first {
                     sharedRecordingControls(primary)
@@ -93,7 +93,7 @@ struct DjiHardwareSettingsSection: View {
                     KoeBadge("当前：四声道", tint: AppColors.warning)
                     Spacer()
                     KoeActionButton("切回单声道") {
-                        store.setDjiRxChannelMode("mono")
+                        store.configureDji(DjiConfigPatch(rxChannelMode: "mono"))
                     }
                     .disabled(!dji.connected || isRecordingLocked)
                 }
@@ -102,7 +102,7 @@ struct DjiHardwareSettingsSection: View {
                 get: { Self.channelModeSelection(for: dji.rxChannelMode) },
                 set: { next in
                     if !next.isEmpty, next != dji.rxChannelMode {
-                        store.setDjiRxChannelMode(next)
+                        store.configureDji(DjiConfigPatch(rxChannelMode: next))
                     }
                 }
             )) {
@@ -116,7 +116,7 @@ struct DjiHardwareSettingsSection: View {
                 get: { dji.rxSafetyTrack },
                 set: { next in
                     if next != dji.rxSafetyTrack {
-                        store.setDjiRxSafetyTrack(next)
+                        store.configureDji(DjiConfigPatch(rxSafetyTrack: next))
                     }
                 }
             ))
@@ -139,7 +139,7 @@ struct DjiHardwareSettingsSection: View {
                 get: { dji.primaryTxSlot == 2 ? 2 : 1 },
                 set: { next in
                     if next != dji.primaryTxSlot {
-                        store.setDjiPrimaryTxSlot(next)
+                        store.configureDji(DjiConfigPatch(primaryTxSlot: next))
                     }
                 }
             )) {
@@ -160,7 +160,7 @@ struct DjiHardwareSettingsSection: View {
                 get: { dji.noiseCancellation },
                 set: { next in
                     if next != dji.noiseCancellation {
-                        store.setDjiNoiseCancellation(next)
+                        store.configureDji(DjiConfigPatch(noiseCancellation: next))
                     }
                 }
             )) {
@@ -179,7 +179,7 @@ struct DjiHardwareSettingsSection: View {
             get: { dji.micLedOff },
             set: { next in
                 if next != dji.micLedOff {
-                    store.setDjiMicLedOff(next)
+                    store.configureDji(DjiConfigPatch(micLedOff: next))
                 }
             }
         ))
@@ -202,7 +202,7 @@ struct DjiHardwareSettingsSection: View {
                 tx.internalRecording ? "远程停止内录" : "远程开始内录",
                 systemImage: tx.internalRecording ? "stop.circle.fill" : "record.circle"
             ) {
-                store.setDjiTxInternalRecording(slot: tx.slot, active: !tx.internalRecording)
+                store.djiAction(.setTxInternalRecording, slot: tx.slot, active: !tx.internalRecording)
             }
             .disabled(!dji.connected || (tx.charging && !tx.internalRecording))
         }
@@ -216,7 +216,7 @@ struct DjiHardwareSettingsSection: View {
                 get: { tx.float32Recording },
                 set: { next in
                     if next != tx.float32Recording {
-                        store.setDjiTxFloat32(slot: tx.slot, enabled: next)
+                        store.configureDji(DjiConfigPatch(txSlot: tx.slot, txFloat32: next))
                     }
                 }
             ))
@@ -230,7 +230,7 @@ struct DjiHardwareSettingsSection: View {
                     get: { tx.autoRecordMode },
                     set: { next in
                         if next != tx.autoRecordMode {
-                            store.setDjiTxAutoRecordMode(slot: tx.slot, mode: next)
+                            store.configureDji(DjiConfigPatch(txSlot: tx.slot, txAutoRecordMode: next))
                         }
                     }
                 )) {
@@ -246,7 +246,7 @@ struct DjiHardwareSettingsSection: View {
                 get: { tx.lowBatteryAutoRecord },
                 set: { next in
                     if next != tx.lowBatteryAutoRecord {
-                        store.setDjiTxLowBatteryAutoRecord(slot: tx.slot, enabled: next)
+                        store.configureDji(DjiConfigPatch(txSlot: tx.slot, txLowBatteryAutoRecord: next))
                     }
                 }
             ))
