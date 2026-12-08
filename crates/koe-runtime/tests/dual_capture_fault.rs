@@ -109,7 +109,6 @@ fn append_retry_preserves_forced_stop_reason() {
         );
     }
     let record = r
-        .workspace()
         .record(t["recordId"].as_str().unwrap())
         .unwrap();
     let incomplete = record
@@ -221,7 +220,6 @@ fn assert_crash_recovery(microphone: bool, empty_microphone: bool, published_wav
     for _ in 0..2 {
         let reopened = KoeRuntime::open(&root.0).unwrap();
         let record = reopened
-            .workspace()
             .record(id)
             .expect("accepted system PCM must have a durable record identity");
         assert_eq!(record.aggregate.duration_ms, 20);

@@ -6,7 +6,7 @@ use checker::{
     check_liveness, explore_bfs, format_trace, LivenessOutcome, ModelOutcome, ProtocolModel,
 };
 use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
-use koe_runtime::{KoeRuntime, MicrophonePcmChunk, PcmIngestStatus};
+use koe_runtime::{KoeRuntime, MicrophonePcmChunk, PcmIngestStatus, RecordQuery};
 use serde_json::{json, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -397,9 +397,7 @@ fn model_trace_refines_to_pause_retry_and_stop_on_koe_runtime() -> Result<(), St
         }
         assert_eq!(
             runtime
-                .workspace()
-                .records()
-                .values()
+                .query_records(RecordQuery::All).into_iter()
                 .filter(|r| r.aggregate.duration_ms > 0)
                 .count(),
             saved,
@@ -413,9 +411,7 @@ fn model_trace_refines_to_pause_retry_and_stop_on_koe_runtime() -> Result<(), St
     drop(runtime);
     let reopened = KoeRuntime::open(&root)?;
     let mut durations: Vec<_> = reopened
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .map(|r| r.aggregate.duration_ms)
         .collect();
     durations.sort_unstable();

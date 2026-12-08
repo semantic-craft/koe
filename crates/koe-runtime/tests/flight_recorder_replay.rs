@@ -811,8 +811,8 @@ fn export_diagnostics_redacts_minutes_vocabulary_and_replays_cleanly() {
         bundle.doctor["generation"].as_u64().unwrap()
     );
     assert_eq!(report.doctor["runtimeState"], bundle.doctor["runtimeState"]);
-    assert!(rt.workspace().revision() >= 1);
-    assert_eq!(report.snapshot_summary.revision, rt.workspace().revision());
+    assert!(rt.store_state().revision >= 1);
+    assert_eq!(report.snapshot_summary.revision, rt.store_state().revision);
     assert!(report.snapshot_summary.error.is_none());
 }
 

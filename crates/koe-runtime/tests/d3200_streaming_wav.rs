@@ -9,7 +9,7 @@ use koe_engine::{
     transport::{OPUS_FRAME_BYTES, SLICE_RECORD_BYTES},
     wav::{OpusWave, WAV_SAMPLE_RATE},
 };
-use koe_runtime::KoeRuntime;
+use koe_runtime::{KoeRuntime, RecordQuery};
 use std::{
     fs,
     io::Write,
@@ -73,9 +73,9 @@ fn finish(runtime: &mut KoeRuntime) {
 }
 
 fn asset_id(runtime: &KoeRuntime, count: u32) -> &str {
-    let records = runtime.workspace().records();
+    let records = runtime.query_records(RecordQuery::All);
     assert_eq!(records.len(), 1, "{}", runtime.snapshot(NOW));
-    let record = records.values().next().unwrap();
+    let record = records[0];
     assert_eq!(record.aggregate.file_id, FILE_ID);
     assert_eq!(
         record.aggregate.duration_ms,
@@ -162,7 +162,7 @@ fn offline_gap_retries_from_contiguous_prefix_without_counting_replayed_tail() {
     };
     runtime.ingest_ble_chunk(&batch(&[0, 2, 3]), NOW);
     finish(&mut runtime);
-    assert!(runtime.workspace().records().is_empty());
+    assert!(runtime.query_records(RecordQuery::All).is_empty());
 
     runtime.poll_timers(5_000, NOW + 5);
     assert!(runtime.drain_outbound_ble_frames().contains(
@@ -172,7 +172,7 @@ fn offline_gap_retries_from_contiguous_prefix_without_counting_replayed_tail() {
     ));
     runtime.ingest_ble_chunk(&batch(&[3]), NOW + 5);
     finish(&mut runtime);
-    assert!(runtime.workspace().records().is_empty());
+    assert!(runtime.query_records(RecordQuery::All).is_empty());
     runtime.ingest_ble_chunk(&batch(&[0, 1, 2, 3]), NOW + 5);
     finish(&mut runtime);
     assert_saved(&dir.0, &runtime, 4, &frame);
@@ -202,7 +202,7 @@ fn missing_first_offline_slice_exhausts_watchdog_even_with_repeated_heads() {
         assert_eq!(outbound.contains(&retry), attempt < 2);
     }
     assert_eq!(runtime.snapshot(NOW + 15)["device"]["transferPhase"], "failed");
-    assert!(runtime.workspace().records().is_empty());
+    assert!(runtime.query_records(RecordQuery::All).is_empty());
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn failed_wav_save_retries_without_another_device_transfer() {
         .snapshot(NOW)
         .to_string()
         .contains("fixture interrupted WAV save"));
-    assert!(runtime.workspace().records().is_empty());
+    assert!(runtime.query_records(RecordQuery::All).is_empty());
     assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 0);
     drop(fault);
 
@@ -498,7 +498,6 @@ fn offline_retry_keeps_the_live_record_after_wav_lands_first() {
         }
         assert_eq!(asset_id(&runtime, 3), id);
         assert!(!runtime
-            .workspace()
             .record(id)
             .unwrap()
             .aggregate

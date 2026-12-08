@@ -7,7 +7,7 @@ use koe_engine::{
     frame::{ProtocolFrame, RX_MAGIC},
     session::{ConnectionPhaseTag, TransportSession},
 };
-use koe_runtime::KoeRuntime;
+use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
 
 use crate::checker::{
@@ -848,7 +848,7 @@ fn ble_session_real_code_trace_replay() {
         gen_before_orphan,
         "PR #650: explicit disconnect must reject orphan slices without bumping generation"
     );
-    assert!(rt2.workspace().records().is_empty());
+    assert!(rt2.query_records(RecordQuery::All).is_empty());
     rt2.poll_timers(100, NOW + 3);
     let snap = rt2.snapshot(NOW + 3);
     assert_eq!(

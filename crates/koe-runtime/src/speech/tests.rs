@@ -191,7 +191,6 @@ fn unsalvageable_bean_finish_releases_quit_edit_and_next_capture() {
 
     runtime.dispatch_json(r#"{"type":"cancel_quit"}"#, NOW);
     let segment = runtime
-        .workspace()
         .record(&job.record_id)
         .unwrap()
         .aggregate
@@ -335,7 +334,7 @@ fn finish_speech_keeps_websocket_tail_and_server_failure_after_disconnect() {
         runtime.poll_captures();
         runtime.captures.sessions[RECORD].is_terminal()
     });
-    let record = runtime.workspace().record(RECORD).unwrap();
+    let record = runtime.record(RECORD).unwrap();
     let texts: Vec<_> = record
         .aggregate
         .spine
@@ -433,7 +432,7 @@ fn cloud_interim_flood_does_not_starve_finals_while_store_is_blocked() {
         runtime.poll_captures();
         runtime.captures.sessions[RECORD].is_terminal()
     });
-    let record = runtime.workspace().record(RECORD).unwrap();
+    let record = runtime.record(RECORD).unwrap();
     assert_eq!(record.aggregate.spine.len(), 100);
     for (index, segment) in record.aggregate.spine.iter().skip(1).enumerate() {
         assert_eq!(segment.text, format!("final {}", index + 2));
@@ -489,7 +488,7 @@ fn downloaded_failure_never_enqueues_apple_cancel_frame() {
         error: "downloaded inference failed".into(),
     });
     assert!(matches!(
-        &runtime.workspace().record(RECORD).unwrap().analysis,
+        &runtime.record(RECORD).unwrap().analysis,
         AnalysisState::Failed { .. }
     ));
     assert_eq!(runtime.drain_local_asr_binary(), Vec::<u8>::new());
@@ -567,7 +566,7 @@ fn downloaded_finish_waits_for_slot_and_persists_every_window_and_tail() {
         segments: Vec::new(),
     });
     assert!(!runtime.captures.sessions.contains_key(RECORD));
-    let record = runtime.workspace().record(RECORD).unwrap();
+    let record = runtime.record(RECORD).unwrap();
     assert_eq!(record.aggregate.spine.len(), 5);
     assert_eq!(record.aggregate.spine.last().unwrap().text, "tail");
     assert_eq!(record.aggregate.spine.last().unwrap().start_ms, 60_000);
@@ -598,7 +597,7 @@ fn downloaded_live_backlog_accepts_four_windows_then_rejects_one_more_sample() {
         .feed_speech(RECORD, &[1, 0], Some(CaptureOrigin::Microphone))
         .unwrap();
     assert!(
-        matches!(&runtime.workspace().record(RECORD).unwrap().analysis,
+        matches!(&runtime.record(RECORD).unwrap().analysis,
         AnalysisState::Failed { message, .. } if message.contains("本机识别队列已满"))
     );
 }
@@ -652,7 +651,7 @@ fn local_stop_completes_after_persisting_a_previously_blocked_final() {
 
     recover_speech_store(&root);
     runtime.poll_timers(0, NOW + 1);
-    let record = runtime.workspace().record(RECORD).unwrap();
+    let record = runtime.record(RECORD).unwrap();
     assert_eq!(
         record.aggregate.spine.first().unwrap().text,
         "final awaiting storage"
@@ -703,7 +702,7 @@ fn exited_downloaded_worker_releases_inflight_and_waiting_drainers() {
     runtime.poll_timers(0, NOW);
     assert_eq!(runtime.quit_blocker_codes(), Vec::<&str>::new());
     for id in [RECORD, waiting] {
-        assert!(matches!(&runtime.workspace().record(id).unwrap().analysis,
+        assert!(matches!(&runtime.record(id).unwrap().analysis,
             AnalysisState::Failed { message, .. } if message.contains("工作线程已停止")));
     }
 }
@@ -736,7 +735,7 @@ fn downloaded_runtime_rejects_pcm_over_budget_across_two_recordings() {
         .feed_speech(next, &[1, 0], Some(CaptureOrigin::Microphone))
         .unwrap();
     assert!(
-        matches!(&runtime.workspace().record(next).unwrap().analysis,
+        matches!(&runtime.record(next).unwrap().analysis,
         AnalysisState::Failed { message, .. } if message.contains("本机识别队列已满"))
     );
     assert!(
@@ -760,17 +759,17 @@ fn unsaved_bean_empty_record_is_removed_after_async_speech_completion() {
     });
     runtime.process_capture_events(NOW).unwrap();
     assert!(
-        runtime.workspace().record(&id).is_some(),
+        runtime.record(&id).is_some(),
         "speech is still draining"
     );
     runtime.local_asr_finished(op);
     runtime.poll_timers(0, NOW + 1);
     assert!(
-        runtime.workspace().record(&id).is_none(),
+        runtime.record(&id).is_none(),
         "assetless empty Bean record leaked after speech drained"
     );
     assert!(
-        !runtime.workspace().is_bean_file_purged(45),
+        !runtime.store_state().is_bean_file_purged(45),
         "placeholder cleanup must not hide a future device file"
     );
 }
@@ -793,7 +792,7 @@ fn unsaved_bean_record_survives_while_its_catalog_response_is_pending() {
     runtime.local_asr_finished(op);
     runtime.poll_timers(0, NOW + 1);
     assert!(
-        runtime.workspace().record(&id).is_some(),
+        runtime.record(&id).is_some(),
         "catalog may still provide salvageable audio"
     );
     assert!(
@@ -839,7 +838,7 @@ fn slow_live_downloaded_worker_keeps_its_model_and_finishes_after_twenty_seconds
         });
     }
     assert_eq!(runtime.lifecycle_json()["quitPhase"], "ready");
-    let record = runtime.workspace().record(RECORD).unwrap();
+    let record = runtime.record(RECORD).unwrap();
     assert_eq!(record.aggregate.spine.len(), 4);
     assert_eq!(record.aggregate.spine.last().unwrap().text, "slow result 3");
     assert!(matches!(record.analysis, AnalysisState::Idle));

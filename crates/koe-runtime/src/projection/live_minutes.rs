@@ -125,7 +125,7 @@ impl KoeRuntime {
                 .selected_live_minutes_record
                 .as_deref()
                 .filter(|id| {
-                    self.workspace()
+                    self.store
                         .record(id)
                         .is_some_and(|r| r.is_live() && r.mode == RecordMode::Meeting)
                 })
@@ -137,7 +137,7 @@ impl KoeRuntime {
         };
 
         let selected_record = selected_record_id
-            .and_then(|id| self.workspace().record(id))
+            .and_then(|id| self.store.record(id))
             .filter(|r| r.is_live() && r.mode == RecordMode::Meeting);
 
         let phase = if let Some(m) = meeting_mic {

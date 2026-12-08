@@ -352,10 +352,9 @@ fn should_recover_local_transcription(
 impl KoeRuntime {
     pub(crate) fn recover_local_captures(&mut self) -> Result<(), String> {
         let ids: Vec<_> = self
-            .workspace()
-            .records()
-            .values()
-            .filter(|record| record.is_live())
+            .store
+            .query_records(RecordQuery::Live)
+            .into_iter()
             .map(|r| {
                 (r.aggregate.recording_id.clone(), r.origin == RecordOrigin::Microphone, !r.capture_lanes.is_empty())
             })
@@ -405,14 +404,15 @@ impl KoeRuntime {
         }
         if !self.env.is_replay_mode() {
             let configured_engine = self
-                .workspace()
-                .provider_configuration()
+                .store
+                .state()
+                .provider
                 .speech_engine
                 .clone();
             let recoverable: Vec<String> = self
-                .workspace()
-                .records()
-                .values()
+                .store
+                .query_records(RecordQuery::Live)
+                .into_iter()
                 .filter(|record| {
                     let has_audio =
                         recording_assets::audio_path(&self.root, &record.aggregate.recording_id)
@@ -543,7 +543,7 @@ impl KoeRuntime {
     fn can_salvage_bean(&self, id: &str) -> bool {
         self.device.is_connected()
             && self
-                .workspace()
+                .store
                 .record(id)
                 .is_some_and(|r| r.is_live() && r.all_day.is_none())
     }
@@ -586,7 +586,7 @@ impl KoeRuntime {
                 continue;
             }
             if !has_recording_asset(&self.root, &id).unwrap_or(true)
-                && self.workspace().record(&id).is_some_and(|r| {
+                && self.store.record(&id).is_some_and(|r| {
                     r.is_live() && r.aggregate.duration_ms == 0 && r.aggregate.spine.is_empty()
                 })
             {
@@ -735,7 +735,7 @@ impl KoeRuntime {
         if let Some(id) = self.captures.active.get(&file_id) {
             return Ok(id.clone());
         }
-        let id = format!("live-{file_id}-{now}-{}", self.workspace().revision() + 1);
+        let id = format!("live-{file_id}-{now}-{}", self.store.state().revision + 1);
         let group = self.all_day_group(CaptureOrigin::Bean);
         let bean_mode = self.active_capture.bean_single_shot_mode();
         self.commit(|w| {
@@ -810,7 +810,7 @@ impl KoeRuntime {
     }
 
     fn drive_next_auto_item(&mut self, id: &str, summary: bool) {
-        let needed = self.workspace().record(id).is_some_and(|record| {
+        let needed = self.store.record(id).is_some_and(|record| {
             record.is_live()
                 && if summary {
                     !record.aggregate.spine.is_empty()

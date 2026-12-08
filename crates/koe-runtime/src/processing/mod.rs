@@ -83,7 +83,7 @@ impl KoeRuntime {
         if !self.active_llm_key().is_empty() {
             return true;
         }
-        is_loopback_http_endpoint(&self.workspace().provider_configuration().chat_endpoint)
+        is_loopback_http_endpoint(&self.store.state().provider.chat_endpoint)
     }
     fn ensure_configured(&self) -> Result<(), String> {
         if !self.text_provider_configured() {
@@ -99,7 +99,7 @@ impl KoeRuntime {
 
     fn is_stale_summary(&self, work: &PendingWork) -> bool {
         match work {
-            PendingWork::Summary(key) => self.workspace().record(&key.record_id).is_none_or(|r| {
+            PendingWork::Summary(key) => self.store.record(&key.record_id).is_none_or(|r| {
                 !r.is_live()
                     || r.content_revision != key.input_revision
                     || !matches!(
@@ -111,7 +111,7 @@ impl KoeRuntime {
                     )
             }),
             PendingWork::LiveSummary { key, .. } => self
-                .workspace()
+                .store
                 .record(&key.record_id)
                 .is_none_or(|r| !r.is_live()),
             PendingWork::Transcription(_) | PendingWork::Ask(_) => false,
@@ -145,7 +145,7 @@ impl KoeRuntime {
     }
     pub(crate) fn try_start_transcription(&mut self, id: &str) -> Result<(), StartError> {
         if self.record_speech_engine(id) != SpeechEngine::Cloud {
-            let record = self.workspace().record(id).ok_or("记录不存在")?;
+            let record = self.store.record(id).ok_or("记录不存在")?;
             record.ensure_live().map_err(|e| e.to_string())?;
             if matches!(record.analysis, AnalysisState::Pending { .. }) {
                 return Err("这条记录仍在处理中".into());
@@ -202,7 +202,7 @@ impl KoeRuntime {
         if self.has_pending_in_lane(ProviderLane::Audio) {
             return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
         }
-        let record = self.workspace().record(id).ok_or("记录不存在")?;
+        let record = self.store.record(id).ok_or("记录不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
         if matches!(record.analysis, AnalysisState::Pending { .. }) {
             return Err("这条记录仍在处理中".into());
@@ -218,7 +218,7 @@ impl KoeRuntime {
             None
         } else {
             Some((
-                format!("{id}-retry-{}", self.workspace().revision() + 1),
+                format!("{id}-retry-{}", self.store.state().revision + 1),
                 format!("{}（重新转写）", record.title),
                 record.aggregate.created_at_epoch_sec,
                 record.aggregate.duration_ms,
@@ -284,7 +284,7 @@ impl KoeRuntime {
             id
         };
         let dji_tracks = self
-            .workspace()
+            .store
             .record(id)
             .and_then(|record| self.dji_transcription_tracks(record))
             .or_else(|| {
@@ -348,7 +348,7 @@ impl KoeRuntime {
             "zh",
             &[],
             Some(MINUTES_INSTRUCTIONS),
-            &self.workspace().provider_configuration().minutes_vocabulary,
+            &self.store.state().provider.minutes_vocabulary,
         )
     }
 
@@ -368,7 +368,7 @@ impl KoeRuntime {
             return Ok(());
         }
         self.ensure_configured()?;
-        let record = self.workspace().record(id).ok_or("记录不存在")?;
+        let record = self.store.record(id).ok_or("记录不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
         if record.aggregate.spine.is_empty() {
             return Err("这条录音还没有文字，请先转写".into());
@@ -407,7 +407,7 @@ impl KoeRuntime {
         if self.has_pending_in_lane(ProviderLane::Summary) {
             return Err("已有云端任务正在处理，请稍后重试".into());
         }
-        let record = self.workspace().record(id).ok_or("记录不存在")?;
+        let record = self.store.record(id).ok_or("记录不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
         if record.aggregate.spine.is_empty() {
             return Err("这条录音还没有文字，请先转写".into());
@@ -476,7 +476,7 @@ impl KoeRuntime {
     }
 
     fn asr_config(&self) -> ProviderConfig {
-        let cfg = self.workspace().provider_configuration();
+        let cfg = self.store.state().provider;
         let asr_mode = match cfg.asr_provider {
             CloudAsrProvider::DeepSeek => AsrTransportMode::DeepSeekHttp,
             CloudAsrProvider::Qwen => match cfg.asr_model.trim() {
@@ -501,7 +501,7 @@ impl KoeRuntime {
     }
 
     fn chat_config(&self) -> ProviderConfig {
-        let cfg = self.workspace().provider_configuration();
+        let cfg = self.store.state().provider;
         let thinking = match cfg.llm_provider {
             LlmProvider::DeepSeek => Some(ThinkingMode::DeepSeek(cfg.enable_thinking)),
             LlmProvider::Custom => None,
@@ -590,8 +590,9 @@ impl KoeRuntime {
                 ))) => {
                     if let PendingWork::Ask(operation) = work {
                         if self
-                            .workspace()
-                            .pending_ask()
+                            .store
+                            .state()
+                            .pending_ask
                             .is_some_and(|request| request.operation == operation)
                         {
                             if let Err(error) = self
@@ -726,7 +727,7 @@ impl KoeRuntime {
             (PendingWork::Transcription(key), ProviderOutput::Transcript { segments })
                 if id == key.record_id =>
             {
-                let provider_tag = match self.workspace().provider_configuration().asr_provider {
+                let provider_tag = match self.store.state().provider.asr_provider {
                     CloudAsrProvider::DeepSeek => "deepseek",
                     CloudAsrProvider::Qwen => "dashscope",
                 };
@@ -791,7 +792,7 @@ impl KoeRuntime {
             }
             (PendingWork::Summary(key), ProviderOutput::Chat { text }) if id == key.record_id => {
                 let record = self
-                    .workspace()
+                    .store
                     .record(id)
                     .ok_or(StoreError::Domain(ProductError::UnknownRecord))?;
                 record.ensure_live().map_err(StoreError::Domain)?;

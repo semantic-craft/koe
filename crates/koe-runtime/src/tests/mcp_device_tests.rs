@@ -865,7 +865,7 @@ fn mcp_create_note_preserves_foreground_quick_note_selection() {
     let note_2_id = mcp_created["id"].as_str().unwrap().to_owned();
     assert_ne!(note_2_id, note_1_id);
     assert_eq!(
-        runtime.workspace().record(&note_2_id).unwrap().mode,
+        runtime.record(&note_2_id).unwrap().mode,
         koe_engine::product::RecordMode::QuickNote
     );
 
@@ -1136,7 +1136,7 @@ fn manage_record_if_idle_prevents_duplication_and_supports_set_project_and_devic
         NOW,
     );
     let record_id = created["id"].as_str().unwrap().to_string();
-    let count_before = runtime.workspace().records().len();
+    let count_before = runtime.query_records(RecordQuery::All).len();
 
     let skip_transcribe = call_ok(
         &mut runtime,
@@ -1150,7 +1150,7 @@ fn manage_record_if_idle_prevents_duplication_and_supports_set_project_and_devic
     assert_eq!(skip_transcribe["action"], "transcribe");
     assert!(skip_transcribe["reason"].as_str().is_some_and(|r| !r.is_empty()));
     assert_eq!(
-        runtime.workspace().records().len(),
+        runtime.query_records(RecordQuery::All).len(),
         count_before,
         "if_idle transcribe must not create duplicate retry record"
     );
@@ -1579,7 +1579,7 @@ fn manage_record_if_idle_recovers_partial_transcriptions_and_skips_completed_or_
         })
         .unwrap();
     save_silent_pcm_wav(&sandbox.0, interrupted_id, 3_000);
-    let interrupted_rec = runtime.workspace().record(interrupted_id).unwrap();
+    let interrupted_rec = runtime.record(interrupted_id).unwrap();
     assert!(matches!(
         &interrupted_rec.analysis,
         AnalysisState::Interrupted {
@@ -1588,7 +1588,7 @@ fn manage_record_if_idle_recovers_partial_transcriptions_and_skips_completed_or_
         } if key.input_revision == interrupted_rec.content_revision
     ));
 
-    let count_before = runtime.workspace().records().len();
+    let count_before = runtime.query_records(RecordQuery::All).len();
     let recover_interrupted = call_mcp_ok(
         &mut runtime,
         "manage_record",
@@ -1601,12 +1601,12 @@ fn manage_record_if_idle_recovers_partial_transcriptions_and_skips_completed_or_
         "interrupted partial transcription must not be skipped by if_idle: {recover_interrupted}"
     );
     assert_eq!(
-        runtime.workspace().records().len(),
+        runtime.query_records(RecordQuery::All).len(),
         count_before,
         "in-place partial recovery must not create a duplicate retry record"
     );
     assert!(matches!(
-        runtime.workspace().record(interrupted_id).unwrap().analysis,
+        runtime.record(interrupted_id).unwrap().analysis,
         AnalysisState::Pending {
             stage: AnalysisStage::Transcribing,
             ..
@@ -1626,7 +1626,7 @@ fn manage_record_if_idle_recovers_partial_transcriptions_and_skips_completed_or_
     assert_eq!(skip_while_running["reason"], "already_processing");
 
     complete_active_apple_speech_job(&mut runtime, "后半段补全", NOW + 2);
-    let completed_rec = runtime.workspace().record(interrupted_id).unwrap();
+    let completed_rec = runtime.record(interrupted_id).unwrap();
     assert_eq!(completed_rec.aggregate.spine.len(), 2);
     assert!(matches!(completed_rec.analysis, AnalysisState::Idle));
 
@@ -1640,7 +1640,7 @@ fn manage_record_if_idle_recovers_partial_transcriptions_and_skips_completed_or_
     assert_eq!(skip_completed["skipped"], true);
     assert_eq!(skip_completed["reason"], "already_transcribed");
     assert!(runtime.active_local_speech_jobs().is_empty());
-    assert_eq!(runtime.workspace().records().len(), count_before);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), count_before);
 
     let failed_id = "bean-failed-partial";
     runtime
@@ -1662,14 +1662,14 @@ fn manage_record_if_idle_recovers_partial_transcriptions_and_skips_completed_or_
         .unwrap();
     save_silent_pcm_wav(&sandbox.0, failed_id, 3_000);
     assert!(matches!(
-        runtime.workspace().record(failed_id).unwrap().analysis,
+        runtime.record(failed_id).unwrap().analysis,
         AnalysisState::Failed {
             stage: Some(AnalysisStage::Transcribing),
             ..
         }
     ));
 
-    let count_before_failed = runtime.workspace().records().len();
+    let count_before_failed = runtime.query_records(RecordQuery::All).len();
     let recover_failed = call_mcp_ok(
         &mut runtime,
         "manage_record",
@@ -1682,12 +1682,12 @@ fn manage_record_if_idle_recovers_partial_transcriptions_and_skips_completed_or_
         "failed partial transcription must not be skipped by if_idle: {recover_failed}"
     );
     assert_eq!(
-        runtime.workspace().records().len(),
+        runtime.query_records(RecordQuery::All).len(),
         count_before_failed,
         "failed partial recovery must not create a duplicate retry record"
     );
     assert!(matches!(
-        runtime.workspace().record(failed_id).unwrap().analysis,
+        runtime.record(failed_id).unwrap().analysis,
         AnalysisState::Pending {
             stage: AnalysisStage::Transcribing,
             ..
@@ -1697,7 +1697,7 @@ fn manage_record_if_idle_recovers_partial_transcriptions_and_skips_completed_or_
     assert_eq!(runtime.active_local_speech_jobs()[0].record_id, failed_id);
     complete_active_apple_speech_job(&mut runtime, "失败后补全", NOW + 6);
     assert_eq!(
-        runtime.workspace().record(failed_id).unwrap().aggregate.spine.len(),
+        runtime.record(failed_id).unwrap().aggregate.spine.len(),
         2
     );
 
@@ -1718,7 +1718,7 @@ fn manage_record_if_idle_recovers_partial_transcriptions_and_skips_completed_or_
     assert_eq!(skip_interrupted_summary["skipped"], true);
     assert_eq!(skip_interrupted_summary["reason"], "already_transcribed");
     assert!(runtime.active_local_speech_jobs().is_empty());
-    assert_eq!(runtime.workspace().records().len(), count_before_failed);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), count_before_failed);
 
     runtime
         .commit(|w| {
@@ -1737,7 +1737,7 @@ fn manage_record_if_idle_recovers_partial_transcriptions_and_skips_completed_or_
     assert_eq!(skip_failed_summary["skipped"], true);
     assert_eq!(skip_failed_summary["reason"], "already_transcribed");
     assert!(runtime.active_local_speech_jobs().is_empty());
-    assert_eq!(runtime.workspace().records().len(), count_before_failed);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), count_before_failed);
 }
 
 #[test]
@@ -1814,26 +1814,25 @@ fn manage_record_if_idle_handles_legacy_stage_none_partial_transcription_and_sum
 
     let mut reopened = KoeRuntime::open(&sandbox.0).unwrap();
     assert!(matches!(
-        reopened.workspace().record(failed_partial_id).unwrap().analysis,
+        reopened.record(failed_partial_id).unwrap().analysis,
         AnalysisState::Failed { stage: None, .. }
     ));
     assert!(matches!(
         reopened
-            .workspace()
             .record(interrupted_partial_id)
             .unwrap()
             .analysis,
         AnalysisState::Interrupted { stage: None, .. }
     ));
     assert!(matches!(
-        reopened.workspace().record(summary_id).unwrap().analysis,
+        reopened.record(summary_id).unwrap().analysis,
         AnalysisState::Interrupted { stage: None, .. }
     ));
     assert!(!reopened.auto_transcribe.contains(failed_partial_id));
     assert!(reopened.auto_transcribe.contains(interrupted_partial_id));
     assert!(!reopened.auto_transcribe.contains(summary_id));
 
-    let count_before = reopened.workspace().records().len();
+    let count_before = reopened.query_records(RecordQuery::All).len();
     let skip_queued_legacy = call_mcp_ok(
         &mut reopened,
         "manage_record",
@@ -1861,7 +1860,7 @@ fn manage_record_if_idle_handles_legacy_stage_none_partial_transcription_and_sum
         recover_legacy_interrupted.get("skipped").is_none(),
         "legacy stage:None interrupted partial must recover under if_idle: {recover_legacy_interrupted}"
     );
-    assert_eq!(reopened.workspace().records().len(), count_before);
+    assert_eq!(reopened.query_records(RecordQuery::All).len(), count_before);
     assert_eq!(reopened.active_local_speech_jobs().len(), 1);
     assert_eq!(
         reopened.active_local_speech_jobs()[0].record_id,
@@ -1870,7 +1869,6 @@ fn manage_record_if_idle_handles_legacy_stage_none_partial_transcription_and_sum
     complete_active_apple_speech_job(&mut reopened, "旧版中断后半段", NOW + 5);
     assert_eq!(
         reopened
-            .workspace()
             .record(interrupted_partial_id)
             .unwrap()
             .aggregate
@@ -1890,7 +1888,7 @@ fn manage_record_if_idle_handles_legacy_stage_none_partial_transcription_and_sum
         recover_legacy_failed.get("skipped").is_none(),
         "legacy stage:None failed partial must recover under if_idle: {recover_legacy_failed}"
     );
-    assert_eq!(reopened.workspace().records().len(), count_before);
+    assert_eq!(reopened.query_records(RecordQuery::All).len(), count_before);
     assert_eq!(reopened.active_local_speech_jobs().len(), 1);
     assert_eq!(
         reopened.active_local_speech_jobs()[0].record_id,
@@ -1899,7 +1897,6 @@ fn manage_record_if_idle_handles_legacy_stage_none_partial_transcription_and_sum
     complete_active_apple_speech_job(&mut reopened, "旧版失败后半段", NOW + 7);
     assert_eq!(
         reopened
-            .workspace()
             .record(failed_partial_id)
             .unwrap()
             .aggregate
@@ -1918,7 +1915,7 @@ fn manage_record_if_idle_handles_legacy_stage_none_partial_transcription_and_sum
     assert_eq!(skip_legacy_summary["skipped"], true);
     assert_eq!(skip_legacy_summary["reason"], "already_transcribed");
     assert!(reopened.active_local_speech_jobs().is_empty());
-    assert_eq!(reopened.workspace().records().len(), count_before);
+    assert_eq!(reopened.query_records(RecordQuery::All).len(), count_before);
 }
 
 #[test]
@@ -1965,14 +1962,14 @@ fn manage_record_if_idle_skips_cloud_partial_transcriptions_without_creating_ret
         .unwrap();
     save_silent_pcm_wav(&sandbox.0, cloud_interrupted_id, 3_000);
     assert!(matches!(
-        runtime.workspace().record(cloud_interrupted_id).unwrap().analysis,
+        runtime.record(cloud_interrupted_id).unwrap().analysis,
         AnalysisState::Interrupted {
             stage: Some(AnalysisStage::Transcribing),
             ..
         }
     ));
 
-    let count_before_cloud = runtime.workspace().records().len();
+    let count_before_cloud = runtime.query_records(RecordQuery::All).len();
     let skip_cloud_interrupted = call_mcp_ok(
         &mut runtime,
         "manage_record",
@@ -1983,11 +1980,11 @@ fn manage_record_if_idle_skips_cloud_partial_transcriptions_without_creating_ret
     assert_eq!(
         skip_cloud_interrupted["skipped"], true,
         "Cloud-bound interrupted partial must skip under if_idle instead of spawning retry copy (records before={count_before_cloud}, after={}): {skip_cloud_interrupted}",
-        runtime.workspace().records().len()
+        runtime.query_records(RecordQuery::All).len()
     );
     assert_eq!(skip_cloud_interrupted["reason"], "already_transcribed");
     assert_eq!(
-        runtime.workspace().records().len(),
+        runtime.query_records(RecordQuery::All).len(),
         count_before_cloud,
         "Cloud-bound interrupted partial must not create -retry- copies"
     );
@@ -2017,7 +2014,7 @@ fn manage_record_if_idle_skips_cloud_partial_transcriptions_without_creating_ret
         skip_cloud_bound_under_local_default["reason"],
         "already_transcribed"
     );
-    assert_eq!(runtime.workspace().records().len(), count_before_cloud);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), count_before_cloud);
     assert!(runtime.pending.is_empty());
 
     let switch_cloud: Value = serde_json::from_str(
@@ -2049,14 +2046,14 @@ fn manage_record_if_idle_skips_cloud_partial_transcriptions_without_creating_ret
         .unwrap();
     save_silent_pcm_wav(&sandbox.0, failed_partial_id, 3_000);
     assert!(matches!(
-        runtime.workspace().record(failed_partial_id).unwrap().analysis,
+        runtime.record(failed_partial_id).unwrap().analysis,
         AnalysisState::Failed {
             stage: Some(AnalysisStage::Transcribing),
             ..
         }
     ));
 
-    let count_before_failed = runtime.workspace().records().len();
+    let count_before_failed = runtime.query_records(RecordQuery::All).len();
     let skip_failed_under_cloud = call_mcp_ok(
         &mut runtime,
         "manage_record",
@@ -2067,11 +2064,11 @@ fn manage_record_if_idle_skips_cloud_partial_transcriptions_without_creating_ret
     assert_eq!(
         skip_failed_under_cloud["skipped"], true,
         "Failed partial under Cloud default must skip under if_idle instead of spawning retry copy (records before={count_before_failed}, after={}): {skip_failed_under_cloud}",
-        runtime.workspace().records().len()
+        runtime.query_records(RecordQuery::All).len()
     );
     assert_eq!(skip_failed_under_cloud["reason"], "already_transcribed");
     assert_eq!(
-        runtime.workspace().records().len(),
+        runtime.query_records(RecordQuery::All).len(),
         count_before_failed,
         "Failed partial under Cloud default must not create -retry- copies"
     );
@@ -2101,7 +2098,7 @@ fn manage_record_if_idle_skips_cloud_partial_transcriptions_without_creating_ret
         .unwrap();
     save_silent_pcm_wav(&sandbox.0, bound_apple_id, 3_000);
 
-    let count_before_apple = runtime.workspace().records().len();
+    let count_before_apple = runtime.query_records(RecordQuery::All).len();
     let resume_bound_apple = call_mcp_ok(
         &mut runtime,
         "manage_record",
@@ -2114,12 +2111,12 @@ fn manage_record_if_idle_skips_cloud_partial_transcriptions_without_creating_ret
         "Bound AppleSpeech interrupted partial must resume in place even when default engine is Cloud: {resume_bound_apple}"
     );
     assert_eq!(
-        runtime.workspace().records().len(),
+        runtime.query_records(RecordQuery::All).len(),
         count_before_apple,
         "Bound AppleSpeech in-place resume must not create a copy"
     );
     assert!(matches!(
-        runtime.workspace().record(bound_apple_id).unwrap().analysis,
+        runtime.record(bound_apple_id).unwrap().analysis,
         AnalysisState::Pending {
             stage: AnalysisStage::Transcribing,
             ..
@@ -2135,7 +2132,7 @@ fn manage_record_if_idle_skips_cloud_partial_transcriptions_without_creating_ret
     );
 
     complete_active_apple_speech_job(&mut runtime, "本机补全后半段", NOW + 7);
-    let completed_apple = runtime.workspace().record(bound_apple_id).unwrap();
+    let completed_apple = runtime.record(bound_apple_id).unwrap();
     assert_eq!(completed_apple.aggregate.spine.len(), 2);
     assert!(matches!(completed_apple.analysis, AnalysisState::Idle));
 
@@ -2148,5 +2145,5 @@ fn manage_record_if_idle_skips_cloud_partial_transcriptions_without_creating_ret
     assert_eq!(skip_completed_apple["ok"], true);
     assert_eq!(skip_completed_apple["skipped"], true);
     assert_eq!(skip_completed_apple["reason"], "already_transcribed");
-    assert_eq!(runtime.workspace().records().len(), count_before_apple);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), count_before_apple);
 }

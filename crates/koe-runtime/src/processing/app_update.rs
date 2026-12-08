@@ -175,7 +175,7 @@ impl KoeRuntime {
         if !next_platform.supports_native_speech
             && self.local_asr.state == Readiness::Unavailable
             && !self.store.requires_reopen()
-            && self.workspace().provider_configuration().speech_engine == SpeechEngine::AppleSpeech
+            && self.store.state().provider.speech_engine == SpeechEngine::AppleSpeech
         {
             self.configure_speech("cloud", None)?;
         }

@@ -1969,7 +1969,7 @@ impl KoeRuntime {
         let snap = self.snapshot(now);
         ReplaySnapshotSummary {
             generation: self.generation,
-            revision: self.workspace().revision(),
+            revision: self.store.state().revision,
             section: snap["section"].as_str().unwrap_or("today").to_owned(),
             record_count: snap["records"].as_array().map_or(0, Vec::len),
             trash_count: snap["trashRecords"].as_array().map_or(0, Vec::len),

@@ -115,7 +115,7 @@ fn analysis_queue_retains_storage_failure_but_consumes_permanent_rejection() {
         crate::processing::provider_settings::CredentialSlotState::Ready {
             secret: "   ".into(),
         };
-    let mut configuration = runtime.workspace().provider_configuration().clone();
+    let mut configuration = runtime.store_state().provider.clone();
     configuration.chat_endpoint = "https://remote.invalid/chat".into();
     runtime
         .commit(|w| w.configure_provider(configuration))
@@ -134,12 +134,12 @@ fn analysis_queue_retains_storage_failure_but_consumes_permanent_rejection() {
     assert!(runtime.auto_summarize.is_empty());
     assert!(runtime.pending.is_empty());
     assert!(matches!(
-        runtime.workspace().record(&id).unwrap().analysis,
+        runtime.record(&id).unwrap().analysis,
         AnalysisState::Failed { .. }
     ));
-    let revision = runtime.workspace().revision();
+    let revision = runtime.store_state().revision;
     runtime.poll_timers(250, 1800000000);
-    assert_eq!(revision, runtime.workspace().revision());
+    assert_eq!(revision, runtime.store_state().revision);
 }
 
 fn rx_frame(cmd_type: u8, cmd_id: u8, payload: &[u8]) -> Vec<u8> {
@@ -306,7 +306,7 @@ fn bean_meeting_stamps_record_mode() {
     runtime.process_capture_events(1800000005).unwrap();
     let live_id = runtime.captures.active.get(&91).cloned().unwrap();
     assert_eq!(
-        runtime.workspace().record(&live_id).unwrap().mode,
+        runtime.record(&live_id).unwrap().mode,
         RecordMode::Meeting
     );
 }

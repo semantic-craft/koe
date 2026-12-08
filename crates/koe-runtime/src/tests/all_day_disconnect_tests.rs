@@ -170,15 +170,13 @@ fn coalesced_empty_and_non_empty_transfers() {
     coalesced.extend_from_slice(&rx(0x0a, &952u32.to_le_bytes()));
     runtime.ingest_ble_chunk(&coalesced, NOW + 1);
 
-    let ids: Vec<String> = runtime.workspace().records().keys().cloned().collect();
+    let ids: Vec<String> = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).cloned().collect();
     assert!(
         !ids.iter().any(|id| id.starts_with("live-951-")),
         "empty 951 shell must not steal 952 audio or remain in workspace: {ids:?}"
     );
     let rec_952 = runtime
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .find(|r| r.aggregate.recording_id.starts_with("live-952-"))
         .expect("record for 952 must exist");
     assert_eq!(rec_952.aggregate.file_id, 952);
@@ -226,7 +224,7 @@ fn queued_offline_pull_not_hijacked_by_aborted_live_capture() {
     aborted_live.extend_from_slice(&rx(0x0a, &200u32.to_le_bytes()));
     runtime.ingest_ble_chunk(&aborted_live, NOW + 1);
 
-    let ids: Vec<String> = runtime.workspace().records().keys().cloned().collect();
+    let ids: Vec<String> = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).cloned().collect();
     assert!(
         ids.iter().any(|id| id.starts_with("bean-100-")),
         "queued offline pull 100 must save as standalone bean-100-*, got {ids:?}"
@@ -261,7 +259,7 @@ fn aborted_empty_bean_capture_purges_shell_and_device_release_finishes_all_day()
     runtime.drain_outbound_ble_frames();
 
     runtime.ingest_ble_chunk(&rx(0x06, &960u32.to_le_bytes()), NOW + 1);
-    assert_eq!(runtime.workspace().records().len(), 1);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
     runtime.ingest_ble_chunk(&rx(0x0a, &960u32.to_le_bytes()), NOW + 1);
 
     runtime.ingest_ble_chunk(&rx(0x06, &961u32.to_le_bytes()), NOW + 2);
@@ -291,20 +289,16 @@ fn aborted_empty_bean_capture_purges_shell_and_device_release_finishes_all_day()
     );
     assert!(
         !runtime
-            .workspace()
-            .records()
-            .keys()
+            .query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id)
             .any(|id| id.starts_with("live-960-")),
         "0-second empty shell 960 must be purged"
     );
     assert!(
-        !runtime.workspace().is_bean_file_purged(960),
+        !runtime.store_state().is_bean_file_purged(960),
         "purging 0-second empty shell 960 must not tombstone hardware file 960"
     );
     let salvaged = runtime
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .find(|r| r.aggregate.file_id == 961)
         .expect("device_release must salvage buffered slices for active file 961");
     assert_eq!(salvaged.aggregate.duration_ms, 400);
@@ -368,15 +362,11 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
             "BLE disconnect must finish bean all-day run once salvaged segments drain"
         );
         let seg1 = runtime
-            .workspace()
-            .records()
-            .values()
+            .query_records(RecordQuery::All).into_iter()
             .find(|r| r.all_day.as_ref().map(|g| g.ordinal) == Some(1))
             .expect("segment 1 must be persisted");
         let seg2 = runtime
-            .workspace()
-            .records()
-            .values()
+            .query_records(RecordQuery::All).into_iter()
             .find(|r| r.all_day.as_ref().map(|g| g.ordinal) == Some(2))
             .expect("segment 2 must be salvaged on disconnect");
         let seg1_id = seg1.aggregate.recording_id.clone();
@@ -439,9 +429,7 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
             "full hardware file pull must confirm disk custody for file 950"
         );
         let full_record = runtime
-            .workspace()
-            .records()
-            .values()
+            .query_records(RecordQuery::All).into_iter()
             .find(|r| {
                 r.aggregate.recording_id.starts_with("bean-950-") && r.all_day.is_none()
             })
@@ -451,8 +439,8 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
                 .unwrap()
                 .exists()
         );
-        assert!(runtime.workspace().record(&seg1_id).is_some());
-        assert!(runtime.workspace().record(&seg2_id).is_some());
+        assert!(runtime.record(&seg1_id).is_some());
+        assert!(runtime.record(&seg2_id).is_some());
     }
 
     {
@@ -483,9 +471,7 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
         }
         assert_eq!(runtime.device.session.received_slice_count(), 0);
         let seg1_id = runtime
-            .workspace()
-            .records()
-            .keys()
+            .query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id)
             .next()
             .unwrap()
             .clone();
@@ -516,9 +502,7 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
         runtime.drain_outbound_ble_frames();
         runtime.ingest_ble_chunk(&rx(0x06, &953u32.to_le_bytes()), NOW + 2);
         let shell_953_id = runtime
-            .workspace()
-            .records()
-            .keys()
+            .query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id)
             .find(|id| *id != &seg1_id)
             .unwrap()
             .clone();
@@ -542,7 +526,7 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
         );
         assert!(runtime.captures.active.is_empty());
         assert!(runtime.captures.targets.is_empty());
-        assert!(runtime.workspace().record(&shell_953_id).is_none());
+        assert!(runtime.record(&shell_953_id).is_none());
 
         let sk3 = connect_bean_session(&mut runtime, "conn-b3", false, NOW + 4);
         runtime.ingest_ble_chunk(
@@ -587,7 +571,7 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
                 "offline pull of file {fid} must confirm disk custody"
             );
             assert!(
-                runtime.workspace().records().values().any(|r| {
+                runtime.query_records(RecordQuery::All).into_iter().any(|r| {
                     r.aggregate
                         .recording_id
                         .starts_with(&format!("bean-{fid}-"))
@@ -596,7 +580,7 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
                 "offline pull of file {fid} must create standalone non-all_day record"
             );
         }
-        assert!(runtime.workspace().record(&shell_953_id).is_none());
+        assert!(runtime.record(&shell_953_id).is_none());
         assert!(
             !recording_assets::audio_path(&dir.0, &shell_953_id)
                 .unwrap()
@@ -733,7 +717,7 @@ fn all_day_microphone_cross_segment_pause_and_resume_preserves_valid_timelines()
     );
 
     assert_eq!(
-        runtime.workspace().records().len(),
+        runtime.query_records(RecordQuery::All).len(),
         1,
         "reaching 300,000 ms must publish segment 1 while opening segment 2 staging"
     );
@@ -788,11 +772,11 @@ fn all_day_microphone_cross_segment_pause_and_resume_preserves_valid_timelines()
         runtime.snapshot(NOW)["workspaces"]["allDay"]["isActive"],
         false
     );
-    assert_eq!(runtime.workspace().records().len(), 2);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 2);
 
     drop(runtime);
     let reopened = KoeRuntime::open(&dir.0).unwrap();
-    let mut segments: Vec<_> = reopened.workspace().records().values().collect();
+    let mut segments: Vec<_> = reopened.query_records(RecordQuery::All).into_iter().collect();
     segments.sort_by_key(|r| r.all_day.as_ref().unwrap().ordinal);
     assert_eq!(segments.len(), 2);
     assert_eq!(segments[0].all_day.as_ref().unwrap().ordinal, 1);

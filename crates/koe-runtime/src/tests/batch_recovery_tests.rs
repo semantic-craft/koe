@@ -218,7 +218,7 @@ fn downloaded_batch_serializes_file_sessions_without_overflowing_offline_worker(
     assert!(runtime.active_local_speech_jobs().is_empty());
     assert!(runtime.auto_transcribe.is_empty());
     for id in &ids {
-        let record = runtime.workspace().record(id).unwrap();
+        let record = runtime.record(id).unwrap();
         assert_eq!(record.aggregate.spine.len(), 1);
         assert_eq!(
             record.aggregate.spine.first().unwrap().text,
@@ -381,7 +381,7 @@ fn apple_batch_serializes_file_sessions_and_auto_summarizes_serially() {
     loop {
         runtime.poll_timers(10, NOW + 1);
         let all_ready = ids.iter().all(|id| {
-            let record = runtime.workspace().record(id).unwrap();
+            let record = runtime.record(id).unwrap();
             matches!(record.analysis, AnalysisState::Ready { .. })
                 && record.aggregate.minutes.is_some()
         });
@@ -676,7 +676,6 @@ fn reopen_never_auto_retries_cloud_asr_or_interrupted_summary() {
     }
     assert!(matches!(
         reopened_cloud
-            .workspace()
             .record("cloud-bean-interrupted")
             .unwrap()
             .analysis,
@@ -684,7 +683,6 @@ fn reopen_never_auto_retries_cloud_asr_or_interrupted_summary() {
     ));
     assert!(matches!(
         reopened_cloud
-            .workspace()
             .record("cloud-bean-idle")
             .unwrap()
             .analysis,
@@ -779,7 +777,6 @@ fn reopen_never_auto_retries_cloud_asr_or_interrupted_summary() {
     assert!(reopened_local.auto_summarize.is_empty());
     assert!(matches!(
         reopened_local
-            .workspace()
             .record("summary-interrupted")
             .unwrap()
             .analysis,
@@ -787,7 +784,6 @@ fn reopen_never_auto_retries_cloud_asr_or_interrupted_summary() {
     ));
     assert!(matches!(
         reopened_local
-            .workspace()
             .record("cloud-asr-interrupted")
             .unwrap()
             .analysis,
@@ -915,7 +911,6 @@ fn downloaded_batch_waits_for_leaked_worker_slots_after_failure_and_cancellation
     });
     assert!(matches!(
         runtime
-            .workspace()
             .record("batch-00-fail")
             .unwrap()
             .analysis,
@@ -1022,7 +1017,7 @@ fn downloaded_batch_waits_for_leaked_worker_slots_after_failure_and_cancellation
             runtime.drive_speech_files();
             runtime.drive_analysis_queue();
         }
-        let record = runtime.workspace().record(expected_id).unwrap();
+        let record = runtime.record(expected_id).unwrap();
         assert_eq!(record.aggregate.spine.len(), 4);
         assert!(matches!(record.analysis, AnalysisState::Idle));
     }
@@ -1117,7 +1112,7 @@ fn manual_transcribe_rejects_concurrent_apple_file_session_during_live_capture()
         "rejected manual transcribe must not spawn a second AppleLocal session"
     );
     assert!(matches!(
-        runtime.workspace().record("queued-file").unwrap().analysis,
+        runtime.record("queued-file").unwrap().analysis,
         AnalysisState::Idle
     ));
     assert!(runtime.drain_local_asr_effects().is_empty());
@@ -1248,7 +1243,7 @@ fn interrupted_cloud_retry_over_failed_local_record_never_auto_recovers() {
         );
         assert_eq!(local_fail["error"].as_str(), Some("local recognizer failed"));
         runtime.clear_error();
-        let failed_rec = runtime.workspace().record("rec-cloud-retry").unwrap();
+        let failed_rec = runtime.record("rec-cloud-retry").unwrap();
         assert!(matches!(failed_rec.analysis, AnalysisState::Failed { .. }));
         assert_eq!(failed_rec.speech_engine, Some(SpeechEngine::AppleSpeech));
 
@@ -1290,7 +1285,6 @@ fn interrupted_cloud_retry_over_failed_local_record_never_auto_recovers() {
             .expect("cloud batch ASR request must reach ASR endpoint");
         assert!(matches!(
             runtime
-                .workspace()
                 .record("rec-cloud-retry")
                 .unwrap()
                 .analysis,
@@ -1308,7 +1302,6 @@ fn interrupted_cloud_retry_over_failed_local_record_never_auto_recovers() {
         let mut crashed_reopen = KoeRuntime::open(&dir.0).unwrap();
         assert!(matches!(
             crashed_reopen
-                .workspace()
                 .record("rec-cloud-retry")
                 .unwrap()
                 .analysis,
@@ -1329,7 +1322,7 @@ fn interrupted_cloud_retry_over_failed_local_record_never_auto_recovers() {
         "interrupted cloud retry must not auto-recover after switching back to local: {:?}",
         local_reopen.auto_transcribe
     );
-    let rec = local_reopen.workspace().record("rec-cloud-retry").unwrap();
+    let rec = local_reopen.record("rec-cloud-retry").unwrap();
     assert_eq!(
         rec.speech_engine,
         Some(SpeechEngine::Cloud),
@@ -1350,7 +1343,6 @@ fn interrupted_cloud_retry_over_failed_local_record_never_auto_recovers() {
     assert!(local_reopen.auto_summarize.is_empty());
     assert!(matches!(
         local_reopen
-            .workspace()
             .record("rec-cloud-retry")
             .unwrap()
             .analysis,
@@ -1411,7 +1403,6 @@ fn reopen_recovers_bound_local_interrupted_job_even_after_switching_default_engi
         assert_eq!(start_ops.len(), 1);
         assert_eq!(
             runtime
-                .workspace()
                 .record("bound-apple-running")
                 .unwrap()
                 .speech_engine,
@@ -1500,7 +1491,7 @@ fn reopen_recovers_bound_local_interrupted_job_even_after_switching_default_engi
             .is_null()
     );
 
-    let recovered = reopened.workspace().record("bound-apple-running").unwrap();
+    let recovered = reopened.record("bound-apple-running").unwrap();
     assert_eq!(recovered.aggregate.spine.len(), 1);
     assert_eq!(
         recovered.aggregate.spine.first().unwrap().text,
@@ -1509,11 +1500,10 @@ fn reopen_recovers_bound_local_interrupted_job_even_after_switching_default_engi
     assert!(matches!(recovered.analysis, AnalysisState::Idle));
     assert!(reopened.auto_transcribe.is_empty());
     assert!(matches!(
-        reopened.workspace().record("unbound-bean-idle").unwrap().analysis,
+        reopened.record("unbound-bean-idle").unwrap().analysis,
         AnalysisState::Idle
     ));
     assert!(reopened
-        .workspace()
         .record("unbound-bean-idle")
         .unwrap()
         .aggregate
@@ -1577,7 +1567,6 @@ fn reopen_recovers_partial_local_transcription_across_two_consecutive_interrupti
         );
         assert_eq!(
             runtime
-                .workspace()
                 .record("partial-double-crash")
                 .unwrap()
                 .aggregate
@@ -1615,7 +1604,7 @@ fn reopen_recovers_partial_local_transcription_across_two_consecutive_interrupti
                 _ => None,
             })
             .expect("expected resumed AppleSpeech Start effect after crash 1");
-        let rec_before_crash2 = reopen1.workspace().record("partial-double-crash").unwrap();
+        let rec_before_crash2 = reopen1.record("partial-double-crash").unwrap();
         assert!(matches!(
             &rec_before_crash2.analysis,
             AnalysisState::Pending {
@@ -1629,7 +1618,6 @@ fn reopen_recovers_partial_local_transcription_across_two_consecutive_interrupti
     let mut reopen2 = KoeRuntime::open(&dir.0).unwrap();
     assert!(matches!(
         reopen2
-            .workspace()
             .record("partial-double-crash")
             .unwrap()
             .analysis,
@@ -1687,7 +1675,7 @@ fn reopen_recovers_partial_local_transcription_across_two_consecutive_interrupti
             .is_null()
     );
 
-    let finished = reopen2.workspace().record("partial-double-crash").unwrap();
+    let finished = reopen2.record("partial-double-crash").unwrap();
     assert!(matches!(finished.analysis, AnalysisState::Idle));
     assert_eq!(finished.aggregate.spine.len(), 2);
     assert_eq!(
@@ -1801,11 +1789,11 @@ fn reopen_handles_legacy_interrupted_json_without_stage_safely() {
         );
         assert!(reopened.auto_summarize.is_empty());
         assert!(matches!(
-            reopened.workspace().record("legacy-bound-empty").unwrap().analysis,
+            reopened.record("legacy-bound-empty").unwrap().analysis,
             AnalysisState::Interrupted { stage: None, .. }
         ));
         assert!(matches!(
-            reopened.workspace().record("legacy-summary").unwrap().analysis,
+            reopened.record("legacy-summary").unwrap().analysis,
             AnalysisState::Interrupted { stage: None, .. }
         ));
         assert_eq!(

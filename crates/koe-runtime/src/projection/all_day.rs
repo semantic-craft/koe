@@ -203,11 +203,8 @@ impl KoeRuntime {
                     primary_record_id: ev.record_ids.first().cloned(),
                     record_ids: ev.record_ids,
                     first_segment: ev.first_segment.and_then(|source| {
-                        let (record_id, _) = self
-                            .workspace()
-                            .records()
-                            .get_key_value(&source.record_id)?;
-                        self.source_view(record_id, source.segment_id)
+                        let record = self.store.record(&source.record_id)?;
+                        self.source_view(&record.aggregate.recording_id, source.segment_id)
                     }),
                     preview: ev.preview,
                     summary_points: ev.summary_points,

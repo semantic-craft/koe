@@ -210,7 +210,7 @@ impl KoeRuntime {
                 segment_id,
             } => {
                 let source = self
-                    .workspace()
+                    .store
                     .resolve_live_source(&source_ref(&record_id, &segment_id)?)
                     .map_err(|e| e.to_string())?;
                 self.open_record(&record_id, Some(segment_id))?;
@@ -236,7 +236,7 @@ impl KoeRuntime {
                     self.refresh_audio_storage_summary();
                 }
                 let id = imported.id.clone();
-                if let Some(existing) = self.workspace().record(&id) {
+                if let Some(existing) = self.store.record(&id) {
                     if existing.is_trashed() {
                         self.commit(|w| w.restore_record(&id))?;
                         self.clear_undo_trash_for(&id);
@@ -441,7 +441,7 @@ impl KoeRuntime {
             HostIntent::Playback { is_playing } => self.set_playback(is_playing)?,
             HostIntent::SelectPlaybackLane { lane } => self.select_playback_lane(lane)?,
             HostIntent::DeviceOpenGuide => {
-                if !self.workspace().ble_auto_connect() {
+                if !self.store.state().ble_auto_connect {
                     self.commit(|w| {
                         w.set_ble_auto_connect(true);
                         Ok(())
@@ -498,7 +498,7 @@ impl KoeRuntime {
                     .find(|v| v.file_id == file_id)
                     .cloned()
                     .ok_or("设备上没有这条录音")?;
-                if self.workspace().is_bean_file_purged(file_id) {
+                if self.store.state().is_bean_file_purged(file_id) {
                     self.commit(|w| {
                         w.clear_purged_bean_file_id(file_id);
                         Ok(())

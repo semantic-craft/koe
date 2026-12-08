@@ -586,7 +586,7 @@ impl crate::KoeRuntime {
             storage_used_ratio,
             files,
             progress,
-            auto_connect: self.workspace().ble_auto_connect(),
+            auto_connect: self.store.state().ble_auto_connect,
             explicit_disconnect_count: self.device.explicit_disconnect_count,
             teardown_stop_frames_hex,
             guide: self.device.guide_dto(),

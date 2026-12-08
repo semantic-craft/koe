@@ -58,7 +58,7 @@ fn live(runtime: &mut KoeRuntime) -> String {
     runtime.ingest_ble_chunk(&rx(0x1a, 0x06, &912u32.to_le_bytes()), NOW);
     runtime.drain_outbound_ble_frames();
     runtime.ingest_ble_chunk(&audio(0), NOW);
-    runtime.workspace().records().keys().next().unwrap().clone()
+    runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone()
 }
 fn keep_awake(runtime: &KoeRuntime) -> bool {
     runtime.snapshot(NOW)["lifecycle"]["keepAwake"]
@@ -118,7 +118,6 @@ fn overlapping_capture_and_provider_hold_activity_until_both_are_durable() {
     let reopened = KoeRuntime::open(&dir.0).unwrap();
     assert_eq!(
         reopened
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -200,7 +199,6 @@ fn quit_preserves_completed_result_until_metadata_save_succeeds() {
     assert_eq!(quit_phase(&runtime), "blocked");
     assert!(keep_awake(&runtime));
     assert!(runtime
-        .workspace()
         .record("r")
         .unwrap()
         .aggregate
@@ -214,7 +212,6 @@ fn quit_preserves_completed_result_until_metadata_save_succeeds() {
     let reopened = KoeRuntime::open(&dir.0).unwrap();
     assert_eq!(
         reopened
-            .workspace()
             .record("r")
             .unwrap()
             .aggregate
@@ -262,7 +259,6 @@ fn cancelling_quit_allows_work_and_keeps_late_results_on_original_record() {
     assert_eq!(quit_phase(&runtime), "running");
     assert_eq!(
         runtime
-            .workspace()
             .record("r")
             .unwrap()
             .aggregate
@@ -274,7 +270,6 @@ fn cancelling_quit_allows_work_and_keeps_late_results_on_original_record() {
     );
     assert_eq!(
         runtime
-            .workspace()
             .record(allowed["selectedRecordId"].as_str().unwrap())
             .unwrap()
             .aggregate
@@ -346,7 +341,7 @@ fn quit_salvages_zero_live_audio_without_starting_unrelated_catalog_work() {
     runtime.device.session.set_session_key(SESSION_KEY);
     dispatch(&mut runtime, json!({"type":"device_start"}));
     runtime.ingest_ble_chunk(&file_head(913, 0), NOW);
-    let id = runtime.workspace().records().keys().next().unwrap().clone();
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW);
     runtime.ingest_ble_chunk(&catalog(913), NOW + 1);
@@ -371,7 +366,7 @@ fn stop_empty_live_before_catalog(runtime: &mut KoeRuntime, file_id: u32) -> Str
     runtime.device.session.set_session_key(SESSION_KEY);
     dispatch(runtime, json!({"type":"device_start"}));
     runtime.ingest_ble_chunk(&file_head(file_id, 0), NOW);
-    let id = runtime.workspace().records().keys().next().unwrap().clone();
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
     dispatch(runtime, json!({"type":"request_quit"}));
     runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW);
     id
@@ -426,15 +421,15 @@ fn fresh_catalog_without_match_reaps_empty_record_despite_stale_matching_entry()
     assert!(runtime.device.session.is_catalog_loading());
     runtime.poll_timers(2_000, NOW + 2);
     assert!(runtime.device.session.is_catalog_loading());
-    assert!(runtime.workspace().record(&id).is_some());
+    assert!(runtime.record(&id).is_some());
 
     reply_to_pending_catalog(&mut runtime, &rx(0x1b, 0x0e, &[0, 0]));
     assert!(!runtime.device.session.status().has_active_file);
     assert!(
-        runtime.workspace().record(&id).is_none(),
+        runtime.record(&id).is_none(),
         "fresh catalog excludes the old placeholder"
     );
-    assert!(!runtime.workspace().is_bean_file_purged(913));
+    assert!(!runtime.store_state().is_bean_file_purged(913));
     assert_eq!(quit_phase(&runtime), "ready");
 }
 
@@ -463,7 +458,7 @@ fn disconnected_offline_pull_blocks_quit_until_reconnected_and_saved() {
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     assert_eq!(quit_phase(&runtime), "ready");
     assert!(runtime.device.session.has_disk_custody(914));
-    let id = runtime.workspace().records().keys().next().unwrap();
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap();
     let mut packet = [0; OPUS_FRAME_BYTES];
     packet[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
     assert_eq!(
@@ -526,7 +521,6 @@ fn cancel_then_new_request_rejects_late_old_success_and_failure() {
         );
         assert_eq!(
             runtime
-                .workspace()
                 .record("r")
                 .unwrap()
                 .aggregate
@@ -790,7 +784,7 @@ fn poll_timers_during_quit_does_not_purge_expired_trash() {
     );
     let record_id = created["selectedRecordId"].as_str().unwrap().to_owned();
     dispatch(&mut runtime, json!({"type":"trash_record","recordId":record_id}));
-    assert!(runtime.workspace().record(&record_id).unwrap().is_trashed());
+    assert!(runtime.record(&record_id).unwrap().is_trashed());
 
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     assert!(runtime.is_quitting());
@@ -798,7 +792,7 @@ fn poll_timers_during_quit_does_not_purge_expired_trash() {
     let after_retention = NOW + (31 * 86_400);
     runtime.poll_timers(250, after_retention);
     assert!(
-        runtime.workspace().record(&record_id).is_some(),
+        runtime.record(&record_id).is_some(),
         "poll_timers must not purge expired trash records while quitting"
     );
 }

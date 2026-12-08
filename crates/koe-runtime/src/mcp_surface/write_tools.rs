@@ -285,7 +285,8 @@ impl KoeRuntime {
                         if obj.get("terms").is_some_and(|v| !v.is_null()) {
                             return Err(McpToolError::invalid_params("get 操作不接受 terms 参数"));
                         }
-                        let terms = &self.workspace().provider_configuration().minutes_vocabulary;
+                        let state = self.store.state();
+                        let terms = &state.provider.minutes_vocabulary;
                         Ok(McpToolCallState::Completed(Ok(json!({
                             "ok": true,
                             "action": "get",
@@ -293,7 +294,7 @@ impl KoeRuntime {
                             "count": terms.len(),
                             "maxTerms": MAX_MINUTES_VOCABULARY_TERMS,
                             "generation": self.generation,
-                            "revision": self.workspace().revision(),
+                            "revision": state.revision,
                         }))))
                     }
                     "set" => {
@@ -326,7 +327,7 @@ impl KoeRuntime {
         record_id: &str,
         action: &str,
     ) -> Option<&'static str> {
-        let record = self.workspace().record(record_id).filter(|r| r.is_live())?;
+        let record = self.store.record(record_id).filter(|r| r.is_live())?;
         match action {
             "transcribe" => {
                 if matches!(record.analysis, AnalysisState::Pending { .. })
@@ -487,7 +488,7 @@ impl KoeRuntime {
                 "count": terms.len(),
                 "maxTerms": MAX_MINUTES_VOCABULARY_TERMS,
                 "generation": self.generation,
-                "revision": self.workspace().revision(),
+                "revision": self.store.state().revision,
             })),
             Err(error) => {
                 self.set_error(error.clone());

@@ -56,7 +56,7 @@ impl KoeRuntime {
         segment_id: SegmentId,
     ) -> Option<SourceView<'a>> {
         let evidence = self
-            .workspace()
+            .store
             .resolve_live_source(&SourceRef {
                 record_id: record_id.into(),
                 segment_id,
@@ -179,7 +179,7 @@ impl KoeRuntime {
             {
                 return None;
             }
-            let record = self.workspace().record(id)?;
+            let record = self.store.record(id)?;
             let included = record.is_live()
                 && (record.mode == RecordMode::Meeting
                     || record.all_day.as_ref().is_some_and(|group| {

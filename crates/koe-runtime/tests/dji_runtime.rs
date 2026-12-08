@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use koe_engine::dji::duml::{crc16_duml, crc8_duml};
-use koe_runtime::KoeRuntime;
+use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -585,7 +585,6 @@ fn automatic_local_transcription_recovers_without_switching_to_cloud() {
         json!({"type":"local_asr_finished","operationId":operation}),
     );
     assert!(!rt
-        .workspace()
         .record(&id)
         .unwrap()
         .aggregate
@@ -605,7 +604,7 @@ fn automatic_local_transcription_recovers_without_switching_to_cloud() {
     let s = wait_for_import(&mut rt);
     assert!(s["error"].is_null(), "{:?}", s["error"]);
     assert_eq!(s["records"].as_array().unwrap().len(), 2);
-    assert!(!rt.workspace().records().values().any(|record| matches!(
+    assert!(!rt.query_records(RecordQuery::All).into_iter().any(|record| matches!(
         record.analysis,
         koe_engine::product::AnalysisState::Pending { .. }
     )));

@@ -236,7 +236,8 @@ impl KoeRuntime {
             protected_ids.insert(id.to_owned());
         }
         let mut trashed_ids = BTreeSet::new();
-        for (id, record) in self.workspace().records() {
+        for record in self.store.query_records(RecordQuery::All) {
+            let id = &record.aggregate.recording_id;
             if matches!(record.analysis, AnalysisState::Pending { .. }) {
                 protected_ids.insert(id.clone());
             }
@@ -263,7 +264,7 @@ impl KoeRuntime {
 
     pub(crate) fn ensure_opus_preview(&mut self, id: &str) -> Result<bool, String> {
         let marks_ms: Vec<u64> = self
-            .workspace()
+            .store
             .record(id)
             .map(|r| r.aggregate.bookmarks.clone())
             .unwrap_or_default();
@@ -300,12 +301,11 @@ impl KoeRuntime {
             .session
             .iter_catalog()
             .find(|file| file.file_id == file_id);
-        self.workspace()
-            .records()
-            .values()
+        self.store
+            .query_records(RecordQuery::Live)
+            .into_iter()
             .filter(|record| {
-                record.is_live()
-                    && record.origin == RecordOrigin::Bean
+                record.origin == RecordOrigin::Bean
                     && record.all_day.is_none()
                     && record.aggregate.file_id == file_id
                     && !self.has_saved_audio(record, file)
@@ -326,7 +326,7 @@ impl KoeRuntime {
             .session
             .iter_catalog()
             .find(|file| file.file_id == file_id);
-        self.workspace().records().values().any(|record| {
+        self.store.query_records(RecordQuery::All).into_iter().any(|record| {
             record.origin == RecordOrigin::Bean
                 && record.all_day.is_none()
                 && record.aggregate.file_id == file_id
@@ -354,7 +354,7 @@ impl KoeRuntime {
             return index;
         }
         let audio_inventory = self.audio_inventory();
-        for record in self.workspace().records().values() {
+        for record in self.store.query_records(RecordQuery::All) {
             if record.origin != RecordOrigin::Bean || record.all_day.is_some() {
                 continue;
             }
@@ -408,7 +408,7 @@ impl KoeRuntime {
                     && entry.has_duration()
                     && entry.end_time != Some(0)
                     && !self.device.auto_pull_attempted.contains(&entry.file_id)
-                    && !self.workspace().is_bean_file_purged(entry.file_id)
+                    && !self.store.state().is_bean_file_purged(entry.file_id)
                     && !self.is_device_file_synced(entry.file_id)
             })
             .map(|entry| (entry.file_id, entry.duration_ms));
@@ -443,7 +443,7 @@ impl KoeRuntime {
             let id = capture_id
                 .clone()
                 .unwrap_or_else(|| format!("bean-{}-{}", entry.id, &digest[..16]));
-            let saved_record = self.workspace().record(&id);
+            let saved_record = self.store.record(&id);
             let is_new = saved_record.is_none();
             let byte_count = recording.ogg_opus_bytes.len() as u32;
             let factory = self.device.session.decoder_factory();
@@ -506,7 +506,7 @@ impl KoeRuntime {
                 fsynced_at_epoch_sec: now,
             };
             let was_trashed = self
-                .workspace()
+                .store
                 .record(&id)
                 .is_some_and(ProductRecord::is_trashed);
             let realtime_group = (is_new && is_realtime)
@@ -540,7 +540,7 @@ impl KoeRuntime {
             if self.device.finalized[0].is_complete
                 && reused_audio.is_none()
                 && self
-                    .workspace()
+                    .store
                     .record(&id)
                     .is_none_or(|r| r.all_day.is_none())
             {
@@ -714,12 +714,15 @@ mod tests {
         runtime.device.session.set_session_key([1; 32]);
         file_head(runtime, 90, u32::MAX);
         plain_slices(runtime, 0, 25);
-        let id = runtime.workspace().records().keys().next().unwrap().clone();
+        let id = runtime.query_records(RecordQuery::All)[0]
+            .aggregate
+            .recording_id
+            .clone();
         assert!(id.starts_with("live-"));
         runtime.device.session.on_transport_interrupted();
         runtime.device.collect_finalized();
         runtime.save_captures(101).unwrap();
-        assert_eq!(runtime.workspace().record(&id).unwrap().aggregate.duration_ms, 500);
+        assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 500);
         assert!(recording_assets::opus_path(&runtime.root, &id).unwrap().is_file());
         id
     }
@@ -765,9 +768,9 @@ mod tests {
         assert!(runtime.device.session.request_reclaim_bean_file(90).is_err());
         drop(fault);
         runtime.poll_timers(0, 201);
-        assert_eq!(runtime.workspace().records().len(), 1);
+        assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
         assert_eq!(
-            runtime.workspace().record(&id).unwrap().aggregate.duration_ms,
+            runtime.record(&id).unwrap().aggregate.duration_ms,
             2_000,
             "save error: {:?}",
             runtime.error_str(),
@@ -794,9 +797,12 @@ mod tests {
         file_head(&mut runtime, 90, 97 * SLICE_RECORD_BYTES as u32);
         plain_slices(&mut runtime, 0, 97);
         runtime.ingest_ble_chunk(&rx(0x0a, &90u32.to_le_bytes()), 100);
-        let id = runtime.workspace().records().keys().next().unwrap().clone();
+        let id = runtime.query_records(RecordQuery::All)[0]
+            .aggregate
+            .recording_id
+            .clone();
         assert!(id.starts_with("bean-"));
-        assert_eq!(runtime.workspace().record(&id).unwrap().aggregate.duration_ms, 1_940);
+        assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 1_940);
         let path = recording_assets::opus_path(&dir.0, &id).unwrap();
         let old = fs::read(&path).unwrap();
         drop(runtime);
@@ -810,7 +816,7 @@ mod tests {
         assert!(!runtime.drain_outbound_ble_frames().contains(
             &DeviceCommands::start_transport_audio_file(90, 0, 0)
         ));
-        assert_eq!(runtime.workspace().records().len(), 1);
+        assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
         assert_eq!(fs::read(path).unwrap(), old);
     }
 
@@ -894,7 +900,6 @@ mod tests {
         assert!(error.contains("Opus not synced yet"));
         assert_eq!(
             runtime
-                .workspace()
                 .record(id)
                 .unwrap()
                 .aggregate
@@ -906,7 +911,6 @@ mod tests {
         runtime.save_device_recordings(101).unwrap();
         assert_eq!(
             runtime
-                .workspace()
                 .record(id)
                 .unwrap()
                 .aggregate
@@ -971,8 +975,9 @@ mod tests {
 
         runtime.save_device_recordings(100).unwrap();
         assert!(runtime.device.finalized.is_empty());
-        assert_eq!(runtime.workspace().records().len(), 2);
-        for record in runtime.workspace().records().values() {
+        let records = runtime.query_records(RecordQuery::All);
+        assert_eq!(records.len(), 2);
+        for record in records {
             let id = &record.aggregate.recording_id;
             assert!(recording_assets::opus_path(&dir.0, id).unwrap().is_file());
             assert_eq!(

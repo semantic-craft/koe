@@ -704,7 +704,7 @@ fn cloud_analysis_real_code_trace_replay() {
             .unwrap();
     }
     let reopened = ProductStore::open(&crash_dir.0).unwrap();
-    let rec = reopened.workspace().record("r1").unwrap();
+    let rec = reopened.record("r1").unwrap();
     assert!(matches!(rec.analysis, AnalysisState::Interrupted { .. }));
     assert!(matches!(rec.live_summary, AnalysisState::Interrupted { .. }));
     drop(reopened);
@@ -796,7 +796,7 @@ fn cloud_analysis_real_code_trace_replay() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         rt.poll_timers(10, 1_800_000_005);
-        let rec = rt.workspace().record(&rid).unwrap();
+        let rec = rt.record(&rid).unwrap();
         if matches!(rec.analysis, AnalysisState::Ready { input_revision } if input_revision == rec.content_revision)
         {
             assert_eq!(
@@ -875,7 +875,7 @@ fn cloud_analysis_real_code_trace_replay() {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(matches!(
-            rt_retain.workspace().record(&retain_id).unwrap().analysis,
+            rt_retain.record(&retain_id).unwrap().analysis,
             AnalysisState::Pending { .. }
         ));
 
@@ -883,7 +883,7 @@ fn cloud_analysis_real_code_trace_replay() {
         let commit_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             rt_retain.poll_timers(10, 1_800_000_015);
-            let rec = rt_retain.workspace().record(&retain_id).unwrap();
+            let rec = rt_retain.record(&retain_id).unwrap();
             if matches!(rec.analysis, AnalysisState::Ready { .. }) {
                 assert_eq!(
                     rec.aggregate.minutes.as_ref().unwrap().overview,

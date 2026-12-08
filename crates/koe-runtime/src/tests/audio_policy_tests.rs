@@ -114,7 +114,7 @@ fn local_only_blocks_live_audio_and_keeps_capture() {
     ]);
     runtime.process_capture_events(NOW).unwrap();
     thread::sleep(Duration::from_millis(80));
-    assert_eq!(runtime.workspace().records().len(), 1);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
     drop(runtime);
     assert_no_connection(&listener);
 }
@@ -179,7 +179,6 @@ fn revoked_attempt_cannot_write_late_results_after_policy_is_restored() {
     runtime.poll_provider();
     assert!(
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -332,7 +331,6 @@ fn switch_before_audio_upload(live: bool) {
     runtime.poll_timers(0, NOW);
     assert!(
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -340,7 +338,7 @@ fn switch_before_audio_upload(live: bool) {
             .is_empty()
     );
     assert!(matches!(
-        runtime.workspace().record(&id).unwrap().analysis,
+        runtime.record(&id).unwrap().analysis,
         AnalysisState::Failed { .. }
     ));
 }
@@ -528,7 +526,6 @@ fn local_only_keeps_text_summary_and_ask_available() {
         if summary {
             assert!(
                 runtime
-                    .workspace()
                     .record(&id)
                     .unwrap()
                     .aggregate
@@ -723,7 +720,7 @@ fn wave_a3_mcp_ask_returns_its_own_settlement_after_next_ask() {
                 ready_a.recv_timeout(Duration::from_secs(5)).unwrap();
                 release_a.send(()).unwrap();
                 server_a.join().unwrap();
-                wait_result(rt, |r| !r.workspace().ask_session().in_flight);
+                wait_result(rt, |r| !r.store_state().ask_session.in_flight);
                 assert_eq!(rt.ask_phase(), if failed { "failed" } else { "ready" });
                 dispatch(rt, json!({"type":"configure_provider","model":"fixture","chatEndpoint":endpoint_b}));
                 let b = rt.call_mcp_tool_step("ask", &json!({"question":"Mina second"}), NOW + 1)?;
@@ -769,8 +766,8 @@ fn wave_a3_mcp_ask_returns_its_own_settlement_after_next_ask() {
 // Compatibility for existing single-request runtime unit fixtures, not a production polling API.
 impl KoeRuntime {
     pub(crate) fn poll_mcp_ask(&mut self, elapsed_ms: u64, now: u64) -> Option<Result<Value, String>> {
-        let id = self.workspace().ask_session().messages.last()?.id.clone();
-        let scope = self.workspace().ask_scope().clone();
+        let id = self.store_state().ask_session.messages.last()?.id.clone();
+        let scope = self.store_state().ask_scope.clone();
         self.poll_mcp_ask_for(&id, &scope, elapsed_ms, now)
     }
 }

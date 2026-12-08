@@ -1,7 +1,5 @@
 use std::collections::BTreeSet;
 
-use koe_engine::product::{ProductRecord, ProductWorkspace};
-
 use crate::command::{Location, Page, Playback};
 
 #[derive(Default)]
@@ -50,7 +48,7 @@ impl WorkspaceSelection {
     pub(crate) fn detach_records(
         &mut self,
         removed_ids: &BTreeSet<String>,
-        workspace: &ProductWorkspace,
+        is_record_live: impl Fn(&str) -> bool,
     ) {
         if self
             .selected_quick_note_record
@@ -81,8 +79,7 @@ impl WorkspaceSelection {
         let mut cleaned_back = Vec::with_capacity(self.back.len());
         for mut loc in std::mem::take(&mut self.back) {
             let dead_record = loc.record.as_ref().is_some_and(|id| {
-                removed_ids.contains(id)
-                    || !workspace.record(id).is_some_and(ProductRecord::is_live)
+                removed_ids.contains(id) || !is_record_live(id)
             });
             if dead_record {
                 if loc.page == Page::Detail {

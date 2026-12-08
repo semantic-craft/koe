@@ -8,7 +8,7 @@ use koe_engine::{
     models::OfflineFileEntry,
     session::{CatalogLoadPhase, CustodyReceipt, TransportSession},
 };
-use koe_runtime::KoeRuntime;
+use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
 
 use crate::checker::{
@@ -822,13 +822,13 @@ fn catalog_custody_real_code_trace_replay() {
     coalesced.extend_from_slice(&rx_cmd(0x1A, 0x0A, &952u32.to_le_bytes()));
     rt.ingest_ble_chunk(&coalesced, NOW + 10);
 
-    let ids: Vec<String> = rt.workspace().records().keys().cloned().collect();
+    let ids: Vec<String> = rt.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).cloned().collect();
     assert!(
         !ids.iter().any(|id| id.starts_with("live-951-")),
         "PR #704: empty aborted 951 shell must be purged: {ids:?}"
     );
     assert!(
-        !rt.workspace().is_bean_file_purged(951),
+        !rt.store_state().is_bean_file_purged(951),
         "PR #704: purging empty 951 shell must not tombstone file 951"
     );
     assert!(

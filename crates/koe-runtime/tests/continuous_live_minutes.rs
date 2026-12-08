@@ -217,7 +217,7 @@ fn continuous_minutes_publish_unchanged_prefix_and_catch_up_after_stop_tail() {
         "开始讨论方案"
     );
     assert!(
-        runtime.workspace().items().is_empty(),
+        runtime.store_state().items.is_empty(),
         "rolling drafts must not create review items"
     );
     advance_with_drafts(&mut runtime, operation, 44_000);
@@ -231,7 +231,7 @@ fn continuous_minutes_publish_unchanged_prefix_and_catch_up_after_stop_tail() {
     let refreshing = runtime.snapshot(100);
     let record_id = mic["recordId"].as_str().unwrap();
     assert!(matches!(
-        runtime.workspace().record(record_id).unwrap().live_summary,
+        runtime.record(record_id).unwrap().live_summary,
         koe_engine::product::AnalysisState::Pending {
             stage: koe_engine::product::AnalysisStage::Summarizing,
             ..
@@ -289,7 +289,6 @@ fn continuous_minutes_publish_unchanged_prefix_and_catch_up_after_stop_tail() {
     let reopened = KoeRuntime::open(&sandbox.0).unwrap();
     assert_eq!(
         reopened
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -389,7 +388,7 @@ fn failed_live_minutes_do_not_repeat_the_revision_and_final_pass_owns_its_outcom
             let id = mic["recordId"].as_str().unwrap().to_string();
             drop(runtime);
             let reopened = KoeRuntime::open(&sandbox.0).unwrap();
-            let record = reopened.workspace().record(&id).unwrap();
+            let record = reopened.record(&id).unwrap();
             assert!(
                 matches!(&record.analysis,koe_engine::product::AnalysisState::Failed {message,..} if message.contains("HTTP 503"))
             );
@@ -449,7 +448,7 @@ fn quick_note_keeps_transcript_without_continuous_minutes_and_summarizes_after_s
     assert!(request(&mut socket).to_string().contains("随手记下一件事"));
     respond(&mut socket, "随手记下一件事", "S1");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while runtime.workspace().record(mic["recordId"].as_str().unwrap()).unwrap().aggregate.minutes.is_none() {
+    while runtime.record(mic["recordId"].as_str().unwrap()).unwrap().aggregate.minutes.is_none() {
         runtime.poll_timers(5, 100);
         assert!(Instant::now() < deadline, "final summary was not saved");
         thread::sleep(Duration::from_millis(5));
@@ -457,7 +456,7 @@ fn quick_note_keeps_transcript_without_continuous_minutes_and_summarizes_after_s
     assert!(runtime.snapshot(100)["activeCapture"].is_null());
     drop(runtime);
     let runtime = KoeRuntime::open(&sandbox.0).unwrap();
-    let record = runtime.workspace().record(mic["recordId"].as_str().unwrap()).unwrap();
+    let record = runtime.record(mic["recordId"].as_str().unwrap()).unwrap();
     assert_eq!(record.aggregate.spine.first().unwrap().text, "随手记下一件事");
     assert_eq!(record.aggregate.minutes.as_ref().unwrap().overview, "随手记下一件事");
 }

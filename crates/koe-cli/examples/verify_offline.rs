@@ -1,5 +1,5 @@
 use koe_engine::product::AnalysisState;
-use koe_runtime::KoeRuntime;
+use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
 use std::{
     path::PathBuf,
@@ -61,9 +61,8 @@ fn verify_all_day(runtime: &mut KoeRuntime, audio: &std::path::Path) -> Result<V
         json!({"type":"microphone_started","recordId":capture["recordId"],"sessionId":capture["sessionId"],"lane":"microphone","sampleRate":16000}),
     )?;
     let count = |r: &KoeRuntime| {
-        r.workspace()
-            .records()
-            .values()
+        r.query_records(RecordQuery::All)
+            .into_iter()
             .map(|record| record.aggregate.spine.len())
             .sum::<usize>()
     };
@@ -108,7 +107,11 @@ fn verify_all_day(runtime: &mut KoeRuntime, audio: &std::path::Path) -> Result<V
     wait(runtime, 120, |r| {
         Ok(r.snapshot(now())["workspaces"]["allDay"]["isActive"] == false)
     })?;
-    let ids: Vec<_> = runtime.workspace().records().keys().cloned().collect();
+    let ids: Vec<_> = runtime
+        .query_records(RecordQuery::All)
+        .into_iter()
+        .map(|record| record.aggregate.recording_id.clone())
+        .collect();
     let mut records = Vec::new();
     for id in ids {
         let snapshot = dispatch(runtime, json!({"type":"select_record","recordId":id}))?;
@@ -195,7 +198,7 @@ fn run() -> Result<(), String> {
         .to_owned();
     dispatch(&mut runtime, json!({"type":"transcribe","recordId":id}))?;
     wait(&mut runtime, 300, |r| {
-        let record = r.workspace().record(&id).ok_or("record disappeared")?;
+        let record = r.record(&id).ok_or("record disappeared")?;
         match &record.analysis {
             AnalysisState::Pending { .. } => Ok(false),
             AnalysisState::Failed { message, .. } => Err(message.clone()),

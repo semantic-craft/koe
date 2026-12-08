@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use koe_runtime::KoeRuntime;
+use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -89,7 +89,6 @@ fn independent_sequences_tail_barrier_and_reopen_preserve_both_assets() {
     send(&mut r, json!({"type":"request_quit"}));
     stop(&mut r, &t, "microphone", 1);
     assert!(r
-        .workspace()
         .record(t["recordId"].as_str().unwrap())
         .unwrap()
         .capture_lanes
@@ -121,7 +120,7 @@ fn independent_sequences_tail_barrier_and_reopen_preserve_both_assets() {
             .len(),
         2
     );
-    let record = r.workspace().record(id).unwrap();
+    let record = r.record(id).unwrap();
     assert_eq!(record.capture_lanes.len(), 2);
     assert_eq!(record.capture_lanes[0].asset_id.as_deref(), Some(id));
     assert_eq!(
@@ -145,7 +144,6 @@ fn failed_lane_is_persisted_as_incomplete_and_old_callbacks_are_isolated() {
     );
     stop(&mut r, &t, "system", 0);
     assert!(r
-        .workspace()
         .record(t["recordId"].as_str().unwrap())
         .unwrap()
         .capture_lanes
@@ -175,7 +173,7 @@ fn failed_lane_is_persisted_as_incomplete_and_old_callbacks_are_isolated() {
     send(&mut r, json!({"type":"cancel_microphone"}));
     stop(&mut r, &new, "system", 0);
     stop(&mut r, &new, "microphone", 0);
-    assert_eq!(r.workspace().records().len(), 1);
+    assert_eq!(r.query_records(RecordQuery::All).len(), 1);
 }
 #[test]
 fn publication_retry_keeps_each_lane_and_cancel_quit_keeps_session() {
@@ -193,7 +191,6 @@ fn publication_retry_keeps_each_lane_and_cancel_quit_keeps_session() {
     stop(&mut r, &t, "microphone", 1);
     stop(&mut r, &t, "system", 1);
     assert!(r
-        .workspace()
         .record(t["recordId"].as_str().unwrap())
         .unwrap()
         .capture_lanes
@@ -205,7 +202,7 @@ fn publication_retry_keeps_each_lane_and_cancel_quit_keeps_session() {
     fs::remove_dir(&target).unwrap();
     let s = send(&mut r, json!({"type":"retry_microphone_save"}));
     assert!(s["error"].is_null(), "{}", s["error"]);
-    assert_eq!(r.workspace().records().len(), 1);
+    assert_eq!(r.query_records(RecordQuery::All).len(), 1);
     assert_eq!(audio(&p, id), audio(&p, &format!("{id}-system")));
 }
 #[test]
@@ -222,7 +219,7 @@ fn cancellation_waits_for_both_producers_and_allows_a_new_session() {
     assert!(r.snapshot(100)["microphone"].is_object());
     chunk(&mut r, &t, "microphone", 1, 8);
     stop(&mut r, &t, "microphone", 2);
-    assert!(r.workspace().records().is_empty());
+    assert!(r.query_records(RecordQuery::All).is_empty());
     assert!(r.snapshot(100)["microphone"].is_null());
     assert_eq!(fs::read_dir(p.0.join("audio")).unwrap().count(), 0);
     begin(&mut r);
@@ -316,7 +313,7 @@ fn single_lane_permission_failure_keeps_other_lane_recording_and_marks_incomplet
             1,
         );
         let id = t["recordId"].as_str().unwrap();
-        let record = r.workspace().record(id).expect("surviving lane is saved");
+        let record = r.record(id).expect("surviving lane is saved");
         let survivor = record
             .capture_lanes
             .iter()
@@ -372,7 +369,7 @@ fn empty_failed_capture_preserves_actionable_permission_reason() {
         .as_str()
         .unwrap()
         .contains("microphone permission denied"));
-    assert!(r.workspace().records().is_empty());
+    assert!(r.query_records(RecordQuery::All).is_empty());
 }
 
 #[test]
@@ -389,7 +386,7 @@ fn mark_active_capture_uses_audio_position_and_survives_finalization() {
     stop(&mut r, &t, "system", 0);
     let id = t["recordId"].as_str().unwrap();
     assert_eq!(
-        r.workspace().record(id).unwrap().aggregate.bookmarks,
+        r.record(id).unwrap().aggregate.bookmarks,
         vec![10]
     );
     assert!(send(&mut r, json!({"type":"mark_active_capture"}))["error"].is_string());

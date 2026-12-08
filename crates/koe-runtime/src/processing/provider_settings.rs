@@ -147,14 +147,14 @@ impl KoeRuntime {
     }
 
     pub(crate) fn active_asr_key(&self) -> &str {
-        match self.workspace().provider_configuration().asr_provider {
+        match self.store.state().provider.asr_provider {
             CloudAsrProvider::Qwen => self.settings.qwen.secret(),
             CloudAsrProvider::DeepSeek => self.settings.deepseek.secret(),
         }
     }
 
     pub(crate) fn active_llm_key(&self) -> &str {
-        match self.workspace().provider_configuration().llm_provider {
+        match self.store.state().provider.llm_provider {
             LlmProvider::DeepSeek => self.settings.deepseek.secret(),
             LlmProvider::Custom => {
                 if self.settings.deepseek.is_ready() {
@@ -170,7 +170,7 @@ impl KoeRuntime {
         if !self.active_asr_key().is_empty() {
             return true;
         }
-        is_loopback_http_endpoint(&self.workspace().provider_configuration().asr_endpoint)
+        is_loopback_http_endpoint(&self.store.state().provider.asr_endpoint)
     }
 
     pub(crate) fn load_credentials(&mut self) -> Result<(), String> {
@@ -180,12 +180,10 @@ impl KoeRuntime {
         }
         self.settings.mark_all_unavailable();
 
-        let qwen_binding = self.workspace().provider_configuration().credential.clone();
-        let ds_binding = self
-            .workspace()
-            .provider_configuration()
-            .deepseek_credential
-            .clone();
+        let (qwen_binding, ds_binding) = {
+            let provider = self.store.state().provider;
+            (provider.credential.clone(), provider.deepseek_credential.clone())
+        };
         let need_legacy_qwen = matches!(qwen_binding, CredentialBinding::Uninitialized);
         let need_legacy_ds = self.credentials.isolated()
             && matches!(ds_binding, CredentialBinding::Uninitialized);
@@ -238,11 +236,11 @@ impl KoeRuntime {
                 match legacy_values.as_ref().and_then(|v| v.get("qwen")) {
                     Some(Some(key)) if !key.trim().is_empty() => {
                         validate_key(key)?;
-                        let configuration = self.workspace().provider_configuration().clone();
+                        let configuration = self.store.state().provider.clone();
                         self.save_credential_slot(configuration, CredentialSlot::Qwen, key.trim())?;
                     }
                     Some(None) => {
-                        let mut configuration = self.workspace().provider_configuration().clone();
+                        let mut configuration = self.store.state().provider.clone();
                         configuration.credential = CredentialBinding::Cleared;
                         self.commit(|w| w.configure_provider(configuration))?;
                         self.settings.qwen = CredentialSlotState::Cleared;
@@ -278,7 +276,7 @@ impl KoeRuntime {
                     match legacy_values.as_ref().and_then(|v| v.get("deepseek")) {
                         Some(Some(key)) if !key.trim().is_empty() => {
                             validate_key(key)?;
-                            let configuration = self.workspace().provider_configuration().clone();
+                            let configuration = self.store.state().provider.clone();
                             self.save_credential_slot(
                                 configuration,
                                 CredentialSlot::DeepSeek,
@@ -303,7 +301,7 @@ impl KoeRuntime {
             return Err("工作区保存结果尚未确认，请退出并重新打开 Koe。".into());
         }
         if authorize {
-            let configuration = self.workspace().provider_configuration();
+            let configuration = self.store.state().provider;
             let reclaimable = configuration
                 .retired_credentials
                 .iter()
@@ -357,7 +355,7 @@ impl KoeRuntime {
         if self.settings.any_unavailable() {
             return Err(STORAGE_ERROR.into());
         }
-        let mut configuration = self.workspace().provider_configuration().clone();
+        let mut configuration = self.store.state().provider.clone();
         let workspace_changed = params.qwen_workspace_id.is_some();
         if let Some(ws_id) = params.qwen_workspace_id {
             configuration.qwen_workspace_id = ws_id.trim().into();
@@ -466,7 +464,7 @@ impl KoeRuntime {
             } else {
                 self.save_credential_slot(configuration.clone(), CredentialSlot::Qwen, key.trim())?;
             }
-            configuration = self.workspace().provider_configuration().clone();
+            configuration = self.store.state().provider.clone();
             committed = true;
         }
         if let Some(ds_key) = params.deepseek_api_key {
@@ -516,7 +514,7 @@ impl KoeRuntime {
             self.mark_slot_unavailable(slot);
             return Err(STORAGE_ERROR.into());
         }
-        let mut staged = self.workspace().provider_configuration().clone();
+        let mut staged = self.store.state().provider.clone();
         staged.pending_credentials.push(candidate.clone());
         self.commit(|w| w.configure_provider(staged))?;
         let created = self.credentials.create(&candidate, key).is_ok()
@@ -534,8 +532,9 @@ impl KoeRuntime {
         }
         *binding = CredentialBinding::Saved(candidate.clone());
         configuration.pending_credentials = self
-            .workspace()
-            .provider_configuration()
+            .store
+            .state()
+            .provider
             .pending_credentials
             .iter()
             .filter(|r| **r != candidate)
@@ -568,7 +567,7 @@ impl KoeRuntime {
     /// Best effort; a reference whose deletion is unconfirmed stays recorded.
     fn discard_pending(&mut self, candidate: &str) {
         if self.credentials.delete(candidate).is_ok() {
-            let mut configuration = self.workspace().provider_configuration().clone();
+            let mut configuration = self.store.state().provider.clone();
             configuration.pending_credentials.retain(|r| r != candidate);
             let _ = self.commit(|w| w.configure_provider(configuration));
         }
@@ -581,7 +580,7 @@ impl KoeRuntime {
             _ => return Err("无法识别要清除的服务商凭据".into()),
         };
         self.clear_credential_slot_with_configuration(
-            self.workspace().provider_configuration().clone(),
+            self.store.state().provider.clone(),
             slot,
         )?;
         self.cleanup_credentials()?;
@@ -614,7 +613,7 @@ impl KoeRuntime {
     }
 
     fn cleanup_credentials(&mut self) -> Result<(), String> {
-        let mut configuration = self.workspace().provider_configuration().clone();
+        let mut configuration = self.store.state().provider.clone();
         if configuration.retired_credentials.is_empty()
             && configuration.pending_credentials.is_empty()
         {

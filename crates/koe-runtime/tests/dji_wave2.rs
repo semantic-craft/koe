@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use koe_engine::dji::duml::{crc16_duml, crc8_duml};
-use koe_runtime::{KoeRuntime, MicrophonePcmChunk, RuntimeEnv};
+use koe_runtime::{KoeRuntime, MicrophonePcmChunk, RuntimeEnv, RecordQuery};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -282,7 +282,7 @@ fn tx_button_toggles_desktop_quicknote_and_guards_meeting_and_offline() {
     );
     let saved = rt.snapshot(NOW + 2);
     assert!(saved["activeCapture"].is_null());
-    let saved_rec = rt.workspace().record(&rec_id).unwrap();
+    let saved_rec = rt.record(&rec_id).unwrap();
     assert_eq!(saved_rec.mode, koe_engine::product::RecordMode::QuickNote);
     assert_eq!(saved_rec.title, "DJI TX1 闪记");
 
@@ -382,23 +382,17 @@ fn charging_case_routes_short_to_quicknote_and_long_to_allday_and_promotes_to_me
     assert_eq!(done["records"].as_array().unwrap().len(), 3);
 
     let short_rec = rt
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .find(|r| r.title.contains("080500"))
         .unwrap()
         .clone();
     let long_rec_1 = rt
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .find(|r| r.title.contains("081500"))
         .unwrap()
         .clone();
     let long_rec_2 = rt
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .find(|r| r.title.contains("090000"))
         .unwrap()
         .clone();
@@ -431,21 +425,18 @@ fn charging_case_routes_short_to_quicknote_and_long_to_allday_and_promotes_to_me
     assert!(s2["error"].is_null(), "{s2}");
 
     assert_eq!(
-        rt.workspace()
-            .record(&short_rec.aggregate.recording_id)
+        rt.record(&short_rec.aggregate.recording_id)
             .unwrap()
             .mode,
         koe_engine::product::RecordMode::Meeting
     );
     assert_eq!(
-        rt.workspace()
-            .record(&long_rec_1.aggregate.recording_id)
+        rt.record(&long_rec_1.aggregate.recording_id)
             .unwrap()
             .mode,
         koe_engine::product::RecordMode::Meeting
     );
     assert!(rt
-        .workspace()
         .record(&long_rec_1.aggregate.recording_id)
         .unwrap()
         .all_day
@@ -455,8 +446,7 @@ fn charging_case_routes_short_to_quicknote_and_long_to_allday_and_promotes_to_me
     drop(rt);
     let rt = open_rt(&tmp.0);
     assert_eq!(
-        rt.workspace()
-            .record(&long_rec_1.aggregate.recording_id)
+        rt.record(&long_rec_1.aggregate.recording_id)
             .unwrap()
             .mode,
         koe_engine::product::RecordMode::Meeting
@@ -473,8 +463,8 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
 
     // Record a 5-second live desktop DJI QuickNote starting at 2026-01-01 08:00:00 +08:00 (NOW).
     let live_id = record_live_dji_quicknote(&mut rt, NOW, 5);
-    assert_eq!(rt.workspace().records().len(), 1);
-    assert_eq!(rt.workspace().record(&live_id).unwrap().aggregate.duration_ms, 5_000);
+    assert_eq!(rt.query_records(RecordQuery::All).len(), 1);
+    assert_eq!(rt.record(&live_id).unwrap().aggregate.duration_ms, 5_000);
 
     // TX onboard WAV started at the same time (08:00:00) but continued for 20s (15s walk-away tail!).
     let overlap_wav = "TX01_MIC001_20260101_080000_orig.wav";
@@ -507,9 +497,9 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
     assert_eq!(done["dji"]["volumes"][0]["lastFailedCount"], 0);
 
     // Must have 2 records total (existing live record + separate WAV), NOT 3!
-    assert_eq!(rt.workspace().records().len(), 2);
+    assert_eq!(rt.query_records(RecordQuery::All).len(), 2);
 
-    let live_rec = rt.workspace().record(&live_id).unwrap();
+    let live_rec = rt.record(&live_id).unwrap();
     assert_eq!(live_rec.aggregate.duration_ms, 20_000);
     let backup_lane = live_rec
         .capture_lanes
@@ -556,12 +546,12 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
     let repeated = wait_for_import(&mut rt);
     assert_eq!(repeated["dji"]["volumes"][0]["lastImportedCount"], 0);
     assert_eq!(repeated["dji"]["volumes"][0]["lastSkippedCount"], 3);
-    assert_eq!(rt.workspace().records().len(), 2);
+    assert_eq!(rt.query_records(RecordQuery::All).len(), 2);
 
     // Reopening workspace preserves dji_backup lane and does NOT delete its audio as orphan.
     drop(rt);
     let rt = open_rt(&tmp.0);
-    let reopened = rt.workspace().record(&live_id).unwrap();
+    let reopened = rt.record(&live_id).unwrap();
     let second_asset = reopened.capture_lanes.iter().find(|lane| lane.lane == "dji_backup_tx2").unwrap().asset_id.as_ref().unwrap();
     assert!(tmp.0.join("audio").join(format!("{second_asset}.wav")).is_file());
     assert!(reopened
@@ -605,8 +595,8 @@ fn legacy_slotless_tx2_accepts_a_later_tx1_backup() {
 
     let mut rt = open_rt(&tmp.0);
     import(&mut rt, "TX01_MIC002_20260101_080000_orig.wav", 456);
-    assert_eq!(rt.workspace().records().len(), 1);
-    let record = rt.workspace().record(&id).unwrap();
+    assert_eq!(rt.query_records(RecordQuery::All).len(), 1);
+    let record = rt.record(&id).unwrap();
     assert!(record.capture_lanes.iter().any(|l| l.lane == "dji_backup_tx1"));
     assert!(record.capture_lanes.iter().any(|l| l.lane == "dji_backup"));
 }
@@ -681,9 +671,7 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
 
     // Corrupt local copy of f_corrupted_local in Koe's audio/ dir.
     let corrupted_id = rt
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .find(|r| r.title.contains("082000"))
         .unwrap()
         .aggregate
@@ -693,9 +681,7 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
 
     // Swap local copy of f_swapped_local with a DIFFERENT valid PCM16 WAV of the exact same length!
     let swapped_id = rt
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .find(|r| r.title.contains("082700"))
         .unwrap()
         .aggregate
@@ -709,9 +695,7 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
 
     // Trash the record for f_trashed.
     let trashed_id = rt
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .find(|r| r.title.contains("082500"))
         .unwrap()
         .aggregate
@@ -857,7 +841,7 @@ fn charging_case_does_not_attach_backup_to_in_flight_recording() {
             now: NOW + seq / 4,
         });
     }
-    assert!(rt.workspace().record(&rec_id).is_some());
+    assert!(rt.record(&rec_id).is_some());
 
     // Mount charging case with an overlapping WAV while the desktop recording is still in flight.
     let overlap_wav = "TX01_MIC001_20260101_080000_orig.wav";
@@ -884,12 +868,11 @@ fn charging_case_does_not_attach_backup_to_in_flight_recording() {
 
     // Must NOT attach dji_backup onto the in-flight recording (would be overwritten on save_microphone).
     assert!(rt
-        .workspace()
         .record(&rec_id)
         .unwrap()
         .capture_lanes
         .is_empty());
-    assert_eq!(rt.workspace().records().len(), 2);
+    assert_eq!(rt.query_records(RecordQuery::All).len(), 2);
 
     // Finish the live recording and verify both records and audio assets remain intact.
     send_at(
@@ -909,7 +892,7 @@ fn charging_case_does_not_attach_backup_to_in_flight_recording() {
         }),
         NOW + 6,
     );
-    assert_eq!(rt.workspace().records().len(), 2);
+    assert_eq!(rt.query_records(RecordQuery::All).len(), 2);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use koe_runtime::KoeRuntime;
+use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -188,7 +188,7 @@ fn invalid_time_never_writes_bytes_or_advances_sequence() {
     ok(send(&mut r, json!({"type":"cancel_microphone"})));
     ok(stop(&mut r, &t, "system", 0));
     ok(stop(&mut r, &t, "microphone", 2));
-    assert!(r.workspace().records().is_empty());
+    assert!(r.query_records(RecordQuery::All).is_empty());
 }
 
 #[test]
@@ -281,7 +281,7 @@ fn fractional_rate_long_stream_survives_pause_save_retry_and_reopen() {
         fs::metadata(target).unwrap().len(),
         44 + (blocks * 1024 + 441) * 2
     );
-    let lane = &r.workspace().record(id).unwrap().capture_lanes[0];
+    let lane = &r.record(id).unwrap().capture_lanes[0];
     assert_eq!(
         lane.timeline.iter().map(|s| s.sample_count).sum::<u64>(),
         blocks * 1024 + 441
@@ -359,7 +359,7 @@ fn late_permission_preparation_cannot_revive_cancelled_or_quitting_capture() {
         ok(stop(&mut r, &t, "microphone", 0));
         let final_state = ok(send(&mut r, prepared));
         assert!(final_state["microphone"].is_null());
-        assert!(r.workspace().records().is_empty());
+        assert!(r.query_records(RecordQuery::All).is_empty());
         if command == "request_quit" {
             assert_eq!(final_state["lifecycle"]["quitPhase"], "ready");
         }

@@ -455,7 +455,7 @@ fn utterance_edits_and_speaker_merges_persist_and_update_retained_minutes() {
     );
     let summarized = poll_until(&mut runtime, NOW, |rt| {
         matches!(
-            rt.workspace().record(&id).unwrap().analysis,
+            rt.record(&id).unwrap().analysis,
             AnalysisState::Ready { .. }
         )
     });
@@ -843,7 +843,7 @@ fn custody_guards_reject_edits_across_trash_archive_mic_ble_and_cloud_transcript
     release_finals.send(()).unwrap();
     let finished = poll_until(&mut runtime, NOW + 5, |rt| {
         matches!(
-            rt.workspace().record(&cloud_id).unwrap().analysis,
+            rt.record(&cloud_id).unwrap().analysis,
             AnalysisState::Ready { .. }
         )
     });
@@ -951,7 +951,7 @@ fn inflight_summary_race_allows_edits_drops_stale_minutes_and_resummarizes_clean
     assert_eq!(after_stale1["detail"]["status"], "已有文字");
     assert!(after_stale1["detail"]["summary"].as_array().unwrap().is_empty());
     assert!(!matches!(
-        runtime.workspace().record(&id).unwrap().analysis,
+        runtime.record(&id).unwrap().analysis,
         AnalysisState::Failed { .. }
     ));
 
@@ -1020,7 +1020,7 @@ fn inflight_summary_race_allows_edits_drops_stale_minutes_and_resummarizes_clean
 
     let refreshed = poll_until(&mut runtime, NOW + 6, |rt| {
         matches!(
-            rt.workspace().record(&id).unwrap().analysis,
+            rt.record(&id).unwrap().analysis,
             AnalysisState::Ready { .. }
         )
     });
@@ -1090,7 +1090,7 @@ fn markdown_export_includes_speaker_prefixes_and_stale_minutes_banner() {
     );
     poll_until(&mut runtime, NOW, |rt| {
         matches!(
-            rt.workspace().record(&id).unwrap().analysis,
+            rt.record(&id).unwrap().analysis,
             AnalysisState::Ready { .. }
         )
     });
@@ -1268,7 +1268,7 @@ fn stale_summary_reclaim_unblocks_trash_and_busy_summary_lane_preserves_record_s
     assert_eq!(busy["error"], "已有云端任务正在处理，请稍后重试");
     runtime.poll_timers(20, NOW + 2);
     assert!(!matches!(
-        runtime.workspace().record(&rec2).unwrap().analysis,
+        runtime.record(&rec2).unwrap().analysis,
         AnalysisState::Failed { .. }
     ));
     let selected_rec2 = dispatch_ok(
@@ -1288,14 +1288,14 @@ fn stale_summary_reclaim_unblocks_trash_and_busy_summary_lane_preserves_record_s
         let snap = rt.snapshot(NOW + 3);
         snap["ask"]["phase"] == "ready"
             && matches!(
-                rt.workspace().record(&rec3).unwrap().analysis,
+                rt.record(&rec3).unwrap().analysis,
                 AnalysisState::Ready { .. }
             )
     });
     server.join().unwrap();
     assert!(answered["error"].is_null());
     assert!(!matches!(
-        runtime.workspace().record(&rec2).unwrap().analysis,
+        runtime.record(&rec2).unwrap().analysis,
         AnalysisState::Failed { .. }
     ));
 }
@@ -1331,7 +1331,7 @@ fn persisted_workspace_messy_speakers_normalize_on_reopen_without_bumping_edit_r
     fs::write(&ws_path, persisted.to_string()).unwrap();
 
     let runtime = dir.open();
-    let record = runtime.workspace().record(&record_id).unwrap();
+    let record = runtime.record(&record_id).unwrap();
     assert_eq!(record.content_revision, 1);
     let seg = record.aggregate.spine.first().unwrap();
     let spk = seg.speaker.as_deref().unwrap();

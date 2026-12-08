@@ -236,9 +236,9 @@ fn borrow_codec_serializes_byte_exact_json_and_round_trips_all_workspace_fields(
     drop(store);
 
     let mut reopened = ProductStore::open(&dir.0).unwrap();
-    assert!(reopened.workspace().ask_session().messages.len() >= 4);
-    assert!(reopened.workspace().pending_ask().is_none());
-    let fresh = reopened.workspace().record("rec-fresh").unwrap();
+    assert!(reopened.state().ask_session.messages.len() >= 4);
+    assert!(reopened.state().pending_ask.is_none());
+    let fresh = reopened.record("rec-fresh").unwrap();
     assert_eq!(fresh.mode, RecordMode::Meeting);
     assert_eq!(fresh.project.as_deref(), Some("Core Roadmap"));
     assert_eq!(fresh.speech_engine, Some(SpeechEngine::Cloud));
@@ -248,12 +248,12 @@ fn borrow_codec_serializes_byte_exact_json_and_round_trips_all_workspace_fields(
     assert_eq!(fresh.aggregate.spine.first().unwrap().speaker.as_deref(), Some("Bob"));
     assert!(fresh.aggregate.spine.first().unwrap().original_text.is_some());
 
-    let stale = reopened.workspace().record("rec-stale").unwrap();
+    let stale = reopened.record("rec-stale").unwrap();
     assert_eq!(stale.mode, RecordMode::AllDay);
     assert!(stale.is_minutes_stale());
     assert_eq!(stale.final_keys().len(), 1);
-    assert!(reopened.workspace().record("rec-archived").unwrap().is_archived());
-    assert!(reopened.workspace().record("rec-trashed").unwrap().is_trashed());
+    assert!(reopened.record("rec-archived").unwrap().is_archived());
+    assert!(reopened.record("rec-trashed").unwrap().is_trashed());
 
     let mtime_before = fs::metadata(&json_path).unwrap().modified().unwrap();
     reopened.transact(|_| Ok(())).unwrap();
@@ -262,15 +262,15 @@ fn borrow_codec_serializes_byte_exact_json_and_round_trips_all_workspace_fields(
         mtime_before
     );
 
-    let rev_before = reopened.workspace().revision();
+    let rev_before = reopened.state().revision;
     let err = reopened.transact(|w| {
         w.rename_record("rec-fresh", "Should Roll Back")?;
         Err::<(), _>(ProductError::InvalidTransition)
     });
     assert!(matches!(err, Err(StoreError::Domain(ProductError::InvalidTransition))));
-    assert_eq!(reopened.workspace().revision(), rev_before);
+    assert_eq!(reopened.state().revision, rev_before);
     assert_eq!(
-        reopened.workspace().record("rec-fresh").unwrap().title,
+        reopened.record("rec-fresh").unwrap().title,
         "Sprint Planning"
     );
 }

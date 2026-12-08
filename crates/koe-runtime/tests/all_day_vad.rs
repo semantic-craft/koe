@@ -5,7 +5,7 @@ use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
 use koe_engine::session::REAL_OPUS_20MS_440HZ_PACKET;
 use koe_engine::transport::OPUS_FRAME_BYTES;
 use koe_engine::wav::parse_pcm_wave;
-use koe_runtime::{KoeRuntime, LocalAsrEffect, MicrophonePcmChunk, PcmIngestStatus};
+use koe_runtime::{KoeRuntime, LocalAsrEffect, MicrophonePcmChunk, PcmIngestStatus, RecordQuery};
 use serde_json::{json, Value};
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
@@ -172,9 +172,7 @@ impl Mic {
 
     fn sealed(&self) -> Vec<u64> {
         self.runtime
-            .workspace()
-            .records()
-            .values()
+            .query_records(RecordQuery::All).into_iter()
             .filter(|r| r.aggregate.duration_ms > 0)
             .map(|r| r.aggregate.duration_ms)
             .collect()
@@ -204,7 +202,7 @@ fn corpus(rate: u32, seconds: u32, noise: i32, voice: impl Fn(u32) -> bool) -> V
 
 fn assert_saved_pcm(root: &Path, expected: &[i16]) -> Vec<u64> {
     let reopened = ok(KoeRuntime::open(root));
-    let mut records: Vec<_> = reopened.workspace().records().values().collect();
+    let mut records: Vec<_> = reopened.query_records(RecordQuery::All).into_iter().collect();
     records.sort_by_key(|r| r.all_day.as_ref().map(|g| g.ordinal));
     let run = records[0].all_day.as_ref().map(|g| g.run_id.clone());
     let mut offset = 0;
@@ -353,9 +351,7 @@ fn microphone_epoch_gap_does_not_count_as_silence_and_both_wavs_reopen() {
     let reopened = ok(KoeRuntime::open(&dir.0));
     let timeline = |ordinal| {
         let record = reopened
-            .workspace()
-            .records()
-            .values()
+            .query_records(RecordQuery::All).into_iter()
             .find(|r| r.all_day.as_ref().is_some_and(|g| g.ordinal == ordinal))
             .unwrap_or_else(|| panic!("missing segment {ordinal}"));
         record.capture_lanes[0]
@@ -499,9 +495,7 @@ fn cancellation_drains_a_pending_rollover_without_publishing() {
     mic.stop();
     assert!(!old_wav.with_extension("capture").exists());
     assert!(ok(KoeRuntime::open(&dir.0))
-        .workspace()
-        .records()
-        .is_empty());
+        .query_records(RecordQuery::All).is_empty());
 }
 
 #[test]
@@ -525,9 +519,7 @@ fn cancellation_removes_a_published_wav_after_the_rollover_commit_fails() {
     assert!(!wav.exists());
     assert!(!wav.with_extension("capture").exists());
     assert!(ok(KoeRuntime::open(&dir.0))
-        .workspace()
-        .records()
-        .is_empty());
+        .query_records(RecordQuery::All).is_empty());
 }
 
 #[test]
@@ -540,9 +532,7 @@ fn cancellation_preserves_a_committed_rollover_when_the_next_spool_cannot_open()
     let callback = &samples[crossing..crossing + 320];
     let first = mic
         .runtime
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .next()
         .unwrap_or_else(|| panic!("missing active segment"));
     let first_id = first.aggregate.recording_id.clone();
@@ -753,11 +743,9 @@ fn bean_checkpoints_real_encrypted_opus_and_receives_the_next_segment() {
     for start in (0..6500).step_by(50) {
         runtime.ingest_ble_chunk(&packet_batch(start, 50, &REAL_OPUS_20MS_440HZ_PACKET), NOW);
     }
-    assert_eq!(runtime.workspace().records().len(), 1);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
     assert!(runtime
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .all(|r| r.aggregate.duration_ms == 0));
     runtime.ingest_ble_chunk(&packet_batch(6500, 80, OPUS_SILENCE), NOW);
     let coalesced = [
@@ -771,7 +759,7 @@ fn bean_checkpoints_real_encrypted_opus_and_receives_the_next_segment() {
     drop(runtime);
 
     let reopened = ok(KoeRuntime::open(&dir.0));
-    let mut segments: Vec<_> = reopened.workspace().records().values().collect();
+    let mut segments: Vec<_> = reopened.query_records(RecordQuery::All).into_iter().collect();
     segments.sort_by_key(|r| r.all_day.as_ref().map(|g| g.ordinal));
     assert_eq!(segments.len(), 2);
     let first = segments[0].aggregate.duration_ms;
@@ -804,9 +792,7 @@ fn undecodable_bean_audio_checkpoint_uses_exact_wire_cap_and_moves_marks() {
         NOW,
     );
     let first = runtime
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .next()
         .unwrap_or_else(|| panic!("missing checkpoint"));
     assert_eq!(first.aggregate.duration_ms, 300_000);
@@ -818,7 +804,7 @@ fn undecodable_bean_audio_checkpoint_uses_exact_wire_cap_and_moves_marks() {
     runtime.ingest_ble_chunk(&bean_done(), NOW);
     drop(runtime);
     let reopened = ok(KoeRuntime::open(&dir.0));
-    let mut records = reopened.workspace().records().values().collect::<Vec<_>>();
+    let mut records = reopened.query_records(RecordQuery::All).into_iter().collect::<Vec<_>>();
     records.sort_by_key(|r| r.all_day.as_ref().map(|group| group.ordinal));
     assert_eq!(records.len(), 2);
     assert_eq!(records[1].aggregate.duration_ms, 400);
@@ -849,7 +835,7 @@ fn finished_bean_segments(coalesced: bool) -> Vec<BeanSegment> {
     }
     drop(runtime);
     let reopened = ok(KoeRuntime::open(&dir.0));
-    let mut records = reopened.workspace().records().values().collect::<Vec<_>>();
+    let mut records = reopened.query_records(RecordQuery::All).into_iter().collect::<Vec<_>>();
     records.sort_by_key(|r| r.all_day.as_ref().map(|group| group.ordinal));
     records
         .into_iter()
@@ -903,15 +889,11 @@ fn bean_pause_acknowledgements_break_the_quiet_streak() {
     assert_eq!(runtime.snapshot(NOW)["activeCapture"]["phase"], "recording");
     runtime.ingest_ble_chunk(&bean_audio(&cipher, 6551, 50, OPUS_SILENCE, &[]), NOW);
     assert!(runtime
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .all(|r| r.aggregate.duration_ms == 0));
     runtime.ingest_ble_chunk(&bean_audio(&cipher, 6601, 50, OPUS_SILENCE, &[]), NOW);
     assert!(runtime
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .any(|r| r.aggregate.duration_ms == 133_020));
 }
 
@@ -999,7 +981,7 @@ fn assert_bean_pcm_split(tail_packet: &[u8]) {
     drop(runtime);
 
     let reopened = ok(KoeRuntime::open(&dir.0));
-    for record in reopened.workspace().records().values() {
+    for record in reopened.query_records(RecordQuery::All).into_iter() {
         let segment = record
             .all_day
             .as_ref()
@@ -1019,7 +1001,7 @@ fn assert_bean_pcm_split(tail_packet: &[u8]) {
         assert!(decoder.decode_trimmed_packet(packets[segment.ordinal as usize - 1], &mut expected));
         assert_eq!(ok(parse_pcm_wave(&wav)).samples, expected);
     }
-    assert_eq!(reopened.workspace().records().len(), 2);
+    assert_eq!(reopened.query_records(RecordQuery::All).len(), 2);
 }
 
 #[test]
@@ -1034,7 +1016,7 @@ fn assert_bean_done_retries_registration(disconnect: bool) {
     // After the first rollover, zero-only audio needs no record until its own cap.
     bean_zeroes(&mut runtime, &cipher, 0, 15_000);
     bean_zeroes(&mut runtime, &cipher, 15_000, 14_999);
-    assert_eq!(runtime.workspace().records().len(), 1);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
     let final_notification = [
         bean_audio(&cipher, 29_999, 2, &[], &[29_999, 30_000]),
         bean_done(),
@@ -1060,7 +1042,7 @@ fn assert_bean_done_retries_registration(disconnect: bool) {
     drop(runtime);
 
     let reopened = ok(KoeRuntime::open(&dir.0));
-    let mut records: Vec<_> = reopened.workspace().records().values().collect();
+    let mut records: Vec<_> = reopened.query_records(RecordQuery::All).into_iter().collect();
     records.sort_by_key(|record| record.all_day.as_ref().map(|segment| segment.ordinal));
     let durations: Vec<_> = records
         .iter()
@@ -1136,7 +1118,7 @@ fn assert_bean_disconnect_preserves_deferred_audio_and_marks(file_done: bool) {
     drop(runtime);
 
     let reopened = ok(KoeRuntime::open(&dir.0));
-    let mut records: Vec<_> = reopened.workspace().records().values().collect();
+    let mut records: Vec<_> = reopened.query_records(RecordQuery::All).into_iter().collect();
     records.sort_by_key(|record| record.all_day.as_ref().map(|segment| segment.ordinal));
     assert_eq!(
         records
@@ -1212,9 +1194,7 @@ fn bean_storage_backpressure_stops_recording_without_evicting_accepted_frames() 
         json!({"type":"device_event","event":"disconnected","connectionId":"vad-fixture"}),
     );
     let tail = runtime
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .find(|r| r.all_day.as_ref().is_some_and(|day| day.ordinal == 3))
         .unwrap_or_else(|| panic!("missing deferred tail"));
     assert_eq!(tail.aggregate.duration_ms, u64::from(LIMIT) * 20);

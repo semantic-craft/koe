@@ -181,7 +181,7 @@ impl KoeRuntime {
             .iter()
             .map(|id| id.trim())
             .filter(|id| !id.is_empty() && seen.insert((*id).to_owned()))
-            .filter(|id| self.workspace().record(id).is_some_and(|r| r.is_live()))
+            .filter(|id| self.store.record(id).is_some_and(|r| r.is_live()))
             .map(ToOwned::to_owned)
             .collect();
         if live_ids.is_empty() {
@@ -207,7 +207,7 @@ impl KoeRuntime {
         record_id: Option<String>,
     ) -> Result<(), String> {
         if let Some(id) = &record_id {
-            let record = self.workspace().record(id).ok_or("记录不存在")?;
+            let record = self.store.record(id).ok_or("记录不存在")?;
             if !record.is_live() {
                 return Err("记录不存在".into());
             }
@@ -229,7 +229,7 @@ impl KoeRuntime {
         record_id: Option<String>,
     ) -> Result<(), String> {
         if let Some(id) = &record_id {
-            let record = self.workspace().record(id).ok_or("记录不存在")?;
+            let record = self.store.record(id).ok_or("记录不存在")?;
             if !record.is_live() {
                 return Err("记录不存在".into());
             }
@@ -269,7 +269,7 @@ impl KoeRuntime {
         };
         let live_items = self.live_sourced_items();
         if let Some(id) = record_id {
-            let record = self.workspace().record(id).ok_or("记录不存在")?;
+            let record = self.store.record(id).ok_or("记录不存在")?;
             record.ensure_live().map_err(|e| e.to_string())?;
             let output = format_record_markdown(record, &live_items, options);
             self.write_exported_markdown(path, &output, "已导出 Markdown")
@@ -278,12 +278,11 @@ impl KoeRuntime {
             let parsed = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
                 .map_err(|_| "日期格式无效".to_string())?;
             let mut day_records: Vec<&ProductRecord> = self
-                .workspace()
-                .records()
-                .values()
+                .store
+                .query_records(RecordQuery::Live)
+                .into_iter()
                 .filter(|r| {
-                    r.is_live()
-                        && r.mode == RecordMode::AllDay
+                    r.mode == RecordMode::AllDay
                         && self.local_date(r.aggregate.created_at_epoch_sec) == Some(parsed)
                 })
                 .collect();
@@ -320,7 +319,7 @@ impl KoeRuntime {
             .iter()
             .map(|id| id.trim())
             .filter(|id| !id.is_empty() && seen.insert((*id).to_owned()))
-            .filter(|id| self.workspace().record(id).is_some_and(|r| r.is_live()))
+            .filter(|id| self.store.record(id).is_some_and(|r| r.is_live()))
             .map(ToOwned::to_owned)
             .collect();
         if live_ids.is_empty() {
@@ -334,7 +333,7 @@ impl KoeRuntime {
         let mut used_names = BTreeSet::new();
         let mut exported = 0usize;
         for id in &live_ids {
-            let record = self.workspace().record(id).ok_or("记录不存在")?;
+            let record = self.store.record(id).ok_or("记录不存在")?;
             let output = format_record_markdown(record, &live_items, options);
             let stem = sanitize_export_filename(&record.title);
             let mut candidate_idx = 1usize;
@@ -364,8 +363,9 @@ impl KoeRuntime {
     }
 
     pub(super) fn live_sourced_items(&self) -> Vec<&SourcedItem> {
-        self.workspace()
-            .items()
+        self.store
+            .state()
+            .items
             .values()
             .filter(|item| {
                 item.sources
@@ -376,7 +376,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn bean_control_owner(&self) -> BeanControlOwner {
-        if !self.workspace().ble_auto_connect()
+        if !self.store.state().ble_auto_connect
             && !self.device.is_connected()
             && matches!(
                 self.device.session.connection_phase,

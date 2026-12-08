@@ -416,8 +416,8 @@ impl KoeRuntime {
     }
 
     pub(crate) fn record_speech_engine(&self, id: &str) -> SpeechEngine {
-        let configured = &self.workspace().provider_configuration().speech_engine;
-        self.workspace().record(id).map_or_else(
+        let configured = &self.store.state().provider.speech_engine;
+        self.store.record(id).map_or_else(
             || configured.clone(),
             |record| record_effective_speech_engine(record, configured).clone(),
         )
@@ -458,8 +458,9 @@ impl KoeRuntime {
             && blocked.is_none()
             && self.cloud_asr_configured()
             && !self
-                .workspace()
-                .provider_configuration()
+                .store
+                .state()
+                .provider
                 .is_realtime_cloud_asr();
         if is_non_realtime_cloud {
             self.commit(|w| w.bind_speech_engine(id, engine))?;
@@ -501,7 +502,7 @@ impl KoeRuntime {
                         "请先配置云端语音凭据；原始录音已保留".into(),
                     ));
                 } else if !self.env.is_replay_mode() {
-                    let cfg = self.workspace().provider_configuration();
+                    let cfg = self.store.state().provider;
                     let asr_model = if cfg.asr_model.trim().is_empty() {
                         DEFAULT_ASR_MODEL.to_string()
                     } else {
@@ -587,7 +588,7 @@ impl KoeRuntime {
         let offset = if multi_track {
             0
         } else {
-            self.workspace()
+            self.store
                 .record(id)
                 .map_or(0, |r| r.aggregate.spine.max_end_ms())
         };

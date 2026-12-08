@@ -4,7 +4,7 @@ mod case_import;
 use self::case_import::{
     clean_verified_volume_files, recording_timestamp, ImportCache, ImportWorker, MountedCase,
 };
-use crate::{KoeRuntime, SpeechEngine};
+use crate::{KoeRuntime, RecordQuery, SpeechEngine};
 use koe_client_base::atomic_fs::{reject_symlink_path, write_atomic_private};
 use koe_client_services::recording_assets::{self, ImportedRecording};
 use koe_engine::dji::{align, import};
@@ -879,8 +879,9 @@ impl KoeRuntime {
             return Ok(());
         }
         let speech_engine = self
-            .workspace()
-            .provider_configuration()
+            .store
+            .state()
+            .provider
             .speech_engine
             .clone();
         self.dji_case
@@ -928,9 +929,9 @@ impl KoeRuntime {
             .and_then(|s| s.to_str())
             .and_then(import::parse_dji_tx_info);
         case.remember_case_file(&self.root, record, tx_info)?;
-        if self.workspace().record(id).is_some()
-            || self.workspace().records().values().any(|existing| {
-                existing.is_live() && existing.capture_lanes.iter().any(|l| l.references_dji_asset(id))
+        if self.store.record(id).is_some()
+            || self.store.query_records(RecordQuery::Live).into_iter().any(|existing| {
+                existing.capture_lanes.iter().any(|l| l.references_dji_asset(id))
             })
         {
             return Ok(false);
@@ -942,12 +943,11 @@ impl KoeRuntime {
         // Never attach to an in-flight active capture whose final `save_microphone` will overwrite lanes.
         let active_mic = self.active_capture.microphone();
         let live_candidates: Vec<import::LiveRecordingWindow> = self
-            .workspace()
-            .records()
-            .values()
+            .store
+            .query_records(RecordQuery::Live)
+            .into_iter()
             .filter(|existing| {
-                existing.is_live()
-                    && existing.origin == RecordOrigin::Microphone
+                existing.origin == RecordOrigin::Microphone
                     && !active_mic.is_some_and(|m| m.owns_id(&existing.aggregate.recording_id))
                     && case.available_backup_lane(&existing.capture_lanes, slot).is_some()
             })
@@ -964,7 +964,7 @@ impl KoeRuntime {
         {
             let target_id = overlap.record_id;
             let existing = self
-                .workspace()
+                .store
                 .record(&target_id)
                 .ok_or("目标录音不存在")?
                 .clone();
@@ -1035,12 +1035,11 @@ impl KoeRuntime {
         // Non-overlapping TX1/TX2 recordings fall through to stay independent solo-relay records.
         if let Some(incoming_info) = tx_info.filter(|info| (1..=2).contains(&info.slot)) {
             let tx_candidates: Vec<import::TxRecordingWindow> = self
-                .workspace()
-                .records()
-                .values()
+                .store
+                .query_records(RecordQuery::Live)
+                .into_iter()
                 .filter(|existing| {
-                    existing.is_live()
-                        && existing.origin == RecordOrigin::ImportedAudio
+                    existing.origin == RecordOrigin::ImportedAudio
                         && (!authorized_cloud || existing.speech_engine == Some(SpeechEngine::Cloud))
                         && existing.aggregate.spine.is_empty()
                         && !existing.has_pending_analysis()
@@ -1078,7 +1077,7 @@ impl KoeRuntime {
             ) {
                 let target_id = tx_overlap.record_id;
                 let existing = self
-                    .workspace()
+                    .store
                     .record(&target_id)
                     .ok_or("目标录音不存在")?
                     .clone();
@@ -1237,16 +1236,16 @@ impl KoeRuntime {
         if self.env.is_replay_mode() {
             return Ok(());
         }
-        let workspace = self.store.workspace();
+        let store = &self.store;
         let (deleted_count, preserved_count) = self.dji_case.clean_verified_volume(
             &self.root,
             volume_id,
             expected_count,
             confirm_token,
             |expected_id| {
-                workspace.record(expected_id).is_some_and(|r| r.is_live())
-                    || workspace.records().values().any(|r| {
-                        r.is_live() && r.capture_lanes.iter().any(|l| l.references_dji_asset(expected_id))
+                store.record(expected_id).is_some_and(|r| r.is_live())
+                    || store.query_records(RecordQuery::Live).into_iter().any(|r| {
+                        r.capture_lanes.iter().any(|l| l.references_dji_asset(expected_id))
                     })
             },
         )?;

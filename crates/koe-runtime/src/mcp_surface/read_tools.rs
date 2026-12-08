@@ -474,7 +474,7 @@ impl KoeRuntime {
                 let device = self.device_json();
                 Ok(McpToolCallState::Completed(Ok(json!({
                     "generation": self.generation,
-                    "revision": self.workspace().revision(),
+                    "revision": self.store.state().revision,
                     "todayRecordIds": today_record_ids,
                     "recentRecords": recent_records,
                     "counts": {
@@ -603,7 +603,7 @@ impl KoeRuntime {
                     self.set_error(err.clone());
                     return Ok(McpToolCallState::Completed(Err(err)));
                 }
-                let Some(message_id) = self.workspace().ask_session().messages.last().map(|m| m.id.clone()) else {
+                let Some(message_id) = self.store.state().ask_session.messages.last().map(|m| m.id.clone()) else {
                     return Ok(McpToolCallState::Completed(Err("缺少问答消息".into())));
                 };
                 match self.resolve_settled_ask(&message_id, &scope) {
@@ -627,7 +627,7 @@ impl KoeRuntime {
                     Some(_) => return Err(McpToolError::invalid_params("无效的 state 参数")),
                 };
                 let mut items = Vec::new();
-                for item in self.workspace().items().values() {
+                for item in self.store.state().items.values() {
                     if kind_filter.is_some_and(|wanted| item.kind != wanted) {
                         continue;
                     }
@@ -655,7 +655,7 @@ impl KoeRuntime {
                 let since_generation = optional_u64(obj, "since_generation")?;
                 let since_revision = optional_u64(obj, "since_revision")?;
                 let generation = self.generation();
-                let revision = self.workspace().revision();
+                let revision = self.store.state().revision;
                 let generation_reset = since_generation.is_some_and(|prev| prev > generation);
                 let has_updates = generation_reset
                     || match (since_generation, since_revision) {
@@ -695,7 +695,7 @@ impl KoeRuntime {
                     "hasUpdates": has_updates,
                     "generationReset": generation_reset,
                     "pendingJobs": pending_jobs,
-                    "askInFlight": self.workspace().ask_session().in_flight,
+                    "askInFlight": self.store.state().ask_session.in_flight,
                     "notice": self.notice,
                     "error": self.error_str(),
                     "device": {
@@ -721,7 +721,7 @@ impl KoeRuntime {
 
     fn resolve_settled_ask(&self, message_id: &str, scope: &SearchScope) -> Option<Result<Value, String>> {
         use koe_engine::context::AskStatus;
-        let Some((index, message)) = self.workspace().ask_session().messages.iter()
+        let Some((index, message)) = self.store.state().ask_session.messages.iter()
             .enumerate().find(|(_, m)| m.id == message_id) else {
             return Some(Err("问答消息已不存在".into()));
         };

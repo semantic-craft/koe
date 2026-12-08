@@ -63,9 +63,9 @@ fn enqueue_answer_after_source_changed(runtime: &mut KoeRuntime) -> u64 {
 }
 
 fn assert_failed_and_unlocked(runtime: &KoeRuntime) {
-    let session = runtime.workspace().ask_session();
+    let session = runtime.store_state().ask_session;
     assert!(!session.in_flight);
-    assert!(runtime.workspace().pending_ask().is_none());
+    assert!(runtime.store_state().pending_ask.is_none());
     let answer = session.messages.last().unwrap();
     assert_eq!(answer.status, AskStatus::Failed);
     assert!(answer.sources.is_empty());
@@ -73,7 +73,6 @@ fn assert_failed_and_unlocked(runtime: &KoeRuntime) {
     assert!(!answer.text.contains(OLD_QUOTE));
     assert_eq!(
         runtime
-            .workspace()
             .record("source")
             .unwrap()
             .aggregate
@@ -133,10 +132,10 @@ fn changed_ask_failure_waits_for_local_storage_then_unlocks_without_a_new_respon
     fs::create_dir(&state).unwrap();
     runtime.poll_provider();
     assert_eq!(
-        runtime.workspace().pending_ask().unwrap().operation,
+        runtime.store_state().pending_ask.unwrap().operation,
         operation
     );
-    assert!(runtime.workspace().ask_session().in_flight);
+    assert!(runtime.store_state().ask_session.in_flight);
     assert!(runtime.error.is_some());
     assert!(
         !runtime.completed.is_empty(),

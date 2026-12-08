@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use koe_runtime::KoeRuntime;
+use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -83,7 +83,7 @@ fn live_minutes_keeps_final_and_draining_draft_until_the_next_recording() {
     drop(r);
     let reopened = KoeRuntime::open(&d.0).unwrap();
     assert_eq!(reopened.snapshot(100)["workspaces"]["liveMinutes"]["isActive"], false);
-    assert!(reopened.workspace().record(t["recordId"].as_str().unwrap()).is_some());
+    assert!(reopened.record(t["recordId"].as_str().unwrap()).is_some());
 }
 
 #[test]
@@ -104,13 +104,13 @@ fn microphone_creates_durable_record_on_first_audio_and_uses_selected_speech_eng
         json!({"type":"start_microphone","inputId":"fixture"}),
     );
     let t = &s["microphone"];
-    assert!(r.workspace().records().is_empty());
+    assert!(r.query_records(RecordQuery::All).is_empty());
     send(
         &mut r,
         json!({"type":"microphone_started","recordId":t["recordId"],"sessionId":t["sessionId"],"lane":"microphone","sampleRate":16000}),
     );
     audio(&mut r, t, 0, 320);
-    assert_eq!(r.workspace().records().len(), 1);
+    assert_eq!(r.query_records(RecordQuery::All).len(), 1);
     let effects = r.drain_local_asr_effects();
     let op = effects
         .iter()
@@ -125,9 +125,7 @@ fn microphone_creates_durable_record_on_first_audio_and_uses_selected_speech_eng
     );
     assert!(s["error"].is_null(), "{s}");
     assert_eq!(
-        r.workspace()
-            .records()
-            .values()
+        r.query_records(RecordQuery::All).into_iter()
             .next()
             .unwrap()
             .aggregate
@@ -149,9 +147,7 @@ fn microphone_creates_durable_record_on_first_audio_and_uses_selected_speech_eng
     drop(r);
     let r = KoeRuntime::open(&d.0).unwrap();
     assert_eq!(
-        r.workspace()
-            .records()
-            .values()
+        r.query_records(RecordQuery::All).into_iter()
             .next()
             .unwrap()
             .aggregate
@@ -276,7 +272,7 @@ fn all_day_seals_records_without_restarting_the_native_audio_producer() {
         sequence += 1;
         samples += n;
     }
-    let first = r.workspace().records().values().next().unwrap().clone();
+    let first = r.query_records(RecordQuery::All).into_iter().next().unwrap().clone();
     assert_eq!(first.aggregate.duration_ms, 300_000);
     assert!(!first.aggregate.spine.is_empty());
     assert_eq!(first.all_day.as_ref().unwrap().ordinal, 1);
@@ -290,8 +286,7 @@ fn all_day_seals_records_without_restarting_the_native_audio_producer() {
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap();
     assert!(matches!(
-        r.workspace()
-            .record(&first.aggregate.recording_id)
+        r.record(&first.aggregate.recording_id)
             .unwrap()
             .analysis,
         koe_engine::product::AnalysisState::Pending {
@@ -316,11 +311,9 @@ fn all_day_seals_records_without_restarting_the_native_audio_producer() {
     assert_eq!(s["microphone"]["recordId"], t["recordId"]);
     assert_eq!(s["microphone"]["sessionId"], t["sessionId"]);
     assert_eq!(s["microphone"]["phase"], "recording");
-    assert_eq!(r.workspace().records().len(), 2);
+    assert_eq!(r.query_records(RecordQuery::All).len(), 2);
     let second = r
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .find(|v| v.aggregate.recording_id != first.aggregate.recording_id)
         .unwrap();
     assert_eq!(second.all_day.as_ref().unwrap().ordinal, 2);
@@ -338,7 +331,6 @@ fn all_day_seals_records_without_restarting_the_native_audio_producer() {
     server.join().unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while r
-        .workspace()
         .record(&first.aggregate.recording_id)
         .unwrap()
         .aggregate
@@ -354,14 +346,12 @@ fn all_day_seals_records_without_restarting_the_native_audio_producer() {
         "已封段原文"
     );
     let first_record = r
-        .workspace()
         .record(&first.aggregate.recording_id)
         .unwrap();
     let first_minutes = first_record.aggregate.minutes.as_ref().unwrap();
     assert_eq!(first_minutes.overview, "已封段原文");
     assert_eq!(first_minutes.topics[0].citations[0].to_string(), "S1");
     assert!(r
-        .workspace()
         .record(&second_id)
         .unwrap()
         .aggregate
@@ -381,11 +371,9 @@ fn all_day_seals_records_without_restarting_the_native_audio_producer() {
     );
     drop(r);
     let r = KoeRuntime::open(&d.0).unwrap();
-    assert_eq!(r.workspace().records().len(), 2);
+    assert_eq!(r.query_records(RecordQuery::All).len(), 2);
     assert!(r
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .all(|v| v.all_day.is_some() && !v.aggregate.spine.is_empty()));
 }
 #[test]
@@ -408,7 +396,6 @@ fn interrupted_microphone_audio_is_recovered_and_only_local_unfinished_work_resu
     drop(r);
     let mut r = KoeRuntime::open(&d.0).unwrap();
     let record = r
-        .workspace()
         .record(t["recordId"].as_str().unwrap())
         .unwrap();
     assert_eq!(record.aggregate.duration_ms, 40);
@@ -449,7 +436,6 @@ fn interrupted_microphone_audio_is_recovered_and_only_local_unfinished_work_resu
         json!({"type":"local_asr_finished","operationId":op}),
     );
     let record = r
-        .workspace()
         .record(t["recordId"].as_str().unwrap())
         .unwrap();
     assert_eq!(record.aggregate.spine.len(), 2);
@@ -514,9 +500,7 @@ fn apple_waits_for_the_previous_window_tail_before_starting_the_next() {
         320
     );
     assert!(r
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .next()
         .unwrap()
         .aggregate
@@ -571,8 +555,7 @@ fn background_file_transcription_does_not_leak_into_live_minutes() {
         json!([])
     );
     assert_eq!(
-        r.workspace()
-            .record(s["selectedRecordId"].as_str().unwrap())
+        r.record(s["selectedRecordId"].as_str().unwrap())
             .unwrap()
             .aggregate
             .spine

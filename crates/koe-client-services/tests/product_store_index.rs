@@ -8,7 +8,9 @@ use std::time::Instant;
 use koe_client_base::fault_injection::{arm_fs_fault, check, FsFaultPoint};
 use koe_client_services::product_store::{ProductStore, StoreError, PRODUCT_WORKSPACE_FILE};
 use koe_engine::domain::SegmentId;
-use koe_engine::product::{ProductError, ProductWorkspace, RecordOrigin, SearchScope, SourceRef};
+use koe_engine::product::{
+    ProductError, ProductRecord, ProductWorkspace, RecordOrigin, SearchScope, SourceRef,
+};
 
 const CACHE: &str = "search-index.cache";
 
@@ -141,13 +143,18 @@ fn primary_and_derived_faults_preserve_commit_boundaries() {
     let primary = dir.0.join(PRODUCT_WORKSPACE_FILE);
     let initial_cache = fs::read(&cache).unwrap();
     let initial_primary = fs::read(&primary).unwrap();
-    let initial_version = store.workspace().record_version("a");
+    let initial_ptr = store.record("a").unwrap() as *const ProductRecord as usize;
+    let initial_revision = store.state().revision;
     let rejected = store.transact(|workspace| {
         workspace.edit_segment_text(&source("a"), "rejected")?;
         Err::<(), _>(ProductError::UnknownRecord)
     });
     assert!(matches!(rejected, Err(StoreError::Domain(_))));
-    assert_eq!(store.workspace().record_version("a"), initial_version);
+    assert_eq!(
+        store.record("a").unwrap() as *const ProductRecord as usize,
+        initial_ptr
+    );
+    assert_eq!(store.state().revision, initial_revision);
     assert_eq!(fs::read(&cache).unwrap(), initial_cache);
     assert_eq!(fs::read(&primary).unwrap(), initial_primary);
     assert_text(&store, "alpha", "rejected");
@@ -159,7 +166,11 @@ fn primary_and_derived_faults_preserve_commit_boundaries() {
     ));
     drop(fault);
     assert!(!store.requires_reopen());
-    assert_eq!(store.workspace().record_version("a"), initial_version);
+    assert_eq!(
+        store.record("a").unwrap() as *const ProductRecord as usize,
+        initial_ptr
+    );
+    assert_eq!(store.state().revision, initial_revision);
     assert_eq!(fs::read(&cache).unwrap(), initial_cache);
     assert_eq!(fs::read(&primary).unwrap(), initial_primary);
     assert_text(&store, "alpha", "bravo");
@@ -200,54 +211,55 @@ fn primary_and_derived_faults_preserve_commit_boundaries() {
 fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
     let dir = Directory::new();
     let mut store = dir.open();
+    let mut oracle = ProductWorkspace::new();
     let mut random = 7u32;
     for step in 0..100 {
         random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let id = ["a", "b", "c", "d", "e"][(random >> 16) as usize % 5];
-        store
-            .transact(|workspace| {
-                let Some(record) = workspace.record(id) else {
-                    insert(workspace, id)?;
-                    workspace.append_transcript(id, "北京计划 Running alpha", 0, 100, "manual")?;
-                    return Ok(());
-                };
-                if !record.is_live() {
-                    if random.is_multiple_of(3) {
-                        workspace.purge_record(id)?;
-                    } else {
-                        workspace.restore_record(id)?;
-                    }
-                    return Ok(());
+        let mutate = |workspace: &mut ProductWorkspace| -> Result<(), ProductError> {
+            let Some(record) = workspace.record(id) else {
+                insert(workspace, id)?;
+                workspace.append_transcript(id, "北京计划 Running alpha", 0, 100, "manual")?;
+                return Ok(());
+            };
+            if !record.is_live() {
+                if random.is_multiple_of(3) {
+                    workspace.purge_record(id)?;
+                } else {
+                    workspace.restore_record(id)?;
                 }
-                match random % 6 {
-                    0 => workspace.trash_record(id, 200)?,
-                    1 => {
-                        workspace.edit_segment_text(&source(id), "上海计划 runs beta")?;
-                    }
-                    2 => {
-                        workspace.set_segment_speaker(&source(id), Some("SpeakerAlice"))?;
-                    }
-                    3 => {
-                        if record.aggregate.spine.first().unwrap().speaker.as_deref()
-                            == Some("SpeakerAlice")
-                        {
-                            workspace.rename_speaker(id, "SpeakerAlice", "SpeakerBob")?;
-                        }
-                    }
-                    4 => {
-                        workspace.append_transcript(
-                            id,
-                            "计划 alpha alpha longer text",
-                            0,
-                            100,
-                            "manual",
-                        )?;
-                    }
-                    _ => workspace.rename_record(id, "updated title")?,
+                return Ok(());
+            }
+            match random % 6 {
+                0 => workspace.trash_record(id, 200)?,
+                1 => {
+                    workspace.edit_segment_text(&source(id), "上海计划 runs beta")?;
                 }
-                Ok(())
-            })
-            .unwrap();
+                2 => {
+                    workspace.set_segment_speaker(&source(id), Some("SpeakerAlice"))?;
+                }
+                3 => {
+                    if record.aggregate.spine.first().unwrap().speaker.as_deref()
+                        == Some("SpeakerAlice")
+                    {
+                        workspace.rename_speaker(id, "SpeakerAlice", "SpeakerBob")?;
+                    }
+                }
+                4 => {
+                    workspace.append_transcript(
+                        id,
+                        "计划 alpha alpha longer text",
+                        0,
+                        100,
+                        "manual",
+                    )?;
+                }
+                _ => workspace.rename_record(id, "updated title")?,
+            }
+            Ok(())
+        };
+        store.transact(mutate).unwrap();
+        mutate(&mut oracle).unwrap();
         if step % 11 == 0 {
             drop(store);
             store = dir.open();
@@ -266,7 +278,7 @@ fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
                 for limit in [0, 1, 8] {
                     assert_eq!(
                         store.search(&scope, query, limit),
-                        store.workspace().search(&scope, query, limit),
+                        oracle.search(&scope, query, limit),
                         "step={step} scope={scope:?} query={query} limit={limit}"
                     );
                 }
@@ -279,26 +291,27 @@ fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
 fn one_record_reencoded_in_ten_thousand_segment_workspace() {
     let dir = Directory::new();
     let mut store = dir.open();
-    let start = Instant::now();
-    store
-        .transact(|workspace| {
-            for n in 0..200 {
-                let id = format!("record-{n:03}");
-                insert(workspace, &id)?;
-                for offset in 0..50 {
-                    workspace.append_transcript(
-                        &id,
-                        &format!("会议记录 budget plans team{n} segment{offset}"),
-                        offset * 100,
-                        offset * 100 + 100,
-                        "manual",
-                    )?;
-                }
+    let mut oracle = ProductWorkspace::new();
+    let seed_records = |workspace: &mut ProductWorkspace| -> Result<(), ProductError> {
+        for n in 0..200 {
+            let id = format!("record-{n:03}");
+            insert(workspace, &id)?;
+            for offset in 0..50 {
+                workspace.append_transcript(
+                    &id,
+                    &format!("会议记录 budget plans team{n} segment{offset}"),
+                    offset * 100,
+                    offset * 100 + 100,
+                    "manual",
+                )?;
             }
-            Ok(())
-        })
-        .unwrap();
+        }
+        Ok(())
+    };
+    let start = Instant::now();
+    store.transact(seed_records).unwrap();
     let seed_time = start.elapsed();
+    seed_records(&mut oracle).unwrap();
     assert_eq!(store.last_record_encode_misses(), 200);
     let start = Instant::now();
     store
@@ -308,6 +321,9 @@ fn one_record_reencoded_in_ten_thousand_segment_workspace() {
         })
         .unwrap();
     let update_time = start.elapsed();
+    oracle
+        .edit_segment_text(&source("record-017"), "needle 稀有词")
+        .unwrap();
     assert_eq!(store.last_record_encode_misses(), 1);
     let start = Instant::now();
     let hits = store.search(&SearchScope::All, "needle", 10).unwrap();
@@ -316,18 +332,13 @@ fn one_record_reencoded_in_ten_thousand_segment_workspace() {
     assert_eq!(hits[0].source, source("record-017"));
     let start = Instant::now();
     assert_eq!(
-        store
-            .workspace()
-            .search(&SearchScope::All, "needle", 10)
-            .unwrap(),
+        oracle.search(&SearchScope::All, "needle", 10).unwrap(),
         hits
     );
     let full_search_time = start.elapsed();
     assert_eq!(
         store.search(&SearchScope::All, "会议 budget", 10),
-        store
-            .workspace()
-            .search(&SearchScope::All, "会议 budget", 10)
+        oracle.search(&SearchScope::All, "会议 budget", 10)
     );
     eprintln!(
         "200 records / 10,000 segments; 199 JSON cache hits, 1 miss; seed={seed_time:?}, update={update_time:?}, selective search={search_time:?}, full rebuild and search={full_search_time:?}"
@@ -354,13 +365,24 @@ fn one_record_reencoded_in_ten_thousand_segment_workspace() {
 fn replacing_workspace_with_a_same_revision_branch_invalidates_both_caches() {
     let dir = Directory::new();
     let mut store = seed(&dir);
-    let mut branch = store.workspace().clone();
+    let mut branch = ProductWorkspace::new();
+    insert(&mut branch, "a").unwrap();
+    branch
+        .append_transcript("a", "alpha", 0, 100, "manual")
+        .unwrap();
     branch.edit_segment_text(&source("a"), "charlie").unwrap();
     replace(&mut store, "bravo").unwrap();
-    assert_eq!(branch.revision(), store.workspace().revision());
+    assert_eq!(branch.revision(), store.state().revision);
     assert_ne!(
-        branch.record_version("a"),
-        store.workspace().record_version("a")
+        branch.record("a").unwrap().aggregate.spine.first().unwrap().text,
+        store
+            .record("a")
+            .unwrap()
+            .aggregate
+            .spine
+            .first()
+            .unwrap()
+            .text
     );
 
     store
@@ -419,7 +441,7 @@ fn failed_refresh_removes_cached_terms_after_trash_and_purge() {
     assert!(!path.exists());
     drop(store);
     let reopened = dir.open();
-    assert!(reopened.workspace().record("a").is_none());
+    assert!(reopened.record("a").is_none());
     assert!(reopened
         .search(&SearchScope::All, "alpha", 10)
         .unwrap()
@@ -438,17 +460,21 @@ fn cache_identity(dir: &Directory) -> (u64, std::time::SystemTime) {
 fn ask_recovery_canonicalizes_legacy_records_without_refreshing_search_cache() {
     let dir = Directory::new();
     let mut store = seed(&dir);
-    store
-        .transact(|workspace| {
-            insert(workspace, "b")?;
-            workspace.append_transcript("b", "escapes: \\ \" { } [ ]", 0, 100, "manual")?;
-            assert!(workspace
-                .begin_ask(SearchScope::All, "alpha", 100)?
-                .is_some());
-            Ok(())
-        })
+    let seed_ask = |workspace: &mut ProductWorkspace| -> Result<(), ProductError> {
+        insert(workspace, "b")?;
+        workspace.append_transcript("b", "escapes: \\ \" { } [ ]", 0, 100, "manual")?;
+        assert!(workspace
+            .begin_ask(SearchScope::All, "alpha", 100)?
+            .is_some());
+        Ok(())
+    };
+    store.transact(seed_ask).unwrap();
+    let mut recovered = ProductWorkspace::new();
+    insert(&mut recovered, "a").unwrap();
+    recovered
+        .append_transcript("a", "alpha", 0, 100, "manual")
         .unwrap();
-    let mut recovered = store.workspace().clone();
+    seed_ask(&mut recovered).unwrap();
     let version = recovered.record_version("a");
     let other_version = recovered.record_version("b");
     assert!(recovered.interrupt_pending());
@@ -467,7 +493,7 @@ fn ask_recovery_canonicalizes_legacy_records_without_refreshing_search_cache() {
     fs::write(&primary_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
     let mut reopened = dir.open();
-    assert!(reopened.workspace().pending_ask().is_none());
+    assert!(reopened.state().pending_ask.is_none());
     assert_eq!(cache_identity(&dir), identity);
     let after: serde_json::Value =
         serde_json::from_slice(&fs::read(&primary_path).unwrap()).unwrap();
@@ -507,7 +533,7 @@ fn analysis_recovery_fills_json_cache_without_refreshing_search_cache() {
 
     let mut reopened = dir.open();
     assert!(matches!(
-        reopened.workspace().record("a").unwrap().analysis,
+        reopened.record("a").unwrap().analysis,
         AnalysisState::Interrupted { .. }
     ));
     assert_eq!(reopened.last_record_encode_misses(), 2);
@@ -550,7 +576,7 @@ fn purge_retries_cache_cleanup_after_refresh_and_unlink_both_fail() {
     store
         .transact(|workspace| workspace.purge_record("a"))
         .unwrap();
-    assert!(store.workspace().record("a").is_none());
+    assert!(store.record("a").is_none());
     assert!(!fs::read(&path)
         .unwrap()
         .windows(b"alpha".len())
@@ -672,7 +698,6 @@ fn assert_existing_ratio_minutes_reopen_byte_exactly(text: &str) {
     let reopened = dir.open();
     assert_eq!(
         reopened
-            .workspace()
             .record("a")
             .unwrap()
             .aggregate
@@ -690,30 +715,28 @@ fn assert_existing_ratio_minutes_reopen_byte_exactly(text: &str) {
 fn title_only_match_does_not_fan_out_across_every_segment() {
     let dir = Directory::new();
     let mut store = dir.open();
-    store
-        .transact(|workspace| {
-            let title = format!(
-                "needle {}",
-                (0..999)
-                    .map(|n| format!("term{n}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            );
-            workspace.insert_record("a".into(), title, RecordOrigin::Note, 0, 100, 0)?;
-            for n in 0..1000 {
-                workspace.append_transcript("a", "same body", n * 100, n * 100 + 100, "manual")?;
-            }
-            Ok(())
-        })
-        .unwrap();
+    let mut oracle = ProductWorkspace::new();
+    let setup = |workspace: &mut ProductWorkspace| -> Result<(), ProductError> {
+        let title = format!(
+            "needle {}",
+            (0..999)
+                .map(|n| format!("term{n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        workspace.insert_record("a".into(), title, RecordOrigin::Note, 0, 100, 0)?;
+        for n in 0..1000 {
+            workspace.append_transcript("a", "same body", n * 100, n * 100 + 100, "manual")?;
+        }
+        Ok(())
+    };
+    store.transact(setup).unwrap();
+    setup(&mut oracle).unwrap();
     let hits = store.search(&SearchScope::All, "needle", 10).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].source.segment_id, SegmentId::new(1).unwrap());
     assert_eq!(
-        store
-            .workspace()
-            .search(&SearchScope::All, "needle", 10)
-            .unwrap(),
+        oracle.search(&SearchScope::All, "needle", 10).unwrap(),
         hits
     );
     assert!(fs::metadata(dir.0.join(CACHE)).unwrap().len() < 100_000);
@@ -730,12 +753,14 @@ fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
 
     let dir = Directory::new();
     let mut store = dir.open();
-    let key = store
-        .transact(|workspace| {
-            insert(workspace, "a")?;
-            workspace.begin_analysis("a", AnalysisStage::Transcribing)
-        })
-        .unwrap();
+    let mut oracle = ProductWorkspace::new();
+    let begin = |workspace: &mut ProductWorkspace| -> Result<_, ProductError> {
+        insert(workspace, "a")?;
+        workspace.begin_analysis("a", AnalysisStage::Transcribing)
+    };
+    let key = store.transact(begin).unwrap();
+    let oracle_key = begin(&mut oracle).unwrap();
+    assert_eq!(key, oracle_key);
     for (final_id, text, speaker, start, title) in [
         ("f1", "alpha 北京计划", "Alice", 0, "originaltitle"),
         ("f2", "bravo 上海会议", "Bob", 100, "renamedtitle"),
@@ -743,36 +768,37 @@ fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
         ("f2", "charlie 深圳预算", "Diane", 101, "renamedtitle"),
         ("f3", "delta 新片段", "Frank", 200, "renamedtitle"),
     ] {
-        let id = store
-            .transact(|workspace| {
-                workspace.rename_record("a", title)?;
-                if final_id == "f3" {
-                    // A growing transcript with a revised prefix is not a pure append.
-                    workspace.accept_transcript_with_speaker(
-                        &key,
-                        TranscriptFinal {
-                            final_id: "f1",
-                            text: "alpha 北京计划",
-                            start_ms: 0,
-                            end_ms: 99,
-                            provider: "manual",
-                            speaker: Some("Eve"),
-                        },
-                    )?;
-                }
+        let step = |workspace: &mut ProductWorkspace| -> Result<_, ProductError> {
+            workspace.rename_record("a", title)?;
+            if final_id == "f3" {
+                // A growing transcript with a revised prefix is not a pure append.
                 workspace.accept_transcript_with_speaker(
                     &key,
                     TranscriptFinal {
-                        final_id,
-                        text,
-                        start_ms: start,
-                        end_ms: start + 100,
+                        final_id: "f1",
+                        text: "alpha 北京计划",
+                        start_ms: 0,
+                        end_ms: 99,
                         provider: "manual",
-                        speaker: Some(speaker),
+                        speaker: Some("Eve"),
                     },
-                )
-            })
-            .unwrap();
+                )?;
+            }
+            workspace.accept_transcript_with_speaker(
+                &key,
+                TranscriptFinal {
+                    final_id,
+                    text,
+                    start_ms: start,
+                    end_ms: start + 100,
+                    provider: "manual",
+                    speaker: Some(speaker),
+                },
+            )
+        };
+        let id = store.transact(step).unwrap();
+        let oracle_id = step(&mut oracle).unwrap();
+        assert_eq!(id, oracle_id);
         let count = match final_id {
             "f1" => 1,
             "f2" => 2,
@@ -780,7 +806,6 @@ fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
         };
         assert_eq!(id, SegmentId::new(count).unwrap());
         let spine = &store
-            .workspace()
             .record("a")
             .unwrap()
             .aggregate
@@ -806,7 +831,7 @@ fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
             for scope in [SearchScope::All, SearchScope::Record("a".into())] {
                 assert_eq!(
                     store.search(&scope, query, 10).unwrap(),
-                    store.workspace().search(&scope, query, 10).unwrap(),
+                    oracle.search(&scope, query, 10).unwrap(),
                     "{final_id} {speaker} {scope:?} {query}"
                 );
             }

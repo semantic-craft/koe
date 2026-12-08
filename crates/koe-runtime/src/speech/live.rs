@@ -20,7 +20,7 @@ impl KoeRuntime {
             .drafts()
             .next()
             .or_else(|| {
-                self.workspace()
+                self.store
                     .record(id)?
                     .aggregate
                     .spine
@@ -201,7 +201,7 @@ impl KoeRuntime {
                             LiveEvent::Finished => {
                                 s.clear_live_draft();
                                 let succeeded = self
-                                    .workspace()
+                                    .store
                                     .record(id)
                                     .is_some_and(|r| !r.aggregate.spine.is_empty());
                                 s.phase = SpeechPhase::Completed { succeeded };

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use koe_runtime::KoeRuntime;
+use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -82,7 +82,7 @@ fn denied_permission_creates_no_record_and_releases_activity() {
         &t,
         json!({"type":"microphone_stopped","sequence":0}),
     );
-    assert!(r.workspace().records().is_empty());
+    assert!(r.query_records(RecordQuery::All).is_empty());
     assert_eq!(r.snapshot(100)["lifecycle"]["keepAwake"], false);
 }
 #[test]
@@ -107,13 +107,13 @@ fn stop_waits_for_final_block_and_reopens_exact_audio() {
     );
     assert_eq!(s["lifecycle"]["quitPhase"], "ready");
     let id = t["recordId"].as_str().unwrap();
-    assert_eq!(r.workspace().record(id).unwrap().aggregate.duration_ms, 20);
+    assert_eq!(r.record(id).unwrap().aggregate.duration_ms, 20);
     let bytes = fs::read(root.0.join("audio").join(format!("{id}.wav"))).unwrap();
     assert_eq!(&bytes[44..364], vec![100i16.to_le_bytes(); 160].concat());
     assert_eq!(&bytes[364..], vec![200i16.to_le_bytes(); 160].concat());
     drop(r);
     let r = KoeRuntime::open(&root.0).unwrap();
-    assert!(r.workspace().record(id).is_some());
+    assert!(r.record(id).is_some());
 }
 #[test]
 fn out_of_order_wrong_lane_and_old_session_do_not_cross_records() {
@@ -139,7 +139,7 @@ fn out_of_order_wrong_lane_and_old_session_do_not_cross_records() {
     assert_eq!(r.snapshot(100)["microphone"]["phase"], "recording");
     chunk(&mut r, &new, 0, vec![2; 160]);
     finish(&mut r, &new, 1);
-    assert_eq!(r.workspace().records().len(), 2);
+    assert_eq!(r.query_records(RecordQuery::All).len(), 2);
 }
 #[test]
 fn failed_commit_blocks_quit_cancel_quit_preserves_audio_for_retry() {
@@ -161,7 +161,6 @@ fn failed_commit_blocks_quit_cancel_quit_preserves_audio_for_retry() {
     r.poll_timers(250, 100);
     assert_eq!(r.snapshot(100)["lifecycle"]["quitPhase"], "blocked");
     assert!(r
-        .workspace()
         .record(t["recordId"].as_str().unwrap())
         .unwrap()
         .capture_lanes
@@ -171,7 +170,6 @@ fn failed_commit_blocks_quit_cancel_quit_preserves_audio_for_retry() {
     fs::remove_dir(&file).unwrap();
     send(&mut r, json!({"type":"retry_microphone_save"}));
     assert!(r
-        .workspace()
         .record(t["recordId"].as_str().unwrap())
         .is_some());
     assert_eq!(r.snapshot(100)["lifecycle"]["keepAwake"], false);
@@ -192,7 +190,7 @@ fn cancel_waits_for_producer_then_discards_without_success_record() {
         &t,
         json!({"type":"microphone_stopped","sequence":2}),
     );
-    assert!(r.workspace().records().is_empty());
+    assert!(r.query_records(RecordQuery::All).is_empty());
     assert_eq!(r.snapshot(100)["lifecycle"]["quitPhase"], "ready");
 }
 #[test]

@@ -199,12 +199,10 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
     runtime.ingest_ble_chunk(&slices(0..1), NOW);
     poll_until(&mut runtime, |runtime| {
         runtime
-            .workspace()
-            .records()
-            .values()
+            .query_records(RecordQuery::All).into_iter()
             .any(|record| !record.aggregate.spine.is_empty())
     });
-    let id = runtime.workspace().records().keys().next().unwrap().clone();
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
     let before_stop = command(&mut runtime, json!({"type":"select_record","recordId":id}));
     assert_eq!(before_stop["detail"]["segments"][0]["text"], FIRST);
     assert_eq!(before_stop["liveCaption"]["recordId"], id);
@@ -225,7 +223,6 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
     runtime.ingest_ble_chunk(&slices(1..2), NOW);
     poll_until(&mut runtime, |runtime| {
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -235,7 +232,7 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
             .text
             == REVISED
     });
-    let corrected = runtime.workspace().record(&id).unwrap();
+    let corrected = runtime.record(&id).unwrap();
     assert_eq!(
         corrected.aggregate.spine.len(),
         1,
@@ -247,7 +244,6 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
     assert_eq!(runtime.snapshot(NOW)["liveCaption"]["text"], REVISED);
     assert_eq!(
         runtime
-            .workspace()
             .record(&other_id)
             .unwrap()
             .aggregate
@@ -267,13 +263,13 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
     poll_until(&mut runtime, |runtime| {
         recording_assets::audio_path(&dir.0, &id).unwrap().exists()
             && !matches!(
-                runtime.workspace().record(&id).unwrap().analysis,
+                runtime.record(&id).unwrap().analysis,
                 AnalysisState::Pending { .. }
             )
     });
     server.join().unwrap();
     assert_eq!(
-        runtime.workspace().records().len(),
+        runtime.query_records(RecordQuery::All).len(),
         2,
         "finishing must reuse the live record"
     );
@@ -324,7 +320,7 @@ fn busy_device_rejects_start_and_download_without_discarding_captured_audio() {
         assert!(runtime.drain_outbound_ble_frames().is_empty());
     }
     runtime.ingest_ble_chunk(&rx(0x0a, &702u32.to_le_bytes()), NOW);
-    let id = runtime.workspace().records().keys().next().unwrap();
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap();
     assert!(recording_assets::audio_path(&dir.0, id).unwrap().exists());
     assert!(runtime.device.session.has_disk_custody(702));
 }
@@ -394,19 +390,17 @@ fn reused_bean_file_id_with_changed_content_preserves_both_recordings() {
     prepare_capture(&mut runtime, 703, false);
     runtime.ingest_ble_chunk(&slices(0..1), NOW);
     runtime.ingest_ble_chunk(&rx(0x0a, &703u32.to_le_bytes()), NOW);
-    let first_id = runtime.workspace().records().keys().next().unwrap().clone();
+    let first_id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
     let first_path = recording_assets::audio_path(&dir.0, &first_id).unwrap();
     let original = fs::read(&first_path).unwrap();
     prepare_capture(&mut runtime, 703, false);
     runtime.ingest_ble_chunk(&slices(0..2), NOW + 1);
     runtime.ingest_ble_chunk(&rx(0x0a, &703u32.to_le_bytes()), NOW + 1);
     assert!(runtime.snapshot(NOW)["error"].is_null());
-    assert_eq!(runtime.workspace().records().len(), 2);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 2);
     assert_eq!(fs::read(first_path).unwrap(), original);
     let second_id = runtime
-        .workspace()
-        .records()
-        .keys()
+        .query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id)
         .find(|id| **id != first_id)
         .unwrap();
     let second = fs::read(recording_assets::audio_path(&dir.0, second_id).unwrap()).unwrap();
@@ -435,24 +429,22 @@ fn recovering_disk_write_during_idle_poll_publishes_a_new_generation() {
     runtime.ingest_ble_chunk(&slices(0..1), NOW);
     runtime.ingest_ble_chunk(&rx(0x0a, &704u32.to_le_bytes()), NOW);
     assert!(runtime.snapshot(NOW)["error"].is_string());
-    assert!(runtime.workspace().records().is_empty());
+    assert!(runtime.query_records(RecordQuery::All).is_empty());
     assert!(!runtime.device.session.has_disk_custody(704));
     let generation = runtime.generation();
     fs::remove_file(dir.0.join("audio")).unwrap();
     runtime.poll_timers(0, NOW);
     assert!(runtime.snapshot(NOW)["error"].is_null());
     assert!(runtime.generation() > generation);
-    assert_eq!(runtime.workspace().records().len(), 1);
-    let id = runtime.workspace().records().keys().next().unwrap();
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap();
     assert!(recording_assets::audio_path(&dir.0, id).unwrap().exists());
     assert!(runtime.device.session.has_disk_custody(704));
     drop(runtime);
     assert_eq!(
         KoeRuntime::open(&dir.0)
             .unwrap()
-            .workspace()
-            .records()
-            .len(),
+            .query_records(RecordQuery::All).len(),
         1
     );
 }
@@ -591,7 +583,7 @@ fn live_head_with_zero_size_creates_record_immediately_and_hardware_stop_finaliz
     );
 
     runtime.ingest_ble_chunk(&encrypted_slices(0..1), NOW);
-    let revision_before_interim = runtime.workspace().revision();
+    let revision_before_interim = runtime.store_state().revision;
     allow_interim_tx.send(()).unwrap();
     poll_until(&mut runtime, |runtime| {
         runtime.snapshot(NOW)["liveCaption"]["text"] == FIRST
@@ -601,7 +593,6 @@ fn live_head_with_zero_size_creates_record_immediately_and_hardware_stop_finaliz
     assert_eq!(snap_interim["records"][0]["preview"], FIRST);
     assert!(
         runtime
-            .workspace()
             .record(&live_id)
             .unwrap()
             .aggregate
@@ -610,7 +601,7 @@ fn live_head_with_zero_size_creates_record_immediately_and_hardware_stop_finaliz
         "interim sentence must not mutate persisted spine"
     );
     assert_eq!(
-        runtime.workspace().revision(),
+        runtime.store_state().revision,
         revision_before_interim,
         "interim sentence must not bump workspace revision"
     );
@@ -625,7 +616,6 @@ fn live_head_with_zero_size_creates_record_immediately_and_hardware_stop_finaliz
     runtime.ingest_ble_chunk(&encrypted_slices(1..2), NOW);
     poll_until(&mut runtime, |runtime| {
         runtime
-            .workspace()
             .record(&live_id)
             .unwrap()
             .aggregate
@@ -634,7 +624,6 @@ fn live_head_with_zero_size_creates_record_immediately_and_hardware_stop_finaliz
             .is_some_and(|s| s.text == REVISED)
     });
     let seg = runtime
-        .workspace()
         .record(&live_id)
         .unwrap()
         .aggregate
@@ -642,7 +631,7 @@ fn live_head_with_zero_size_creates_record_immediately_and_hardware_stop_finaliz
         .first()
         .unwrap();
     assert_eq!(seg.end_ms, 40);
-    assert!(runtime.workspace().revision() > revision_before_interim);
+    assert!(runtime.store_state().revision > revision_before_interim);
 
     command(
         &mut runtime,
@@ -682,8 +671,8 @@ fn hardware_stop_with_zero_live_slices_auto_pulls_offline_audio_into_live_record
     runtime.drain_outbound_ble_frames();
 
     runtime.ingest_ble_chunk(&file_head_rx(802, 0), NOW);
-    assert_eq!(runtime.workspace().records().len(), 1);
-    let live_id = runtime.workspace().records().keys().next().unwrap().clone();
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+    let live_id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
 
     runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x00]), NOW + 1);
     let tx_stop = runtime.drain_outbound_ble_frames();
@@ -709,7 +698,7 @@ fn hardware_stop_with_zero_live_slices_auto_pulls_offline_audio_into_live_record
     runtime.ingest_ble_chunk(&rx(0x0a, &802u32.to_le_bytes()), NOW + 2);
 
     assert_eq!(
-        runtime.workspace().records().len(),
+        runtime.query_records(RecordQuery::All).len(),
         1,
         "offline pull after empty live stream must reuse the live record"
     );
@@ -744,7 +733,7 @@ fn local_capture_is_not_uploaded_automatically_when_cloud_is_enabled_before_stop
     );
     prepare_capture(&mut runtime, 703, true);
     runtime.ingest_ble_chunk(&slices(0..2), NOW);
-    let id = runtime.workspace().records().keys().next().unwrap().clone();
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
     command(
         &mut runtime,
         json!({"type":"set_meeting_audio_policy","policy":"cloud_allowed"}),
@@ -812,7 +801,7 @@ fn start_local(runtime: &mut KoeRuntime, file_id: u32) -> (String, u64) {
     );
     prepare_capture(runtime, file_id, true);
     runtime.ingest_ble_chunk(&slices(0..1), NOW);
-    let id = runtime.workspace().records().keys().last().unwrap().clone();
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next_back().unwrap().clone();
     let effects = local_effects(runtime);
     assert_eq!(effects[0]["kind"], "start");
     assert_eq!(effects[0]["locale"], "zh-CN");
@@ -864,7 +853,6 @@ fn local_only_words_are_durable_before_hardware_stop() {
     assert_eq!(partial["liveCaption"]["text"], "未定稿");
     assert!(
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -877,7 +865,6 @@ fn local_only_words_are_durable_before_hardware_stop() {
     assert_eq!(finalized["liveCaption"]["text"], "离线实时文字。");
     assert_eq!(
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -896,7 +883,6 @@ fn local_only_words_are_durable_before_hardware_stop() {
     local_result(&mut runtime, operation, "离线实时文字。", 0, true);
     assert_eq!(
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -925,7 +911,6 @@ fn local_only_words_are_durable_before_hardware_stop() {
     runtime.poll_timers(0, NOW);
     assert_eq!(
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -949,7 +934,6 @@ fn local_only_words_are_durable_before_hardware_stop() {
     let reopened = KoeRuntime::open(&dir.0).unwrap();
     assert_eq!(
         reopened
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -979,7 +963,6 @@ fn local_final_and_finish_wait_for_storage_and_old_callbacks_cannot_touch_new_ca
     );
     assert!(
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -992,7 +975,6 @@ fn local_final_and_finish_wait_for_storage_and_old_callbacks_cannot_touch_new_ca
     runtime.poll_timers(0, NOW);
     assert_eq!(
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -1003,7 +985,7 @@ fn local_final_and_finish_wait_for_storage_and_old_callbacks_cannot_touch_new_ca
         "等待保存的尾句。"
     );
     assert!(!matches!(
-        runtime.workspace().record(&id).unwrap().analysis,
+        runtime.record(&id).unwrap().analysis,
         AnalysisState::Pending { .. }
     ));
     let (_, new_operation) = start_local(&mut runtime, 921);
@@ -1015,7 +997,6 @@ fn local_final_and_finish_wait_for_storage_and_old_callbacks_cannot_touch_new_ca
     );
     assert_eq!(
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -1055,7 +1036,7 @@ fn local_audio_overflow_and_finish_timeout_keep_audio_and_confirmed_text() {
     }
     runtime.poll_timers(0, NOW);
     assert!(
-        matches!(&runtime.workspace().record(&id).unwrap().analysis, AnalysisState::Failed { message, .. } if message.contains("队列已满"))
+        matches!(&runtime.record(&id).unwrap().analysis, AnalysisState::Failed { message, .. } if message.contains("队列已满"))
     );
     let effects = local_effects(&mut runtime);
     assert!(!effects.is_empty());
@@ -1064,7 +1045,6 @@ fn local_audio_overflow_and_finish_timeout_keep_audio_and_confirmed_text() {
     assert!(recording_assets::audio_path(&dir.0, &id).unwrap().exists());
     assert_eq!(
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -1078,12 +1058,11 @@ fn local_audio_overflow_and_finish_timeout_keep_audio_and_confirmed_text() {
     local_effects(&mut runtime);
     runtime.poll_timers(15_000, NOW + 15);
     assert!(
-        matches!(&runtime.workspace().record(&next_id).unwrap().analysis, AnalysisState::Failed { message, .. } if message.contains("超时"))
+        matches!(&runtime.record(&next_id).unwrap().analysis, AnalysisState::Failed { message, .. } if message.contains("超时"))
     );
     runtime.dispatch_json(&json!({"type":"local_asr_result","operationId":next_operation,"text":"迟到的尾句","startMs":0,"endMs":20,"isFinal":true}).to_string(), NOW);
     assert!(
         runtime
-            .workspace()
             .record(&next_id)
             .unwrap()
             .aggregate
@@ -1110,7 +1089,6 @@ fn local_result_queue_overflow_keeps_accepted_finals_until_storage_recovers() {
     assert_eq!(local_effects(&mut runtime)[0]["kind"], "cancel");
     assert!(
         runtime
-            .workspace()
             .record(&id)
             .unwrap()
             .aggregate
@@ -1120,7 +1098,7 @@ fn local_result_queue_overflow_keeps_accepted_finals_until_storage_recovers() {
     fs::remove_dir(&path).unwrap();
     fs::rename(dir.0.join("original.json"), &path).unwrap();
     runtime.poll_timers(0, NOW);
-    let record = runtime.workspace().record(&id).unwrap();
+    let record = runtime.record(&id).unwrap();
     assert_eq!(record.aggregate.spine.len(), 2);
     assert_eq!(record.aggregate.spine.first().unwrap().text, text);
     assert!(
@@ -1166,14 +1144,14 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
         let (id, operation) = if with_audio {
             prepare_capture(&mut runtime, 950, true);
             runtime.ingest_ble_chunk(&slices(0..1), NOW);
-            let id = runtime.workspace().records().keys().next().unwrap().clone();
+            let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
             let effects = local_effects(&mut runtime);
             assert_eq!(effects[0]["kind"], "start");
             (id, effects[0]["operationId"].as_u64())
         } else {
             runtime.ingest_ble_chunk(&rx(0x06, &950u32.to_le_bytes()), NOW);
             (
-                runtime.workspace().records().keys().next().unwrap().clone(),
+                runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone(),
                 None,
             )
         };
@@ -1237,7 +1215,7 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
             false
         );
         assert!(!reopened.is_device_file_synced(950));
-        let reopen_record = reopened.workspace().record(&id);
+        let reopen_record = reopened.record(&id);
         if let Some(pcm) = expected_audio {
             let record = reopen_record.unwrap();
             assert_eq!(record.all_day.as_ref().unwrap().run_id, "bean-error-run");
@@ -1250,7 +1228,7 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
                 "保存收到的录音。"
             );
         } else {
-            assert!(reopened.workspace().record(&id).is_none());
+            assert!(reopened.record(&id).is_none());
         }
     }
 }
@@ -1270,8 +1248,8 @@ fn all_day_bean_segments_keep_distinct_assets_and_partial_custody_after_reopen()
     for start in (0..15000).step_by(100) {
         runtime.ingest_ble_chunk(&slices(start..start + 100), NOW);
     }
-    assert_eq!(runtime.workspace().records().len(), 1);
-    let first = runtime.workspace().records().values().next().unwrap();
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+    let first = runtime.query_records(RecordQuery::All).into_iter().next().unwrap();
     let first_id = first.aggregate.recording_id.clone();
     assert_eq!(first.all_day.as_ref().unwrap().ordinal, 1);
     assert!(!runtime.is_device_file_synced(950));
@@ -1279,11 +1257,9 @@ fn all_day_bean_segments_keep_distinct_assets_and_partial_custody_after_reopen()
     assert_eq!(runtime.device.session.total_slice_offset(), 15000);
     runtime.ingest_ble_chunk(&slices(15000..15002), NOW);
     runtime.ingest_ble_chunk(&rx(0x0a, &950u32.to_le_bytes()), NOW);
-    assert_eq!(runtime.workspace().records().len(), 2);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 2);
     let second = runtime
-        .workspace()
-        .records()
-        .values()
+        .query_records(RecordQuery::All).into_iter()
         .find(|r| r.aggregate.recording_id != first_id)
         .unwrap();
     assert_eq!(second.all_day.as_ref().unwrap().ordinal, 2);
@@ -1296,7 +1272,7 @@ fn all_day_bean_segments_keep_distinct_assets_and_partial_custody_after_reopen()
     drop(runtime);
     let runtime = KoeRuntime::open(&dir.0).unwrap();
     assert!(!runtime.is_device_file_synced(950));
-    assert_eq!(runtime.workspace().records().len(), 2);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 2);
     assert_eq!(
         recording_assets::transcription_pcm(&dir.0, &first_id).unwrap(),
         first_audio
@@ -1327,7 +1303,7 @@ fn physical_record_start_defaults_to_quick_note_and_preserves_saved_audio() {
     assert!(audio.iter().any(|b| *b != 0));
     drop(runtime);
     let reopened = KoeRuntime::open(&dir.0).unwrap();
-    assert!(reopened.workspace().record(&id).is_some());
+    assert!(reopened.record(&id).is_some());
     assert!(reopened.snapshot(NOW + 3)["activeCapture"].is_null());
 }
 
@@ -1488,13 +1464,11 @@ fn cloud_interim_sentences_do_not_persist_or_wipe_live_minutes() {
     runtime.ingest_ble_chunk(&slices(0..1), NOW);
     poll_until(&mut runtime, |runtime| {
         runtime
-            .workspace()
-            .records()
-            .values()
+            .query_records(RecordQuery::All).into_iter()
             .any(|record| !record.aggregate.spine.is_empty())
     });
-    let id = runtime.workspace().records().keys().next().unwrap().clone();
-    let snapshot_spine = runtime.workspace().record(&id).unwrap().aggregate.spine.clone();
+    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
+    let snapshot_spine = runtime.record(&id).unwrap().aggregate.spine.clone();
     let live_key = runtime
         .store
         .transact(|w| w.begin_live_summary(&id))
@@ -1509,15 +1483,15 @@ fn cloud_interim_sentences_do_not_persist_or_wipe_live_minutes() {
         .transact(|w| w.complete_live_summary(&live_key, &snapshot_spine, minutes.clone()))
         .unwrap();
 
-    let revision_before = runtime.workspace().revision();
+    let revision_before = runtime.store_state().revision;
     allow_interim_tx.send(()).unwrap();
     runtime.ingest_ble_chunk(&slices(1..2), NOW);
     poll_until(&mut runtime, |runtime| {
         runtime.snapshot(NOW)["liveCaption"]["text"] == "Interim revision must stay transient"
     });
 
-    let record = runtime.workspace().record(&id).unwrap();
-    assert_eq!(runtime.workspace().revision(), revision_before);
+    let record = runtime.record(&id).unwrap();
+    assert_eq!(runtime.store_state().revision, revision_before);
     assert_eq!(record.aggregate.spine.len(), 1);
     assert_eq!(record.aggregate.spine.first().unwrap().text, FIRST);
     assert_eq!(record.aggregate.minutes.as_ref(), Some(&minutes));
@@ -1537,7 +1511,7 @@ fn cloud_interim_sentences_do_not_persist_or_wipe_live_minutes() {
     poll_until(&mut runtime, |runtime| {
         recording_assets::audio_path(&dir.0, &id).unwrap().exists()
             && !matches!(
-                runtime.workspace().record(&id).unwrap().analysis,
+                runtime.record(&id).unwrap().analysis,
                 AnalysisState::Pending { .. }
             )
     });

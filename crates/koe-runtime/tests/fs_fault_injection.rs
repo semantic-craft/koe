@@ -119,9 +119,9 @@ fn product_store_commit_uncertain_sets_requires_reopen_and_rejects_further_write
 
     let reopened = ProductStore::open(&dir.0).expect("disk state must remain valid JSON");
     assert!(!reopened.requires_reopen());
-    assert!(reopened.workspace().record("r1").is_some());
-    assert!(reopened.workspace().record("r2").is_some());
-    assert!(reopened.workspace().record("r3").is_none());
+    assert!(reopened.record("r1").is_some());
+    assert!(reopened.record("r2").is_some());
+    assert!(reopened.record("r3").is_none());
 }
 
 #[test]
@@ -216,7 +216,6 @@ fn capture_asset_append_fault_forces_early_stop_and_recovers_cleanly_on_retry_in
     }
 
     let record = runtime
-        .workspace()
         .record(&record_id)
         .expect("recovered recording must persist");
     assert_eq!(record.capture_lanes.len(), 2);
