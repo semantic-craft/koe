@@ -1,53 +1,8 @@
 use super::CaptureHub;
-use crate::speech::CaptureOrigin;
-use crate::*;
-use koe_engine::domain::UtteranceSegment;
-use serde::Serialize;
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct TranscriptLine<'a> {
-    id: String,
-    text: &'a str,
-    original_text: Option<&'a str>,
-    is_edited: bool,
-    start_ms: u64,
-    end_ms: u64,
-    timed: bool,
-    speaker: Option<&'a str>,
-}
-
-impl<'a> From<&'a UtteranceSegment> for TranscriptLine<'a> {
-    fn from(line: &'a UtteranceSegment) -> Self {
-        Self {
-            id: line.id.to_string(),
-            text: &line.text,
-            original_text: line.original_text.as_deref(),
-            is_edited: line.is_edited(),
-            start_ms: line.start_ms,
-            end_ms: line.end_ms,
-            timed: line.end_ms > line.start_ms,
-            speaker: line.speaker.as_deref(),
-        }
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct SourceView<'a> {
-    record_id: &'a str,
-    segment_id: String,
-    title: String,
-    quote: String,
-    start_ms: u64,
-}
-
-#[derive(Serialize)]
-pub(crate) struct SummarySection<'a> {
-    pub title: &'a str,
-    pub text: &'a str,
-    pub sources: Vec<SourceView<'a>>,
-}
+use crate::command::CaptureOrigin;
+use crate::speech::SpeechState;
+use koe_client_services::product_store::ProductStore;
+use koe_engine::product::{RecordMode, RequestKey};
 
 #[derive(Default)]
 pub(super) struct LiveMinutesSchedule {
@@ -101,8 +56,18 @@ impl CaptureHub {
             .observe_final();
     }
 
-    pub(crate) fn record_live_summary_dispatched(&mut self, id: &str, key: &RequestKey) {
-        if self.captures.sessions.contains_key(id) {
+    pub(crate) fn prune_live_minutes_schedules(&mut self, speech: &SpeechState) {
+        self.minutes_schedules
+            .retain(|id, _| speech.record_status(id).has_session);
+    }
+
+    pub(crate) fn record_live_summary_dispatched(
+        &mut self,
+        id: &str,
+        key: &RequestKey,
+        speech: &SpeechState,
+    ) {
+        if speech.record_status(id).has_session {
             self.minutes_schedules
                 .entry(id.to_owned())
                 .or_default()
@@ -110,33 +75,24 @@ impl CaptureHub {
         }
     }
 
-    pub(crate) fn capture_speech_state<'a>(&'a self, record: &ProductRecord) -> (bool, Vec<&'a str>) {
-        let source = match record.origin {
-            RecordOrigin::Microphone => CaptureOrigin::Microphone,
-            RecordOrigin::Bean => CaptureOrigin::Bean,
-            _ => return (false, Vec::new()),
-        };
-        self.captures
-            .sessions
-            .get(&record.aggregate.recording_id)
-            .filter(|s| s.capture_source() == Some(source))
-            .map_or((false, Vec::new()), |s| (!s.is_terminal(), s.drafts().collect()))
-    }
-
-    fn advance_live_minutes(
+    pub(crate) fn advance_live_minutes(
         &mut self,
         store: &ProductStore,
+        speech: &SpeechState,
         elapsed_ms: u64,
         can_dispatch: bool,
     ) -> Option<String> {
         let active_all_day_run = self.active.all_day_run().map(|run| run.id.as_str());
         let mut candidate = None;
-        for (id, session) in &self.captures.sessions {
+        for summary in speech.session_summaries() {
+            let id = summary.id;
+            let is_terminal = summary.is_terminal;
+            let capture_source = summary.source;
             let target = (can_dispatch && candidate.is_none())
                 .then(|| {
-                    if session.is_terminal()
+                    if is_terminal
                         || !matches!(
-                            session.capture_source(),
+                            capture_source,
                             Some(CaptureOrigin::Microphone | CaptureOrigin::Bean)
                         )
                     {
@@ -161,75 +117,5 @@ impl CaptureHub {
             }
         }
         candidate
-    }
-}
-
-impl KoeRuntime {
-    pub(crate) fn source_view<'a>(
-        &self,
-        record_id: &'a str,
-        segment_id: SegmentId,
-    ) -> Option<SourceView<'a>> {
-        let evidence = self
-            .store
-            .resolve_live_source(&SourceRef {
-                record_id: record_id.into(),
-                segment_id,
-            })
-            .ok()?;
-        Some(SourceView {
-            record_id,
-            segment_id: segment_id.to_string(),
-            title: evidence.title,
-            quote: evidence.quote,
-            start_ms: evidence.start_ms,
-        })
-    }
-
-    pub(crate) fn minutes_sections<'a>(&self, record: &'a ProductRecord) -> Vec<SummarySection<'a>> {
-        let aggregate = &record.aggregate;
-        let Some(minutes) = &aggregate.minutes else {
-            return Vec::new();
-        };
-        let sources = |ids: &[SegmentId]| {
-            ids.iter()
-                .filter_map(|id| self.source_view(&aggregate.recording_id, *id))
-                .collect()
-        };
-        let mut sections = Vec::new();
-        if !minutes.overview.is_empty() {
-            sections.push(SummarySection {
-                title: "摘要",
-                text: &minutes.overview,
-                sources: vec![],
-            });
-        }
-        sections.extend(minutes.topics.iter().map(|topic| SummarySection {
-            title: &topic.title,
-            text: &topic.summary,
-            sources: sources(&topic.citations),
-        }));
-        sections.extend(minutes.decisions.iter().map(|decision| SummarySection {
-            title: "决定",
-            text: &decision.claim,
-            sources: sources(&decision.citations),
-        }));
-        sections
-    }
-
-    pub(crate) fn drive_live_minutes(&mut self, elapsed_ms: u64) {
-        let processing = self.processing.view(&self.store);
-        let can_dispatch = !self.is_quitting()
-            && processing.text_provider_configured
-            && !processing.summary_busy;
-        let Some(id) = self
-            .capture
-            .advance_live_minutes(&self.store, elapsed_ms, can_dispatch)
-        else {
-            return;
-        };
-        if let Err(error) = self.try_start_live_summary(&id) {
-            self.set_error(error);
-        }
     }
 }

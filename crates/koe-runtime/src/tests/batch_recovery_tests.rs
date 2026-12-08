@@ -898,7 +898,7 @@ fn downloaded_batch_waits_for_leaked_worker_slots_after_failure_and_cancellation
 
     runtime.drive_analysis_queue();
     for _ in 0..2 {
-        runtime.drive_speech_files();
+        runtime.test_drive_speech_files();
     }
     let fail_jobs = runtime.active_local_speech_jobs();
     assert_eq!(fail_jobs.len(), 1);
@@ -920,7 +920,7 @@ fn downloaded_batch_waits_for_leaked_worker_slots_after_failure_and_cancellation
 
     runtime.drive_analysis_queue();
     for _ in 0..3 {
-        runtime.drive_speech_files();
+        runtime.test_drive_speech_files();
     }
     assert!(
         runtime.error_str().is_none(),
@@ -939,7 +939,7 @@ fn downloaded_batch_waits_for_leaked_worker_slots_after_failure_and_cancellation
             Instant::now() < deadline,
             "batch did not resume after failed file slots drained"
         );
-        runtime.poll_offline_speech();
+        runtime.test_poll_offline_speech();
         assert!(
             runtime.error_str().is_none(),
             "draining orphaned worker events must not surface an error: {:?}",
@@ -951,7 +951,7 @@ fn downloaded_batch_waits_for_leaked_worker_slots_after_failure_and_cancellation
 
     assert_eq!(runtime.active_local_speech_jobs()[0].record_id, "batch-01-cancel");
     for _ in 0..3 {
-        runtime.drive_speech_files();
+        runtime.test_drive_speech_files();
     }
     assert!(runtime.error_str().is_none(), "{:?}", runtime.error_str());
 
@@ -974,7 +974,7 @@ fn downloaded_batch_waits_for_leaked_worker_slots_after_failure_and_cancellation
             Instant::now() < deadline,
             "batch did not resume after cancelled file slots drained"
         );
-        runtime.poll_offline_speech();
+        runtime.test_poll_offline_speech();
         assert!(
             runtime.error_str().is_none(),
             "draining cancelled worker events must not surface an error: {:?}",
@@ -1014,7 +1014,7 @@ fn downloaded_batch_waits_for_leaked_worker_slots_after_failure_and_cancellation
                 "unexpected error while completing {expected_id}: {:?}",
                 runtime.error_str()
             );
-            runtime.drive_speech_files();
+            runtime.test_drive_speech_files();
             runtime.drive_analysis_queue();
         }
         let record = runtime.record(expected_id).unwrap();

@@ -12,7 +12,6 @@ use koe_engine::{
 use serde_json::{json, Value};
 
 use super::ProcessingHub;
-use crate::speech::local_asr::Readiness;
 use crate::{KoeRuntime, SpeechEngine};
 
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -206,6 +205,7 @@ impl ProcessingHub {
 
     fn check_app_update(
         &mut self,
+        job_seq: &mut crate::command::JobSequence,
         supports_self_update: bool,
         replay_mode: bool,
         eff_now: u64,
@@ -226,7 +226,7 @@ impl ProcessingHub {
         if self.app_update.pending_operation_id.is_some() || replay_mode {
             return;
         }
-        let operation_id = self.alloc_job_id();
+        let operation_id = job_seq.alloc();
         let request = ProviderRequest {
             operation_id,
             record_id: "app-update".into(),
@@ -442,7 +442,7 @@ impl KoeRuntime {
         version: &str,
         build: &str,
         update_endpoint: Option<&str>,
-        platform_patch: crate::workspace::platform::PlatformMetadataPatch<'_>,
+        platform_patch: crate::host::platform::PlatformMetadataPatch<'_>,
     ) -> Result<(), String> {
         let next_platform = self.platform.apply_patch(platform_patch)?;
         let endpoint = update_endpoint.map(str::trim);
@@ -450,7 +450,7 @@ impl KoeRuntime {
             validate_update_endpoint(endpoint)?;
         }
         if !next_platform.supports_native_speech
-            && self.local_asr.state == Readiness::Unavailable
+            && self.speech.view().local_asr_unavailable
             && !self.store.requires_reopen()
             && self.store.state().provider.speech_engine == SpeechEngine::AppleSpeech
         {
@@ -474,6 +474,7 @@ impl KoeRuntime {
         let eff_now = self.effective_now_sec(now);
         let replay_mode = self.env.is_replay_mode();
         self.processing.check_app_update(
+            &mut self.job_seq,
             self.platform.supports_self_update,
             replay_mode,
             eff_now,

@@ -1,20 +1,29 @@
 mod app_update;
+mod audio_policy;
 pub mod credentials;
-mod dji_bleed;
 mod provider_settings;
 
-pub(crate) use dji_bleed::{merge_segments, SpeakerEnergy};
 pub(crate) use provider_settings::ConfigureProviderParams;
 
-use crate::device::DeviceHub;
-use crate::*;
+use crate::command::{JobSequence, TrackTranscriptionSpec};
+use crate::device::{DeviceHub, DjiRecordingSource};
+use crate::speech::{merge_segments, SpeakerEnergy};
+use crate::{KoeRuntime, RuntimeError};
 use koe_client_providers::{
     AsrTransportMode, ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput, ProviderPool,
     ProviderRequest, ProviderTask, ThinkingMode,
 };
-use koe_client_services::product_store::{ProductStore, StoreError};
+use koe_client_services::capture_asset::CaptureAsset;
+use koe_client_services::product_store::{ProductStore, RecordQuery, StoreError};
+use koe_client_services::recording_assets;
+use koe_engine::domain::SegmentId;
 use koe_engine::minutes::{
     build_meeting_minutes_system_prompt, parse_meeting_minutes_json, MinutesValidationError,
+};
+use koe_engine::product::{
+    AnalysisStage, AnalysisState, CaptureLaneRecord, CloudAsrProvider, LlmProvider, ProductError,
+    ProductRecord, RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal,
+    DEFAULT_ASR_MODEL, QWEN_FILETRANS_ASR_MODEL, QWEN_FLASH_ASR_MODEL,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -148,13 +157,13 @@ pub(crate) struct ProcessingHub {
     auto_transcribe: BTreeSet<String>,
     auto_summarize: BTreeSet<String>,
     summary_validation_retried: BTreeSet<(String, u64)>,
-    next_job: u64,
     audio_policy_error: Option<String>,
 }
 
 struct PollContext<'a> {
     store: &'a mut ProductStore,
     device: &'a DeviceHub,
+    job_seq: &'a mut JobSequence,
     root: &'a Path,
     quitting: bool,
     eff_now: u64,
@@ -162,6 +171,14 @@ struct PollContext<'a> {
     error: &'a mut Option<RuntimeError>,
     notice: &'a mut Option<String>,
     drain_error: &'a mut Option<String>,
+}
+
+struct ProviderJobSpec<'a> {
+    id: &'a str,
+    config: ProviderConfig,
+    task: ProviderTask,
+    timeout: Duration,
+    pending: PendingWork,
 }
 
 impl ProcessingHub {
@@ -177,7 +194,6 @@ impl ProcessingHub {
             auto_transcribe: BTreeSet::new(),
             auto_summarize: BTreeSet::new(),
             summary_validation_retried: BTreeSet::new(),
-            next_job: 1,
             audio_policy_error: None,
         })
     }
@@ -199,12 +215,6 @@ impl ProcessingHub {
             app_version: self.current_app_version(),
             app_build: self.current_app_build(),
         }
-    }
-
-    pub(crate) fn alloc_job_id(&mut self) -> u64 {
-        let id = self.next_job;
-        self.next_job += 1;
-        id
     }
 
     pub(crate) fn mark_reopen_required(&mut self) {
@@ -493,8 +503,8 @@ impl ProcessingHub {
         .with_thinking(thinking)
     }
 
-    fn defer_failure(&mut self, id: &str, pending: PendingWork, error: &str) {
-        let operation_id = self.alloc_job_id();
+    fn defer_failure(&mut self, job_seq: &mut JobSequence, id: &str, pending: PendingWork, error: &str) {
+        let operation_id = job_seq.alloc();
         self.pending.insert(operation_id, pending);
         self.completed.push_back(ProviderEvent {
             operation_id,
@@ -505,35 +515,33 @@ impl ProcessingHub {
 
     fn submit(
         &mut self,
+        job_seq: &mut JobSequence,
         replay_mode: bool,
-        id: &str,
-        config: ProviderConfig,
-        task: ProviderTask,
-        timeout: Duration,
-        pending: PendingWork,
+        spec: ProviderJobSpec<'_>,
     ) -> Result<(), String> {
         if replay_mode {
             return Ok(());
         }
-        let operation_id = self.alloc_job_id();
-        let lane = pending.lane();
+        let operation_id = job_seq.alloc();
+        let lane = spec.pending.lane();
         self.provider.submit(
             lane,
             ProviderRequest {
                 operation_id,
-                record_id: id.into(),
-                config,
-                task,
-                timeout,
+                record_id: spec.id.into(),
+                config: spec.config,
+                task: spec.task,
+                timeout: spec.timeout,
             },
         )?;
-        self.pending.insert(operation_id, pending);
+        self.pending.insert(operation_id, spec.pending);
         Ok(())
     }
 
     fn submit_cloud_transcription(
         &mut self,
         store: &mut ProductStore,
+        job_seq: &mut JobSequence,
         replay_mode: bool,
         id: &str,
         pcm16: Vec<u8>,
@@ -567,17 +575,20 @@ impl ProcessingHub {
         }
         let config = self.asr_config(store);
         let result = self.submit(
+            job_seq,
             replay_mode,
-            id,
-            config,
-            ProviderTask::TranscribePcm16 { pcm16 },
-            timeout,
-            PendingWork::Transcription(key.clone()),
+            ProviderJobSpec {
+                id,
+                config,
+                task: ProviderTask::TranscribePcm16 { pcm16 },
+                timeout,
+                pending: PendingWork::Transcription(key.clone()),
+            },
         );
         if let Err(error) = &result {
             self.dual_transcriptions
                 .remove(&(key.record_id.clone(), key.attempt));
-            self.defer_failure(id, PendingWork::Transcription(key), error);
+            self.defer_failure(job_seq, id, PendingWork::Transcription(key), error);
         } else {
             self.auto_transcribe.remove(id);
         }
@@ -587,6 +598,7 @@ impl ProcessingHub {
     fn start_summary_job(
         &mut self,
         store: &mut ProductStore,
+        job_seq: &mut JobSequence,
         replay_mode: bool,
         id: &str,
     ) -> Result<(), StartError> {
@@ -608,18 +620,21 @@ impl ProcessingHub {
         let key = store.transact(|w| w.begin_analysis(id, AnalysisStage::Summarizing))?;
         let config = self.chat_config(store);
         let result = self.submit(
+            job_seq,
             replay_mode,
-            id,
-            config,
-            ProviderTask::Chat {
-                system,
-                user: format!("带编号原话：\n{sources}"),
+            ProviderJobSpec {
+                id,
+                config,
+                task: ProviderTask::Chat {
+                    system,
+                    user: format!("带编号原话：\n{sources}"),
+                },
+                timeout: Duration::from_secs(180),
+                pending: PendingWork::Summary(key.clone()),
             },
-            Duration::from_secs(180),
-            PendingWork::Summary(key.clone()),
         );
         if let Err(error) = &result {
-            self.defer_failure(id, PendingWork::Summary(key), error);
+            self.defer_failure(job_seq, id, PendingWork::Summary(key), error);
         }
         result.map_err(StartError::Other)
     }
@@ -627,6 +642,7 @@ impl ProcessingHub {
     fn start_live_summary_job(
         &mut self,
         store: &mut ProductStore,
+        job_seq: &mut JobSequence,
         replay_mode: bool,
         id: &str,
         on_dispatched: impl FnOnce(&RequestKey),
@@ -652,18 +668,21 @@ impl ProcessingHub {
         let pending = PendingWork::LiveSummary { key, sources };
         let config = self.chat_config(store);
         let result = self.submit(
+            job_seq,
             replay_mode,
-            id,
-            config,
-            ProviderTask::Chat {
-                system,
-                user: format!("录音仍在继续。\n\n带编号原话：\n{source_text}"),
+            ProviderJobSpec {
+                id,
+                config,
+                task: ProviderTask::Chat {
+                    system,
+                    user: format!("录音仍在继续。\n\n带编号原话：\n{source_text}"),
+                },
+                timeout: Duration::from_secs(180),
+                pending: pending.clone(),
             },
-            Duration::from_secs(180),
-            pending.clone(),
         );
         if let Err(error) = &result {
-            self.defer_failure(id, pending, error);
+            self.defer_failure(job_seq, id, pending, error);
         }
         result.map_err(StartError::Other)
     }
@@ -671,6 +690,7 @@ impl ProcessingHub {
     fn start_ask_job(
         &mut self,
         store: &mut ProductStore,
+        job_seq: &mut JobSequence,
         replay_mode: bool,
         scope: SearchScope,
         question: &str,
@@ -693,18 +713,21 @@ impl ProcessingHub {
         };
         let config = self.chat_config(store);
         let result = self.submit(
+            job_seq,
             replay_mode,
-            "ask",
-            config,
-            ProviderTask::Chat {
-                system: request.system_prompt,
-                user: format!("{}\n\n{}", request.source_text, request.instruction),
+            ProviderJobSpec {
+                id: "ask",
+                config,
+                task: ProviderTask::Chat {
+                    system: request.system_prompt,
+                    user: format!("{}\n\n{}", request.source_text, request.instruction),
+                },
+                timeout: Duration::from_secs(180),
+                pending: PendingWork::Ask(request.operation),
             },
-            Duration::from_secs(180),
-            PendingWork::Ask(request.operation),
         );
         if let Err(error) = &result {
-            self.defer_failure("ask", PendingWork::Ask(request.operation), error);
+            self.defer_failure(job_seq, "ask", PendingWork::Ask(request.operation), error);
         }
         result
     }
@@ -912,12 +935,15 @@ impl ProcessingHub {
                         let config = self.asr_config(ctx.store);
                         self.dual_transcriptions.insert(dual_key.clone(), plan);
                         if let Err(error) = self.submit(
+                            ctx.job_seq,
                             ctx.replay_mode,
-                            id,
-                            config,
-                            ProviderTask::TranscribePcm16 { pcm16 },
-                            timeout,
-                            PendingWork::Transcription(key.clone()),
+                            ProviderJobSpec {
+                                id,
+                                config,
+                                task: ProviderTask::TranscribePcm16 { pcm16 },
+                                timeout,
+                                pending: PendingWork::Transcription(key.clone()),
+                            },
                         ) {
                             self.dual_transcriptions.remove(&dual_key);
                             return Err(CompletionError::Invalid(error));
@@ -1012,8 +1038,8 @@ impl ProcessingHub {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_queue_pending_ask(&mut self, operation: u64) -> u64 {
-        let job = self.alloc_job_id();
+    pub(crate) fn test_queue_pending_ask(&mut self, job_seq: &mut JobSequence, operation: u64) -> u64 {
+        let job = job_seq.alloc();
         self.pending.insert(job, PendingWork::Ask(operation));
         job
     }
@@ -1264,6 +1290,7 @@ impl KoeRuntime {
         };
         self.processing.submit_cloud_transcription(
             &mut self.store,
+            &mut self.job_seq,
             self.env.is_replay_mode(),
             id,
             pcm16,
@@ -1276,11 +1303,15 @@ impl KoeRuntime {
     }
 
     fn try_start_summary(&mut self, id: &str) -> Result<(), StartError> {
-        if self.capture.is_active_capture_session(id) {
+        if self.speech.record_status(id).is_active_capture {
             return self.try_start_live_summary_inner(id);
         }
-        self.processing
-            .start_summary_job(&mut self.store, self.env.is_replay_mode(), id)
+        self.processing.start_summary_job(
+            &mut self.store,
+            &mut self.job_seq,
+            self.env.is_replay_mode(),
+            id,
+        )
     }
 
     pub(crate) fn try_start_live_summary(&mut self, id: &str) -> Result<(), String> {
@@ -1289,11 +1320,13 @@ impl KoeRuntime {
 
     fn try_start_live_summary_inner(&mut self, id: &str) -> Result<(), StartError> {
         let capture = &mut self.capture;
+        let speech = &self.speech;
         self.processing.start_live_summary_job(
             &mut self.store,
+            &mut self.job_seq,
             self.env.is_replay_mode(),
             id,
-            |key| capture.record_live_summary_dispatched(id, key),
+            |key| capture.record_live_summary_dispatched(id, key, speech),
         )
     }
 
@@ -1305,6 +1338,7 @@ impl KoeRuntime {
     ) -> Result<(), String> {
         self.processing.start_ask_job(
             &mut self.store,
+            &mut self.job_seq,
             self.env.is_replay_mode(),
             scope,
             question,
@@ -1319,6 +1353,7 @@ impl KoeRuntime {
         self.processing.poll(PollContext {
             store: &mut self.store,
             device: &self.device,
+            job_seq: &mut self.job_seq,
             root: &self.root,
             quitting,
             eff_now,
@@ -1405,5 +1440,161 @@ impl KoeRuntime {
         if let Err(error) = result {
             self.set_error(error.message());
         }
+    }
+
+    pub(crate) fn drive_live_minutes(&mut self, elapsed_ms: u64) {
+        let processing = self.processing.view(&self.store);
+        let can_dispatch = !self.is_quitting()
+            && processing.text_provider_configured
+            && !processing.summary_busy;
+        let Some(id) = self
+            .capture
+            .advance_live_minutes(&self.store, &self.speech, elapsed_ms, can_dispatch)
+        else {
+            return;
+        };
+        if let Err(error) = self.try_start_live_summary(&id) {
+            self.set_error(error);
+        }
+    }
+
+    pub(crate) fn recover_local_captures(&mut self) -> Result<(), String> {
+        let ids: Vec<_> = self
+            .store
+            .query_records(RecordQuery::Live)
+            .into_iter()
+            .map(|r| {
+                (
+                    r.aggregate.recording_id.clone(),
+                    r.origin == RecordOrigin::Microphone,
+                    !r.capture_lanes.is_empty(),
+                )
+            })
+            .collect();
+        for (id, microphone, committed) in ids {
+            let system_id = format!("{id}-system");
+            let assets = [("microphone", &id), ("system", &system_id)]
+                .into_iter()
+                .take(if microphone { 2 } else { 1 });
+            let mut outcomes = Vec::new();
+            for (lane, asset_id) in assets.clone().filter(|_| !committed) {
+                let staging =
+                    recording_assets::audio_path(&self.root, asset_id)?.with_extension("capture");
+                if microphone && staging.metadata().is_ok_and(|m| m.len() == 0) {
+                    continue;
+                }
+                let Some(duration_ms) = CaptureAsset::recover(&self.root, asset_id)? else {
+                    continue;
+                };
+                // CaptureAsset writes a canonical PCM WAV header; no runtime clock survives.
+                let mut header = [0; 28];
+                std::fs::File::open(recording_assets::audio_path(&self.root, asset_id)?)
+                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+                    .map_err(|e| e.to_string())?;
+                outcomes.push(CaptureLaneRecord {
+                    lane: lane.into(),
+                    asset_id: Some(asset_id.clone()),
+                    sample_rate: Some(u32::from_le_bytes([
+                        header[24], header[25], header[26], header[27],
+                    ])),
+                    duration_ms,
+                    interruption: Some("录音意外中断，已恢复本机音频".into()),
+                    timeline: Vec::new(),
+                });
+            }
+            let duration = outcomes.iter().map(|l| l.duration_ms).max();
+            if let Some(duration) = duration {
+                self.commit(|w| {
+                    w.finish_capture(&id, duration, &[])?;
+                    if microphone {
+                        w.set_capture_lanes(&id, outcomes)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            if committed || duration.is_some() {
+                for (_, asset_id) in assets {
+                    CaptureAsset::release_recovered(&self.root, asset_id)?;
+                }
+            }
+        }
+        if !self.env.is_replay_mode() {
+            let configured_engine = self.store.state().provider.speech_engine.clone();
+            let recoverable: Vec<String> = self
+                .store
+                .query_records(RecordQuery::Live)
+                .into_iter()
+                .filter(|record| {
+                    let has_audio =
+                        recording_assets::audio_path(&self.root, &record.aggregate.recording_id)
+                            .is_ok_and(|path| path.is_file())
+                            || recording_assets::opus_path(
+                                &self.root,
+                                &record.aggregate.recording_id,
+                            )
+                            .is_ok_and(|path| path.is_file());
+                    should_recover_local_transcription(record, &configured_engine, has_audio)
+                        || (self
+                            .device
+                            .dji_recording_source(&record.aggregate.recording_id)
+                            == Some(DjiRecordingSource::LocalImport)
+                            && record.is_live()
+                            && has_audio
+                            && matches!(record.analysis, AnalysisState::Idle)
+                            && record.aggregate.spine.is_empty()
+                            && is_free_local_speech_engine(&configured_engine))
+                })
+                .map(|record| record.aggregate.recording_id.clone())
+                .collect();
+            self.processing.enqueue_auto_transcribe(recoverable);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn is_free_local_speech_engine(engine: &SpeechEngine) -> bool {
+    matches!(
+        engine,
+        SpeechEngine::AppleSpeech | SpeechEngine::Downloaded(_)
+    )
+}
+
+fn should_recover_local_transcription(
+    record: &ProductRecord,
+    configured_engine: &SpeechEngine,
+    has_wav_audio: bool,
+) -> bool {
+    if !record.is_live() || !has_wav_audio {
+        return false;
+    }
+    match &record.analysis {
+        AnalysisState::Interrupted { key, stage } => {
+            let is_transcription = match stage {
+                Some(AnalysisStage::Transcribing) => true,
+                Some(AnalysisStage::Summarizing) => false,
+                None => {
+                    record.aggregate.spine.is_empty()
+                        || (record.completed_request().is_none()
+                            && key.input_revision < record.content_revision)
+                }
+            };
+            is_transcription
+                && is_free_local_speech_engine(crate::speech::record_effective_speech_engine(
+                    record,
+                    configured_engine,
+                ))
+        }
+        AnalysisState::Idle => {
+            is_free_local_speech_engine(configured_engine)
+                && record.origin == RecordOrigin::Bean
+                && record.aggregate.spine.is_empty()
+                && record
+                    .speech_engine
+                    .as_ref()
+                    .is_none_or(is_free_local_speech_engine)
+        }
+        AnalysisState::Pending { .. }
+        | AnalysisState::Ready { .. }
+        | AnalysisState::Failed { .. } => false,
     }
 }

@@ -1,7 +1,2 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
-module-cycle koe_runtime::capture,koe_runtime::command,koe_runtime::device,koe_runtime::dispatch,koe_runtime::observability,koe_runtime::processing,koe_runtime::projection,koe_runtime::speech,koe_runtime::workspace
-shallow-module koe_runtime::capture
-shallow-module koe_runtime::processing
-wide-directory crates/koe-runtime/tests/
-long-file crates/koe-runtime/src/tests/mcp_device_tests.rs

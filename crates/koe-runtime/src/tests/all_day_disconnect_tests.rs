@@ -1,5 +1,5 @@
 use super::capture_tests::*;
-use crate::*;
+use koe_client_services::product_store::RecordQuery;
 use koe_engine::{
     ogg_opus::OggOpus,
     session::{FinalizedRecording, RecordingEntry},

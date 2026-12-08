@@ -1,34 +1,32 @@
 mod all_day;
-mod audio_policy;
 mod flow;
 mod live_minutes;
 mod microphone;
 mod playback;
 mod studio;
 
-pub(crate) use all_day::SEGMENT_MS as ALL_DAY_SEGMENT_MS;
 pub(crate) use flow::CaptureFlowDeps;
-pub(crate) use live_minutes::{SourceView, SummarySection, TranscriptLine};
-pub(crate) use microphone::MicrophoneStatus;
-pub(crate) use studio::{AudioInputDescriptor, CaptureSelection};
+pub(crate) use microphone::{
+    MicChunkStep, MicDelivery, MicSavePrep, MicrophoneStatus,
+};
+pub(crate) use studio::CaptureSelection;
 
 use self::microphone::MicrophoneSession;
-use crate::command::CaptureMode;
-use crate::device::{BeanCaptureStepInfo, DeviceHub, DjiRecordingSource};
+use crate::command::{CaptureMode, CaptureOrigin};
+use crate::device::{BeanCaptureStepInfo, DeviceHub};
+use crate::host::selection::WorkspaceSelection;
 use crate::observability::flight_recorder::FlightRecorder;
-use crate::processing::ProcessingHub;
-use crate::speech::{CaptureOrigin, SpeechSession};
-use crate::workspace::selection::WorkspaceSelection;
-use crate::*;
-use koe_client_services::capture_asset::CaptureAsset;
-use koe_client_services::product_store::ProductStore;
+use crate::speech::SpeechState;
+use koe_client_services::product_store::{ProductStore, StoreError};
+use koe_client_services::recording_assets;
 use koe_engine::frame::DecodedPacket;
-use koe_engine::product::{ProductError, ProductWorkspace};
+use koe_engine::product::{ProductError, ProductWorkspace, RecordMode, RecordOrigin};
 use koe_engine::session::CaptureEvent;
 use koe_engine::slice_marks::SliceMark;
 use koe_engine::wav::ASR_SAMPLE_RATE;
 use koe_engine::{AllDayVadSegmenter, SegmentDecision};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SingleShotMode {
@@ -304,9 +302,7 @@ impl ActiveCaptureSession {
 
 #[derive(Default)]
 struct Captures {
-    caption_revision: u64,
     active: BTreeMap<u32, String>,
-    sessions: BTreeMap<String, SpeechSession>,
     targets: VecDeque<(u32, String)>,
     // Unsaved Bean records whose speech or possible catalog recovery is still draining.
     unsaved_cleanup: BTreeMap<String, u32>,
@@ -318,7 +314,7 @@ struct Captures {
 }
 
 impl Captures {
-    fn clear_unsaved_bean_cleanup(&mut self, id: &str) {
+    pub(super) fn clear_unsaved_bean_cleanup(&mut self, id: &str) {
         self.unsaved_cleanup.remove(id);
     }
 }
@@ -342,17 +338,13 @@ pub(crate) struct CaptureView<'a> {
     pub mic_save_error: Option<&'a str>,
     pub mic_live_phase: Option<&'static str>,
     pub dji_audio_input_id: Option<&'a str>,
-    pub session_count: usize,
-    pub has_sessions: bool,
     pub active_captures_empty: bool,
-    pub caption_revision: u64,
     pub state_fingerprint: CaptureStateFingerprint,
     pub first_active_bean_record_id: Option<&'a str>,
 }
 
 pub(crate) struct ProjectionCaptureKey<'a> {
     pub active_mic: Option<(&'a str, bool, &'a str, u64, &'a str)>,
-    pub drafts: Vec<(&'a String, Option<u8>, bool, Vec<&'a str>)>,
     pub active_captures: Vec<(&'a u32, &'a String)>,
 }
 
@@ -366,22 +358,18 @@ pub(crate) struct CaptureHub {
 
 fn transact_capture_store<T>(
     store: &mut ProductStore,
-    processing: &mut ProcessingHub,
+    reopen_required: &mut bool,
     change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
 ) -> Result<T, String> {
     store.transact(change).map_err(|e| {
-        if matches!(
-            e,
-            koe_client_services::product_store::StoreError::CommitUncertain(_)
-                | koe_client_services::product_store::StoreError::Unavailable
-        ) {
-            processing.mark_reopen_required();
+        if matches!(e, StoreError::CommitUncertain(_) | StoreError::Unavailable) {
+            *reopen_required = true;
         }
         e.to_string()
     })
 }
 
-enum BeanCaptureAction {
+pub(crate) enum BeanCaptureAction {
     Done,
     Continue,
     Feed {
@@ -395,7 +383,7 @@ enum BeanCaptureAction {
     },
 }
 
-enum UnsavedBeanAction {
+pub(crate) enum UnsavedBeanAction {
     Done,
     PollSpeech,
     DetachedPurged(String),
@@ -440,10 +428,7 @@ impl CaptureHub {
             mic_save_error: mic.and_then(|m| m.save_error()),
             mic_live_phase: mic.map(|m| m.live_minutes_phase()),
             dji_audio_input_id: self.dji_audio_input().map(|i| i.id.as_str()),
-            session_count: self.captures.sessions.len(),
-            has_sessions: !self.captures.sessions.is_empty(),
             active_captures_empty: self.captures.active.is_empty(),
-            caption_revision: self.captures.caption_revision,
             state_fingerprint: self.active.state_fingerprint(),
             first_active_bean_record_id: self.captures.active.values().next().map(String::as_str),
         }
@@ -453,16 +438,19 @@ impl CaptureHub {
         self.active.microphone().is_some_and(|m| m.owns_id(id))
     }
 
-    pub(crate) fn active_audio_filenames(&self) -> BTreeSet<String> {
+    pub(crate) fn active_audio_filenames(&self, speech: &SpeechState) -> BTreeSet<String> {
         let mut files = BTreeSet::new();
         if let Some(m) = self.active.microphone() {
             files.extend(m.audio_filenames());
+        }
+        for s in speech.session_summaries() {
+            files.insert(format!("{}.wav", s.id));
+            files.insert(format!("{}.opus", s.id));
         }
         for id in self
             .captures
             .active
             .values()
-            .chain(self.captures.sessions.keys())
             .chain(self.captures.targets.iter().map(|(_, rid)| rid))
         {
             files.insert(format!("{id}.wav"));
@@ -475,12 +463,13 @@ impl CaptureHub {
         &self,
         id: &str,
         bean_file_id: Option<u32>,
+        speech: &SpeechState,
     ) -> Option<&'static str> {
         if self.active.microphone().is_some_and(|m| m.owns_id(id)) {
             return Some("录音仍在进行或等待保存，完成后才能");
         }
         let in_captures = self.captures.active.values().any(|rid| rid == id)
-            || self.captures.sessions.contains_key(id)
+            || speech.record_status(id).has_session
             || self.captures.targets.iter().any(|(_, rid)| rid == id);
         if in_captures {
             return Some("这条录音正在同步或保存中，请等待完成后再");
@@ -490,42 +479,6 @@ impl CaptureHub {
                 || self.captures.targets.iter().any(|(f, _)| *f == fid)
         });
         capture_busy.then_some("这条录音正在同步或保存中，请等待完成后再")
-    }
-
-    pub(crate) fn session_draft(&self, id: &str) -> Option<&str> {
-        self.captures
-            .sessions
-            .get(id)
-            .and_then(|s| s.drafts().next())
-    }
-
-    pub(crate) fn is_session_active(&self, id: &str) -> bool {
-        self.captures
-            .sessions
-            .get(id)
-            .is_some_and(|s| !s.is_terminal())
-    }
-
-    pub(crate) fn is_active_capture_session(&self, id: &str) -> bool {
-        self.captures
-            .sessions
-            .get(id)
-            .is_some_and(|s| !s.is_terminal() && s.capture_source().is_some())
-    }
-
-    pub(crate) fn speech_projection_fingerprint(&self) -> Vec<crate::SpeechSessionFingerprint> {
-        self.captures
-            .sessions
-            .iter()
-            .map(|(id, s)| crate::SpeechSessionFingerprint {
-                id: id.clone(),
-                source: s.capture_source().map(|source| source as u8),
-                terminal: s.is_terminal(),
-                deferred_batch: s.is_deferred_batch(),
-                draining: s.is_draining(),
-                drafts: s.drafts().map(str::to_owned).collect(),
-            })
-            .collect()
     }
 
     pub(crate) fn projection_key_fragments<'a>(
@@ -541,77 +494,25 @@ impl CaptureHub {
                 status.input_label.as_str(),
             )
         });
-        let drafts = self
-            .captures
-            .sessions
-            .iter()
-            .map(|(id, s)| {
-                (
-                    id,
-                    s.capture_source().map(|source| source as u8),
-                    s.is_terminal(),
-                    s.drafts().collect(),
-                )
-            })
-            .collect();
         let active_captures = self.captures.active.iter().collect();
         ProjectionCaptureKey {
             active_mic,
-            drafts,
             active_captures,
         }
     }
 
-    pub(crate) fn live_bean_progress<'a>(&'a self, device: &DeviceHub) -> (Option<&'a str>, u64) {
+    pub(crate) fn live_bean_progress<'a>(
+        &'a self,
+        device: &DeviceHub,
+        speech: &SpeechState,
+    ) -> (Option<&'a str>, u64) {
         let live_record_id = device.live_bean_record_id(&self.captures.active);
-        let pcm_ms = live_record_id
-            .and_then(|id| self.captures.sessions.get(id))
-            .map_or(0, |c| c.captured_pcm_bytes / 32);
+        let pcm_ms = live_record_id.map_or(0, |id| speech.record_status(id).captured_pcm_ms);
         (live_record_id, pcm_ms)
     }
 
-    pub(crate) fn with_speech_sessions<R>(
-        &self,
-        f: impl FnOnce(&BTreeMap<String, SpeechSession>) -> R,
-    ) -> R {
-        f(&self.captures.sessions)
-    }
-
-    pub(crate) fn with_speech_sessions_mut<R>(
-        &mut self,
-        f: impl FnOnce(&mut BTreeMap<String, SpeechSession>) -> R,
-    ) -> R {
-        let res = f(&mut self.captures.sessions);
-        self.minutes_schedules
-            .retain(|id, _| self.captures.sessions.contains_key(id));
-        res
-    }
-
-    pub(crate) fn take_speech_sessions(&mut self) -> BTreeMap<String, SpeechSession> {
-        std::mem::take(&mut self.captures.sessions)
-    }
-
-    pub(crate) fn restore_speech_sessions(
-        &mut self,
-        sessions: BTreeMap<String, SpeechSession>,
-        changed: bool,
-    ) {
-        self.captures.sessions = sessions;
-        self.minutes_schedules
-            .retain(|id, _| self.captures.sessions.contains_key(id));
-        if changed {
-            self.captures.caption_revision = self.captures.caption_revision.wrapping_add(1);
-        }
-    }
-
-    pub(crate) fn capture_saved(&mut self, id: &str) -> bool {
+    pub(crate) fn clear_unsaved_bean_cleanup(&mut self, id: &str) {
         self.captures.clear_unsaved_bean_cleanup(id);
-        if let Some(s) = self.captures.sessions.get_mut(id) {
-            s.saved = true;
-            true
-        } else {
-            false
-        }
     }
 
     pub(crate) fn with_bean_queues_mut<R>(
@@ -721,7 +622,7 @@ impl CaptureHub {
         file_id: u32,
         now: u64,
         store: &mut ProductStore,
-        processing: &mut ProcessingHub,
+        reopen_required: &mut bool,
         selection: &mut WorkspaceSelection,
     ) -> Result<String, String> {
         if let Some(id) = self.captures.active.get(&file_id) {
@@ -730,7 +631,7 @@ impl CaptureHub {
         let id = format!("live-{file_id}-{now}-{}", store.state().revision + 1);
         let group = self.all_day_group(store, CaptureOrigin::Bean);
         let bean_mode = self.active.bean_single_shot_mode();
-        transact_capture_store(store, processing, |w| {
+        transact_capture_store(store, reopen_required, |w| {
             w.insert_record(
                 id.clone(),
                 format!("录音 {file_id}"),
@@ -755,11 +656,11 @@ impl CaptureHub {
         Ok(id)
     }
 
-    fn step_bean_capture_event(
+    pub(crate) fn step_bean_capture_event(
         &mut self,
         device: &mut DeviceHub,
         store: &mut ProductStore,
-        processing: &mut ProcessingHub,
+        reopen_required: &mut bool,
         selection: &mut WorkspaceSelection,
         flight_recorder: &mut FlightRecorder,
         now: u64,
@@ -767,14 +668,14 @@ impl CaptureHub {
         if let Some((event, info)) = device.peek_bean_capture() {
             match event {
                 CaptureEvent::Started { file_id } => {
-                    self.ensure_capture(file_id, now, store, processing, selection)?;
+                    self.ensure_capture(file_id, now, store, reopen_required, selection)?;
                     device.pop_bean_capture();
                     self.captures.bean_sealed_events =
                         self.captures.bean_sealed_events.saturating_sub(1);
                     return Ok(BeanCaptureAction::Continue);
                 }
                 CaptureEvent::Audio { file_id, mut pcm16 } => {
-                    let id = self.ensure_capture(file_id, now, store, processing, selection)?;
+                    let id = self.ensure_capture(file_id, now, store, reopen_required, selection)?;
                     let rollover = if self.captures.bean_sealed_events == 0 {
                         self.bean_rollover(file_id, &pcm16, &info, device, flight_recorder)?
                     } else {
@@ -816,7 +717,7 @@ impl CaptureHub {
                         && info.has_realtime_finalized_for_file
                     {
                         // Zero-only segments may have neither a Started nor an Audio event.
-                        self.ensure_capture(file_id, now, store, processing, selection)?;
+                        self.ensure_capture(file_id, now, store, reopen_required, selection)?;
                     }
                     let id = self.captures.active.remove(&file_id);
                     if id.is_some() && self.active.all_day_is_bean() {
@@ -852,7 +753,7 @@ impl CaptureHub {
             let dev = device.view();
             if dev.ble_received_slices >= BEAN_HARD_CAP_SLICES {
                 if let Some(file_id) = dev.ble_realtime_file_id {
-                    let id = self.ensure_capture(file_id, now, store, processing, selection)?;
+                    let id = self.ensure_capture(file_id, now, store, reopen_required, selection)?;
                     device.checkpoint_hard_cap_bean(BEAN_HARD_CAP_SLICES, now)?;
                     self.stage_bean_checkpoint_state(file_id, id.clone());
                     return Ok(BeanCaptureAction::Finish { id });
@@ -862,7 +763,7 @@ impl CaptureHub {
         Ok(BeanCaptureAction::Done)
     }
 
-    fn unsaved_cleanup_candidates(&self) -> Vec<(String, u32)> {
+    pub(crate) fn unsaved_cleanup_candidates(&self) -> Vec<(String, u32)> {
         self.captures
             .unsaved_cleanup
             .iter()
@@ -870,12 +771,13 @@ impl CaptureHub {
             .collect()
     }
 
-    fn step_unsaved_bean_cleanup(
+    pub(crate) fn step_unsaved_bean_cleanup(
         &mut self,
         root: &Path,
         store: &mut ProductStore,
-        processing: &mut ProcessingHub,
+        reopen_required: &mut bool,
         device: &DeviceHub,
+        speech: &mut SpeechState,
         cursor: (&[(String, u32)], &mut usize, u64),
     ) -> Result<UnsavedBeanAction, String> {
         let (candidates, cursor, now) = cursor;
@@ -887,14 +789,11 @@ impl CaptureHub {
                 *cursor += 1;
                 continue;
             }
-            if let Some(session) = self.captures.sessions.get_mut(id) {
-                if !session.saved {
-                    session.saved = true;
-                    return Ok(UnsavedBeanAction::PollSpeech);
-                }
+            if speech.mark_saved(id, true) {
+                return Ok(UnsavedBeanAction::PollSpeech);
             }
             *cursor += 1;
-            if self.captures.sessions.contains_key(id) {
+            if speech.record_status(id).has_session {
                 continue;
             }
             let mut purged = false;
@@ -905,7 +804,7 @@ impl CaptureHub {
             {
                 let now_ms = now.max(1).saturating_mul(1000);
                 let fid = *file_id;
-                transact_capture_store(store, processing, |w| {
+                transact_capture_store(store, reopen_required, |w| {
                     let was_purged = w.is_bean_file_purged(fid);
                     w.trash_record(id, now_ms)?;
                     let _ = w.purge_record(id)?;
@@ -925,221 +824,15 @@ impl CaptureHub {
     }
 }
 
-const BEAN_HARD_CAP_SLICES: u32 = (all_day::SEGMENT_MS / SliceMark::SLICE_DURATION_MS) as u32;
+const BEAN_HARD_CAP_SLICES: u32 = (crate::command::ALL_DAY_SEGMENT_MS / SliceMark::SLICE_DURATION_MS) as u32;
 
 fn has_recording_asset(root: &Path, id: &str) -> Result<bool, String> {
     Ok(recording_assets::audio_path(root, id)?.exists()
         || recording_assets::opus_path(root, id)?.exists())
 }
 
-fn is_free_local_speech_engine(engine: &SpeechEngine) -> bool {
-    matches!(
-        engine,
-        SpeechEngine::AppleSpeech | SpeechEngine::Downloaded(_)
-    )
-}
-
-fn should_recover_local_transcription(
-    record: &ProductRecord,
-    configured_engine: &SpeechEngine,
-    has_wav_audio: bool,
-) -> bool {
-    if !record.is_live() || !has_wav_audio {
-        return false;
-    }
-    match &record.analysis {
-        AnalysisState::Interrupted { key, stage } => {
-            let is_transcription = match stage {
-                Some(AnalysisStage::Transcribing) => true,
-                Some(AnalysisStage::Summarizing) => false,
-                None => {
-                    record.aggregate.spine.is_empty()
-                        || (record.completed_request().is_none()
-                            && key.input_revision < record.content_revision)
-                }
-            };
-            is_transcription
-                && is_free_local_speech_engine(crate::speech::record_effective_speech_engine(
-                    record,
-                    configured_engine,
-                ))
-        }
-        AnalysisState::Idle => {
-            is_free_local_speech_engine(configured_engine)
-                && record.origin == RecordOrigin::Bean
-                && record.aggregate.spine.is_empty()
-                && record
-                    .speech_engine
-                    .as_ref()
-                    .is_none_or(is_free_local_speech_engine)
-        }
-        AnalysisState::Pending { .. }
-        | AnalysisState::Ready { .. }
-        | AnalysisState::Failed { .. } => false,
-    }
-}
-
-impl KoeRuntime {
-    pub(crate) fn recover_local_captures(&mut self) -> Result<(), String> {
-        let ids: Vec<_> = self
-            .store
-            .query_records(RecordQuery::Live)
-            .into_iter()
-            .map(|r| {
-                (
-                    r.aggregate.recording_id.clone(),
-                    r.origin == RecordOrigin::Microphone,
-                    !r.capture_lanes.is_empty(),
-                )
-            })
-            .collect();
-        for (id, microphone, committed) in ids {
-            let system_id = format!("{id}-system");
-            let assets = [("microphone", &id), ("system", &system_id)]
-                .into_iter()
-                .take(if microphone { 2 } else { 1 });
-            let mut outcomes = Vec::new();
-            for (lane, asset_id) in assets.clone().filter(|_| !committed) {
-                let staging =
-                    recording_assets::audio_path(&self.root, asset_id)?.with_extension("capture");
-                if microphone && staging.metadata().is_ok_and(|m| m.len() == 0) {
-                    continue;
-                }
-                let Some(duration_ms) = CaptureAsset::recover(&self.root, asset_id)? else {
-                    continue;
-                };
-                // CaptureAsset writes a canonical PCM WAV header; no runtime clock survives.
-                let mut header = [0; 28];
-                std::fs::File::open(recording_assets::audio_path(&self.root, asset_id)?)
-                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
-                    .map_err(|e| e.to_string())?;
-                outcomes.push(CaptureLaneRecord {
-                    lane: lane.into(),
-                    asset_id: Some(asset_id.clone()),
-                    sample_rate: Some(u32::from_le_bytes([
-                        header[24], header[25], header[26], header[27],
-                    ])),
-                    duration_ms,
-                    interruption: Some("录音意外中断，已恢复本机音频".into()),
-                    timeline: Vec::new(),
-                });
-            }
-            let duration = outcomes.iter().map(|l| l.duration_ms).max();
-            if let Some(duration) = duration {
-                self.commit(|w| {
-                    w.finish_capture(&id, duration, &[])?;
-                    if microphone {
-                        w.set_capture_lanes(&id, outcomes)?;
-                    }
-                    Ok(())
-                })?;
-            }
-            if committed || duration.is_some() {
-                for (_, asset_id) in assets {
-                    CaptureAsset::release_recovered(&self.root, asset_id)?;
-                }
-            }
-        }
-        if !self.env.is_replay_mode() {
-            let configured_engine = self.store.state().provider.speech_engine.clone();
-            let recoverable: Vec<String> = self
-                .store
-                .query_records(RecordQuery::Live)
-                .into_iter()
-                .filter(|record| {
-                    let has_audio =
-                        recording_assets::audio_path(&self.root, &record.aggregate.recording_id)
-                            .is_ok_and(|path| path.is_file())
-                            || recording_assets::opus_path(
-                                &self.root,
-                                &record.aggregate.recording_id,
-                            )
-                            .is_ok_and(|path| path.is_file());
-                    should_recover_local_transcription(record, &configured_engine, has_audio)
-                        || (self
-                            .device
-                            .dji_recording_source(&record.aggregate.recording_id)
-                            == Some(DjiRecordingSource::LocalImport)
-                            && record.is_live()
-                            && has_audio
-                            && matches!(record.analysis, AnalysisState::Idle)
-                            && record.aggregate.spine.is_empty()
-                            && is_free_local_speech_engine(&configured_engine))
-                })
-                .map(|record| record.aggregate.recording_id.clone())
-                .collect();
-            self.processing.enqueue_auto_transcribe(recoverable);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn process_capture_events(&mut self, now: u64) -> Result<(), String> {
-        loop {
-            match self.capture.step_bean_capture_event(
-                &mut self.device,
-                &mut self.store,
-                &mut self.processing,
-                &mut self.selection,
-                &mut self.flight_recorder,
-                now,
-            )? {
-                BeanCaptureAction::Done => break,
-                BeanCaptureAction::Continue => {}
-                BeanCaptureAction::Feed {
-                    id,
-                    prefix,
-                    tail,
-                    checkpoint_finish,
-                } => {
-                    self.feed_speech(&id, &prefix, Some(CaptureOrigin::Bean))?;
-                    if checkpoint_finish {
-                        self.finish_speech(&id);
-                        self.save_device_recordings(now)?;
-                    } else if !tail.is_empty() {
-                        self.feed_speech(&id, &tail, Some(CaptureOrigin::Bean))?;
-                    }
-                }
-                BeanCaptureAction::Finish { id } => {
-                    self.finish_speech(&id);
-                }
-            }
-        }
-        self.clean_unsaved_bean_records(now)
-    }
-
-    fn clean_unsaved_bean_records(&mut self, now: u64) -> Result<(), String> {
-        let candidates = self.capture.unsaved_cleanup_candidates();
-        let mut cursor = 0;
-        loop {
-            match self.capture.step_unsaved_bean_cleanup(
-                &self.root,
-                &mut self.store,
-                &mut self.processing,
-                &self.device,
-                (&candidates, &mut cursor, now),
-            )? {
-                UnsavedBeanAction::Done => return Ok(()),
-                UnsavedBeanAction::PollSpeech => {
-                    self.poll_captures();
-                }
-                UnsavedBeanAction::DetachedPurged(id) => {
-                    self.detach_records_from_session(&BTreeSet::from([id]));
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 impl CaptureHub {
-    pub(crate) fn test_sessions(&self) -> &BTreeMap<String, SpeechSession> {
-        &self.captures.sessions
-    }
-
-    pub(crate) fn test_sessions_mut(&mut self) -> &mut BTreeMap<String, SpeechSession> {
-        &mut self.captures.sessions
-    }
-
     pub(crate) fn test_active_captures(&self) -> &BTreeMap<u32, String> {
         &self.captures.active
     }
@@ -1166,6 +859,7 @@ impl CaptureHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::KoeRuntime;
 
     #[test]
     fn active_capture_session_enforces_single_source_exclusivity_and_slot_roundtrip() {

@@ -1,11 +1,59 @@
 use crate::{
-    capture::TranscriptLine,
     command::CaptureMode,
     projection::{MinutesSections, Shared, WorkspaceItemDto, WorkspaceProjection},
-    *,
+    KoeRuntime,
 };
-
+use koe_engine::domain::{SegmentId, UtteranceSegment};
+use koe_engine::product::{
+    compute_meeting_coverage, AnalysisState, ConsolidationStage, ProductRecord, RecordMode,
+    RecordOrigin, SourceRef,
+};
 use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TranscriptLine<'a> {
+    id: String,
+    text: &'a str,
+    original_text: Option<&'a str>,
+    is_edited: bool,
+    start_ms: u64,
+    end_ms: u64,
+    timed: bool,
+    speaker: Option<&'a str>,
+}
+
+impl<'a> From<&'a UtteranceSegment> for TranscriptLine<'a> {
+    fn from(line: &'a UtteranceSegment) -> Self {
+        Self {
+            id: line.id.to_string(),
+            text: &line.text,
+            original_text: line.original_text.as_deref(),
+            is_edited: line.is_edited(),
+            start_ms: line.start_ms,
+            end_ms: line.end_ms,
+            timed: line.end_ms > line.start_ms,
+            speaker: line.speaker.as_deref(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SourceView<'a> {
+    record_id: &'a str,
+    segment_id: String,
+    title: String,
+    quote: String,
+    start_ms: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SummarySection<'a> {
+    pub title: &'a str,
+    pub text: &'a str,
+    pub sources: Vec<SourceView<'a>>,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -143,8 +191,18 @@ impl KoeRuntime {
             .and_then(|id| self.store.record(id))
             .filter(|r| r.is_live() && r.mode == RecordMode::Meeting);
 
-        let (speech_active, speech_drafts) = selected_record
-            .map_or((false, Vec::new()), |r| self.capture.capture_speech_state(r));
+        let (speech_active, speech_drafts) = selected_record.map_or((false, Vec::new()), |r| {
+            let source = match r.origin {
+                RecordOrigin::Microphone => crate::command::CaptureOrigin::Microphone,
+                RecordOrigin::Bean => crate::command::CaptureOrigin::Bean,
+                _ => return (false, Vec::new()),
+            };
+            self.speech
+                .session_summaries()
+                .into_iter()
+                .find(|s| s.id == &r.aggregate.recording_id && s.source == Some(source))
+                .map_or((false, Vec::new()), |s| (!s.is_terminal, s.drafts))
+        });
 
         let phase = if meeting_mic_id.is_some() {
             cap.mic_live_phase.unwrap_or("idle")
@@ -268,5 +326,59 @@ impl KoeRuntime {
             action_items,
             past_meetings,
         }
+    }
+}
+
+impl KoeRuntime {
+    pub(crate) fn source_view<'a>(
+        &self,
+        record_id: &'a str,
+        segment_id: SegmentId,
+    ) -> Option<SourceView<'a>> {
+        let evidence = self
+            .store
+            .resolve_live_source(&SourceRef {
+                record_id: record_id.into(),
+                segment_id,
+            })
+            .ok()?;
+        Some(SourceView {
+            record_id,
+            segment_id: segment_id.to_string(),
+            title: evidence.title,
+            quote: evidence.quote,
+            start_ms: evidence.start_ms,
+        })
+    }
+
+    pub(crate) fn minutes_sections<'a>(&self, record: &'a ProductRecord) -> Vec<SummarySection<'a>> {
+        let aggregate = &record.aggregate;
+        let Some(minutes) = &aggregate.minutes else {
+            return Vec::new();
+        };
+        let sources = |ids: &[SegmentId]| {
+            ids.iter()
+                .filter_map(|id| self.source_view(&aggregate.recording_id, *id))
+                .collect()
+        };
+        let mut sections = Vec::new();
+        if !minutes.overview.is_empty() {
+            sections.push(SummarySection {
+                title: "摘要",
+                text: &minutes.overview,
+                sources: vec![],
+            });
+        }
+        sections.extend(minutes.topics.iter().map(|topic| SummarySection {
+            title: &topic.title,
+            text: &topic.summary,
+            sources: sources(&topic.citations),
+        }));
+        sections.extend(minutes.decisions.iter().map(|decision| SummarySection {
+            title: "决定",
+            text: &decision.claim,
+            sources: sources(&decision.citations),
+        }));
+        sections
     }
 }

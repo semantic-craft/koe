@@ -1,90 +1,66 @@
-use super::*;
+use super::dji_bleed::merge_segments;
+use super::{SpeechBackend, SpeechPhase, SpeechState};
 use koe_client_providers::{LiveEvent, TranscriptSegment};
-use koe_client_services::product_store::StoreError;
-use serde_json::json;
-use std::collections::BTreeSet;
+use koe_client_services::{
+    product_store::{ProductStore, StoreError},
+    recording_assets,
+};
+use koe_engine::domain::SegmentId;
+use koe_engine::product::{ProductError, RequestKey, TranscriptFinal};
+use serde_json::{json, Value};
+use std::path::Path;
 
 const MAX_PENDING_CLOUD_RESULTS: usize = 64;
 
-impl KoeRuntime {
-    pub(crate) fn live_caption_json(&self) -> Value {
-        let store = &self.store;
-        self.capture.with_speech_sessions(|sessions| {
-            let Some((id, s)) = sessions.iter().find(|(_, s)| !s.is_terminal()) else {
-                return Value::Null;
-            };
-            let text = s
-                .drafts()
-                .next()
-                .or_else(|| {
-                    store
-                        .record(id)?
-                        .aggregate
-                        .spine
-                        .last()
-                        .map(|s| s.text.as_str())
-                })
-                .unwrap_or("");
-            let status = if s.is_deferred_batch() {
-                "录音结束后自动转写（非实时模型）"
-            } else if s.phase == SpeechPhase::Draining {
-                "正在保存最后的字幕"
-            } else {
-                "正在转写"
-            };
-            json!({"recordId":id,"text":text.chars().rev().take(120).collect::<Vec<_>>().into_iter().rev().collect::<String>(),"status":status})
-        })
-    }
-    pub(crate) fn capture_saved(&mut self, id: &str) -> bool {
-        self.capture.capture_saved(id)
-    }
-    pub(crate) fn local_capture_record_ids(&self) -> BTreeSet<String> {
-        self.capture.with_speech_sessions(|sessions| {
-            sessions
-                .iter()
-                .filter(|(_, s)| !s.is_cloud())
-                .map(|(id, _)| id.clone())
-                .collect()
-        })
-    }
-    pub(crate) fn cancel_cloud_captures(&mut self) {
-        self.capture.with_speech_sessions_mut(|sessions| {
-            for session in sessions.values_mut().filter(|s| s.is_cloud()) {
-                session.drop_cloud_stream();
-                session.clear_live_draft();
-                session.results.clear();
-                session.phase = SpeechPhase::Cancelled;
-            }
-        });
-    }
-    pub(crate) fn accept_speech_final(
+pub(crate) struct SpeechPollOutcome {
+    pub changed: bool,
+    pub final_record_ids: Vec<String>,
+    pub deferred_ready_ids: Vec<String>,
+    pub completed_ids: Vec<String>,
+    pub drain_error: Option<String>,
+    pub error_action: Option<Option<String>>,
+}
+
+fn accept_speech_final(
+    store: &mut ProductStore,
+    key: &RequestKey,
+    delivery: &str,
+    segment: &TranscriptSegment,
+    provider: &str,
+) -> Result<SegmentId, StoreError> {
+    store.transact(|w| {
+        w.accept_transcript_with_speaker(
+            key,
+            TranscriptFinal {
+                final_id: delivery,
+                text: &segment.text,
+                start_ms: segment.start_ms,
+                end_ms: segment.end_ms,
+                provider,
+                speaker: segment.speaker.as_deref(),
+            },
+        )
+    })
+}
+
+impl SpeechState {
+    pub(crate) fn poll_sessions(
         &mut self,
-        key: &RequestKey,
-        delivery: &str,
-        segment: &TranscriptSegment,
-        provider: &str,
-    ) -> Result<SegmentId, StoreError> {
-        self.store.transact(|w| {
-            w.accept_transcript_with_speaker(
-                key,
-                TranscriptFinal {
-                    final_id: delivery,
-                    text: &segment.text,
-                    start_ms: segment.start_ms,
-                    end_ms: segment.end_ms,
-                    provider,
-                    speaker: segment.speaker.as_deref(),
-                },
-            )
-        })
-    }
-    pub(crate) fn poll_captures(&mut self) -> bool {
-        let mut sessions = self.capture.take_speech_sessions();
+        store: &mut ProductStore,
+        root: &Path,
+    ) -> SpeechPollOutcome {
+        let mut sessions = std::mem::take(&mut self.sessions);
         let active_downloaded_sessions = sessions
             .values()
             .filter(|s| !s.is_terminal() && s.is_downloaded())
             .count();
         let mut changed = false;
+        let mut final_record_ids = Vec::new();
+        let mut deferred_ready_ids = Vec::new();
+        let mut completed_ids = Vec::new();
+        let mut drain_error = None;
+        let mut error_action = None;
+
         for (id, s) in &mut sessions {
             if let SpeechBackend::CloudLive {
                 stream: Some(stream),
@@ -117,7 +93,8 @@ impl KoeRuntime {
                             s.collected_finals.push(segment.clone());
                             Ok(())
                         } else {
-                            self.accept_speech_final(
+                            accept_speech_final(
+                                store,
                                 &s.key,
                                 &sequence.to_string(),
                                 segment,
@@ -129,11 +106,12 @@ impl KoeRuntime {
                     LiveEvent::Finished => {
                         if !s.track_energy.is_empty() && !s.collected_finals.is_empty() {
                             let mut ordered = std::mem::take(&mut s.collected_finals);
-                            crate::processing::merge_segments(&s.track_energy, &mut ordered);
+                            merge_segments(&s.track_energy, &mut ordered);
                             let provider = s.provider_label();
                             let mut commit_res = Ok(());
                             for (index, segment) in ordered.iter().enumerate() {
-                                if let Err(err) = self.accept_speech_final(
+                                if let Err(err) = accept_speech_final(
+                                    store,
                                     &s.key,
                                     &index.to_string(),
                                     segment,
@@ -144,8 +122,7 @@ impl KoeRuntime {
                                 }
                             }
                             match commit_res {
-                                Ok(()) => self
-                                    .store
+                                Ok(()) => store
                                     .transact(|w| {
                                         if w.record(id)
                                             .is_some_and(|r| !r.aggregate.spine.is_empty())
@@ -162,7 +139,7 @@ impl KoeRuntime {
                                 }
                             }
                         } else {
-                            self.store
+                            store
                                 .transact(|w| {
                                     if w.record(id).is_some_and(|r| !r.aggregate.spine.is_empty()) {
                                         w.finish_transcription(&s.key)
@@ -173,39 +150,34 @@ impl KoeRuntime {
                                 .map(|_| ())
                         }
                     }
-                    LiveEvent::Failed(error) => self
-                        .store
+                    LiveEvent::Failed(error) => store
                         .transact(|w| w.fail_analysis(&s.key, error))
                         .map(|_| ()),
                 };
                 match result {
                     Ok(()) => {
                         changed = true;
-                        self.clear_error();
+                        error_action = Some(None);
                         match event {
                             LiveEvent::Interim { .. } => {}
                             LiveEvent::Final { .. } => {
-                                s.clear_live_draft();
-                                self.capture.observe_live_minutes_final(id);
+                                s.reset_live_buffers(false, false);
+                                final_record_ids.push(id.clone());
                             }
                             LiveEvent::Finished => {
-                                s.clear_live_draft();
-                                let succeeded = self
-                                    .store
+                                s.reset_live_buffers(true, false);
+                                let succeeded = store
                                     .record(id)
                                     .is_some_and(|r| !r.aggregate.spine.is_empty());
                                 s.phase = SpeechPhase::Completed { succeeded };
-                                s.drop_cloud_stream();
                             }
                             LiveEvent::Failed(error) => {
-                                self.set_error(error.clone());
-                                s.clear_live_draft();
+                                error_action = Some(Some(error.clone()));
                                 s.phase = SpeechPhase::Completed { succeeded: false };
-                                s.drop_cloud_stream();
-                                let cancel_worker = self.speech.preparation.is_none()
+                                let cancel_worker = self.preparation.is_none()
                                     && active_downloaded_sessions == 1;
-                                self.cancel_speech_operations(s, cancel_worker);
-                                s.clear_local_pcm();
+                                self.cancel_session_operations(s, cancel_worker);
+                                s.reset_live_buffers(true, true);
                             }
                         }
                         s.results.pop_front();
@@ -216,37 +188,82 @@ impl KoeRuntime {
                         | ProductError::RecordTrashed,
                     )) => {
                         changed = true;
-                        s.clear_live_draft();
                         s.phase = SpeechPhase::Cancelled;
-                        s.drop_cloud_stream();
+                        s.reset_live_buffers(true, false);
                         s.results.clear();
-                        let cancel_worker = self.speech.preparation.is_none()
-                            && active_downloaded_sessions == 1;
-                        self.cancel_speech_operations(s, cancel_worker);
+                        let cancel_worker =
+                            self.preparation.is_none() && active_downloaded_sessions == 1;
+                        self.cancel_session_operations(s, cancel_worker);
                         break;
                     }
                     Err(error) => {
                         let message = format!("实时文字等待保存：{error}");
-                        self.drain_error = Some(message.clone());
-                        self.set_error(message);
+                        drain_error = Some(message.clone());
+                        error_action = Some(Some(message));
                         break;
                     }
                 }
             }
             if s.saved && s.phase == SpeechPhase::DeferredReady {
-                if (recording_assets::audio_path(&self.root, id).is_ok_and(|p| p.exists())
-                    || recording_assets::opus_path(&self.root, id).is_ok_and(|p| p.is_file()))
-                    && !self.processing.is_auto_transcribe_queued(id)
+                if recording_assets::audio_path(root, id).is_ok_and(|p| p.exists())
+                    || recording_assets::opus_path(root, id).is_ok_and(|p| p.is_file())
                 {
-                    self.processing.enqueue_auto_transcribe([id.clone()]);
-                    changed = true;
+                    deferred_ready_ids.push(id.clone());
                 }
             } else if s.saved && s.phase == (SpeechPhase::Completed { succeeded: true }) {
-                self.processing.queue_auto_summarize(id.clone());
+                completed_ids.push(id.clone());
             }
         }
         sessions.retain(|_, s| !(s.saved && s.phase.is_terminal() && s.results.is_empty()));
-        self.capture.restore_speech_sessions(sessions, changed);
-        changed
+        self.sessions = sessions;
+        if changed {
+            self.caption_revision = self.caption_revision.wrapping_add(1);
+        }
+        SpeechPollOutcome {
+            changed,
+            final_record_ids,
+            deferred_ready_ids,
+            completed_ids,
+            drain_error,
+            error_action,
+        }
+    }
+
+    pub(crate) fn bump_caption_revision(&mut self) {
+        self.caption_revision = self.caption_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn live_caption_json(&self, store: &ProductStore) -> Value {
+        let Some((id, s)) = self.sessions.iter().find(|(_, s)| !s.is_terminal()) else {
+            return Value::Null;
+        };
+        let text = s
+            .drafts()
+            .next()
+            .or_else(|| {
+                store
+                    .record(id)?
+                    .aggregate
+                    .spine
+                    .last()
+                    .map(|s| s.text.as_str())
+            })
+            .unwrap_or("");
+        let status = if s.is_deferred_batch() {
+            "录音结束后自动转写（非实时模型）"
+        } else if s.phase == SpeechPhase::Draining {
+            "正在保存最后的字幕"
+        } else {
+            "正在转写"
+        };
+        json!({"recordId":id,"text":text.chars().rev().take(120).collect::<Vec<_>>().into_iter().rev().collect::<String>(),"status":status})
+    }
+
+    pub(crate) fn cancel_cloud_captures(&mut self) {
+        for session in self.sessions.values_mut().filter(|s| s.is_cloud()) {
+            session.reset_live_buffers(true, false);
+            session.results.clear();
+            session.phase = SpeechPhase::Cancelled;
+        }
     }
 }

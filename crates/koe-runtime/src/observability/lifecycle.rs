@@ -1,6 +1,4 @@
-use crate::*;
-use koe_engine::session::TransferPhaseTag;
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[derive(Default, PartialEq, Eq)]
 pub(crate) enum QuitState {
@@ -16,147 +14,20 @@ pub(crate) struct LifecycleState {
     message: Option<String>,
 }
 
-impl KoeRuntime {
-    pub(crate) fn is_quitting(&self) -> bool {
-        self.quit == QuitState::Draining
-    }
-
-    pub(crate) fn request_quit(&mut self) {
-        if self.is_quitting() {
-            return;
-        }
-        self.quit = QuitState::Draining;
-        self.cancel_app_update_check();
-        self.device.cancel_queued_dji_imports();
-        let _ = self.stop_microphone(false);
-        let _ = self.device.apply_ble_command(
-            crate::device::BleCommand::StopRecording {
-                only_if_active: true,
-            },
-            &self.env,
-        );
-    }
-
-    pub(crate) fn lifecycle_state(&self) -> LifecycleState {
-        let dev = self.device.view();
-        let proc_view = self.processing.view(&self.store);
-        let cap = self.capture.view();
-        let owned_work = cap.has_microphone
-            || dev.ble_busy
-            || dev.ble_has_pending_transfer_or_subscribe
-            || dev.ble_has_pending_captures_or_finalized
-            || cap.has_sessions
-            || self.capture.has_pending_bean_salvage(&self.device, &self.store)
-            || dev.dji_case_importing
-            || proc_view.has_pending_or_completed
-            || (self.is_quitting() && dev.ble_transfer_phase == TransferPhaseTag::Failed);
-        let cloud_upload_ok = self.ensure_meeting_audio_upload().is_ok();
-        let queued_work = !self.is_quitting()
-            && self.processing.has_queued_auto_work(
-                &self.store,
-                |id| self.record_speech_engine(id),
-                cloud_upload_ok,
-            );
-        let failure = if self.store.requires_reopen() {
-            Some("无法确认保存结果，退出已暂停。请保留应用并恢复存储后处理。".to_string())
-        } else if let Some(error) = cap.mic_save_error {
-            Some(error.to_owned())
-        } else if let Some(error) = &self.drain_error {
-            Some(error.clone())
-        } else if dev.ble_offline_pull_suspended {
-            Some("录音取回已暂停，请重新连接录音豆，或取消退出继续处理。".into())
-        } else if dev.ble_transfer_phase == TransferPhaseTag::Failed {
-            Some("录音取回失败，退出已暂停。请取消退出后重试取回。".into())
-        } else if dev.ble_awaiting_stop && !dev.ble_connected {
-            Some("正在等待录音豆确认停止，请恢复连接，或取消退出。".into())
-        } else {
-            None
-        };
-        let phase = if !self.is_quitting() {
-            "running"
-        } else if failure.is_some() {
-            "blocked"
-        } else if owned_work {
-            "draining"
-        } else {
-            "ready"
-        };
-        LifecycleState {
-            keep_awake: owned_work || queued_work || self.store.requires_reopen(),
-            quit_phase: phase,
-            message: if self.is_quitting() {
-                failure.or_else(|| {
-                    (phase == "draining").then(|| "正在结束录音并保存结果，完成后将自动退出。".into())
-                })
-            } else {
-                None
-            },
+impl LifecycleState {
+    pub(crate) fn new(keep_awake: bool, quit_phase: &'static str, message: Option<String>) -> Self {
+        Self {
+            keep_awake,
+            quit_phase,
+            message,
         }
     }
 
-    pub(crate) fn quit_blocker_codes(&self) -> Vec<&'static str> {
-        let dev = self.device.view();
-        let cap = self.capture.view();
-        let mut blockers = Vec::new();
-        if self.store.requires_reopen() {
-            blockers.push("store_requires_reopen");
-        }
-        if cap.mic_save_error.is_some() {
-            blockers.push("microphone_save_error");
-        }
-        if self.drain_error.is_some() {
-            blockers.push("drain_error");
-        }
-        if dev.ble_offline_pull_suspended {
-            blockers.push("offline_pull_suspended");
-        }
-        if dev.ble_transfer_phase == TransferPhaseTag::Failed {
-            blockers.push("transfer_failed");
-        }
-        if dev.ble_awaiting_stop && !dev.ble_connected {
-            blockers.push("awaiting_stop_disconnected");
-        }
-        if cap.has_microphone {
-            blockers.push("active_microphone");
-        }
-        if dev.ble_busy || dev.ble_has_pending_transfer_or_subscribe {
-            blockers.push("device_busy");
-        }
-        if dev.ble_has_pending_captures_or_finalized
-            || cap.has_sessions
-            || self.capture.has_pending_bean_salvage(&self.device, &self.store)
-        {
-            blockers.push("pending_captures");
-        }
-        let proc_view = self.processing.view(&self.store);
-        if proc_view.pending_count > 0 {
-            blockers.push("pending_provider_work");
-        }
-        if proc_view.completed_count > 0 {
-            blockers.push("completed_queue_nonempty");
-        }
-        if dev.dji_case_importing {
-            blockers.push("dji_import");
-        }
-        blockers
-    }
-
-    pub(crate) fn lifecycle_json(&self) -> Value {
-        let state = self.lifecycle_state();
+    pub(crate) fn to_json(&self) -> Value {
         json!({
-            "keepAwake": state.keep_awake,
-            "quitPhase": state.quit_phase,
-            "message": state.message
+            "keepAwake": self.keep_awake,
+            "quitPhase": self.quit_phase,
+            "message": self.message
         })
-    }
-
-    pub(crate) fn save_captures(&mut self, now: u64) -> Result<(), String> {
-        let result = self
-            .process_capture_events(now)
-            .and_then(|()| self.save_device_recordings(now));
-        if let Err(error) = &result {
-            self.drain_error = Some(error.clone());
-        }
-        result
     }
 }

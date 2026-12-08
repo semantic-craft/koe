@@ -1,16 +1,18 @@
 use super::microphone::{MicSessionRequest, MicrophoneStatus};
 use super::studio::CaptureSelection;
 use super::{ActiveCaptureSession, AllDayActiveSource, AllDayRun, CaptureHub, SingleShotMode};
-use crate::command::{CaptureAction, CaptureMode};
+use crate::command::{CaptureAction, CaptureMode, Location, Page};
 use crate::device::{DeviceHub, DeviceView};
+use crate::host::platform::{HostPlatformKind, HostPlatformProfile};
+use crate::host::selection::WorkspaceSelection;
 use crate::observability::env::RuntimeEnv;
-use crate::workspace::platform::{HostPlatformKind, HostPlatformProfile};
-use crate::workspace::selection::WorkspaceSelection;
-use crate::*;
+use crate::speech::SpeechState;
+use koe_client_services::product_store::ProductStore;
 use koe_engine::frame::DecodedPacket;
 use koe_engine::session::TransferPhaseTag;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::path::Path;
 
 const MAX_DEFERRED_BEAN_FRAMES: usize = 2_048;
 
@@ -156,7 +158,9 @@ impl CaptureHub {
         root: &Path,
         store: &ProductStore,
         device: &DeviceHub,
+        speech: &SpeechState,
     ) -> bool {
+        self.prune_live_minutes_schedules(speech);
         match &mut self.active {
             ActiveCaptureSession::Idle | ActiveCaptureSession::SingleShotMic { .. } => false,
             ActiveCaptureSession::BeanSingleShot { .. } => {
@@ -194,11 +198,11 @@ impl CaptureHub {
                                 }
                             }
                             && self.captures.active.is_empty()
-                            && !self.captures.sessions.iter().any(|(id, _)| {
+                            && !speech.session_summaries().into_iter().any(|s| {
                                 store
-                                    .record(id)
+                                    .record(s.id)
                                     .and_then(|r| r.all_day.as_ref())
-                                    .is_some_and(|s| s.run_id == run.id)
+                                    .is_some_and(|g| g.run_id == run.id)
                             })
                     }
                     _ => false,
@@ -342,12 +346,15 @@ impl CaptureHub {
         changed
     }
 
-    fn enqueue_bean_ble_frames(&mut self, frames: &mut std::vec::IntoIter<DecodedPacket>) {
+    pub(crate) fn enqueue_bean_ble_frames(
+        &mut self,
+        frames: &mut std::vec::IntoIter<DecodedPacket>,
+    ) {
         let room = MAX_DEFERRED_BEAN_FRAMES - self.captures.bean_frames.len();
         self.captures.bean_frames.extend(frames.by_ref().take(room));
     }
 
-    fn note_bean_backpressure(&mut self, drained: bool) -> (bool, bool) {
+    pub(crate) fn note_bean_backpressure(&mut self, drained: bool) -> (bool, bool) {
         if !drained && self.captures.bean_frames.len() == MAX_DEFERRED_BEAN_FRAMES {
             let first_trip = !self.captures.bean_backpressured;
             self.captures.bean_backpressured = true;
@@ -357,7 +364,11 @@ impl CaptureHub {
         }
     }
 
-    fn pop_and_apply_bean_frame(&mut self, device: &mut DeviceHub, now: u64) -> Option<bool> {
+    pub(crate) fn pop_and_apply_bean_frame(
+        &mut self,
+        device: &mut DeviceHub,
+        now: u64,
+    ) -> Option<bool> {
         let frame = self.captures.bean_frames.pop_front()?;
         Some(self.apply_all_day_bean_frame(device, &frame, now))
     }
@@ -477,103 +488,5 @@ impl CaptureHub {
             });
         }
         Value::Null
-    }
-}
-
-impl KoeRuntime {
-    pub(crate) fn stop_device_recording(&mut self) {
-        let _ = self.device.apply_ble_command(
-            crate::device::BleCommand::StopRecording {
-                only_if_active: false,
-            },
-            &self.env,
-        );
-    }
-
-    pub(crate) fn ingest_all_day_bean_ble(&mut self, bytes: &[u8], now: u64) -> bool {
-        let mut frames = self.device.reassemble_ble_frames(bytes).into_iter();
-        let mut changed = frames.len() != 0;
-        loop {
-            self.capture.enqueue_bean_ble_frames(&mut frames);
-            let (progress, drained) = self.drain_all_day_bean_ble(now);
-            changed |= progress;
-            if frames.len() == 0 {
-                break;
-            }
-            let (full, stop_device) = self.capture.note_bean_backpressure(drained);
-            if full {
-                if stop_device {
-                    self.stop_device_recording();
-                }
-                self.set_error("录音豆音频持续保存失败，缓冲已满，已请求停止录音");
-                break;
-            }
-        }
-        changed
-    }
-
-    pub(crate) fn drain_all_day_bean_ble(&mut self, now: u64) -> (bool, bool) {
-        let mut changed = false;
-        loop {
-            // FILE_DONE and timer-driven finalization must see the buffer after checkpointing.
-            if let Err(error) = self.save_captures(now) {
-                self.set_error(error);
-                return (changed, false);
-            }
-            let Some(step_changed) = self
-                .capture
-                .pop_and_apply_bean_frame(&mut self.device, now)
-            else {
-                return (changed, true);
-            };
-            changed |= step_changed;
-        }
-    }
-
-    pub(crate) fn close_all_day_bean_ble(&mut self, now: u64) {
-        let drained = !self.capture.view().all_day_is_bean || self.drain_all_day_bean_ble(now).1;
-        self.capture
-            .close_bean_ble_step(drained, &mut self.device, now);
-    }
-
-    pub(crate) fn capture_action(
-        &mut self,
-        action: CaptureAction,
-        clock_ns: Option<u64>,
-    ) -> Result<(), String> {
-        let cap = self.capture.view();
-        if !cap.has_microphone
-            && self.is_bean_meeting_recording()
-            && matches!(action, CaptureAction::Pause | CaptureAction::Resume)
-        {
-            return self.device.apply_ble_command(
-                crate::device::BleCommand::SetRealtimePaused(matches!(action, CaptureAction::Pause)),
-                &self.env,
-            );
-        }
-        match action {
-            CaptureAction::Pause => self.capture.pause_microphone(),
-            CaptureAction::Resume => self
-                .capture
-                .resume_microphone(clock_ns.ok_or("缺少恢复录音的采样时钟")?),
-            CaptureAction::End => {
-                if cap.all_day_active {
-                    self.capture.stop_all_day(&mut self.device, &self.env)
-                } else if cap.has_microphone {
-                    self.stop_microphone(false)
-                } else if self.is_bean_meeting_recording() {
-                    self.stop_device_recording();
-                    Ok(())
-                } else {
-                    Ok(())
-                }
-            }
-            CaptureAction::RetryStop => {
-                self.stop_device_recording();
-                Ok(())
-            }
-            CaptureAction::RetrySave => self.save_microphone(),
-            CaptureAction::Cancel => self.stop_microphone(true),
-        }
     }
 }

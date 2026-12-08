@@ -1,22 +1,12 @@
 use super::CaptureHub;
-use crate::*;
-use koe_engine::session::TransferPhaseTag;
-use serde::{Deserialize, Serialize};
+use crate::command::{AudioInputDescriptor, AudioInputTransport};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum AudioInputTransport {
-    Bluetooth,
-    Usb,
-    BuiltIn,
-    External,
-}
+use std::path::Path;
 
 fn transport_badge(
     transport: AudioInputTransport,
-    platform: &crate::workspace::platform::HostPlatformProfile,
+    platform: &crate::host::platform::HostPlatformProfile,
 ) -> String {
     match transport {
         AudioInputTransport::Bluetooth => platform.bluetooth_label(),
@@ -24,16 +14,6 @@ fn transport_badge(
         AudioInputTransport::BuiltIn => "本机内置".into(),
         AudioInputTransport::External => "音频输入".into(),
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct AudioInputDescriptor {
-    pub id: String,
-    pub name: String,
-    pub transport: AudioInputTransport,
-    #[serde(default)]
-    pub is_default: bool,
 }
 
 fn is_dji_mic_input(input: &AudioInputDescriptor) -> bool {
@@ -187,7 +167,7 @@ impl CaptureHub {
         Ok(())
     }
 
-    pub(super) fn refresh_audio_storage(&mut self, root: &Path) {
+    pub(crate) fn refresh_audio_storage(&mut self, root: &Path) {
         let audio_dir = root.join("audio");
         self.studio.audio_storage = scan_audio_storage(&audio_dir);
     }
@@ -206,7 +186,7 @@ impl CaptureHub {
     pub(super) fn studio_input_badge_and_name(
         &self,
         input_id: &str,
-        platform: &crate::workspace::platform::HostPlatformProfile,
+        platform: &crate::host::platform::HostPlatformProfile,
     ) -> (String, String) {
         if input_id.is_empty() {
             if let Some(def) = self.studio.inputs.iter().find(|i| i.is_default) {
@@ -282,7 +262,7 @@ impl CaptureHub {
     pub(super) fn system_default_selection(
         &self,
         dev: &crate::device::DeviceView<'_>,
-        platform: &crate::workspace::platform::HostPlatformProfile,
+        platform: &crate::host::platform::HostPlatformProfile,
         blocked: bool,
         bean_recording: bool,
     ) -> CaptureSelection {
@@ -295,10 +275,10 @@ impl CaptureHub {
         )
     }
 
-    pub(super) fn selection(
+    pub(crate) fn selection(
         &self,
         dev: &crate::device::DeviceView<'_>,
-        platform: &crate::workspace::platform::HostPlatformProfile,
+        platform: &crate::host::platform::HostPlatformProfile,
         blocked: bool,
         bean_recording: bool,
     ) -> CaptureSelection {
@@ -315,7 +295,7 @@ impl CaptureHub {
         &self,
         preference: &CaptureSourcePreference,
         dev: &crate::device::DeviceView<'_>,
-        platform: &crate::workspace::platform::HostPlatformProfile,
+        platform: &crate::host::platform::HostPlatformProfile,
         blocked: bool,
         bean_recording: bool,
     ) -> CaptureSelection {
@@ -536,7 +516,7 @@ impl CaptureHub {
     pub(crate) fn studio_json(
         &self,
         selection: &CaptureSelection,
-        platform: &crate::workspace::platform::HostPlatformProfile,
+        platform: &crate::host::platform::HostPlatformProfile,
         root: &Path,
     ) -> Value {
         let inputs_json: Vec<Value> = self
@@ -576,29 +556,5 @@ impl CaptureHub {
                 "fileCount": audio_storage.file_count,
             },
         })
-    }
-}
-
-impl KoeRuntime {
-    pub(crate) fn is_bean_meeting_recording(&self) -> bool {
-        let dev = self.device.view();
-        dev.ble_recording_active
-            || dev.ble_awaiting_stop
-            || matches!(dev.ble_transfer_phase, TransferPhaseTag::StreamingRealtime)
-    }
-
-    pub(crate) fn refresh_audio_storage_summary(&mut self) {
-        self.device.invalidate_audio_inventory();
-        self.capture.refresh_audio_storage(&self.root);
-    }
-
-    pub(crate) fn capture_selection(&self) -> CaptureSelection {
-        let dev = self.device.view();
-        self.capture.selection(
-            &dev,
-            &self.platform,
-            self.is_quitting() || self.store.requires_reopen(),
-            self.is_bean_meeting_recording(),
-        )
     }
 }

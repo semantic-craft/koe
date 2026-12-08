@@ -1,12 +1,39 @@
-use super::*;
-use koe_client_providers::{offline_speech_models, OfflineSpeechEvent};
-use serde_json::json;
+use super::{ModelPreparation, ModelState, SpeechHost, SpeechModelCommand, SpeechState};
+use koe_client_providers::{offline_speech_models, OfflineSpeechEvent, OfflineSpeechWorker};
+use koe_client_services::product_store::ProductStore;
+use koe_engine::product::SpeechEngine;
+use serde_json::{json, Value};
 
-impl KoeRuntime {
-    pub(crate) fn configure_speech(
+impl SpeechState {
+    pub(crate) fn apply_model_command(
         &mut self,
+        store: &mut ProductStore,
+        command: SpeechModelCommand<'_>,
+        notice: &mut Option<String>,
+    ) -> Result<(), String> {
+        match command {
+            SpeechModelCommand::Configure {
+                engine,
+                model_id,
+                replay_mode,
+            } => self.configure_speech(store, engine, model_id, replay_mode),
+            SpeechModelCommand::Prepare {
+                model_id,
+                replay_mode,
+            } => self.prepare_speech_model(model_id, replay_mode),
+            SpeechModelCommand::Cancel => {
+                self.cancel_speech_model(notice);
+                Ok(())
+            }
+        }
+    }
+
+    fn configure_speech(
+        &mut self,
+        store: &mut ProductStore,
         engine: &str,
         model_id: Option<String>,
+        replay_mode: bool,
     ) -> Result<(), String> {
         let engine = match engine {
             "apple_speech" => SpeechEngine::AppleSpeech,
@@ -20,58 +47,55 @@ impl KoeRuntime {
             }
             _ => return Err("无法识别语音引擎".into()),
         };
-        self.commit(|w| {
-            let mut c = w.provider_configuration().clone();
-            c.speech_engine = engine.clone();
-            w.configure_provider(c)
-        })?;
+        store
+            .transact(|w| {
+                let mut c = w.provider_configuration().clone();
+                c.speech_engine = engine.clone();
+                w.configure_provider(c)
+            })
+            .map_err(|e| e.to_string())?;
         if let SpeechEngine::Downloaded(id) = engine {
-            if self.speech.loaded_model_id.as_deref() != Some(&id)
-                && self.speech.models.get(&id).is_some_and(|s| s.bytes > 0)
+            if self.loaded_model_id.as_deref() != Some(&id)
+                && self.models.get(&id).is_some_and(|s| s.bytes > 0)
             {
-                self.prepare_speech_model(&id)?;
+                self.prepare_speech_model(&id, replay_mode)?;
             }
         }
         Ok(())
     }
-    pub(crate) fn prepare_speech_model(&mut self, id: &str) -> Result<(), String> {
-        if self.env.is_replay_mode() {
+
+    fn prepare_speech_model(&mut self, id: &str, replay_mode: bool) -> Result<(), String> {
+        if replay_mode {
             return Ok(());
         }
         if !offline_speech_models().iter().any(|m| m.id == id) {
             return Err("未找到此语音模型".into());
         }
-        if self.speech.preparation.is_some() {
+        if self.preparation.is_some() {
             return Err("请等待当前模型准备结束；取消后也需等待后台确认".into());
         }
-        if self.capture.with_speech_sessions(|sessions| {
-            sessions
-                .values()
-                .any(|s| s.is_downloaded() && !s.is_terminal())
-        }) {
+        if self
+            .sessions
+            .values()
+            .any(|s| s.is_downloaded() && !s.is_terminal())
+        {
             return Err("请等待当前本机转写结束后切换模型".into());
         }
-        let worker = self.speech.worker.as_ref().ok_or_else(|| {
-            self.speech
-                .worker_error
+        let worker = self.worker.as_ref().ok_or_else(|| {
+            self.worker_error
                 .clone()
                 .unwrap_or_else(|| "本机识别不可用".into())
         })?;
         worker.prepare(id)?;
-        self.speech.preparation = Some(ModelPreparation {
+        self.preparation = Some(ModelPreparation {
             id: id.into(),
             cancelled: false,
         });
-        self.speech.loaded_model_id = None;
-        for state in self
-            .speech
-            .models
-            .values_mut()
-            .filter(|s| s.state == "ready")
-        {
+        self.loaded_model_id = None;
+        for state in self.models.values_mut().filter(|s| s.state == "ready") {
             state.state = "downloaded".into();
         }
-        self.speech.models.insert(
+        self.models.insert(
             id.into(),
             ModelState {
                 state: "preparing".into(),
@@ -81,32 +105,27 @@ impl KoeRuntime {
         );
         Ok(())
     }
-    pub(crate) fn cancel_speech_model(&mut self) {
-        if self.capture.with_speech_sessions(|sessions| {
-            sessions
-                .values()
-                .any(|s| s.is_downloaded() && !s.is_terminal())
-        }) {
-            self.notice = Some("请先结束当前本机转写".into());
+
+    fn cancel_speech_model(&mut self, notice: &mut Option<String>) {
+        if self
+            .sessions
+            .values()
+            .any(|s| s.is_downloaded() && !s.is_terminal())
+        {
+            *notice = Some("请先结束当前本机转写".into());
             return;
         }
-        if let Some(preparation) = &mut self.speech.preparation {
+        if let Some(preparation) = &mut self.preparation {
             preparation.cancelled = true;
         }
-        self.speech.loaded_model_id = None;
-        for state in self
-            .speech
-            .models
-            .values_mut()
-            .filter(|s| s.state == "ready")
-        {
+        self.loaded_model_id = None;
+        for state in self.models.values_mut().filter(|s| s.state == "ready") {
             state.state = "downloaded".into();
         }
-        if let Some(worker) = &self.speech.worker {
+        if let Some(worker) = &self.worker {
             worker.cancel();
         }
         for state in self
-            .speech
             .models
             .values_mut()
             .filter(|s| s.state == "preparing")
@@ -115,25 +134,36 @@ impl KoeRuntime {
             state.message = Some("已取消准备".into());
         }
     }
-    pub(crate) fn speech_json(&self) -> Value {
-        let engine = &self.store.state().provider.speech_engine;
+
+    pub(crate) fn speech_json(&self, store: &ProductStore) -> Value {
+        let engine = &store.state().provider.speech_engine;
         json!({"engine":engine.as_str(),"modelId":match engine { SpeechEngine::Downloaded(id)=>Some(id),_=>None },
-            "models":offline_speech_models().iter().map(|m| {let s=self.speech.models.get(m.id);json!({"id":m.id,"name":m.name,"sizeBytes":m.size_bytes,"languages":m.languages,"state":s.map_or("missing",|s|s.state.as_str()),"downloadedBytes":s.map_or(0,|s|s.bytes),"message":s.and_then(|s|s.message.as_ref())})}).collect::<Vec<_>>(),
-            "appleState":self.local_asr.state,"appleMessage":self.local_asr.message})
+            "models":offline_speech_models().iter().map(|m| {let s=self.models.get(m.id);json!({"id":m.id,"name":m.name,"sizeBytes":m.size_bytes,"languages":m.languages,"state":s.map_or("missing",|s|s.state.as_str()),"downloadedBytes":s.map_or(0,|s|s.bytes),"message":s.and_then(|s|s.message.as_ref())})}).collect::<Vec<_>>(),
+            "appleState":self.local_asr_state,"appleMessage":self.local_asr_message})
     }
-    pub(crate) fn poll_offline_speech(&mut self) -> bool {
+
+    pub(super) fn poll_offline_speech(&mut self, host: &mut SpeechHost<'_>) -> bool {
         let events = self
-            .speech
             .worker
             .as_ref()
             .map_or_else(Vec::new, OfflineSpeechWorker::poll);
         let changed = !events.is_empty();
         for event in events {
-            self.accept_offline_speech_event(event);
+            self.accept_offline_speech_event(host, event);
         }
         changed
     }
-    pub(crate) fn accept_offline_speech_event(&mut self, event: OfflineSpeechEvent) {
+
+    #[cfg(all(test, feature = "offline-speech"))]
+    pub(crate) fn test_poll_offline_speech(&mut self, host: &mut SpeechHost<'_>) -> bool {
+        self.poll_offline_speech(host)
+    }
+
+    pub(crate) fn accept_offline_speech_event(
+        &mut self,
+        host: &mut SpeechHost<'_>,
+        event: OfflineSpeechEvent,
+    ) {
         match event {
             OfflineSpeechEvent::Preparing {
                 model_id,
@@ -141,14 +171,13 @@ impl KoeRuntime {
                 ..
             } => {
                 if !self
-                    .speech
                     .preparation
                     .as_ref()
                     .is_some_and(|p| p.id == model_id && !p.cancelled)
                 {
                     return;
                 }
-                self.speech.models.insert(
+                self.models.insert(
                     model_id,
                     ModelState {
                         state: "preparing".into(),
@@ -161,20 +190,15 @@ impl KoeRuntime {
                 if !self.complete_model_preparation(&model_id) {
                     return;
                 }
-                self.speech.loaded_model_id = Some(model_id.clone());
-                for state in self
-                    .speech
-                    .models
-                    .values_mut()
-                    .filter(|s| s.state == "ready")
-                {
+                self.loaded_model_id = Some(model_id.clone());
+                for state in self.models.values_mut().filter(|s| s.state == "ready") {
                     state.state = "downloaded".into();
                 }
                 let bytes = offline_speech_models()
                     .iter()
                     .find(|m| m.id == model_id)
                     .map_or(0, |m| m.size_bytes);
-                self.speech.models.insert(
+                self.models.insert(
                     model_id,
                     ModelState {
                         state: "ready".into(),
@@ -187,8 +211,8 @@ impl KoeRuntime {
                 if !self.complete_model_preparation(&model_id) {
                     return;
                 }
-                self.speech.loaded_model_id = None;
-                self.speech.models.insert(
+                self.loaded_model_id = None;
+                self.models.insert(
                     model_id,
                     ModelState {
                         state: "failed".into(),
@@ -207,16 +231,15 @@ impl KoeRuntime {
                 segments,
             } => {
                 if segments.is_empty() && !text.trim().is_empty() {
-                    let duration_ms = self.capture.with_speech_sessions(|sessions| {
-                        sessions
-                            .values()
-                            .find_map(|s| {
-                                s.local_operations()
-                                    .and_then(|ops| ops.get(&operation_id))
-                                    .map(|o| o.duration_ms)
-                            })
-                            .unwrap_or(0)
-                    });
+                    let duration_ms = self
+                        .sessions
+                        .values()
+                        .find_map(|s| {
+                            s.local_operations()
+                                .and_then(|ops| ops.get(&operation_id))
+                                .map(|o| o.duration_ms)
+                        })
+                        .unwrap_or(0);
                     let _ = self.local_asr_result(operation_id, text, 0, duration_ms, true);
                 } else {
                     for segment in segments {
@@ -229,17 +252,14 @@ impl KoeRuntime {
                         );
                     }
                 }
-                self.local_asr_finished(operation_id);
+                self.local_asr_finished(host, operation_id);
             }
         }
     }
+
     fn complete_model_preparation(&mut self, id: &str) -> bool {
-        if self.speech.preparation.as_ref().is_some_and(|p| p.id == id) {
-            return self
-                .speech
-                .preparation
-                .take()
-                .is_some_and(|p| !p.cancelled);
+        if self.preparation.as_ref().is_some_and(|p| p.id == id) {
+            return self.preparation.take().is_some_and(|p| !p.cancelled);
         }
         false
     }

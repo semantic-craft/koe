@@ -1,27 +1,22 @@
 use crate::{
-    capture::{CaptureSelection, SourceView, TranscriptLine},
+    capture::CaptureSelection,
     command::CaptureMode,
+    device::BeanControlOwner,
+    host::platform::HostPlatformKind,
     projection::{
-        all_day::AllDayWorkspaceDto, live_minutes::LiveMinutesWorkspaceDto,
+        all_day::AllDayWorkspaceDto,
+        live_minutes::{LiveMinutesWorkspaceDto, SourceView, TranscriptLine},
         WorkspaceItemDto, WorkspaceProjection,
     },
-    workspace::platform::HostPlatformKind,
-    *,
+    KoeRuntime,
 };
-use chrono::NaiveDate;
-use koe_client_base::write_atomic;
+use koe_engine::product::{build_day_timeline, AnalysisState, ProductRecord, RecordMode};
 use koe_engine::session::{ConnectionPhaseTag, TransferPhaseTag};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub(crate) const QUICK_NOTE_MCP_READ_NOTE: &str =
     "外部 Agent 可通过只读 MCP 检索已保存闪记原文与已采纳行动，不会自动改写记录。";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BeanControlOwner {
-    ThisDevice,
-    Released,
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -124,261 +119,12 @@ struct ModePickerCounts {
     past_meeting_count: usize,
 }
 
-fn sanitize_export_filename(title: &str) -> String {
-    let cleaned: String = title
-        .trim()
-        .chars()
-        .map(|ch| match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
-            c if c.is_control() => ' ',
-            c => c,
-        })
-        .collect();
-    let trimmed = cleaned.trim().trim_start_matches('.').trim();
-    if trimmed.is_empty() {
-        "Koe 记录".to_string()
-    } else {
-        trimmed.chars().take(80).collect()
-    }
-}
-
 impl KoeRuntime {
-    pub(crate) fn set_record_project(
-        &mut self,
-        record_id: &str,
-        project: Option<&str>,
-    ) -> Result<(), String> {
-        self.commit(|w| w.set_record_project(record_id, project))?;
-        self.notice = Some("已更新项目归类".into());
-        Ok(())
-    }
-
-    pub(crate) fn promote_record_to_meeting(&mut self, record_id: &str) -> Result<(), String> {
-        if self.capture.is_active_mic_record(record_id) {
-            return Err("正在录制中的记录暂不可切换模式".into());
-        }
-        self.commit(|w| w.promote_record_to_meeting(record_id))?;
-        self.selection.selected_live_minutes_record = Some(record_id.to_owned());
-        self.notice = Some("已转为实时纪要".into());
-        Ok(())
-    }
-
-    pub(crate) fn batch_set_record_project(
-        &mut self,
-        record_ids: &[String],
-        project: Option<&str>,
-    ) -> Result<(), String> {
-        let mut seen = BTreeSet::new();
-        let live_ids: Vec<String> = record_ids
-            .iter()
-            .map(|id| id.trim())
-            .filter(|id| !id.is_empty() && seen.insert((*id).to_owned()))
-            .filter(|id| self.store.record(id).is_some_and(|r| r.is_live()))
-            .map(ToOwned::to_owned)
-            .collect();
-        if live_ids.is_empty() {
-            return Err("请先选择至少一条记录".into());
-        }
-        let count = live_ids.len();
-        self.commit(|w| {
-            for id in &live_ids {
-                w.set_record_project(id, project)?;
-            }
-            Ok(())
-        })?;
-        let trimmed = project.map(str::trim).filter(|s| !s.is_empty());
-        self.notice = Some(match trimmed {
-            Some(name) => format!("已将 {count} 条记录归类到项目「{name}」"),
-            None => format!("已将 {count} 条记录移回收件箱"),
-        });
-        Ok(())
-    }
-
-    pub(crate) fn select_quick_note_record(
-        &mut self,
-        record_id: Option<String>,
-    ) -> Result<(), String> {
-        if let Some(id) = &record_id {
-            let record = self.store.record(id).ok_or("记录不存在")?;
-            if !record.is_live() {
-                return Err("记录不存在".into());
-            }
-        }
-        self.selection.selected_quick_note_record = record_id;
-        Ok(())
-    }
-
-    pub(crate) fn select_all_day_date(&mut self, date: &str) -> Result<(), String> {
-        let trimmed = date.trim();
-        NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
-            .map_err(|_| "日期格式无效".to_string())?;
-        self.selection.selected_all_day_date = Some(trimmed.to_owned());
-        Ok(())
-    }
-
-    pub(crate) fn select_live_minutes_record(
-        &mut self,
-        record_id: Option<String>,
-    ) -> Result<(), String> {
-        if let Some(id) = &record_id {
-            let record = self.store.record(id).ok_or("记录不存在")?;
-            if !record.is_live() {
-                return Err("记录不存在".into());
-            }
-            if record.mode != RecordMode::Meeting {
-                return Err("该记录不是实时纪要会议".into());
-            }
-        }
-        self.selection.selected_live_minutes_record = record_id;
-        Ok(())
-    }
-
-    fn write_exported_markdown(
-        &mut self,
-        path: &Path,
-        output: &str,
-        notice: &str,
-    ) -> Result<(), String> {
-        write_atomic(path, output.as_bytes()).map_err(|e| format!("导出失败：{e}"))?;
-        self.notice = Some(notice.into());
-        Ok(())
-    }
-
-    pub(crate) fn export_workspace_markdown(
-        &mut self,
-        record_id: Option<&str>,
-        date: Option<&str>,
-        path: &Path,
-        include_analysis: bool,
-        include_sources: bool,
-    ) -> Result<(), String> {
-        if self.env.is_replay_mode() {
-            return Ok(());
-        }
-        let options = MarkdownExportOptions {
-            include_analysis,
-            include_sources,
-        };
-        let live_items = self.live_sourced_items();
-        if let Some(id) = record_id {
-            let record = self.store.record(id).ok_or("记录不存在")?;
-            record.ensure_live().map_err(|e| e.to_string())?;
-            let output = format_record_markdown(record, &live_items, options);
-            self.write_exported_markdown(path, &output, "已导出 Markdown")
-        } else if let Some(d) = date {
-            let trimmed = d.trim();
-            let parsed = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
-                .map_err(|_| "日期格式无效".to_string())?;
-            let mut day_records: Vec<&ProductRecord> = self
-                .store
-                .query_records(RecordQuery::Live)
-                .into_iter()
-                .filter(|r| {
-                    r.mode == RecordMode::AllDay
-                        && self.local_date(r.aggregate.created_at_epoch_sec) == Some(parsed)
-                })
-                .collect();
-            day_records.sort_by_key(|r| {
-                (
-                    r.aggregate.created_at_epoch_sec,
-                    r.all_day.as_ref().map_or(0, |s| s.ordinal),
-                    r.aggregate.recording_id.as_str(),
-                )
-            });
-            let timeline = build_day_timeline(&day_records);
-            let output = format_day_markdown(trimmed, &timeline, &day_records, &live_items, options);
-            self.write_exported_markdown(path, &output, "已导出当日记录 Markdown")
-        } else {
-            Err("缺少导出目标".into())
-        }
-    }
-
-    pub(crate) fn export_records_markdown(
-        &mut self,
-        record_ids: &[String],
-        directory: &Path,
-        include_analysis: bool,
-        include_sources: bool,
-    ) -> Result<(), String> {
-        if self.env.is_replay_mode() {
-            return Ok(());
-        }
-        if !directory.is_dir() {
-            return Err("导出目录不存在或无法写入".into());
-        }
-        let mut seen = BTreeSet::new();
-        let live_ids: Vec<String> = record_ids
-            .iter()
-            .map(|id| id.trim())
-            .filter(|id| !id.is_empty() && seen.insert((*id).to_owned()))
-            .filter(|id| self.store.record(id).is_some_and(|r| r.is_live()))
-            .map(ToOwned::to_owned)
-            .collect();
-        if live_ids.is_empty() {
-            return Err("请先选择至少一条要导出的记录".into());
-        }
-        let options = MarkdownExportOptions {
-            include_analysis,
-            include_sources,
-        };
-        let live_items = self.live_sourced_items();
-        let mut used_names = BTreeSet::new();
-        let mut exported = 0usize;
-        for id in &live_ids {
-            let record = self.store.record(id).ok_or("记录不存在")?;
-            let output = format_record_markdown(record, &live_items, options);
-            let stem = sanitize_export_filename(&record.title);
-            let mut candidate_idx = 1usize;
-            let path = loop {
-                let name = if candidate_idx == 1 {
-                    format!("{stem}.md")
-                } else {
-                    format!("{stem}-{candidate_idx}.md")
-                };
-                let key = name.to_lowercase();
-                let candidate_path = directory.join(&name);
-                if used_names.insert(key) && !candidate_path.exists() {
-                    break candidate_path;
-                }
-                candidate_idx += 1;
-            };
-            write_atomic(&path, output.as_bytes()).map_err(|e| format!("导出失败：{e}"))?;
-            exported += 1;
-        }
-        self.notice = Some(format!("已导出 {exported} 条记录 Markdown"));
-        Ok(())
-    }
-
     pub(super) fn active_capture_mode_tag(&self) -> Option<CaptureMode> {
         self.capture
             .view()
             .active_mode_non_bean
             .or_else(|| self.is_bean_meeting_recording().then_some(CaptureMode::QuickNote))
-    }
-
-    pub(super) fn live_sourced_items(&self) -> Vec<&SourcedItem> {
-        self.store
-            .state()
-            .items
-            .values()
-            .filter(|item| {
-                item.sources
-                    .iter()
-                    .any(|s| self.source_view(&s.record_id, s.segment_id).is_some())
-            })
-            .collect()
-    }
-
-    pub(crate) fn bean_control_owner(&self) -> BeanControlOwner {
-        let dev = self.device.view();
-        if !self.store.state().ble_auto_connect
-            && !dev.ble_connected
-            && matches!(dev.ble_connection_phase, ConnectionPhaseTag::Disconnected)
-        {
-            BeanControlOwner::Released
-        } else {
-            BeanControlOwner::ThisDevice
-        }
     }
 
     pub(super) fn mode_workspaces_dto<'a>(

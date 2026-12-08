@@ -1,4 +1,6 @@
-use crate::*;
+use crate::command::source_ref;
+use crate::KoeRuntime;
+use koe_engine::product::{ProductError, RecordOrigin, SpeakerName, TranscriptEditReceipt};
 
 impl KoeRuntime {
     pub(crate) fn record_custody_busy_reason(&self, id: &str) -> Option<&'static str> {
@@ -7,7 +9,7 @@ impl KoeRuntime {
             .record(id)
             .filter(|r| r.origin == RecordOrigin::Bean && r.aggregate.file_id > 0)
             .map(|r| r.aggregate.file_id);
-        if let Some(reason) = self.capture.custody_busy_reason(id, bean_file_id) {
+        if let Some(reason) = self.capture.custody_busy_reason(id, bean_file_id, &self.speech) {
             return Some(reason);
         }
         if self.device.is_record_in_flight(id, bean_file_id) {

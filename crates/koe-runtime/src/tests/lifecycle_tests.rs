@@ -1,14 +1,17 @@
-use crate::*;
+use crate::{credentials, KoeRuntime, MicrophonePcmChunk, PcmIngestStatus, RecordQuery, RuntimeEnv};
 use koe_client_providers::{ProviderEvent, ProviderOutput, TranscriptSegment};
+use koe_client_services::recording_assets;
 use koe_engine::{
     crypto::{AesCtrStreamDecrypt, DeviceCrypto},
     frame::{ProtocolFrame, RX_MAGIC},
+    product::{AnalysisStage, RecordOrigin},
     session::REAL_OPUS_20MS_440HZ_PACKET,
     transport::OPUS_FRAME_BYTES,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     fs,
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -390,7 +393,7 @@ fn quiet_drain_before_catalog_reply_waits_for_salvage_and_preserves_record_ident
     runtime.poll_timers(2_000, NOW + 2);
     assert!(!runtime.device.test_session().status().has_active_file);
     assert!(
-        runtime.capture.test_sessions().is_empty(),
+        runtime.speech.test_sessions().is_empty(),
         "fixture must rely on catalog custody, not an ASR session"
     );
     assert_eq!(

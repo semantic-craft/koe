@@ -153,7 +153,7 @@ impl KoeRuntime {
             "requiresReopen": self.store.requires_reopen(),
             "pendingWorkCount": proc_view.pending_count,
             "completedQueueDepth": proc_view.completed_count,
-            "speechSessionCount": cap.session_count,
+            "speechSessionCount": self.speech.view().session_count,
             "captureLaneCount": cap.mic_lane_count,
             "flightRecorderEntries": self.flight_recorder.len(),
             "flightRecorderDropped": self.flight_recorder.dropped_count(),

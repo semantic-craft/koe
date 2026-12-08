@@ -1,8 +1,10 @@
-use crate::*;
+use crate::KoeRuntime;
 use koe_client_providers::{ProviderEvent, ProviderOutput};
 use koe_engine::context::AskStatus;
-use serde_json::json;
+use koe_engine::product::{AnalysisStage, RecordOrigin, SearchScope};
+use serde_json::{json, Value};
 use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const NOW: u64 = 1_800_000_000;
@@ -49,7 +51,7 @@ fn enqueue_answer_after_source_changed(runtime: &mut KoeRuntime) -> u64 {
             Ok(request.operation)
         })
         .unwrap();
-    let job = runtime.processing.test_queue_pending_ask(operation);
+    let job = runtime.processing.test_queue_pending_ask(&mut runtime.job_seq, operation);
     runtime.processing.test_push_completed(ProviderEvent {
         operation_id: job,
         record_id: "ask".into(),

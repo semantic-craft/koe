@@ -1,9 +1,8 @@
 use super::CaptureHub;
-use crate::speech::CaptureOrigin;
-use crate::*;
+use crate::command::{CaptureOrigin, ALL_DAY_SEGMENT_MS};
+use koe_client_services::product_store::{ProductStore, RecordQuery};
+use koe_engine::product::AllDaySegment;
 use koe_engine::{AllDayVadSegmenter, VadSegmenterConfig};
-
-pub(crate) const SEGMENT_MS: u64 = 5 * 60 * 1000;
 
 impl CaptureHub {
     pub(super) fn all_day_vad(
@@ -15,7 +14,7 @@ impl CaptureHub {
             Some(segmenter) => Ok(segmenter),
             None => {
                 let config = VadSegmenterConfig {
-                    hard_max_ms: SEGMENT_MS,
+                    hard_max_ms: ALL_DAY_SEGMENT_MS,
                     ..VadSegmenterConfig::default()
                 };
                 Ok(vad.insert(AllDayVadSegmenter::new(sample_rate, config)?))

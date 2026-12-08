@@ -8,16 +8,23 @@ use std::{
     sync::Arc,
 };
 
-use crate::capture::{
-    CaptureSelection, MicrophoneStatus, SourceView, SummarySection, TranscriptLine,
-};
-use crate::*;
-use koe_engine::{
-    context::{AskRole, AskStatus},
-    session::TransferPhaseTag,
+use crate::capture::{CaptureSelection, MicrophoneStatus};
+use crate::command::Page;
+use crate::device;
+use crate::projection::live_minutes::{SourceView, SummarySection, TranscriptLine};
+use crate::{KoeRuntime, RecordQuery, KOE_HOST_SNAPSHOT_VERSION};
+use koe_client_services::recording_assets;
+use koe_engine::context::{AskRole, AskStatus};
+use koe_engine::product::{
+    provider_catalog, AnalysisStage, AnalysisState, ItemKind, MeetingAudioPolicy, ProductRecord,
+    ProviderCatalog, ProviderConfiguration, RecordMode, RecordOrigin, ReviewState, SearchScope,
+    SourceRef, SpeechEngine,
 };
 use serde::{ser::SerializeSeq, Serialize, Serializer};
-use serde_json::value::{to_raw_value, RawValue};
+use serde_json::{
+    value::{to_raw_value, RawValue},
+    Value,
+};
 
 // A projection can own a row or section once and serialize it into several views.
 struct Shared<T>(Arc<T>);
@@ -449,7 +456,7 @@ impl KoeRuntime {
                 .first()
                 .map(|s| s.text.as_str())
         }
-        .or_else(|| self.capture.session_draft(&record.aggregate.recording_id))
+        .or_else(|| self.speech.record_status(&record.aggregate.recording_id).draft)
         .map(|text| text.chars().take(100).collect::<String>())
         .unwrap_or_default();
         LiveRecordRowDto {
@@ -669,9 +676,14 @@ impl KoeRuntime {
         let cap = self.capture.view();
         let crate::capture::ProjectionCaptureKey {
             active_mic,
-            drafts,
             active_captures,
         } = self.capture.projection_key_fragments(mic);
+        let drafts: Vec<_> = self
+            .speech
+            .session_summaries()
+            .into_iter()
+            .map(|s| (s.id, s.source.map(|src| src as u8), s.is_terminal, s.drafts))
+            .collect();
         let dji_ready = dev.dji_audio_ready && cap.dji_audio_input_id.is_some();
         let bean_pending = cap.bean_single_shot_mode.is_some()
             && self
@@ -1044,23 +1056,6 @@ impl KoeRuntime {
         }
     }
 
-    pub(crate) fn live_bean_capture_progress(&self) -> (Option<&str>, u64) {
-        let dev = self.device.view();
-        let (live_record_id, pcm_ms) = self.capture.live_bean_progress(&self.device);
-        let live_duration_ms = if dev.ble_recording_active
-            || matches!(dev.ble_transfer_phase, TransferPhaseTag::StreamingRealtime)
-        {
-            let opus_ms = u64::from(dev.ble_received_slices) * 20;
-            let record_ms = live_record_id
-                .and_then(|id| self.store.record(id))
-                .map_or(0, |r| r.aggregate.duration_ms);
-            opus_ms.max(pcm_ms).max(record_ms)
-        } else {
-            0
-        };
-        (live_record_id, live_duration_ms)
-    }
-
     pub(crate) fn record_detail_json(&self, id: &str) -> Result<Value, String> {
         let record = self.store.record(id).ok_or("记录不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
@@ -1077,16 +1072,6 @@ impl KoeRuntime {
         self.source_view(&source.record_id, source.segment_id)
             .map(serialize_value)
     }
-    pub(crate) fn local_date(&self, epoch: u64) -> Option<chrono::NaiveDate> {
-        local_date_with_offset(epoch, self.env.tz_offset_secs())
-    }
-}
-
-pub(crate) fn local_date_with_offset(
-    epoch: u64,
-    offset_secs: Option<i32>,
-) -> Option<chrono::NaiveDate> {
-    crate::observability::env::local_date_with_offset(epoch, offset_secs)
 }
 
 pub(crate) fn trash_remaining_days(record: &ProductRecord, now_sec: u64) -> Option<u64> {

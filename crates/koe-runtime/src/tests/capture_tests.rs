@@ -1,6 +1,10 @@
-use crate::*;
+pub(super) use crate::{KoeRuntime, MicrophonePcmChunk, PcmIngestStatus, RecordQuery};
+pub(super) use koe_client_services::recording_assets;
+pub(super) use koe_engine::product::AnalysisState;
+pub(super) use serde_json::Value;
 pub(super) use std::fs;
 use std::net::{TcpListener, TcpStream};
+pub(super) use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -742,7 +746,7 @@ fn local_capture_is_not_uploaded_automatically_when_cloud_is_enabled_before_stop
     runtime.poll_timers(2_000, NOW + 2);
     poll_until(&mut runtime, |runtime| {
         recording_assets::audio_path(&dir.0, &id).unwrap().exists()
-            && runtime.capture.test_sessions().is_empty()
+            && runtime.speech.test_sessions().is_empty()
     });
     assert!(
         runtime.processing.test_pending_is_empty(),
@@ -1188,7 +1192,7 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
             runtime.snapshot(NOW + 3)["workspaces"]["allDay"]["isActive"],
             false
         );
-        assert!(runtime.capture.test_sessions().is_empty());
+        assert!(runtime.speech.test_sessions().is_empty());
         let quit = command(&mut runtime, json!({"type":"request_quit"}));
         assert_eq!(quit["lifecycle"]["quitPhase"], "ready");
         let expected_audio = if with_audio {

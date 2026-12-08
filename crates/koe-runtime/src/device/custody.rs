@@ -1,7 +1,11 @@
 use super::{transact_store, BeanCaptureStepInfo, DeviceHub};
-use crate::*;
+use koe_client_services::{
+    product_store::{ProductStore, RecordQuery},
+    recording_assets,
+};
 use koe_engine::hash::sha256_hex;
 use koe_engine::models::OfflineFileEntry;
+use koe_engine::product::{AllDaySegment, ProductRecord, RecordMode, RecordOrigin};
 use koe_engine::session::{CaptureEvent, CustodyReceipt, TransferPhaseTag, TRANSFER_ERR_BUFFER_LIMIT};
 use koe_engine::wav::{OpusWave, WAV_SAMPLE_RATE};
 use std::{
@@ -173,27 +177,27 @@ pub(super) struct CatalogRecord<'a> {
     pub(super) latest_record: Option<&'a ProductRecord>,
 }
 
-pub(super) struct SavedBeanRecording {
-    id: String,
-    was_trashed: bool,
-    should_auto_transcribe: bool,
-    notice: &'static str,
+pub(crate) struct SavedBeanRecording {
+    pub(crate) id: String,
+    pub(crate) was_trashed: bool,
+    pub(crate) should_auto_transcribe: bool,
+    pub(crate) notice: &'static str,
 }
 
-struct SaveRecordingContext<'a> {
-    root: &'a Path,
-    store: &'a mut ProductStore,
-    active: &'a BTreeMap<u32, String>,
-    targets: &'a mut VecDeque<(u32, String)>,
-    realtime_group: Option<AllDaySegment>,
-    realtime_mode: Option<RecordMode>,
-    now: u64,
+pub(crate) struct SaveRecordingContext<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) store: &'a mut ProductStore,
+    pub(crate) active: &'a BTreeMap<u32, String>,
+    pub(crate) targets: &'a mut VecDeque<(u32, String)>,
+    pub(crate) realtime_group: Option<AllDaySegment>,
+    pub(crate) realtime_mode: Option<RecordMode>,
+    pub(crate) now: u64,
 }
 
-struct SaveRecordingResult {
-    saved: Result<Option<SavedBeanRecording>, String>,
-    storage_dirty: bool,
-    reopen_required: bool,
+pub(crate) struct SaveRecordingResult {
+    pub(crate) saved: Result<Option<SavedBeanRecording>, String>,
+    pub(crate) storage_dirty: bool,
+    pub(crate) reopen_required: bool,
 }
 
 impl DeviceHub {
@@ -624,7 +628,10 @@ impl DeviceHub {
         (false, None)
     }
 
-    fn save_next_device_recording(&mut self, ctx: SaveRecordingContext<'_>) -> SaveRecordingResult {
+    pub(crate) fn save_next_device_recording(
+        &mut self,
+        ctx: SaveRecordingContext<'_>,
+    ) -> SaveRecordingResult {
         let mut storage_dirty = false;
         let mut reopen_required = false;
         let saved = (|| -> Result<Option<SavedBeanRecording>, String> {
@@ -795,148 +802,25 @@ impl DeviceHub {
     }
 }
 
-impl KoeRuntime {
-    pub(crate) fn reclaim_cold_opus_wavs(&mut self) {
-        let _ = self.reclaim_cold_opus_wavs_with_budget(
-            recording_assets::OPUS_WAV_HOT_BUDGET_BYTES,
-            None,
-        );
-    }
-
-    pub(crate) fn reclaim_cold_opus_wavs_protecting(&mut self, protected_id: &str) {
-        let _ = self.reclaim_cold_opus_wavs_with_budget(
-            recording_assets::OPUS_WAV_HOT_BUDGET_BYTES,
-            Some(protected_id),
-        );
-    }
-
-    pub(crate) fn reclaim_cold_opus_wavs_with_budget(
-        &mut self,
-        hot_budget_bytes: u64,
-        extra_protected: Option<&str>,
-    ) -> recording_assets::AudioReclaimSummary {
-        let mut protected_ids = BTreeSet::new();
-        for filename in self.active_runtime_audio_filenames() {
-            let stem = filename
-                .strip_suffix(".wav")
-                .or_else(|| filename.strip_suffix(".opus"))
-                .or_else(|| filename.strip_suffix(".capture"))
-                .unwrap_or(&filename);
-            if !stem.is_empty() {
-                protected_ids.insert(stem.to_owned());
-            }
-        }
-        for id in self.selection.active_record_ids().into_iter().flatten() {
-            protected_ids.insert(id.to_owned());
-        }
-        if let Some(id) = extra_protected {
-            protected_ids.insert(id.to_owned());
-        }
-        let mut trashed_ids = BTreeSet::new();
-        for record in self.store.query_records(RecordQuery::All) {
-            let id = &record.aggregate.recording_id;
-            if matches!(record.analysis, AnalysisState::Pending { .. }) {
-                protected_ids.insert(id.clone());
-            }
-            if record.is_trashed() {
-                trashed_ids.insert(id.clone());
-            }
-        }
-        self.device.reclaim_cold_opus_wavs(
-            &self.root,
-            &protected_ids,
-            &trashed_ids,
-            hot_budget_bytes,
-        )
-    }
-
-    pub(crate) fn ensure_opus_preview(&mut self, id: &str) -> Result<bool, String> {
-        let marks_ms: Vec<u64> = self
-            .store
-            .record(id)
-            .map(|r| r.aggregate.bookmarks.clone())
-            .unwrap_or_default();
-        let materialized = self.device.ensure_opus_preview(&self.root, id, &marks_ms)?;
-        if materialized {
-            self.reclaim_cold_opus_wavs_protecting(id);
-            self.refresh_audio_storage_summary();
-        }
-        Ok(materialized)
-    }
-
-    #[cfg(test)]
+#[cfg(test)]
+impl crate::KoeRuntime {
     pub(crate) fn is_device_file_synced(&self, file_id: u32) -> bool {
         self.device
             .is_device_file_synced(&self.root, &self.store, file_id)
     }
 
-    #[cfg(test)]
     pub(super) fn catalog_record_index(&self) -> HashMap<u32, CatalogRecord<'_>> {
         self.device.catalog_record_index(&self.root, &self.store)
-    }
-
-    pub(crate) fn maybe_start_auto_offline_pull(&mut self) -> bool {
-        let quitting = self.is_quitting();
-        let (started, skip_error) = self.capture.with_bean_queues_mut(|active, targets| {
-            self.device
-                .maybe_start_auto_offline_pull(&self.root, &self.store, quitting, active, targets)
-        });
-        if let Some(error) = skip_error {
-            self.set_error(error);
-        }
-        started
-    }
-
-    pub(crate) fn save_device_recordings(&mut self, now: u64) -> Result<(), String> {
-        loop {
-            let realtime_group = self
-                .capture
-                .all_day_group(&self.store, crate::speech::CaptureOrigin::Bean);
-            let realtime_mode = self
-                .capture
-                .view()
-                .bean_single_shot_mode
-                .map(crate::command::CaptureMode::to_record_mode);
-            let result = self.capture.with_bean_queues_mut(|active, targets| {
-                self.device.save_next_device_recording(SaveRecordingContext {
-                    root: &self.root,
-                    store: &mut self.store,
-                    active,
-                    targets,
-                    realtime_group,
-                    realtime_mode,
-                    now,
-                })
-            });
-            if result.reopen_required {
-                self.processing.mark_reopen_required();
-            }
-            if result.storage_dirty {
-                self.refresh_audio_storage_summary();
-            }
-            let Some(saved) = result.saved? else {
-                break;
-            };
-            if saved.was_trashed {
-                self.clear_undo_trash_for(&saved.id);
-            }
-            self.clear_error();
-            self.notice = Some(saved.notice.into());
-            let had_live = self.capture_saved(&saved.id);
-            self.reclaim_cold_opus_wavs_protecting(&saved.id);
-            self.refresh_audio_storage_summary();
-            if saved.should_auto_transcribe && !had_live {
-                self.processing.enqueue_auto_transcribe([saved.id]);
-            }
-        }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::KoeRuntime;
     use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
+    use koe_engine::product::{AnalysisStage, SpeechEngine};
+    use serde_json::{json, Value};
     use koe_engine::{
         ogg_opus::OggOpus,
         session::{

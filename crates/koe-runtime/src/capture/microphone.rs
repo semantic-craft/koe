@@ -1,18 +1,17 @@
 use super::CaptureHub;
 use super::{ActiveCaptureSession, SingleShotMode, TakenMicSlot};
-use crate::command::CaptureTiming;
+use crate::command::{CaptureOrigin, CaptureTiming, Page};
 use crate::device::DeviceHub;
-use crate::processing::ProcessingHub;
-use crate::speech::CaptureOrigin;
-use crate::workspace::platform::HostPlatformProfile;
-use crate::workspace::selection::WorkspaceSelection;
-use crate::*;
+use crate::host::platform::HostPlatformProfile;
+use crate::host::selection::WorkspaceSelection;
 use koe_client_services::capture_asset::{AppendOutcome, CaptureAsset};
-use koe_engine::product::{place_capture_span, CaptureLaneRecord, CaptureSpan};
+use koe_client_services::product_store::ProductStore;
+use koe_engine::product::{place_capture_span, CaptureLaneRecord, CaptureSpan, RecordMode, RecordOrigin};
 use koe_engine::session::TransferPhaseTag;
 use koe_engine::SegmentDecision;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -392,7 +391,7 @@ impl CaptureHub {
         })
     }
 
-    fn start_microphone_session(
+    pub(crate) fn start_microphone_session(
         &mut self,
         input_id: String,
         include_system: bool,
@@ -569,7 +568,7 @@ impl CaptureHub {
         Ok(())
     }
 
-    pub(super) fn begin_stop_microphone(&mut self, cancel: bool) -> Result<Option<String>, String> {
+    pub(crate) fn begin_stop_microphone(&mut self, cancel: bool) -> Result<Option<String>, String> {
         let Some(m) = self.active.microphone_mut() else {
             return Ok(None);
         };
@@ -633,7 +632,7 @@ impl CaptureHub {
         }
     }
 
-    fn begin_mic_chunk(
+    pub(crate) fn begin_mic_chunk(
         &self,
         identity: (&str, &str, &str),
         sequence: u64,
@@ -684,7 +683,7 @@ impl CaptureHub {
         }))
     }
 
-    fn step_mic_chunk(
+    pub(crate) fn step_mic_chunk(
         &mut self,
         driver: &mut MicChunkDriver,
         lane: &str,
@@ -805,7 +804,11 @@ impl CaptureHub {
         Ok(MicChunkStep::Done)
     }
 
-    fn fail_mic_chunk_delivery(&mut self, lane: &str, error: String) -> Result<(), String> {
+    pub(crate) fn fail_mic_chunk_delivery(
+        &mut self,
+        lane: &str,
+        error: String,
+    ) -> Result<(), String> {
         let m = self.active.microphone_mut().ok_or("没有活动录音")?;
         m.lanes.get_mut(lane).ok_or("缺少音源")?.save_error = Some(error.clone());
         m.refresh_error();
@@ -968,7 +971,7 @@ impl CaptureHub {
         }
     }
 
-    fn mark_mic_lane_stopped(
+    pub(crate) fn mark_mic_lane_stopped(
         &mut self,
         record: &str,
         session: &str,
@@ -1015,7 +1018,7 @@ impl CaptureHub {
         Ok(true)
     }
 
-    fn prepare_mic_save(
+    pub(crate) fn prepare_mic_save(
         &mut self,
         root: &Path,
         store: &ProductStore,
@@ -1076,11 +1079,11 @@ impl CaptureHub {
         Ok(MicSavePrep::Continue)
     }
 
-    fn complete_mic_save(
+    pub(crate) fn complete_mic_save(
         &mut self,
         root: &Path,
         store: &mut ProductStore,
-        processing: &mut ProcessingHub,
+        reopen_required: &mut bool,
         device: &mut DeviceHub,
         selection: &mut WorkspaceSelection,
         platform: &HostPlatformProfile,
@@ -1122,7 +1125,7 @@ impl CaptureHub {
                     if committed {
                         finish_speech_id = Some(id.clone());
                     } else if store.record(id).is_some() {
-                        super::transact_capture_store(store, processing, |w| {
+                        super::transact_capture_store(store, reopen_required, |w| {
                             w.trash_record(id, 1)?;
                             w.purge_record(id).map(|_| ())
                         })?;
@@ -1207,7 +1210,7 @@ impl CaptureHub {
             if m.uses_dji_input() {
                 let _ = device.remember_dji_live_record(root, &m.current_record_id);
             }
-            super::transact_capture_store(store, processing, |w| {
+            super::transact_capture_store(store, reopen_required, |w| {
                 w.insert_record(
                     m.current_record_id.clone(),
                     record_title,
@@ -1263,11 +1266,11 @@ impl CaptureHub {
         (audio_storage_changed, result)
     }
 
-    fn rotate_mic_segment(
+    pub(crate) fn rotate_mic_segment(
         &mut self,
         root: &Path,
         store: &mut ProductStore,
-        processing: &mut ProcessingHub,
+        reopen_required: &mut bool,
     ) -> (bool, bool, Result<String, String>) {
         let Some((mut m, slot)) = self.active.take_microphone() else {
             return (false, false, Ok(String::new()));
@@ -1293,7 +1296,7 @@ impl CaptureHub {
                 duration_ms: asset.duration_ms(),
                 interruption: None,
             };
-            super::transact_capture_store(store, processing, |w| {
+            super::transact_capture_store(store, reopen_required, |w| {
                 w.finish_capture(&m.current_record_id, duration, &[])?;
                 w.set_capture_lanes(&m.current_record_id, vec![outcome])
             })?;
@@ -1366,7 +1369,7 @@ impl CaptureHub {
         self.studio_input_badge_and_name(input_id, platform)
     }
 
-    fn active_mic_mark_target(&self) -> Result<Option<(String, u64)>, String> {
+    pub(crate) fn active_mic_mark_target(&self) -> Result<Option<(String, u64)>, String> {
         let Some(m) = self.active.microphone() else {
             return Ok(None);
         };
@@ -1430,235 +1433,9 @@ impl CaptureHub {
     }
 }
 
-impl KoeRuntime {
-    pub(crate) fn start_microphone(
-        &mut self,
-        input_id: String,
-        include_system: bool,
-        clock_ns: Option<u64>,
-        now: u64,
-    ) -> Result<(), String> {
-        let dev = self.device.view();
-        self.capture.start_microphone_session(
-            input_id,
-            include_system,
-            clock_ns,
-            &dev,
-            &self.platform,
-            (self.store.requires_reopen(), now, self.env.next_nonce()),
-        )
-    }
-
-    pub(crate) fn stop_microphone(&mut self, cancel: bool) -> Result<(), String> {
-        if let Some(current_id) = self.capture.begin_stop_microphone(cancel)? {
-            self.device.clear_dji_quicknote_if_matches(&current_id);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn microphone_chunk(
-        &mut self,
-        identity: (&str, &str, &str),
-        sequence: u64,
-        samples: &[i16],
-        timing: Option<CaptureTiming>,
-    ) -> Result<(), String> {
-        let Some(mut driver) =
-            self.capture
-                .begin_mic_chunk(identity, sequence, samples.len(), timing)?
-        else {
-            return Ok(());
-        };
-        let (_, _, lane) = identity;
-        loop {
-            match self.capture.step_mic_chunk(
-                &mut driver,
-                lane,
-                samples,
-                timing,
-                &self.store,
-                self.last_now_sec,
-            )? {
-                MicChunkStep::Done => return Ok(()),
-                MicChunkStep::Deliver(delivery) => {
-                    let pending = &samples[delivery.start..delivery.end];
-                    if let Err(error) = self.deliver_microphone_pcm(lane, delivery, pending) {
-                        return self.capture.fail_mic_chunk_delivery(lane, error);
-                    }
-                }
-                MicChunkStep::Rotate => {
-                    self.rotate_microphone_segment()?;
-                }
-            }
-        }
-    }
-
-    fn deliver_microphone_pcm(
-        &mut self,
-        lane: &str,
-        delivery: MicDelivery,
-        samples: &[i16],
-    ) -> Result<(), String> {
-        let id = delivery.record_id;
-        if self.store.record(&id).is_none() {
-            let group = self
-                .capture
-                .all_day_group(&self.store, CaptureOrigin::Microphone);
-            let mic_mode = delivery.mic_mode;
-            let record_title = if delivery.dji_stereo_split {
-                "DJI 双人分轨录音".to_owned()
-            } else if delivery.dual {
-                self.platform.dual_recording_label()
-            } else if let Some(slot) = delivery.dji_tx_slot {
-                format!("DJI TX{} 闪记", slot + 1)
-            } else {
-                self.platform.mic_recording_label()
-            };
-            if delivery.uses_dji_input {
-                let _ = self.device.remember_dji_live_record(&self.root, &id);
-            }
-            self.commit(|w| {
-                w.insert_record(
-                    id.clone(),
-                    record_title,
-                    RecordOrigin::Microphone,
-                    0,
-                    delivery.created,
-                    0,
-                )?;
-                if let Some(group) = group {
-                    if w.record(&id).is_some_and(|r| r.all_day.is_none()) {
-                        w.group_all_day(&id, group)?;
-                    }
-                } else if let Some(cm) = mic_mode {
-                    w.set_record_mode(&id, cm)?;
-                }
-                Ok(())
-            })?;
-        }
-        if delivery.dji_stereo_split || lane != "microphone" {
-            return Ok(());
-        }
-        let pcm: Vec<u8> = if delivery.rate == koe_engine::wav::ASR_SAMPLE_RATE {
-            samples.iter().flat_map(|s| s.to_le_bytes()).collect()
-        } else {
-            koe_engine::wav::resample_mono_to_16khz(samples, delivery.rate)
-                .into_iter()
-                .flat_map(i16::to_le_bytes)
-                .collect()
-        };
-        self.feed_speech(&id, &pcm, Some(CaptureOrigin::Microphone))?;
-        Ok(())
-    }
-
-    pub(crate) fn microphone_stopped(
-        &mut self,
-        record: &str,
-        session: &str,
-        lane: &str,
-        sequence: u64,
-        epoch: Option<u64>,
-    ) -> Result<(), String> {
-        if self
-            .capture
-            .mark_mic_lane_stopped(record, session, lane, sequence, epoch)?
-        {
-            self.save_microphone()?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn save_microphone(&mut self) -> Result<(), String> {
-        match self.capture.prepare_mic_save(&self.root, &self.store)? {
-            MicSavePrep::Done => return Ok(()),
-            MicSavePrep::CancelUncommitted(id) => {
-                self.cancel_capture_speech(&id);
-                self.detach_records_from_session(&BTreeSet::from([id]));
-            }
-            MicSavePrep::Continue => {}
-        }
-        let (storage_changed, result) = self.capture.complete_mic_save(
-            &self.root,
-            &mut self.store,
-            &mut self.processing,
-            &mut self.device,
-            &mut self.selection,
-            &self.platform,
-        );
-        if storage_changed {
-            self.refresh_audio_storage_summary();
-        }
-        let outcome = result?;
-        if let Some(id) = outcome.finish_speech_id {
-            self.finish_speech(&id);
-            self.capture_saved(&id);
-            self.poll_captures();
-            if outcome.dji_stereo_split {
-                let engine = self.record_speech_engine(&id);
-                let cloud_allowed =
-                    engine != SpeechEngine::Cloud || self.ensure_meeting_audio_upload().is_ok();
-                if self.speech_ready(&engine) && cloud_allowed {
-                    self.processing.enqueue_auto_transcribe([id]);
-                }
-            }
-        }
-        if let Some(notice) = outcome.notice {
-            self.notice = Some(notice);
-        }
-        if let Some(record_id) = outcome.open_record_id {
-            self.open_record(&record_id, None)?;
-        }
-        Ok(())
-    }
-
-    fn rotate_microphone_segment(&mut self) -> Result<(), String> {
-        let (published_audio, dji_stereo_split, result) =
-            self.capture
-                .rotate_mic_segment(&self.root, &mut self.store, &mut self.processing);
-        if published_audio {
-            self.refresh_audio_storage_summary();
-        }
-        let old_id = result?;
-        if !old_id.is_empty() {
-            self.finish_speech(&old_id);
-            self.capture_saved(&old_id);
-            self.poll_captures();
-            if dji_stereo_split {
-                let engine = self.record_speech_engine(&old_id);
-                let cloud_allowed =
-                    engine != SpeechEngine::Cloud || self.ensure_meeting_audio_upload().is_ok();
-                if self.speech_ready(&engine) && cloud_allowed {
-                    self.processing.enqueue_auto_transcribe([old_id]);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn mark_active_capture(&mut self) -> Result<(), String> {
-        let dev = self.device.view();
-        let (id, position) = if let Some(target) = self.capture.active_mic_mark_target()? {
-            target
-        } else {
-            if !self.is_bean_meeting_recording()
-                || dev.ble_awaiting_stop
-                || dev.ble_quiet_draining
-                || dev.ble_realtime_paused
-            {
-                return Err("当前没有进行中的录音".into());
-            }
-            let (id, position) = self.live_bean_capture_progress();
-            (id.ok_or("当前录音尚未就绪")?.to_owned(), position)
-        };
-        self.commit(|w| w.finish_capture(&id, position, &[position]))?;
-        self.notice = Some("已标记重点".into());
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::KoeRuntime;
 
     #[test]
     fn microphone_json_does_not_panic_when_microphone_lane_is_missing() {

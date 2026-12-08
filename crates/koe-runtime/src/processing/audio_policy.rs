@@ -1,4 +1,6 @@
-use crate::*;
+use super::is_free_local_speech_engine;
+use crate::KoeRuntime;
+use koe_engine::product::{AnalysisStage, AnalysisState, MeetingAudioPolicy};
 
 const LOCAL_ASR_UNAVAILABLE: &str = "音频只留本机；请在语音设置选择 Apple 或已下载的本机模型。文字纪要与问答仍可使用已配置的文字服务。";
 
@@ -10,12 +12,7 @@ impl KoeRuntime {
         if let Some(error) = self.processing.view(&self.store).audio_policy_error {
             return Err(error.to_owned());
         }
-        match self
-            .store
-            .state()
-            .provider
-            .meeting_audio_policy
-        {
+        match self.store.state().provider.meeting_audio_policy {
             MeetingAudioPolicy::CloudAllowed => Ok(()),
             MeetingAudioPolicy::LocalOnly => Err(LOCAL_ASR_UNAVAILABLE.into()),
         }
@@ -39,9 +36,9 @@ impl KoeRuntime {
             let configured = &store.state().provider.speech_engine;
             self.processing.revoke_cloud_for_audio_policy(|id| {
                 store.record(id).is_some_and(|record| {
-                    super::is_free_local_speech_engine(
-                        crate::speech::record_effective_speech_engine(record, configured),
-                    )
+                    is_free_local_speech_engine(crate::speech::record_effective_speech_engine(
+                        record, configured,
+                    ))
                 })
             })?;
         }

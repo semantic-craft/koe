@@ -1,9 +1,9 @@
 use crate::{
-    capture::SourceView,
-    projection::{WorkspaceItemDto, WorkspaceProjection},
-    *,
+    projection::{live_minutes::SourceView, WorkspaceItemDto, WorkspaceProjection},
+    KoeRuntime,
 };
 use chrono::NaiveDate;
+use koe_engine::product::{build_day_timeline, DayTimelineSpan, ProductRecord, RecordMode};
 use serde::Serialize;
 use std::collections::BTreeSet;
 

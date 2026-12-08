@@ -7,6 +7,7 @@ mod command;
 mod device;
 mod diagnostics;
 mod dispatch;
+mod host;
 /// Centralized 17-tool MCP registry and step/poll dispatcher shared by native host and CLI.
 pub mod mcp_surface;
 mod observability;
@@ -18,7 +19,7 @@ mod tests;
 mod workspace;
 
 use command::{DispatchMessage, Location, Page};
-pub(crate) use dispatch::source_ref;
+pub(crate) use command::source_ref;
 pub use mcp_surface::{drive_mcp_tool_blocking, McpToolCallState, McpToolError};
 pub use observability::bridge_path::resolve_bridge_socket_path;
 #[cfg(test)]
@@ -34,18 +35,16 @@ pub use processing::credentials;
 pub use speech::local_asr::LocalAsrEffect;
 pub use speech::LocalSpeechJobView;
 
-use device::{BleCommand, DeviceHub};
+use capture::CaptureSelection;
+use device::{BleCommand, DeviceHub, SaveRecordingContext};
 use koe_client_services::{product_store::ProductStore, recording_assets};
 pub use koe_client_services::product_store::{RecordQuery, StoreState};
-use koe_engine::{domain::SegmentId, product::*};
-use processing::{ProcessingHub, SpeakerEnergy};
-#[cfg(test)]
-use serde_json::json;
+use koe_engine::{product::*, session::TransferPhaseTag};
+use processing::ProcessingHub;
+use speech::{FileSpeechTrack, LocalAsrInput, SpeechHost, SpeechModelCommand};
 use serde_json::Value;
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 
 /// Version of the native JSON snapshot and command contract.
 pub const KOE_HOST_SNAPSHOT_VERSION: u32 = 2;
@@ -126,13 +125,6 @@ pub struct PlaybackProgressReceipt {
     pub needs_full_snapshot: bool,
 }
 
-#[derive(Clone)]
-pub(crate) struct TrackTranscriptionSpec {
-    pub asset_id: String,
-    pub offset_ms: u64,
-    pub speaker: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RuntimeError {
     External(String),
@@ -149,16 +141,6 @@ impl RuntimeError {
     pub(crate) const fn is_ingest(&self) -> bool {
         matches!(self, Self::Ingest(_))
     }
-}
-
-#[derive(PartialEq, Eq)]
-struct SpeechSessionFingerprint {
-    id: String,
-    source: Option<u8>,
-    terminal: bool,
-    deferred_batch: bool,
-    draining: bool,
-    drafts: Vec<String>,
 }
 
 pub(crate) struct RuntimeStepEntry {
@@ -179,12 +161,12 @@ pub struct KoeRuntime {
     root: PathBuf,
     generation: u64,
     projection_cache: projection::ProjectionCache,
-    selection: workspace::selection::WorkspaceSelection,
+    selection: host::selection::WorkspaceSelection,
     processing: ProcessingHub,
-    platform: workspace::platform::HostPlatformProfile,
+    platform: host::platform::HostPlatformProfile,
     capture: capture::CaptureHub,
-    local_asr: speech::local_asr::LocalAsr,
     speech: speech::SpeechState,
+    job_seq: command::JobSequence,
     error: Option<RuntimeError>,
     notice: Option<String>,
     quit: observability::lifecycle::QuitState,
@@ -228,9 +210,9 @@ impl KoeRuntime {
             projection_cache: Default::default(),
             selection: Default::default(),
             processing,
-            platform: workspace::platform::HostPlatformProfile::default(),
+            platform: host::platform::HostPlatformProfile::default(),
             capture: Default::default(),
-            local_asr: Default::default(),
+            job_seq: command::JobSequence::default(),
             error: None,
             notice: None,
             quit: Default::default(),
@@ -257,6 +239,412 @@ impl KoeRuntime {
             let _ = runtime.prepare_speech_model(&id);
         }
         Ok(runtime)
+    }
+
+    pub(crate) fn is_quitting(&self) -> bool {
+        self.quit == observability::lifecycle::QuitState::Draining
+    }
+
+    pub(crate) fn request_quit(&mut self) {
+        if self.is_quitting() {
+            return;
+        }
+        self.quit = observability::lifecycle::QuitState::Draining;
+        self.cancel_app_update_check();
+        self.device.cancel_queued_dji_imports();
+        let _ = self.stop_microphone(false);
+        let _ = self
+            .device
+            .apply_ble_command(BleCommand::StopRecording { only_if_active: true }, &self.env);
+    }
+
+    pub(crate) fn lifecycle_state(&self) -> observability::lifecycle::LifecycleState {
+        use koe_engine::session::TransferPhaseTag;
+        let dev = self.device.view();
+        let proc_view = self.processing.view(&self.store);
+        let cap = self.capture.view();
+        let owned_work = cap.has_microphone
+            || dev.ble_busy
+            || dev.ble_has_pending_transfer_or_subscribe
+            || dev.ble_has_pending_captures_or_finalized
+            || self.speech.view().has_sessions
+            || self.capture.has_pending_bean_salvage(&self.device, &self.store)
+            || dev.dji_case_importing
+            || proc_view.has_pending_or_completed
+            || (self.is_quitting() && dev.ble_transfer_phase == TransferPhaseTag::Failed);
+        let cloud_upload_ok = self.ensure_meeting_audio_upload().is_ok();
+        let queued_work = !self.is_quitting()
+            && self.processing.has_queued_auto_work(
+                &self.store,
+                |id| self.record_speech_engine(id),
+                cloud_upload_ok,
+            );
+        let failure = if self.store.requires_reopen() {
+            Some("无法确认保存结果，退出已暂停。请保留应用并恢复存储后处理。".to_string())
+        } else if let Some(error) = cap.mic_save_error {
+            Some(error.to_owned())
+        } else if let Some(error) = &self.drain_error {
+            Some(error.clone())
+        } else if dev.ble_offline_pull_suspended {
+            Some("录音取回已暂停，请重新连接录音豆，或取消退出继续处理。".into())
+        } else if dev.ble_transfer_phase == TransferPhaseTag::Failed {
+            Some("录音取回失败，退出已暂停。请取消退出后重试取回。".into())
+        } else if dev.ble_awaiting_stop && !dev.ble_connected {
+            Some("正在等待录音豆确认停止，请恢复连接，或取消退出。".into())
+        } else {
+            None
+        };
+        let phase = if !self.is_quitting() {
+            "running"
+        } else if failure.is_some() {
+            "blocked"
+        } else if owned_work {
+            "draining"
+        } else {
+            "ready"
+        };
+        observability::lifecycle::LifecycleState::new(
+            owned_work || queued_work || self.store.requires_reopen(),
+            phase,
+            if self.is_quitting() {
+                failure.or_else(|| {
+                    (phase == "draining").then(|| "正在结束录音并保存结果，完成后将自动退出。".into())
+                })
+            } else {
+                None
+            },
+        )
+    }
+
+    pub(crate) fn quit_blocker_codes(&self) -> Vec<&'static str> {
+        use koe_engine::session::TransferPhaseTag;
+        let dev = self.device.view();
+        let cap = self.capture.view();
+        let mut blockers = Vec::new();
+        if self.store.requires_reopen() {
+            blockers.push("store_requires_reopen");
+        }
+        if cap.mic_save_error.is_some() {
+            blockers.push("microphone_save_error");
+        }
+        if self.drain_error.is_some() {
+            blockers.push("drain_error");
+        }
+        if dev.ble_offline_pull_suspended {
+            blockers.push("offline_pull_suspended");
+        }
+        if dev.ble_transfer_phase == TransferPhaseTag::Failed {
+            blockers.push("transfer_failed");
+        }
+        if dev.ble_awaiting_stop && !dev.ble_connected {
+            blockers.push("awaiting_stop_disconnected");
+        }
+        if cap.has_microphone {
+            blockers.push("active_microphone");
+        }
+        if dev.ble_busy || dev.ble_has_pending_transfer_or_subscribe {
+            blockers.push("device_busy");
+        }
+        if dev.ble_has_pending_captures_or_finalized
+            || self.speech.view().has_sessions
+            || self.capture.has_pending_bean_salvage(&self.device, &self.store)
+        {
+            blockers.push("pending_captures");
+        }
+        let proc_view = self.processing.view(&self.store);
+        if proc_view.pending_count > 0 {
+            blockers.push("pending_provider_work");
+        }
+        if proc_view.completed_count > 0 {
+            blockers.push("completed_queue_nonempty");
+        }
+        if dev.dji_case_importing {
+            blockers.push("dji_import");
+        }
+        blockers
+    }
+
+    pub(crate) fn lifecycle_json(&self) -> Value {
+        self.lifecycle_state().to_json()
+    }
+
+    pub(crate) fn save_captures(&mut self, now: u64) -> Result<(), String> {
+        let result = self
+            .process_capture_events(now)
+            .and_then(|()| self.save_device_recordings(now));
+        if let Err(error) = &result {
+            self.drain_error = Some(error.clone());
+        }
+        result
+    }
+
+    fn with_speech<R>(
+        &mut self,
+        poll: bool,
+        op: impl FnOnce(&mut speech::SpeechState, &mut SpeechHost<'_>) -> R,
+    ) -> R {
+        let replay_mode = self.env.is_replay_mode();
+        let cloud_configured = self.cloud_asr_configured();
+        let upload_blocked = self.ensure_meeting_audio_upload().err();
+        let asr_key = self.active_asr_key().to_owned();
+        let mut error_out = None;
+        let result = {
+            let mut host = SpeechHost {
+                store: &mut self.store,
+                job_seq: &mut self.job_seq,
+                replay_mode,
+                cloud_configured,
+                upload_blocked: upload_blocked.as_deref(),
+                asr_key: &asr_key,
+                notice: &mut self.notice,
+                error_out: &mut error_out,
+            };
+            op(&mut self.speech, &mut host)
+        };
+        if let Some(err) = error_out {
+            self.set_error(err);
+        }
+        if poll {
+            self.poll_captures();
+        }
+        result
+    }
+
+    pub(crate) fn capture_saved(&mut self, id: &str) -> bool {
+        self.capture.clear_unsaved_bean_cleanup(id);
+        self.speech.mark_saved(id, false)
+    }
+
+    pub(crate) fn poll_captures(&mut self) -> bool {
+        let outcome = self.speech.poll_sessions(&mut self.store, &self.root);
+        let mut changed = outcome.changed;
+        for id in outcome.final_record_ids {
+            self.capture.observe_live_minutes_final(&id);
+        }
+        self.capture.prune_live_minutes_schedules(&self.speech);
+        for id in outcome.deferred_ready_ids {
+            if !self.processing.is_auto_transcribe_queued(&id) {
+                self.processing.enqueue_auto_transcribe([id]);
+                changed = true;
+            }
+        }
+        for id in outcome.completed_ids {
+            self.processing.queue_auto_summarize(id);
+        }
+        if changed && !outcome.changed {
+            self.speech.bump_caption_revision();
+        }
+        if let Some(drain_err) = outcome.drain_error {
+            self.drain_error = Some(drain_err);
+        }
+        match outcome.error_action {
+            Some(Some(err)) => self.set_error(err),
+            Some(None) => self.clear_error(),
+            None => {}
+        }
+        changed
+    }
+
+    /// Returns read-only views of all active on-device speech transcription sessions.
+    #[must_use]
+    pub fn active_local_speech_jobs(&self) -> Vec<LocalSpeechJobView> {
+        self.speech.active_local_speech_jobs()
+    }
+
+    /// Transfers a bounded FIFO batch of typed Apple recognition effects to its native adapter.
+    pub fn drain_local_asr_effects(&mut self) -> Vec<LocalAsrEffect> {
+        self.speech.drain_local_asr_effects()
+    }
+
+    /// Transfers a bounded FIFO batch of Apple recognition effects as binary C ABI frames.
+    pub fn drain_local_asr_binary(&mut self) -> Vec<u8> {
+        self.speech.drain_local_asr_binary()
+    }
+
+    pub(crate) fn record_speech_engine(&self, id: &str) -> SpeechEngine {
+        speech::record_speech_engine(&self.store, id)
+    }
+
+    pub(crate) fn speech_ready(&self, engine: &SpeechEngine) -> bool {
+        self.speech
+            .speech_ready(engine, self.cloud_asr_configured(), false)
+    }
+
+    pub(crate) fn can_admit_local_file_speech(&self, engine: &SpeechEngine) -> bool {
+        self.speech
+            .speech_ready(engine, self.cloud_asr_configured(), true)
+    }
+
+    pub(crate) fn configure_speech(
+        &mut self,
+        engine: &str,
+        model_id: Option<String>,
+    ) -> Result<(), String> {
+        let replay_mode = self.env.is_replay_mode();
+        self.speech.apply_model_command(
+            &mut self.store,
+            SpeechModelCommand::Configure {
+                engine,
+                model_id,
+                replay_mode,
+            },
+            &mut self.notice,
+        )
+    }
+
+    pub(crate) fn prepare_speech_model(&mut self, id: &str) -> Result<(), String> {
+        let replay_mode = self.env.is_replay_mode();
+        self.speech.apply_model_command(
+            &mut self.store,
+            SpeechModelCommand::Prepare {
+                model_id: id,
+                replay_mode,
+            },
+            &mut self.notice,
+        )
+    }
+
+    pub(crate) fn cancel_speech_model(&mut self) {
+        let _ = self.speech.apply_model_command(
+            &mut self.store,
+            SpeechModelCommand::Cancel,
+            &mut self.notice,
+        );
+    }
+
+    pub(crate) fn speech_json(&self) -> Value {
+        self.speech.speech_json(&self.store)
+    }
+
+    pub(crate) fn live_caption_json(&self) -> Value {
+        self.speech.live_caption_json(&self.store)
+    }
+
+    pub(crate) fn local_capture_record_ids(&self) -> std::collections::BTreeSet<String> {
+        self.speech
+            .session_summaries()
+            .into_iter()
+            .filter(|s| !s.is_cloud)
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    pub(crate) fn cancel_cloud_captures(&mut self) {
+        self.speech.cancel_cloud_captures();
+    }
+
+    pub(crate) fn cancel_capture_speech(&mut self, id: &str) {
+        self.speech.cancel_capture_speech(id);
+    }
+
+    pub(crate) fn start_file_speech(&mut self, id: &str, pcm: Vec<u8>) -> Result<(), String> {
+        self.start_file_speech_tracks(
+            id,
+            vec![FileSpeechTrack {
+                pcm,
+                offset_ms: 0,
+                speaker: None,
+            }],
+        )
+    }
+
+    pub(crate) fn start_file_speech_tracks(
+        &mut self,
+        id: &str,
+        tracks: Vec<FileSpeechTrack>,
+    ) -> Result<(), String> {
+        self.with_speech(true, |speech, host| {
+            speech.start_file_speech_tracks(host, id, tracks)
+        })
+    }
+
+    pub(crate) fn feed_speech(
+        &mut self,
+        id: &str,
+        pcm16: &[u8],
+        source: Option<command::CaptureOrigin>,
+    ) -> Result<(), String> {
+        self.with_speech(true, |speech, host| speech.feed_speech(host, id, pcm16, source))
+    }
+
+    pub(crate) fn finish_speech(&mut self, id: &str) {
+        self.with_speech(true, |speech, host| {
+            speech.finish_speech(host, id);
+        });
+    }
+
+    pub(crate) fn poll_speech_timers(&mut self, elapsed_ms: u64) -> bool {
+        self.with_speech(false, |speech, host| speech.poll_timers(host, elapsed_ms))
+    }
+
+    fn apply_local_asr_input(&mut self, event: LocalAsrInput) -> Result<(), String> {
+        self.with_speech(true, |speech, host| speech.apply_local_asr_event(host, event))
+    }
+
+    pub(crate) fn local_asr_readiness(
+        &mut self,
+        state: command::Readiness,
+        message: String,
+    ) -> Result<(), String> {
+        self.apply_local_asr_input(LocalAsrInput::Readiness { state, message })
+    }
+
+    pub(crate) fn local_asr_result(
+        &mut self,
+        operation_id: u64,
+        text: String,
+        start_ms: u64,
+        end_ms: u64,
+        is_final: bool,
+    ) -> Result<(), String> {
+        self.apply_local_asr_input(LocalAsrInput::Result {
+            operation_id,
+            text,
+            start_ms,
+            end_ms,
+            is_final,
+        })
+    }
+
+    pub(crate) fn local_asr_finished(&mut self, operation_id: u64) {
+        let _ = self.apply_local_asr_input(LocalAsrInput::Finished { operation_id });
+    }
+
+    pub(crate) fn local_asr_failed(&mut self, operation_id: u64, message: String) {
+        let _ = self.apply_local_asr_input(LocalAsrInput::Failed {
+            operation_id,
+            message,
+        });
+    }
+
+    #[cfg(all(test, feature = "offline-speech"))]
+    pub(crate) fn mark_downloaded_model_ready_for_test(&mut self, model_id: &str) {
+        self.speech.mark_downloaded_model_ready_for_test(model_id);
+    }
+
+    #[cfg(all(test, feature = "offline-speech"))]
+    pub(crate) fn drain_offline_worker_slots_for_test(&mut self) -> usize {
+        self.speech.drain_offline_worker_slots_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accept_offline_speech_event(
+        &mut self,
+        event: koe_client_providers::OfflineSpeechEvent,
+    ) {
+        self.with_speech(true, |speech, host| {
+            speech.accept_offline_speech_event(host, event);
+        });
+    }
+
+    #[cfg(all(test, feature = "offline-speech"))]
+    pub(crate) fn test_drive_speech_files(&mut self) -> bool {
+        self.with_speech(true, |speech, host| speech.test_drive_speech_files(host))
+    }
+
+    #[cfg(all(test, feature = "offline-speech"))]
+    pub(crate) fn test_poll_offline_speech(&mut self) -> bool {
+        self.with_speech(true, |speech, host| speech.test_poll_offline_speech(host))
     }
 
     pub(crate) fn error_str(&self) -> Option<&str> {
@@ -406,7 +794,7 @@ impl KoeRuntime {
         let prev_error = self.error.clone();
         let prev_notice = self.notice.clone();
         let prev_mic_meta = self.capture.mic_pcm_meta(lane);
-        let prev_drafts = self.capture.speech_projection_fingerprint();
+        let prev_drafts = self.speech.projection_fingerprint();
         let entry = self.enter_runtime_step(now);
         let eff_now = if now > 0 { now } else { self.last_now_sec };
         let today = self.local_date(eff_now);
@@ -429,7 +817,7 @@ impl KoeRuntime {
         let session_reconciled = match result {
             Ok(()) => self
                 .capture
-                .reconcile_session(&self.root, &self.store, &self.device),
+                .reconcile_session(&self.root, &self.store, &self.device, &self.speech),
             Err(ref error) => {
                 self.set_ingest_error(error.clone());
                 false
@@ -475,14 +863,14 @@ impl KoeRuntime {
             && !entry.trash_reconciled
             && !trash_countdown_dirty
             && self.store.state().revision == entry.revision
-            && cap.caption_revision == entry.caption_revision
+            && self.speech.view().caption_revision == entry.caption_revision
             && self.lifecycle_state() == entry.lifecycle
             && !session_reconciled
             && cap.state_fingerprint == entry.capture_state
             && mic_receipt.unchanged
             && self.error == prev_error
             && self.notice == prev_notice
-            && self.capture.speech_projection_fingerprint() == prev_drafts;
+            && self.speech.projection_fingerprint() == prev_drafts;
         PcmIngestReceipt {
             generation: self.generation,
             prev_generation,
@@ -524,9 +912,7 @@ impl KoeRuntime {
             None
         };
         let trash_countdown_dirty = self.trash_countdown_dirty(eff_now, last_projected_now_sec);
-        let session_reconciled = self
-            .capture
-            .reconcile_session(&self.root, &self.store, &self.device);
+        let session_reconciled = self.capture.reconcile_session(&self.root, &self.store, &self.device, &self.speech);
         let post_hook_changed =
             session_reconciled || self.capture.view().state_fingerprint != entry.capture_state;
         let clock_dirty = last_projected_now_sec == 0
@@ -616,7 +1002,7 @@ impl KoeRuntime {
 
     pub(crate) fn release_to_phone_block_reason(&self) -> Option<&'static str> {
         use koe_engine::session::TransferPhaseTag;
-        let is_macos = self.platform.kind == workspace::platform::HostPlatformKind::Macos;
+        let is_macos = self.platform.kind == host::platform::HostPlatformKind::Macos;
         if self.is_quitting() || self.store.requires_reopen() {
             return Some("当前状态暂不可释放录音豆蓝牙控制权");
         }
@@ -735,7 +1121,7 @@ impl KoeRuntime {
         let error = self.error.clone();
         let cap = self.capture.view();
         let capture_state = cap.state_fingerprint;
-        let caption_revision = cap.caption_revision;
+        let caption_revision = self.speech.view().caption_revision;
         let trash_reconciled = if !self.is_quitting() {
             self.reconcile_expired_trash(now)
         } else {
@@ -757,9 +1143,7 @@ impl KoeRuntime {
         entry: RuntimeStepEntry,
         extra_changed: bool,
     ) -> bool {
-        let session_reconciled = self
-            .capture
-            .reconcile_session(&self.root, &self.store, &self.device);
+        let session_reconciled = self.capture.reconcile_session(&self.root, &self.store, &self.device, &self.speech);
         let cap = self.capture.view();
         let changed = extra_changed
             || entry.day_changed
@@ -767,7 +1151,7 @@ impl KoeRuntime {
             || session_reconciled
             || entry.capture_state != cap.state_fingerprint
             || entry.revision != self.store.state().revision
-            || entry.caption_revision != cap.caption_revision
+            || entry.caption_revision != self.speech.view().caption_revision
             || entry.error != self.error
             || entry.lifecycle != self.lifecycle_state();
         if changed {
@@ -851,12 +1235,7 @@ impl KoeRuntime {
         }
         changed |= self.poll_dji(elapsed_ms);
         changed |= self.poll_dji_import();
-        self.tick_local_asr(elapsed_ms);
-        let mut completed = self.poll_offline_speech()
-            | self.reap_stopped_downloaded_worker()
-            | self.drive_downloaded_speech()
-            | self.drive_speech_files()
-            | self.drive_apple_speech()
+        let mut completed = self.poll_speech_timers(elapsed_ms)
             | self.poll_provider()
             | self.poll_captures();
         self.drive_analysis_queue();
@@ -957,7 +1336,7 @@ impl KoeRuntime {
         match action {
             "transcribe" => {
                 if matches!(record.analysis, AnalysisState::Pending { .. })
-                    || self.capture.is_session_active(record_id)
+                    || self.speech.record_status(record_id).is_active
                     || self.processing.has_pending_transcription(record_id)
                 {
                     return Some("already_processing");
@@ -1084,6 +1463,189 @@ impl KoeRuntime {
     #[must_use]
     pub fn mcp_tools_list() -> Value {
         mcp_surface::tools_list()
+    }
+
+    pub(crate) fn live_bean_capture_progress(&self) -> (Option<&str>, u64) {
+        let dev = self.device.view();
+        let (live_record_id, pcm_ms) = self.capture.live_bean_progress(&self.device, &self.speech);
+        let live_duration_ms = if dev.ble_recording_active
+            || matches!(dev.ble_transfer_phase, TransferPhaseTag::StreamingRealtime)
+        {
+            let opus_ms = u64::from(dev.ble_received_slices) * 20;
+            let record_ms = live_record_id
+                .and_then(|id| self.store.record(id))
+                .map_or(0, |r| r.aggregate.duration_ms);
+            opus_ms.max(pcm_ms).max(record_ms)
+        } else {
+            0
+        };
+        (live_record_id, live_duration_ms)
+    }
+
+    pub(crate) fn device_json(&self) -> Value {
+        let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
+        serde_json::to_value(
+            self.device
+                .snapshot_dtos(&self.root, &self.store, live_record_id, live_duration_ms)
+                .0,
+        )
+        .unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn reclaim_cold_opus_wavs(&mut self) {
+        let _ = self.reclaim_cold_opus_wavs_with_budget(
+            recording_assets::OPUS_WAV_HOT_BUDGET_BYTES,
+            None,
+        );
+    }
+
+    pub(crate) fn reclaim_cold_opus_wavs_protecting(&mut self, protected_id: &str) {
+        let _ = self.reclaim_cold_opus_wavs_with_budget(
+            recording_assets::OPUS_WAV_HOT_BUDGET_BYTES,
+            Some(protected_id),
+        );
+    }
+
+    pub(crate) fn reclaim_cold_opus_wavs_with_budget(
+        &mut self,
+        hot_budget_bytes: u64,
+        extra_protected: Option<&str>,
+    ) -> recording_assets::AudioReclaimSummary {
+        let mut protected_ids = BTreeSet::new();
+        for filename in self.active_runtime_audio_filenames() {
+            let stem = filename
+                .strip_suffix(".wav")
+                .or_else(|| filename.strip_suffix(".opus"))
+                .or_else(|| filename.strip_suffix(".capture"))
+                .unwrap_or(&filename);
+            if !stem.is_empty() {
+                protected_ids.insert(stem.to_owned());
+            }
+        }
+        for id in self.selection.active_record_ids().into_iter().flatten() {
+            protected_ids.insert(id.to_owned());
+        }
+        if let Some(id) = extra_protected {
+            protected_ids.insert(id.to_owned());
+        }
+        let mut trashed_ids = BTreeSet::new();
+        for record in self.store.query_records(RecordQuery::All) {
+            let id = &record.aggregate.recording_id;
+            if matches!(record.analysis, AnalysisState::Pending { .. }) {
+                protected_ids.insert(id.clone());
+            }
+            if record.is_trashed() {
+                trashed_ids.insert(id.clone());
+            }
+        }
+        self.device.reclaim_cold_opus_wavs(
+            &self.root,
+            &protected_ids,
+            &trashed_ids,
+            hot_budget_bytes,
+        )
+    }
+
+    pub(crate) fn ensure_opus_preview(&mut self, id: &str) -> Result<bool, String> {
+        let marks_ms: Vec<u64> = self
+            .store
+            .record(id)
+            .map(|r| r.aggregate.bookmarks.clone())
+            .unwrap_or_default();
+        let materialized = self.device.ensure_opus_preview(&self.root, id, &marks_ms)?;
+        if materialized {
+            self.reclaim_cold_opus_wavs_protecting(id);
+            self.refresh_audio_storage_summary();
+        }
+        Ok(materialized)
+    }
+
+    pub(crate) fn maybe_start_auto_offline_pull(&mut self) -> bool {
+        let quitting = self.is_quitting();
+        let (started, skip_error) = self.capture.with_bean_queues_mut(|active, targets| {
+            self.device
+                .maybe_start_auto_offline_pull(&self.root, &self.store, quitting, active, targets)
+        });
+        if let Some(error) = skip_error {
+            self.set_error(error);
+        }
+        started
+    }
+
+    pub(crate) fn save_device_recordings(&mut self, now: u64) -> Result<(), String> {
+        loop {
+            let realtime_group = self
+                .capture
+                .all_day_group(&self.store, command::CaptureOrigin::Bean);
+            let realtime_mode = self
+                .capture
+                .view()
+                .bean_single_shot_mode
+                .map(command::CaptureMode::to_record_mode);
+            let result = self.capture.with_bean_queues_mut(|active, targets| {
+                self.device.save_next_device_recording(SaveRecordingContext {
+                    root: &self.root,
+                    store: &mut self.store,
+                    active,
+                    targets,
+                    realtime_group,
+                    realtime_mode,
+                    now,
+                })
+            });
+            if result.reopen_required {
+                self.processing.mark_reopen_required();
+            }
+            if result.storage_dirty {
+                self.refresh_audio_storage_summary();
+            }
+            let Some(saved) = result.saved? else {
+                break;
+            };
+            if saved.was_trashed {
+                self.clear_undo_trash_for(&saved.id);
+            }
+            self.clear_error();
+            self.notice = Some(saved.notice.into());
+            let had_live = self.capture_saved(&saved.id);
+            self.reclaim_cold_opus_wavs_protecting(&saved.id);
+            self.refresh_audio_storage_summary();
+            if saved.should_auto_transcribe && !had_live {
+                self.processing.enqueue_auto_transcribe([saved.id]);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_bean_meeting_recording(&self) -> bool {
+        let dev = self.device.view();
+        dev.ble_recording_active
+            || dev.ble_awaiting_stop
+            || matches!(dev.ble_transfer_phase, TransferPhaseTag::StreamingRealtime)
+    }
+
+    pub(crate) fn refresh_audio_storage_summary(&mut self) {
+        self.device.invalidate_audio_inventory();
+        self.capture.refresh_audio_storage(&self.root);
+    }
+
+    pub(crate) fn capture_selection(&self) -> CaptureSelection {
+        let dev = self.device.view();
+        self.capture.selection(
+            &dev,
+            &self.platform,
+            self.is_quitting() || self.store.requires_reopen(),
+            self.is_bean_meeting_recording(),
+        )
+    }
+
+    pub(crate) fn bean_control_owner(&self) -> device::BeanControlOwner {
+        self.device
+            .bean_control_owner(self.store.state().ble_auto_connect)
+    }
+
+    pub(crate) fn local_date(&self, epoch: u64) -> Option<chrono::NaiveDate> {
+        self.env.local_date(epoch)
     }
 }
 

@@ -5,7 +5,10 @@ use koe_engine::commands::DeviceCommands;
 use serde_json::{json, Value};
 
 use super::device_bridge_tests::{build_rx_frame, connect_simulated_bean, Sandbox, NOW};
-use crate::*;
+use crate::{KoeRuntime, LocalAsrEffect, McpToolCallState, RecordQuery};
+use koe_client_services::recording_assets;
+use koe_engine::product::{AnalysisStage, AnalysisState, RecordOrigin, SearchScope, SpeechEngine};
+use std::path::Path;
 
 #[test]
 fn mcp_seventeen_tools_cover_full_workspace_and_reject_unknown_or_destructive_actions() {
@@ -231,7 +234,7 @@ fn mcp_seventeen_tools_cover_full_workspace_and_reject_unknown_or_destructive_ac
             Ok(req.operation)
         })
         .unwrap();
-    let job_id = runtime.processing.test_queue_pending_ask(ask_op);
+    let job_id = runtime.processing.test_queue_pending_ask(&mut runtime.job_seq, ask_op);
     assert!(runtime.poll_mcp_ask(10, NOW + 7).is_none());
     runtime.processing.test_push_completed(ProviderEvent {
         operation_id: job_id,
@@ -369,7 +372,7 @@ fn poll_mcp_ask_ignores_unrelated_runtime_error_and_create_note_increments_gener
             Ok(req.operation)
         })
         .unwrap();
-    let job_id = runtime.processing.test_queue_pending_ask(ask_op);
+    let job_id = runtime.processing.test_queue_pending_ask(&mut runtime.job_seq, ask_op);
     runtime.set_error("无关并发操作错误");
     runtime.processing.test_push_completed(ProviderEvent {
         operation_id: job_id,
@@ -392,7 +395,7 @@ fn poll_mcp_ask_ignores_unrelated_runtime_error_and_create_note_increments_gener
             Ok(req.operation)
         })
         .unwrap();
-    let fail_job = runtime.processing.test_queue_pending_ask(fail_op);
+    let fail_job = runtime.processing.test_queue_pending_ask(&mut runtime.job_seq, fail_op);
     runtime.clear_error();
     runtime.processing.test_push_completed(ProviderEvent {
         operation_id: fail_job,

@@ -1,6 +1,7 @@
+use crate::KoeRuntime;
+use koe_client_services::{product_store::RecordQuery, recording_assets};
+use koe_engine::product::{ProductRecord, PurgeReceipt};
 use std::collections::BTreeSet;
-
-use crate::*;
 
 pub(crate) const UNDO_TRASH_WINDOW_MS: u64 = 8_000;
 
@@ -45,7 +46,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn active_runtime_audio_filenames(&self) -> BTreeSet<String> {
-        let mut files = self.capture.active_audio_filenames();
+        let mut files = self.capture.active_audio_filenames(&self.speech);
         for filename in self.device.active_finalized_audio_filenames() {
             files.insert(filename);
         }
@@ -411,7 +412,9 @@ impl KoeRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use koe_engine::product::RecordOrigin;
+    use serde_json::{json, Value};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct Sandbox(PathBuf);

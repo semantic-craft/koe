@@ -5,8 +5,11 @@ use super::blocking::{
     optional_str, optional_u64, required_str,
 };
 use super::{McpToolCallState, McpToolError};
-use crate::*;
-use koe_engine::product::{ItemKind, ReviewState, SourcedItem};
+use crate::projection;
+use crate::KoeRuntime;
+use koe_engine::product::{
+    ItemKind, ProductRecord, RecordOrigin, ReviewState, SearchScope, SourcedItem,
+};
 
 const MCP_RESPONSE_BYTE_BUDGET: usize = 1_200_000;
 const QUOTE_EXCERPT_MAX_JSON_BYTES: usize = 512;
