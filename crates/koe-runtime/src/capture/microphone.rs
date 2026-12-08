@@ -204,7 +204,7 @@ impl KoeRuntime {
                 && (input.id == input_id || (input_id.is_empty() && input.is_default))
         });
         let dji_stereo_split =
-            allow_stereo_split && dji_input && self.dji.is_stereo_split_ready();
+            allow_stereo_split && dji_input && self.device.view().dji_stereo_split_ready;
         let nonce = self.env.next_nonce();
         let id = format!("mic-{now}-{nonce}");
         let mut lanes = BTreeMap::new();
@@ -392,7 +392,7 @@ impl KoeRuntime {
                 m.phase = Phase::Stopping;
             }
             let current_id = m.current_record_id.clone();
-            self.dji.clear_tx_quicknote_trigger_if_matches(&current_id);
+            self.device.clear_dji_quicknote_if_matches(&current_id);
         }
         Ok(())
     }
@@ -709,7 +709,7 @@ impl KoeRuntime {
                 self.platform.mic_recording_label()
             };
             if uses_dji_input {
-                let _ = self.dji_case.remember_dji_live_record(&self.root, &id);
+                let _ = self.device.remember_dji_live_record(&self.root, &id);
             }
             self.commit(|w| {
                 w.insert_record(
@@ -963,7 +963,7 @@ impl KoeRuntime {
             };
             if m.uses_dji_input() {
                 let _ = self
-                    .dji_case
+                    .device
                     .remember_dji_live_record(&self.root, &m.current_record_id);
             }
             self.commit(|w| {
@@ -1119,10 +1119,11 @@ impl KoeRuntime {
                     .saturating_sub(mic.segment_offset_ns / 1_000_000),
             )
         } else {
+            let dev = self.device.view();
             if !self.is_bean_meeting_recording()
-                || self.device.awaiting_stop
-                || self.device.session.transfer.quiet_draining
-                || self.device.session.realtime_paused()
+                || dev.ble_awaiting_stop
+                || dev.ble_quiet_draining
+                || dev.ble_realtime_paused
             {
                 return Err("当前没有进行中的录音".into());
             }
@@ -1139,7 +1140,7 @@ impl KoeRuntime {
         let m = self.active_capture.microphone()?;
         let duration_ms = m.duration_ms();
         let (input_label, input_badge) = if m.uses_dji_input() {
-            (self.dji.display_name(), "DJI 专属".to_string())
+            (self.device.view().dji_display_name, "DJI 专属".to_string())
         } else if m.input_id.is_empty() {
             if let Some(def) = self.capture_studio.inputs.iter().find(|i| i.is_default) {
                 (def.name.clone(), def.transport.badge(&self.platform))

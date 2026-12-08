@@ -2,7 +2,7 @@ use crate::{
     capture::{
         microphone::{MicrophoneStatus, Phase},
         studio::CaptureSelection,
-        ActiveCaptureSession, SingleShotMode,
+        ActiveCaptureSession, AllDayActiveSource, AllDayRun, SingleShotMode,
     },
     command::{CaptureAction, CaptureMode},
     *,
@@ -36,40 +36,142 @@ impl KoeRuntime {
         if !self.active_capture.is_idle() {
             return Err("当前无法开始记录，请检查录音音源或结束当前记录".into());
         }
-        if !self.device.is_connected() {
-            return Err("请先连接录音豆".into());
-        }
         let quitting = self.is_quitting();
-        self.device.reset_failed_transfer_if_idle(quitting);
-        self.ensure_device_idle()?;
-        let outcome = self
-            .device
-            .session
-            .start_realtime_recording(None, now.saturating_mul(1000));
-        self.device.accept(outcome);
-        Ok(())
+        self.device.apply_ble_command(
+            crate::device::BleCommand::StartRecording { quitting, now },
+            &self.env,
+        )
     }
 
     pub(crate) fn stop_device_recording(&mut self) {
-        self.device.stop_recording();
+        let _ = self.device.apply_ble_command(
+            crate::device::BleCommand::StopRecording {
+                only_if_active: false,
+            },
+            &self.env,
+        );
+    }
+
+    pub(crate) fn start_all_day(
+        &mut self,
+        source: &str,
+        input_id: String,
+        now: u64,
+    ) -> Result<(), String> {
+        if self.active_capture.all_day_run().is_some() {
+            return Err("全天听记已在运行".into());
+        }
+        match source {
+            "microphone" => {
+                let session = self.build_microphone_session(input_id, false, None, now, false)?;
+                let id = format!("day-{now}-{}", self.store.state().revision + 1);
+                self.active_capture = ActiveCaptureSession::AllDay {
+                    run: AllDayRun {
+                        id,
+                        stopping: false,
+                    },
+                    source: AllDayActiveSource::Microphone(Box::new(session)),
+                };
+            }
+            "bean" => {
+                self.start_device_recording(now)?;
+                let id = format!("day-{now}-{}", self.store.state().revision + 1);
+                self.active_capture = ActiveCaptureSession::AllDay {
+                    run: AllDayRun {
+                        id,
+                        stopping: false,
+                    },
+                    source: AllDayActiveSource::Bean,
+                };
+            }
+            _ => return Err(format!("请选择 {}或录音豆", self.platform.mic_label())),
+        }
+        self.captures.all_day_vad = None;
+        self.captures.bean_backpressured = false;
+        Ok(())
+    }
+
+    pub(crate) fn stop_all_day(&mut self) -> Result<(), String> {
+        let is_mic = match &mut self.active_capture {
+            ActiveCaptureSession::AllDay { run, source } => {
+                run.stopping = true;
+                !matches!(source, AllDayActiveSource::Bean)
+            }
+            _ => return Ok(()),
+        };
+        if is_mic {
+            self.stop_microphone(false)?;
+        } else {
+            self.stop_device_recording();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reconcile_capture_session(&mut self) -> bool {
+        match &mut self.active_capture {
+            ActiveCaptureSession::Idle | ActiveCaptureSession::SingleShotMic { .. } => false,
+            ActiveCaptureSession::BeanSingleShot { .. } => {
+                if !self.bean_capture_pending() {
+                    self.active_capture = ActiveCaptureSession::Idle;
+                    true
+                } else {
+                    false
+                }
+            }
+            ActiveCaptureSession::AllDay { .. } => {
+                let dev = self.device.view();
+                let bean_idle_stop = !dev.ble_recording_active
+                    && self.captures.active.is_empty()
+                    && !dev.ble_pending_realtime_subscribe;
+                if let ActiveCaptureSession::AllDay { run, source } = &mut self.active_capture {
+                    match source {
+                        AllDayActiveSource::DrainingMicrophone => {
+                            run.stopping = true;
+                        }
+                        AllDayActiveSource::Bean if bean_idle_stop => {
+                            run.stopping = true;
+                        }
+                        AllDayActiveSource::Bean | AllDayActiveSource::Microphone(_) => {}
+                    }
+                }
+                let done = match &self.active_capture {
+                    ActiveCaptureSession::AllDay { run, source } => {
+                        run.stopping
+                            && match source {
+                                AllDayActiveSource::Microphone(_) => false,
+                                AllDayActiveSource::DrainingMicrophone => true,
+                                AllDayActiveSource::Bean => !self.bean_capture_pending(),
+                            }
+                            && self.captures.active.is_empty()
+                            && !self.captures.sessions.iter().any(|(id, _)| {
+                                self.store
+                                    .record(id)
+                                    .and_then(|r| r.all_day.as_ref())
+                                    .is_some_and(|s| s.run_id == run.id)
+                            })
+                    }
+                    _ => false,
+                };
+                if done {
+                    self.captures.all_day_vad = None;
+                    self.active_capture = ActiveCaptureSession::Idle;
+                }
+                done
+            }
+        }
     }
 
     pub(crate) fn bean_capture_pending(&self) -> bool {
         self.is_bean_meeting_recording()
-            || self.device.session.pending_realtime_subscribe
+            || self.device.view().ble_pending_realtime_subscribe
             || !self.captures.bean_frames.is_empty()
             || !self.captures.active.is_empty()
-            || self.device.finalized.iter().any(|recording| {
-                recording.is_realtime
-                    || self
-                        .captures
-                        .targets
-                        .iter()
-                        .any(|(fid, _)| *fid == recording.entry.id)
-                    || self
-                        .unsaved_bean_capture_record_id(recording.entry.id)
-                        .is_some()
-            })
+            || self.device.has_pending_bean_finalized(
+                &self.root,
+                &self.store,
+                &self.captures.active,
+                &self.captures.targets,
+            )
     }
 
     pub(crate) fn start_capture_mode(
@@ -153,10 +255,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn ingest_all_day_bean_ble(&mut self, bytes: &[u8], now: u64) -> bool {
-        if self.device.explicitly_disconnected {
-            return false;
-        }
-        let mut frames = self.device.session.reassemble_ble_frames(bytes).into_iter();
+        let mut frames = self.device.reassemble_ble_frames(bytes).into_iter();
         let mut changed = frames.len() != 0;
         loop {
             let room = MAX_DEFERRED_BEAN_FRAMES - self.captures.bean_frames.len();
@@ -194,10 +293,8 @@ impl KoeRuntime {
     }
 
     fn apply_all_day_bean_frame(&mut self, frame: &DecodedPacket, now: u64) -> bool {
-        let was_paused = self.device.session.realtime_paused();
-        let outcome = self.device.session.ingest_ble_frame(frame, now);
-        let changed = self.device.accept(outcome);
-        if was_paused != self.device.session.realtime_paused() {
+        let (changed, pause_toggled) = self.device.ingest_ble_frame(frame, now);
+        if pause_toggled {
             if let Some(vad) = &mut self.captures.all_day_vad {
                 vad.on_pause_resume();
             }
@@ -226,13 +323,10 @@ impl KoeRuntime {
             && self.is_bean_meeting_recording()
             && matches!(action, CaptureAction::Pause | CaptureAction::Resume)
         {
-            let frame = self
-                .device
-                .session
-                .set_realtime_paused(matches!(action, CaptureAction::Pause))
-                .ok_or("当前录音豆状态无法暂停或继续")?;
-            self.device.outbound.push(frame);
-            return Ok(());
+            return self.device.apply_ble_command(
+                crate::device::BleCommand::SetRealtimePaused(matches!(action, CaptureAction::Pause)),
+                &self.env,
+            );
         }
         match action {
             CaptureAction::Pause => self.pause_microphone(),
@@ -314,16 +408,17 @@ impl KoeRuntime {
             .active_capture
             .active_capture_mode_tag(self.is_bean_meeting_recording())
         {
-            if can_control && self.device.awaiting_stop {
+            let dev = self.device.view();
+            if can_control && dev.ble_awaiting_stop {
                 actions.push(CaptureAction::RetryStop);
             } else if can_control
                 && self.is_bean_meeting_recording()
-                && !self.device.session.transfer.quiet_draining
+                && !dev.ble_quiet_draining
             {
                 if self.platform.kind == crate::workspace::platform::HostPlatformKind::Android
                     && !self.captures.active.is_empty()
                 {
-                    actions.push(if self.device.session.realtime_paused() {
+                    actions.push(if dev.ble_realtime_paused {
                         CaptureAction::Resume
                     } else {
                         CaptureAction::Pause
@@ -336,20 +431,17 @@ impl KoeRuntime {
                 mic_fallback_label = self.platform.mic_label();
                 mic_fallback_label.as_str()
             } else {
-                self.device
-                    .device_name
-                    .as_deref()
-                    .unwrap_or("Soundcore Work")
+                dev.ble_device_name.unwrap_or("Soundcore Work")
             };
             return json!(ActiveCapture {
                 mode,
-                phase: if self.device.awaiting_stop
-                    || self.device.session.transfer.quiet_draining
+                phase: if dev.ble_awaiting_stop
+                    || dev.ble_quiet_draining
                     || run.is_some_and(|r| r.stopping)
                     || !self.is_bean_meeting_recording()
                 {
                     "stopping"
-                } else if self.device.session.realtime_paused() {
+                } else if dev.ble_realtime_paused {
                     "paused"
                 } else if self.captures.active.is_empty() {
                     "starting"

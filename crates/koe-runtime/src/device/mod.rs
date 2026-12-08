@@ -1,9 +1,21 @@
-pub(crate) mod custody;
-pub(crate) mod dji;
-pub(crate) mod dji_case;
+mod custody;
+mod dji;
+mod dji_case;
+mod replay;
 
+pub(crate) use dji::{DjiSettingInput, DjiSnapshotDto, DjiUsbAdapterEvent};
+pub(crate) use dji_case::{DjiRecordingSource, DjiVolumeBatch, DjiVolumeDescriptor};
+pub(crate) use replay::BleReplay;
+
+use crate::observability::{
+    env::RuntimeEnv,
+    flight_recorder::{FlightRecorder, ScrubbedBleFrame},
+};
+use koe_client_services::product_store::ProductStore;
 use koe_engine::{
     commands::DeviceCommands,
+    frame::DecodedPacket,
+    product::{ProductError, ProductWorkspace},
     session::{
         CaptureEvent, ConnectionPhaseTag, FinalizedRecording, SessionIngestOutcome,
         TransferPhaseTag, TransferSnapshot, TransportSession,
@@ -11,9 +23,10 @@ use koe_engine::{
 };
 use serde::Serialize;
 use serde_json::Value;
+use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum DeviceModalState {
+enum DeviceModalState {
     #[default]
     Hidden,
     ConnectGuide,
@@ -22,15 +35,15 @@ pub(crate) enum DeviceModalState {
     },
 }
 
-pub(crate) struct OnboardingStepSpec {
-    pub title: &'static str,
-    pub subtitle: &'static str,
-    pub image_name: &'static str,
-    pub highlight_target: &'static str,
-    pub primary_label: &'static str,
+struct OnboardingStepSpec {
+    title: &'static str,
+    subtitle: &'static str,
+    image_name: &'static str,
+    highlight_target: &'static str,
+    primary_label: &'static str,
 }
 
-pub(crate) const ONBOARDING_STEPS: [OnboardingStepSpec; 5] = [
+const ONBOARDING_STEPS: [OnboardingStepSpec; 5] = [
     OnboardingStepSpec { title: "连接成功", subtitle: "录音豆与充电仓已就绪", image_name: "guide_connect_device", highlight_target: "none", primary_label: "继续" },
     OnboardingStepSpec { title: "开始录音", subtitle: "按一下录音豆侧边按键即可开始或结束录音", image_name: "guide_record", highlight_target: "record_button", primary_label: "下一步" },
     OnboardingStepSpec { title: "标记重点", subtitle: "录音过程中双击录音豆正面面板，自动标记关键时刻", image_name: "guide_mark", highlight_target: "center", primary_label: "下一步" },
@@ -38,21 +51,23 @@ pub(crate) const ONBOARDING_STEPS: [OnboardingStepSpec; 5] = [
     OnboardingStepSpec { title: "下载录音", subtitle: "连接 Koe 后自动同步录音目录并取回音频生成纪要", image_name: "guide_sync", highlight_target: "none", primary_label: "我知道了" },
 ];
 
-pub(crate) struct DeviceRuntime {
-    pub session: TransportSession,
-    pub awaiting_stop: bool,
-    pub connection: Option<String>,
-    pub device_name: Option<String>,
-    pub modal: DeviceModalState,
-    pub guide_user_requested: bool,
-    pub onboarding_shown_in_session: bool,
-    pub outbound: Vec<Vec<u8>>,
-    pub finalized: Vec<FinalizedRecording>,
-    pub explicitly_disconnected: bool,
-    pub explicit_disconnect_count: u64,
-    pub captures: std::collections::VecDeque<CaptureEvent>,
-    pub auto_pull_attempted: std::collections::BTreeSet<u32>,
-    pub(crate) throttle_ble_progress: bool,
+pub(crate) struct DeviceHub {
+    dji_case: dji_case::DjiCase,
+    dji: dji::DjiRuntime,
+    session: TransportSession,
+    awaiting_stop: bool,
+    connection: Option<String>,
+    device_name: Option<String>,
+    modal: DeviceModalState,
+    guide_user_requested: bool,
+    onboarding_shown_in_session: bool,
+    outbound: Vec<Vec<u8>>,
+    finalized: Vec<FinalizedRecording>,
+    explicitly_disconnected: bool,
+    explicit_disconnect_count: u64,
+    captures: std::collections::VecDeque<CaptureEvent>,
+    auto_pull_attempted: std::collections::BTreeSet<u32>,
+    throttle_ble_progress: bool,
     immediate_ble_change: bool,
     pending_start_ms: u64,
     handshake_retry_ms: u64,
@@ -61,57 +76,8 @@ pub(crate) struct DeviceRuntime {
     audio_inventory_cache: custody::AudioInventoryCache,
 }
 
-impl DeviceRuntime {
-    pub(crate) fn invalidate_audio_inventory_cache(&self) {
-        self.audio_inventory_cache.invalidate();
-    }
-
-    pub(crate) fn decoder_factory(&self) -> Option<koe_engine::wav::OpusDecoderFactory> {
-        self.session.decoder_factory()
-    }
-
-    pub(super) fn audio_inventory(
-        &self,
-        root: &std::path::Path,
-    ) -> Option<std::sync::Arc<std::collections::HashMap<String, u8>>> {
-        self.audio_inventory_cache.get_or_scan(root)
-    }
-
-    #[cfg(test)]
-    pub(super) fn audio_inventory_scan_count(&self) -> usize {
-        self.audio_inventory_cache.scan_count()
-    }
-}
-
-impl Default for DeviceRuntime {
-    fn default() -> Self {
-        Self {
-            session: TransportSession::with_decoder_factory(Some(koe_opus::create_libopus_decoder)),
-            awaiting_stop: false,
-            connection: None,
-            device_name: None,
-            modal: DeviceModalState::Hidden,
-            guide_user_requested: false,
-            onboarding_shown_in_session: false,
-            outbound: Vec::new(),
-            finalized: Vec::new(),
-            explicitly_disconnected: false,
-            explicit_disconnect_count: 0,
-            captures: Default::default(),
-            auto_pull_attempted: Default::default(),
-            throttle_ble_progress: true,
-            immediate_ble_change: false,
-            pending_start_ms: 0,
-            handshake_retry_ms: 0,
-            handshake_retried: false,
-            status_poll_elapsed_ms: 0,
-            audio_inventory_cache: custody::AudioInventoryCache::default(),
-        }
-    }
-}
-
-impl DeviceRuntime {
-    pub(super) fn reset_failed_transfer_if_idle(&mut self, quitting: bool) {
+impl DeviceHub {
+    fn reset_failed_transfer_if_idle(&mut self, quitting: bool) {
         if !quitting
             && matches!(
                 self.session.transfer.phase,
@@ -122,7 +88,7 @@ impl DeviceRuntime {
         }
     }
 
-    pub fn stop_recording(&mut self) {
+    fn stop_recording(&mut self) {
         if self.awaiting_stop {
             self.outbound.push(DeviceCommands::pause_record());
             return;
@@ -134,11 +100,11 @@ impl DeviceRuntime {
         self.accept(outcome);
     }
 
-    pub fn is_connected(&self) -> bool {
+    pub(super) fn is_connected(&self) -> bool {
         self.session.status().authenticated
     }
 
-    pub fn open_guide(&mut self) {
+    fn open_guide(&mut self) {
         if self.is_connected() {
             self.modal = DeviceModalState::Onboarding { step: 0 };
             self.outbound.push(DeviceCommands::get_device_info());
@@ -148,7 +114,7 @@ impl DeviceRuntime {
         }
     }
 
-    pub fn onboarding_next(&mut self) {
+    fn onboarding_next(&mut self) {
         self.modal = match self.modal {
             DeviceModalState::Onboarding { step }
                 if usize::from(step) + 1 < ONBOARDING_STEPS.len() =>
@@ -160,17 +126,17 @@ impl DeviceRuntime {
         self.guide_user_requested = false;
     }
 
-    pub fn close_guide(&mut self) {
+    fn close_guide(&mut self) {
         self.modal = DeviceModalState::Hidden;
         self.guide_user_requested = false;
     }
 
-    pub fn refresh(&mut self) {
+    fn refresh(&mut self) {
         self.auto_pull_attempted.clear();
         self.outbound.extend(self.session.refresh_frames());
     }
 
-    pub fn disconnect(&mut self) {
+    fn disconnect(&mut self) {
         self.explicitly_disconnected = true;
         self.explicit_disconnect_count = self.explicit_disconnect_count.saturating_add(1);
         self.connection = None;
@@ -217,12 +183,12 @@ impl DeviceRuntime {
         }
     }
 
-    pub fn event(
+    fn event(
         &mut self,
         event: &str,
         connection: &str,
         device_name: Option<&str>,
-        env: &crate::observability::env::RuntimeEnv,
+        env: &RuntimeEnv,
     ) -> Result<(), String> {
         if let Some(name) = device_name.map(str::trim).filter(|s| !s.is_empty()) {
             self.device_name = Some(name.replace('·', " "));
@@ -277,16 +243,7 @@ impl DeviceRuntime {
         Ok(())
     }
 
-    pub(crate) fn transfer_state(&self) -> TransferSnapshot {
-        self.session.transfer_snapshot()
-    }
-
-    pub(crate) fn begin_ble_step(&mut self) -> TransferSnapshot {
-        self.immediate_ble_change = false;
-        self.transfer_state()
-    }
-
-    pub(crate) fn ble_progress_changed(
+    fn ble_progress_changed(
         &self,
         before: &TransferSnapshot,
         changed: bool,
@@ -301,7 +258,7 @@ impl DeviceRuntime {
                 .ble_progress_changed(before, changed, file_head_parsed)
     }
 
-    pub fn ingest(&mut self, bytes: &[u8], now: u64) -> bool {
+    fn ingest(&mut self, bytes: &[u8], now: u64) -> bool {
         if self.explicitly_disconnected {
             return false;
         }
@@ -309,7 +266,7 @@ impl DeviceRuntime {
         self.accept(outcome)
     }
 
-    pub fn tick(&mut self, elapsed_ms: u64, now: u64) -> Result<bool, String> {
+    fn tick(&mut self, elapsed_ms: u64, now: u64) -> Result<bool, String> {
         let status = self.session.status();
         if status.awaiting_realtime_start {
             self.pending_start_ms = self.pending_start_ms.saturating_add(elapsed_ms);
@@ -354,7 +311,7 @@ impl DeviceRuntime {
         Ok(changed)
     }
 
-    pub fn accept(&mut self, outcome: SessionIngestOutcome) -> bool {
+    fn accept(&mut self, outcome: SessionIngestOutcome) -> bool {
         let changed = outcome != SessionIngestOutcome::default();
         self.immediate_ble_change |= changed
             && (outcome.slices_unpacked_count == 0
@@ -401,6 +358,42 @@ impl DeviceRuntime {
             self.finalized.push(recording);
         }
         self.immediate_ble_change |= self.session.drain_capture_events(&mut self.captures);
+    }
+
+    fn invalidate_audio_inventory_cache(&self) {
+        self.audio_inventory_cache.invalidate();
+    }
+
+    fn decoder_factory(&self) -> Option<koe_engine::wav::OpusDecoderFactory> {
+        self.session.decoder_factory()
+    }
+
+    fn audio_inventory(
+        &self,
+        root: &Path,
+    ) -> Option<std::sync::Arc<std::collections::HashMap<String, u8>>> {
+        self.audio_inventory_cache.get_or_scan(root)
+    }
+
+    #[cfg(test)]
+    fn audio_inventory_scan_count(&self) -> usize {
+        self.audio_inventory_cache.scan_count()
+    }
+
+    fn is_busy(&self) -> bool {
+        self.awaiting_stop
+            || self.session.device_recording_active
+            || matches!(
+                self.session.transfer.phase,
+                TransferPhaseTag::PullingOffline | TransferPhaseTag::StreamingRealtime
+            )
+            || self.session.is_offline_pull_suspended()
+    }
+
+    fn catalog_can_salvage(&self, file_id: u32) -> bool {
+        self.session.iter_catalog().any(|entry| {
+            entry.file_id == file_id && entry.has_duration() && entry.end_time != Some(0)
+        })
     }
 }
 
@@ -461,19 +454,311 @@ pub(crate) struct DeviceDto<'a> {
     guide: Option<GuideDto>,
 }
 
-impl crate::KoeRuntime {
-    pub(crate) fn device_json(&self) -> Value {
-        let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
-        serde_json::to_value(self.device_dto(live_record_id, live_duration_ms))
-            .unwrap_or(Value::Null)
+pub(crate) struct DeviceView<'a> {
+    pub ble_connected: bool,
+    pub ble_busy: bool,
+    pub ble_device_name: Option<&'a str>,
+    pub ble_connection_phase: ConnectionPhaseTag,
+    pub ble_transfer: TransferSnapshot,
+    pub ble_transfer_phase: TransferPhaseTag,
+    pub ble_quiet_draining: bool,
+    pub ble_awaiting_stop: bool,
+    pub ble_recording_active: bool,
+    pub ble_realtime_paused: bool,
+    pub ble_pending_realtime_subscribe: bool,
+    pub ble_offline_pull_suspended: bool,
+    pub ble_has_pending_transfer_or_subscribe: bool,
+    pub ble_has_pending_captures_or_finalized: bool,
+    pub ble_received_slices: u32,
+    pub ble_realtime_file_id: Option<u32>,
+    pub ble_throttle_progress: bool,
+    pub dji_connected: bool,
+    pub dji_audio_ready: bool,
+    pub dji_stereo_split_ready: bool,
+    pub dji_has_charging_tx: bool,
+    pub dji_display_name: String,
+    pub dji_online_tx_summary: Option<String>,
+    pub dji_case_has_volumes: bool,
+    pub dji_case_importing: bool,
+    pub dji_case_picker_summary: (Option<String>, Option<String>),
+}
+
+pub(crate) enum BleCommand<'a> {
+    AdapterEvent {
+        event: &'a str,
+        connection_id: &'a str,
+        device_name: Option<&'a str>,
+    },
+    Disconnect,
+    ResetFailedIfIdle {
+        quitting: bool,
+    },
+    OpenGuide,
+    OnboardingNext,
+    CloseGuide,
+    Refresh,
+    StartRecording {
+        quitting: bool,
+        now: u64,
+    },
+    StopRecording {
+        only_if_active: bool,
+    },
+    SetRealtimePaused(bool),
+    ClearAutoPullAttempts,
+    SetProgressThrottling(bool),
+}
+
+pub(crate) struct BeanCaptureStepInfo {
+    pub realtime_file_matches: bool,
+    pub total_slice_offset: u32,
+    pub received_slices: u32,
+    pub is_last_audio_for_file: bool,
+    pub queued_samples: u64,
+    pub has_realtime_finalized_for_file: bool,
+}
+
+impl DeviceHub {
+    pub(crate) fn open(root: &Path) -> Result<Self, String> {
+        Ok(Self {
+            dji_case: dji_case::DjiCase::open(root)?,
+            dji: dji::DjiRuntime::default(),
+            session: TransportSession::with_decoder_factory(Some(koe_opus::create_libopus_decoder)),
+            awaiting_stop: false,
+            connection: None,
+            device_name: None,
+            modal: DeviceModalState::Hidden,
+            guide_user_requested: false,
+            onboarding_shown_in_session: false,
+            outbound: Vec::new(),
+            finalized: Vec::new(),
+            explicitly_disconnected: false,
+            explicit_disconnect_count: 0,
+            captures: Default::default(),
+            auto_pull_attempted: Default::default(),
+            throttle_ble_progress: true,
+            immediate_ble_change: false,
+            pending_start_ms: 0,
+            handshake_retry_ms: 0,
+            handshake_retried: false,
+            status_poll_elapsed_ms: 0,
+            audio_inventory_cache: custody::AudioInventoryCache::default(),
+        })
     }
 
-    pub(crate) fn device_dto<'a>(
+    pub(crate) fn view(&self) -> DeviceView<'_> {
+        let session = &self.session;
+        let status = session.status();
+        DeviceView {
+            ble_connected: self.is_connected(),
+            ble_busy: self.is_busy(),
+            ble_device_name: self.device_name.as_deref(),
+            ble_connection_phase: session.connection_phase,
+            ble_transfer: session.transfer_snapshot(),
+            ble_transfer_phase: session.transfer.phase,
+            ble_quiet_draining: session.transfer.quiet_draining,
+            ble_awaiting_stop: self.awaiting_stop,
+            ble_recording_active: session.device_recording_active,
+            ble_realtime_paused: session.realtime_paused(),
+            ble_pending_realtime_subscribe: session.pending_realtime_subscribe,
+            ble_offline_pull_suspended: session.is_offline_pull_suspended(),
+            ble_has_pending_transfer_or_subscribe: status.has_pending_transfer_or_subscribe,
+            ble_has_pending_captures_or_finalized: !self.finalized.is_empty()
+                || !self.captures.is_empty(),
+            ble_received_slices: session.received_slice_count(),
+            ble_realtime_file_id: status.realtime_file_id,
+            ble_throttle_progress: self.throttle_ble_progress,
+            dji_connected: self.dji.is_connected(),
+            dji_audio_ready: self.dji.is_audio_ready(),
+            dji_stereo_split_ready: self.dji.is_stereo_split_ready(),
+            dji_has_charging_tx: self.dji.has_charging_tx(),
+            dji_display_name: self.dji.display_name(),
+            dji_online_tx_summary: self.dji.online_tx_summary(),
+            dji_case_has_volumes: self.dji_case.has_volumes(),
+            dji_case_importing: self.dji_case.importing(),
+            dji_case_picker_summary: self.dji_case.picker_summary(),
+        }
+    }
+
+    pub(crate) fn live_bean_record_id<'a>(
+        &self,
+        active: &'a std::collections::BTreeMap<u32, String>,
+    ) -> Option<&'a str> {
+        active
+            .iter()
+            .find(|&(&fid, _)| self.session.is_file_in_flight(fid))
+            .map(|(_, id)| id)
+            .or_else(|| active.values().next())
+            .map(String::as_str)
+    }
+
+    pub(crate) fn ble_event_changes_link(&self, event: &str, connection_id: &str) -> bool {
+        let current = self.connection.as_deref() == Some(connection_id);
+        match event {
+            "connecting" => true,
+            "disconnected" => current,
+            "ready" => current && self.session.connection_phase != ConnectionPhaseTag::Scanning,
+            "scanning" => !self.is_connected(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn apply_ble_command(
+        &mut self,
+        cmd: BleCommand<'_>,
+        env: &RuntimeEnv,
+    ) -> Result<(), String> {
+        match cmd {
+            BleCommand::AdapterEvent {
+                event,
+                connection_id,
+                device_name,
+            } => self.event(event, connection_id, device_name, env)?,
+            BleCommand::Disconnect => self.disconnect(),
+            BleCommand::ResetFailedIfIdle { quitting } => {
+                self.reset_failed_transfer_if_idle(quitting);
+            }
+            BleCommand::OpenGuide => self.open_guide(),
+            BleCommand::OnboardingNext => self.onboarding_next(),
+            BleCommand::CloseGuide => self.close_guide(),
+            BleCommand::Refresh => self.refresh(),
+            BleCommand::StartRecording { quitting, now } => {
+                if !self.is_connected() {
+                    return Err("请先连接录音豆".into());
+                }
+                self.reset_failed_transfer_if_idle(quitting);
+                if self.is_busy() {
+                    return Err("请等待当前录音取回或录制结束".into());
+                }
+                let outcome = self
+                    .session
+                    .start_realtime_recording(None, now.saturating_mul(1000));
+                self.accept(outcome);
+            }
+            BleCommand::StopRecording { only_if_active } => {
+                let session = &self.session;
+                let active = self.awaiting_stop
+                    || session.device_recording_active
+                    || session.pending_realtime_subscribe
+                    || (session.active_is_realtime && !session.transfer.quiet_draining);
+                if !only_if_active || active {
+                    self.stop_recording();
+                }
+            }
+            BleCommand::SetRealtimePaused(paused) => {
+                let frame = self
+                    .session
+                    .set_realtime_paused(paused)
+                    .ok_or("当前录音豆状态无法暂停或继续")?;
+                self.outbound.push(frame);
+            }
+            BleCommand::ClearAutoPullAttempts => {
+                self.auto_pull_attempted.clear();
+            }
+            BleCommand::SetProgressThrottling(throttled) => {
+                self.throttle_ble_progress = throttled;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn download_ble_file(
+        &mut self,
+        file_id: u32,
+        quitting: bool,
+        on_catalog_match: impl FnOnce(u32) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("请先连接录音豆".into());
+        }
+        self.reset_failed_transfer_if_idle(quitting);
+        if self.is_busy() {
+            return Err("请等待当前录音取回或录制结束".into());
+        }
+        let entry = self
+            .session
+            .iter_catalog()
+            .find(|v| v.file_id == file_id)
+            .cloned()
+            .ok_or("设备上没有这条录音")?;
+        on_catalog_match(file_id)?;
+        let frame = self
+            .session
+            .begin_offline_pull(file_id, entry.duration_ms);
+        self.outbound.push(frame);
+        Ok(())
+    }
+
+    pub(crate) fn prepare_ble_flight_record(
+        &self,
+        bytes: &[u8],
+        recorder: &mut FlightRecorder,
+    ) -> (Vec<ScrubbedBleFrame>, usize) {
+        recorder.prepare_ble_chunk(bytes, &self.session, self.explicitly_disconnected)
+    }
+
+    pub(crate) fn ingest_ble_chunk(&mut self, bytes: &[u8], now: u64) -> bool {
+        self.ingest(bytes, now)
+    }
+
+    pub(crate) fn finish_ble_chunk_progress(
+        &mut self,
+        before: &TransferSnapshot,
+        changed: bool,
+        file_head_parsed: bool,
+    ) -> bool {
+        self.ble_progress_changed(before, changed, file_head_parsed)
+    }
+
+    pub(crate) fn begin_ble_step(&mut self) -> TransferSnapshot {
+        self.immediate_ble_change = false;
+        self.session.transfer_snapshot()
+    }
+
+    pub(crate) fn reassemble_ble_frames(&mut self, bytes: &[u8]) -> Vec<DecodedPacket> {
+        if self.explicitly_disconnected {
+            return Vec::new();
+        }
+        self.session.reassemble_ble_frames(bytes)
+    }
+
+    pub(crate) fn ingest_ble_frame(&mut self, frame: &DecodedPacket, now: u64) -> (bool, bool) {
+        let was_paused = self.session.realtime_paused();
+        let outcome = self.session.ingest_ble_frame(frame, now);
+        let changed = self.accept(outcome);
+        let pause_toggled = was_paused != self.session.realtime_paused();
+        (changed, pause_toggled)
+    }
+
+    pub(crate) fn tick_ble(&mut self, elapsed_ms: u64, now: u64) -> Result<bool, String> {
+        self.tick(elapsed_ms, now)
+    }
+
+    pub(crate) fn drain_outbound_ble(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.outbound)
+    }
+
+    pub(crate) fn snapshot_dtos<'a>(
         &'a self,
+        root: &Path,
+        store: &'a ProductStore,
+        live_record_id: Option<&'a str>,
+        live_duration_ms: u64,
+    ) -> (DeviceDto<'a>, DjiSnapshotDto) {
+        (
+            self.device_dto(root, store, live_record_id, live_duration_ms),
+            self.dji.snapshot(self.dji_case.snapshot()),
+        )
+    }
+
+    fn device_dto<'a>(
+        &'a self,
+        root: &Path,
+        store: &'a ProductStore,
         live_record_id: Option<&'a str>,
         live_duration_ms: u64,
     ) -> DeviceDto<'a> {
-        let device = &self.device.session;
+        let device = &self.session;
         let (device_phase, device_state) = match device.connection_phase {
             ConnectionPhaseTag::Disconnected => ("disconnected", "未连接"),
             ConnectionPhaseTag::Scanning => ("scanning", "正在查找录音豆"),
@@ -482,7 +767,7 @@ impl crate::KoeRuntime {
             ConnectionPhaseTag::Connected => ("connected", "已连接"),
         };
         let session_status = device.status();
-        let connected = self.device.is_connected();
+        let connected = self.is_connected();
         let telemetry = session_status.telemetry;
         let battery_pct = telemetry.as_ref().and_then(|t| t.battery_percent);
         let box_battery_pct = telemetry.as_ref().and_then(|t| t.box_battery_percent);
@@ -499,12 +784,8 @@ impl crate::KoeRuntime {
                 _ => "已就绪".to_string(),
             },
         };
-        let device_name = self
-            .device
-            .device_name
-            .as_deref()
-            .unwrap_or("Soundcore Work");
-        let file_index = self.catalog_record_index();
+        let device_name = self.device_name.as_deref().unwrap_or("Soundcore Work");
+        let file_index = self.catalog_record_index(root, store);
         let files = device
             .iter_catalog()
             .map(|file| {
@@ -541,7 +822,7 @@ impl crate::KoeRuntime {
                 TransferPhaseTag::Failed => "failed",
             }
         };
-        let device_busy = self.is_device_busy();
+        let device_busy = self.is_busy();
         let device_recording = device.device_recording_active;
         let teardown_stop_frames_hex = if device_recording {
             vec![koe_engine::prng::to_hex_upper(
@@ -567,7 +848,7 @@ impl crate::KoeRuntime {
             status_detail,
             connected,
             busy: device_busy,
-            stopping: self.device.awaiting_stop,
+            stopping: self.awaiting_stop,
             recording: device_recording,
             transfer_phase,
             transfer_error_code: device.transfer.error_code,
@@ -586,10 +867,101 @@ impl crate::KoeRuntime {
             storage_used_ratio,
             files,
             progress,
-            auto_connect: self.store.state().ble_auto_connect,
-            explicit_disconnect_count: self.device.explicit_disconnect_count,
+            auto_connect: store.state().ble_auto_connect,
+            explicit_disconnect_count: self.explicit_disconnect_count,
             teardown_stop_frames_hex,
-            guide: self.device.guide_dto(),
+            guide: self.guide_dto(),
         }
+    }
+}
+
+pub(super) fn transact_store<T>(
+    store: &mut ProductStore,
+    reopen_required: &mut bool,
+    change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+) -> Result<T, String> {
+    store.transact(change).map_err(|e| {
+        if matches!(
+            e,
+            koe_client_services::product_store::StoreError::CommitUncertain(_)
+                | koe_client_services::product_store::StoreError::Unavailable
+        ) {
+            *reopen_required = true;
+        }
+        e.to_string()
+    })
+}
+
+#[cfg(test)]
+impl DeviceHub {
+    pub(crate) fn test_session(&self) -> &TransportSession {
+        &self.session
+    }
+
+    pub(crate) fn test_session_mut(&mut self) -> &mut TransportSession {
+        &mut self.session
+    }
+
+    pub(crate) fn test_captures_mut(&mut self) -> &mut std::collections::VecDeque<CaptureEvent> {
+        &mut self.captures
+    }
+
+    pub(crate) fn test_finalized(&self) -> &[FinalizedRecording] {
+        &self.finalized
+    }
+
+    pub(crate) fn test_finalized_mut(&mut self) -> &mut Vec<FinalizedRecording> {
+        &mut self.finalized
+    }
+
+    pub(crate) fn test_set_connection(&mut self, conn: Option<String>) {
+        self.connection = conn;
+    }
+
+    pub(crate) fn test_is_connected(&self) -> bool {
+        self.is_connected()
+    }
+
+    pub(crate) fn test_refresh(&mut self) {
+        self.refresh();
+    }
+
+    pub(crate) fn test_collect_finalized(&mut self) {
+        self.collect_finalized();
+    }
+
+    pub(crate) fn test_accept(&mut self, outcome: SessionIngestOutcome) -> bool {
+        self.accept(outcome)
+    }
+
+    pub(crate) fn test_decoder_factory(&self) -> Option<koe_engine::wav::OpusDecoderFactory> {
+        self.decoder_factory()
+    }
+
+    pub(crate) fn test_audio_inventory(
+        &self,
+        root: &Path,
+    ) -> Option<std::sync::Arc<std::collections::HashMap<String, u8>>> {
+        self.audio_inventory(root)
+    }
+
+    pub(crate) fn test_audio_inventory_scan_count(&self) -> usize {
+        self.audio_inventory_scan_count()
+    }
+
+    pub(crate) fn test_invalidate_audio_inventory(&self) {
+        self.invalidate_audio_inventory_cache();
+    }
+}
+
+impl crate::KoeRuntime {
+    pub(crate) fn device_json(&self) -> Value {
+        let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
+        serde_json::to_value(
+            self.device
+                .snapshot_dtos(&self.root, &self.store, live_record_id, live_duration_ms)
+                .0,
+        )
+        .unwrap_or(Value::Null)
     }
 }

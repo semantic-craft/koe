@@ -1,25 +1,7 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
 module-cycle koe_runtime::capture,koe_runtime::command,koe_runtime::device,koe_runtime::dispatch,koe_runtime::observability,koe_runtime::processing,koe_runtime::projection,koe_runtime::speech,koe_runtime::workspace
-module-cycle koe_runtime::capture::all_day,koe_runtime::capture::flow,koe_runtime::capture::microphone,koe_runtime::capture::studio
-tangle koe_runtime::KoeRuntime,koe_runtime::observability::flight_recorder::BleReplay
-field-leak koe_runtime::capture::live_minutes::LiveMinutesSchedule::elapsed_ms
-field-leak koe_runtime::capture::live_minutes::LiveMinutesSchedule::last_request_at
-field-leak koe_runtime::capture::live_minutes::LiveMinutesSchedule::requested_revision
-field-leak koe_runtime::device::DeviceRuntime::auto_pull_attempted
-field-leak koe_runtime::device::DeviceRuntime::captures
-field-leak koe_runtime::device::DeviceRuntime::finalized
-field-leak koe_runtime::device::DeviceRuntime::outbound
-field-leak koe_runtime::device::DeviceRuntime::session
-field-leak koe_runtime::device::DeviceRuntime::throttle_ble_progress
-field-leak koe_runtime::observability::env::RuntimeEnv::clock
-field-leak koe_runtime::observability::flight_recorder::FlightRecorder::pending_poll_elapsed_ms
-field-leak koe_runtime::observability::flight_recorder::FlightRecorder::replay_bean_checkpoints
-field-leak koe_runtime::observability::flight_recorder::FlightRecorder::replay_bean_streams
-field-leak koe_runtime::observability::flight_recorder::FlightRecorder::replay_discarded_bytes
 shallow-module koe_runtime::capture
-shallow-module koe_runtime::device
-shallow-module koe_runtime::mcp_surface
 shallow-module koe_runtime::processing
 wide-directory crates/koe-runtime/tests/
 long-file crates/koe-runtime/src/tests/mcp_device_tests.rs

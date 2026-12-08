@@ -389,394 +389,367 @@ fn paginate_record_detail(
     detail
 }
 
-impl KoeRuntime {
-    pub(super) fn is_mcp_read_tool(name: &str) -> bool {
-        matches!(
-            name,
-            "search"
-                | "get_today_brief"
-                | "list_records"
-                | "get_record"
-                | "ask"
-                | "list_review_items"
-                | "device_status"
-                | "poll_updates"
-        )
-    }
+pub(in crate::mcp_surface) fn is_read_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "search"
+            | "get_today_brief"
+            | "list_records"
+            | "get_record"
+            | "ask"
+            | "list_review_items"
+            | "device_status"
+            | "poll_updates"
+    )
+}
 
-    pub(super) fn call_mcp_read_tool(
-        &mut self,
-        name: &str,
-        obj: &Map<String, Value>,
-        now: u64,
-    ) -> Result<McpToolCallState, McpToolError> {
-        match name {
-            "search" => {
-                ensure_allowed_keys(obj, &["query", "record_id", "limit"])?;
-                let query = required_str(obj, "query")?;
-                let scope = optional_scope(obj)?;
-                let limit = optional_limit(obj, 10)?;
-                if query.trim().is_empty() {
-                    return Ok(McpToolCallState::Completed(Err("请输入搜索内容".into())));
-                }
-                let result = self
-                    .store
-                    .search(&scope, query, limit)
-                    .map(|evidence| {
-                        json!({
-                            "query": query,
-                            "sources": evidence.iter().map(evidence_json).collect::<Vec<_>>()
-                        })
-                    })
-                    .map_err(|e| e.to_string());
-                Ok(McpToolCallState::Completed(result))
+pub(in crate::mcp_surface) fn call_read_tool(
+    rt: &mut KoeRuntime,
+    name: &str,
+    obj: &Map<String, Value>,
+    now: u64,
+) -> Result<McpToolCallState, McpToolError> {
+    match name {
+        "search" => {
+            ensure_allowed_keys(obj, &["query", "record_id", "limit"])?;
+            let query = required_str(obj, "query")?;
+            let scope = optional_scope(obj)?;
+            let limit = optional_limit(obj, 10)?;
+            if query.trim().is_empty() {
+                return Ok(McpToolCallState::Completed(Err("请输入搜索内容".into())));
             }
-            "get_today_brief" => {
-                ensure_allowed_keys(obj, &[])?;
-                let eff_now = if now > 0 { now } else { self.last_now_sec };
-                let today = self.local_date(eff_now);
-                let live_records: Vec<&ProductRecord> = self
-                    .sorted_records()
-                    .into_iter()
-                    .filter(|r| r.is_live())
-                    .collect();
-                let live_count = live_records.len();
-                let live_non_archived: Vec<&ProductRecord> = live_records
-                    .iter()
-                    .copied()
-                    .filter(|r| !r.is_archived())
-                    .collect();
-                let today_record_ids: Vec<&str> = live_records
-                    .iter()
-                    .filter(|r| {
-                        today.is_some_and(|t| {
-                            self.local_date(r.aggregate.created_at_epoch_sec) == Some(t)
-                        })
-                    })
-                    .map(|r| r.aggregate.recording_id.as_str())
-                    .collect();
-                let today_count = today_record_ids.len();
-                let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
-                let recent_records: Vec<Value> = live_non_archived
-                    .iter()
-                    .take(5)
-                    .map(|r| self.live_record_row_json(r, live_record_id, live_duration_ms))
-                    .collect();
-                let (tasks, memories) = self.tasks_and_memories_json();
-                let pending_tasks = tasks.iter().filter(|t| t["state"] == "proposed").count();
-                let pending_memories = memories.iter().filter(|m| m["state"] == "proposed").count();
-                let open_tasks = tasks
-                    .iter()
-                    .filter(|t| t["state"] == "accepted" && t["completed"] == Value::Bool(false))
-                    .count();
-                let accepted_memories =
-                    memories.iter().filter(|m| m["state"] == "accepted").count();
-                let device = self.device_json();
-                Ok(McpToolCallState::Completed(Ok(json!({
-                    "generation": self.generation,
-                    "revision": self.store.state().revision,
-                    "todayRecordIds": today_record_ids,
-                    "recentRecords": recent_records,
-                    "counts": {
-                        "liveRecords": live_count,
-                        "todayRecords": today_count,
-                        "pendingTasks": pending_tasks,
-                        "pendingMemories": pending_memories,
-                        "openTasks": open_tasks,
-                        "acceptedMemories": accepted_memories
-                    },
-                    "device": {
-                        "connected": device["connected"],
-                        "phase": device["phase"],
-                        "state": device["state"],
-                        "deviceName": device["deviceName"],
-                        "batteryPercent": device["batteryPercent"],
-                        "boxBatteryPercent": device["boxBatteryPercent"],
-                        "autoConnect": device["autoConnect"]
-                    }
-                }))))
-            }
-            "list_records" => {
-                ensure_allowed_keys(
-                    obj,
-                    &[
-                        "include_archived",
-                        "include_trashed",
-                        "origin",
-                        "limit",
-                        "offset",
-                    ],
-                )?;
-                let include_archived = optional_bool(obj, "include_archived")?.unwrap_or(false);
-                let include_trashed = optional_bool(obj, "include_trashed")?.unwrap_or(false);
-                let origin_filter = match optional_str(obj, "origin")? {
-                    None | Some("all") => None,
-                    Some("microphone") => Some(RecordOrigin::Microphone),
-                    Some("bean") => Some(RecordOrigin::Bean),
-                    Some("imported_audio") => Some(RecordOrigin::ImportedAudio),
-                    Some("imported_text") => Some(RecordOrigin::ImportedText),
-                    Some("note") => Some(RecordOrigin::Note),
-                    Some(_) => {
-                        return Err(McpToolError::invalid_params("无效的 origin 过滤条件"));
-                    }
-                };
-                let limit = optional_limit(obj, 20)?;
-                let offset = optional_u64(obj, "offset")?.unwrap_or(0) as usize;
-
-                let records = self.sorted_records();
-                let filtered: Vec<_> = records
-                    .into_iter()
-                    .filter(|r| {
-                        if r.is_trashed() && !include_trashed {
-                            return false;
-                        }
-                        if r.is_archived() && !include_archived {
-                            return false;
-                        }
-                        origin_filter.is_none_or(|wanted| r.origin == wanted)
-                    })
-                    .collect();
-                let total = filtered.len();
-                let rows: Vec<Value> = filtered
-                    .into_iter()
-                    .skip(offset)
-                    .take(limit)
-                    .map(|record| {
-                        let preview = record
-                            .aggregate
-                            .spine
-                            .first()
-                            .map(|s| s.text.chars().take(100).collect::<String>())
-                            .unwrap_or_default();
-                        json!({
-                            "id": record.aggregate.recording_id,
-                            "title": record.title,
-                            "createdAtEpochSec": record.aggregate.created_at_epoch_sec,
-                            "durationMs": record.aggregate.duration_ms,
-                            "origin": projection::origin_slug(record.origin),
-                            "source": self.record_source_label(record),
-                            "status": self.record_status(record),
-                            "segmentCount": record.aggregate.spine.len(),
-                            "preview": preview,
-                            "archived": record.is_archived(),
-                            "trashed": record.is_trashed()
-                        })
-                    })
-                    .collect();
-                Ok(McpToolCallState::Completed(Ok(json!({
-                    "total": total,
-                    "offset": offset,
-                    "limit": limit,
-                    "records": rows
-                }))))
-            }
-            "get_record" => {
-                ensure_allowed_keys(
-                    obj,
-                    &[
-                        "record_id",
-                        "include_segments",
-                        "segment_offset",
-                        "segment_limit",
-                    ],
-                )?;
-                let id = required_str(obj, "record_id")?;
-                let page = parse_record_segment_page(obj)?;
-                let result = self.record_detail_json(id).map(|detail| {
-                    paginate_record_detail(detail, page, MCP_RESPONSE_BYTE_BUDGET)
-                });
-                Ok(McpToolCallState::Completed(result))
-            }
-            "ask" => {
-                ensure_allowed_keys(obj, &["question", "record_id"])?;
-                let question = required_str(obj, "question")?;
-                let scope = optional_scope(obj)?;
-                if question.trim().is_empty() {
-                    return Ok(McpToolCallState::Completed(Err("请输入问题".into())));
-                }
-                if let Err(err) = self.prepare_mcp_write(now) {
-                    return Ok(McpToolCallState::Completed(Err(err)));
-                }
-                let start_res = self.start_ask(scope.clone(), question, now);
-                self.generation = self.generation.saturating_add(1);
-                if let Err(err) = start_res {
-                    self.set_error(err.clone());
-                    return Ok(McpToolCallState::Completed(Err(err)));
-                }
-                let Some(message_id) = self.store.state().ask_session.messages.last().map(|m| m.id.clone()) else {
-                    return Ok(McpToolCallState::Completed(Err("缺少问答消息".into())));
-                };
-                match self.resolve_settled_ask(&message_id, &scope) {
-                    None => Ok(McpToolCallState::PendingAsk(message_id, scope)),
-                    Some(done) => Ok(McpToolCallState::Completed(done)),
-                }
-            }
-            "list_review_items" => {
-                ensure_allowed_keys(obj, &["kind", "state"])?;
-                let kind_filter = match optional_str(obj, "kind")? {
-                    None | Some("all") => None,
-                    Some("task") => Some(ItemKind::Task),
-                    Some("memory") => Some(ItemKind::Memory),
-                    Some(_) => return Err(McpToolError::invalid_params("无效的 kind 参数")),
-                };
-                let state_filter = match optional_str(obj, "state")? {
-                    None | Some("all") => None,
-                    Some("proposed") => Some(ReviewState::Proposed),
-                    Some("accepted") => Some(ReviewState::Accepted),
-                    Some("dismissed") => Some(ReviewState::Dismissed),
-                    Some(_) => return Err(McpToolError::invalid_params("无效的 state 参数")),
-                };
-                let mut items = Vec::new();
-                for item in self.store.state().items.values() {
-                    if kind_filter.is_some_and(|wanted| item.kind != wanted) {
-                        continue;
-                    }
-                    if state_filter.is_some_and(|wanted| item.review != wanted) {
-                        continue;
-                    }
-                    let sources: Vec<Value> = item
-                        .sources
-                        .iter()
-                        .filter_map(|s| self.source_json(s))
-                        .collect();
-                    if sources.is_empty() {
-                        continue;
-                    }
-                    items.push(self.item_json(item, sources));
-                }
-                Ok(McpToolCallState::Completed(Ok(json!({ "items": items }))))
-            }
-            "device_status" => {
-                ensure_allowed_keys(obj, &[])?;
-                Ok(McpToolCallState::Completed(Ok(self.device_json())))
-            }
-            "poll_updates" => {
-                ensure_allowed_keys(obj, &["since_generation", "since_revision"])?;
-                let since_generation = optional_u64(obj, "since_generation")?;
-                let since_revision = optional_u64(obj, "since_revision")?;
-                let generation = self.generation();
-                let revision = self.store.state().revision;
-                let generation_reset = since_generation.is_some_and(|prev| prev > generation);
-                let has_updates = generation_reset
-                    || match (since_generation, since_revision) {
-                        (None, None) => true,
-                        (g, r) => {
-                            g.is_some_and(|prev| generation > prev)
-                                || r.is_some_and(|prev| revision > prev)
-                        }
-                    };
-                let mut pending_jobs: Vec<Value> = self
-                    .pending
-                    .iter()
-                    .map(|(op_id, work)| match work {
-                        PendingWork::Transcription(key) => {
-                            json!({"operationId": op_id, "kind": "transcription", "recordId": key.record_id})
-                        }
-                        PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. } => {
-                            json!({"operationId": op_id, "kind": "summary", "recordId": key.record_id})
-                        }
-                        PendingWork::Ask(op) => {
-                            json!({"operationId": op_id, "kind": "ask", "askOperation": op})
-                        }
-                    })
-                    .collect();
-                pending_jobs.extend(self.active_local_speech_jobs().into_iter().map(|job| {
+            let result = rt
+                .search_evidence(&scope, query, limit)
+                .map(|evidence| {
                     json!({
-                        "operationId": job.operation_id,
-                        "kind": "local_transcription",
-                        "recordId": job.record_id,
-                        "engine": job.engine
+                        "query": query,
+                        "sources": evidence.iter().map(evidence_json).collect::<Vec<_>>()
                     })
-                }));
-                let device = self.device_json();
-                Ok(McpToolCallState::Completed(Ok(json!({
-                    "generation": generation,
-                    "revision": revision,
-                    "hasUpdates": has_updates,
-                    "generationReset": generation_reset,
-                    "pendingJobs": pending_jobs,
-                    "askInFlight": self.store.state().ask_session.in_flight,
-                    "notice": self.notice,
-                    "error": self.error_str(),
-                    "device": {
-                        "connected": device["connected"],
-                        "phase": device["phase"],
-                        "transferPhase": device["transferPhase"],
-                        "batteryPercent": device["batteryPercent"],
-                        "autoConnect": device["autoConnect"]
+                });
+            Ok(McpToolCallState::Completed(result))
+        }
+        "get_today_brief" => {
+            ensure_allowed_keys(obj, &[])?;
+            let eff_now = rt.effective_now_sec(now);
+            let today = rt.local_date(eff_now);
+            let live_records: Vec<&ProductRecord> = rt
+                .sorted_records()
+                .into_iter()
+                .filter(|r| r.is_live())
+                .collect();
+            let live_count = live_records.len();
+            let live_non_archived: Vec<&ProductRecord> = live_records
+                .iter()
+                .copied()
+                .filter(|r| !r.is_archived())
+                .collect();
+            let today_record_ids: Vec<&str> = live_records
+                .iter()
+                .filter(|r| {
+                    today.is_some_and(|t| {
+                        rt.local_date(r.aggregate.created_at_epoch_sec) == Some(t)
+                    })
+                })
+                .map(|r| r.aggregate.recording_id.as_str())
+                .collect();
+            let today_count = today_record_ids.len();
+            let (live_record_id, live_duration_ms) = rt.live_bean_capture_progress();
+            let recent_records: Vec<Value> = live_non_archived
+                .iter()
+                .take(5)
+                .map(|r| rt.live_record_row_json(r, live_record_id, live_duration_ms))
+                .collect();
+            let (tasks, memories) = rt.tasks_and_memories_json();
+            let pending_tasks = tasks.iter().filter(|t| t["state"] == "proposed").count();
+            let pending_memories = memories.iter().filter(|m| m["state"] == "proposed").count();
+            let open_tasks = tasks
+                .iter()
+                .filter(|t| t["state"] == "accepted" && t["completed"] == Value::Bool(false))
+                .count();
+            let accepted_memories =
+                memories.iter().filter(|m| m["state"] == "accepted").count();
+            let device = rt.device_json();
+            Ok(McpToolCallState::Completed(Ok(json!({
+                "generation": rt.generation(),
+                "revision": rt.store_state().revision,
+                "todayRecordIds": today_record_ids,
+                "recentRecords": recent_records,
+                "counts": {
+                    "liveRecords": live_count,
+                    "todayRecords": today_count,
+                    "pendingTasks": pending_tasks,
+                    "pendingMemories": pending_memories,
+                    "openTasks": open_tasks,
+                    "acceptedMemories": accepted_memories
+                },
+                "device": {
+                    "connected": device["connected"],
+                    "phase": device["phase"],
+                    "state": device["state"],
+                    "deviceName": device["deviceName"],
+                    "batteryPercent": device["batteryPercent"],
+                    "boxBatteryPercent": device["boxBatteryPercent"],
+                    "autoConnect": device["autoConnect"]
+                }
+            }))))
+        }
+        "list_records" => {
+            ensure_allowed_keys(
+                obj,
+                &[
+                    "include_archived",
+                    "include_trashed",
+                    "origin",
+                    "limit",
+                    "offset",
+                ],
+            )?;
+            let include_archived = optional_bool(obj, "include_archived")?.unwrap_or(false);
+            let include_trashed = optional_bool(obj, "include_trashed")?.unwrap_or(false);
+            let origin_filter = match optional_str(obj, "origin")? {
+                None | Some("all") => None,
+                Some("microphone") => Some(RecordOrigin::Microphone),
+                Some("bean") => Some(RecordOrigin::Bean),
+                Some("imported_audio") => Some(RecordOrigin::ImportedAudio),
+                Some("imported_text") => Some(RecordOrigin::ImportedText),
+                Some("note") => Some(RecordOrigin::Note),
+                Some(_) => {
+                    return Err(McpToolError::invalid_params("无效的 origin 过滤条件"));
+                }
+            };
+            let limit = optional_limit(obj, 20)?;
+            let offset = optional_u64(obj, "offset")?.unwrap_or(0) as usize;
+
+            let records = rt.sorted_records();
+            let filtered: Vec<_> = records
+                .into_iter()
+                .filter(|r| {
+                    if r.is_trashed() && !include_trashed {
+                        return false;
                     }
-                }))))
+                    if r.is_archived() && !include_archived {
+                        return false;
+                    }
+                    origin_filter.is_none_or(|wanted| r.origin == wanted)
+                })
+                .collect();
+            let total = filtered.len();
+            let rows: Vec<Value> = filtered
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|record| {
+                    let preview = record
+                        .aggregate
+                        .spine
+                        .first()
+                        .map(|s| s.text.chars().take(100).collect::<String>())
+                        .unwrap_or_default();
+                    json!({
+                        "id": record.aggregate.recording_id,
+                        "title": record.title,
+                        "createdAtEpochSec": record.aggregate.created_at_epoch_sec,
+                        "durationMs": record.aggregate.duration_ms,
+                        "origin": projection::origin_slug(record.origin),
+                        "source": rt.record_source_label(record),
+                        "status": rt.record_status(record),
+                        "segmentCount": record.aggregate.spine.len(),
+                        "preview": preview,
+                        "archived": record.is_archived(),
+                        "trashed": record.is_trashed()
+                    })
+                })
+                .collect();
+            Ok(McpToolCallState::Completed(Ok(json!({
+                "total": total,
+                "offset": offset,
+                "limit": limit,
+                "records": rows
+            }))))
+        }
+        "get_record" => {
+            ensure_allowed_keys(
+                obj,
+                &[
+                    "record_id",
+                    "include_segments",
+                    "segment_offset",
+                    "segment_limit",
+                ],
+            )?;
+            let id = required_str(obj, "record_id")?;
+            let page = parse_record_segment_page(obj)?;
+            let result = rt.record_detail_json(id).map(|detail| {
+                paginate_record_detail(detail, page, MCP_RESPONSE_BYTE_BUDGET)
+            });
+            Ok(McpToolCallState::Completed(result))
+        }
+        "ask" => {
+            ensure_allowed_keys(obj, &["question", "record_id"])?;
+            let question = required_str(obj, "question")?;
+            let scope = optional_scope(obj)?;
+            if question.trim().is_empty() {
+                return Ok(McpToolCallState::Completed(Err("请输入问题".into())));
             }
-            _ => Err(McpToolError::invalid_params("未知工具")),
+            let message_id = match rt.begin_mcp_ask(&scope, question, now) {
+                Ok(id) => id,
+                Err(err) => return Ok(McpToolCallState::Completed(Err(err))),
+            };
+            match resolve_settled_ask(rt, &message_id, &scope) {
+                None => Ok(McpToolCallState::PendingAsk(message_id, scope)),
+                Some(done) => Ok(McpToolCallState::Completed(done)),
+            }
         }
+        "list_review_items" => {
+            ensure_allowed_keys(obj, &["kind", "state"])?;
+            let kind_filter = match optional_str(obj, "kind")? {
+                None | Some("all") => None,
+                Some("task") => Some(ItemKind::Task),
+                Some("memory") => Some(ItemKind::Memory),
+                Some(_) => return Err(McpToolError::invalid_params("无效的 kind 参数")),
+            };
+            let state_filter = match optional_str(obj, "state")? {
+                None | Some("all") => None,
+                Some("proposed") => Some(ReviewState::Proposed),
+                Some("accepted") => Some(ReviewState::Accepted),
+                Some("dismissed") => Some(ReviewState::Dismissed),
+                Some(_) => return Err(McpToolError::invalid_params("无效的 state 参数")),
+            };
+            let mut items = Vec::new();
+            for item in rt.store_state().items.values() {
+                if kind_filter.is_some_and(|wanted| item.kind != wanted) {
+                    continue;
+                }
+                if state_filter.is_some_and(|wanted| item.review != wanted) {
+                    continue;
+                }
+                let sources: Vec<Value> = item
+                    .sources
+                    .iter()
+                    .filter_map(|s| rt.source_json(s))
+                    .collect();
+                if sources.is_empty() {
+                    continue;
+                }
+                items.push(item_json(item, sources));
+            }
+            Ok(McpToolCallState::Completed(Ok(json!({ "items": items }))))
+        }
+        "device_status" => {
+            ensure_allowed_keys(obj, &[])?;
+            Ok(McpToolCallState::Completed(Ok(rt.device_json())))
+        }
+        "poll_updates" => {
+            ensure_allowed_keys(obj, &["since_generation", "since_revision"])?;
+            let since_generation = optional_u64(obj, "since_generation")?;
+            let since_revision = optional_u64(obj, "since_revision")?;
+            let generation = rt.generation();
+            let revision = rt.store_state().revision;
+            let generation_reset = since_generation.is_some_and(|prev| prev > generation);
+            let has_updates = generation_reset
+                || match (since_generation, since_revision) {
+                    (None, None) => true,
+                    (g, r) => {
+                        g.is_some_and(|prev| generation > prev)
+                            || r.is_some_and(|prev| revision > prev)
+                    }
+                };
+            let pending_jobs = rt.pending_mcp_jobs();
+            let device = rt.device_json();
+            Ok(McpToolCallState::Completed(Ok(json!({
+                "generation": generation,
+                "revision": revision,
+                "hasUpdates": has_updates,
+                "generationReset": generation_reset,
+                "pendingJobs": pending_jobs,
+                "askInFlight": rt.store_state().ask_session.in_flight,
+                "notice": rt.notice_str(),
+                "error": rt.error_str(),
+                "device": {
+                    "connected": device["connected"],
+                    "phase": device["phase"],
+                    "transferPhase": device["transferPhase"],
+                    "batteryPercent": device["batteryPercent"],
+                    "autoConnect": device["autoConnect"]
+                }
+            }))))
+        }
+        _ => Err(McpToolError::invalid_params("未知工具")),
     }
+}
 
-    /// Advances timers and resolves only the assistant message belonging to this MCP call.
-    pub fn poll_mcp_ask_for(
-        &mut self, message_id: &str, scope: &SearchScope, elapsed_ms: u64, now: u64,
-    ) -> Option<Result<Value, String>> {
-        self.poll_timers(elapsed_ms, now);
-        self.resolve_settled_ask(message_id, scope)
-    }
+pub(in crate::mcp_surface) fn poll_ask_for(
+    rt: &mut KoeRuntime,
+    message_id: &str,
+    scope: &SearchScope,
+    elapsed_ms: u64,
+    now: u64,
+) -> Option<Result<Value, String>> {
+    rt.poll_timers(elapsed_ms, now);
+    resolve_settled_ask(rt, message_id, scope)
+}
 
-    fn resolve_settled_ask(&self, message_id: &str, scope: &SearchScope) -> Option<Result<Value, String>> {
-        use koe_engine::context::AskStatus;
-        let Some((index, message)) = self.store.state().ask_session.messages.iter()
-            .enumerate().find(|(_, m)| m.id == message_id) else {
-            return Some(Err("问答消息已不存在".into()));
-        };
-        if message.status == AskStatus::Pending {
-            return None;
-        }
-        if message.status == AskStatus::Failed {
-            let reason = message.text.trim();
-            return Some(Err(if reason.is_empty() { "问答处理失败，原始记录已保留" } else { reason }.into()));
-        }
-        let mut response = self.ask_json();
-        response["phase"] = json!("ready");
-        let record_id = match scope {
-            SearchScope::All => None,
-            SearchScope::Record(id) => Some(id),
-        };
-        response["scope"] = json!(if record_id.is_some() { "record" } else { "all" });
-        response["recordId"] = json!(record_id);
-        response["messages"].as_array_mut()?.truncate(index + 1);
-        let mut bytes = json_byte_len(&response);
-        let messages = response["messages"].as_array_mut()?;
-        let keep = if index >= 1 && messages[index - 1]["role"] == "user" { 2 } else { 1 };
-        let mut first = 0;
-        while bytes > MCP_RESPONSE_BYTE_BUDGET && first + keep < messages.len() {
-            bytes = bytes.saturating_sub(json_byte_len(&messages[first]) + 1);
-            first += 1;
-        }
-        messages.drain(..first);
-        Some(if bytes <= MCP_RESPONSE_BYTE_BUDGET {
-            Ok(response)
-        } else {
-            Err("本轮问答超过响应大小限制".into())
-        })
+fn resolve_settled_ask(
+    rt: &KoeRuntime,
+    message_id: &str,
+    scope: &SearchScope,
+) -> Option<Result<Value, String>> {
+    use koe_engine::context::AskStatus;
+    let Some((index, message)) = rt.store_state().ask_session.messages.iter()
+        .enumerate().find(|(_, m)| m.id == message_id) else {
+        return Some(Err("问答消息已不存在".into()));
+    };
+    if message.status == AskStatus::Pending {
+        return None;
     }
+    if message.status == AskStatus::Failed {
+        let reason = message.text.trim();
+        return Some(Err(if reason.is_empty() { "问答处理失败，原始记录已保留" } else { reason }.into()));
+    }
+    let mut response = rt.ask_json();
+    response["phase"] = json!("ready");
+    let record_id = match scope {
+        SearchScope::All => None,
+        SearchScope::Record(id) => Some(id),
+    };
+    response["scope"] = json!(if record_id.is_some() { "record" } else { "all" });
+    response["recordId"] = json!(record_id);
+    response["messages"].as_array_mut()?.truncate(index + 1);
+    let mut bytes = json_byte_len(&response);
+    let messages = response["messages"].as_array_mut()?;
+    let keep = if index >= 1 && messages[index - 1]["role"] == "user" { 2 } else { 1 };
+    let mut first = 0;
+    while bytes > MCP_RESPONSE_BYTE_BUDGET && first + keep < messages.len() {
+        bytes = bytes.saturating_sub(json_byte_len(&messages[first]) + 1);
+        first += 1;
+    }
+    messages.drain(..first);
+    Some(if bytes <= MCP_RESPONSE_BYTE_BUDGET {
+        Ok(response)
+    } else {
+        Err("本轮问答超过响应大小限制".into())
+    })
+}
 
-    pub(super) fn item_json(&self, item: &SourcedItem, sources: Vec<Value>) -> Value {
-        let state = match item.review {
-            ReviewState::Proposed => "proposed",
-            ReviewState::Accepted => "accepted",
-            ReviewState::Dismissed => "dismissed",
-        };
-        let kind = match item.kind {
-            ItemKind::Task => "task",
-            ItemKind::Memory => "memory",
-        };
-        json!({
-            "id": item.id,
-            "kind": kind,
-            "text": item.text,
-            "state": state,
-            "completed": item.completed,
-            "due": item.due,
-            "sources": sources
-        })
-    }
+fn item_json(item: &SourcedItem, sources: Vec<Value>) -> Value {
+    let state = match item.review {
+        ReviewState::Proposed => "proposed",
+        ReviewState::Accepted => "accepted",
+        ReviewState::Dismissed => "dismissed",
+    };
+    let kind = match item.kind {
+        ItemKind::Task => "task",
+        ItemKind::Memory => "memory",
+    };
+    json!({
+        "id": item.id,
+        "kind": kind,
+        "text": item.text,
+        "state": state,
+        "completed": item.completed,
+        "due": item.due,
+        "sources": sources
+    })
 }
 
 #[cfg(test)]

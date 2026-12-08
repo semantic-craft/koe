@@ -235,10 +235,22 @@ impl RuntimeEnv {
         self.replay_mode
     }
 
-    /// Returns the injected wall-clock provider.
+    /// Returns the current wall-clock Unix timestamp in seconds.
     #[must_use]
-    pub const fn clock(&self) -> &RuntimeClock {
-        &self.clock
+    pub fn now_sec(&self) -> u64 {
+        self.clock.now_sec()
+    }
+
+    /// Resolves a non-zero wall-clock timestamp, falling back to `fallback_sec` then the injected clock.
+    #[must_use]
+    pub fn effective_now(&self, now: u64, fallback_sec: u64) -> u64 {
+        if now > 0 {
+            now
+        } else if fallback_sec > 0 {
+            fallback_sec
+        } else {
+            self.clock.now_sec()
+        }
     }
 
     /// Returns the injected RNG provider.

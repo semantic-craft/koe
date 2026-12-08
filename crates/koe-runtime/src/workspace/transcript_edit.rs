@@ -1,5 +1,3 @@
-use koe_engine::hash::sha256_hex;
-
 use crate::*;
 
 impl KoeRuntime {
@@ -13,30 +11,17 @@ impl KoeRuntime {
         if in_captures {
             return Some("这条录音正在同步或保存中，请等待完成后再");
         }
-        if let Some((fid_str, suffix)) = id.strip_prefix("bean-").and_then(|s| s.split_once('-')) {
-            if suffix.len() == 16 {
-                if let Ok(fid) = fid_str.parse::<u32>() {
-                    if self.device.finalized.iter().any(|r| {
-                        r.entry.id == fid && &sha256_hex(&r.ogg_opus_bytes)[..16] == suffix
-                    }) {
-                        return Some("这条录音正在同步或保存中，请等待完成后再");
-                    }
-                }
-            }
-        }
         let bean_file_id = self
             .store
             .record(id)
             .filter(|r| r.origin == RecordOrigin::Bean && r.aggregate.file_id > 0)
             .map(|r| r.aggregate.file_id);
-        if let Some(fid) = bean_file_id {
-            let transfer_busy = self.device.session.is_file_in_flight(fid);
-            let capture_busy = self.captures.active.contains_key(&fid)
-                || self.captures.targets.iter().any(|(f, _)| *f == fid);
-            let finalized_busy = self.device.finalized.iter().any(|r| r.entry.id == fid);
-            if transfer_busy || capture_busy || finalized_busy {
-                return Some("这条录音正在同步或保存中，请等待完成后再");
-            }
+        let capture_busy = bean_file_id.is_some_and(|fid| {
+            self.captures.active.contains_key(&fid)
+                || self.captures.targets.iter().any(|(f, _)| *f == fid)
+        });
+        if capture_busy || self.device.is_record_in_flight(id, bean_file_id) {
+            return Some("这条录音正在同步或保存中，请等待完成后再");
         }
         None
     }

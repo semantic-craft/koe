@@ -1,7 +1,5 @@
 use std::collections::BTreeSet;
 
-use koe_engine::hash::sha256_hex;
-
 use crate::*;
 
 pub(crate) const UNDO_TRASH_WINDOW_MS: u64 = 8_000;
@@ -71,11 +69,8 @@ impl KoeRuntime {
             files.insert(format!("{id}.wav"));
             files.insert(format!("{id}.opus"));
         }
-        for finalized in &self.device.finalized {
-            let digest = sha256_hex(&finalized.ogg_opus_bytes);
-            let id = format!("bean-{}-{}", finalized.entry.id, &digest[..16]);
-            files.insert(format!("{id}.wav"));
-            files.insert(format!("{id}.opus"));
+        for filename in self.device.active_finalized_audio_filenames() {
+            files.insert(filename);
         }
         files
     }
@@ -128,11 +123,7 @@ impl KoeRuntime {
                 store.record(id).is_some_and(ProductRecord::is_live)
             });
             let purged_bean_ids = store.state().purged_bean_file_ids;
-            if !purged_bean_ids.is_empty() {
-                self.device
-                    .session
-                    .retain_custody_receipts(|fid| !purged_bean_ids.contains(&fid));
-            }
+            self.device.retain_custody_receipts(purged_bean_ids);
             self.selection
                 .location
                 .record
@@ -422,7 +413,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn try_reconcile_orphan_audio(&mut self) -> Result<usize, String> {
-        if self.dji_case.defer_audio_cleanup() {
+        if self.device.defer_dji_audio_cleanup() {
             return Ok(0);
         }
         let mut retained: BTreeSet<String> = self

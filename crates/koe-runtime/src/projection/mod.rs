@@ -378,7 +378,7 @@ pub(crate) struct SnapshotDto<'a> {
     detail: Option<RecordDetailDto<'a>>,
     ask: AskSnapshotDto<'a>,
     device: device::DeviceDto<'a>,
-    dji: crate::device::dji::DjiSnapshotDto,
+    dji: device::DjiSnapshotDto,
     live_caption: Value,
     app_update: Value,
     provider: ProviderSnapshotDto<'a>,
@@ -665,7 +665,7 @@ impl KoeRuntime {
         mic: Option<&MicrophoneStatus>,
         selection: &CaptureSelection,
     ) -> ProjectionKey {
-        let device = &self.device.session;
+        let dev = self.device.view();
         let store_state = self.store.state();
         let rows = self.store.query_records(RecordQuery::All).into_iter().map(|r| {
             let date = (self.env.tz_offset_secs().is_none() && r.is_live() && r.mode == RecordMode::AllDay)
@@ -680,7 +680,6 @@ impl KoeRuntime {
             m.current_record_id(), m.can_pause(), status.phase, status.duration_ms, &status.input_label
         ));
         let active_captures: Vec<_> = self.captures.active.iter().collect();
-        let dji_case_summary = self.dji_case.picker_summary();
         let state = serde_json::json!([
             [store_state.revision, now == 0, self.env.tz_offset_secs(), self.local_date(now).map(|d| d.to_string())],
             live, self.selection.selected_quick_note_record,
@@ -689,13 +688,13 @@ impl KoeRuntime {
             [self.platform.kind.as_str(), self.platform.host_display_name],
             self.active_capture.tag(), self.active_capture_mode_tag(), active_mic, drafts, active_captures,
             self.active_capture.bean_single_shot_mode().is_some() && self.bean_capture_pending(),
-            self.device.device_name, device.connection_phase as u8, device.transfer.phase as u8,
-            [device.transfer.quiet_draining, self.device.awaiting_stop, device.device_recording_active],
-            [self.device.is_connected(), self.is_device_busy(), self.can_release_to_phone()],
-            [self.dji.is_connected(), self.dji.is_audio_ready(), self.dji.has_charging_tx(), self.dji_ready()],
-            self.dji.online_tx_summary(),
-            [self.dji_case.has_volumes(), self.dji_case.importing()],
-            dji_case_summary,
+            dev.ble_device_name, dev.ble_connection_phase as u8, dev.ble_transfer_phase as u8,
+            [dev.ble_quiet_draining, dev.ble_awaiting_stop, dev.ble_recording_active],
+            [dev.ble_connected, dev.ble_busy, self.can_release_to_phone()],
+            [dev.dji_connected, dev.dji_audio_ready, dev.dji_has_charging_tx, self.dji_ready()],
+            dev.dji_online_tx_summary,
+            [dev.dji_case_has_volumes, dev.dji_case_importing],
+            dev.dji_case_picker_summary,
             [selection.source, selection.label, selection.badge], selection.active_source,
             selection.can_start,
         ]);
@@ -830,6 +829,9 @@ impl KoeRuntime {
                     Shared::new(self.minutes_sections(r)),
                 )
             });
+        let (device, dji) =
+            self.device
+                .snapshot_dtos(&self.root, &self.store, live_record_id, live_duration_ms);
         SnapshotDto {
             platform: self.platform.to_json(),
             speech: self.speech_json(),
@@ -847,8 +849,8 @@ impl KoeRuntime {
             undo_trash,
             detail,
             ask: self.ask_dto(),
-            device: self.device_dto(live_record_id, live_duration_ms),
-            dji: self.dji.snapshot(self.dji_case.snapshot()),
+            device,
+            dji,
             live_caption: self.live_caption_json(),
             app_update: self.app_update_json(),
             provider: self.provider_dto(),
@@ -996,7 +998,10 @@ impl KoeRuntime {
             }
             _ if record.aggregate.spine.is_empty()
                 && record.origin == RecordOrigin::ImportedAudio
-                && self.dji_case.recording_source(&record.aggregate.recording_id).is_some()
+                && self
+                    .device
+                    .dji_recording_source(&record.aggregate.recording_id)
+                    .is_some()
                 && !self.auto_transcribe.contains(&record.aggregate.recording_id)
                 && self.record_speech_engine(&record.aggregate.recording_id) == SpeechEngine::Cloud =>
             {
@@ -1011,7 +1016,10 @@ impl KoeRuntime {
 
     pub(crate) fn record_source_label(&self, record: &ProductRecord) -> String {
         if record.has_dji_tx_lanes()
-            || self.dji_case.recording_source(&record.aggregate.recording_id).is_some()
+            || self
+                .device
+                .dji_recording_source(&record.aggregate.recording_id)
+                .is_some()
         {
             return "DJI Mic Mini 2S".into();
         }
@@ -1025,19 +1033,12 @@ impl KoeRuntime {
     }
 
     pub(crate) fn live_bean_capture_progress(&self) -> (Option<&str>, u64) {
-        let device = &self.device.session;
-        let live_record_id = self
-            .captures
-            .active
-            .iter()
-            .find(|&(&fid, _)| device.is_file_in_flight(fid))
-            .map(|(_, id)| id)
-            .or_else(|| self.captures.active.values().next())
-            .map(String::as_str);
-        let live_duration_ms = if device.device_recording_active
-            || matches!(device.transfer.phase, TransferPhaseTag::StreamingRealtime)
+        let dev = self.device.view();
+        let live_record_id = self.device.live_bean_record_id(&self.captures.active);
+        let live_duration_ms = if dev.ble_recording_active
+            || matches!(dev.ble_transfer_phase, TransferPhaseTag::StreamingRealtime)
         {
-            let opus_ms = u64::from(device.received_slice_count()) * 20;
+            let opus_ms = u64::from(dev.ble_received_slices) * 20;
             let pcm_ms = live_record_id
                 .and_then(|id| self.captures.sessions.get(id))
                 .map_or(0, |c| c.captured_pcm_bytes / 32);

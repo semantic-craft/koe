@@ -1181,3 +1181,184 @@ fn newly_authorized_tx_does_not_upload_an_older_local_only_track() {
     }
     assert_eq!(server.join().unwrap(), 1);
 }
+
+#[test]
+fn all_day_rollover_attaches_dji_backup_to_sealed_segment1_and_skips_active_segment2() {
+    let ws_dir = Temp::new();
+    let case_dir = Temp::new();
+    let mut rt = open_rt(&ws_dir.0);
+
+    let start_snap = send_at(
+        &mut rt,
+        json!({"type": "start_all_day", "source": "microphone", "inputId": "fixture"}),
+        NOW,
+    );
+    assert!(start_snap["error"].is_null(), "{start_snap}");
+    let seg1_id = start_snap["microphone"]["recordId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session_id = start_snap["microphone"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let started = send_at(
+        &mut rt,
+        json!({
+            "type": "microphone_started",
+            "recordId": seg1_id,
+            "sessionId": session_id,
+            "lane": "microphone",
+            "sampleRate": 16_000
+        }),
+        NOW,
+    );
+    assert!(started["error"].is_null(), "{started}");
+
+    // Feed 300s (hard cap = 4,800,000 samples at 16 kHz) to seal AllDay segment 1 and rotate to segment 2.
+    let mut sequence = 0u64;
+    let mut samples = 0usize;
+    let filler = vec![100i16; 8192];
+    while samples < 4_800_000 {
+        let n = 8192.min(4_800_000 - samples);
+        let receipt = rt.ingest_microphone_pcm(MicrophonePcmChunk {
+            record_id: &seg1_id,
+            session_id: &session_id,
+            lane: "microphone",
+            sequence,
+            samples: &filler[..n],
+            timing: None,
+            last_projected_now_sec: 0,
+            now: NOW,
+        });
+        assert_eq!(receipt.next_sequence, sequence + 1);
+        sequence += 1;
+        samples += n;
+    }
+
+    // Feed 5s into active segment 2 starting at NOW + 300 (08:05:00 +08:00), and mark a highlight so
+    // segment 2 has a nonzero duration_ms in store while still in-flight.
+    let seg2_chunk = vec![100i16; 8000];
+    for _ in 0..10 {
+        let receipt = rt.ingest_microphone_pcm(MicrophonePcmChunk {
+            record_id: &seg1_id,
+            session_id: &session_id,
+            lane: "microphone",
+            sequence,
+            samples: &seg2_chunk,
+            timing: None,
+            last_projected_now_sec: 0,
+            now: NOW + 300,
+        });
+        assert_eq!(receipt.next_sequence, sequence + 1);
+        sequence += 1;
+    }
+    let marked = send_at(&mut rt, json!({"type": "mark_active_capture"}), NOW + 305);
+    assert!(marked["error"].is_null(), "{marked}");
+    assert_eq!(marked["microphone"]["recordId"], seg1_id);
+
+    let seg1 = rt.record(&seg1_id).unwrap().clone();
+    assert_eq!(seg1.aggregate.duration_ms, 300_000);
+    assert_eq!(seg1.all_day.as_ref().map(|g| g.ordinal), Some(1));
+    let seg2 = rt
+        .query_records(RecordQuery::All)
+        .into_iter()
+        .find(|r| r.aggregate.recording_id != seg1_id)
+        .unwrap()
+        .clone();
+    let seg2_id = seg2.aggregate.recording_id.clone();
+    assert_eq!(seg2.all_day.as_ref().map(|g| g.ordinal), Some(2));
+    assert_eq!(seg2.aggregate.duration_ms, 5_000);
+    assert!(seg2.capture_lanes.is_empty());
+
+    // Mount a DJI charging case while segment 2 is still actively recording:
+    // - wav_seg1 overlaps sealed segment 1 (08:00:00) -> MUST attach as dji_backup on segment 1.
+    // - wav_seg2 overlaps active segment 2 (08:05:00) -> MUST NOT attach to in-flight segment 2.
+    let wav_seg1 = "TX01_MIC001_20260101_080000_orig.wav";
+    let wav_seg2 = "TX01_MIC002_20260101_080500_orig.wav";
+    fs::write(
+        case_dir.0.join(wav_seg1),
+        encode_mono_wav(&synth_voice(16_000, 5.0, 0x1111), 16_000),
+    )
+    .unwrap();
+    fs::write(
+        case_dir.0.join(wav_seg2),
+        encode_mono_wav(&synth_voice(16_000, 5.0, 0x2222), 16_000),
+    )
+    .unwrap();
+
+    send_at(
+        &mut rt,
+        json!({
+            "type": "dji_volumes_changed",
+            "volumes": [{
+                "volumeId": "case-allday-rollover",
+                "label": "NO NAME",
+                "mountPath": case_dir.0,
+                "isRemovable": true,
+                "relativeWavPaths": [wav_seg1, wav_seg2]
+            }]
+        }),
+        NOW + 305,
+    );
+    let import_snap = wait_for_import_done(&mut rt);
+    let vol = &import_snap["dji"]["volumes"][0];
+    assert_eq!(vol["lastImportedCount"], 2);
+    assert_eq!(vol["lastFailedCount"], 0);
+
+    // Segment 1 (sealed) must have gained dji_backup; segment 2 (active) must remain untouched;
+    // wav_seg2 must become the only standalone ImportedAudio record (3 records total).
+    let seg1_after = rt.record(&seg1_id).unwrap();
+    assert!(
+        seg1_after
+            .capture_lanes
+            .iter()
+            .any(|l| l.lane == "dji_backup"
+                && l.asset_id.as_deref().is_some_and(|id| id.starts_with("import-"))),
+        "sealed AllDay segment 1 should receive dji_backup during active segment 2: {:?}",
+        seg1_after.capture_lanes
+    );
+    let seg2_after = rt.record(&seg2_id).unwrap();
+    assert!(
+        seg2_after.capture_lanes.is_empty(),
+        "in-flight AllDay segment 2 must not get dji_backup: {:?}",
+        seg2_after.capture_lanes
+    );
+    let all_records = rt.query_records(RecordQuery::All);
+    assert_eq!(all_records.len(), 3);
+    assert!(all_records.iter().any(|r| {
+        r.origin == koe_engine::product::RecordOrigin::ImportedAudio
+            && r.title.contains("080500")
+    }));
+
+    // Finish AllDay session cleanly and confirm segment 1 keeps dji_backup while segment 2 saves only microphone.
+    send_at(&mut rt, json!({"type": "stop_all_day"}), NOW + 306);
+    let stopped = send_at(
+        &mut rt,
+        json!({
+            "type": "microphone_stopped",
+            "recordId": seg1_id,
+            "sessionId": session_id,
+            "lane": "microphone",
+            "sequence": sequence,
+            "epoch": 0
+        }),
+        NOW + 306,
+    );
+    assert!(stopped["error"].is_null(), "{stopped}");
+    assert_eq!(rt.query_records(RecordQuery::All).len(), 3);
+    assert!(rt
+        .record(&seg1_id)
+        .unwrap()
+        .capture_lanes
+        .iter()
+        .any(|l| l.lane == "dji_backup"));
+    let seg2_final_lanes: Vec<&str> = rt
+        .record(&seg2_id)
+        .unwrap()
+        .capture_lanes
+        .iter()
+        .map(|l| l.lane.as_str())
+        .collect();
+    assert_eq!(seg2_final_lanes, ["microphone"]);
+}

@@ -5,6 +5,7 @@
 mod capture;
 mod command;
 mod device;
+mod diagnostics;
 mod dispatch;
 /// Centralized 17-tool MCP registry and step/poll dispatcher shared by native host and CLI.
 pub mod mcp_surface;
@@ -33,7 +34,7 @@ pub use processing::credentials;
 pub use speech::local_asr::LocalAsrEffect;
 pub use speech::LocalSpeechJobView;
 
-use device::DeviceRuntime;
+use device::{BleCommand, DeviceHub};
 use koe_client_providers::{ProviderLane, ProviderPool};
 use koe_client_services::{product_store::ProductStore, recording_assets};
 pub use koe_client_services::product_store::{RecordQuery, StoreState};
@@ -203,14 +204,12 @@ pub(crate) struct RuntimeStepEntry {
 /// Serialized application session. Network I/O runs on an owned background worker.
 pub struct KoeRuntime {
     // The DJI worker must join before ProductStore releases the workspace lock.
-    dji_case: device::dji_case::DjiCase,
+    device: DeviceHub,
     store: ProductStore,
     root: PathBuf,
     generation: u64,
     projection_cache: projection::ProjectionCache,
     selection: workspace::selection::WorkspaceSelection,
-    device: DeviceRuntime,
-    dji: device::dji::DjiRuntime,
     provider: ProviderPool,
     platform: workspace::platform::HostPlatformProfile,
     app_update: processing::app_update::AppUpdateState,
@@ -261,17 +260,15 @@ impl KoeRuntime {
     ) -> Result<Self, String> {
         let root = path.as_ref().to_path_buf();
         let store = ProductStore::open(&root).map_err(|e| e.to_string())?;
-        let dji_case = device::dji_case::DjiCase::open(&root)?;
+        let device = DeviceHub::open(&root)?;
         let mut runtime = Self {
-            dji_case,
+            device,
             store,
-            dji: Default::default(),
             speech: speech::SpeechState::new(&root),
             root,
             generation: 1,
             projection_cache: Default::default(),
             selection: Default::default(),
-            device: DeviceRuntime::default(),
             provider: ProviderPool::new()?,
             platform: workspace::platform::HostPlatformProfile::default(),
             app_update: Default::default(),
@@ -423,16 +420,7 @@ impl KoeRuntime {
                     ..
                 }) = &message
                 {
-                    let current = self.device.connection.as_deref() == Some(connection_id);
-                    let changes_link = match event.as_str() {
-                        "connecting" => true,
-                        "disconnected" => current,
-                        "ready" => current && self.device.session.connection_phase
-                            != koe_engine::session::ConnectionPhaseTag::Scanning,
-                        "scanning" => !self.device.is_connected(),
-                        _ => false,
-                    };
-                    if changes_link {
+                    if self.device.ble_event_changes_link(event, connection_id) {
                         self.close_all_day_bean_ble(now);
                     }
                 }
@@ -709,10 +697,9 @@ impl KoeRuntime {
         if self.is_quitting() || self.store.requires_reopen() {
             return Some("当前状态暂不可释放录音豆蓝牙控制权");
         }
-        if matches!(
-            self.device.session.transfer.phase,
-            TransferPhaseTag::PullingOffline
-        ) || self.device.session.is_offline_pull_suspended()
+        let dev = self.device.view();
+        if matches!(dev.ble_transfer_phase, TransferPhaseTag::PullingOffline)
+            || dev.ble_offline_pull_suspended
         {
             return Some(if is_macos {
                 "正在从录音豆拉取离线录音，请等待完成后再切回手机"
@@ -721,10 +708,10 @@ impl KoeRuntime {
             });
         }
         if self.is_bean_meeting_recording()
-            || self.device.session.device_recording_active
+            || dev.ble_recording_active
             || self.active_capture.bean_single_shot_mode().is_some()
             || self.active_capture.all_day_is_bean()
-            || self.device.session.pending_realtime_subscribe
+            || dev.ble_pending_realtime_subscribe
         {
             return Some(if is_macos {
                 "录音豆正在录音，请先停止当前录音再切回手机"
@@ -747,7 +734,7 @@ impl KoeRuntime {
 
     fn disconnect_device_session(&mut self, now: u64) -> Result<(), String> {
         self.close_all_day_bean_ble(now);
-        self.device.disconnect();
+        let _ = self.device.apply_ble_command(BleCommand::Disconnect, &self.env);
         self.save_captures(now)?;
         Ok(())
     }
@@ -867,11 +854,9 @@ impl KoeRuntime {
         self.env.note_now_sec(now);
         let generation_before = self.generation;
         let initializes_clock = self.last_now_sec == 0 && now > 0;
-        let recorded_ble = self.flight_recorder.prepare_ble_chunk(
-            bytes,
-            &self.device.session,
-            self.device.explicitly_disconnected,
-        );
+        let recorded_ble = self
+            .device
+            .prepare_ble_flight_record(bytes, &mut self.flight_recorder);
         let entry = self.enter_runtime_step(now);
         let transfer_before = self.device.begin_ble_step();
         let notice_before = self.notice.clone();
@@ -879,23 +864,24 @@ impl KoeRuntime {
             self.flight_recorder.begin_bean_checkpoints();
             self.ingest_all_day_bean_ble(bytes, now)
         } else {
-            let changed = self.device.ingest(bytes, now);
+            let changed = self.device.ingest_ble_chunk(bytes, now);
             if let Err(error) = self.save_captures(now) {
                 self.set_error(error);
             }
             changed
         };
-        let progress_changed = self.device.ble_progress_changed(
+        let progress_changed = self.device.finish_ble_chunk_progress(
             &transfer_before,
             changed,
             recorded_ble.0.iter().any(|frame| frame.is_file_head()),
         );
         let auto_pull_started = self.maybe_start_auto_offline_pull();
+        let throttle_ble_progress = self.device.view().ble_throttle_progress;
         self.finish_runtime_step(
             entry,
             progress_changed
                 || auto_pull_started
-                || (self.device.throttle_ble_progress && self.notice != notice_before),
+                || (throttle_ble_progress && self.notice != notice_before),
         );
         self.flight_recorder.record_ble_chunk(
             recorded_ble,
@@ -915,7 +901,7 @@ impl KoeRuntime {
     pub fn poll_timers(&mut self, elapsed_ms: u64, now: u64) {
         self.env.note_now_sec(now);
         let gen_before = self.generation;
-        let transfer_before = self.device.transfer_state();
+        let transfer_before = self.device.view().ble_transfer;
         let entry = self.enter_runtime_step(now);
         self.drain_error = None;
         let undo_expired = self.tick_undo_trash(elapsed_ms);
@@ -925,7 +911,7 @@ impl KoeRuntime {
             (false, true)
         };
         if drained {
-            match self.device.tick(elapsed_ms.min(60_000), now) {
+            match self.device.tick_ble(elapsed_ms.min(60_000), now) {
                 Ok(ticked) => changed |= ticked,
                 Err(error) => {
                     self.set_error(error);
@@ -949,30 +935,20 @@ impl KoeRuntime {
         self.drive_analysis_queue();
         self.drive_live_minutes(elapsed_ms);
         completed |= self.maybe_start_auto_offline_pull();
+        let dev = self.device.view();
         self.finish_runtime_step(
             entry,
             changed
                 || completed
                 || undo_expired
-                || (self.device.throttle_ble_progress
-                    && transfer_before != self.device.transfer_state()),
+                || (dev.ble_throttle_progress && transfer_before != dev.ble_transfer),
         );
-        if self.generation != gen_before {
-            let carried_ms = self.flight_recorder.take_pending_poll_elapsed_ms();
-            let total_elapsed = carried_ms
-                .saturating_add(elapsed_ms.min(60_000))
-                .min(60_000);
-            self.flight_recorder.record(
-                RuntimeInput::PollTimers {
-                    elapsed_ms: total_elapsed,
-                    now,
-                },
-                self.generation,
-            );
-        } else {
-            self.flight_recorder
-                .accumulate_noop_poll(elapsed_ms.min(60_000));
-        }
+        self.flight_recorder.record_poll_step(
+            self.generation != gen_before,
+            elapsed_ms,
+            now,
+            self.generation,
+        );
     }
 
     fn advance_clock(&mut self, now: u64) -> bool {
@@ -984,14 +960,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn is_device_busy(&self) -> bool {
-        use koe_engine::session::TransferPhaseTag;
-        self.device.awaiting_stop
-            || self.device.session.device_recording_active
-            || matches!(
-                self.device.session.transfer.phase,
-                TransferPhaseTag::PullingOffline | TransferPhaseTag::StreamingRealtime
-            )
-            || self.device.session.is_offline_pull_suspended()
+        self.device.view().ble_busy
     }
 
     pub(crate) fn ensure_device_idle(&self) -> Result<(), String> {
@@ -1003,7 +972,7 @@ impl KoeRuntime {
     }
     /// Transfers queued protocol frames to the native transport adapter.
     pub fn drain_outbound_ble_frames(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.device.outbound)
+        self.device.drain_outbound_ble()
     }
     /// Serializes an immutable projection without changing domain state.
     pub fn snapshot_json(&self, now: u64) -> String {
@@ -1017,5 +986,218 @@ impl KoeRuntime {
     pub fn doctor_snapshot(&mut self, now: u64) -> Value {
         self.poll_timers(0, now);
         self.doctor_snapshot_readonly()
+    }
+    pub(crate) fn effective_now_sec(&self, now: u64) -> u64 {
+        if now > 0 {
+            now
+        } else {
+            self.last_now_sec
+        }
+    }
+
+    pub(crate) fn notice_str(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    pub(crate) fn search_evidence(
+        &self,
+        scope: &SearchScope,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Evidence>, String> {
+        self.store.search(scope, query, limit).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn pending_mcp_jobs(&self) -> Vec<Value> {
+        let mut pending_jobs: Vec<Value> = self
+            .pending
+            .iter()
+            .map(|(op_id, work)| match work {
+                PendingWork::Transcription(key) => {
+                    serde_json::json!({"operationId": op_id, "kind": "transcription", "recordId": key.record_id})
+                }
+                PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. } => {
+                    serde_json::json!({"operationId": op_id, "kind": "summary", "recordId": key.record_id})
+                }
+                PendingWork::Ask(op) => {
+                    serde_json::json!({"operationId": op_id, "kind": "ask", "askOperation": op})
+                }
+            })
+            .collect();
+        pending_jobs.extend(self.active_local_speech_jobs().into_iter().map(|job| {
+            serde_json::json!({
+                "operationId": job.operation_id,
+                "kind": "local_transcription",
+                "recordId": job.record_id,
+                "engine": job.engine
+            })
+        }));
+        pending_jobs
+    }
+
+    pub(crate) fn manage_record_if_idle_skip_reason(
+        &self,
+        record_id: &str,
+        action: &str,
+    ) -> Option<&'static str> {
+        let record = self.store.record(record_id).filter(|r| r.is_live())?;
+        match action {
+            "transcribe" => {
+                if matches!(record.analysis, AnalysisState::Pending { .. })
+                    || self
+                        .captures
+                        .sessions
+                        .get(record_id)
+                        .is_some_and(|s| !s.is_terminal())
+                    || self.pending.values().any(|work| {
+                        matches!(work, PendingWork::Transcription(key) if key.record_id == record_id)
+                    })
+                {
+                    return Some("already_processing");
+                }
+                if self.auto_transcribe.contains(record_id) {
+                    return Some("already_queued");
+                }
+                let can_resume_local_partial = self.record_speech_engine(record_id)
+                    != SpeechEngine::Cloud
+                    && has_recoverable_partial_transcription(record);
+                if !record.aggregate.spine.is_empty() && !can_resume_local_partial {
+                    return Some("already_transcribed");
+                }
+                None
+            }
+            "summarize" => {
+                if matches!(record.analysis, AnalysisState::Pending { .. })
+                    || self.pending.values().any(|work| {
+                        matches!(
+                            work,
+                            PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. }
+                                if key.record_id == record_id
+                        )
+                    })
+                {
+                    return Some("already_processing");
+                }
+                if self.auto_summarize.contains(record_id) {
+                    return Some("already_queued");
+                }
+                if record.aggregate.minutes.is_some() && !record.is_minutes_stale() {
+                    return Some("already_summarized");
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn begin_mcp_ask(
+        &mut self,
+        scope: &SearchScope,
+        question: &str,
+        now: u64,
+    ) -> Result<String, String> {
+        self.prepare_mcp_write(now)?;
+        let start_res = self.start_ask(scope.clone(), question, now);
+        self.generation = self.generation.saturating_add(1);
+        if let Err(err) = start_res {
+            self.set_error(err.clone());
+            return Err(err);
+        }
+        self.store
+            .state()
+            .ask_session
+            .messages
+            .last()
+            .map(|m| m.id.clone())
+            .ok_or_else(|| "缺少问答消息".to_owned())
+    }
+
+    fn prepare_mcp_write(&mut self, now: u64) -> Result<(), String> {
+        if self.is_quitting() {
+            let _ = self.enter_runtime_step(now);
+            return Err("正在退出，请先取消退出再开始新操作".into());
+        }
+        self.clear_error();
+        self.notice = None;
+        let _ = self.enter_runtime_step(now);
+        Ok(())
+    }
+
+    pub(crate) fn run_mcp_message(
+        &mut self,
+        message: DispatchMessage,
+        now: u64,
+    ) -> Result<u64, String> {
+        self.clear_error();
+        self.notice = None;
+        let result = self.dispatch_message(message, now);
+        if let Err(error) = &result {
+            self.set_error(error.clone());
+        }
+        self.generation = self.generation.saturating_add(1);
+        result.map(|()| self.generation)
+    }
+
+    pub(crate) fn run_mcp_write<T>(
+        &mut self,
+        now: u64,
+        op: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<(T, u64), String> {
+        self.prepare_mcp_write(now)?;
+        let result = op(self);
+        self.generation = self.generation.saturating_add(1);
+        match result {
+            Ok(value) => Ok((value, self.generation)),
+            Err(error) => {
+                self.set_error(error.clone());
+                Err(error)
+            }
+        }
+    }
+
+    /// Validates and executes a single MCP tool call step without blocking on network I/O.
+    pub fn call_mcp_tool_step(
+        &mut self,
+        name: &str,
+        args: &Value,
+        now: u64,
+    ) -> Result<McpToolCallState, McpToolError> {
+        mcp_surface::dispatch_tool_step(self, name, args, now)
+    }
+    /// Advances timers and resolves only the assistant message belonging to this MCP call.
+    pub fn poll_mcp_ask_for(
+        &mut self,
+        message_id: &str,
+        scope: &SearchScope,
+        elapsed_ms: u64,
+        now: u64,
+    ) -> Option<Result<Value, String>> {
+        mcp_surface::poll_ask_for(self, message_id, scope, elapsed_ms, now)
+    }
+    /// Returns the canonical 17-tool MCP schema array exposed by Koe.
+    #[must_use]
+    pub fn mcp_tool_definitions() -> Vec<Value> {
+        mcp_surface::tool_definitions()
+    }
+    /// Returns the JSON-RPC `tools/list` result payload (`{"tools": [...]}`).
+    #[must_use]
+    pub fn mcp_tools_list() -> Value {
+        mcp_surface::tools_list()
+    }
+}
+
+fn has_recoverable_partial_transcription(record: &ProductRecord) -> bool {
+    match &record.analysis {
+        AnalysisState::Interrupted { key, stage } | AnalysisState::Failed { key, stage, .. } => {
+            match stage {
+                Some(AnalysisStage::Transcribing) => true,
+                Some(AnalysisStage::Summarizing) => false,
+                None => {
+                    record.completed_request().is_none()
+                        && key.input_revision < record.content_revision
+                }
+            }
+        }
+        AnalysisState::Idle | AnalysisState::Pending { .. } | AnalysisState::Ready { .. } => false,
     }
 }

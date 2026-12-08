@@ -26,7 +26,7 @@ fn command(runtime: &mut KoeRuntime, command: Value) -> Value {
 fn pending_recording_start_blocks_conflicting_commands_and_times_out() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.set_session_key([1; 32]);
+    runtime.device.test_session_mut().set_session_key([1; 32]);
     let first = command(&mut runtime, json!({"type":"device_start"}));
     assert!(first["error"].is_null());
     assert_eq!(first["device"]["busy"], true);
@@ -276,7 +276,7 @@ fn scanning_resets_stale_connecting_and_handshake_watchdog_retries() {
 fn bean_all_day_keeps_its_mode_until_stop_acknowledgement() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.set_session_key([1; 32]);
+    runtime.device.test_session_mut().set_session_key([1; 32]);
     let started = command(&mut runtime, json!({"type":"start_capture_mode","mode":"all_day"}));
     assert_eq!(started["activeCapture"]["mode"], "all_day");
     let stopped = command(&mut runtime, json!({"type":"capture_action","action":"end"}));
@@ -293,7 +293,7 @@ fn bean_all_day_keeps_its_mode_until_stop_acknowledgement() {
 fn bean_meeting_stamps_record_mode() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.set_session_key([1; 32]);
+    runtime.device.test_session_mut().set_session_key([1; 32]);
     let started = command(
         &mut runtime,
         json!({"type":"start_capture_mode","mode":"meeting","stayOnPage":true}),
@@ -301,7 +301,7 @@ fn bean_meeting_stamps_record_mode() {
     assert_eq!(started["section"], "today");
     runtime
         .device
-        .captures
+        .test_captures_mut()
         .push_back(koe_engine::session::CaptureEvent::Started { file_id: 91 });
     runtime.process_capture_events(1800000005).unwrap();
     let live_id = runtime.captures.active.get(&91).cloned().unwrap();

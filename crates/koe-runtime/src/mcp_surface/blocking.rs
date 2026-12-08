@@ -6,24 +6,30 @@ use super::{McpToolCallState, McpToolError};
 use crate::SearchScope;
 use koe_engine::product::Evidence;
 
-pub(super) const MCP_ASK_TIMEOUT: Duration = Duration::from_secs(190);
-pub(super) const MCP_ASK_POLL_INTERVAL: Duration = Duration::from_millis(25);
-pub(super) const MCP_ASK_TIMEOUT_MESSAGE: &str = "问答未在期限内完成";
+pub(in crate::mcp_surface) const MCP_ASK_TIMEOUT: Duration = Duration::from_secs(190);
+pub(in crate::mcp_surface) const MCP_ASK_POLL_INTERVAL: Duration = Duration::from_millis(25);
+pub(in crate::mcp_surface) const MCP_ASK_TIMEOUT_MESSAGE: &str = "问答未在期限内完成";
 
-pub(super) fn ensure_allowed_keys(obj: &Map<String, Value>, allowed: &[&str]) -> Result<(), McpToolError> {
+pub(in crate::mcp_surface) fn ensure_allowed_keys(
+    obj: &Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), McpToolError> {
     if obj.keys().any(|key| !allowed.contains(&key.as_str())) {
         return Err(McpToolError::invalid_params("工具参数包含未知字段"));
     }
     Ok(())
 }
 
-pub(super) fn required_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str, McpToolError> {
+pub(in crate::mcp_surface) fn required_str<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+) -> Result<&'a str, McpToolError> {
     obj.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| McpToolError::invalid_params(format!("{key} 必须是字符串")))
 }
 
-pub(super) fn optional_str<'a>(
+pub(in crate::mcp_surface) fn optional_str<'a>(
     obj: &'a Map<String, Value>,
     key: &str,
 ) -> Result<Option<&'a str>, McpToolError> {
@@ -34,7 +40,7 @@ pub(super) fn optional_str<'a>(
     }
 }
 
-pub(super) fn optional_nullable_string(
+pub(in crate::mcp_surface) fn optional_nullable_string(
     obj: &Map<String, Value>,
     key: &str,
 ) -> Result<Option<String>, McpToolError> {
@@ -47,13 +53,19 @@ pub(super) fn optional_nullable_string(
     }
 }
 
-pub(super) fn required_bool(obj: &Map<String, Value>, key: &str) -> Result<bool, McpToolError> {
+pub(in crate::mcp_surface) fn required_bool(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<bool, McpToolError> {
     obj.get(key)
         .and_then(Value::as_bool)
         .ok_or_else(|| McpToolError::invalid_params(format!("{key} 必须是布尔值")))
 }
 
-pub(super) fn optional_bool(obj: &Map<String, Value>, key: &str) -> Result<Option<bool>, McpToolError> {
+pub(in crate::mcp_surface) fn optional_bool(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<bool>, McpToolError> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(value)) => Ok(Some(*value)),
@@ -61,7 +73,10 @@ pub(super) fn optional_bool(obj: &Map<String, Value>, key: &str) -> Result<Optio
     }
 }
 
-pub(super) fn optional_u64(obj: &Map<String, Value>, key: &str) -> Result<Option<u64>, McpToolError> {
+pub(in crate::mcp_surface) fn optional_u64(
+    obj: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<u64>, McpToolError> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value
@@ -71,7 +86,10 @@ pub(super) fn optional_u64(obj: &Map<String, Value>, key: &str) -> Result<Option
     }
 }
 
-pub(super) fn optional_limit(obj: &Map<String, Value>, default_limit: usize) -> Result<usize, McpToolError> {
+pub(in crate::mcp_surface) fn optional_limit(
+    obj: &Map<String, Value>,
+    default_limit: usize,
+) -> Result<usize, McpToolError> {
     match optional_u64(obj, "limit")? {
         None => Ok(default_limit),
         Some(n) if (1..=100).contains(&n) => Ok(n as usize),
@@ -79,7 +97,9 @@ pub(super) fn optional_limit(obj: &Map<String, Value>, default_limit: usize) -> 
     }
 }
 
-pub(super) fn optional_scope(obj: &Map<String, Value>) -> Result<SearchScope, McpToolError> {
+pub(in crate::mcp_surface) fn optional_scope(
+    obj: &Map<String, Value>,
+) -> Result<SearchScope, McpToolError> {
     match obj.get("record_id") {
         None | Some(Value::Null) => Ok(SearchScope::All),
         Some(Value::String(id)) => Ok(SearchScope::Record(id.clone())),
@@ -100,7 +120,7 @@ where
     drive_mcp_tool_blocking_with_limits(ctx, MCP_ASK_TIMEOUT, MCP_ASK_POLL_INTERVAL, step, poll)
 }
 
-pub(super) fn drive_mcp_tool_blocking_with_limits<Ctx, StepFn, PollFn>(
+pub(in crate::mcp_surface) fn drive_mcp_tool_blocking_with_limits<Ctx, StepFn, PollFn>(
     mut ctx: Ctx,
     timeout: Duration,
     poll_interval: Duration,
@@ -132,7 +152,7 @@ where
     }
 }
 
-pub(super) fn evidence_json(evidence: &Evidence) -> Value {
+pub(in crate::mcp_surface) fn evidence_json(evidence: &Evidence) -> Value {
     json!({
         "recordId": evidence.source.record_id,
         "segmentId": evidence.source.segment_id.to_string(),

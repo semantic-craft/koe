@@ -376,12 +376,10 @@ impl KoeRuntime {
     }
 
     pub(crate) fn bean_control_owner(&self) -> BeanControlOwner {
+        let dev = self.device.view();
         if !self.store.state().ble_auto_connect
-            && !self.device.is_connected()
-            && matches!(
-                self.device.session.connection_phase,
-                ConnectionPhaseTag::Disconnected
-            )
+            && !dev.ble_connected
+            && matches!(dev.ble_connection_phase, ConnectionPhaseTag::Disconnected)
         {
             BeanControlOwner::Released
         } else {
@@ -459,12 +457,11 @@ impl KoeRuntime {
                 .is_some_and(|m| m.phase == Phase::Paused);
         let meeting_active = active_mode == Some(CaptureMode::Meeting);
 
-        let is_pulling_offline = matches!(
-            self.device.session.transfer.phase,
-            TransferPhaseTag::PullingOffline
-        );
-        let device_busy = self.is_device_busy();
-        let device_recording = self.device.session.device_recording_active;
+        let dev = self.device.view();
+        let is_pulling_offline =
+            matches!(dev.ble_transfer_phase, TransferPhaseTag::PullingOffline);
+        let device_busy = dev.ble_busy;
+        let device_recording = dev.ble_recording_active;
         let owner = self.bean_control_owner();
         let can_release_to_phone = self.can_release_to_phone();
 
@@ -475,8 +472,8 @@ impl KoeRuntime {
             } else {
                 ("已释放蓝牙控制", "muted")
             }
-        } else if !self.device.is_connected() {
-            match self.device.session.connection_phase {
+        } else if !dev.ble_connected {
+            match dev.ble_connection_phase {
                 ConnectionPhaseTag::Scanning => ("录音豆 查找中", "warning"),
                 ConnectionPhaseTag::Connecting | ConnectionPhaseTag::Handshaking => {
                     ("录音豆 连接中", "warning")
@@ -493,23 +490,23 @@ impl KoeRuntime {
             ("录音豆 已连接", "success")
         };
 
-        let dji_volumes_mounted = self.dji_case.has_volumes();
+        let dji_volumes_mounted = dev.dji_case_has_volumes;
         let dji_ready = self.dji_ready();
-        let dji_importing = self.dji_case.importing();
+        let dji_importing = dev.dji_case_importing;
         let (dji_state, dji_badge, dji_badge_tone, dji_summary, dji_import_volume_id) =
             if dji_volumes_mounted {
-                let (summary, import_id) = self.dji_case.picker_summary();
+                let (summary, import_id) = dev.dji_case_picker_summary.clone();
                 ("case_mounted", "充电仓已挂载", "info", summary, import_id)
             } else if dji_ready {
                 (
                     "rx_ready",
                     "DJI 已就绪",
                     "success",
-                    self.dji.online_tx_summary(),
+                    dev.dji_online_tx_summary.clone(),
                     None,
                 )
-            } else if self.dji.is_connected() {
-                if self.dji.is_audio_ready() {
+            } else if dev.dji_connected {
+                if dev.dji_audio_ready {
                     (
                         "rx_waiting_tx",
                         "等待 USB 音频",
@@ -517,7 +514,7 @@ impl KoeRuntime {
                         Some("接收器已连接，等待系统识别 DJI USB 音频输入".into()),
                         None,
                     )
-                } else if self.dji.has_charging_tx() {
+                } else if dev.dji_has_charging_tx {
                     (
                         "rx_waiting_tx",
                         "发射器在仓中",
@@ -542,14 +539,14 @@ impl KoeRuntime {
             && dji_ready
             && capture_selection.active_source.is_none()
             && capture_selection.source != "dji";
-        let show_bean_controls = self.device.is_connected() && dji_state == "disconnected";
+        let show_bean_controls = dev.ble_connected && dji_state == "disconnected";
 
         let can_switch_to_bean = can_control
-            && self.device.is_connected()
+            && dev.ble_connected
             && !device_busy
             && capture_selection.active_source.is_none()
             && capture_selection.source != "bean";
-        let can_connect_bean = can_control && !self.device.is_connected();
+        let can_connect_bean = can_control && !dev.ble_connected;
 
         let guidance_text: String = if is_pulling_offline {
             if is_macos {
@@ -558,7 +555,7 @@ impl KoeRuntime {
                 "正在从录音豆拉取离线录音，请等待完成后再释放蓝牙控制，避免传输中断。".into()
             }
         } else if capture_selection.source == "bean" {
-            if !self.device.is_connected() {
+            if !dev.ble_connected {
                 if is_macos {
                     "请先将录音豆放入充电仓长按 2 秒连接，或切换为电脑麦克风后再选模式。".into()
                 } else {
@@ -600,8 +597,8 @@ impl KoeRuntime {
                     capture_selection.label
                 )
             }
-        } else if self.dji.is_connected() {
-            if self.dji.is_audio_ready() {
+        } else if dev.dji_connected {
+            if dev.dji_audio_ready {
                 if capture_selection.source == "dji" {
                     "DJI 接收器已连接，正在等待系统识别 DJI USB 音频输入，识别后即可开始录音。".into()
                 } else {
@@ -627,7 +624,7 @@ impl KoeRuntime {
                     self.platform.host_display_name
                 )
             }
-        } else if self.device.is_connected() && device_busy {
+        } else if dev.ble_connected && device_busy {
             if is_macos {
                 "录音豆正在同步或录音，当前暂用电脑麦克风，完成后自动恢复。".into()
             } else {
@@ -636,7 +633,7 @@ impl KoeRuntime {
                     self.platform.mic_label()
                 )
             }
-        } else if self.device.is_connected() {
+        } else if dev.ble_connected {
             if is_macos {
                 "当前使用电脑麦克风，如需用录音豆收音可点右侧切换为录音豆。".into()
             } else {
@@ -757,8 +754,9 @@ impl KoeRuntime {
                 m.input_label.clone()
             } else {
                 self.device
-                    .device_name
-                    .clone()
+                    .view()
+                    .ble_device_name
+                    .map(str::to_owned)
                     .unwrap_or_else(|| capture_selection.label.clone())
             }
         } else {

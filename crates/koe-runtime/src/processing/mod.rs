@@ -137,7 +137,7 @@ impl KoeRuntime {
     }
 
     fn dji_transcription_tracks(&self, record: &ProductRecord) -> Option<Vec<TrackTranscriptionSpec>> {
-        self.dji_case.transcription_tracks(record)
+        self.device.dji_transcription_tracks(record)
     }
 
     pub(crate) fn start_transcription(&mut self, id: &str) -> Result<(), String> {
@@ -165,14 +165,11 @@ impl KoeRuntime {
                 return Err("本机转写保留已有原文，请导入新副本后重新转写".into());
             }
             if let Some(specs) = self.dji_transcription_tracks(record) {
-                let factory = self.device.decoder_factory();
                 let mut tracks = Vec::with_capacity(specs.len());
                 for spec in specs {
-                    let pcm = recording_assets::transcription_pcm_with_decoder(
-                        &self.root,
-                        &spec.asset_id,
-                        factory,
-                    )?;
+                    let pcm = self
+                        .device
+                        .decode_transcription_pcm(&self.root, &spec.asset_id)?;
                     tracks.push(crate::speech::FileSpeechTrack {
                         pcm,
                         offset_ms: spec.offset_ms,
@@ -183,11 +180,7 @@ impl KoeRuntime {
                 self.auto_transcribe.remove(id);
                 return Ok(());
             }
-            let pcm = recording_assets::transcription_pcm_with_decoder(
-                &self.root,
-                id,
-                self.device.decoder_factory(),
-            )?;
+            let pcm = self.device.decode_transcription_pcm(&self.root, id)?;
             self.start_file_speech(id, pcm)?;
             self.auto_transcribe.remove(id);
             return Ok(());
@@ -295,15 +288,11 @@ impl KoeRuntime {
                     tracks
                 })
             });
-        let factory = self.device.decoder_factory();
         let pcm16 = if let Some(tracks) = &dji_tracks {
-            recording_assets::transcription_pcm_with_decoder(
-                &self.root,
-                &tracks[0].asset_id,
-                factory,
-            )?
+            self.device
+                .decode_transcription_pcm(&self.root, &tracks[0].asset_id)?
         } else {
-            recording_assets::transcription_pcm_with_decoder(&self.root, id, factory)?
+            self.device.decode_transcription_pcm(&self.root, id)?
         };
         let timeout = Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
         let key = self.store.transact(|w| {
@@ -416,7 +405,7 @@ impl KoeRuntime {
         let source_text = sources.format_cited_sources().join("\n");
         let key = self.store.transact(|w| w.begin_live_summary(id))?;
         if let Some(session) = self.captures.sessions.get_mut(id) {
-            session.minutes_schedule.requested(key.input_revision);
+            session.minutes_schedule.record_summary_dispatched(&key);
         }
         let pending = PendingWork::LiveSummary { key, sources };
         let config = self.chat_config();
@@ -743,12 +732,10 @@ impl KoeRuntime {
                     }
                     plan.current_index += 1;
                     if let Some(next_track) = plan.tracks.get(plan.current_index) {
-                        let pcm16 = recording_assets::transcription_pcm_with_decoder(
-                            &self.root,
-                            &next_track.asset_id,
-                            self.device.decoder_factory(),
-                        )
-                        .map_err(CompletionError::Invalid)?;
+                        let pcm16 = self
+                            .device
+                            .decode_transcription_pcm(&self.root, &next_track.asset_id)
+                            .map_err(CompletionError::Invalid)?;
                         let timeout =
                             Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
                         plan.energy.push(dji_bleed::SpeakerEnergy::new(&next_track.speaker, next_track.offset_ms, &pcm16));
