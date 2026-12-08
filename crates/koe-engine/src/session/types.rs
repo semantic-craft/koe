@@ -321,15 +321,19 @@ pub struct TransferSnapshot {
     pub(in crate::session) decrypt_ready: bool,
 }
 
+const REALTIME_PROGRESS_BUCKET_SLICES: u64 = 25;
+
 impl TransferSnapshot {
-    pub(in crate::session) fn same_phase(&self, other: &Self) -> bool {
-        // The engine extends an underreported file size to the received byte count.
-        // An actual file head is handled separately at the notification boundary.
-        let offline_size_grew = self.transfer.phase == TransferPhaseTag::PullingOffline
+    fn offline_size_extended_to_received(&self, other: &Self) -> bool {
+        self.transfer.phase == TransferPhaseTag::PullingOffline
             && other.transfer.phase == TransferPhaseTag::PullingOffline
             && self.transfer.expected_wire_bytes > 0
             && other.transfer.expected_wire_bytes > self.transfer.expected_wire_bytes
-            && other.transfer.expected_wire_bytes == other.transfer.received_wire_bytes;
+            && other.transfer.expected_wire_bytes == other.transfer.received_wire_bytes
+    }
+
+    pub(in crate::session) fn same_phase(&self, other: &Self) -> bool {
+        let offline_size_grew = self.offline_size_extended_to_received(other);
         self.connection == other.connection
             && self.active_file_id == other.active_file_id
             && self.suspended == other.suspended
@@ -368,9 +372,9 @@ impl TransferSnapshot {
                 previous_bytes * 100 / u64::from(self.transfer.expected_wire_bytes),
                 bytes * 100 / u64::from(after.transfer.expected_wire_bytes),
             ),
-            // A wire slice represents 20 ms. Wire counts remain the same for replay's synthetic Opus.
             TransferPhaseTag::StreamingRealtime => {
-                let bucket_bytes = (crate::transport::SLICE_RECORD_BYTES as u64) * 25;
+                let bucket_bytes =
+                    (crate::transport::SLICE_RECORD_BYTES as u64) * REALTIME_PROGRESS_BUCKET_SLICES;
                 (previous_bytes / bucket_bytes, bytes / bucket_bytes)
             }
             _ => return changed,

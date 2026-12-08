@@ -570,3 +570,15 @@ fn append_transcript_suffix_matches_rebuild_and_rejects_invalid_suffix_atomicall
         rebuilt.try_to_bytes(&digest)
     );
 }
+
+#[test]
+fn sync_transcript_ignores_empty_spines() {
+    let mut index = WorkspaceSearchIndex::default();
+    let empty = crate::UtteranceSpine::default();
+    assert!(!index.sync_transcript("rec-1", None, Some(("Empty", &empty))));
+    assert!(!index.sync_transcript("rec-1", Some(("Empty", &empty)), None));
+    assert!(!index.sync_transcript("rec-1", Some(("Old", &empty)), Some(("New", &empty))));
+    assert!(index
+        .search_scoped(None, "Empty", 10, ScoringMode::default())
+        .is_empty());
+}

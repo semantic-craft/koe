@@ -650,14 +650,17 @@ impl WorkspaceSearchIndex {
         previous: Option<(&str, &UtteranceSpine)>,
         current: Option<(&str, &UtteranceSpine)>,
     ) -> bool {
-        let (prev_title, prev_spine) = match previous {
+        let (prev_title, prev_spine) = match previous.filter(|(_, spine)| !spine.is_empty()) {
             Some((title, spine)) => (title, Some(spine)),
             None => ("", None),
         };
-        let (curr_title, curr_spine) = match current {
+        let (curr_title, curr_spine) = match current.filter(|(_, spine)| !spine.is_empty()) {
             Some((title, spine)) => (title, Some(spine)),
             None => ("", None),
         };
+        if prev_spine.is_none() && curr_spine.is_none() {
+            return false;
+        }
         let prev_len = prev_spine.map_or(0, UtteranceSpine::len);
         let curr_len = curr_spine.map_or(0, UtteranceSpine::len);
         let same_prefix = curr_len >= prev_len

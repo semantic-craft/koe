@@ -771,7 +771,6 @@ fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
         let step = |workspace: &mut ProductWorkspace| -> Result<_, ProductError> {
             workspace.rename_record("a", title)?;
             if final_id == "f3" {
-                // A growing transcript with a revised prefix is not a pure append.
                 workspace.accept_transcript_with_speaker(
                     &key,
                     TranscriptFinal {
