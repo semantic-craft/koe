@@ -213,11 +213,21 @@ pub(crate) struct DjiImportContext<'a> {
     pub(crate) cloud_asr_authorized: bool,
 }
 
-pub(super) enum DjiCasePreference {
-    AutoImport(bool),
-    AutoStereoOnDualTx(bool),
-    TxQuickNoteSync(bool),
-    PrimaryTxSlot(u8),
+#[derive(Default)]
+pub(super) struct DjiCasePreferencePatch {
+    pub auto_stereo_on_dual_tx: Option<bool>,
+    pub auto_import: Option<bool>,
+    pub tx_quick_note_sync: Option<bool>,
+    pub primary_tx_slot: Option<u8>,
+}
+
+impl DjiCasePreferencePatch {
+    pub(super) fn is_empty(&self) -> bool {
+        self.auto_stereo_on_dual_tx.is_none()
+            && self.auto_import.is_none()
+            && self.tx_quick_note_sync.is_none()
+            && self.primary_tx_slot.is_none()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -538,22 +548,39 @@ impl DjiCase {
             1
         }
     }
-    pub(super) fn set_preference(
+    pub(super) fn validate_preferences(
+        &self,
+        patch: &DjiCasePreferencePatch,
+    ) -> Result<(), String> {
+        if let Some(slot) = patch.primary_tx_slot {
+            if !(1..=2).contains(&slot) {
+                return Err("主发射器仅支持 TX1 或 TX2".into());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn apply_preferences(
         &mut self,
         root: &Path,
-        preference: DjiCasePreference,
+        patch: DjiCasePreferencePatch,
     ) -> Result<(), String> {
+        self.validate_preferences(&patch)?;
+        if patch.is_empty() {
+            return Ok(());
+        }
         let mut next = self.preferences.clone();
-        match preference {
-            DjiCasePreference::AutoStereoOnDualTx(enabled) => next.auto_stereo_on_dual_tx = enabled,
-            DjiCasePreference::AutoImport(enabled) => next.auto_import_enabled = enabled,
-            DjiCasePreference::TxQuickNoteSync(enabled) => next.tx_quick_note_sync_enabled = enabled,
-            DjiCasePreference::PrimaryTxSlot(slot) => {
-                if !(1..=2).contains(&slot) {
-                    return Err("主发射器仅支持 TX1 或 TX2".into());
-                }
-                next.primary_tx_slot = slot;
-            }
+        if let Some(enabled) = patch.auto_stereo_on_dual_tx {
+            next.auto_stereo_on_dual_tx = enabled;
+        }
+        if let Some(enabled) = patch.auto_import {
+            next.auto_import_enabled = enabled;
+        }
+        if let Some(enabled) = patch.tx_quick_note_sync {
+            next.tx_quick_note_sync_enabled = enabled;
+        }
+        if let Some(slot) = patch.primary_tx_slot {
+            next.primary_tx_slot = slot;
         }
         self.save_preferences(root, next)
     }

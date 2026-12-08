@@ -1,6 +1,6 @@
 //! Runtime-owned DJI USB transport and telemetry.
 use super::{
-    dji_case::{DjiCasePreference, DjiCaseSnapshot},
+    dji_case::{DjiCasePreferencePatch, DjiCaseSnapshot},
     DeviceHub,
 };
 use chrono::{Datelike, FixedOffset, Local, TimeZone, Timelike};
@@ -188,6 +188,13 @@ impl DjiRuntime {
             .copied()
             .ok_or_else(|| format!("DJI TX{} 当前未在线", slot + 1))
     }
+    fn ensure_any_online_tx(&self) -> Result<(), String> {
+        self.ensure_connected()?;
+        if !self.has_any_online_tx() {
+            return Err("请先连接至少一颗 DJI 发射器".into());
+        }
+        Ok(())
+    }
     fn enqueue_duml(&mut self, bytes: &[u8]) -> Result<(), String> {
         if !self.session.queue_command(bytes) {
             return Err("DJI 指令队列已满或设备已断开".into());
@@ -195,91 +202,199 @@ impl DjiRuntime {
         let _ = self.release_outbound(0);
         Ok(())
     }
-    fn set_tx_float32(&mut self, slot: usize, enabled: bool) -> Result<(), String> {
-        let _ = self.ensure_online_tx(slot)?;
-        let seq = self.next_duml_seq();
-        let frame = duml::encode_set_tx_float32(seq, slot, enabled)
-            .ok_or_else(|| "无效的 DJI 发射器槽位".to_string())?;
-        self.enqueue_duml(&frame)?;
-        self.status_hint = Some(format!(
-            "已下发 TX{} 32-bit Float {}，等待硬件回读",
-            slot + 1,
-            if enabled { "开启" } else { "关闭" }
-        ));
-        Ok(())
-    }
-    fn set_mic_led_off(&mut self, enabled: bool) -> Result<(), String> {
-        self.ensure_connected()?;
-        if !self.has_any_online_tx() {
-            return Err("请先连接至少一颗 DJI 发射器".into());
+    fn prepare_duml_patch(
+        &self,
+        patch: &DjiConfigPatch,
+        recording_locked: bool,
+    ) -> Result<Option<ValidatedDumlPatch>, String> {
+        let has_per_tx = patch.tx_float32.is_some()
+            || patch.tx_auto_record_mode.is_some()
+            || patch.tx_low_battery_auto_record.is_some();
+        if let Some(slot) = patch.tx_slot {
+            if !has_per_tx {
+                if slot >= 4 {
+                    return Err("无效的 DJI 发射器槽位".into());
+                }
+                return Err("指定 DJI 发射器槽位时需至少包含一项发射器设置".into());
+            }
         }
-        let seq = self.next_duml_seq();
-        let frame = duml::encode_set_mic_led_off(seq, enabled);
-        self.enqueue_duml(&frame)?;
-        self.status_hint = Some(if enabled {
-            "已下发熄灭麦克风指示灯，等待硬件回读".into()
+        let has_duml = has_per_tx
+            || patch.mic_led_off.is_some()
+            || patch.noise_cancellation.is_some()
+            || patch.rx_channel_mode.is_some()
+            || patch.rx_safety_track.is_some();
+        if !has_duml {
+            return Ok(None);
+        }
+
+        let mut frame_count = 0usize;
+        let tx_slot = if has_per_tx {
+            let slot = patch.tx_slot.ok_or("缺少 DJI 发射器槽位")?;
+            let _ = self.ensure_online_tx(slot)?;
+            slot
         } else {
-            "已下发恢复麦克风指示灯，等待硬件回读".into()
-        });
-        Ok(())
-    }
-    fn set_noise_cancellation(&mut self, level: &str) -> Result<(), String> {
-        self.ensure_connected()?;
-        if !self.has_any_online_tx() {
-            return Err("请先连接至少一颗 DJI 发射器".into());
-        }
-        let parsed = DjiNoiseCancellation::parse(level)
-            .ok_or_else(|| "无效的 AI 降噪档位（仅支持关闭/基础/强）".to_string())?;
-        let seq_start = self.next_duml_seq();
-        let frames = duml::encode_set_noise_cancellation(seq_start, parsed);
-        if frames.len() == 2 {
-            let _ = self.next_duml_seq();
-        }
-        for frame in &frames {
-            self.enqueue_duml(frame)?;
-        }
-        let label = match parsed {
-            DjiNoiseCancellation::Off => "关闭",
-            DjiNoiseCancellation::Basic => "基础",
-            DjiNoiseCancellation::Strong => "强",
+            0
         };
-        self.status_hint = Some(format!("已下发 AI 降噪：{label}，等待硬件回读"));
-        Ok(())
+        if patch.tx_float32.is_some() {
+            frame_count += 1;
+        }
+        if patch.mic_led_off.is_some() {
+            self.ensure_any_online_tx()?;
+            frame_count += 1;
+        }
+        let noise_cancellation = patch
+            .noise_cancellation
+            .as_deref()
+            .map(|level| {
+                self.ensure_any_online_tx()?;
+                let parsed = DjiNoiseCancellation::parse(level)
+                    .ok_or("无效的 AI 降噪档位（仅支持关闭/基础/强）")?;
+                frame_count += if parsed == DjiNoiseCancellation::Off {
+                    1
+                } else {
+                    2
+                };
+                Ok::<_, String>(parsed)
+            })
+            .transpose()?;
+        let tx_auto_record_mode = patch
+            .tx_auto_record_mode
+            .as_deref()
+            .map(|mode| {
+                DjiAutoRecordMode::parse(mode)
+                    .ok_or_else(|| "无效的自动内录策略（仅支持关闭/开机/随 RX）".to_string())
+            })
+            .transpose()?;
+        if tx_auto_record_mode.is_some() {
+            frame_count += 1;
+        }
+        if patch.tx_low_battery_auto_record.is_some() {
+            frame_count += 1;
+        }
+        let rx_channel_mode = patch
+            .rx_channel_mode
+            .as_deref()
+            .map(|mode| {
+                let parsed = DjiChannelMode::parse(mode)
+                    .ok_or("无效的 DJI 声道模式（仅支持单声道/双人立体声/四声道）")?;
+                if recording_locked {
+                    return Err("录音进行中无法切换 DJI 声道模式，请先结束当前录音".into());
+                }
+                self.ensure_connected()?;
+                if parsed == DjiChannelMode::Quadraphonic && self.any_tx_internal_recording() {
+                    return Err("发射器正在内录，切换四声道会重启接收器，请先停止内录".into());
+                }
+                Ok::<_, String>(parsed)
+            })
+            .transpose()?;
+        if rx_channel_mode.is_some() {
+            frame_count += 1;
+        }
+        if patch.rx_safety_track.is_some() {
+            if recording_locked {
+                return Err("录音进行中无法切换 DJI 安全轨，请先结束当前录音".into());
+            }
+            self.ensure_connected()?;
+            frame_count += 1;
+        }
+        if !self.session.can_queue_commands(frame_count) {
+            return Err("DJI 指令队列已满或设备已断开".into());
+        }
+        Ok(Some(ValidatedDumlPatch {
+            tx_slot,
+            tx_float32: patch.tx_float32,
+            mic_led_off: patch.mic_led_off,
+            noise_cancellation,
+            tx_auto_record_mode,
+            tx_low_battery_auto_record: patch.tx_low_battery_auto_record,
+            rx_channel_mode,
+            rx_safety_track: patch.rx_safety_track,
+        }))
     }
-    fn set_tx_auto_record_mode(&mut self, slot: usize, mode: &str) -> Result<(), String> {
-        let _ = self.ensure_online_tx(slot)?;
-        let parsed = DjiAutoRecordMode::parse(mode)
-            .ok_or_else(|| "无效的自动内录策略（仅支持关闭/开机/随 RX）".to_string())?;
-        let seq = self.next_duml_seq();
-        let frame = duml::encode_set_tx_auto_record_mode(seq, slot, parsed)
-            .ok_or_else(|| "无效的 DJI 发射器槽位".to_string())?;
-        self.enqueue_duml(&frame)?;
-        let label = match parsed {
-            DjiAutoRecordMode::Off => "关闭",
-            DjiAutoRecordMode::Startup => "开机自动内录",
-            DjiAutoRecordMode::WithRx => "随 RX 自动内录",
-        };
-        self.status_hint = Some(format!(
-            "已下发 TX{} 自动内录策略：{label}，等待硬件回读",
-            slot + 1
-        ));
-        Ok(())
-    }
-    fn set_tx_low_battery_auto_record(
-        &mut self,
-        slot: usize,
-        enabled: bool,
-    ) -> Result<(), String> {
-        let _ = self.ensure_online_tx(slot)?;
-        let seq = self.next_duml_seq();
-        let frame = duml::encode_set_tx_low_battery_auto_record(seq, slot, enabled)
-            .ok_or_else(|| "无效的 DJI 发射器槽位".to_string())?;
-        self.enqueue_duml(&frame)?;
-        self.status_hint = Some(format!(
-            "已下发 TX{} 低电量自动内录{}，等待硬件回读",
-            slot + 1,
-            if enabled { "开启" } else { "关闭" }
-        ));
+    fn apply_validated_duml_patch(&mut self, patch: ValidatedDumlPatch) -> Result<(), String> {
+        let slot = patch.tx_slot;
+        if let Some(enabled) = patch.tx_float32 {
+            let seq = self.next_duml_seq();
+            let frame =
+                duml::encode_set_tx_float32(seq, slot, enabled).ok_or("无效的 DJI 发射器槽位")?;
+            self.enqueue_duml(&frame)?;
+            self.status_hint = Some(format!(
+                "已下发 TX{} 32-bit Float {}，等待硬件回读",
+                slot + 1,
+                if enabled { "开启" } else { "关闭" }
+            ));
+        }
+        if let Some(enabled) = patch.mic_led_off {
+            let seq = self.next_duml_seq();
+            let frame = duml::encode_set_mic_led_off(seq, enabled);
+            self.enqueue_duml(&frame)?;
+            self.status_hint = Some(
+                if enabled {
+                    "已下发熄灭麦克风指示灯，等待硬件回读"
+                } else {
+                    "已下发恢复麦克风指示灯，等待硬件回读"
+                }
+                .into(),
+            );
+        }
+        if let Some(parsed) = patch.noise_cancellation {
+            let seq_start = self.next_duml_seq();
+            let frames = duml::encode_set_noise_cancellation(seq_start, parsed);
+            if frames.len() == 2 {
+                let _ = self.next_duml_seq();
+            }
+            for frame in &frames {
+                self.enqueue_duml(frame)?;
+            }
+            let label = match parsed {
+                DjiNoiseCancellation::Off => "关闭",
+                DjiNoiseCancellation::Basic => "基础",
+                DjiNoiseCancellation::Strong => "强",
+            };
+            self.status_hint = Some(format!("已下发 AI 降噪：{label}，等待硬件回读"));
+        }
+        if let Some(parsed) = patch.tx_auto_record_mode {
+            let seq = self.next_duml_seq();
+            let frame = duml::encode_set_tx_auto_record_mode(seq, slot, parsed)
+                .ok_or("无效的 DJI 发射器槽位")?;
+            self.enqueue_duml(&frame)?;
+            let label = match parsed {
+                DjiAutoRecordMode::Off => "关闭",
+                DjiAutoRecordMode::Startup => "开机自动内录",
+                DjiAutoRecordMode::WithRx => "随 RX 自动内录",
+            };
+            self.status_hint = Some(format!(
+                "已下发 TX{} 自动内录策略：{label}，等待硬件回读",
+                slot + 1
+            ));
+        }
+        if let Some(enabled) = patch.tx_low_battery_auto_record {
+            let seq = self.next_duml_seq();
+            let frame = duml::encode_set_tx_low_battery_auto_record(seq, slot, enabled)
+                .ok_or("无效的 DJI 发射器槽位")?;
+            self.enqueue_duml(&frame)?;
+            self.status_hint = Some(format!(
+                "已下发 TX{} 低电量自动内录{}，等待硬件回读",
+                slot + 1,
+                if enabled { "开启" } else { "关闭" }
+            ));
+        }
+        if let Some(mode) = patch.rx_channel_mode {
+            self.set_rx_channel_mode(mode)?;
+        }
+        if let Some(enabled) = patch.rx_safety_track {
+            let seq = self.next_duml_seq();
+            let frame = duml::encode_set_rx_safety_track(seq, enabled);
+            self.enqueue_duml(&frame)?;
+            self.status_hint = Some(
+                if enabled {
+                    "已下发开启安全轨，等待硬件回读"
+                } else {
+                    "已下发关闭安全轨，等待硬件回读"
+                }
+                .into(),
+            );
+        }
         Ok(())
     }
     fn set_rx_channel_mode(&mut self, mode: DjiChannelMode) -> Result<(), String> {
@@ -295,18 +410,6 @@ impl DjiRuntime {
             DjiChannelMode::Mono => "已下发单声道模式，等待硬件回读".into(),
             DjiChannelMode::Stereo => "已下发双人立体声模式，等待硬件回读".into(),
             DjiChannelMode::Quadraphonic => "已下发四声道模式（接收器可能会重启）".into(),
-        });
-        Ok(())
-    }
-    fn set_rx_safety_track(&mut self, enabled: bool) -> Result<(), String> {
-        self.ensure_connected()?;
-        let seq = self.next_duml_seq();
-        let frame = duml::encode_set_rx_safety_track(seq, enabled);
-        self.enqueue_duml(&frame)?;
-        self.status_hint = Some(if enabled {
-            "已下发开启安全轨，等待硬件回读".into()
-        } else {
-            "已下发关闭安全轨，等待硬件回读".into()
         });
         Ok(())
     }
@@ -673,20 +776,31 @@ pub(crate) enum DjiUsbAdapterEvent {
     OutboundAck { up_to_seq: u64 },
 }
 
-pub(crate) enum DjiSettingInput<'a> {
-    AutoStereoOnDualTx(bool),
-    AutoImport(bool),
-    TxQuickNoteSync(bool),
-    PrimaryTxSlot(u8),
-    TxFloat32 { slot: usize, enabled: bool },
-    MicLedOff { enabled: bool },
-    NoiseCancellation { level: &'a str },
-    TxAutoRecordMode { slot: usize, mode: &'a str },
-    TxLowBatteryAutoRecord { slot: usize, enabled: bool },
-    RxChannelMode { mode: &'a str },
-    RxSafetyTrack { enabled: bool },
-    TxInternalRecording { slot: usize, active: bool },
-    RememberVolume { volume_id: &'a str },
+#[derive(Default)]
+pub(crate) struct DjiConfigPatch {
+    pub auto_stereo_on_dual_tx: Option<bool>,
+    pub auto_import: Option<bool>,
+    pub tx_quick_note_sync: Option<bool>,
+    pub primary_tx_slot: Option<u8>,
+    pub tx_slot: Option<usize>,
+    pub tx_float32: Option<bool>,
+    pub mic_led_off: Option<bool>,
+    pub noise_cancellation: Option<String>,
+    pub tx_auto_record_mode: Option<String>,
+    pub tx_low_battery_auto_record: Option<bool>,
+    pub rx_channel_mode: Option<String>,
+    pub rx_safety_track: Option<bool>,
+}
+
+struct ValidatedDumlPatch {
+    tx_slot: usize,
+    tx_float32: Option<bool>,
+    mic_led_off: Option<bool>,
+    noise_cancellation: Option<DjiNoiseCancellation>,
+    tx_auto_record_mode: Option<DjiAutoRecordMode>,
+    tx_low_battery_auto_record: Option<bool>,
+    rx_channel_mode: Option<DjiChannelMode>,
+    rx_safety_track: Option<bool>,
 }
 
 pub(crate) struct DjiPollOutcome {
@@ -724,57 +838,48 @@ impl DeviceHub {
         }
     }
 
-    pub(crate) fn apply_dji_setting(
+    pub(crate) fn apply_dji_config(
         &mut self,
         root: &Path,
-        setting: DjiSettingInput<'_>,
+        patch: DjiConfigPatch,
         recording_locked: bool,
+    ) -> Result<(), String> {
+        let pref_patch = DjiCasePreferencePatch {
+            auto_stereo_on_dual_tx: patch.auto_stereo_on_dual_tx,
+            auto_import: patch.auto_import,
+            tx_quick_note_sync: patch.tx_quick_note_sync,
+            primary_tx_slot: patch.primary_tx_slot,
+        };
+        let has_pref = !pref_patch.is_empty();
+        self.dji_case.validate_preferences(&pref_patch)?;
+        let duml_patch = self.dji.prepare_duml_patch(&patch, recording_locked)?;
+        if !has_pref && duml_patch.is_none() {
+            return Err("至少需要指定一项 DJI 设置".into());
+        }
+        if has_pref {
+            self.dji_case.apply_preferences(root, pref_patch)?;
+        }
+        if let Some(validated) = duml_patch {
+            self.dji.apply_validated_duml_patch(validated)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_dji_tx_internal_recording(
+        &mut self,
+        slot: usize,
+        active: bool,
         now: u64,
     ) -> Result<(), String> {
-        match setting {
-            DjiSettingInput::AutoStereoOnDualTx(enabled) => self
-                .dji_case
-                .set_preference(root, DjiCasePreference::AutoStereoOnDualTx(enabled)),
-            DjiSettingInput::AutoImport(enabled) => self
-                .dji_case
-                .set_preference(root, DjiCasePreference::AutoImport(enabled)),
-            DjiSettingInput::TxQuickNoteSync(enabled) => self
-                .dji_case
-                .set_preference(root, DjiCasePreference::TxQuickNoteSync(enabled)),
-            DjiSettingInput::PrimaryTxSlot(slot) => self
-                .dji_case
-                .set_preference(root, DjiCasePreference::PrimaryTxSlot(slot)),
-            DjiSettingInput::TxFloat32 { slot, enabled } => self.dji.set_tx_float32(slot, enabled),
-            DjiSettingInput::MicLedOff { enabled } => self.dji.set_mic_led_off(enabled),
-            DjiSettingInput::NoiseCancellation { level } => self.dji.set_noise_cancellation(level),
-            DjiSettingInput::TxAutoRecordMode { slot, mode } => {
-                self.dji.set_tx_auto_record_mode(slot, mode)
-            }
-            DjiSettingInput::TxLowBatteryAutoRecord { slot, enabled } => {
-                self.dji.set_tx_low_battery_auto_record(slot, enabled)
-            }
-            DjiSettingInput::RxChannelMode { mode } => {
-                let parsed = DjiChannelMode::parse(mode).ok_or_else(|| {
-                    "无效的 DJI 声道模式（仅支持单声道/双人立体声/四声道）".to_string()
-                })?;
-                if recording_locked {
-                    return Err("录音进行中无法切换 DJI 声道模式，请先结束当前录音".into());
-                }
-                self.dji.set_rx_channel_mode(parsed)
-            }
-            DjiSettingInput::RxSafetyTrack { enabled } => {
-                if recording_locked {
-                    return Err("录音进行中无法切换 DJI 安全轨，请先结束当前录音".into());
-                }
-                self.dji.set_rx_safety_track(enabled)
-            }
-            DjiSettingInput::TxInternalRecording { slot, active } => {
-                self.dji.set_tx_internal_recording(slot, active, now)
-            }
-            DjiSettingInput::RememberVolume { volume_id } => {
-                self.dji_case.remember(root, volume_id)
-            }
-        }
+        self.dji.set_tx_internal_recording(slot, active, now)
+    }
+
+    pub(crate) fn remember_dji_volume(
+        &mut self,
+        root: &Path,
+        volume_id: &str,
+    ) -> Result<(), String> {
+        self.dji_case.remember(root, volume_id)
     }
 
     pub(crate) fn clear_dji_quicknote_if_matches(&mut self, record_id: &str) {

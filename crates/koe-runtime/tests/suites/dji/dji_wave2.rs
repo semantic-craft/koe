@@ -329,7 +329,7 @@ fn tx_button_toggles_desktop_quicknote_and_guards_meeting_and_offline() {
     // 5. Guard: disabling txQuickNoteSyncEnabled prevents TX button from starting QuickNote.
     let disabled = send(
         &mut rt,
-        json!({"type": "set_dji_tx_quick_note_sync", "enabled": false}),
+        json!({"type": "configure_dji", "txQuickNoteSync": false}),
     );
     assert_eq!(disabled["dji"]["txQuickNoteSyncEnabled"], false);
     let no_start = packet(&mut rt, &tx_packet(false, true));
@@ -339,7 +339,7 @@ fn tx_button_toggles_desktop_quicknote_and_guards_meeting_and_offline() {
     // Re-enable, then test guard when TX is charging (!dji_ready).
     send(
         &mut rt,
-        json!({"type": "set_dji_tx_quick_note_sync", "enabled": true}),
+        json!({"type": "configure_dji", "txQuickNoteSync": true}),
     );
     packet(&mut rt, &tx_packet(true, false));
     let charging_rec = packet(&mut rt, &tx_packet(true, true));
@@ -375,7 +375,7 @@ fn charging_case_routes_short_to_quicknote_and_long_to_allday_and_promotes_to_me
     );
     send(
         &mut rt,
-        json!({"type": "import_dji_volume", "volumeId": "case-route"}),
+        json!({"type": "dji_action", "action": "import_volume", "volumeId": "case-route"}),
     );
     let done = wait_for_import(&mut rt);
     assert_eq!(done["dji"]["volumes"][0]["lastImportedCount"], 3);
@@ -490,7 +490,7 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
     );
     send(
         &mut rt,
-        json!({"type": "import_dji_volume", "volumeId": "case-dedup"}),
+        json!({"type": "dji_action", "action": "import_volume", "volumeId": "case-dedup"}),
     );
     let done = wait_for_import(&mut rt);
     assert_eq!(done["dji"]["volumes"][0]["lastImportedCount"], 3);
@@ -541,7 +541,7 @@ fn charging_case_deduplicates_overlapping_live_recording_and_preserves_tail_exte
     // Re-importing the same volume must recognize the attached backup and skip it (no duplicate).
     send(
         &mut rt,
-        json!({"type": "import_dji_volume", "volumeId": "case-dedup"}),
+        json!({"type": "dji_action", "action": "import_volume", "volumeId": "case-dedup"}),
     );
     let repeated = wait_for_import(&mut rt);
     assert_eq!(repeated["dji"]["volumes"][0]["lastImportedCount"], 0);
@@ -578,7 +578,7 @@ fn legacy_slotless_tx2_accepts_a_later_tx1_backup() {
         send(rt, json!({"type":"dji_volumes_changed","volumes":[{
             "volumeId":"case","label":"DJI","mountPath":case.0,
             "isRemovable":true,"relativeWavPaths":[name]}]}));
-        send(rt, json!({"type":"import_dji_volume","volumeId":"case"}));
+        send(rt, json!({"type":"dji_action","action":"import_volume","volumeId":"case"}));
         wait_for_import(rt);
     };
     import(&mut rt, "TX02_MIC001_20260101_080000_orig.wav", 123);
@@ -653,7 +653,7 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
     );
     send(
         &mut rt,
-        json!({"type": "import_dji_volume", "volumeId": "case-clean"}),
+        json!({"type": "dji_action", "action": "import_volume", "volumeId": "case-clean"}),
     );
     let imported = wait_for_import(&mut rt);
     assert_eq!(imported["dji"]["volumes"][0]["lastImportedCount"], 5);
@@ -704,7 +704,7 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
     send(&mut rt, json!({"type": "trash_record", "recordId": trashed_id}));
 
     // Disable auto-import so adding f_unimported + f_symlink does NOT auto-import them.
-    send(&mut rt, json!({"type": "set_dji_auto_import", "enabled": false}));
+    send(&mut rt, json!({"type": "configure_dji", "autoImport": false}));
 
     // Add f_unimported (never imported) and symlink to volume descriptor without importing them.
     fs::write(case.0.join(f_unimported), make_pcm16_wav(8_000, 5, 66)).unwrap();
@@ -738,7 +738,8 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
     let rejected = send(
         &mut rt,
         json!({
-            "type": "clean_verified_dji_volume",
+            "type": "dji_action",
+            "action": "clean_verified_volume",
             "volumeId": "case-clean",
             "confirmToken": "wrong-token"
         }),
@@ -751,7 +752,8 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
     let cleaned = send(
         &mut rt,
         json!({
-            "type": "clean_verified_dji_volume",
+            "type": "dji_action",
+            "action": "clean_verified_volume",
             "volumeId": "case-clean",
             "confirmToken": token
         }),
@@ -775,7 +777,8 @@ fn safe_cleanup_enforces_three_checks_and_never_deletes_unverified_files() {
     let replayed = send(
         &mut rt,
         json!({
-            "type": "clean_verified_dji_volume",
+            "type": "dji_action",
+            "action": "clean_verified_volume",
             "volumeId": "case-clean",
             "confirmToken": token
         }),
@@ -861,7 +864,7 @@ fn charging_case_does_not_attach_backup_to_in_flight_recording() {
     );
     send(
         &mut rt,
-        json!({"type": "import_dji_volume", "volumeId": "case-inflight"}),
+        json!({"type": "dji_action", "action": "import_volume", "volumeId": "case-inflight"}),
     );
     let imported = wait_for_import(&mut rt);
     assert_eq!(imported["dji"]["volumes"][0]["lastImportedCount"], 1);
@@ -924,7 +927,7 @@ fn safe_cleanup_preserves_accurate_pending_count_when_deducting_skipped_files() 
     // First pass imports f1 & f2, fails f_bad.
     send(
         &mut rt,
-        json!({"type": "import_dji_volume", "volumeId": "case-pending"}),
+        json!({"type": "dji_action", "action": "import_volume", "volumeId": "case-pending"}),
     );
     let pass1 = wait_for_import(&mut rt);
     assert_eq!(pass1["dji"]["volumes"][0]["lastImportedCount"], 2);
@@ -933,7 +936,7 @@ fn safe_cleanup_preserves_accurate_pending_count_when_deducting_skipped_files() 
     // Second pass skips f1 & f2 (imported=0, skipped=2) and still fails f_bad (pendingCount=1).
     send(
         &mut rt,
-        json!({"type": "import_dji_volume", "volumeId": "case-pending"}),
+        json!({"type": "dji_action", "action": "import_volume", "volumeId": "case-pending"}),
     );
     let pass2 = wait_for_import(&mut rt);
     let vol2 = &pass2["dji"]["volumes"][0];
@@ -946,7 +949,8 @@ fn safe_cleanup_preserves_accurate_pending_count_when_deducting_skipped_files() 
     let cleaned = send(
         &mut rt,
         json!({
-            "type": "clean_verified_dji_volume",
+            "type": "dji_action",
+            "action": "clean_verified_volume",
             "volumeId": "case-pending",
             "confirmToken": token
         }),

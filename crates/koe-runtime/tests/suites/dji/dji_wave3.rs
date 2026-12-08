@@ -201,7 +201,7 @@ fn wave3_curated_controls_queue_throttle_monotonic_seq_and_readback_truth() {
     // (1) 32-bit Float on TX1 -> duml_seq = 2; no optimistic mutation before read-back.
     let s = send(
         &mut rt,
-        json!({"type": "set_dji_tx_float32", "slot": 0, "enabled": true}),
+        json!({"type": "configure_dji", "txSlot": 0, "txFloat32": true}),
     );
     assert!(s["error"].is_null());
     assert_eq!(s["dji"]["transmitters"][0]["float32Recording"], false);
@@ -214,7 +214,7 @@ fn wave3_curated_controls_queue_throttle_monotonic_seq_and_readback_truth() {
     rt.poll_timers(250, NOW);
 
     // (2) Mic LED off (inverted 0x02) -> duml_seq = 3.
-    let s = send(&mut rt, json!({"type": "set_dji_mic_led_off", "enabled": true}));
+    let s = send(&mut rt, json!({"type": "configure_dji", "micLedOff": true}));
     assert!(s["error"].is_null());
     assert_eq!(s["dji"]["micLedOff"], false);
     let out = &s["dji"]["pendingOutbound"][0];
@@ -228,7 +228,7 @@ fn wave3_curated_controls_queue_throttle_monotonic_seq_and_readback_truth() {
     // (3) AI Noise Cancellation Strong -> dual command (duml_seq = 4, 5), throttled by 250ms.
     let s = send(
         &mut rt,
-        json!({"type": "set_dji_noise_cancellation", "level": "strong"}),
+        json!({"type": "configure_dji", "noiseCancellation": "strong"}),
     );
     assert!(s["error"].is_null());
     let expected_nc = encode_set_noise_cancellation(4, DjiNoiseCancellation::Strong);
@@ -260,7 +260,7 @@ fn wave3_curated_controls_queue_throttle_monotonic_seq_and_readback_truth() {
     // (4) Auto internal recording policy (0x3e) + orthogonal low-battery (0x2b) -> duml_seq = 6, 7.
     let s = send(
         &mut rt,
-        json!({"type": "set_dji_tx_auto_record_mode", "slot": 0, "mode": "with_rx"}),
+        json!({"type": "configure_dji", "txSlot": 0, "txAutoRecordMode": "with_rx"}),
     );
     assert_eq!(
         s["dji"]["pendingOutbound"][0]["hex"].as_str().unwrap(),
@@ -274,7 +274,7 @@ fn wave3_curated_controls_queue_throttle_monotonic_seq_and_readback_truth() {
 
     let s = send(
         &mut rt,
-        json!({"type": "set_dji_tx_low_battery_auto_record", "slot": 0, "enabled": true}),
+        json!({"type": "configure_dji", "txSlot": 0, "txLowBatteryAutoRecord": true}),
     );
     assert_eq!(
         s["dji"]["pendingOutbound"][0]["hex"].as_str().unwrap(),
@@ -289,7 +289,7 @@ fn wave3_curated_controls_queue_throttle_monotonic_seq_and_readback_truth() {
     // (5) RX channel mode stereo (0x08=0x02) + safety track (0x21=0x01) -> duml_seq = 8, 9.
     let s = send(
         &mut rt,
-        json!({"type": "set_dji_rx_channel_mode", "mode": "stereo"}),
+        json!({"type": "configure_dji", "rxChannelMode": "stereo"}),
     );
     assert_eq!(
         s["dji"]["pendingOutbound"][0]["hex"].as_str().unwrap(),
@@ -303,7 +303,7 @@ fn wave3_curated_controls_queue_throttle_monotonic_seq_and_readback_truth() {
 
     let s = send(
         &mut rt,
-        json!({"type": "set_dji_rx_safety_track", "enabled": true}),
+        json!({"type": "configure_dji", "rxSafetyTrack": true}),
     );
     assert_eq!(
         s["dji"]["pendingOutbound"][0]["hex"].as_str().unwrap(),
@@ -362,7 +362,7 @@ fn wave3_remote_recording_anti_loop_guard_with_wave2_quicknote() {
     // 1. Remote start TX1 internal recording (cmd 0x02, value 0x01, duml_seq = 2).
     let s = send(
         &mut rt,
-        json!({"type": "set_dji_tx_internal_recording", "slot": 0, "active": true}),
+        json!({"type": "dji_action", "action": "set_tx_internal_recording", "slot": 0, "active": true}),
     );
     assert!(s["error"].is_null());
     assert_eq!(
@@ -398,7 +398,7 @@ fn wave3_remote_recording_anti_loop_guard_with_wave2_quicknote() {
     // 3. Remote stop TX1 internal recording (cmd 0x02, value 0x00) + read-back -> stays idle.
     let s = send_at(
         &mut rt,
-        json!({"type": "set_dji_tx_internal_recording", "slot": 0, "active": false}),
+        json!({"type": "dji_action", "action": "set_tx_internal_recording", "slot": 0, "active": false}),
         NOW + 2,
     );
     assert!(s["error"].is_null());
@@ -439,7 +439,7 @@ fn wave3_remote_recording_anti_loop_guard_with_wave2_quicknote() {
     rt.poll_timers(250, NOW + 3);
     let s = send_at(
         &mut rt,
-        json!({"type": "set_dji_tx_internal_recording", "slot": 0, "active": false}),
+        json!({"type": "dji_action", "action": "set_tx_internal_recording", "slot": 0, "active": false}),
         NOW + 4,
     );
     assert!(s["error"].is_null());
@@ -487,7 +487,7 @@ fn wave3_remote_recording_anti_loop_guard_with_wave2_quicknote() {
     rt.poll_timers(250, NOW + 6);
     let s = send_at(
         &mut rt,
-        json!({"type": "set_dji_tx_internal_recording", "slot": 0, "active": true}),
+        json!({"type": "dji_action", "action": "set_tx_internal_recording", "slot": 0, "active": true}),
         NOW + 6,
     );
     assert!(s["error"].is_null());
@@ -523,14 +523,14 @@ fn wave3_guards_disconnected_offline_in_case_and_recording_active_channel_switch
 
     // Disconnected RX rejects all controls.
     for cmd in [
-        json!({"type": "set_dji_tx_float32", "slot": 0, "enabled": true}),
-        json!({"type": "set_dji_mic_led_off", "enabled": true}),
-        json!({"type": "set_dji_noise_cancellation", "level": "basic"}),
-        json!({"type": "set_dji_tx_auto_record_mode", "slot": 0, "mode": "startup"}),
-        json!({"type": "set_dji_tx_low_battery_auto_record", "slot": 0, "enabled": true}),
-        json!({"type": "set_dji_rx_channel_mode", "mode": "stereo"}),
-        json!({"type": "set_dji_rx_safety_track", "enabled": true}),
-        json!({"type": "set_dji_tx_internal_recording", "slot": 0, "active": true}),
+        json!({"type": "configure_dji", "txSlot": 0, "txFloat32": true}),
+        json!({"type": "configure_dji", "micLedOff": true}),
+        json!({"type": "configure_dji", "noiseCancellation": "basic"}),
+        json!({"type": "configure_dji", "txSlot": 0, "txAutoRecordMode": "startup"}),
+        json!({"type": "configure_dji", "txSlot": 0, "txLowBatteryAutoRecord": true}),
+        json!({"type": "configure_dji", "rxChannelMode": "stereo"}),
+        json!({"type": "configure_dji", "rxSafetyTrack": true}),
+        json!({"type": "dji_action", "action": "set_tx_internal_recording", "slot": 0, "active": true}),
     ] {
         let s = send(&mut rt, cmd);
         assert!(s["error"].is_string(), "disconnected RX must reject control");
@@ -563,14 +563,14 @@ fn wave3_guards_disconnected_offline_in_case_and_recording_active_channel_switch
     // Offline TX2 rejected.
     let s = send(
         &mut rt,
-        json!({"type": "set_dji_tx_float32", "slot": 1, "enabled": true}),
+        json!({"type": "configure_dji", "txSlot": 1, "txFloat32": true}),
     );
     assert!(s["error"].as_str().unwrap().contains("TX2"));
 
     // Charging (in-case) TX1 rejected for starting remote internal recording.
     let s = send(
         &mut rt,
-        json!({"type": "set_dji_tx_internal_recording", "slot": 0, "active": true}),
+        json!({"type": "dji_action", "action": "set_tx_internal_recording", "slot": 0, "active": true}),
     );
     assert!(s["error"].as_str().unwrap().contains("充电仓"));
 
@@ -597,14 +597,14 @@ fn wave3_guards_disconnected_offline_in_case_and_recording_active_channel_switch
 
     let blocked = send_at(
         &mut rt,
-        json!({"type": "set_dji_rx_channel_mode", "mode": "stereo"}),
+        json!({"type": "configure_dji", "rxChannelMode": "stereo"}),
         NOW + 2,
     );
     assert!(blocked["error"].as_str().unwrap().contains("录音进行中"));
 
     let blocked_safety = send_at(
         &mut rt,
-        json!({"type": "set_dji_rx_safety_track", "enabled": true}),
+        json!({"type": "configure_dji", "rxSafetyTrack": true}),
         NOW + 2,
     );
     assert!(blocked_safety["error"]
@@ -634,8 +634,215 @@ fn wave3_guards_disconnected_offline_in_case_and_recording_active_channel_switch
     }
     let allowed = send_at(
         &mut rt,
-        json!({"type": "set_dji_rx_channel_mode", "mode": "stereo"}),
+        json!({"type": "configure_dji", "rxChannelMode": "stereo"}),
         NOW + 4,
     );
     assert!(allowed["error"].is_null());
+}
+
+#[test]
+fn configure_dji_validates_atomically_and_rolls_back_all_side_effects_on_error() {
+    let tmp = Temp::new();
+    let mut rt = open_rt(&tmp.0);
+    connect_ready_tx1(&mut rt);
+
+    for (cmd, expected_fragment) in [
+        (json!({"type": "configure_dji"}), "至少需要指定一项"),
+        (json!({"type": "configure_dji", "txSlot": 0}), "发射器设置"),
+        (json!({"type": "configure_dji", "txSlot": 99}), "无效的 DJI 发射器槽位"),
+        (
+            json!({"type": "configure_dji", "autoImport": false, "txSlot": 0}),
+            "发射器设置",
+        ),
+        (
+            json!({"type": "configure_dji", "autoImport": false, "txSlot": 99}),
+            "无效的 DJI 发射器槽位",
+        ),
+        (
+            json!({"type": "configure_dji", "micLedOff": true, "txSlot": 99}),
+            "无效的 DJI 发射器槽位",
+        ),
+    ] {
+        let resp = send(&mut rt, cmd);
+        assert!(
+            resp["error"]
+                .as_str()
+                .is_some_and(|e| e.contains(expected_fragment)),
+            "{resp}"
+        );
+        assert_eq!(resp["dji"]["autoImportEnabled"], true);
+        assert!(!tmp.0.join("dji-preferences.json").exists());
+        assert!(resp["dji"]["pendingOutbound"].as_array().unwrap().is_empty());
+    }
+
+    for missing_slot in [
+        json!({"type": "configure_dji", "autoImport": false, "txFloat32": true}),
+        json!({"type": "configure_dji", "txAutoRecordMode": "startup"}),
+        json!({"type": "configure_dji", "txLowBatteryAutoRecord": true}),
+    ] {
+        let resp = send(&mut rt, missing_slot);
+        assert!(
+            resp["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("槽位")),
+            "{resp}"
+        );
+        assert_eq!(resp["dji"]["autoImportEnabled"], true);
+        assert!(!tmp.0.join("dji-preferences.json").exists());
+        assert!(resp["dji"]["pendingOutbound"].as_array().unwrap().is_empty());
+    }
+
+    let invalid_channel = send(
+        &mut rt,
+        json!({
+            "type": "configure_dji",
+            "autoImport": false,
+            "autoStereoOnDualTx": false,
+            "primaryTxSlot": 2,
+            "micLedOff": true,
+            "rxChannelMode": "surround_99",
+            "rxSafetyTrack": true
+        }),
+    );
+    assert!(invalid_channel["error"].is_string());
+    assert_eq!(invalid_channel["dji"]["autoImportEnabled"], true);
+    assert_eq!(invalid_channel["dji"]["autoStereoOnDualTx"], true);
+    assert_eq!(invalid_channel["dji"]["primaryTxSlot"], 1);
+    assert!(!tmp.0.join("dji-preferences.json").exists());
+    assert!(invalid_channel["dji"]["pendingOutbound"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(invalid_channel["dji"]["statusHint"].is_null());
+
+    let invalid_primary = send(
+        &mut rt,
+        json!({
+            "type": "configure_dji",
+            "autoImport": false,
+            "primaryTxSlot": 3,
+            "micLedOff": true
+        }),
+    );
+    assert!(invalid_primary["error"].is_string());
+    assert_eq!(invalid_primary["dji"]["autoImportEnabled"], true);
+    assert_eq!(invalid_primary["dji"]["primaryTxSlot"], 1);
+    assert!(!tmp.0.join("dji-preferences.json").exists());
+    assert!(invalid_primary["dji"]["pendingOutbound"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    for i in 0..63 {
+        let ok = send(
+            &mut rt,
+            json!({"type": "configure_dji", "micLedOff": (i % 2) == 0}),
+        );
+        assert!(ok["error"].is_null(), "seed #{i} failed: {}", ok["error"]);
+    }
+    let prefs_before = fs::read(tmp.0.join("dji-preferences.json")).ok();
+    assert!(prefs_before.is_none());
+
+    let overflow = send(
+        &mut rt,
+        json!({
+            "type": "configure_dji",
+            "autoImport": false,
+            "micLedOff": true,
+            "noiseCancellation": "strong"
+        }),
+    );
+    assert!(
+        overflow["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("队列已满")),
+        "{overflow}"
+    );
+    assert_eq!(overflow["dji"]["autoImportEnabled"], true);
+    assert!(!tmp.0.join("dji-preferences.json").exists());
+
+    let fits = send(
+        &mut rt,
+        json!({
+            "type": "configure_dji",
+            "autoImport": false,
+            "noiseCancellation": "strong"
+        }),
+    );
+    assert!(fits["error"].is_null(), "{fits}");
+    assert_eq!(fits["dji"]["autoImportEnabled"], false);
+    assert!(tmp.0.join("dji-preferences.json").is_file());
+}
+
+#[test]
+fn configure_dji_multi_field_patch_and_dji_action_validation() {
+    let tmp = Temp::new();
+    let mut rt = open_rt(&tmp.0);
+    connect_ready_tx1(&mut rt);
+
+    let combined = send(
+        &mut rt,
+        json!({
+            "type": "configure_dji",
+            "autoStereoOnDualTx": false,
+            "autoImport": false,
+            "txQuickNoteSync": false,
+            "primaryTxSlot": 2,
+            "txSlot": 0,
+            "txFloat32": true,
+            "micLedOff": true,
+            "noiseCancellation": "strong",
+            "txAutoRecordMode": "with_rx",
+            "txLowBatteryAutoRecord": true,
+            "rxChannelMode": "stereo",
+            "rxSafetyTrack": true
+        }),
+    );
+    assert!(combined["error"].is_null(), "{combined}");
+    assert_eq!(combined["dji"]["autoStereoOnDualTx"], false);
+    assert_eq!(combined["dji"]["autoImportEnabled"], false);
+    assert_eq!(combined["dji"]["txQuickNoteSyncEnabled"], false);
+    assert_eq!(combined["dji"]["primaryTxSlot"], 2);
+
+    let expected_hexes = [
+        hex(&encode_set_tx_float32(2, 0, true).unwrap()),
+        hex(&encode_set_mic_led_off(3, true)),
+        hex(&encode_set_noise_cancellation(4, DjiNoiseCancellation::Strong)[0]),
+        hex(&encode_set_noise_cancellation(4, DjiNoiseCancellation::Strong)[1]),
+        hex(&encode_set_tx_auto_record_mode(6, 0, DjiAutoRecordMode::WithRx).unwrap()),
+        hex(&encode_set_tx_low_battery_auto_record(7, 0, true).unwrap()),
+        hex(&encode_set_rx_channel_mode(8, DjiChannelMode::Stereo)),
+        hex(&encode_set_rx_safety_track(9, true)),
+    ];
+    let mut drained = Vec::new();
+    for expected in expected_hexes {
+        let snap = rt.snapshot(NOW);
+        let out = &snap["dji"]["pendingOutbound"][0];
+        assert_eq!(out["hex"].as_str().unwrap(), expected);
+        drained.push(out["seq"].as_u64().unwrap());
+        send(&mut rt, json!({"type": "dji_outbound_ack", "upToSeq": out["seq"]}));
+        rt.poll_timers(250, NOW);
+    }
+    assert_eq!(drained.len(), 8);
+    assert!(rt.snapshot(NOW)["dji"]["pendingOutbound"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    for bad_action in [
+        json!({"type": "dji_action", "action": "set_tx_internal_recording", "slot": 0}),
+        json!({"type": "dji_action", "action": "set_tx_internal_recording", "active": true}),
+        json!({"type": "dji_action", "action": "set_tx_internal_recording", "slot": 0, "active": true, "volumeId": "v1"}),
+        json!({"type": "dji_action", "action": "import_volume"}),
+        json!({"type": "dji_action", "action": "import_volume", "volumeId": "v1", "slot": 0}),
+        json!({"type": "dji_action", "action": "remember_volume"}),
+        json!({"type": "dji_action", "action": "remember_volume", "volumeId": "v1", "confirmToken": "t1"}),
+        json!({"type": "dji_action", "action": "clean_verified_volume", "volumeId": "v1"}),
+        json!({"type": "dji_action", "action": "clean_verified_volume", "confirmToken": "t1"}),
+        json!({"type": "dji_action", "action": "clean_verified_volume", "volumeId": "v1", "confirmToken": "t1", "slot": 0}),
+    ] {
+        let resp = send(&mut rt, bad_action);
+        assert!(resp["error"].is_string(), "invalid action must fail: {resp}");
+        assert!(resp["dji"]["pendingOutbound"].as_array().unwrap().is_empty());
+    }
 }

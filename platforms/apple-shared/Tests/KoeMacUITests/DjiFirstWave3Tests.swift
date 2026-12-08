@@ -80,14 +80,14 @@ struct DjiFirstWave3Tests {
     func commandEncodingAndBackwardCompatibility() throws {
         let encoder = JSONEncoder()
         let cases: [(HostCommand, String, [String: Any])] = [
-            (.setDjiTxFloat32(slot: 0, enabled: true), "set_dji_tx_float32", ["slot": 0, "enabled": true]),
-            (.setDjiMicLedOff(enabled: true), "set_dji_mic_led_off", ["enabled": true]),
-            (.setDjiNoiseCancellation(level: "strong"), "set_dji_noise_cancellation", ["level": "strong"]),
-            (.setDjiTxAutoRecordMode(slot: 1, mode: "with_rx"), "set_dji_tx_auto_record_mode", ["slot": 1, "mode": "with_rx"]),
-            (.setDjiTxLowBatteryAutoRecord(slot: 1, enabled: true), "set_dji_tx_low_battery_auto_record", ["slot": 1, "enabled": true]),
-            (.setDjiRxChannelMode(mode: "stereo"), "set_dji_rx_channel_mode", ["mode": "stereo"]),
-            (.setDjiRxSafetyTrack(enabled: true), "set_dji_rx_safety_track", ["enabled": true]),
-            (.setDjiTxInternalRecording(slot: 0, active: true), "set_dji_tx_internal_recording", ["slot": 0, "active": true])
+            (.configureDji(DjiConfigPatch(txSlot: 0, txFloat32: true)), "configure_dji", ["txSlot": 0, "txFloat32": true]),
+            (.configureDji(DjiConfigPatch(micLedOff: true)), "configure_dji", ["micLedOff": true]),
+            (.configureDji(DjiConfigPatch(noiseCancellation: "strong")), "configure_dji", ["noiseCancellation": "strong"]),
+            (.configureDji(DjiConfigPatch(txSlot: 1, txAutoRecordMode: "with_rx")), "configure_dji", ["txSlot": 1, "txAutoRecordMode": "with_rx"]),
+            (.configureDji(DjiConfigPatch(txSlot: 1, txLowBatteryAutoRecord: true)), "configure_dji", ["txSlot": 1, "txLowBatteryAutoRecord": true]),
+            (.configureDji(DjiConfigPatch(rxChannelMode: "stereo")), "configure_dji", ["rxChannelMode": "stereo"]),
+            (.configureDji(DjiConfigPatch(rxSafetyTrack: true)), "configure_dji", ["rxSafetyTrack": true]),
+            (.djiAction(action: .setTxInternalRecording, slot: 0, active: true), "dji_action", ["action": "set_tx_internal_recording", "slot": 0, "active": true])
         ]
         for (command, expectedType, expectedFields) in cases {
             let data = try encoder.encode(command)
@@ -103,6 +103,25 @@ struct DjiFirstWave3Tests {
                 }
             }
         }
+
+        let multiPatch = DjiConfigPatch(
+            autoStereoOnDualTx: false,
+            autoImport: false,
+            primaryTxSlot: 2,
+            txSlot: 0,
+            txFloat32: true,
+            rxChannelMode: "stereo"
+        )
+        let multiData = try encoder.encode(HostCommand.configureDji(multiPatch))
+        let multiObj = try #require(JSONSerialization.jsonObject(with: multiData) as? [String: Any])
+        #expect(multiObj["type"] as? String == "configure_dji")
+        #expect(multiObj["autoStereoOnDualTx"] as? Bool == false)
+        #expect(multiObj["autoImport"] as? Bool == false)
+        #expect(multiObj["primaryTxSlot"] as? Int == 2)
+        #expect(multiObj["txSlot"] as? Int == 0)
+        #expect(multiObj["txFloat32"] as? Bool == true)
+        #expect(multiObj["rxChannelMode"] as? String == "stereo")
+        #expect(multiObj["micLedOff"] == nil)
 
         // Legacy snapshot JSON without Wave 3 fields decodes cleanly with safe defaults.
         let legacyJSON = """
@@ -162,7 +181,7 @@ struct DjiFirstWave3Tests {
         flushedHexes.removeAll()
 
         // Queue Mic LED off (inverted 0x0a -> 0x02) and verify no optimistic toggle before read-back.
-        store.setDjiMicLedOff(true)
+        store.configureDji(DjiConfigPatch(micLedOff: true))
         #expect(store.djiSlice.micLedOff == false)
         #expect(flushedHexes.last?.count == 44) // 22-byte DUML frame
         if let out = store.djiSlice.pendingOutbound.first {
@@ -171,7 +190,7 @@ struct DjiFirstWave3Tests {
         store.pollTimers(elapsedMs: 250)
 
         // Queue remote start TX1 internal recording (cmd 0x02) -> read-back MUST NOT start QuickNote!
-        store.setDjiTxInternalRecording(slot: 0, active: true)
+        store.djiAction(.setTxInternalRecording, slot: 0, active: true)
         if let out = store.djiSlice.pendingOutbound.first {
             store.djiOutboundAck(upToSeq: out.seq)
         }
@@ -208,7 +227,7 @@ struct DjiFirstWave3Tests {
         // Verify RX safety track toggle round-trips via HostSessionStore without optimistic mutation.
         store.pollTimers(elapsedMs: 250)
         flushedHexes.removeAll()
-        store.setDjiRxSafetyTrack(false)
+        store.configureDji(DjiConfigPatch(rxSafetyTrack: false))
         #expect(store.djiSlice.rxSafetyTrack == true)
         #expect(flushedHexes.last?.count == 44)
         if let out = store.djiSlice.pendingOutbound.first {

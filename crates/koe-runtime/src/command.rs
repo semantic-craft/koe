@@ -128,6 +128,15 @@ pub(crate) struct CaptureTiming {
     pub captured_start_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DjiActionKind {
+    SetTxInternalRecording,
+    ImportVolume,
+    RememberVolume,
+    CleanVerifiedVolume,
+}
+
 /// User and UI intents dispatched from the SwiftUI host or CLI/MCP callers.
 #[derive(Deserialize)]
 #[serde(
@@ -137,28 +146,47 @@ pub(crate) struct CaptureTiming {
     deny_unknown_fields
 )]
 pub(crate) enum HostIntent {
-    ImportDjiVolume { volume_id: String },
-    StartSystemAudioMeeting,
-    MarkActiveCapture,
-    SetDjiAutoStereoOnDualTx { enabled: bool },
-    SetDjiAutoImport { enabled: bool },
-    SetDjiTxQuickNoteSync { enabled: bool },
-    SetDjiPrimaryTxSlot { slot: u8 },
-    SetDjiTxFloat32 { slot: usize, enabled: bool },
-    SetDjiMicLedOff { enabled: bool },
-    SetDjiNoiseCancellation { level: String },
-    SetDjiTxAutoRecordMode { slot: usize, mode: String },
-    SetDjiTxLowBatteryAutoRecord { slot: usize, enabled: bool },
-    SetDjiRxChannelMode { mode: String },
-    SetDjiRxSafetyTrack { enabled: bool },
-    SetDjiTxInternalRecording { slot: usize, active: bool },
-    RememberDjiVolume { volume_id: String },
-    CleanVerifiedDjiVolume {
-        volume_id: String,
+    ConfigureDji {
+        #[serde(default)]
+        auto_stereo_on_dual_tx: Option<bool>,
+        #[serde(default)]
+        auto_import: Option<bool>,
+        #[serde(default)]
+        tx_quick_note_sync: Option<bool>,
+        #[serde(default)]
+        primary_tx_slot: Option<u8>,
+        #[serde(default)]
+        tx_slot: Option<usize>,
+        #[serde(default)]
+        tx_float32: Option<bool>,
+        #[serde(default)]
+        mic_led_off: Option<bool>,
+        #[serde(default)]
+        noise_cancellation: Option<String>,
+        #[serde(default)]
+        tx_auto_record_mode: Option<String>,
+        #[serde(default)]
+        tx_low_battery_auto_record: Option<bool>,
+        #[serde(default)]
+        rx_channel_mode: Option<String>,
+        #[serde(default)]
+        rx_safety_track: Option<bool>,
+    },
+    DjiAction {
+        action: DjiActionKind,
+        #[serde(default)]
+        slot: Option<usize>,
+        #[serde(default)]
+        active: Option<bool>,
+        #[serde(default)]
+        volume_id: Option<String>,
         #[serde(default)]
         expected_count: Option<usize>,
-        confirm_token: String,
+        #[serde(default)]
+        confirm_token: Option<String>,
     },
+    StartSystemAudioMeeting,
+    MarkActiveCapture,
     PromoteRecordToMeeting { record_id: String },
     StartCaptureMode {
         mode: CaptureMode,

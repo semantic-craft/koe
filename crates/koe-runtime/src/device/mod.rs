@@ -5,7 +5,7 @@ mod replay;
 
 pub(crate) use custody::SaveRecordingContext;
 pub(crate) use dji::{
-    DjiSettingInput, DjiSnapshotDto, DjiTxRecordingIntent, DjiUsbAdapterEvent,
+    DjiConfigPatch, DjiSnapshotDto, DjiTxRecordingIntent, DjiUsbAdapterEvent,
     DjiUsbIngestOutcome, DjiUsbInput,
 };
 pub(crate) use dji_case::{AudioInventoryUpdate, DjiImportContext, DjiRecordingSource};

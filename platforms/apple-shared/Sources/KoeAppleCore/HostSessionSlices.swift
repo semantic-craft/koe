@@ -311,25 +311,41 @@ extension HostSessionStore {
 }
 
 extension HostSessionStore {
+    public func configureDji(_ patch: DjiConfigPatch) {
+        send(.configureDji(patch))
+    }
+
+    public func djiAction(
+        _ action: DjiActionKind,
+        slot: Int? = nil,
+        active: Bool? = nil,
+        volumeID: String? = nil,
+        expectedCount: Int? = nil,
+        confirmToken: String? = nil
+    ) {
+        send(.djiAction(
+            action: action,
+            slot: slot,
+            active: active,
+            volumeId: volumeID,
+            expectedCount: expectedCount,
+            confirmToken: confirmToken
+        ))
+    }
+
     public func importDjiVolume(volumeID: String) {
         bridgeActions.rescanDjiVolumes { [weak self] in
-            self?.send(.importDjiVolume(volumeId: volumeID))
+            self?.send(.djiAction(action: .importVolume, volumeId: volumeID))
         }
     }
-    public func setDjiAutoImport(_ enabled: Bool) { send(.setDjiAutoImport(enabled: enabled)) }
-    public func setDjiTxQuickNoteSync(_ enabled: Bool) { send(.setDjiTxQuickNoteSync(enabled: enabled)) }
-    public func setDjiPrimaryTxSlot(_ slot: Int) { send(.setDjiPrimaryTxSlot(slot: slot)) }
-    public func setDjiTxFloat32(slot: Int, enabled: Bool) { send(.setDjiTxFloat32(slot: slot, enabled: enabled)) }
-    public func setDjiMicLedOff(_ enabled: Bool) { send(.setDjiMicLedOff(enabled: enabled)) }
-    public func setDjiNoiseCancellation(_ level: String) { send(.setDjiNoiseCancellation(level: level)) }
-    public func setDjiTxAutoRecordMode(slot: Int, mode: String) { send(.setDjiTxAutoRecordMode(slot: slot, mode: mode)) }
-    public func setDjiTxLowBatteryAutoRecord(slot: Int, enabled: Bool) { send(.setDjiTxLowBatteryAutoRecord(slot: slot, enabled: enabled)) }
-    public func setDjiRxChannelMode(_ mode: String) { send(.setDjiRxChannelMode(mode: mode)) }
-    public func setDjiRxSafetyTrack(_ enabled: Bool) { send(.setDjiRxSafetyTrack(enabled: enabled)) }
-    public func setDjiTxInternalRecording(slot: Int, active: Bool) { send(.setDjiTxInternalRecording(slot: slot, active: active)) }
-    public func rememberDjiVolume(volumeID: String) { send(.rememberDjiVolume(volumeId: volumeID)) }
+
     public func cleanVerifiedDjiVolume(volumeID: String, expectedCount: Int? = nil, confirmToken: String) {
-        send(.cleanVerifiedDjiVolume(volumeId: volumeID, expectedCount: expectedCount, confirmToken: confirmToken))
+        send(.djiAction(
+            action: .cleanVerifiedVolume,
+            volumeId: volumeID,
+            expectedCount: expectedCount,
+            confirmToken: confirmToken
+        ))
         bridgeActions.rescanDjiVolumes {}
     }
     public func promoteRecordToMeeting(recordID: String) { send(.promoteRecordToMeeting(recordId: recordID)) }

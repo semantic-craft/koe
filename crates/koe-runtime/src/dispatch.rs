@@ -3,10 +3,11 @@ use crate::capture::{
 };
 use crate::command::{
     search_scope, source_ref, AdapterEvent, CaptureAction, CaptureOrigin, CaptureTiming,
-    DispatchMessage, DjiVolumeBatch, DjiVolumeDescriptor, HostIntent, Location, Page,
+    DispatchMessage, DjiActionKind, DjiVolumeBatch, DjiVolumeDescriptor, HostIntent, Location,
+    Page,
 };
 use crate::device::{
-    AudioInventoryUpdate, BeanControlOwner, BleCommand, DjiImportContext, DjiSettingInput,
+    AudioInventoryUpdate, BeanControlOwner, BleCommand, DjiConfigPatch, DjiImportContext,
     DjiTxRecordingIntent, DjiUsbAdapterEvent, DjiUsbIngestOutcome, DjiUsbInput,
 };
 use crate::observability::lifecycle;
@@ -15,6 +16,15 @@ use koe_client_services::recording_assets;
 use koe_engine::product::*;
 use std::collections::BTreeSet;
 use std::path::Path;
+
+struct DjiActionParams {
+    action: DjiActionKind,
+    slot: Option<usize>,
+    active: Option<bool>,
+    volume_id: Option<String>,
+    expected_count: Option<usize>,
+    confirm_token: Option<String>,
+}
 
 impl KoeRuntime {
     pub(crate) fn dispatch_message(&mut self, message: DispatchMessage, now: u64) -> Result<(), String> {
@@ -163,7 +173,58 @@ impl KoeRuntime {
 
     fn dispatch_intent(&mut self, intent: HostIntent, now: u64) -> Result<(), String> {
         match intent {
-            HostIntent::ImportDjiVolume { volume_id } => self.queue_case_import(&volume_id, now)?,
+            HostIntent::ConfigureDji {
+                auto_stereo_on_dual_tx,
+                auto_import,
+                tx_quick_note_sync,
+                primary_tx_slot,
+                tx_slot,
+                tx_float32,
+                mic_led_off,
+                noise_cancellation,
+                tx_auto_record_mode,
+                tx_low_battery_auto_record,
+                rx_channel_mode,
+                rx_safety_track,
+            } => {
+                let locked = !self.capture.view().is_idle || self.is_bean_meeting_recording();
+                self.device.apply_dji_config(
+                    &self.root,
+                    DjiConfigPatch {
+                        auto_stereo_on_dual_tx,
+                        auto_import,
+                        tx_quick_note_sync,
+                        primary_tx_slot,
+                        tx_slot,
+                        tx_float32,
+                        mic_led_off,
+                        noise_cancellation,
+                        tx_auto_record_mode,
+                        tx_low_battery_auto_record,
+                        rx_channel_mode,
+                        rx_safety_track,
+                    },
+                    locked,
+                )?;
+            }
+            HostIntent::DjiAction {
+                action,
+                slot,
+                active,
+                volume_id,
+                expected_count,
+                confirm_token,
+            } => self.dispatch_dji_action(
+                DjiActionParams {
+                    action,
+                    slot,
+                    active,
+                    volume_id,
+                    expected_count,
+                    confirm_token,
+                },
+                now,
+            )?,
             HostIntent::StartSystemAudioMeeting => {
                 let quitting = self.is_quitting();
                 self.capture.start_system_audio_meeting(
@@ -179,58 +240,6 @@ impl KoeRuntime {
                 )?;
             }
             HostIntent::MarkActiveCapture => self.mark_active_capture()?,
-            HostIntent::SetDjiAutoStereoOnDualTx { enabled } => self.apply_dji_setting_intent(
-                DjiSettingInput::AutoStereoOnDualTx(enabled),
-                now,
-            )?,
-            HostIntent::SetDjiAutoImport { enabled } => {
-                self.apply_dji_setting_intent(DjiSettingInput::AutoImport(enabled), now)?
-            }
-            HostIntent::SetDjiTxQuickNoteSync { enabled } => {
-                self.apply_dji_setting_intent(DjiSettingInput::TxQuickNoteSync(enabled), now)?
-            }
-            HostIntent::SetDjiPrimaryTxSlot { slot } => {
-                self.apply_dji_setting_intent(DjiSettingInput::PrimaryTxSlot(slot), now)?
-            }
-            HostIntent::SetDjiTxFloat32 { slot, enabled } => self
-                .apply_dji_setting_intent(DjiSettingInput::TxFloat32 { slot, enabled }, now)?,
-            HostIntent::SetDjiMicLedOff { enabled } => {
-                self.apply_dji_setting_intent(DjiSettingInput::MicLedOff { enabled }, now)?
-            }
-            HostIntent::SetDjiNoiseCancellation { level } => self.apply_dji_setting_intent(
-                DjiSettingInput::NoiseCancellation { level: &level },
-                now,
-            )?,
-            HostIntent::SetDjiTxAutoRecordMode { slot, mode } => self.apply_dji_setting_intent(
-                DjiSettingInput::TxAutoRecordMode { slot, mode: &mode },
-                now,
-            )?,
-            HostIntent::SetDjiTxLowBatteryAutoRecord { slot, enabled } => self
-                .apply_dji_setting_intent(
-                    DjiSettingInput::TxLowBatteryAutoRecord { slot, enabled },
-                    now,
-                )?,
-            HostIntent::SetDjiRxChannelMode { mode } => self
-                .apply_dji_setting_intent(DjiSettingInput::RxChannelMode { mode: &mode }, now)?,
-            HostIntent::SetDjiRxSafetyTrack { enabled } => {
-                self.apply_dji_setting_intent(DjiSettingInput::RxSafetyTrack { enabled }, now)?
-            }
-            HostIntent::SetDjiTxInternalRecording { slot, active } => self
-                .apply_dji_setting_intent(
-                    DjiSettingInput::TxInternalRecording { slot, active },
-                    now,
-                )?,
-            HostIntent::RememberDjiVolume { volume_id } => self.apply_dji_setting_intent(
-                DjiSettingInput::RememberVolume {
-                    volume_id: &volume_id,
-                },
-                now,
-            )?,
-            HostIntent::CleanVerifiedDjiVolume {
-                volume_id,
-                expected_count,
-                confirm_token,
-            } => self.clean_verified_dji_volume(&volume_id, expected_count, &confirm_token)?,
             HostIntent::PromoteRecordToMeeting { record_id } => {
                 self.promote_record_to_meeting(&record_id)?
             }
@@ -642,14 +651,53 @@ impl KoeRuntime {
         Ok(())
     }
 
-    fn apply_dji_setting_intent(
-        &mut self,
-        setting: DjiSettingInput<'_>,
-        now: u64,
-    ) -> Result<(), String> {
-        let locked = !self.capture.view().is_idle || self.is_bean_meeting_recording();
-        self.device
-            .apply_dji_setting(&self.root, setting, locked, now)
+    fn dispatch_dji_action(&mut self, params: DjiActionParams, now: u64) -> Result<(), String> {
+        match params.action {
+            DjiActionKind::SetTxInternalRecording => {
+                if params.volume_id.is_some()
+                    || params.expected_count.is_some()
+                    || params.confirm_token.is_some()
+                {
+                    return Err("DJI 内录指令包含不适用参数".into());
+                }
+                let slot = params.slot.ok_or("缺少 DJI 发射器槽位")?;
+                let active = params.active.ok_or("缺少 DJI 内录开关状态")?;
+                self.device.set_dji_tx_internal_recording(slot, active, now)
+            }
+            DjiActionKind::ImportVolume => {
+                if params.slot.is_some()
+                    || params.active.is_some()
+                    || params.expected_count.is_some()
+                    || params.confirm_token.is_some()
+                {
+                    return Err("DJI 充电仓导入指令包含不适用参数".into());
+                }
+                let volume_id = params.volume_id.as_deref().ok_or("缺少 DJI 充电仓卷标识")?;
+                self.queue_case_import(volume_id, now)
+            }
+            DjiActionKind::RememberVolume => {
+                if params.slot.is_some()
+                    || params.active.is_some()
+                    || params.expected_count.is_some()
+                    || params.confirm_token.is_some()
+                {
+                    return Err("DJI 充电仓记忆指令包含不适用参数".into());
+                }
+                let volume_id = params.volume_id.as_deref().ok_or("缺少 DJI 充电仓卷标识")?;
+                self.device.remember_dji_volume(&self.root, volume_id)
+            }
+            DjiActionKind::CleanVerifiedVolume => {
+                if params.slot.is_some() || params.active.is_some() {
+                    return Err("DJI 充电仓清理指令包含不适用参数".into());
+                }
+                let volume_id = params.volume_id.as_deref().ok_or("缺少 DJI 充电仓卷标识")?;
+                let confirm_token = params
+                    .confirm_token
+                    .as_deref()
+                    .ok_or("缺少安全清理确认令牌")?;
+                self.clean_verified_dji_volume(volume_id, params.expected_count, confirm_token)
+            }
+        }
     }
 
     fn apply_dji_usb_step(&mut self, now: u64, input: DjiUsbInput<'_>) -> (bool, u64) {
