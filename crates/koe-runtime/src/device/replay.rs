@@ -14,7 +14,6 @@ const REPLAY_FILE_KEY: [u8; 32] = [0x42; 32];
 const REPLAY_FILE_NONCE: [u8; 16] = [0x19; 16];
 const REPLAY_SESSION_NONCE: [u8; 16] = [0x33; 16];
 
-/// Opaque BLE replay synthesizer state driven by diagnostics bundle replay.
 pub(crate) struct BleReplay {
     client_public_key: Option<[u8; 65]>,
     audio_cipher: AesCtrStreamDecrypt,
@@ -52,7 +51,6 @@ impl BleReplay {
         frames: &[ScrubbedBleFrame],
         now: u64,
     ) -> Result<Vec<u8>, String> {
-        // Preview the prefix with the real transport rules, then commit one notification.
         let preview_until = frames
             .iter()
             .rposition(ScrubbedBleFrame::is_mixed_notification_end)

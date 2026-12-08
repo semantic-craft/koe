@@ -180,6 +180,22 @@ pub(super) struct SavedBeanRecording {
     notice: &'static str,
 }
 
+struct SaveRecordingContext<'a> {
+    root: &'a Path,
+    store: &'a mut ProductStore,
+    active: &'a BTreeMap<u32, String>,
+    targets: &'a mut VecDeque<(u32, String)>,
+    realtime_group: Option<AllDaySegment>,
+    realtime_mode: Option<RecordMode>,
+    now: u64,
+}
+
+struct SaveRecordingResult {
+    saved: Result<Option<SavedBeanRecording>, String>,
+    storage_dirty: bool,
+    reopen_required: bool,
+}
+
 impl DeviceHub {
     fn has_saved_audio(root: &Path, record: &ProductRecord, file: Option<&OfflineFileEntry>) -> bool {
         Self::has_saved_audio_matching(record, file, |id, allow_wav| {
@@ -344,7 +360,6 @@ impl DeviceHub {
         let recording = self.session.checkpoint_realtime_prefix(slices, now)?;
         let wire_end = self.session.total_slice_offset();
         self.finalized.push(recording);
-        // A failed disk write retries the finalized recording, never its PCM.
         self.captures.pop_front();
         if !tail.is_empty() {
             self.captures.push_front(CaptureEvent::Audio {
@@ -380,8 +395,7 @@ impl DeviceHub {
             if slices >= hard_cap_slices {
                 let suffix_bytes = session.realtime_suffix_pcm_bytes(slices - hard_cap_slices);
                 if let Some(recording) = session.checkpoint_realtime_prefix(hard_cap_slices, now) {
-                    // One protocol frame emits at most one PCM event. Keep its suffix in
-                    // the same event queue, after the boundary that will bind the saved prefix.
+                    // One protocol frame emits at most one PCM event.
                     let tail = if self.captures.len() > bean_sealed_events {
                         match self.captures.back_mut() {
                             Some(CaptureEvent::Audio {
@@ -550,7 +564,6 @@ impl DeviceHub {
                     }
                     None => Self::has_saved_audio(root, record, Some(entry.file)),
                 };
-            // Equal timestamps favor the last record in workspace order, as max_by_key did.
             if record.is_live()
                 && entry.latest_record.is_none_or(|latest: &ProductRecord| {
                     latest.aggregate.created_at_epoch_sec <= record.aggregate.created_at_epoch_sec
@@ -611,149 +624,174 @@ impl DeviceHub {
         (false, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn save_next_device_recording(
-        &mut self,
-        root: &Path,
-        store: &mut ProductStore,
-        active: &BTreeMap<u32, String>,
-        targets: &mut VecDeque<(u32, String)>,
-        realtime_group: Option<AllDaySegment>,
-        realtime_mode: Option<RecordMode>,
-        now: u64,
-        storage_dirty: &mut bool,
-        reopen_required: &mut bool,
-    ) -> Result<Option<SavedBeanRecording>, String> {
-        if self.finalized.is_empty() {
-            return Ok(None);
-        }
-        let is_realtime = self.finalized[0].is_realtime;
-        let recording = &self.finalized[0];
-        let entry = recording.entry.clone();
-        let digest = sha256_hex(&recording.ogg_opus_bytes);
-        let capture_id = if is_realtime {
-            targets
-                .front()
-                .filter(|(fid, _)| *fid == entry.id)
-                .map(|(_, rid)| rid.clone())
-                .or_else(|| {
-                    self.unsaved_bean_capture_record_id(root, store, active, targets, entry.id)
-                })
-        } else {
-            self.unsaved_bean_capture_record_id(root, store, active, targets, entry.id)
-        };
-        let id = capture_id
-            .clone()
-            .unwrap_or_else(|| format!("bean-{}-{}", entry.id, &digest[..16]));
-        let saved_record = store.record(&id);
-        let is_new = saved_record.is_none();
-        let byte_count = recording.ogg_opus_bytes.len() as u32;
-        let factory = self.session.decoder_factory();
-        let reused_audio = if recording.base_slice_offset > 0
-            && saved_record.is_some_and(|r| r.aggregate.duration_ms > 0)
-        {
-            let check_preview =
-                OpusWave::has_decodable_raw_frame(&recording.raw_opus_frames, WAV_SAMPLE_RATE, factory);
-            recording_assets::sync_saved_device_audio(
-                root,
-                &id,
-                &recording.ogg_opus_bytes,
-                check_preview,
-            )?
-        } else {
-            None
-        };
-        let has_audio = if let Some(has_audio) = reused_audio {
-            has_audio
-        } else {
-            let repairing = !is_realtime
-                && saved_record.is_some_and(|r| {
-                    r.aggregate.duration_ms < entry.duration_ms
-                        && Self::has_saved_audio(root, r, None)
-                });
-            let preview_id = if repairing {
-                format!("{id}-{}", &digest[..16])
+    fn save_next_device_recording(&mut self, ctx: SaveRecordingContext<'_>) -> SaveRecordingResult {
+        let mut storage_dirty = false;
+        let mut reopen_required = false;
+        let saved = (|| -> Result<Option<SavedBeanRecording>, String> {
+            if self.finalized.is_empty() {
+                return Ok(None);
+            }
+            let is_realtime = self.finalized[0].is_realtime;
+            let recording = &self.finalized[0];
+            let entry = recording.entry.clone();
+            let digest = sha256_hex(&recording.ogg_opus_bytes);
+            let capture_id = if is_realtime {
+                ctx.targets
+                    .front()
+                    .filter(|(fid, _)| *fid == entry.id)
+                    .map(|(_, rid)| rid.clone())
+                    .or_else(|| {
+                        self.unsaved_bean_capture_record_id(
+                            ctx.root,
+                            ctx.store,
+                            ctx.active,
+                            ctx.targets,
+                            entry.id,
+                        )
+                    })
             } else {
-                id.clone()
+                self.unsaved_bean_capture_record_id(
+                    ctx.root,
+                    ctx.store,
+                    ctx.active,
+                    ctx.targets,
+                    entry.id,
+                )
             };
-            let decoded = recording_assets::save_opus_decoded_wav(
-                root,
-                &preview_id,
-                &recording.raw_opus_frames,
-                &entry.marks_ms,
-                factory,
-            )?;
-            let opus_result = recording_assets::save_opus(root, &id, &recording.ogg_opus_bytes)
-                .map_err(|e| format!("原始录音保存失败：{e}"));
-            if repairing && opus_result.is_ok() {
-                let path = recording_assets::audio_path(root, &id)?;
-                koe_client_base::atomic_fs::reject_symlink_path(&path).map_err(|e| e.to_string())?;
-                let result = if decoded {
-                    std::fs::rename(recording_assets::audio_path(root, &preview_id)?, &path)
-                } else if path.exists() {
-                    std::fs::remove_file(&path)
-                } else {
-                    Ok(())
-                };
-                result
-                    .and_then(|()| std::fs::File::open(root.join("audio"))?.sync_all())
-                    .map_err(|e| format!("补齐录音保存失败：{e}"))?;
-            }
-            if repairing && decoded && opus_result.is_err() {
-                let _ = std::fs::remove_file(recording_assets::audio_path(root, &preview_id)?);
-            }
-            *storage_dirty = true;
-            opus_result?;
-            decoded
-        };
-        let receipt = CustodyReceipt {
-            file_id: entry.id,
-            byte_count,
-            sha256_hex: digest,
-            fsynced_at_epoch_sec: now,
-        };
-        let was_trashed = store.record(&id).is_some_and(ProductRecord::is_trashed);
-        let realtime_group = (is_new && is_realtime).then_some(realtime_group).flatten();
-        let realtime_mode = (is_new && is_realtime).then_some(realtime_mode).flatten();
-        transact_store(store, reopen_required, |w| {
-            w.insert_record(
-                id.clone(),
-                format!("录音 {}", entry.id),
-                RecordOrigin::Bean,
-                entry.id,
-                entry.created_at_epoch_sec,
-                entry.duration_ms,
-            )?;
-            if w.record(&id).is_some_and(ProductRecord::is_trashed) {
-                w.restore_record(&id)?;
-            }
-            if let Some(group) = realtime_group {
-                w.group_all_day(&id, group)?;
-            } else if let Some(cm) = realtime_mode {
-                w.set_record_mode(&id, cm)?;
-            }
-            w.finish_capture(&id, entry.duration_ms, &entry.marks_ms)
-        })?;
-        if self.finalized[0].is_complete
-            && reused_audio.is_none()
-            && store.record(&id).is_none_or(|r| r.all_day.is_none())
-        {
-            self.session.confirm_disk_custody(receipt);
-        }
-        self.finalized.remove(0);
-        if is_realtime && targets.front().is_some_and(|(fid, _)| *fid == entry.id) {
-            targets.pop_front();
-        }
-        Ok(Some(SavedBeanRecording {
-            id,
-            was_trashed,
-            should_auto_transcribe: has_audio && (is_new || capture_id.is_some()),
-            notice: if has_audio {
-                "录音已取回并保存"
+            let id = capture_id
+                .clone()
+                .unwrap_or_else(|| format!("bean-{}-{}", entry.id, &digest[..16]));
+            let saved_record = ctx.store.record(&id);
+            let is_new = saved_record.is_none();
+            let byte_count = recording.ogg_opus_bytes.len() as u32;
+            let factory = self.session.decoder_factory();
+            let reused_audio = if recording.base_slice_offset > 0
+                && saved_record.is_some_and(|r| r.aggregate.duration_ms > 0)
+            {
+                let check_preview = OpusWave::has_decodable_raw_frame(
+                    &recording.raw_opus_frames,
+                    WAV_SAMPLE_RATE,
+                    factory,
+                );
+                recording_assets::sync_saved_device_audio(
+                    ctx.root,
+                    &id,
+                    &recording.ogg_opus_bytes,
+                    check_preview,
+                )?
             } else {
-                "原始录音已保留，音频解码失败，暂时无法播放或转写"
-            },
-        }))
+                None
+            };
+            let has_audio = if let Some(has_audio) = reused_audio {
+                has_audio
+            } else {
+                let repairing = !is_realtime
+                    && saved_record.is_some_and(|r| {
+                        r.aggregate.duration_ms < entry.duration_ms
+                            && Self::has_saved_audio(ctx.root, r, None)
+                    });
+                let preview_id = if repairing {
+                    format!("{id}-{}", &digest[..16])
+                } else {
+                    id.clone()
+                };
+                let decoded = recording_assets::save_opus_decoded_wav(
+                    ctx.root,
+                    &preview_id,
+                    &recording.raw_opus_frames,
+                    &entry.marks_ms,
+                    factory,
+                )?;
+                let opus_result =
+                    recording_assets::save_opus(ctx.root, &id, &recording.ogg_opus_bytes)
+                        .map_err(|e| format!("原始录音保存失败：{e}"));
+                if repairing && opus_result.is_ok() {
+                    let path = recording_assets::audio_path(ctx.root, &id)?;
+                    koe_client_base::atomic_fs::reject_symlink_path(&path)
+                        .map_err(|e| e.to_string())?;
+                    let result = if decoded {
+                        std::fs::rename(
+                            recording_assets::audio_path(ctx.root, &preview_id)?,
+                            &path,
+                        )
+                    } else if path.exists() {
+                        std::fs::remove_file(&path)
+                    } else {
+                        Ok(())
+                    };
+                    result
+                        .and_then(|()| std::fs::File::open(ctx.root.join("audio"))?.sync_all())
+                        .map_err(|e| format!("补齐录音保存失败：{e}"))?;
+                }
+                if repairing && decoded && opus_result.is_err() {
+                    let _ = std::fs::remove_file(recording_assets::audio_path(
+                        ctx.root,
+                        &preview_id,
+                    )?);
+                }
+                storage_dirty = true;
+                opus_result?;
+                decoded
+            };
+            let receipt = CustodyReceipt {
+                file_id: entry.id,
+                byte_count,
+                sha256_hex: digest,
+                fsynced_at_epoch_sec: ctx.now,
+            };
+            let was_trashed = ctx.store.record(&id).is_some_and(ProductRecord::is_trashed);
+            let realtime_group = (is_new && is_realtime).then_some(ctx.realtime_group).flatten();
+            let realtime_mode = (is_new && is_realtime).then_some(ctx.realtime_mode).flatten();
+            transact_store(ctx.store, &mut reopen_required, |w| {
+                w.insert_record(
+                    id.clone(),
+                    format!("录音 {}", entry.id),
+                    RecordOrigin::Bean,
+                    entry.id,
+                    entry.created_at_epoch_sec,
+                    entry.duration_ms,
+                )?;
+                if w.record(&id).is_some_and(ProductRecord::is_trashed) {
+                    w.restore_record(&id)?;
+                }
+                if let Some(group) = realtime_group {
+                    w.group_all_day(&id, group)?;
+                } else if let Some(cm) = realtime_mode {
+                    w.set_record_mode(&id, cm)?;
+                }
+                w.finish_capture(&id, entry.duration_ms, &entry.marks_ms)
+            })?;
+            if self.finalized[0].is_complete
+                && reused_audio.is_none()
+                && ctx.store.record(&id).is_none_or(|r| r.all_day.is_none())
+            {
+                self.session.confirm_disk_custody(receipt);
+            }
+            self.finalized.remove(0);
+            if is_realtime
+                && ctx
+                    .targets
+                    .front()
+                    .is_some_and(|(fid, _)| *fid == entry.id)
+            {
+                ctx.targets.pop_front();
+            }
+            Ok(Some(SavedBeanRecording {
+                id,
+                was_trashed,
+                should_auto_transcribe: has_audio && (is_new || capture_id.is_some()),
+                notice: if has_audio {
+                    "录音已取回并保存"
+                } else {
+                    "原始录音已保留，音频解码失败，暂时无法播放或转写"
+                },
+            }))
+        })();
+        SaveRecordingResult {
+            saved,
+            storage_dirty,
+            reopen_required,
+        }
     }
 }
 
@@ -859,26 +897,22 @@ impl KoeRuntime {
                 .active_capture
                 .bean_single_shot_mode()
                 .map(|m| m.to_record_mode());
-            let mut storage_dirty = false;
-            let mut reopen_required = false;
-            let saved = self.device.save_next_device_recording(
-                &self.root,
-                &mut self.store,
-                &self.captures.active,
-                &mut self.captures.targets,
+            let result = self.device.save_next_device_recording(SaveRecordingContext {
+                root: &self.root,
+                store: &mut self.store,
+                active: &self.captures.active,
+                targets: &mut self.captures.targets,
                 realtime_group,
                 realtime_mode,
                 now,
-                &mut storage_dirty,
-                &mut reopen_required,
-            );
-            if reopen_required {
+            });
+            if result.reopen_required {
                 self.settings.mark_all_reopen_required();
             }
-            if storage_dirty {
+            if result.storage_dirty {
                 self.refresh_audio_storage_summary();
             }
-            let Some(saved) = saved? else {
+            let Some(saved) = result.saved? else {
                 break;
             };
             if saved.was_trashed {

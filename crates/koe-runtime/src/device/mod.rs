@@ -51,9 +51,7 @@ const ONBOARDING_STEPS: [OnboardingStepSpec; 5] = [
     OnboardingStepSpec { title: "下载录音", subtitle: "连接 Koe 后自动同步录音目录并取回音频生成纪要", image_name: "guide_sync", highlight_target: "none", primary_label: "我知道了" },
 ];
 
-/// Unified runtime facade over Soundcore BLE device, DJI USB receiver, and DJI charging-case custody.
 pub(crate) struct DeviceHub {
-    // Must drop first so the DJI import worker joins before ProductStore releases the workspace lock.
     dji_case: dji_case::DjiCase,
     dji: dji::DjiRuntime,
     session: TransportSession,

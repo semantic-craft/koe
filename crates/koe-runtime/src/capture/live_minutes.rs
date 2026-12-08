@@ -158,13 +158,11 @@ impl LiveMinutesSchedule {
         self.ready(revision, segments)
     }
 
-    pub(crate) fn record_summary_dispatched(&mut self, key: &RequestKey) -> bool {
-        let advanced = key.input_revision > self.requested_revision;
+    pub(crate) fn record_summary_dispatched(&mut self, key: &RequestKey) {
         self.last_request_at = Some(self.elapsed_ms);
-        if advanced {
+        if key.input_revision > self.requested_revision {
             self.requested_revision = key.input_revision;
         }
-        advanced
     }
 }
 

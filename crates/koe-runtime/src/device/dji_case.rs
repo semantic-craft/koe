@@ -221,6 +221,14 @@ pub(super) struct ImportPoll {
     store_reopen_required: bool,
 }
 
+struct DjiImportContext<'a> {
+    root: &'a Path,
+    store: &'a mut ProductStore,
+    tz_offset: Option<i32>,
+    is_active_mic_record: &'a dyn Fn(&str) -> bool,
+    cloud_asr_authorized: bool,
+}
+
 pub(super) enum DjiCasePreference {
     AutoImport(bool),
     AutoStereoOnDualTx(bool),
@@ -759,17 +767,10 @@ impl DjiCase {
         Ok(())
     }
 
-    fn poll(
-        &mut self,
-        root: &Path,
-        store: &mut ProductStore,
-        offset: Option<i32>,
-        active_mic_ids: &BTreeSet<String>,
-        cloud_asr_authorized: bool,
-    ) -> ImportPoll {
+    fn poll(&mut self, mut ctx: DjiImportContext<'_>) -> ImportPoll {
         let mut update = ImportPoll::default();
         let Some(mut job) = self.active_import.take() else {
-            match self.next_import(root, offset) {
+            match self.next_import(ctx.root, ctx.tz_offset) {
                 Ok(job) => self.active_import = job,
                 Err(error) => {
                     update.error = Some(error);
@@ -790,15 +791,11 @@ impl DjiCase {
                     let created =
                         recording_timestamp(&path, job.offset).unwrap_or(record.created_at);
                     match self.commit_dji_record(
-                        root,
-                        store,
+                        &mut ctx,
                         &record,
                         &path,
                         created,
                         &job.speech_engine,
-                        offset,
-                        active_mic_ids,
-                        cloud_asr_authorized,
                         &mut update,
                     ) {
                         Ok(true) => job.counts.imported += 1,
@@ -840,7 +837,7 @@ impl DjiCase {
                 && !id.starts_with("transient:")
                 && job.counts.imported + job.counts.skipped > 0
             {
-                if let Err(error) = self.remember_import_scope(root, id, job.named_only) {
+                if let Err(error) = self.remember_import_scope(ctx.root, id, job.named_only) {
                     update.error = Some(error);
                 }
             }
@@ -868,18 +865,13 @@ impl DjiCase {
         update
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn commit_dji_record(
         &mut self,
-        root: &Path,
-        store: &mut ProductStore,
+        ctx: &mut DjiImportContext<'_>,
         record: &ImportedRecording,
         source_path: &Path,
         created: u64,
         engine: &SpeechEngine,
-        tz_offset: Option<i32>,
-        active_mic_ids: &BTreeSet<String>,
-        cloud_asr_authorized: bool,
         update: &mut ImportPoll,
     ) -> Result<bool, String> {
         use koe_client_services::product_store::RecordQuery;
@@ -889,9 +881,9 @@ impl DjiCase {
             .file_stem()
             .and_then(|s| s.to_str())
             .and_then(import::parse_dji_tx_info);
-        self.remember_case_file(root, record, tx_info)?;
-        if store.record(id).is_some()
-            || store.query_records(RecordQuery::Live).into_iter().any(|existing| {
+        self.remember_case_file(ctx.root, record, tx_info)?;
+        if ctx.store.record(id).is_some()
+            || ctx.store.query_records(RecordQuery::Live).into_iter().any(|existing| {
                 existing.capture_lanes.iter().any(|l| l.references_dji_asset(id))
             })
         {
@@ -902,17 +894,13 @@ impl DjiCase {
         // Check if this charging-case WAV overlaps an existing completed live desktop recording
         // (e.g., started via TX physical button at desk while TX recorded onboard).
         // Never attach to an in-flight active capture whose final `save_microphone` will overwrite lanes.
-        let live_candidates: Vec<import::LiveRecordingWindow> = store
+        let live_candidates: Vec<import::LiveRecordingWindow> = ctx
+            .store
             .query_records(RecordQuery::Live)
             .into_iter()
             .filter(|existing| {
                 existing.origin == RecordOrigin::Microphone
-                    && !active_mic_ids.contains(&existing.aggregate.recording_id)
-                    && !existing.capture_lanes.iter().any(|lane| {
-                        lane.asset_id
-                            .as_ref()
-                            .is_some_and(|asset| active_mic_ids.contains(asset))
-                    })
+                    && !(ctx.is_active_mic_record)(&existing.aggregate.recording_id)
                     && self.available_backup_lane(&existing.capture_lanes, slot).is_some()
             })
             .map(|existing| {
@@ -927,13 +915,14 @@ impl DjiCase {
             import::match_overlapping_live_recording(created, record.duration_ms, &live_candidates)
         {
             let target_id = overlap.record_id;
-            let existing = store
+            let existing = ctx
+                .store
                 .record(&target_id)
                 .ok_or("目标录音不存在")?
                 .clone();
             let mut lanes = existing.capture_lanes.clone();
             if lanes.is_empty() {
-                if let Ok(primary_path) = recording_assets::audio_path(root, &target_id) {
+                if let Ok(primary_path) = recording_assets::audio_path(ctx.root, &target_id) {
                     if primary_path.is_file() {
                         let primary_rate = read_wav_sample_rate(&primary_path).unwrap_or(16_000);
                         lanes.push(CaptureLaneRecord {
@@ -973,7 +962,7 @@ impl DjiCase {
                 .duration_ms
                 .max(record.duration_ms)
                 .max(backup_end_ms.saturating_sub(live_start_ms));
-            transact_store(store, &mut update.store_reopen_required, |w| {
+            transact_store(ctx.store, &mut update.store_reopen_required, |w| {
                 if full_duration > existing.aggregate.duration_ms {
                     w.finish_capture(&target_id, full_duration, &[])?;
                 }
@@ -996,12 +985,13 @@ impl DjiCase {
             SpeechEngine::AppleSpeech | SpeechEngine::Downloaded(_)
         );
 
-        let authorized_cloud = *engine == SpeechEngine::Cloud && cloud_asr_authorized;
+        let authorized_cloud = *engine == SpeechEngine::Cloud && ctx.cloud_asr_authorized;
 
         // Wave 4: Cross-volume 2TX overlap merge (TX1 + TX2 simultaneous recordings -> ONE dual-track record).
         // Non-overlapping TX1/TX2 recordings fall through to stay independent solo-relay records.
         if let Some(incoming_info) = tx_info.filter(|info| (1..=2).contains(&info.slot)) {
-            let tx_candidates: Vec<import::TxRecordingWindow> = store
+            let tx_candidates: Vec<import::TxRecordingWindow> = ctx
+                .store
                 .query_records(RecordQuery::Live)
                 .into_iter()
                 .filter(|existing| {
@@ -1042,12 +1032,13 @@ impl DjiCase {
                 &tx_candidates,
             ) {
                 let target_id = tx_overlap.record_id;
-                let existing = store
+                let existing = ctx
+                    .store
                     .record(&target_id)
                     .ok_or("目标录音不存在")?
                     .clone();
-                let existing_path = recording_assets::audio_path(root, &target_id)?;
-                let incoming_path = recording_assets::audio_path(root, id)?;
+                let existing_path = recording_assets::audio_path(ctx.root, &target_id)?;
+                let incoming_path = recording_assets::audio_path(ctx.root, id)?;
                 let alignment = align_dual_tx_wavs(
                     &existing_path,
                     existing.aggregate.created_at_epoch_sec.saturating_mul(1_000),
@@ -1110,7 +1101,7 @@ impl DjiCase {
                     })
                     .max()
                     .unwrap_or(existing.aggregate.duration_ms.max(record.duration_ms));
-                transact_store(store, &mut update.store_reopen_required, |w| {
+                transact_store(ctx.store, &mut update.store_reopen_required, |w| {
                     if full_duration > existing.aggregate.duration_ms {
                         w.finish_capture(&target_id, full_duration, &[])?;
                     }
@@ -1118,7 +1109,7 @@ impl DjiCase {
                     Ok(())
                 })?;
                 if local {
-                    self.remember_local_import(root, &target_id)?;
+                    self.remember_local_import(ctx.root, &target_id)?;
                 }
                 if local || authorized_cloud {
                     update.auto_transcribe_ids.push(target_id);
@@ -1137,16 +1128,16 @@ impl DjiCase {
         }
 
         if local {
-            self.remember_local_import(root, id)?;
+            self.remember_local_import(ctx.root, id)?;
         }
         let target_mode = import::route_dji_import_mode(record.duration_ms);
         let all_day_run_id = (target_mode == RecordMode::AllDay).then(|| {
-            let date_tag = crate::observability::env::local_date_with_offset(created, tz_offset)
+            let date_tag = crate::observability::env::local_date_with_offset(created, ctx.tz_offset)
                 .map(|d| d.format("%Y%m%d").to_string())
                 .unwrap_or_else(|| "unknown".into());
             format!("dji-day-{date_tag}")
         });
-        transact_store(store, &mut update.store_reopen_required, |w| {
+        transact_store(ctx.store, &mut update.store_reopen_required, |w| {
             w.insert_record(
                 id.clone(),
                 record.title.clone(),
@@ -1238,19 +1229,11 @@ impl DeviceHub {
         self.dji_case.queue_import(id, now, speech_engine, false)
     }
 
-    pub(super) fn poll_dji_case_import(
-        &mut self,
-        root: &Path,
-        store: &mut ProductStore,
-        tz_offset: Option<i32>,
-        active_mic_ids: &BTreeSet<String>,
-        cloud_asr_authorized: bool,
-    ) -> ImportPoll {
+    fn poll_dji_case_import(&mut self, ctx: DjiImportContext<'_>) -> ImportPoll {
         if !self.dji_case.importing() {
             return ImportPoll::default();
         }
-        self.dji_case
-            .poll(root, store, tz_offset, active_mic_ids, cloud_asr_authorized)
+        self.dji_case.poll(ctx)
     }
 
     pub(crate) fn clean_verified_dji_volume(
@@ -1304,37 +1287,24 @@ impl KoeRuntime {
             .then(|| self.store.state().provider.speech_engine.clone());
         self.device.handle_dji_volumes(volumes, batch, now, engine)
     }
-    pub(crate) fn queue_case_import(
-        &mut self,
-        id: &str,
-        now: u64,
-        automatic: bool,
-    ) -> Result<(), String> {
-        let _ = automatic;
+    pub(crate) fn queue_case_import(&mut self, id: &str, now: u64) -> Result<(), String> {
         let speech_engine = self.store.state().provider.speech_engine.clone();
         self.device
             .queue_dji_case_import(id, now, speech_engine, self.env.is_replay_mode())
     }
 
     pub(crate) fn poll_dji_import(&mut self) -> bool {
-        let mut active_mic_ids = BTreeSet::new();
-        if let Some(m) = self.active_capture.microphone() {
-            active_mic_ids.insert(m.current_record_id().to_owned());
-            for filename in m.audio_filenames() {
-                if let Some(stem) = filename.strip_suffix(".wav") {
-                    active_mic_ids.insert(stem.to_owned());
-                }
-            }
-        }
         let cloud_asr_authorized =
             self.ensure_meeting_audio_upload().is_ok() && !self.active_asr_key().is_empty();
-        let update = self.device.poll_dji_case_import(
-            &self.root,
-            &mut self.store,
-            self.env.tz_offset_secs(),
-            &active_mic_ids,
+        let active_mic = self.active_capture.microphone();
+        let is_active_mic_record = |id: &str| active_mic.is_some_and(|m| m.owns_id(id));
+        let update = self.device.poll_dji_case_import(DjiImportContext {
+            root: &self.root,
+            store: &mut self.store,
+            tz_offset: self.env.tz_offset_secs(),
+            is_active_mic_record: &is_active_mic_record,
             cloud_asr_authorized,
-        );
+        });
         if update.store_reopen_required {
             self.settings.mark_all_reopen_required();
         }

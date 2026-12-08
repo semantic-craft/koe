@@ -318,11 +318,8 @@ fn mcp_create_note(
     text: &str,
     now: u64,
 ) -> Result<Value, String> {
-    rt.run_mcp_write(now, |rt| {
-        let id = rt.create_quick_note(title, text, false, now)?;
-        rt.record_detail_json(&id)
-    })
-    .map(|(detail, _)| detail)
+    let (id, _) = rt.run_mcp_write(now, |rt| rt.create_quick_note(title, text, false, now))?;
+    rt.record_detail_json(&id)
 }
 
 fn mcp_annotate_segment(
