@@ -171,14 +171,14 @@ fn unsalvageable_bean_finish_releases_quit_edit_and_next_capture() {
         file_id: 44,
         pcm16: vec![1; 3200],
     };
-    runtime.device.captures.push_back(audio.clone());
+    runtime.device.test_captures_mut().push_back(audio.clone());
     runtime.process_capture_events(NOW).unwrap();
     let job = runtime.active_local_speech_jobs().remove(0);
     runtime
         .local_asr_result(job.operation_id, "keep this caption".into(), 0, 100, true)
         .unwrap();
 
-    runtime.device.captures.push_back(CaptureEvent::Finished {
+    runtime.device.test_captures_mut().push_back(CaptureEvent::Finished {
         file_id: 44,
         saved: false,
     });
@@ -201,7 +201,7 @@ fn unsalvageable_bean_finish_releases_quit_edit_and_next_capture() {
     runtime
         .edit_segment_text(&job.record_id, &segment_id, "edited caption")
         .unwrap();
-    runtime.device.captures.push_back(audio);
+    runtime.device.test_captures_mut().push_back(audio);
     runtime.process_capture_events(NOW + 1).unwrap();
     let next = runtime.active_local_speech_jobs().remove(0);
     assert_ne!(next.record_id, job.record_id);
@@ -613,7 +613,7 @@ fn start_empty_bean_speech(
     runtime
         .local_asr_readiness(Readiness::Ready, String::new())
         .unwrap();
-    runtime.device.captures.push_back(CaptureEvent::Audio {
+    runtime.device.test_captures_mut().push_back(CaptureEvent::Audio {
         file_id,
         pcm16: vec![1; pcm_bytes],
     });
@@ -753,7 +753,7 @@ fn unsaved_bean_empty_record_is_removed_after_async_speech_completion() {
 
     let (_root, mut runtime) = SpeechTestRoot::open("bean-empty-after-drain");
     let (id, op) = start_empty_bean_speech(&mut runtime, 45, 3200);
-    runtime.device.captures.push_back(CaptureEvent::Finished {
+    runtime.device.test_captures_mut().push_back(CaptureEvent::Finished {
         file_id: 45,
         saved: false,
     });
@@ -779,12 +779,12 @@ fn unsaved_bean_record_survives_while_its_catalog_response_is_pending() {
     use koe_engine::session::CaptureEvent;
 
     let (_root, mut runtime) = SpeechTestRoot::open("bean-pending-catalog");
-    runtime.device.connection = Some("fixture".into());
-    runtime.device.session.set_session_key([0x42; 32]);
-    assert!(runtime.device.is_connected());
+    runtime.device.test_set_connection(Some("fixture".into()));
+    runtime.device.test_session_mut().set_session_key([0x42; 32]);
+    assert!(runtime.device.test_is_connected());
     let (id, op) = start_empty_bean_speech(&mut runtime, 46, 3200);
-    runtime.device.session.request_full_catalog();
-    runtime.device.captures.push_back(CaptureEvent::Finished {
+    runtime.device.test_session_mut().request_full_catalog();
+    runtime.device.test_captures_mut().push_back(CaptureEvent::Finished {
         file_id: 46,
         saved: false,
     });

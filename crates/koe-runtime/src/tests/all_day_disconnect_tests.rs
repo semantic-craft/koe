@@ -204,7 +204,7 @@ fn queued_offline_pull_not_hijacked_by_aborted_live_capture() {
     let mut raw_opus = [0u8; OPUS_FRAME_BYTES];
     raw_opus[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
     let ogg_opus_bytes = OggOpus::mux_raw_frames(&raw_opus);
-    runtime.device.finalized.push(FinalizedRecording {
+    runtime.device.test_finalized_mut().push(FinalizedRecording {
         entry: RecordingEntry {
             id: 100,
             bean_file_id: 100,
@@ -392,7 +392,7 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
 
         let sk2 = connect_bean_session(&mut runtime, "conn-a2", false, NOW + 3);
         assert!(
-            runtime.device.is_connected(),
+            runtime.device.test_is_connected(),
             "reconnect ECDH reply must transition session back to Connected"
         );
         runtime.ingest_ble_chunk(
@@ -469,7 +469,7 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
         for start in (0..15_000).step_by(100) {
             runtime.ingest_ble_chunk(&encrypted_slices(start..start + 100), NOW);
         }
-        assert_eq!(runtime.device.session.received_slice_count(), 0);
+        assert_eq!(runtime.device.test_session().received_slice_count(), 0);
         let seg1_id = runtime
             .query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id)
             .next()
@@ -506,7 +506,7 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
             .find(|id| *id != &seg1_id)
             .unwrap()
             .clone();
-        assert_eq!(runtime.device.session.received_slice_count(), 0);
+        assert_eq!(runtime.device.test_session().received_slice_count(), 0);
 
         runtime.dispatch_json(
             &json!({

@@ -278,7 +278,7 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
     let wav = koe_engine::wav::parse_pcm_wave(&audio).unwrap();
     assert_eq!(wav.sample_rate, 48_000);
     assert_eq!(wav.samples.len(), 2 * 960 * 2);
-    assert!(runtime.device.session.has_disk_custody(701));
+    assert!(runtime.device.test_session().has_disk_custody(701));
     drop(runtime);
 
     let mut reopened = KoeRuntime::open(&dir.0).unwrap();
@@ -292,7 +292,7 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
 fn busy_device_rejects_start_and_download_without_discarding_captured_audio() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.set_session_key([0x55; 32]);
+    runtime.device.test_session_mut().set_session_key([0x55; 32]);
     prepare_capture(&mut runtime, 702, true);
     runtime.ingest_ble_chunk(&slices(0..1), NOW);
     let mut catalog_payload = Vec::new();
@@ -306,7 +306,7 @@ fn busy_device_rejects_start_and_download_without_discarding_captured_audio() {
     catalog_frame.extend_from_slice(&catalog_payload);
     catalog_frame.push(ProtocolFrame::checksum(&catalog_frame));
     runtime.ingest_ble_chunk(&catalog_frame, NOW);
-    let original_slices = runtime.device.session.received_slice_count();
+    let original_slices = runtime.device.test_session().received_slice_count();
     runtime.drain_outbound_ble_frames();
     for request in [
         json!({"type":"device_start"}),
@@ -315,14 +315,14 @@ fn busy_device_rejects_start_and_download_without_discarding_captured_audio() {
         let snapshot: Value =
             serde_json::from_str(&runtime.dispatch_json(&request.to_string(), NOW)).unwrap();
         assert!(snapshot["error"].as_str().unwrap().contains("等待"));
-        assert_eq!(runtime.device.session.received_slice_count(), original_slices);
-        assert!(runtime.device.session.is_file_in_flight(702));
+        assert_eq!(runtime.device.test_session().received_slice_count(), original_slices);
+        assert!(runtime.device.test_session().is_file_in_flight(702));
         assert!(runtime.drain_outbound_ble_frames().is_empty());
     }
     runtime.ingest_ble_chunk(&rx(0x0a, &702u32.to_le_bytes()), NOW);
     let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap();
     assert!(recording_assets::audio_path(&dir.0, id).unwrap().exists());
-    assert!(runtime.device.session.has_disk_custody(702));
+    assert!(runtime.device.test_session().has_disk_custody(702));
 }
 
 #[test]
@@ -363,7 +363,7 @@ fn accepted_bean_start_replaces_prior_scope_before_the_file_header() {
         stopped["workspaces"]["liveMinutes"]["selectedRecordId"]
     );
 
-    runtime.device.session.set_session_key([0x55; 32]);
+    runtime.device.test_session_mut().set_session_key([0x55; 32]);
     let starting = command(&mut runtime, json!({"type":"start_capture_mode","mode":"meeting"}));
     assert_eq!(starting["workspaces"]["liveMinutes"]["isActive"], true);
     assert_eq!(starting["workspaces"]["liveMinutes"]["phase"], "starting");
@@ -430,7 +430,7 @@ fn recovering_disk_write_during_idle_poll_publishes_a_new_generation() {
     runtime.ingest_ble_chunk(&rx(0x0a, &704u32.to_le_bytes()), NOW);
     assert!(runtime.snapshot(NOW)["error"].is_string());
     assert!(runtime.query_records(RecordQuery::All).is_empty());
-    assert!(!runtime.device.session.has_disk_custody(704));
+    assert!(!runtime.device.test_session().has_disk_custody(704));
     let generation = runtime.generation();
     fs::remove_file(dir.0.join("audio")).unwrap();
     runtime.poll_timers(0, NOW);
@@ -439,7 +439,7 @@ fn recovering_disk_write_during_idle_poll_publishes_a_new_generation() {
     assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
     let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap();
     assert!(recording_assets::audio_path(&dir.0, id).unwrap().exists());
-    assert!(runtime.device.session.has_disk_custody(704));
+    assert!(runtime.device.test_session().has_disk_custody(704));
     drop(runtime);
     assert_eq!(
         KoeRuntime::open(&dir.0)
@@ -562,7 +562,7 @@ fn live_head_with_zero_size_creates_record_immediately_and_hardware_stop_finaliz
     });
 
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.set_session_key(SESSION_KEY);
+    runtime.device.test_session_mut().set_session_key(SESSION_KEY);
     command(
         &mut runtime,
         json!({"type":"configure_provider","apiKey":"local-capture-fixture","model":"fixture","asrEndpoint":endpoint}),
@@ -653,7 +653,7 @@ fn live_head_with_zero_size_creates_record_immediately_and_hardware_stop_finaliz
             .exists()
     });
     server.join().unwrap();
-    assert!(runtime.device.session.has_disk_custody(801));
+    assert!(runtime.device.test_session().has_disk_custody(801));
 }
 
 #[test]
@@ -666,7 +666,7 @@ fn hardware_stop_with_zero_live_slices_auto_pulls_offline_audio_into_live_record
         &mut runtime,
         json!({"type":"configure_provider","apiKey":"fixture","model":"fixture","asrEndpoint":format!("ws://{}",listener.local_addr().unwrap())}),
     );
-    runtime.device.session.set_session_key(SESSION_KEY);
+    runtime.device.test_session_mut().set_session_key(SESSION_KEY);
     command(&mut runtime, json!({"type":"device_start"}));
     runtime.drain_outbound_ble_frames();
 
@@ -707,7 +707,7 @@ fn hardware_stop_with_zero_live_slices_auto_pulls_offline_audio_into_live_record
             .unwrap()
             .exists()
     );
-    assert!(runtime.device.session.has_disk_custody(802));
+    assert!(runtime.device.test_session().has_disk_custody(802));
     runtime.drive_analysis_queue();
     assert!(
         !runtime.pending.is_empty(),
@@ -879,7 +879,7 @@ fn local_only_words_are_durable_before_hardware_stop() {
             .unwrap()
             .contains("离线实时文字。")
     );
-    assert!(runtime.device.session.status().has_active_file);
+    assert!(runtime.device.test_session().status().has_active_file);
     local_result(&mut runtime, operation, "离线实时文字。", 0, true);
     assert_eq!(
         runtime
@@ -1155,7 +1155,7 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
                 None,
             )
         };
-        runtime.device.session.device_recording_active = true;
+        runtime.device.test_session_mut().device_recording_active = true;
         if after_stop {
             command(&mut runtime, json!({"type":"stop_all_day"}));
             runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[2]), NOW);
@@ -1166,7 +1166,7 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
         let checksum_index = error_head.len() - 1;
         error_head[checksum_index] = ProtocolFrame::checksum(&error_head[..checksum_index]);
         runtime.ingest_ble_chunk(&error_head, NOW + 1);
-        assert_eq!(runtime.device.session.transfer.error_code, error_code);
+        assert_eq!(runtime.device.test_session().transfer.error_code, error_code);
         if !after_stop {
             if with_audio {
                 runtime.ingest_ble_chunk(&slices(1..2), NOW + 1);
@@ -1253,8 +1253,8 @@ fn all_day_bean_segments_keep_distinct_assets_and_partial_custody_after_reopen()
     let first_id = first.aggregate.recording_id.clone();
     assert_eq!(first.all_day.as_ref().unwrap().ordinal, 1);
     assert!(!runtime.is_device_file_synced(950));
-    assert!(runtime.device.session.is_file_in_flight(950));
-    assert_eq!(runtime.device.session.total_slice_offset(), 15000);
+    assert!(runtime.device.test_session().is_file_in_flight(950));
+    assert_eq!(runtime.device.test_session().total_slice_offset(), 15000);
     runtime.ingest_ble_chunk(&slices(15000..15002), NOW);
     runtime.ingest_ble_chunk(&rx(0x0a, &950u32.to_le_bytes()), NOW);
     assert_eq!(runtime.query_records(RecordQuery::All).len(), 2);
@@ -1287,7 +1287,7 @@ fn all_day_bean_segments_keep_distinct_assets_and_partial_custody_after_reopen()
 fn physical_record_start_defaults_to_quick_note_and_preserves_saved_audio() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.set_session_key(SESSION_KEY);
+    runtime.device.test_session_mut().set_session_key(SESSION_KEY);
     runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x81, &[1]), NOW);
     runtime.ingest_ble_chunk(&file_head_rx(960, 0), NOW);
     let started = runtime.snapshot(NOW);
@@ -1311,7 +1311,7 @@ fn physical_record_start_defaults_to_quick_note_and_preserves_saved_audio() {
 fn explicit_bean_meeting_owns_only_its_session_and_next_physical_record_is_quick_note() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.set_session_key(SESSION_KEY);
+    runtime.device.test_session_mut().set_session_key(SESSION_KEY);
     let started = command(&mut runtime, json!({"type":"start_capture_mode","mode":"meeting"}));
     assert_eq!(started["activeCapture"]["mode"], "meeting");
     assert_eq!(started["workspaces"]["liveMinutes"]["isActive"], true);
@@ -1375,7 +1375,7 @@ fn ordinary_microphone_start_defaults_to_quick_note_after_explicit_meeting() {
 fn all_day_end_restores_quick_note_for_next_physical_recording() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.set_session_key(SESSION_KEY);
+    runtime.device.test_session_mut().set_session_key(SESSION_KEY);
     command(&mut runtime, json!({"type":"start_all_day","source":"bean"}));
     runtime.ingest_ble_chunk(&file_head_rx(963, 0), NOW);
     runtime.ingest_ble_chunk(&encrypted_slices(0..2), NOW);

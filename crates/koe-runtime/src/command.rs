@@ -369,8 +369,8 @@ pub(crate) enum AdapterEvent {
     DjiUsbPacket { hex: String },
     DjiOutboundAck { up_to_seq: u64 },
     DjiVolumesChanged {
-        volumes: Vec<crate::device::dji_case::DjiVolumeDescriptor>,
-        batch: Option<crate::device::dji_case::DjiVolumeBatch>,
+        volumes: Vec<crate::device::DjiVolumeDescriptor>,
+        batch: Option<crate::device::DjiVolumeBatch>,
     },
     SyncAudioInputs {
         inputs: Vec<crate::capture::studio::AudioInputDescriptor>,

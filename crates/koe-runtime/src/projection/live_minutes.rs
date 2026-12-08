@@ -150,7 +150,8 @@ impl KoeRuntime {
                 }
             }
         } else if meeting_bean_active {
-            if self.device.awaiting_stop || self.device.session.transfer.quiet_draining {
+            let dev = self.device.view();
+            if dev.ble_awaiting_stop || dev.ble_quiet_draining {
                 "finishing"
             } else if self.captures.active.is_empty() {
                 "starting"
@@ -177,9 +178,10 @@ impl KoeRuntime {
                 )
             } else {
                 self.device
-                    .device_name
-                    .clone()
-                    .unwrap_or_else(|| "Soundcore Work".into())
+                    .view()
+                    .ble_device_name
+                    .unwrap_or("Soundcore Work")
+                    .to_owned()
             }
         } else if let Some(r) = selected_record {
             self.record_source_label(r)

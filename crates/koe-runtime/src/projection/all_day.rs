@@ -159,9 +159,10 @@ impl KoeRuntime {
                 )
             } else {
                 self.device
-                    .device_name
-                    .clone()
-                    .unwrap_or_else(|| "Soundcore Work".into())
+                    .view()
+                    .ble_device_name
+                    .unwrap_or("Soundcore Work")
+                    .to_owned()
             }
         } else {
             capture_selection.label.clone()

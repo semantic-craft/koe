@@ -1,4 +1,4 @@
-use crate::device::dji_case::DjiRecordingSource;
+use crate::device::{BeanCaptureStepInfo, DjiRecordingSource};
 pub(crate) mod all_day;
 pub(crate) mod audio_policy;
 pub(crate) mod flow;
@@ -12,9 +12,8 @@ use crate::speech::CaptureOrigin;
 use crate::*;
 use koe_client_providers::ProviderLane;
 use koe_client_services::capture_asset::CaptureAsset;
-use koe_engine::commands::DeviceCommands;
 use koe_engine::frame::DecodedPacket;
-use koe_engine::session::{CaptureEvent, FinalizedRecording};
+use koe_engine::session::CaptureEvent;
 use koe_engine::slice_marks::SliceMark;
 use koe_engine::wav::ASR_SAMPLE_RATE;
 use koe_engine::{AllDayVadSegmenter, SegmentDecision};
@@ -432,7 +431,8 @@ impl KoeRuntime {
                             )
                             .is_ok_and(|path| path.is_file());
                     should_recover_local_transcription(record, &configured_engine, has_audio)
-                        || (self.dji_case.recording_source(&record.aggregate.recording_id) == Some(DjiRecordingSource::LocalImport)
+                        || (self.device.dji_recording_source(&record.aggregate.recording_id)
+                            == Some(DjiRecordingSource::LocalImport)
                             && record.is_live() && has_audio
                             && matches!(record.analysis, AnalysisState::Idle)
                             && record.aggregate.spine.is_empty()
@@ -446,7 +446,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn process_capture_events(&mut self, now: u64) -> Result<(), String> {
-        while let Some(event) = self.device.captures.front().cloned() {
+        while let Some((event, info)) = self.device.peek_bean_capture() {
             match event {
                 CaptureEvent::Started { file_id } => {
                     self.ensure_capture(file_id, now)?;
@@ -454,7 +454,7 @@ impl KoeRuntime {
                 CaptureEvent::Audio { file_id, mut pcm16 } => {
                     let id = self.ensure_capture(file_id, now)?;
                     let rollover = if self.captures.bean_sealed_events == 0 {
-                        self.bean_rollover(file_id, &pcm16)?
+                        self.bean_rollover(file_id, &pcm16, &info)?
                     } else {
                         None
                     };
@@ -463,19 +463,11 @@ impl KoeRuntime {
                         .unwrap_or_default();
                     self.feed_speech(&id, &pcm16, Some(CaptureOrigin::Bean))?;
                     if let Some((slices, _)) = rollover {
-                        if let Some(recording) =
-                            self.device.session.checkpoint_realtime_prefix(slices, now)
+                        if let Some(wire_end) =
+                            self.device
+                                .checkpoint_bean_rollover(file_id, slices, tail.clone(), now)
                         {
-                            let wire_end = self.device.session.total_slice_offset();
-                            self.stage_bean_checkpoint(file_id, id, recording);
-                            // A failed disk write retries the finalized recording, never its PCM.
-                            self.device.captures.pop_front();
-                            if !tail.is_empty() {
-                                self.device.captures.push_front(CaptureEvent::Audio {
-                                    file_id,
-                                    pcm16: tail,
-                                });
-                            }
+                            self.stage_bean_checkpoint_state(file_id, id);
                             if slices < BEAN_HARD_CAP_SLICES {
                                 self.flight_recorder
                                     .record_bean_checkpoint(file_id, wire_end, slices);
@@ -490,9 +482,7 @@ impl KoeRuntime {
                     if saved
                         && self.active_capture.all_day_is_bean()
                         && !self.captures.active.contains_key(&file_id)
-                        && self.device.finalized.iter().any(|recording| {
-                            recording.is_realtime && recording.entry.id == file_id
-                        })
+                        && info.has_realtime_finalized_for_file
                     {
                         // Zero-only segments may have neither a Started nor an Audio event.
                         self.ensure_capture(file_id, now)?;
@@ -514,53 +504,39 @@ impl KoeRuntime {
                     } else if let Some(id) = id {
                         // The quiet-drain timer can queue a catalog query without entering the
                         // catalog load phase. Adopt it for this unresolved recording, not twice on wire.
-                        if self.can_salvage_bean(&id)
-                            && !self.device.session.is_catalog_loading()
-                            && !self.catalog_can_salvage_bean(file_id)
-                            && self
-                                .device
-                                .outbound
-                                .contains(&DeviceCommands::list_files_with_end_time(0))
-                        {
-                            self.device.session.request_full_catalog();
+                        if self.can_salvage_bean(&id) {
+                            self.device.adopt_pending_catalog_for_salvage(file_id);
                         }
                         self.captures.unsaved_cleanup.insert(id, file_id);
                     }
                 }
             }
-            self.device.captures.pop_front();
+            self.device.pop_bean_capture();
             self.captures.bean_sealed_events = self.captures.bean_sealed_events.saturating_sub(1);
         }
         // Raw Opus may advance without emitting a decoded audio event.
-        while self.active_capture.all_day_is_bean()
-            && self.device.session.received_slice_count() >= BEAN_HARD_CAP_SLICES
-        {
-            let Some(file_id) = self.device.session.status().realtime_file_id else {
+        while self.active_capture.all_day_is_bean() {
+            let dev = self.device.view();
+            if dev.ble_received_slices < BEAN_HARD_CAP_SLICES {
+                break;
+            }
+            let Some(file_id) = dev.ble_realtime_file_id else {
                 break;
             };
             let id = self.ensure_capture(file_id, now)?;
-            let recording = self
-                .device
-                .session
-                .checkpoint_realtime_prefix(BEAN_HARD_CAP_SLICES, now)
-                .ok_or("录音豆封段失败")?;
-            self.stage_bean_checkpoint(file_id, id, recording);
+            self.device
+                .checkpoint_hard_cap_bean(BEAN_HARD_CAP_SLICES, now)?;
+            self.stage_bean_checkpoint_state(file_id, id);
         }
         self.clean_unsaved_bean_records(now)
     }
 
     fn can_salvage_bean(&self, id: &str) -> bool {
-        self.device.is_connected()
+        self.device.view().ble_connected
             && self
                 .store
                 .record(id)
                 .is_some_and(|r| r.is_live() && r.all_day.is_none())
-    }
-
-    fn catalog_can_salvage_bean(&self, file_id: u32) -> bool {
-        self.device.session.iter_catalog().any(|entry| {
-            entry.file_id == file_id && entry.has_duration() && entry.end_time != Some(0)
-        })
     }
 
     pub(crate) fn has_pending_bean_salvage(&self) -> bool {
@@ -572,15 +548,10 @@ impl KoeRuntime {
 
     fn clean_unsaved_bean_records(&mut self, now: u64) -> Result<(), String> {
         for (id, file_id) in self.captures.unsaved_cleanup.clone() {
-            if self.device.session.is_file_in_flight(file_id)
-                || self
-                    .device
-                    .finalized
-                    .iter()
-                    .any(|recording| recording.entry.id == file_id)
-                || (self.can_salvage_bean(&id)
-                    && (self.device.session.is_catalog_loading()
-                        || self.catalog_can_salvage_bean(file_id)))
+            let can_salvage = self.can_salvage_bean(&id);
+            if self
+                .device
+                .is_bean_record_pending_or_salvageable(file_id, can_salvage)
             {
                 // Do not use a stale catalog during refresh. Actual disk custody clears the marker.
                 continue;
@@ -617,63 +588,36 @@ impl KoeRuntime {
     }
 
     fn checkpoint_deferred_bean(&mut self, now: u64) {
-        let session = &mut self.device.session;
-        let slices = session.received_slice_count();
-        if let Some(file_id) = session.status().realtime_file_id {
-            if slices >= BEAN_HARD_CAP_SLICES {
-                let suffix_bytes = session.realtime_suffix_pcm_bytes(slices - BEAN_HARD_CAP_SLICES);
-                if let Some(recording) = session.checkpoint_realtime_prefix(BEAN_HARD_CAP_SLICES, now)
-                {
-                    // One protocol frame emits at most one PCM event. Keep its suffix in
-                    // the same event queue, after the boundary that will bind the saved prefix.
-                    let tail = if self.device.captures.len() > self.captures.bean_sealed_events {
-                        match self.device.captures.back_mut() {
-                            Some(CaptureEvent::Audio { file_id: queued, pcm16 })
-                                if *queued == file_id =>
-                            {
-                                pcm16.split_off(pcm16.len().saturating_sub(suffix_bytes))
-                            }
-                            _ => Vec::new(),
-                        }
-                    } else {
-                        Vec::new()
-                    };
-                    self.device.finalized.push(recording);
-                    self.device.captures.push_back(CaptureEvent::Finished { file_id, saved: true });
-                    if !tail.is_empty() {
-                        self.device.captures.push_back(CaptureEvent::Audio { file_id, pcm16: tail });
-                    }
-                }
-            }
-        }
-        self.captures.bean_sealed_events = self.device.captures.len();
+        self.captures.bean_sealed_events = self.device.checkpoint_deferred_bean(
+            BEAN_HARD_CAP_SLICES,
+            now,
+            self.captures.bean_sealed_events,
+        );
     }
 
-    fn stage_bean_checkpoint(&mut self, file_id: u32, id: String, recording: FinalizedRecording) {
+    fn stage_bean_checkpoint_state(&mut self, file_id: u32, id: String) {
         if let Some(vad) = &mut self.captures.all_day_vad {
             vad.reset_segment();
         }
         self.finish_speech(&id);
         self.captures.active.remove(&file_id);
         self.captures.targets.push_back((file_id, id));
-        self.device.finalized.push(recording);
     }
 
     fn bean_rollover(
         &mut self,
         file_id: u32,
         pcm16: &[u8],
+        info: &BeanCaptureStepInfo,
     ) -> Result<Option<(u32, usize)>, String> {
-        if !self.active_capture.all_day_is_bean()
-            || self.device.session.status().realtime_file_id != Some(file_id)
-        {
+        if !self.active_capture.all_day_is_bean() || !info.realtime_file_matches {
             return Ok(None);
         }
         const SAMPLES_PER_SLICE: u64 = ASR_SAMPLE_RATE as u64 * SliceMark::SLICE_DURATION_MS / 1000;
-        let slices = self.device.session.received_slice_count();
+        let slices = info.received_slices;
         if let Some(cut) = self.flight_recorder.replay_bean_cut(
             file_id,
-            self.device.session.total_slice_offset(),
+            info.total_slice_offset,
             slices,
             (pcm16.len() / (2 * SAMPLES_PER_SLICE as usize)) as u32,
         ) {
@@ -682,7 +626,7 @@ impl KoeRuntime {
             let cut =
                 cut.or_else(|| (slices >= BEAN_HARD_CAP_SLICES).then_some(BEAN_HARD_CAP_SLICES));
             return Ok(cut.map(|prefix| {
-                let tail_bytes = self.device.session.realtime_suffix_pcm_bytes(slices - prefix);
+                let tail_bytes = self.device.bean_realtime_suffix_pcm_bytes(slices - prefix);
                 (prefix, pcm16.len().saturating_sub(tail_bytes))
             }));
         }
@@ -696,25 +640,10 @@ impl KoeRuntime {
         let vad = self.all_day_vad(ASR_SAMPLE_RATE)?;
         let (used, decision) = vad.feed_until_rotation(&samples);
         let boundary = vad.segment_samples();
-        let is_last = !matches!(self.device.captures.get(1),
-            Some(CaptureEvent::Audio { file_id: queued, .. }) if *queued == file_id
-        );
-        let queued_samples = self
-            .device
-            .captures
-            .iter()
-            .skip(1)
-            .map_while(|event| match event {
-                CaptureEvent::Audio {
-                    file_id: queued,
-                    pcm16,
-                } if *queued == file_id => Some(pcm16.len() as u64 / 2),
-                _ => None,
-            });
         let hard_cap = slices >= BEAN_HARD_CAP_SLICES;
         if boundary != 0
             && boundary.is_multiple_of(SAMPLES_PER_SLICE)
-            && boundary + (samples.len() - used) as u64 + queued_samples.sum::<u64>()
+            && boundary + (samples.len() - used) as u64 + info.queued_samples
                 == u64::from(slices) * SAMPLES_PER_SLICE
         {
             let boundary_slices = (boundary / SAMPLES_PER_SLICE) as u32;
@@ -725,12 +654,11 @@ impl KoeRuntime {
             }
         }
         // Decoding gaps can invalidate PCM alignment. The raw slice clock still seals the prefix.
-        if is_last && hard_cap {
+        if info.is_last_audio_for_file && hard_cap {
             let overflow_slices = slices - BEAN_HARD_CAP_SLICES;
             let tail_bytes = self
                 .device
-                .session
-                .realtime_suffix_pcm_bytes(overflow_slices)
+                .bean_realtime_suffix_pcm_bytes(overflow_slices)
                 .min(overflow_slices as usize * SAMPLES_PER_SLICE as usize * 2)
                 .min(pcm16.len());
             return Ok(Some((BEAN_HARD_CAP_SLICES, pcm16.len() - tail_bytes)));
@@ -787,7 +715,7 @@ impl KoeRuntime {
                 .auto_transcribe
                 .iter()
                 .filter(|id| self.record_speech_engine(id) == SpeechEngine::Cloud
-                    && self.dji_case.recording_source(id).is_some_and(|source|
+                    && self.device.dji_recording_source(id).is_some_and(|source|
                         source == DjiRecordingSource::LocalImport
                             || (source == DjiRecordingSource::CaseImport && (self.active_asr_key().is_empty()
                                 || self.ensure_meeting_audio_upload().is_err()))))
@@ -796,11 +724,12 @@ impl KoeRuntime {
             for id in blocked_imports {
                 self.auto_transcribe.remove(&id);
             }
+            let dji_importing = self.device.view().dji_case_importing;
             let next_id = self
                 .auto_transcribe
                 .iter()
                 .find(|id| {
-                    if self.dji_case.importing() && self.dji_case.recording_source(id).is_some() {
+                    if dji_importing && self.device.dji_recording_source(id).is_some() {
                         // The other TX may still be joining this record.
                         return false;
                     }

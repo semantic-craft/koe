@@ -664,16 +664,16 @@ fn failed_offline_pull_recovers_via_device_refresh_or_manual_download() {
     let _ = connect_simulated_bean(&mut runtime, "ble-failed-rec", NOW);
     let _ = runtime.drain_outbound_ble_frames();
 
-    runtime.device.session.transfer.phase = koe_engine::session::TransferPhaseTag::Failed;
-    runtime.device.session.transfer.file_id = 8501;
-    runtime.device.session.transfer.error_code = 1;
+    runtime.device.test_session_mut().transfer.phase = koe_engine::session::TransferPhaseTag::Failed;
+    runtime.device.test_session_mut().transfer.file_id = 8501;
+    runtime.device.test_session_mut().transfer.error_code = 1;
 
     let _ = runtime.dispatch_json(
         &json!({"type": "device_refresh"}).to_string(),
         NOW + 1,
     );
     assert_eq!(
-        runtime.device.session.transfer.phase,
+        runtime.device.test_session().transfer.phase,
         koe_engine::session::TransferPhaseTag::Idle
     );
     let refresh_tx = runtime.drain_outbound_ble_frames();
@@ -688,8 +688,8 @@ fn failed_offline_pull_recovers_via_device_refresh_or_manual_download() {
     runtime.ingest_ble_chunk(&build_rx_frame(0x1B, 0x0E, &cat_bytes), NOW + 3);
     let _ = runtime.drain_outbound_ble_frames();
 
-    runtime.device.session.transfer.phase = koe_engine::session::TransferPhaseTag::Failed;
-    runtime.device.session.transfer.file_id = 8502;
+    runtime.device.test_session_mut().transfer.phase = koe_engine::session::TransferPhaseTag::Failed;
+    runtime.device.test_session_mut().transfer.file_id = 8502;
     let res = runtime.dispatch_json(
         &json!({"type": "device_download", "fileId": 8502}).to_string(),
         NOW + 4,
@@ -697,7 +697,7 @@ fn failed_offline_pull_recovers_via_device_refresh_or_manual_download() {
     let snap: Value = serde_json::from_str(&res).unwrap();
     assert!(snap["error"].is_null(), "{snap}");
     assert_eq!(
-        runtime.device.session.transfer.phase,
+        runtime.device.test_session().transfer.phase,
         koe_engine::session::TransferPhaseTag::PullingOffline
     );
     let dl_tx = runtime.drain_outbound_ble_frames();
@@ -714,13 +714,13 @@ fn failed_phase_survives_5s_poll_blocks_quit_and_clears_on_cancel_quit() {
     let _ = connect_simulated_bean(&mut runtime, "ble-failed-survive", NOW);
     let _ = runtime.drain_outbound_ble_frames();
 
-    runtime.device.session.transfer.phase = koe_engine::session::TransferPhaseTag::Failed;
-    runtime.device.session.transfer.file_id = 9901;
-    runtime.device.session.transfer.error_code = 1;
+    runtime.device.test_session_mut().transfer.phase = koe_engine::session::TransferPhaseTag::Failed;
+    runtime.device.test_session_mut().transfer.file_id = 9901;
+    runtime.device.test_session_mut().transfer.error_code = 1;
 
     runtime.poll_timers(5_500, NOW + 6);
     assert_eq!(
-        runtime.device.session.transfer.phase,
+        runtime.device.test_session().transfer.phase,
         koe_engine::session::TransferPhaseTag::Failed,
         "Failed phase must survive 5-second poll timer"
     );
@@ -728,7 +728,7 @@ fn failed_phase_survives_5s_poll_blocks_quit_and_clears_on_cancel_quit() {
     let empty_cat = build_rx_frame(0x1B, 0x0E, &[0, 0]);
     runtime.ingest_ble_chunk(&empty_cat, NOW + 6);
     assert_eq!(
-        runtime.device.session.transfer.phase,
+        runtime.device.test_session().transfer.phase,
         koe_engine::session::TransferPhaseTag::Failed,
         "Failed phase must survive catalog completion in finalize_staged_catalog"
     );
@@ -740,7 +740,7 @@ fn failed_phase_survives_5s_poll_blocks_quit_and_clears_on_cancel_quit() {
 
     let _ = runtime.dispatch_json(&json!({"type": "cancel_quit"}).to_string(), NOW + 8);
     assert_eq!(
-        runtime.device.session.transfer.phase,
+        runtime.device.test_session().transfer.phase,
         koe_engine::session::TransferPhaseTag::Idle,
         "CancelQuit must clear Failed phase to Idle"
     );
@@ -1015,9 +1015,9 @@ fn device_refresh_during_catalog_loading_emits_no_empty_ble_frames() {
     let _ = connect_simulated_bean(&mut runtime, "ble-refresh-loading", NOW);
     let _ = runtime.drain_outbound_ble_frames();
 
-    let first_tx = runtime.device.session.request_full_catalog();
+    let first_tx = runtime.device.test_session_mut().request_full_catalog();
     assert!(!first_tx.is_empty());
-    assert!(runtime.device.session.is_catalog_loading());
+    assert!(runtime.device.test_session().is_catalog_loading());
 
     let _ = runtime.dispatch_json(&json!({"type": "device_refresh"}).to_string(), NOW + 1);
     let frames = runtime.drain_outbound_ble_frames();
@@ -1266,8 +1266,8 @@ fn manage_record_if_idle_prevents_duplication_and_supports_set_project_and_devic
     cat_bytes.extend_from_slice(&1_000u32.to_le_bytes());
     runtime.ingest_ble_chunk(&build_rx_frame(0x1B, 0x0E, &cat_bytes), NOW + 8);
     let _ = runtime.drain_outbound_ble_frames();
-    runtime.device.session.transfer.phase = koe_engine::session::TransferPhaseTag::Failed;
-    runtime.device.session.transfer.file_id = 8801;
+    runtime.device.test_session_mut().transfer.phase = koe_engine::session::TransferPhaseTag::Failed;
+    runtime.device.test_session_mut().transfer.file_id = 8801;
 
     let dl_all = call_ok(
         &mut runtime,

@@ -105,7 +105,7 @@ fn local_only_blocks_automatic_file_upload() {
 fn local_only_blocks_live_audio_and_keeps_capture() {
     let (_dir, mut runtime, listener) = setup();
     policy(&mut runtime, "local_only");
-    runtime.device.captures.extend([
+    runtime.device.test_captures_mut().extend([
         CaptureEvent::Started { file_id: 90 },
         CaptureEvent::Audio {
             file_id: 90,
@@ -297,7 +297,7 @@ fn start_waiting_audio(
     );
     dispatch(runtime, json!({"type":"configure_speech","engine":"cloud"}));
     if live {
-        runtime.device.captures.extend([
+        runtime.device.test_captures_mut().extend([
             CaptureEvent::Started { file_id: 999 },
             CaptureEvent::Audio {
                 file_id: 999,
@@ -360,7 +360,7 @@ fn cloud_allowed_positive_control_sends_real_pcm() {
         let _id = start_waiting_audio(&mut runtime, &dir.0, live, &endpoint);
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         if live {
-            runtime.device.captures.push_back(CaptureEvent::Finished {
+            runtime.device.test_captures_mut().push_back(CaptureEvent::Finished {
                 file_id: 999,
                 saved: false,
             });

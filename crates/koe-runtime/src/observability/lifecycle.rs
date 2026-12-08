@@ -27,31 +27,28 @@ impl KoeRuntime {
         }
         self.quit = QuitState::Draining;
         self.cancel_app_update_check();
-        self.dji_case.cancel_queued_imports();
+        self.device.cancel_queued_dji_imports();
         let _ = self.stop_microphone(false);
-        let session = &self.device.session;
-        if self.device.awaiting_stop
-            || session.device_recording_active
-            || session.pending_realtime_subscribe
-            || (session.active_is_realtime && !session.transfer.quiet_draining)
-        {
-            self.device.stop_recording();
-        }
+        let _ = self.device.apply_ble_command(
+            crate::device::BleCommand::StopRecording {
+                only_if_active: true,
+            },
+            &self.env,
+        );
     }
 
     pub(crate) fn lifecycle_state(&self) -> LifecycleState {
-        let session = &self.device.session;
+        let dev = self.device.view();
         let owned_work = self.active_capture.microphone().is_some()
-            || self.is_device_busy()
-            || session.status().has_pending_transfer_or_subscribe
-            || !self.device.finalized.is_empty()
-            || !self.device.captures.is_empty()
+            || dev.ble_busy
+            || dev.ble_has_pending_transfer_or_subscribe
+            || dev.ble_has_pending_captures_or_finalized
             || !self.captures.sessions.is_empty()
             || self.has_pending_bean_salvage()
-            || self.dji_case.importing()
+            || dev.dji_case_importing
             || !self.pending.is_empty()
             || !self.completed.is_empty()
-            || (self.is_quitting() && session.transfer.phase == TransferPhaseTag::Failed);
+            || (self.is_quitting() && dev.ble_transfer_phase == TransferPhaseTag::Failed);
         let queued_work = !self.is_quitting()
             && ((!self.auto_summarize.is_empty() && self.text_provider_configured())
                 || (!self.auto_transcribe.is_empty()
@@ -71,11 +68,11 @@ impl KoeRuntime {
             Some(error.clone())
         } else if let Some(error) = &self.drain_error {
             Some(error.clone())
-        } else if session.is_offline_pull_suspended() {
+        } else if dev.ble_offline_pull_suspended {
             Some("录音取回已暂停，请重新连接录音豆，或取消退出继续处理。".into())
-        } else if session.transfer.phase == TransferPhaseTag::Failed {
+        } else if dev.ble_transfer_phase == TransferPhaseTag::Failed {
             Some("录音取回失败，退出已暂停。请取消退出后重试取回。".into())
-        } else if self.device.awaiting_stop && !self.device.is_connected() {
+        } else if dev.ble_awaiting_stop && !dev.ble_connected {
             Some("正在等待录音豆确认停止，请恢复连接，或取消退出。".into())
         } else {
             None
@@ -103,7 +100,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn quit_blocker_codes(&self) -> Vec<&'static str> {
-        let session = &self.device.session;
+        let dev = self.device.view();
         let mut blockers = Vec::new();
         if self.store.requires_reopen() {
             blockers.push("store_requires_reopen");
@@ -118,23 +115,22 @@ impl KoeRuntime {
         if self.drain_error.is_some() {
             blockers.push("drain_error");
         }
-        if session.is_offline_pull_suspended() {
+        if dev.ble_offline_pull_suspended {
             blockers.push("offline_pull_suspended");
         }
-        if session.transfer.phase == TransferPhaseTag::Failed {
+        if dev.ble_transfer_phase == TransferPhaseTag::Failed {
             blockers.push("transfer_failed");
         }
-        if self.device.awaiting_stop && !self.device.is_connected() {
+        if dev.ble_awaiting_stop && !dev.ble_connected {
             blockers.push("awaiting_stop_disconnected");
         }
         if self.active_capture.microphone().is_some() {
             blockers.push("active_microphone");
         }
-        if self.is_device_busy() || session.status().has_pending_transfer_or_subscribe {
+        if dev.ble_busy || dev.ble_has_pending_transfer_or_subscribe {
             blockers.push("device_busy");
         }
-        if !self.device.finalized.is_empty()
-            || !self.device.captures.is_empty()
+        if dev.ble_has_pending_captures_or_finalized
             || !self.captures.sessions.is_empty()
             || self.has_pending_bean_salvage()
         {
@@ -146,7 +142,7 @@ impl KoeRuntime {
         if !self.completed.is_empty() {
             blockers.push("completed_queue_nonempty");
         }
-        if self.dji_case.importing() {
+        if dev.dji_case_importing {
             blockers.push("dji_import");
         }
         blockers

@@ -4,11 +4,17 @@ mod case_import;
 use self::case_import::{
     clean_verified_volume_files, recording_timestamp, ImportCache, ImportWorker, MountedCase,
 };
-use crate::{KoeRuntime, RecordQuery, SpeechEngine};
+use super::{transact_store, DeviceHub};
+use crate::{KoeRuntime, SpeechEngine};
 use koe_client_base::atomic_fs::{reject_symlink_path, write_atomic_private};
-use koe_client_services::recording_assets::{self, ImportedRecording};
+use koe_client_services::{
+    product_store::ProductStore,
+    recording_assets::{self, ImportedRecording},
+};
 use koe_engine::dji::{align, import};
-use koe_engine::product::{AllDaySegment, CaptureLaneRecord, CaptureSpan, RecordMode, RecordOrigin};
+use koe_engine::product::{
+    AllDaySegment, CaptureLaneRecord, CaptureSpan, ProductRecord, RecordMode, RecordOrigin,
+};
 use koe_engine::wav::{pcm16_wave_mono_window, pcm_wave_format_and_frames};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -84,7 +90,7 @@ struct VolumeSnapshot {
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct DjiCaseSnapshot {
+pub(super) struct DjiCaseSnapshot {
     auto_import_enabled: bool,
     auto_stereo_on_dual_tx: bool,
     tx_quick_note_sync_enabled: bool,
@@ -198,7 +204,7 @@ struct ActiveImport {
 }
 
 #[derive(Default)]
-enum AudioInventoryUpdate {
+pub(super) enum AudioInventoryUpdate {
     #[default]
     None,
     Refresh,
@@ -206,14 +212,16 @@ enum AudioInventoryUpdate {
 }
 
 #[derive(Default)]
-struct ImportPoll {
+pub(super) struct ImportPoll {
     changed: bool,
     error: Option<String>,
     notice: Option<String>,
     inventory: AudioInventoryUpdate,
+    auto_transcribe_ids: Vec<String>,
+    store_reopen_required: bool,
 }
 
-pub(crate) enum DjiCasePreference {
+pub(super) enum DjiCasePreference {
     AutoImport(bool),
     AutoStereoOnDualTx(bool),
     TxQuickNoteSync(bool),
@@ -228,7 +236,7 @@ pub(crate) enum DjiRecordingSource {
 }
 
 #[derive(Default)]
-pub(crate) struct DjiCase {
+pub(super) struct DjiCase {
     preferences: Preferences,
     volumes: BTreeMap<String, Volume>,
     volume_scan: Option<VolumeScan>,
@@ -252,7 +260,7 @@ fn volume_clean_confirm_token(volume: &Volume) -> Option<String> {
 }
 
 impl DjiCase {
-    pub(crate) fn open(root: &Path) -> Result<Self, String> {
+    pub(super) fn open(root: &Path) -> Result<Self, String> {
         let path = root.join("dji-preferences.json");
         reject_symlink_path(&path).map_err(|e| e.to_string())?;
         let preferences = match std::fs::read(&path) {
@@ -272,7 +280,7 @@ impl DjiCase {
         self.preferences = next;
         Ok(())
     }
-    pub(crate) fn snapshot(&self) -> DjiCaseSnapshot {
+    pub(super) fn snapshot(&self) -> DjiCaseSnapshot {
         DjiCaseSnapshot {
             auto_import_enabled: self.preferences.auto_import_enabled,
             auto_stereo_on_dual_tx: self.auto_stereo_on_dual_tx(),
@@ -385,15 +393,15 @@ impl DjiCase {
             .is_some_and(|volume| Arc::ptr_eq(&volume.descriptor, descriptor))
     }
 
-    pub(crate) fn importing(&self) -> bool {
+    pub(super) fn importing(&self) -> bool {
         self.active_import.is_some() || self.volumes.values().any(|volume| volume.queued.is_some())
     }
 
-    pub(crate) fn has_volumes(&self) -> bool {
+    pub(super) fn has_volumes(&self) -> bool {
         !self.volumes.is_empty()
     }
 
-    pub(crate) fn picker_summary(&self) -> (Option<String>, Option<String>) {
+    pub(super) fn picker_summary(&self) -> (Option<String>, Option<String>) {
         if self.volumes.is_empty() {
             return (None, None);
         }
@@ -437,12 +445,12 @@ impl DjiCase {
         (Some(format!("{names}  |  {detail}")), primary_import_id)
     }
 
-    pub(crate) fn defer_audio_cleanup(&mut self) -> bool {
+    fn defer_audio_cleanup(&mut self) -> bool {
         self.cleanup_deferred |= self.active_import.is_some();
         self.cleanup_deferred
     }
 
-    pub(crate) fn cancel_queued_imports(&mut self) {
+    fn cancel_queued_imports(&mut self) {
         for volume in self.volumes.values_mut() {
             volume.queued = None;
         }
@@ -505,7 +513,7 @@ impl DjiCase {
         }
     }
 
-    pub(crate) fn recording_source(&self, id: &str) -> Option<DjiRecordingSource> {
+    fn recording_source(&self, id: &str) -> Option<DjiRecordingSource> {
         if self.preferences.dji_live_records.contains(id) {
             Some(DjiRecordingSource::Desktop)
         } else if self.preferences.local_imports.contains(id) {
@@ -517,18 +525,18 @@ impl DjiCase {
         }
     }
 
-    pub(crate) fn remember_dji_live_record(&mut self, root: &Path, id: &str) -> Result<(), String> {
+    fn remember_dji_live_record(&mut self, root: &Path, id: &str) -> Result<(), String> {
         let mut next = self.preferences.clone();
         if next.dji_live_records.insert(id.to_owned()) {
             self.save_preferences(root, next)?;
         }
         Ok(())
     }
-    pub(crate) fn auto_stereo_on_dual_tx(&self) -> bool {
+    pub(super) fn auto_stereo_on_dual_tx(&self) -> bool {
         self.preferences.auto_stereo_on_dual_tx
     }
 
-    pub(crate) fn tx_quick_note_sync_enabled(&self) -> bool {
+    pub(super) fn tx_quick_note_sync_enabled(&self) -> bool {
         self.preferences.tx_quick_note_sync_enabled
     }
     fn primary_tx_slot(&self) -> u8 {
@@ -538,7 +546,7 @@ impl DjiCase {
             1
         }
     }
-    pub(crate) fn set_preference(
+    pub(super) fn set_preference(
         &mut self,
         root: &Path,
         preference: DjiCasePreference,
@@ -557,9 +565,9 @@ impl DjiCase {
         }
         self.save_preferences(root, next)
     }
-    pub(crate) fn transcription_tracks(
+    fn transcription_tracks(
         &self,
-        record: &koe_engine::product::ProductRecord,
+        record: &ProductRecord,
     ) -> Option<Vec<crate::TrackTranscriptionSpec>> {
         let primary_slot = self.primary_tx_slot();
         let tx_lanes: Vec<&CaptureLaneRecord> = record
@@ -697,7 +705,7 @@ impl DjiCase {
         }
         Ok(())
     }
-    pub(crate) fn remember(&mut self, root: &Path, id: &str) -> Result<(), String> {
+    pub(super) fn remember(&mut self, root: &Path, id: &str) -> Result<(), String> {
         self.remember_import_scope(root, id, false)
     }
 
@@ -754,14 +762,10 @@ impl DjiCase {
     fn poll(
         &mut self,
         root: &Path,
+        store: &mut ProductStore,
         offset: Option<i32>,
-        mut commit: impl FnMut(
-            &mut Self,
-            &ImportedRecording,
-            &Path,
-            u64,
-            &SpeechEngine,
-        ) -> Result<bool, String>,
+        active_mic_ids: &BTreeSet<String>,
+        cloud_asr_authorized: bool,
     ) -> ImportPoll {
         let mut update = ImportPoll::default();
         let Some(mut job) = self.active_import.take() else {
@@ -785,7 +789,18 @@ impl DjiCase {
                 Ok(Some((record, path))) if current && job.worker.source_is_current() => {
                     let created =
                         recording_timestamp(&path, job.offset).unwrap_or(record.created_at);
-                    match commit(self, &record, &path, created, &job.speech_engine) {
+                    match self.commit_dji_record(
+                        root,
+                        store,
+                        &record,
+                        &path,
+                        created,
+                        &job.speech_engine,
+                        offset,
+                        active_mic_ids,
+                        cloud_asr_authorized,
+                        &mut update,
+                    ) {
                         Ok(true) => job.counts.imported += 1,
                         Ok(false) => job.counts.skipped += 1,
                         Err(error) => {
@@ -852,85 +867,31 @@ impl DjiCase {
         update.changed = true;
         update
     }
-}
 
-impl KoeRuntime {
-    pub(crate) fn dji_volumes_changed(
-        &mut self,
-        volumes: Vec<DjiVolumeDescriptor>,
-        batch: Option<DjiVolumeBatch>,
-        now: u64,
-    ) -> Result<(), String> {
-        let auto = self.dji_case.receive_volumes(volumes, batch)?;
-        if !self.is_quitting() {
-            for id in auto {
-                self.queue_case_import(&id, now, true)?;
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn queue_case_import(
-        &mut self,
-        id: &str,
-        now: u64,
-        automatic: bool,
-    ) -> Result<(), String> {
-        if self.env.is_replay_mode() {
-            return Ok(());
-        }
-        let speech_engine = self
-            .store
-            .state()
-            .provider
-            .speech_engine
-            .clone();
-        self.dji_case
-            .queue_import(id, now, speech_engine, automatic)
-    }
-
-    pub(crate) fn poll_dji_import(&mut self) -> bool {
-        if !self.dji_case.importing() {
-            return false;
-        }
-        let mut case = std::mem::take(&mut self.dji_case);
-        let root = self.root.clone();
-        let update = case.poll(
-            &root,
-            self.env.tz_offset_secs(),
-            |case, record, path, created, engine| {
-                self.commit_dji_record(case, record, path, created, engine)
-            },
-        );
-        self.dji_case = case;
-        if let Some(error) = update.error {
-            self.set_error(error);
-        }
-        if let Some(notice) = update.notice {
-            self.notice = Some(notice);
-        }
-        match update.inventory {
-            AudioInventoryUpdate::Reconcile => self.reconcile_orphan_audio(),
-            AudioInventoryUpdate::Refresh => self.refresh_audio_storage_summary(),
-            AudioInventoryUpdate::None => {}
-        }
-        update.changed
-    }
+    #[allow(clippy::too_many_arguments)]
     fn commit_dji_record(
         &mut self,
-        case: &mut DjiCase,
+        root: &Path,
+        store: &mut ProductStore,
         record: &ImportedRecording,
         source_path: &Path,
         created: u64,
         engine: &SpeechEngine,
+        tz_offset: Option<i32>,
+        active_mic_ids: &BTreeSet<String>,
+        cloud_asr_authorized: bool,
+        update: &mut ImportPoll,
     ) -> Result<bool, String> {
+        use koe_client_services::product_store::RecordQuery;
+
         let id = &record.id;
         let tx_info = source_path
             .file_stem()
             .and_then(|s| s.to_str())
             .and_then(import::parse_dji_tx_info);
-        case.remember_case_file(&self.root, record, tx_info)?;
-        if self.store.record(id).is_some()
-            || self.store.query_records(RecordQuery::Live).into_iter().any(|existing| {
+        self.remember_case_file(root, record, tx_info)?;
+        if store.record(id).is_some()
+            || store.query_records(RecordQuery::Live).into_iter().any(|existing| {
                 existing.capture_lanes.iter().any(|l| l.references_dji_asset(id))
             })
         {
@@ -941,20 +902,23 @@ impl KoeRuntime {
         // Check if this charging-case WAV overlaps an existing completed live desktop recording
         // (e.g., started via TX physical button at desk while TX recorded onboard).
         // Never attach to an in-flight active capture whose final `save_microphone` will overwrite lanes.
-        let active_mic = self.active_capture.microphone();
-        let live_candidates: Vec<import::LiveRecordingWindow> = self
-            .store
+        let live_candidates: Vec<import::LiveRecordingWindow> = store
             .query_records(RecordQuery::Live)
             .into_iter()
             .filter(|existing| {
                 existing.origin == RecordOrigin::Microphone
-                    && !active_mic.is_some_and(|m| m.owns_id(&existing.aggregate.recording_id))
-                    && case.available_backup_lane(&existing.capture_lanes, slot).is_some()
+                    && !active_mic_ids.contains(&existing.aggregate.recording_id)
+                    && !existing.capture_lanes.iter().any(|lane| {
+                        lane.asset_id
+                            .as_ref()
+                            .is_some_and(|asset| active_mic_ids.contains(asset))
+                    })
+                    && self.available_backup_lane(&existing.capture_lanes, slot).is_some()
             })
             .map(|existing| {
                 import::LiveRecordingWindow::from_capture(
                     existing,
-                    case.preferences.dji_live_records.contains(&existing.aggregate.recording_id),
+                    self.preferences.dji_live_records.contains(&existing.aggregate.recording_id),
                 )
             })
             .collect();
@@ -963,14 +927,13 @@ impl KoeRuntime {
             import::match_overlapping_live_recording(created, record.duration_ms, &live_candidates)
         {
             let target_id = overlap.record_id;
-            let existing = self
-                .store
+            let existing = store
                 .record(&target_id)
                 .ok_or("目标录音不存在")?
                 .clone();
             let mut lanes = existing.capture_lanes.clone();
             if lanes.is_empty() {
-                if let Ok(primary_path) = recording_assets::audio_path(&self.root, &target_id) {
+                if let Ok(primary_path) = recording_assets::audio_path(root, &target_id) {
                     if primary_path.is_file() {
                         let primary_rate = read_wav_sample_rate(&primary_path).unwrap_or(16_000);
                         lanes.push(CaptureLaneRecord {
@@ -993,7 +956,10 @@ impl KoeRuntime {
                 )
             });
             lanes.push(CaptureLaneRecord {
-                lane: case.available_backup_lane(&existing.capture_lanes, slot).ok_or("备份音轨已占用")?.into(),
+                lane: self
+                    .available_backup_lane(&existing.capture_lanes, slot)
+                    .ok_or("备份音轨已占用")?
+                    .into(),
                 asset_id: Some(id.clone()),
                 sample_rate: Some(record.sample_rate.unwrap_or(48_000)),
                 duration_ms: record.duration_ms,
@@ -1002,16 +968,19 @@ impl KoeRuntime {
             });
             let backup_end_ms = created.saturating_mul(1_000).saturating_add(record.duration_ms);
             let live_start_ms = existing.aggregate.created_at_epoch_sec.saturating_mul(1_000);
-            let full_duration = existing.aggregate.duration_ms.max(record.duration_ms)
+            let full_duration = existing
+                .aggregate
+                .duration_ms
+                .max(record.duration_ms)
                 .max(backup_end_ms.saturating_sub(live_start_ms));
-            self.commit(|w| {
+            transact_store(store, &mut update.store_reopen_required, |w| {
                 if full_duration > existing.aggregate.duration_ms {
                     w.finish_capture(&target_id, full_duration, &[])?;
                 }
                 w.set_capture_lanes(&target_id, lanes)?;
                 Ok(())
             })?;
-            self.notice = Some(if tail_recovered {
+            update.notice = Some(if tail_recovered {
                 format!(
                     "已将重叠的 DJI 内录挂载为备份音轨，并补全 {} 秒离桌尾段",
                     overlap.tail_extension_ms.div_ceil(1_000)
@@ -1027,15 +996,12 @@ impl KoeRuntime {
             SpeechEngine::AppleSpeech | SpeechEngine::Downloaded(_)
         );
 
-        let authorized_cloud = *engine == SpeechEngine::Cloud
-            && self.ensure_meeting_audio_upload().is_ok()
-            && !self.active_asr_key().is_empty();
+        let authorized_cloud = *engine == SpeechEngine::Cloud && cloud_asr_authorized;
 
         // Wave 4: Cross-volume 2TX overlap merge (TX1 + TX2 simultaneous recordings -> ONE dual-track record).
         // Non-overlapping TX1/TX2 recordings fall through to stay independent solo-relay records.
         if let Some(incoming_info) = tx_info.filter(|info| (1..=2).contains(&info.slot)) {
-            let tx_candidates: Vec<import::TxRecordingWindow> = self
-                .store
+            let tx_candidates: Vec<import::TxRecordingWindow> = store
                 .query_records(RecordQuery::Live)
                 .into_iter()
                 .filter(|existing| {
@@ -1049,7 +1015,7 @@ impl KoeRuntime {
                             .any(|l| matches!(l.lane.as_str(), "dji_tx1" | "dji_tx2"))
                 })
                 .filter_map(|existing| {
-                    let (slot, variant) = case
+                    let (slot, variant) = self
                         .preferences
                         .imported_tx_meta
                         .get(&existing.aggregate.recording_id)
@@ -1076,13 +1042,12 @@ impl KoeRuntime {
                 &tx_candidates,
             ) {
                 let target_id = tx_overlap.record_id;
-                let existing = self
-                    .store
+                let existing = store
                     .record(&target_id)
                     .ok_or("目标录音不存在")?
                     .clone();
-                let existing_path = recording_assets::audio_path(&self.root, &target_id)?;
-                let incoming_path = recording_assets::audio_path(&self.root, id)?;
+                let existing_path = recording_assets::audio_path(root, &target_id)?;
+                let incoming_path = recording_assets::audio_path(root, id)?;
                 let alignment = align_dual_tx_wavs(
                     &existing_path,
                     existing.aggregate.created_at_epoch_sec.saturating_mul(1_000),
@@ -1145,7 +1110,7 @@ impl KoeRuntime {
                     })
                     .max()
                     .unwrap_or(existing.aggregate.duration_ms.max(record.duration_ms));
-                self.commit(|w| {
+                transact_store(store, &mut update.store_reopen_required, |w| {
                     if full_duration > existing.aggregate.duration_ms {
                         w.finish_capture(&target_id, full_duration, &[])?;
                     }
@@ -1153,12 +1118,12 @@ impl KoeRuntime {
                     Ok(())
                 })?;
                 if local {
-                    case.remember_local_import(&self.root, &target_id)?;
+                    self.remember_local_import(root, &target_id)?;
                 }
                 if local || authorized_cloud {
-                    self.auto_transcribe.insert(target_id);
+                    update.auto_transcribe_ids.push(target_id);
                 }
-                self.notice = Some(match alignment.method {
+                update.notice = Some(match alignment.method {
                     align::AlignmentMethod::AcousticNcc => format!(
                         "已将重叠的 TX1 / TX2 录音自动合并为双人分轨对话（声学对齐置信度 {:.0}%）",
                         alignment.confidence * 100.0
@@ -1172,17 +1137,16 @@ impl KoeRuntime {
         }
 
         if local {
-            case.remember_local_import(&self.root, id)?;
+            self.remember_local_import(root, id)?;
         }
         let target_mode = import::route_dji_import_mode(record.duration_ms);
         let all_day_run_id = (target_mode == RecordMode::AllDay).then(|| {
-            let date_tag = self
-                .local_date(created)
+            let date_tag = crate::observability::env::local_date_with_offset(created, tz_offset)
                 .map(|d| d.format("%Y%m%d").to_string())
                 .unwrap_or_else(|| "unknown".into());
             format!("dji-day-{date_tag}")
         });
-        self.commit(|w| {
+        transact_store(store, &mut update.store_reopen_required, |w| {
             w.insert_record(
                 id.clone(),
                 record.title.clone(),
@@ -1215,9 +1179,178 @@ impl KoeRuntime {
             Ok(())
         })?;
         if local || authorized_cloud {
-            self.auto_transcribe.insert(id.clone());
+            update.auto_transcribe_ids.push(id.clone());
         }
         Ok(true)
+    }
+}
+
+impl DeviceHub {
+    pub(crate) fn dji_recording_source(&self, id: &str) -> Option<DjiRecordingSource> {
+        self.dji_case.recording_source(id)
+    }
+
+    pub(crate) fn remember_dji_live_record(&mut self, root: &Path, id: &str) -> Result<(), String> {
+        self.dji_case.remember_dji_live_record(root, id)
+    }
+
+    pub(crate) fn dji_transcription_tracks(
+        &self,
+        record: &ProductRecord,
+    ) -> Option<Vec<crate::TrackTranscriptionSpec>> {
+        self.dji_case.transcription_tracks(record)
+    }
+
+    pub(crate) fn defer_dji_audio_cleanup(&mut self) -> bool {
+        self.dji_case.defer_audio_cleanup()
+    }
+
+    pub(crate) fn cancel_queued_dji_imports(&mut self) {
+        self.dji_case.cancel_queued_imports();
+    }
+
+    pub(crate) fn handle_dji_volumes(
+        &mut self,
+        volumes: Vec<DjiVolumeDescriptor>,
+        batch: Option<DjiVolumeBatch>,
+        now: u64,
+        auto_queue_engine: Option<SpeechEngine>,
+    ) -> Result<(), String> {
+        let auto = self.dji_case.receive_volumes(volumes, batch)?;
+        if let Some(engine) = auto_queue_engine {
+            for id in auto {
+                self.dji_case.queue_import(&id, now, engine.clone(), true)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queue_dji_case_import(
+        &mut self,
+        id: &str,
+        now: u64,
+        speech_engine: SpeechEngine,
+        replay_mode: bool,
+    ) -> Result<(), String> {
+        if replay_mode {
+            return Ok(());
+        }
+        self.dji_case.queue_import(id, now, speech_engine, false)
+    }
+
+    pub(super) fn poll_dji_case_import(
+        &mut self,
+        root: &Path,
+        store: &mut ProductStore,
+        tz_offset: Option<i32>,
+        active_mic_ids: &BTreeSet<String>,
+        cloud_asr_authorized: bool,
+    ) -> ImportPoll {
+        if !self.dji_case.importing() {
+            return ImportPoll::default();
+        }
+        self.dji_case
+            .poll(root, store, tz_offset, active_mic_ids, cloud_asr_authorized)
+    }
+
+    pub(crate) fn clean_verified_dji_volume(
+        &mut self,
+        root: &Path,
+        store: &ProductStore,
+        replay_mode: bool,
+        volume_id: &str,
+        expected_count: Option<usize>,
+        confirm_token: &str,
+    ) -> Result<Option<String>, String> {
+        use koe_client_services::product_store::RecordQuery;
+
+        if replay_mode {
+            return Ok(None);
+        }
+        let (deleted_count, preserved_count) = self.dji_case.clean_verified_volume(
+            root,
+            volume_id,
+            expected_count,
+            confirm_token,
+            |expected_id| {
+                store.record(expected_id).is_some_and(|r| r.is_live())
+                    || store.query_records(RecordQuery::Live).into_iter().any(|r| {
+                        r.capture_lanes
+                            .iter()
+                            .any(|l| l.references_dji_asset(expected_id))
+                    })
+            },
+        )?;
+        Ok(Some(if deleted_count > 0 && preserved_count == 0 {
+            format!("已安全清理 {deleted_count} 个已核验入库的 DJI 录音文件")
+        } else if deleted_count > 0 {
+            format!(
+                "已安全清理 {deleted_count} 个已入库文件，保留 {preserved_count} 个未导入或未通过核验的文件"
+            )
+        } else {
+            "没有符合三重核验条件的已入库文件，卡内原文件已全部保留".into()
+        }))
+    }
+}
+
+impl KoeRuntime {
+    pub(crate) fn dji_volumes_changed(
+        &mut self,
+        volumes: Vec<DjiVolumeDescriptor>,
+        batch: Option<DjiVolumeBatch>,
+        now: u64,
+    ) -> Result<(), String> {
+        let engine = (!self.is_quitting() && !self.env.is_replay_mode())
+            .then(|| self.store.state().provider.speech_engine.clone());
+        self.device.handle_dji_volumes(volumes, batch, now, engine)
+    }
+    pub(crate) fn queue_case_import(
+        &mut self,
+        id: &str,
+        now: u64,
+        automatic: bool,
+    ) -> Result<(), String> {
+        let _ = automatic;
+        let speech_engine = self.store.state().provider.speech_engine.clone();
+        self.device
+            .queue_dji_case_import(id, now, speech_engine, self.env.is_replay_mode())
+    }
+
+    pub(crate) fn poll_dji_import(&mut self) -> bool {
+        let mut active_mic_ids = BTreeSet::new();
+        if let Some(m) = self.active_capture.microphone() {
+            active_mic_ids.insert(m.current_record_id().to_owned());
+            for filename in m.audio_filenames() {
+                if let Some(stem) = filename.strip_suffix(".wav") {
+                    active_mic_ids.insert(stem.to_owned());
+                }
+            }
+        }
+        let cloud_asr_authorized =
+            self.ensure_meeting_audio_upload().is_ok() && !self.active_asr_key().is_empty();
+        let update = self.device.poll_dji_case_import(
+            &self.root,
+            &mut self.store,
+            self.env.tz_offset_secs(),
+            &active_mic_ids,
+            cloud_asr_authorized,
+        );
+        if update.store_reopen_required {
+            self.settings.mark_all_reopen_required();
+        }
+        if let Some(error) = update.error {
+            self.set_error(error);
+        }
+        if let Some(notice) = update.notice {
+            self.notice = Some(notice);
+        }
+        self.auto_transcribe.extend(update.auto_transcribe_ids);
+        match update.inventory {
+            AudioInventoryUpdate::Reconcile => self.reconcile_orphan_audio(),
+            AudioInventoryUpdate::Refresh => self.refresh_audio_storage_summary(),
+            AudioInventoryUpdate::None => {}
+        }
+        update.changed
     }
 
     /// Manually deletes ONLY verified-imported WAV files on a mounted DJI volume after
@@ -1233,31 +1366,16 @@ impl KoeRuntime {
         expected_count: Option<usize>,
         confirm_token: &str,
     ) -> Result<(), String> {
-        if self.env.is_replay_mode() {
-            return Ok(());
-        }
-        let store = &self.store;
-        let (deleted_count, preserved_count) = self.dji_case.clean_verified_volume(
+        if let Some(notice) = self.device.clean_verified_dji_volume(
             &self.root,
+            &self.store,
+            self.env.is_replay_mode(),
             volume_id,
             expected_count,
             confirm_token,
-            |expected_id| {
-                store.record(expected_id).is_some_and(|r| r.is_live())
-                    || store.query_records(RecordQuery::Live).into_iter().any(|r| {
-                        r.capture_lanes.iter().any(|l| l.references_dji_asset(expected_id))
-                    })
-            },
-        )?;
-        self.notice = Some(if deleted_count > 0 && preserved_count == 0 {
-            format!("已安全清理 {deleted_count} 个已核验入库的 DJI 录音文件")
-        } else if deleted_count > 0 {
-            format!(
-                "已安全清理 {deleted_count} 个已入库文件，保留 {preserved_count} 个未导入或未通过核验的文件"
-            )
-        } else {
-            "没有符合三重核验条件的已入库文件，卡内原文件已全部保留".into()
-        });
+        )? {
+            self.notice = Some(notice);
+        }
         Ok(())
     }
 }

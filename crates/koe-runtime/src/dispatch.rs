@@ -1,4 +1,5 @@
 use crate::command::{AdapterEvent, DispatchMessage, HostIntent, Location, Page};
+use crate::device::{BleCommand, DjiSettingInput, DjiUsbAdapterEvent};
 use crate::observability::lifecycle;
 use crate::projection::mode_workspaces;
 use crate::KoeRuntime;
@@ -27,10 +28,19 @@ impl KoeRuntime {
 
     fn dispatch_adapter_event(&mut self, event: AdapterEvent, now: u64) -> Result<(), String> {
         match event {
-            AdapterEvent::DjiUsbConnected { product_id } => self.dji.on_usb_connected(product_id),
-            AdapterEvent::DjiUsbDisconnected => self.dji.on_usb_disconnected(),
+            AdapterEvent::DjiUsbConnected { product_id } => {
+                self.device
+                    .handle_dji_usb_event(DjiUsbAdapterEvent::Connected { product_id });
+            }
+            AdapterEvent::DjiUsbDisconnected => {
+                self.device
+                    .handle_dji_usb_event(DjiUsbAdapterEvent::Disconnected);
+            }
             AdapterEvent::DjiUsbPacket { .. } => return Err("DJI 数据必须通过 JSON 边界".into()),
-            AdapterEvent::DjiOutboundAck { up_to_seq } => { self.dji.ack(up_to_seq); }
+            AdapterEvent::DjiOutboundAck { up_to_seq } => {
+                self.device
+                    .handle_dji_usb_event(DjiUsbAdapterEvent::OutboundAck { up_to_seq });
+            }
             AdapterEvent::DjiVolumesChanged { volumes, batch } => self.dji_volumes_changed(volumes, batch, now)?,
             AdapterEvent::SyncAudioInputs { inputs } => self.sync_audio_inputs(inputs)?,
             AdapterEvent::SyncAppMetadata {
@@ -108,8 +118,14 @@ impl KoeRuntime {
                 connection_id,
                 device_name,
             } => {
-                self.device
-                    .event(&event, &connection_id, device_name.as_deref(), &self.env)?;
+                self.device.apply_ble_command(
+                    BleCommand::AdapterEvent {
+                        event: &event,
+                        connection_id: &connection_id,
+                        device_name: device_name.as_deref(),
+                    },
+                    &self.env,
+                )?;
                 self.save_captures(now)?;
             }
             AdapterEvent::DeviceDisconnect => {
@@ -119,7 +135,8 @@ impl KoeRuntime {
             AdapterEvent::CancelQuit => {
                 self.quit = lifecycle::QuitState::Running;
                 let quitting = self.is_quitting();
-                self.device.reset_failed_transfer_if_idle(quitting);
+                self.device
+                    .apply_ble_command(BleCommand::ResetFailedIfIdle { quitting }, &self.env)?;
             }
         }
         Ok(())
@@ -130,43 +147,53 @@ impl KoeRuntime {
             HostIntent::ImportDjiVolume { volume_id } => self.queue_case_import(&volume_id, now, false)?,
             HostIntent::StartSystemAudioMeeting => self.start_system_audio_meeting(now)?,
             HostIntent::MarkActiveCapture => self.mark_active_capture()?,
-            HostIntent::SetDjiAutoStereoOnDualTx { enabled } => self.dji_case.set_preference(
-                &self.root,
-                crate::device::dji_case::DjiCasePreference::AutoStereoOnDualTx(enabled),
+            HostIntent::SetDjiAutoStereoOnDualTx { enabled } => self.apply_dji_setting_intent(
+                DjiSettingInput::AutoStereoOnDualTx(enabled),
+                now,
             )?,
-            HostIntent::SetDjiAutoImport { enabled } => self.dji_case.set_preference(
-                &self.root,
-                crate::device::dji_case::DjiCasePreference::AutoImport(enabled),
+            HostIntent::SetDjiAutoImport { enabled } => {
+                self.apply_dji_setting_intent(DjiSettingInput::AutoImport(enabled), now)?
+            }
+            HostIntent::SetDjiTxQuickNoteSync { enabled } => {
+                self.apply_dji_setting_intent(DjiSettingInput::TxQuickNoteSync(enabled), now)?
+            }
+            HostIntent::SetDjiPrimaryTxSlot { slot } => {
+                self.apply_dji_setting_intent(DjiSettingInput::PrimaryTxSlot(slot), now)?
+            }
+            HostIntent::SetDjiTxFloat32 { slot, enabled } => self
+                .apply_dji_setting_intent(DjiSettingInput::TxFloat32 { slot, enabled }, now)?,
+            HostIntent::SetDjiMicLedOff { enabled } => {
+                self.apply_dji_setting_intent(DjiSettingInput::MicLedOff { enabled }, now)?
+            }
+            HostIntent::SetDjiNoiseCancellation { level } => self.apply_dji_setting_intent(
+                DjiSettingInput::NoiseCancellation { level: &level },
+                now,
             )?,
-            HostIntent::SetDjiTxQuickNoteSync { enabled } => self.dji_case.set_preference(
-                &self.root,
-                crate::device::dji_case::DjiCasePreference::TxQuickNoteSync(enabled),
+            HostIntent::SetDjiTxAutoRecordMode { slot, mode } => self.apply_dji_setting_intent(
+                DjiSettingInput::TxAutoRecordMode { slot, mode: &mode },
+                now,
             )?,
-            HostIntent::SetDjiPrimaryTxSlot { slot } => self.dji_case.set_preference(
-                &self.root,
-                crate::device::dji_case::DjiCasePreference::PrimaryTxSlot(slot),
-            )?,
-            HostIntent::SetDjiTxFloat32 { slot, enabled } => {
-                self.dji.set_tx_float32(slot, enabled)?
-            }
-            HostIntent::SetDjiMicLedOff { enabled } => self.dji.set_mic_led_off(enabled)?,
-            HostIntent::SetDjiNoiseCancellation { level } => {
-                self.dji.set_noise_cancellation(&level)?
-            }
-            HostIntent::SetDjiTxAutoRecordMode { slot, mode } => {
-                self.dji.set_tx_auto_record_mode(slot, &mode)?
-            }
-            HostIntent::SetDjiTxLowBatteryAutoRecord { slot, enabled } => {
-                self.dji.set_tx_low_battery_auto_record(slot, enabled)?
-            }
-            HostIntent::SetDjiRxChannelMode { mode } => self.set_dji_rx_channel_mode(&mode)?,
+            HostIntent::SetDjiTxLowBatteryAutoRecord { slot, enabled } => self
+                .apply_dji_setting_intent(
+                    DjiSettingInput::TxLowBatteryAutoRecord { slot, enabled },
+                    now,
+                )?,
+            HostIntent::SetDjiRxChannelMode { mode } => self
+                .apply_dji_setting_intent(DjiSettingInput::RxChannelMode { mode: &mode }, now)?,
             HostIntent::SetDjiRxSafetyTrack { enabled } => {
-                self.set_dji_rx_safety_track(enabled)?
+                self.apply_dji_setting_intent(DjiSettingInput::RxSafetyTrack { enabled }, now)?
             }
-            HostIntent::SetDjiTxInternalRecording { slot, active } => {
-                self.dji.set_tx_internal_recording(slot, active, now)?
-            }
-            HostIntent::RememberDjiVolume { volume_id } => self.dji_case.remember(&self.root, &volume_id)?,
+            HostIntent::SetDjiTxInternalRecording { slot, active } => self
+                .apply_dji_setting_intent(
+                    DjiSettingInput::TxInternalRecording { slot, active },
+                    now,
+                )?,
+            HostIntent::RememberDjiVolume { volume_id } => self.apply_dji_setting_intent(
+                DjiSettingInput::RememberVolume {
+                    volume_id: &volume_id,
+                },
+                now,
+            )?,
             HostIntent::CleanVerifiedDjiVolume {
                 volume_id,
                 expected_count,
@@ -447,14 +474,21 @@ impl KoeRuntime {
                         Ok(())
                     })?;
                 }
-                self.device.open_guide();
+                self.device
+                    .apply_ble_command(BleCommand::OpenGuide, &self.env)?;
             }
-            HostIntent::DeviceOnboardingNext => self.device.onboarding_next(),
-            HostIntent::DeviceCloseGuide => self.device.close_guide(),
+            HostIntent::DeviceOnboardingNext => self
+                .device
+                .apply_ble_command(BleCommand::OnboardingNext, &self.env)?,
+            HostIntent::DeviceCloseGuide => self
+                .device
+                .apply_ble_command(BleCommand::CloseGuide, &self.env)?,
             HostIntent::DeviceRefresh => {
                 let quitting = self.is_quitting();
-                self.device.reset_failed_transfer_if_idle(quitting);
-                self.device.refresh();
+                self.device
+                    .apply_ble_command(BleCommand::ResetFailedIfIdle { quitting }, &self.env)?;
+                self.device
+                    .apply_ble_command(BleCommand::Refresh, &self.env)?;
             }
             HostIntent::DeviceRelease => {
                 if let Some(reason) = self.release_to_phone_block_reason() {
@@ -485,39 +519,40 @@ impl KoeRuntime {
                 }
             }
             HostIntent::DeviceDownload { file_id } => {
-                if !self.device.is_connected() {
-                    return Err("请先连接录音豆".into());
-                }
                 let quitting = self.is_quitting();
-                self.device.reset_failed_transfer_if_idle(quitting);
-                self.ensure_device_idle()?;
-                let entry = self
-                    .device
-                    .session
-                    .iter_catalog()
-                    .find(|v| v.file_id == file_id)
-                    .cloned()
-                    .ok_or("设备上没有这条录音")?;
-                if self.store.state().is_bean_file_purged(file_id) {
-                    self.commit(|w| {
-                        w.clear_purged_bean_file_id(file_id);
-                        Ok(())
-                    })?;
-                }
-                let frame = self
-                    .device
-                    .session
-                    .begin_offline_pull(file_id, entry.duration_ms);
-                self.device.outbound.push(frame);
+                let store = &mut self.store;
+                let settings = &mut self.settings;
+                self.device.download_ble_file(file_id, quitting, |fid| {
+                    if store.state().is_bean_file_purged(fid) {
+                        store
+                            .transact(|w| {
+                                w.clear_purged_bean_file_id(fid);
+                                Ok(())
+                            })
+                            .map_err(|e| {
+                                if matches!(
+                                    e,
+                                    koe_client_services::product_store::StoreError::CommitUncertain(_)
+                                        | koe_client_services::product_store::StoreError::Unavailable
+                                ) {
+                                    settings.mark_all_reopen_required();
+                                }
+                                e.to_string()
+                            })?;
+                    }
+                    Ok(())
+                })?;
             }
             HostIntent::DeviceDownloadAll => {
-                if !self.device.is_connected() {
+                if !self.device.view().ble_connected {
                     return Err("请先连接录音豆".into());
                 }
                 let quitting = self.is_quitting();
-                self.device.reset_failed_transfer_if_idle(quitting);
+                self.device
+                    .apply_ble_command(BleCommand::ResetFailedIfIdle { quitting }, &self.env)?;
                 self.ensure_device_idle()?;
-                self.device.auto_pull_attempted.clear();
+                self.device
+                    .apply_ble_command(BleCommand::ClearAutoPullAttempts, &self.env)?;
                 if self.maybe_start_auto_offline_pull() {
                     self.notice = Some("已开始取回录音豆离线文件".into());
                 } else {
@@ -532,6 +567,16 @@ impl KoeRuntime {
             }
         }
         Ok(())
+    }
+
+    fn apply_dji_setting_intent(
+        &mut self,
+        setting: DjiSettingInput<'_>,
+        now: u64,
+    ) -> Result<(), String> {
+        let locked = !self.active_capture.is_idle() || self.is_bean_meeting_recording();
+        self.device
+            .apply_dji_setting(&self.root, setting, locked, now)
     }
 
 }

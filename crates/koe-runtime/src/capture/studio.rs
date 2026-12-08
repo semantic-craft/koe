@@ -132,12 +132,10 @@ pub(crate) struct CaptureSelection {
 
 impl KoeRuntime {
     pub(crate) fn is_bean_meeting_recording(&self) -> bool {
-        self.device.session.device_recording_active
-            || self.device.awaiting_stop
-            || matches!(
-                self.device.session.transfer.phase,
-                TransferPhaseTag::StreamingRealtime
-            )
+        let dev = self.device.view();
+        dev.ble_recording_active
+            || dev.ble_awaiting_stop
+            || matches!(dev.ble_transfer_phase, TransferPhaseTag::StreamingRealtime)
     }
 
     pub(crate) fn sync_audio_inputs(
@@ -201,7 +199,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn refresh_audio_storage_summary(&mut self) {
-        self.device.invalidate_audio_inventory_cache();
+        self.device.invalidate_audio_inventory();
         let audio_dir = self.root.join("audio");
         self.capture_studio.audio_storage = AudioStorageSummary::scan(&audio_dir);
     }
@@ -214,7 +212,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn dji_ready(&self) -> bool {
-        self.dji.is_audio_ready() && self.dji_audio_input().is_some()
+        self.device.view().dji_audio_ready && self.dji_audio_input().is_some()
     }
 
     pub(crate) fn select_capture_source(&mut self, source: &str) -> Result<(), String> {
@@ -259,11 +257,11 @@ impl KoeRuntime {
     }
 
     pub(crate) fn capture_selection_for(&self, preference: &CaptureSourcePreference) -> CaptureSelection {
-        let device_name = self
-            .device
-            .device_name
-            .clone()
-            .unwrap_or_else(|| "Soundcore Work".to_string());
+        let dev = self.device.view();
+        let device_name = dev
+            .ble_device_name
+            .unwrap_or("Soundcore Work")
+            .to_string();
         let inputs = &self.capture_studio.inputs;
         let bean_recording = self.is_bean_meeting_recording();
         let active_mic = self.active_capture.active_mic_source();
@@ -281,19 +279,19 @@ impl KoeRuntime {
             })
         };
 
-        let bean_ready = self.device.is_connected() && !self.is_device_busy();
+        let bean_ready = dev.ble_connected && !dev.ble_busy;
 
-        let avoid_dji = self.dji.is_connected() && !self.dji.is_audio_ready();
+        let avoid_dji = dev.dji_connected && !dev.dji_audio_ready;
         let available = || inputs.iter().filter(|i| !avoid_dji || !is_dji_mic_input(i));
         let resolve_auto = || -> (String, String, String, String) {
             if let Some(dji) = inputs
                 .iter()
-                .find(|i| self.dji.is_audio_ready() && is_dji_mic_input(i))
+                .find(|i| dev.dji_audio_ready && is_dji_mic_input(i))
             {
                 (
                     "dji".into(),
                     dji.id.clone(),
-                    self.dji.display_name(),
+                    dev.dji_display_name.clone(),
                     "DJI 专属".into(),
                 )
             } else if let Some(input) = available()
@@ -344,7 +342,7 @@ impl KoeRuntime {
                     (
                         "dji".into(),
                         active_input_id.to_string(),
-                        self.dji.display_name(),
+                        dev.dji_display_name.clone(),
                         "DJI 专属".into(),
                         "active",
                     )
@@ -397,7 +395,7 @@ impl KoeRuntime {
                         (
                             "dji".into(),
                             input_id,
-                            self.dji.display_name(),
+                            dev.dji_display_name.clone(),
                             "DJI 专属".into(),
                             "manual",
                         )
