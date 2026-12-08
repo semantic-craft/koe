@@ -290,7 +290,7 @@ fn ble_auto_connect_purged_tombstone_and_transcript_editing_preserve_invariants(
 
     let renamed = w.rename_speaker("a", "Speaker 1", "Alice").unwrap();
     assert_eq!(renamed.updated_segments, 2);
-    for seg in w.record("a").unwrap().aggregate.spine.segments() {
+    for seg in &w.record("a").unwrap().aggregate.spine {
         assert_eq!(seg.speaker.as_deref(), Some("Alice"));
     }
 

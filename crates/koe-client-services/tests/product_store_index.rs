@@ -228,7 +228,7 @@ fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
                         workspace.set_segment_speaker(&source(id), Some("SpeakerAlice"))?;
                     }
                     3 => {
-                        if record.aggregate.spine.segments()[0].speaker.as_deref()
+                        if record.aggregate.spine.first().unwrap().speaker.as_deref()
                             == Some("SpeakerAlice")
                         {
                             workspace.rename_speaker(id, "SpeakerAlice", "SpeakerBob")?;
@@ -779,14 +779,13 @@ fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
             _ => 3,
         };
         assert_eq!(id, SegmentId::new(count).unwrap());
-        let segments = store
+        let spine = &store
             .workspace()
             .record("a")
             .unwrap()
             .aggregate
-            .spine
-            .segments();
-        assert_eq!(segments.len(), count as usize);
+            .spine;
+        assert_eq!(spine.len(), count as usize);
         for query in [
             "alpha",
             "Alice",
@@ -820,7 +819,7 @@ fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
         let cache = fs::read(dir.0.join(CACHE)).unwrap();
         let digest: [u8; 32] = cache[12..44].try_into().unwrap();
         let mut rebuilt = koe_engine::context::WorkspaceSearchIndex::default();
-        rebuilt.upsert_transcript("a", title, segments);
+        rebuilt.upsert_spine("a", title, spine);
         assert_eq!(rebuilt.try_to_bytes(&digest).unwrap(), cache);
     }
     store

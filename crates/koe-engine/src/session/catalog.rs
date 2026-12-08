@@ -6,6 +6,11 @@ use crate::models::OfflineFileList;
 use crate::transport::{OpenedFileHead, TransportSliceProcessor, UNFINISHED_FILE_SIZE};
 
 impl TransportSession {
+    /// Iterates over valid non-zero-duration offline catalog entries.
+    pub fn iter_catalog(&self) -> impl Iterator<Item = &crate::models::OfflineFileEntry> {
+        self.catalog.iter()
+    }
+
     pub(super) fn finalize_staged_catalog(
         &mut self,
         now_epoch_sec: u64,
@@ -184,12 +189,9 @@ impl TransportSession {
                     self.catalog_page_elapsed_ms = 0;
                 }
                 CatalogLoadPhase::AwaitingFirstPage => {
-                    self.staged_catalog_entries.clear();
-                    self.staged_seen_wire_ids.clear();
+                    self.reset_staged_catalog();
                     self.staged_first_page_head = page.wire_ids.first().copied();
-                    self.staged_transport_timestamp = None;
                     self.staged_with_end_time = with_end_time;
-                    self.catalog_page_elapsed_ms = 0;
                 }
                 CatalogLoadPhase::Paginating { .. } => {
                     if !page.wire_ids.is_empty()

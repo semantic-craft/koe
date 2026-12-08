@@ -433,5 +433,81 @@ impl TransportSession {
             ) && self.transfer.file_id == file_id)
     }
 
+    pub(super) fn fail_active_transfer(&mut self, file_id: u32, error_code: u8, retry_count: u8) {
+        self.runtime_state = TransferRuntimeState::Failed {
+            file_id,
+            error_code,
+        };
+        self.active_file_id = None;
+        self.active_is_realtime = false;
+        self.active_file_key = None;
+        self.active_nonce = None;
+        self.clear_active_file_decryptor();
+        self.opus_buffer.clear();
+        self.marks_ms.clear();
+        self.stream_base_slices = 0;
+        self.transfer.phase = TransferPhaseTag::Failed;
+        self.transfer.error_code = error_code;
+        self.transfer.retry_count = retry_count;
+        self.transfer.quiet_draining = false;
+    }
 
+    /// Returns a composite status summary of connection, transfer, and decryption readiness.
+    #[must_use]
+    pub fn status(&self) -> SessionStatus {
+        let authenticated =
+            self.session_key.is_some() && self.connection_phase != ConnectionPhaseTag::Handshaking;
+        let decrypt_ready = self.active_file_key.is_some() && self.active_nonce.is_some();
+        SessionStatus {
+            authenticated,
+            handshake_complete: authenticated && self.telemetry.is_some(),
+            handshake_keypair_active: self.ecdh_private_key.is_some(),
+            can_poll_device_info: authenticated
+                && !self.pending_realtime_subscribe
+                && !self.is_catalog_loading()
+                && self.active_file_id.is_none()
+                && matches!(
+                    self.transfer.phase,
+                    TransferPhaseTag::Idle | TransferPhaseTag::Failed
+                ),
+            awaiting_realtime_start: self.pending_realtime_subscribe
+                && self.active_file_id.is_none(),
+            has_pending_transfer_or_subscribe: self.active_file_id.is_some()
+                || self.pending_realtime_subscribe,
+            has_active_file: self.active_file_id.is_some(),
+            realtime_file_id: self.active_file_id.filter(|_| self.active_is_realtime),
+            downloading_file_id: self
+                .active_file_id
+                .filter(|_| self.transfer.phase == TransferPhaseTag::PullingOffline),
+            decrypt_ready,
+            telemetry: self.telemetry_summary(),
+        }
+    }
+
+    /// Captures a comparable snapshot of transfer and connection state for BLE progress throttling.
+    #[must_use]
+    pub fn transfer_snapshot(&self) -> TransferSnapshot {
+        TransferSnapshot {
+            connection: self.connection_phase,
+            transfer: self.transfer,
+            active_file_id: self.active_file_id,
+            suspended: self.is_offline_pull_suspended(),
+            recording: self.device_recording_active,
+            paused: self.realtime_paused(),
+            pending_subscribe: self.pending_realtime_subscribe,
+            decrypt_ready: self.active_file_key.is_some() && self.active_nonce.is_some(),
+        }
+    }
+
+    /// Returns `true` when `before` and the current transfer state cross a BLE progress boundary.
+    #[must_use]
+    pub fn ble_progress_changed(
+        &self,
+        before: &TransferSnapshot,
+        changed: bool,
+        file_head_parsed: bool,
+    ) -> bool {
+        let after = self.transfer_snapshot();
+        before.progress_changed_to(&after, changed, file_head_parsed)
+    }
 }

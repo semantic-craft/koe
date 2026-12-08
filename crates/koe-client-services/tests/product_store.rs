@@ -535,7 +535,7 @@ fn edited_segments_stale_minutes_and_legacy_v1_records_round_trip_cleanly() {
     let reopened = ProductStore::open(&dir.0).unwrap();
     let rec = reopened.workspace().record("m1").unwrap();
     assert!(rec.is_minutes_stale());
-    let seg0 = &rec.aggregate.spine.segments()[0];
+    let seg0 = rec.aggregate.spine.first().unwrap();
     assert!(seg0.is_edited());
     assert_eq!(seg0.text, "Cicada 模块按85%灰度上线。");
     assert_eq!(seg0.asr_text(), "西卡达模块按80%灰度上线。");
@@ -601,23 +601,26 @@ fn edited_segments_stale_minutes_and_legacy_v1_records_round_trip_cleanly() {
     fs::write(&json_path, serde_json::to_string(&redundant_orig).unwrap()).unwrap();
 
     let mut healed_store = ProductStore::open(&dir.0).unwrap();
-    let healed_seg0 = &healed_store
+    let healed_seg0 = healed_store
         .workspace()
         .record("m1")
         .unwrap()
         .aggregate
         .spine
-        .segments()[0];
+        .first()
+        .unwrap();
     assert!(!healed_seg0.is_edited());
     assert_eq!(healed_seg0.original_text, None);
     assert_eq!(healed_seg0.speaker.as_deref(), Some("发言人 1"));
-    let healed_seg1 = &healed_store
+    let healed_seg1 = healed_store
         .workspace()
         .record("m1")
         .unwrap()
         .aggregate
         .spine
-        .segments()[1];
+        .iter()
+        .nth(1)
+        .unwrap();
     assert_eq!(
         healed_seg1.speaker.as_deref(),
         Some("长".repeat(MAX_SPEAKER_NAME_CHARS).as_str())
@@ -632,7 +635,8 @@ fn edited_segments_stale_minutes_and_legacy_v1_records_round_trip_cleanly() {
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .speaker
             .as_deref(),
         Some("张工")
@@ -706,7 +710,7 @@ fn rename_speaker_keeps_near_cap_minutes_immutable_without_corrupting_numbers_or
     let rec = reopened.workspace().record("m-cap").unwrap();
     assert!(rec.is_minutes_stale());
     assert_eq!(
-        rec.aggregate.spine.segments()[0].speaker.as_deref(),
+        rec.aggregate.spine.first().unwrap().speaker.as_deref(),
         Some("Alexandria_Product_Lead")
     );
     let mins = rec.aggregate.minutes.as_ref().unwrap();
@@ -841,7 +845,7 @@ fn reopen_heals_persisted_bookmark_exceeding_duration() {
         .expect("record must be preserved");
     assert_eq!(record.aggregate.duration_ms, 27_660);
     assert_eq!(record.aggregate.bookmarks, vec![12_000, 27_660]);
-    assert_eq!(record.aggregate.spine.segments().len(), 1);
+    assert_eq!(record.aggregate.spine.len(), 1);
 }
 
 #[test]
@@ -938,7 +942,7 @@ fn persisted_legacy_coarse_place_and_selected_format_load_cleanly_and_omit_on_sa
         assert_eq!(record.aggregate.bookmarks, vec![0, 4_000]);
         assert_eq!(record.aggregate.spine.len(), 1);
         assert_eq!(
-            record.aggregate.spine.segments()[0].text,
+            record.aggregate.spine.first().unwrap().text,
             "legacy utterance"
         );
         assert_eq!(record.highlighted_segments.len(), 1);
@@ -962,7 +966,7 @@ fn persisted_legacy_coarse_place_and_selected_format_load_cleanly_and_omit_on_sa
     assert_eq!(record.aggregate.duration_ms, 15_000);
     assert_eq!(record.aggregate.bookmarks, vec![0, 4_000]);
     assert_eq!(
-        record.aggregate.spine.segments()[0].text,
+        record.aggregate.spine.first().unwrap().text,
         "legacy utterance"
     );
     assert_eq!(record.highlighted_segments.len(), 1);
@@ -1397,12 +1401,12 @@ fn historical_schema_corpus_round_trip_is_idempotent() {
         assert_eq!(rec.capture_lanes[1].lane, "system");
         assert_eq!(rec.capture_lanes[1].sample_rate, Some(48_000));
         assert_eq!(
-            rec.aggregate.spine.segments()[0].speaker.as_deref(),
+            rec.aggregate.spine.first().unwrap().speaker.as_deref(),
             Some("发言人 1")
         );
-        assert!(rec.aggregate.spine.segments()[0].is_edited());
+        assert!(rec.aggregate.spine.first().unwrap().is_edited());
         assert_eq!(
-            rec.aggregate.spine.segments()[1].translation.as_deref(),
+            rec.aggregate.spine.iter().nth(1).unwrap().translation.as_deref(),
             Some("Finish dual-lane playback verification by Friday.")
         );
     }

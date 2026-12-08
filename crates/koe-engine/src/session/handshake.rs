@@ -6,6 +6,103 @@ use crate::models::DeviceInfoModel;
 use crate::transport::SLICE_RECORD_BYTES;
 
 impl TransportSession {
+    /// Inspects a `2E/01` handshake reply or sealed `1A/07` file head for flight-recorder scrubbing
+    /// without exposing raw private or session keys.
+    #[must_use]
+    pub fn inspect_ble_crypto_frame(
+        &self,
+        cmd_type: u8,
+        cmd_id: u8,
+        payload: &[u8],
+        override_session_key: Option<&[u8; 32]>,
+    ) -> Option<BleCryptoInspection> {
+        match (cmd_type, cmd_id) {
+            (0x2E, 0x01) => {
+                let derived = self.ecdh_private_key.as_ref().and_then(|private_key| {
+                    let public_key = payload.get(..65)?;
+                    let expected = payload.get(65..97)?;
+                    let shared = DeviceCrypto::p256_ecdh_shared_secret(private_key, public_key)
+                        .filter(|shared| shared.as_slice() == expected)?;
+                    DeviceCrypto::hkdf_sha256(&shared, &[1, 2, 3], &[1, 2, 3], 32)
+                        .try_into()
+                        .ok()
+                });
+                Some(BleCryptoInspection::Handshake {
+                    derived_session_key: derived,
+                })
+            }
+            (0x1A | 0x1B, 0x07) if payload.len() >= 87 => {
+                let key = override_session_key.or(self.session_key.as_ref());
+                let available = key.is_some_and(|session_key| {
+                    DeviceCrypto::unwrap_file_key(session_key, &payload[24..70], &payload[70..86])
+                        .is_some()
+                });
+                Some(BleCryptoInspection::FileHeadKey { available })
+            }
+            _ => None,
+        }
+    }
+
+    /// Builds handshake retry frames for any missing `2E/01` or `01/01` response while handshaking.
+    #[must_use]
+    pub fn handshake_retry_frames(&self) -> Vec<Vec<u8>> {
+        if self.connection_phase != ConnectionPhaseTag::Handshaking {
+            return Vec::new();
+        }
+        let mut frames = Vec::new();
+        if self.session_key.is_none() {
+            if let Some(priv_key) = self.ecdh_private_key {
+                if let Some(pub_key) = DeviceCrypto::p256_public_key(&priv_key) {
+                    frames.push(DeviceCommands::notify_encrypt_public_key(&pub_key));
+                }
+            }
+        }
+        if self.telemetry.is_none() {
+            frames.push(DeviceCommands::get_device_info());
+        }
+        frames
+    }
+
+    /// Builds `01/01` telemetry and `1B/0E` catalog refresh frames when a session key is active.
+    pub fn refresh_frames(&mut self) -> Vec<Vec<u8>> {
+        if self.session_key.is_none() {
+            return Vec::new();
+        }
+        let mut frames = vec![DeviceCommands::get_device_info()];
+        let catalog_frame = self.request_full_catalog();
+        if !catalog_frame.is_empty() {
+            frames.push(catalog_frame);
+        }
+        frames
+    }
+
+    /// Wraps synthetic replay file-key material under the active session key, if established.
+    #[must_use]
+    pub fn wrap_replay_file_key(&self, material: &[u8], session_nonce: &[u8]) -> Option<Vec<u8>> {
+        self.session_key
+            .as_ref()
+            .and_then(|key| DeviceCrypto::aes_ctr_decrypt(material, key, session_nonce))
+    }
+
+    fn reset_connection_state(&mut self) {
+        self.reassembler.reset();
+        self.ecdh_private_key = None;
+        self.session_key = None;
+        self.clear_file_decryption();
+        self.realtime_pause = RealtimePause::Running;
+        self.device_recording_active = false;
+        self.pending_realtime_subscribe = false;
+        self.pre_start_entries.clear();
+        self.catalog_load_phase = CatalogLoadPhase::Idle;
+        self.reset_staged_catalog();
+        self.staged_with_end_time = false;
+        self.has_complete_catalog = false;
+        self.catalog_timed_out = false;
+        self.catalog_timeout_retries = 0;
+        self.catalog_refresh_queued = false;
+        self.catalog_started_for_subscribe = false;
+    }
+
     /// Transitions the transport session into `Scanning` for D3200 BLE advertisements.
     pub fn on_scanning(&mut self) {
         self.connection_phase = ConnectionPhaseTag::Scanning;
@@ -34,26 +131,7 @@ impl TransportSession {
 
     /// Handles explicit GATT disconnection by resetting transfer state and entering `Disconnected`.
     pub fn on_disconnected(&mut self) {
-        self.reassembler.reset();
-        self.ecdh_private_key = None;
-        self.session_key = None;
-        self.clear_file_decryption();
-        self.realtime_pause = RealtimePause::Running;
-        self.device_recording_active = false;
-        self.pending_realtime_subscribe = false;
-        self.pre_start_entries.clear();
-        self.catalog_load_phase = CatalogLoadPhase::Idle;
-        self.catalog_page_elapsed_ms = 0;
-        self.staged_catalog_entries.clear();
-        self.staged_seen_wire_ids.clear();
-        self.staged_first_page_head = None;
-        self.staged_transport_timestamp = None;
-        self.staged_with_end_time = false;
-        self.has_complete_catalog = false;
-        self.catalog_timed_out = false;
-        self.catalog_timeout_retries = 0;
-        self.catalog_refresh_queued = false;
-        self.catalog_started_for_subscribe = false;
+        self.reset_connection_state();
         if self.active_is_realtime {
             let _ = self.finalize_transfer(0, false);
         } else {
@@ -66,27 +144,8 @@ impl TransportSession {
     /// resume from `received_slice_count() * 166` upon reconnect, or salvages buffered realtime
     /// Opus slices into `finalized_queue`.
     pub fn on_transport_interrupted(&mut self) {
-        self.reassembler.reset();
-        self.ecdh_private_key = None;
-        self.session_key = None;
-        self.clear_file_decryption();
-        self.realtime_pause = RealtimePause::Running;
-        self.device_recording_active = false;
-        self.pending_realtime_subscribe = false;
+        self.reset_connection_state();
         self.connection_phase = ConnectionPhaseTag::Disconnected;
-        self.catalog_load_phase = CatalogLoadPhase::Idle;
-        self.catalog_page_elapsed_ms = 0;
-        self.staged_catalog_entries.clear();
-        self.staged_seen_wire_ids.clear();
-        self.staged_first_page_head = None;
-        self.staged_transport_timestamp = None;
-        self.staged_with_end_time = false;
-        self.has_complete_catalog = false;
-        self.catalog_timed_out = false;
-        self.catalog_timeout_retries = 0;
-        self.catalog_refresh_queued = false;
-        self.catalog_started_for_subscribe = false;
-        self.pre_start_entries.clear();
         match self.runtime_state {
             TransferRuntimeState::PullingOffline {
                 file_id,
@@ -184,21 +243,7 @@ impl TransportSession {
                         outcome.transfer_updated = true;
                     } else {
                         let retries = *retries_used;
-                        self.runtime_state = TransferRuntimeState::Failed {
-                            file_id: fid,
-                            error_code: TRANSFER_ERR_WATCHDOG_TIMEOUT,
-                        };
-                        self.active_file_id = None;
-                        self.active_is_realtime = false;
-                        self.active_file_key = None;
-                        self.active_nonce = None;
-                        self.clear_active_file_decryptor();
-                        self.opus_buffer.clear();
-                        self.marks_ms.clear();
-                        self.stream_base_slices = 0;
-                        self.transfer.phase = TransferPhaseTag::Failed;
-                        self.transfer.error_code = TRANSFER_ERR_WATCHDOG_TIMEOUT;
-                        self.transfer.retry_count = retries;
+                        self.fail_active_transfer(fid, TRANSFER_ERR_WATCHDOG_TIMEOUT, retries);
                         outcome.transfer_updated = true;
                     }
                 }
@@ -226,7 +271,7 @@ impl TransportSession {
 
     /// Verifies the device's `2E/01` ECDH reply (`payload[65..97] == computed_shared_secret`)
     /// and derives the 32-byte session key via `DeviceCrypto::hkdf_sha256`.
-    pub fn accept_ecdh_reply(
+    fn accept_ecdh_reply(
         &mut self,
         ecdh_reply_payload: &[u8],
         computed_shared_secret: &[u8],

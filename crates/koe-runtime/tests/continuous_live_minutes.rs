@@ -458,6 +458,6 @@ fn quick_note_keeps_transcript_without_continuous_minutes_and_summarizes_after_s
     drop(runtime);
     let runtime = KoeRuntime::open(&sandbox.0).unwrap();
     let record = runtime.workspace().record(mic["recordId"].as_str().unwrap()).unwrap();
-    assert_eq!(record.aggregate.spine.segments()[0].text, "随手记下一件事");
+    assert_eq!(record.aggregate.spine.first().unwrap().text, "随手记下一件事");
     assert_eq!(record.aggregate.minutes.as_ref().unwrap().overview, "随手记下一件事");
 }

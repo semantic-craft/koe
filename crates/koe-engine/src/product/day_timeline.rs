@@ -214,7 +214,7 @@ fn flush_accumulator(mut acc: EventAccumulator<'_>, timeline: &mut DayTimeline) 
         let slice_refs: Vec<&ProductRecord> = acc.slices.iter().map(|s| s.record).collect();
         let all_segs: Vec<(&ProductRecord, &UtteranceSegment)> = slice_refs
             .iter()
-            .flat_map(|r| r.aggregate.spine.segments().iter().map(move |seg| (*r, seg)))
+            .flat_map(|r| r.aggregate.spine.iter().map(move |seg| (*r, seg)))
             .collect();
         timeline.event_count += 1;
         timeline.spans.push(DayTimelineSpan::Event(build_event_block(
@@ -286,7 +286,7 @@ fn flush_accumulator(mut acc: EventAccumulator<'_>, timeline: &mut DayTimeline) 
     let mut assigned = vec![Vec::new(); sub_intervals.len()];
     for slice in &acc.slices {
         let rec = slice.record;
-        for seg in rec.aggregate.spine.segments() {
+        for seg in &rec.aggregate.spine {
             let wall_sec = segment_wall_epoch_sec(rec, seg);
             let bucket = sub_intervals
                 .partition_point(|&(_, end)| end <= wall_sec)
@@ -478,14 +478,7 @@ fn effective_duration_ms(record: &ProductRecord) -> u64 {
     if record.aggregate.duration_ms > 0 {
         return record.aggregate.duration_ms;
     }
-    record
-        .aggregate
-        .spine
-        .segments()
-        .iter()
-        .map(|s| s.end_ms)
-        .max()
-        .unwrap_or(0)
+    record.aggregate.spine.max_end_ms()
 }
 
 fn wall_clock_duration_ms(record: &ProductRecord, active_duration_ms: u64) -> u64 {
@@ -721,7 +714,7 @@ mod tests {
             let end = start + 1;
             let mut segments = Vec::new();
             for &record in records {
-                for seg in record.aggregate.spine.segments() {
+                for seg in &record.aggregate.spine {
                     let key = (record.aggregate.recording_id.as_str(), seg.id);
                     if !consumed_segs.contains(&key)
                         && (i == pauses || segment_wall_epoch_sec(record, seg) < end)
@@ -777,12 +770,17 @@ mod tests {
                 }
                 let records = [&a, &b];
                 assert_eq!(
-                    segment_wall_epoch_sec(&b, &b.aggregate.spine.segments()[0]),
+                    segment_wall_epoch_sec(&b, b.aggregate.spine.first().unwrap()),
                     BASE + 1
                 );
                 assert!(
-                    segment_wall_epoch_sec(&b, &b.aggregate.spine.segments()[2])
-                        > BASE + pauses * 3 + 1
+                    segment_wall_epoch_sec(
+                        &b,
+                        b.aggregate
+                            .spine
+                            .get(crate::domain::SegmentId::new(3).unwrap())
+                            .unwrap()
+                    ) > BASE + pauses * 3 + 1
                 );
                 assert_eq!(
                     build_day_timeline(&[&b, &a]),

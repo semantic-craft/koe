@@ -2,13 +2,11 @@ pub(crate) mod custody;
 pub(crate) mod dji;
 pub(crate) mod dji_case;
 
-use koe_engine::transport::SLICE_RECORD_BYTES;
 use koe_engine::{
     commands::DeviceCommands,
-    crypto::DeviceCrypto,
     session::{
         CaptureEvent, ConnectionPhaseTag, FinalizedRecording, SessionIngestOutcome,
-        TransferPhaseTag, TransferProgress, TransportSession,
+        TransferPhaseTag, TransferSnapshot, TransportSession,
     },
 };
 use serde::Serialize;
@@ -39,47 +37,6 @@ pub(crate) const ONBOARDING_STEPS: [OnboardingStepSpec; 5] = [
     OnboardingStepSpec { title: "佩戴麦克风", subtitle: "支持衣领夹持或磁吸佩戴，保持麦克风朝向说话人", image_name: "guide_wear", highlight_target: "none", primary_label: "下一步" },
     OnboardingStepSpec { title: "下载录音", subtitle: "连接 Koe 后自动同步录音目录并取回音频生成纪要", image_name: "guide_sync", highlight_target: "none", primary_label: "我知道了" },
 ];
-
-#[derive(PartialEq, Eq)]
-pub(crate) struct DeviceTransferState {
-    connection: ConnectionPhaseTag,
-    transfer: TransferProgress,
-    active_file_id: Option<u32>,
-    suspended: bool,
-    recording: bool,
-    paused: bool,
-    pending_subscribe: bool,
-    decrypt_ready: bool,
-}
-
-impl DeviceTransferState {
-    fn same_phase(&self, other: &Self) -> bool {
-        // The engine extends an underreported file size to the received byte count.
-        // An actual file head is handled separately at the notification boundary.
-        let offline_size_grew = self.transfer.phase == TransferPhaseTag::PullingOffline
-            && other.transfer.phase == TransferPhaseTag::PullingOffline
-            && self.transfer.expected_wire_bytes > 0
-            && other.transfer.expected_wire_bytes > self.transfer.expected_wire_bytes
-            && other.transfer.expected_wire_bytes == other.transfer.received_wire_bytes;
-        self.connection == other.connection
-            && self.active_file_id == other.active_file_id
-            && self.suspended == other.suspended
-            && self.recording == other.recording
-            && self.paused == other.paused
-            && self.pending_subscribe == other.pending_subscribe
-            && self.decrypt_ready == other.decrypt_ready
-            && self.transfer
-                == TransferProgress {
-                    received_wire_bytes: self.transfer.received_wire_bytes,
-                    expected_wire_bytes: if offline_size_grew {
-                        self.transfer.expected_wire_bytes
-                    } else {
-                        other.transfer.expected_wire_bytes
-                    },
-                    ..other.transfer
-                }
-    }
-}
 
 pub(crate) struct DeviceRuntime {
     pub session: TransportSession,
@@ -178,8 +135,7 @@ impl DeviceRuntime {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.session.session_key.is_some()
-            && self.session.connection_phase != ConnectionPhaseTag::Handshaking
+        self.session.status().authenticated
     }
 
     pub fn open_guide(&mut self) {
@@ -211,13 +167,7 @@ impl DeviceRuntime {
 
     pub fn refresh(&mut self) {
         self.auto_pull_attempted.clear();
-        if self.session.session_key.is_some() {
-            self.outbound.push(DeviceCommands::get_device_info());
-            let frame = self.session.request_full_catalog();
-            if !frame.is_empty() {
-                self.outbound.push(frame);
-            }
-        }
+        self.outbound.extend(self.session.refresh_frames());
     }
 
     pub fn disconnect(&mut self) {
@@ -327,58 +277,28 @@ impl DeviceRuntime {
         Ok(())
     }
 
-    pub(crate) fn transfer_state(&self) -> DeviceTransferState {
-        let session = &self.session;
-        DeviceTransferState {
-            connection: session.connection_phase,
-            transfer: session.transfer,
-            active_file_id: session.active_file_id,
-            suspended: session.is_offline_pull_suspended(),
-            recording: session.device_recording_active,
-            paused: session.realtime_paused(),
-            pending_subscribe: session.pending_realtime_subscribe,
-            decrypt_ready: session.active_file_key.is_some() && session.active_nonce.is_some(),
-        }
+    pub(crate) fn transfer_state(&self) -> TransferSnapshot {
+        self.session.transfer_snapshot()
     }
 
-    pub(crate) fn begin_ble_step(&mut self) -> DeviceTransferState {
+    pub(crate) fn begin_ble_step(&mut self) -> TransferSnapshot {
         self.immediate_ble_change = false;
         self.transfer_state()
     }
 
     pub(crate) fn ble_progress_changed(
         &self,
-        before: &DeviceTransferState,
+        before: &TransferSnapshot,
         changed: bool,
         file_head_parsed: bool,
     ) -> bool {
         if !self.throttle_ble_progress {
             return changed;
         }
-        let after = self.transfer_state();
-        if !before.same_phase(&after) || self.immediate_ble_change || file_head_parsed {
-            return true;
-        }
-        let previous_bytes = u64::from(before.transfer.received_wire_bytes);
-        let bytes = u64::from(after.transfer.received_wire_bytes);
-        if !changed || previous_bytes == bytes {
-            return changed;
-        }
-        let (previous_bucket, bucket) = match after.transfer.phase {
-            TransferPhaseTag::PullingOffline if after.transfer.expected_wire_bytes > 0 => {
-                (
-                    previous_bytes * 100 / u64::from(before.transfer.expected_wire_bytes),
-                    bytes * 100 / u64::from(after.transfer.expected_wire_bytes),
-                )
-            }
-            // A wire slice represents 20 ms. Wire counts remain the same for replay's synthetic Opus.
-            TransferPhaseTag::StreamingRealtime => {
-                let bucket_bytes = (SLICE_RECORD_BYTES as u64) * 25;
-                (previous_bytes / bucket_bytes, bytes / bucket_bytes)
-            }
-            _ => return changed,
-        };
-        previous_bytes == 0 || previous_bucket != bucket
+        self.immediate_ble_change
+            || self
+                .session
+                .ble_progress_changed(before, changed, file_head_parsed)
     }
 
     pub fn ingest(&mut self, bytes: &[u8], now: u64) -> bool {
@@ -390,7 +310,8 @@ impl DeviceRuntime {
     }
 
     pub fn tick(&mut self, elapsed_ms: u64, now: u64) -> Result<bool, String> {
-        if self.session.pending_realtime_subscribe && self.session.active_file_id.is_none() {
+        let status = self.session.status();
+        if status.awaiting_realtime_start {
             self.pending_start_ms = self.pending_start_ms.saturating_add(elapsed_ms);
             if self.pending_start_ms >= 15_000 {
                 self.stop_recording();
@@ -406,19 +327,9 @@ impl DeviceRuntime {
             self.handshake_retry_ms = self.handshake_retry_ms.saturating_add(elapsed_ms);
             if self.handshake_retry_ms >= 2_000 && !self.handshake_retried {
                 self.handshake_retried = true;
-                if self.session.session_key.is_none() {
-                    if let Some(priv_key) = self.session.ecdh_private_key {
-                        if let Some(pub_key) = DeviceCrypto::p256_public_key(&priv_key) {
-                            self.outbound
-                                .push(DeviceCommands::notify_encrypt_public_key(&pub_key));
-                            handshake_retried_now = true;
-                        }
-                    }
-                }
-                if self.session.telemetry.is_none() {
-                    self.outbound.push(DeviceCommands::get_device_info());
-                    handshake_retried_now = true;
-                }
+                let retry_frames = self.session.handshake_retry_frames();
+                handshake_retried_now = !retry_frames.is_empty();
+                self.outbound.extend(retry_frames);
             }
         } else {
             self.handshake_retry_ms = 0;
@@ -428,15 +339,8 @@ impl DeviceRuntime {
         let outcome = self.session.poll_timers(elapsed_ms, now);
         let mut changed = self.accept(outcome) || handshake_retried_now;
         if self.connection.is_some()
-            && self.is_connected()
             && self.outbound.is_empty()
-            && !self.session.pending_realtime_subscribe
-            && !self.session.is_catalog_loading()
-            && self.session.active_file_id.is_none()
-            && matches!(
-                self.session.transfer.phase,
-                TransferPhaseTag::Idle | TransferPhaseTag::Failed
-            )
+            && self.session.status().can_poll_device_info
         {
             self.status_poll_elapsed_ms = self.status_poll_elapsed_ms.saturating_add(elapsed_ms);
             if self.status_poll_elapsed_ms >= 5_000 {
@@ -468,8 +372,7 @@ impl DeviceRuntime {
         }
         self.outbound.extend(outcome.outbound_tx_frames);
         if (outcome.telemetry_updated || outcome.session_key_established)
-            && self.is_connected()
-            && self.session.telemetry.is_some()
+            && self.session.status().handshake_complete
         {
             self.handshake_retry_ms = 0;
             self.handshake_retried = false;
@@ -497,14 +400,7 @@ impl DeviceRuntime {
         while let Some(recording) = self.session.take_next_finalized() {
             self.finalized.push(recording);
         }
-        let events = self.session.take_capture_events();
-        self.immediate_ble_change |= events.iter().any(|event| {
-            matches!(
-                event,
-                CaptureEvent::Started { .. } | CaptureEvent::Finished { .. }
-            )
-        });
-        self.captures.extend(events);
+        self.immediate_ble_change |= self.session.drain_capture_events(&mut self.captures);
     }
 }
 
@@ -553,8 +449,8 @@ pub(crate) struct DeviceDto<'a> {
     charging: bool,
     box_battery_percent: Option<u8>,
     box_charging: bool,
-    serial_number: &'a str,
-    firmware_version: &'a str,
+    serial_number: String,
+    firmware_version: String,
     storage_label: String,
     storage_used_ratio: Option<f64>,
     files: Vec<DeviceFileDto<'a>>,
@@ -585,10 +481,11 @@ impl crate::KoeRuntime {
             ConnectionPhaseTag::Handshaking => ("handshaking", "正在握手"),
             ConnectionPhaseTag::Connected => ("connected", "已连接"),
         };
+        let session_status = device.status();
         let connected = self.device.is_connected();
-        let telemetry = device.telemetry.as_ref();
-        let battery_pct = telemetry.and_then(|t| t.battery);
-        let box_battery_pct = telemetry.and_then(|t| t.box_battery);
+        let telemetry = session_status.telemetry;
+        let battery_pct = telemetry.as_ref().and_then(|t| t.battery_percent);
+        let box_battery_pct = telemetry.as_ref().and_then(|t| t.box_battery_percent);
         let status_detail = match device.connection_phase {
             ConnectionPhaseTag::Disconnected => {
                 "将麦克风放入充电仓，短按下方按钮开启广播".to_string()
@@ -609,8 +506,7 @@ impl crate::KoeRuntime {
             .unwrap_or("Soundcore Work");
         let file_index = self.catalog_record_index();
         let files = device
-            .catalog
-            .iter()
+            .iter_catalog()
             .map(|file| {
                 let entry = file_index.get(&file.file_id);
                 let synced = entry.is_some_and(|entry| entry.synced);
@@ -619,8 +515,7 @@ impl crate::KoeRuntime {
                     title: format!("录音 {}", file.file_id),
                     duration_ms: file.duration_ms,
                     synced,
-                    downloading: device.active_file_id == Some(file.file_id)
-                        && device.transfer.phase == TransferPhaseTag::PullingOffline,
+                    downloading: session_status.downloading_file_id == Some(file.file_id),
                     record_id: entry
                         .filter(|entry| entry.synced)
                         .and_then(|entry| entry.latest_record)
@@ -628,11 +523,7 @@ impl crate::KoeRuntime {
                 }
             })
             .collect();
-        let storage_used_ratio = telemetry.and_then(|t| {
-            let total = u64::from(t.total_memory_kb?);
-            let free = u64::from(t.free_memory_kb?).min(total);
-            (total > 0).then_some(((total - free) as f64 / total as f64).clamp(0.0, 1.0))
-        });
+        let storage_used_ratio = telemetry.as_ref().and_then(|t| t.storage_used_ratio);
         let progress = if device.transfer.expected_wire_bytes > 0 {
             (f64::from(device.transfer.received_wire_bytes)
                 / f64::from(device.transfer.expected_wire_bytes))
@@ -659,6 +550,17 @@ impl crate::KoeRuntime {
         } else {
             Vec::new()
         };
+        let (charging, box_charging, serial_number, firmware_version, storage_label) =
+            match telemetry {
+                Some(t) => (
+                    t.charging,
+                    t.box_charging,
+                    t.serial_number,
+                    t.firmware_version,
+                    t.storage_label,
+                ),
+                None => (false, false, String::new(), String::new(), "—".to_string()),
+            };
         DeviceDto {
             phase: device_phase,
             state: device_state,
@@ -669,20 +571,18 @@ impl crate::KoeRuntime {
             recording: device_recording,
             transfer_phase,
             transfer_error_code: device.transfer.error_code,
-            audio_decrypt_ready: device.active_file_key.is_some() && device.active_nonce.is_some(),
+            audio_decrypt_ready: session_status.decrypt_ready,
             live_duration_ms,
             live_bytes: device.transfer.received_wire_bytes,
             live_record_id,
             device_name,
             battery_percent: battery_pct,
-            charging: telemetry.is_some_and(|t| t.charging),
+            charging,
             box_battery_percent: box_battery_pct,
-            box_charging: telemetry.is_some_and(|t| t.box_charging),
-            serial_number: telemetry.map_or("", |t| t.serial_number.as_str()),
-            firmware_version: telemetry.map_or("", |t| t.firmware_version.as_str()),
-            storage_label: telemetry
-                .map(|t| t.storage_label())
-                .unwrap_or_else(|| "—".to_string()),
+            box_charging,
+            serial_number,
+            firmware_version,
+            storage_label,
             storage_used_ratio,
             files,
             progress,

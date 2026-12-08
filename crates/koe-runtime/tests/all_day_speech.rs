@@ -132,7 +132,8 @@ fn microphone_creates_durable_record_on_first_audio_and_uses_selected_speech_eng
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text,
         "第一句"
     );
@@ -155,7 +156,8 @@ fn microphone_creates_durable_record_on_first_audio_and_uses_selected_speech_eng
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text,
         "第一句"
     );
@@ -410,7 +412,7 @@ fn interrupted_microphone_audio_is_recovered_and_only_local_unfinished_work_resu
         .record(t["recordId"].as_str().unwrap())
         .unwrap();
     assert_eq!(record.aggregate.duration_ms, 40);
-    assert_eq!(record.aggregate.spine.segments()[0].text, "已保存句子");
+    assert_eq!(record.aggregate.spine.first().unwrap().text, "已保存句子");
     assert!(d
         .0
         .join("audio")
@@ -450,8 +452,8 @@ fn interrupted_microphone_audio_is_recovered_and_only_local_unfinished_work_resu
         .workspace()
         .record(t["recordId"].as_str().unwrap())
         .unwrap();
-    assert_eq!(record.aggregate.spine.segments().len(), 2);
-    assert_eq!(record.aggregate.spine.segments()[1].start_ms, 20);
+    assert_eq!(record.aggregate.spine.len(), 2);
+    assert_eq!(record.aggregate.spine.iter().nth(1).unwrap().start_ms, 20);
 }
 
 #[test]
@@ -519,7 +521,6 @@ fn apple_waits_for_the_previous_window_tail_before_starting_the_next() {
         .unwrap()
         .aggregate
         .spine
-        .segments()
         .iter()
         .any(|s| s.text == "前窗尾句"));
 }
@@ -575,7 +576,8 @@ fn background_file_transcription_does_not_leak_into_live_minutes() {
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text,
         "后台文件原文"
     );

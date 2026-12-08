@@ -244,3 +244,137 @@ pub(in crate::session) enum FileDecryption {
     AwaitingKey,
     Ready { key: [u8; 32], nonce: [u8; 16] },
 }
+
+/// User-facing device telemetry snapshot derived from `01/01` packets.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceTelemetrySummary {
+    /// Microphone / bean battery percentage (`0..=100`).
+    pub battery_percent: Option<u8>,
+    /// Whether the microphone bean is currently charging.
+    pub charging: bool,
+    /// Charging case battery percentage (`0..=100`).
+    pub box_battery_percent: Option<u8>,
+    /// Whether the charging case is currently charging.
+    pub box_charging: bool,
+    /// Lowercase device serial number string.
+    pub serial_number: String,
+    /// Microphone bean firmware version string.
+    pub firmware_version: String,
+    /// Human-readable storage summary (`used / total` or `"—"`).
+    pub storage_label: String,
+    /// Storage usage ratio in `0.0..=1.0` when capacity counters are present.
+    pub storage_used_ratio: Option<f64>,
+}
+
+/// High-level readiness, transfer, and decryption state snapshot for host orchestration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionStatus {
+    /// Whether a `2E/01` session key is active and handshaking has finished.
+    pub authenticated: bool,
+    /// Whether both `2E/01` authentication and initial `01/01` telemetry completed.
+    pub handshake_complete: bool,
+    /// Whether an ephemeral ECDH handshake keypair is active on this link.
+    pub handshake_keypair_active: bool,
+    /// Whether periodic `01/01` telemetry polling is safe for the current state.
+    pub can_poll_device_info: bool,
+    /// Whether a realtime recording start is awaiting its initial `file_id`.
+    pub awaiting_realtime_start: bool,
+    /// Whether an active file transfer or pending realtime subscription is in flight.
+    pub has_pending_transfer_or_subscribe: bool,
+    /// Whether any file transfer or realtime stream is currently bound.
+    pub has_active_file: bool,
+    /// Active file identifier when a realtime stream is in progress.
+    pub realtime_file_id: Option<u32>,
+    /// Active file identifier when an offline file pull is in progress.
+    pub downloading_file_id: Option<u32>,
+    /// Whether both the per-file AES key and nonce are ready for decryption.
+    pub decrypt_ready: bool,
+    /// Latest parsed device telemetry summary, if `01/01` has been received.
+    pub telemetry: Option<DeviceTelemetrySummary>,
+}
+
+/// Cryptographic scrub result for a `2E/01` handshake or `1A/07` file-head packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BleCryptoInspection {
+    /// `2E/01` handshake reply with optional freshly derived 32-byte session key.
+    Handshake {
+        /// Derived session key when the ECDH proof verified cleanly.
+        derived_session_key: Option<[u8; 32]>,
+    },
+    /// Sealed `1A/07` file-head packet indicating whether its wrapped key can be unwrapped.
+    FileHeadKey {
+        /// Whether an active or chunk-derived session key unwrapped the file key.
+        available: bool,
+    },
+}
+
+/// Snapshot of transport connection and transfer state across a BLE processing step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferSnapshot {
+    pub(in crate::session) connection: ConnectionPhaseTag,
+    pub(in crate::session) transfer: TransferProgress,
+    pub(in crate::session) active_file_id: Option<u32>,
+    pub(in crate::session) suspended: bool,
+    pub(in crate::session) recording: bool,
+    pub(in crate::session) paused: bool,
+    pub(in crate::session) pending_subscribe: bool,
+    pub(in crate::session) decrypt_ready: bool,
+}
+
+impl TransferSnapshot {
+    pub(in crate::session) fn same_phase(&self, other: &Self) -> bool {
+        // The engine extends an underreported file size to the received byte count.
+        // An actual file head is handled separately at the notification boundary.
+        let offline_size_grew = self.transfer.phase == TransferPhaseTag::PullingOffline
+            && other.transfer.phase == TransferPhaseTag::PullingOffline
+            && self.transfer.expected_wire_bytes > 0
+            && other.transfer.expected_wire_bytes > self.transfer.expected_wire_bytes
+            && other.transfer.expected_wire_bytes == other.transfer.received_wire_bytes;
+        self.connection == other.connection
+            && self.active_file_id == other.active_file_id
+            && self.suspended == other.suspended
+            && self.recording == other.recording
+            && self.paused == other.paused
+            && self.pending_subscribe == other.pending_subscribe
+            && self.decrypt_ready == other.decrypt_ready
+            && self.transfer
+                == TransferProgress {
+                    received_wire_bytes: self.transfer.received_wire_bytes,
+                    expected_wire_bytes: if offline_size_grew {
+                        self.transfer.expected_wire_bytes
+                    } else {
+                        other.transfer.expected_wire_bytes
+                    },
+                    ..other.transfer
+                }
+    }
+
+    pub(in crate::session) fn progress_changed_to(
+        &self,
+        after: &Self,
+        changed: bool,
+        file_head_parsed: bool,
+    ) -> bool {
+        if !self.same_phase(after) || file_head_parsed {
+            return true;
+        }
+        let previous_bytes = u64::from(self.transfer.received_wire_bytes);
+        let bytes = u64::from(after.transfer.received_wire_bytes);
+        if !changed || previous_bytes == bytes {
+            return changed;
+        }
+        let (previous_bucket, bucket) = match after.transfer.phase {
+            TransferPhaseTag::PullingOffline if after.transfer.expected_wire_bytes > 0 => (
+                previous_bytes * 100 / u64::from(self.transfer.expected_wire_bytes),
+                bytes * 100 / u64::from(after.transfer.expected_wire_bytes),
+            ),
+            // A wire slice represents 20 ms. Wire counts remain the same for replay's synthetic Opus.
+            TransferPhaseTag::StreamingRealtime => {
+                let bucket_bytes = (crate::transport::SLICE_RECORD_BYTES as u64) * 25;
+                (previous_bytes / bucket_bytes, bytes / bucket_bytes)
+            }
+            _ => return changed,
+        };
+        previous_bytes == 0 || previous_bucket != bucket
+    }
+}

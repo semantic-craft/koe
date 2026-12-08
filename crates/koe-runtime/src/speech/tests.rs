@@ -190,13 +190,14 @@ fn unsalvageable_bean_finish_releases_quit_edit_and_next_capture() {
     assert_eq!(runtime.lifecycle_json()["quitPhase"], "ready");
 
     runtime.dispatch_json(r#"{"type":"cancel_quit"}"#, NOW);
-    let segment = &runtime
+    let segment = runtime
         .workspace()
         .record(&job.record_id)
         .unwrap()
         .aggregate
         .spine
-        .segments()[0];
+        .first()
+        .unwrap();
     let segment_id = segment.id.to_string();
     runtime
         .edit_segment_text(&job.record_id, &segment_id, "edited caption")
@@ -338,7 +339,6 @@ fn finish_speech_keeps_websocket_tail_and_server_failure_after_disconnect() {
     let texts: Vec<_> = record
         .aggregate
         .spine
-        .segments()
         .iter()
         .map(|s| s.text.as_str())
         .collect();
@@ -435,7 +435,7 @@ fn cloud_interim_flood_does_not_starve_finals_while_store_is_blocked() {
     });
     let record = runtime.workspace().record(RECORD).unwrap();
     assert_eq!(record.aggregate.spine.len(), 100);
-    for (index, segment) in record.aggregate.spine.segments()[1..].iter().enumerate() {
+    for (index, segment) in record.aggregate.spine.iter().skip(1).enumerate() {
         assert_eq!(segment.text, format!("final {}", index + 2));
     }
 }
@@ -569,9 +569,9 @@ fn downloaded_finish_waits_for_slot_and_persists_every_window_and_tail() {
     assert!(!runtime.captures.sessions.contains_key(RECORD));
     let record = runtime.workspace().record(RECORD).unwrap();
     assert_eq!(record.aggregate.spine.len(), 5);
-    assert_eq!(record.aggregate.spine.segments()[4].text, "tail");
-    assert_eq!(record.aggregate.spine.segments()[4].start_ms, 60_000);
-    assert_eq!(record.aggregate.spine.segments()[4].end_ms, 60_100);
+    assert_eq!(record.aggregate.spine.last().unwrap().text, "tail");
+    assert_eq!(record.aggregate.spine.last().unwrap().start_ms, 60_000);
+    assert_eq!(record.aggregate.spine.last().unwrap().end_ms, 60_100);
     assert!(matches!(record.analysis, AnalysisState::Idle));
 }
 
@@ -654,7 +654,7 @@ fn local_stop_completes_after_persisting_a_previously_blocked_final() {
     runtime.poll_timers(0, NOW + 1);
     let record = runtime.workspace().record(RECORD).unwrap();
     assert_eq!(
-        record.aggregate.spine.segments()[0].text,
+        record.aggregate.spine.first().unwrap().text,
         "final awaiting storage"
     );
     assert_eq!(runtime.quit_blocker_codes(), Vec::<&str>::new());
@@ -841,6 +841,6 @@ fn slow_live_downloaded_worker_keeps_its_model_and_finishes_after_twenty_seconds
     assert_eq!(runtime.lifecycle_json()["quitPhase"], "ready");
     let record = runtime.workspace().record(RECORD).unwrap();
     assert_eq!(record.aggregate.spine.len(), 4);
-    assert_eq!(record.aggregate.spine.segments()[3].text, "slow result 3");
+    assert_eq!(record.aggregate.spine.last().unwrap().text, "slow result 3");
     assert!(matches!(record.analysis, AnalysisState::Idle));
 }

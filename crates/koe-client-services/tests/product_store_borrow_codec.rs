@@ -245,8 +245,8 @@ fn borrow_codec_serializes_byte_exact_json_and_round_trips_all_workspace_fields(
     assert!(!fresh.is_minutes_stale());
     assert_eq!(fresh.capture_lanes.len(), 1);
     assert_eq!(fresh.capture_lanes[0].timeline.len(), 1);
-    assert_eq!(fresh.aggregate.spine.segments()[0].speaker.as_deref(), Some("Bob"));
-    assert!(fresh.aggregate.spine.segments()[0].original_text.is_some());
+    assert_eq!(fresh.aggregate.spine.first().unwrap().speaker.as_deref(), Some("Bob"));
+    assert!(fresh.aggregate.spine.first().unwrap().original_text.is_some());
 
     let stale = reopened.workspace().record("rec-stale").unwrap();
     assert_eq!(stale.mode, RecordMode::AllDay);

@@ -295,7 +295,11 @@ impl KoeRuntime {
         {
             return Some(id.clone());
         }
-        let file = self.device.session.catalog.iter().find(|file| file.file_id == file_id);
+        let file = self
+            .device
+            .session
+            .iter_catalog()
+            .find(|file| file.file_id == file_id);
         self.workspace()
             .records()
             .values()
@@ -317,7 +321,11 @@ impl KoeRuntime {
         if self.device.session.has_disk_custody(file_id) {
             return true;
         }
-        let file = self.device.session.catalog.iter().find(|file| file.file_id == file_id);
+        let file = self
+            .device
+            .session
+            .iter_catalog()
+            .find(|file| file.file_id == file_id);
         self.workspace().records().values().any(|record| {
             record.origin == RecordOrigin::Bean
                 && record.all_day.is_none()
@@ -329,8 +337,7 @@ impl KoeRuntime {
     pub(super) fn catalog_record_index(&self) -> HashMap<u32, CatalogRecord<'_>> {
         let session = &self.device.session;
         let mut index: HashMap<_, _> = session
-            .catalog
-            .iter()
+            .iter_catalog()
             .filter(|file| file.file_id != 0)
             .map(|file| {
                 (
@@ -381,21 +388,20 @@ impl KoeRuntime {
         let skip_oversized = !self.is_quitting() && transfer.phase == TransferPhaseTag::Failed
             && transfer.error_code == TRANSFER_ERR_BUFFER_LIMIT
             && self.device.auto_pull_attempted.contains(&transfer.file_id);
-        if !self.device.is_connected()
+        let status = self.device.session.status();
+        if !status.authenticated
             || self.is_device_busy()
-            || self.device.session.pending_realtime_subscribe
-            || self.device.session.active_file_id.is_some()
+            || status.has_pending_transfer_or_subscribe
+            || self.device.session.is_catalog_loading()
             || (transfer.phase != TransferPhaseTag::Idle && !skip_oversized)
             || !self.device.finalized.is_empty()
-            || self.device.session.is_catalog_loading()
         {
             return false;
         }
         let next = self
             .device
             .session
-            .catalog
-            .iter()
+            .iter_catalog()
             .find(|entry| {
                 (!self.is_quitting()
                     || self.unsaved_bean_capture_record_id(entry.file_id).is_some())
@@ -642,11 +648,46 @@ mod tests {
         bytes
     }
 
-    fn closed_file(file_id: u32, duration_ms: u32) -> koe_engine::models::OfflineFileEntry {
-        koe_engine::models::OfflineFileEntry {
-            file_id,
-            duration_ms,
-            end_time: Some(200),
+    fn catalog_rx(entries: &[(u32, u32, Option<u32>)]) -> Vec<u8> {
+        use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
+        let mut payload = Vec::with_capacity(2 + entries.len() * 12);
+        payload.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for &(file_id, duration_ms, end_time) in entries {
+            payload.extend_from_slice(&file_id.to_le_bytes());
+            payload.extend_from_slice(&end_time.unwrap_or(0).to_le_bytes());
+            payload.extend_from_slice(&duration_ms.to_le_bytes());
+        }
+        let mut bytes = RX_MAGIC.to_vec();
+        bytes.extend_from_slice(&[1, 0x1b, 0x0e]);
+        bytes.extend_from_slice(&u16::try_from(payload.len() + 10).unwrap().to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes.push(ProtocolFrame::checksum(&bytes));
+        bytes
+    }
+
+    fn plain_slices_bulk(runtime: &mut KoeRuntime, start: u32, count: u32) {
+        use koe_engine::transport::SLICE_RECORD_BYTES;
+        let mut cursor = start;
+        let end = start + count;
+        let mut batch = Vec::with_capacity(100 * (10 + 390 * SLICE_RECORD_BYTES));
+        let mut frames_in_batch = 0usize;
+        while cursor < end {
+            let chunk_count = (end - cursor).min(390);
+            let mut payload = Vec::with_capacity(chunk_count as usize * SLICE_RECORD_BYTES);
+            for seq in cursor..cursor + chunk_count {
+                payload.extend_from_slice(&seq.to_le_bytes());
+                payload.push(0);
+                payload.resize(payload.len() + OPUS_FRAME_BYTES, 0);
+                payload.push(0);
+            }
+            batch.extend_from_slice(&rx(8, &payload));
+            cursor += chunk_count;
+            frames_in_batch += 1;
+            if frames_in_batch == 100 || cursor == end {
+                runtime.ingest_ble_chunk(&batch, 100);
+                batch.clear();
+                frames_in_batch = 0;
+            }
         }
     }
 
@@ -701,7 +742,7 @@ mod tests {
         drop(runtime);
         let mut runtime = KoeRuntime::open(&dir.0).unwrap();
         runtime.device.session.set_session_key([1; 32]);
-        runtime.device.session.catalog = vec![closed_file(90, 2_000)];
+        runtime.ingest_ble_chunk(&catalog_rx(&[(90, 2_000, Some(200))]), 100);
         assert!(!runtime.is_device_file_synced(90));
         assert!(!runtime.catalog_record_index()[&90].synced);
 
@@ -739,7 +780,7 @@ mod tests {
         assert!(runtime.catalog_record_index()[&90].synced);
         drop(runtime);
         let mut reopened = KoeRuntime::open(&dir.0).unwrap();
-        reopened.device.session.catalog = vec![closed_file(90, 2_000)];
+        reopened.ingest_ble_chunk(&catalog_rx(&[(90, 2_000, Some(200))]), 100);
         assert!(reopened.is_device_file_synced(90));
         assert!(reopened.catalog_record_index()[&90].synced);
     }
@@ -762,7 +803,7 @@ mod tests {
 
         let mut runtime = KoeRuntime::open(&dir.0).unwrap();
         runtime.device.session.set_session_key([1; 32]);
-        runtime.device.session.catalog = vec![closed_file(90, 2_000)];
+        runtime.ingest_ble_chunk(&catalog_rx(&[(90, 2_000, Some(200))]), 100);
         assert!(runtime.is_device_file_synced(90));
         assert!(runtime.catalog_record_index()[&90].synced);
         runtime.poll_timers(0, 200);
@@ -780,14 +821,14 @@ mod tests {
         let dir = Sandbox::new();
         let mut runtime = KoeRuntime::open(&dir.0).unwrap();
         runtime.device.session.set_session_key([1; 32]);
-        runtime.device.session.catalog = vec![closed_file(90, 40_000_000), closed_file(91, 400)];
+        runtime.ingest_ble_chunk(&catalog_rx(&[(90, 40_000_000, Some(200)), (91, 400, Some(200))]), 100);
         runtime.poll_timers(0, 100);
         assert!(runtime.drain_outbound_ble_frames().contains(
             &DeviceCommands::start_transport_audio_file(90, 0, 0)
         ));
         let slices = (256 * 1024 * 1024) / OPUS_FRAME_BYTES;
         file_head(&mut runtime, 90, (slices as u32 + 1) * SLICE_RECORD_BYTES as u32);
-        runtime.device.session.opus_buffer = vec![0; slices * OPUS_FRAME_BYTES];
+        plain_slices_bulk(&mut runtime, 0, slices as u32);
         plain_slices(&mut runtime, slices as u32, 1);
         assert!(runtime.drain_outbound_ble_frames().contains(
             &DeviceCommands::start_transport_audio_file(91, 0, 0)
@@ -808,7 +849,7 @@ mod tests {
         let dir = Sandbox::new();
         let mut runtime = KoeRuntime::open(&dir.0).unwrap();
         runtime.device.session.set_session_key([1; 32]);
-        runtime.device.session.catalog = vec![closed_file(90, 400), closed_file(91, 400)];
+        runtime.ingest_ble_chunk(&catalog_rx(&[(90, 400, Some(200)), (91, 400, Some(200))]), 100);
         runtime.poll_timers(0, 100);
         assert!(runtime.drain_outbound_ble_frames().contains(
             &DeviceCommands::start_transport_audio_file(90, 0, 0)
@@ -821,7 +862,7 @@ mod tests {
         assert_eq!(runtime.device.finalized.len(), 1);
         let next = DeviceCommands::start_transport_audio_file(91, 0, 0);
         assert!(!runtime.drain_outbound_ble_frames().contains(&next));
-        assert_eq!(runtime.device.session.active_file_id, None);
+        assert!(!runtime.device.session.status().has_active_file);
         drop(fault);
 
         runtime.poll_timers(0, 101);

@@ -14,8 +14,11 @@
 //! assert_eq!(stream.decrypt_chunk(&cipher, 0), plain);
 //! ```
 
-use crate::frame::read_u32_le;
 use crate::hash;
+
+const fn read_u32_le(b: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([b[offset], b[offset + 1], b[offset + 2], b[offset + 3]])
+}
 
 /// Expected 14-byte UTF-8 magic prefix inside an unwrapped D3200 file key.
 pub const FILE_KEY_MAGIC: &[u8; 14] = b"soundcored3200";

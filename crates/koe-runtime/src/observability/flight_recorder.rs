@@ -9,7 +9,7 @@ use koe_engine::{
     crypto::{AesCtrStreamDecrypt, DeviceCrypto, FILE_KEY_MAGIC},
     frame::{read_u16_le, read_u32_le, DecodedPacket, FrameReassembler, ProtocolFrame, RX_MAGIC},
     hash::sha256,
-    session::{TransportSession, REAL_OPUS_20MS_440HZ_PACKET},
+    session::{BleCryptoInspection, TransportSession, REAL_OPUS_20MS_440HZ_PACKET},
     slice_marks::SliceMark,
     VadSegmenterConfig,
     transport::{OPUS_FRAME_BYTES, SLICE_RECORD_BYTES},
@@ -296,7 +296,7 @@ impl ScrubbedBleFrame {
     fn from_packet(
         packet: DecodedPacket,
         session: &TransportSession,
-        session_key: &mut Option<[u8; 32]>,
+        derived_session_key: &mut Option<[u8; 32]>,
         session_key_epoch: &mut SessionKeyEpoch,
     ) -> Self {
         let payload = &packet.payload;
@@ -304,19 +304,23 @@ impl ScrubbedBleFrame {
         let sub = packet.cmd_id;
         let payload = match (cmd, sub) {
             (0x2E, 0x01) => {
-                let shared = session.ecdh_private_key.as_ref().and_then(|private_key| {
-                    let public_key = payload.get(..65)?;
-                    let expected = payload.get(65..97)?;
-                    DeviceCrypto::p256_ecdh_shared_secret(private_key, public_key)
-                        .filter(|shared| shared == expected)
-                });
-                let key_epoch = shared.map_or(0, |shared| {
-                    let derived = derive_session_key(&shared);
-                    *session_key = Some(derived);
-                    session_key_epoch.accept(&derived)
+                let derived = match session.inspect_ble_crypto_frame(
+                    cmd,
+                    sub,
+                    payload,
+                    derived_session_key.as_ref(),
+                ) {
+                    Some(BleCryptoInspection::Handshake {
+                        derived_session_key,
+                    }) => derived_session_key,
+                    _ => None,
+                };
+                let key_epoch = derived.map_or(0, |key| {
+                    *derived_session_key = Some(key);
+                    session_key_epoch.accept(&key)
                 });
                 BlePayload::Handshake {
-                    accepted: shared.is_some(),
+                    accepted: derived.is_some(),
                     key_epoch,
                 }
             }
@@ -324,10 +328,15 @@ impl ScrubbedBleFrame {
                 let sealed = payload.len() >= 87;
                 let flag = payload.get(if sealed { 86 } else { 8 }).copied();
                 let key_available = sealed
-                    && session_key.as_ref().is_some_and(|key| {
-                        DeviceCrypto::unwrap_file_key(key, &payload[24..70], &payload[70..86])
-                            .is_some()
-                    });
+                    && matches!(
+                        session.inspect_ble_crypto_frame(
+                            cmd,
+                            sub,
+                            payload,
+                            derived_session_key.as_ref(),
+                        ),
+                        Some(BleCryptoInspection::FileHeadKey { available: true })
+                    );
                 BlePayload::FileHead {
                     file_id: read_u32_le(payload, 0),
                     file_size: read_u32_le(payload, 4),
@@ -444,17 +453,6 @@ fn is_firmware_version(bytes: &[u8]) -> bool {
         .all(|&b| b.is_ascii_digit() || matches!(b, b'.' | b' ' | 0))
 }
 
-fn derive_session_key(shared: &[u8; 32]) -> [u8; 32] {
-    let mut key = [0; 32];
-    key.copy_from_slice(&DeviceCrypto::hkdf_sha256(
-        shared,
-        &[1, 2, 3],
-        &[1, 2, 3],
-        32,
-    ));
-    key
-}
-
 /// Single recorded boundary event in a [`FlightRecorder`] ring buffer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -549,21 +547,18 @@ impl FlightRecorder {
             self.ble_framer.reset();
             return (Vec::new(), bytes.len());
         }
-        // The live session can reset its framer on link transitions between notifications.
-        if self.ble_framer.buffered_len() != session.reassembler.buffered_len() {
-            self.ble_framer = session.reassembler.clone();
-        }
+        session.sync_reassembler(&mut self.ble_framer);
         let incoming = self.ble_framer.buffered_len() + bytes.len();
         let packets = self.ble_framer.ingest(bytes);
         let mut discarded = incoming - self.ble_framer.buffered_len();
-        let mut session_key = session.session_key;
+        let mut derived_session_key = None;
         let mut frames: Vec<ScrubbedBleFrame> = Vec::new();
         for packet in packets {
             discarded -= packet.raw.len();
             let frame = ScrubbedBleFrame::from_packet(
                 packet,
                 session,
-                &mut session_key,
+                &mut derived_session_key,
                 &mut self.session_key_epoch,
             );
             if matches!(frame.payload, BlePayload::Ignored) {
@@ -988,7 +983,7 @@ impl BleReplay {
     }
 
     fn drain_outbound(&mut self, runtime: &mut KoeRuntime) {
-        if runtime.device.session.ecdh_private_key.is_none() {
+        if !runtime.device.session.status().handshake_keypair_active {
             self.client_public_key = None;
         }
         for frame in runtime.drain_outbound_ble_frames() {
@@ -1025,7 +1020,8 @@ impl BleReplay {
             })
             .unwrap_or(0);
         let mut preview = if preview_until > 0 {
-            self.preview_opus_bytes += session.opus_buffer.len();
+            self.preview_opus_bytes +=
+                usize::try_from(session.received_slice_count()).unwrap_or(0) * OPUS_FRAME_BYTES;
             if self.preview_opus_bytes > MAX_REPLAY_PREVIEW_OPUS_BYTES {
                 return Err("诊断包的 BLE 混合通知预演超过回放上限".into());
             }
@@ -1078,22 +1074,19 @@ impl BleReplay {
                     sealed,
                     key_available,
                 } => {
-                    if *key_available && state.session_key.is_none() {
-                        return Err("BLE 文件头需要已建立的回放会话密钥".into());
-                    }
                     payload.extend_from_slice(&file_id.to_le_bytes());
                     payload.extend_from_slice(&file_size.to_le_bytes());
                     if *sealed {
                         payload.extend_from_slice(&REPLAY_FILE_NONCE);
-                        // Encrypt even the invalid synthetic wrapper so it cannot open successfully.
                         let mut material = [0; 46];
                         if *key_available {
                             material[..14].copy_from_slice(FILE_KEY_MAGIC);
                             material[14..].copy_from_slice(&REPLAY_FILE_KEY);
                         }
-                        let wrapped = state.session_key.as_ref().and_then(|key| {
-                            DeviceCrypto::aes_ctr_decrypt(&material, key, &REPLAY_SESSION_NONCE)
-                        });
+                        let wrapped = state.wrap_replay_file_key(&material, &REPLAY_SESSION_NONCE);
+                        if *key_available && wrapped.is_none() {
+                            return Err("BLE 文件头需要已建立的回放会话密钥".into());
+                        }
                         payload.extend_from_slice(wrapped.as_deref().unwrap_or(&[0; 46]));
                         payload.extend_from_slice(&REPLAY_SESSION_NONCE);
                         payload.push(flag.unwrap_or(0));
@@ -1106,7 +1099,7 @@ impl BleReplay {
                         payload.extend_from_slice(&self.audio_payload(
                             sequence,
                             mark,
-                            state.active_file_key.is_some() && state.active_nonce.is_some(),
+                            state.status().decrypt_ready,
                         ));
                     }
                 }
@@ -1166,7 +1159,7 @@ impl BleReplay {
                 clock = *next;
             }
             let (start, now, step) = clock;
-            let encrypted = runtime.device.session.active_file_key.is_some();
+            let encrypted = runtime.device.session.status().decrypt_ready;
             notification.clear();
             for &slices in slices_per_frame {
                 payload.clear();
@@ -1847,10 +1840,11 @@ impl KoeRuntime {
                     now,
                 } => {
                     let active_bean_file = |runtime: &Self| {
-                        let session = &runtime.device.session;
-                        session.active_file_id.filter(|_| {
-                            runtime.active_capture.all_day_is_bean() && session.active_is_realtime
-                        })
+                        runtime
+                            .active_capture
+                            .all_day_is_bean()
+                            .then(|| runtime.device.session.status().realtime_file_id)
+                            .flatten()
                     };
                     let file_before = active_bean_file(&runtime);
                     if let Some(queue) = &mut runtime.flight_recorder.replay_bean_checkpoints {

@@ -223,7 +223,6 @@ impl KoeRuntime {
             .map(|r| {
                 r.aggregate
                     .spine
-                    .segments()
                     .iter()
                     .map(TranscriptLine::from)
                     .collect()

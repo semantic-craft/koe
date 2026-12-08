@@ -885,7 +885,7 @@ fn non_realtime_deepseek_asr_defers_live_capture_and_transcribes_saved_audio() {
         if runtime
             .workspace()
             .record(&rec_id)
-            .is_some_and(|r| r.aggregate.spine.segments().iter().any(|s| s.text == "DeepSeek 静音切段转写结果"))
+            .is_some_and(|r| r.aggregate.spine.iter().any(|s| s.text == "DeepSeek 静音切段转写结果"))
         {
             transcribed = true;
             break;

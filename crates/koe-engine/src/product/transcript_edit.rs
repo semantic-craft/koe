@@ -163,7 +163,7 @@ impl ProductRecord {
     #[must_use]
     pub fn distinct_speakers(&self) -> Vec<SpeakerSummary> {
         let mut summaries: Vec<SpeakerSummary> = Vec::new();
-        for seg in self.aggregate.spine.segments() {
+        for seg in &self.aggregate.spine {
             let Some(speaker) = seg.speaker.as_deref().map(str::trim).filter(|s| !s.is_empty())
             else {
                 continue;
@@ -348,14 +348,7 @@ impl ProductWorkspace {
             .spine
             .replace_speaker_name(from.as_str(), to.as_str());
         if count == 0 {
-            if from == to
-                && record
-                    .aggregate
-                    .spine
-                    .segments()
-                    .iter()
-                    .any(|seg| seg.speaker.as_deref() == Some(from.as_str()))
-            {
+            if from == to && record.aggregate.spine.has_speaker(from.as_str()) {
                 return Ok(record.edit_receipt(record_id, 0));
             }
             return Err(ProductError::InvalidInput("未找到该说话人".to_string()));

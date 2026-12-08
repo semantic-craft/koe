@@ -493,7 +493,7 @@ fn append_transcript_suffix_matches_rebuild_and_rejects_invalid_suffix_atomicall
             .unwrap();
         spine.set_speaker(id, speaker.map(str::to_owned));
     }
-    let mut segments = spine.segments().to_vec();
+    let mut segments: Vec<_> = spine.iter().cloned().collect();
     segments[5].speaker = Some(String::new());
     for (segment, ordinal) in segments.iter_mut().zip([2, 3, 5, 6, 9, u32::MAX]) {
         segment.id = SegmentId::new(ordinal).unwrap();

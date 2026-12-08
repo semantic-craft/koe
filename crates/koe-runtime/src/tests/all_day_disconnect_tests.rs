@@ -481,7 +481,7 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
         for start in (0..15_000).step_by(100) {
             runtime.ingest_ble_chunk(&encrypted_slices(start..start + 100), NOW);
         }
-        assert!(runtime.device.session.opus_buffer.is_empty());
+        assert_eq!(runtime.device.session.received_slice_count(), 0);
         let seg1_id = runtime
             .workspace()
             .records()
@@ -522,7 +522,7 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
             .find(|id| *id != &seg1_id)
             .unwrap()
             .clone();
-        assert!(runtime.device.session.opus_buffer.is_empty());
+        assert_eq!(runtime.device.session.received_slice_count(), 0);
 
         runtime.dispatch_json(
             &json!({

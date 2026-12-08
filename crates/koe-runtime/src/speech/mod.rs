@@ -587,15 +587,9 @@ impl KoeRuntime {
         let offset = if multi_track {
             0
         } else {
-            self.workspace().record(id).map_or(0, |r| {
-                r.aggregate
-                    .spine
-                    .segments()
-                    .iter()
-                    .map(|s| s.end_ms)
-                    .max()
-                    .unwrap_or(0)
-            })
+            self.workspace()
+                .record(id)
+                .map_or(0, |r| r.aggregate.spine.max_end_ms())
         };
         self.ensure_speech_session(id, None)?;
         if let Some(s) = self.captures.sessions.get_mut(id) {

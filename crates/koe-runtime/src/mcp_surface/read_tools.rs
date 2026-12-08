@@ -545,7 +545,6 @@ impl KoeRuntime {
                         let preview = record
                             .aggregate
                             .spine
-                            .segments()
                             .first()
                             .map(|s| s.text.chars().take(100).collect::<String>())
                             .unwrap_or_default();

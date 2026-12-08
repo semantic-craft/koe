@@ -4,148 +4,11 @@ use std::num::NonZeroU64;
 use super::*;
 use crate::context::SourceLine;
 
-/// Retention window for soft-deleted recordings in milliseconds (30 days).
-pub const TRASH_RETENTION_MS: u64 = 30 * 86_400_000;
-
-/// Exclusive retention and accidental-deletion protection state of a recording.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RecordRetention {
-    /// Normal live recording visible across workspace views and search.
-    #[default]
-    Active,
-    /// Live recording locked against soft-delete and permanent purge.
-    Archived,
-    /// Soft-deleted recording held in the 30-day trash.
-    Trashed {
-        /// Non-zero soft-deletion timestamp in Unix milliseconds.
-        trashed_at_ms: NonZeroU64,
-    },
-}
-
-impl RecordRetention {
-    /// Constructs a validated retention state from persisted boundary values.
-    pub fn from_persisted(
-        archived: bool,
-        trashed_at_ms: Option<u64>,
-    ) -> Result<Self, ProductError> {
-        match (archived, trashed_at_ms) {
-            (false, None) => Ok(Self::Active),
-            (true, None) => Ok(Self::Archived),
-            (false, Some(ms)) => NonZeroU64::new(ms)
-                .map(|trashed_at_ms| Self::Trashed { trashed_at_ms })
-                .ok_or(ProductError::InvalidPersistedState),
-            (true, Some(_)) => Err(ProductError::InvalidPersistedState),
-        }
-    }
-
-    /// Returns `true` when the recording is `Active` or `Archived`.
-    #[must_use]
-    pub const fn is_live(self) -> bool {
-        !matches!(self, Self::Trashed { .. })
-    }
-
-    /// Returns `true` when archive protection is enabled.
-    #[must_use]
-    pub const fn is_archived(self) -> bool {
-        matches!(self, Self::Archived)
-    }
-
-    /// Returns `true` when the recording is currently in the 30-day trash.
-    #[must_use]
-    pub const fn is_trashed(self) -> bool {
-        matches!(self, Self::Trashed { .. })
-    }
-
-    /// Returns the soft-deletion timestamp in Unix milliseconds if trashed.
-    #[must_use]
-    pub const fn trashed_at_ms(self) -> Option<u64> {
-        match self {
-            Self::Trashed { trashed_at_ms } => Some(trashed_at_ms.get()),
-            Self::Active | Self::Archived => None,
-        }
-    }
-
-    /// Returns the Unix millisecond timestamp when 30-day trash retention expires.
-    #[must_use]
-    pub const fn expires_at_ms(self) -> Option<u64> {
-        match self {
-            Self::Trashed { trashed_at_ms } => {
-                Some(trashed_at_ms.get().saturating_add(TRASH_RETENTION_MS))
-            }
-            Self::Active | Self::Archived => None,
-        }
-    }
-
-    /// Returns `true` when the recording is trashed and `now_ms >= expires_at_ms`.
-    #[must_use]
-    pub const fn is_expired_at(self, now_ms: u64) -> bool {
-        match self.expires_at_ms() {
-            Some(expires_at_ms) => now_ms >= expires_at_ms,
-            None => false,
-        }
-    }
-}
-
 /// Pure outcome of permanently purging zero or more recordings from `ProductWorkspace`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PurgeReceipt {
     /// Recording identifiers permanently removed in this transaction.
     pub purged_record_ids: BTreeSet<RecordId>,
-}
-
-impl ProductRecord {
-    /// Current retention state of this recording.
-    #[must_use]
-    pub const fn retention(&self) -> RecordRetention {
-        self.retention
-    }
-
-    /// Returns `true` when this recording is not in the trash.
-    #[must_use]
-    pub const fn is_live(&self) -> bool {
-        self.retention.is_live()
-    }
-
-    /// Returns `true` when this recording is locked by archive protection.
-    #[must_use]
-    pub const fn is_archived(&self) -> bool {
-        self.retention.is_archived()
-    }
-
-    /// Returns `true` when this recording is in the 30-day trash.
-    #[must_use]
-    pub const fn is_trashed(&self) -> bool {
-        self.retention.is_trashed()
-    }
-
-    /// Restores validated retention state during workspace reconstruction.
-    pub fn restore_retention(&mut self, retention: RecordRetention) {
-        self.retention = retention;
-    }
-
-    /// Rejects live mutations when this recording is in the trash.
-    pub fn ensure_live(&self) -> Result<(), ProductError> {
-        if self.is_trashed() {
-            Err(ProductError::RecordTrashed)
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Returns all candidate audio basenames owned by this recording.
-    #[must_use]
-    pub fn owned_audio_filenames(&self) -> BTreeSet<String> {
-        let mut files = BTreeSet::new();
-        let id = &self.aggregate.recording_id;
-        files.insert(format!("{id}.wav"));
-        files.insert(format!("{id}.opus"));
-        for lane in &self.capture_lanes {
-            if let Some(asset_id) = &lane.asset_id {
-                files.insert(format!("{asset_id}.wav"));
-            }
-        }
-        files
-    }
 }
 
 impl ProductWorkspace {
@@ -300,16 +163,6 @@ impl ProductWorkspace {
         if self.purged_bean_file_ids.insert(file_id) {
             self.changed();
         }
-    }
-
-    /// Resolves a source only when its owning recording is live.
-    pub fn resolve_live_source(&self, source: &SourceRef) -> Result<Evidence, ProductError> {
-        let record = self
-            .records
-            .get(&source.record_id)
-            .ok_or(ProductError::InvalidSource)?;
-        record.ensure_live()?;
-        self.resolve_source(source)
     }
 
     fn reconcile_purged_records(&mut self, purged_ids: BTreeSet<RecordId>) -> PurgeReceipt {

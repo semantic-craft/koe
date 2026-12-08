@@ -78,7 +78,8 @@ fn assert_failed_and_unlocked(runtime: &KoeRuntime) {
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text,
         CURRENT_QUOTE
     );

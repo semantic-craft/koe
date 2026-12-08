@@ -93,8 +93,14 @@ pub(super) fn slices(sequences: std::ops::Range<u32>) -> Vec<u8> {
 }
 
 pub(super) fn prepare_capture(runtime: &mut KoeRuntime, file_id: u32, realtime: bool) {
-    runtime.device.session.active_file_id = Some(file_id);
-    runtime.device.session.active_is_realtime = realtime;
+    let file_size = if realtime { u32::MAX } else { 0 };
+    let mut head = Vec::with_capacity(9);
+    head.extend_from_slice(&file_id.to_le_bytes());
+    head.extend_from_slice(&file_size.to_le_bytes());
+    if realtime {
+        head.push(0);
+    }
+    runtime.ingest_ble_chunk(&rx(0x07, &head), NOW);
 }
 
 fn final_event(task_id: &str, text: &str) -> Message {
@@ -224,7 +230,8 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text
             == REVISED
     });
@@ -234,7 +241,7 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
         1,
         "same provider sequence must revise its segment"
     );
-    assert_eq!(corrected.aggregate.spine.segments()[0].id.to_string(), "S1");
+    assert_eq!(corrected.aggregate.spine.first().unwrap().id.to_string(), "S1");
     assert_eq!(runtime.snapshot(NOW)["selectedRecordId"], other_id);
     assert_eq!(runtime.snapshot(NOW)["liveCaption"]["recordId"], id);
     assert_eq!(runtime.snapshot(NOW)["liveCaption"]["text"], REVISED);
@@ -245,7 +252,8 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text,
         "Unrelated violet calendar."
     );
@@ -289,14 +297,20 @@ fn busy_device_rejects_start_and_download_without_discarding_captured_audio() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
     runtime.device.session.set_session_key([0x55; 32]);
-    runtime.device.session.catalog.push(OfflineFileEntry {
-        file_id: 999,
-        duration_ms: 400,
-        end_time: Some(1),
-    });
     prepare_capture(&mut runtime, 702, true);
     runtime.ingest_ble_chunk(&slices(0..1), NOW);
-    let original = runtime.device.session.opus_buffer.clone();
+    let mut catalog_payload = Vec::new();
+    catalog_payload.extend_from_slice(&1u16.to_le_bytes());
+    catalog_payload.extend_from_slice(&999u32.to_le_bytes());
+    catalog_payload.extend_from_slice(&1u32.to_le_bytes());
+    catalog_payload.extend_from_slice(&400u32.to_le_bytes());
+    let mut catalog_frame = RX_MAGIC.to_vec();
+    catalog_frame.extend_from_slice(&[1, 0x1b, 0x0e]);
+    catalog_frame.extend_from_slice(&u16::try_from(catalog_payload.len() + 10).unwrap().to_le_bytes());
+    catalog_frame.extend_from_slice(&catalog_payload);
+    catalog_frame.push(ProtocolFrame::checksum(&catalog_frame));
+    runtime.ingest_ble_chunk(&catalog_frame, NOW);
+    let original_slices = runtime.device.session.received_slice_count();
     runtime.drain_outbound_ble_frames();
     for request in [
         json!({"type":"device_start"}),
@@ -305,8 +319,8 @@ fn busy_device_rejects_start_and_download_without_discarding_captured_audio() {
         let snapshot: Value =
             serde_json::from_str(&runtime.dispatch_json(&request.to_string(), NOW)).unwrap();
         assert!(snapshot["error"].as_str().unwrap().contains("等待"));
-        assert_eq!(runtime.device.session.opus_buffer, original);
-        assert_eq!(runtime.device.session.active_file_id, Some(702));
+        assert_eq!(runtime.device.session.received_slice_count(), original_slices);
+        assert!(runtime.device.session.is_file_in_flight(702));
         assert!(runtime.drain_outbound_ble_frames().is_empty());
     }
     runtime.ingest_ble_chunk(&rx(0x0a, &702u32.to_le_bytes()), NOW);
@@ -616,17 +630,17 @@ fn live_head_with_zero_size_creates_record_immediately_and_hardware_stop_finaliz
             .unwrap()
             .aggregate
             .spine
-            .segments()
             .first()
             .is_some_and(|s| s.text == REVISED)
     });
-    let seg = &runtime
+    let seg = runtime
         .workspace()
         .record(&live_id)
         .unwrap()
         .aggregate
         .spine
-        .segments()[0];
+        .first()
+        .unwrap();
     assert_eq!(seg.end_ms, 40);
     assert!(runtime.workspace().revision() > revision_before_interim);
 
@@ -868,7 +882,8 @@ fn local_only_words_are_durable_before_hardware_stop() {
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text,
         "离线实时文字。"
     );
@@ -877,7 +892,7 @@ fn local_only_words_are_durable_before_hardware_stop() {
             .unwrap()
             .contains("离线实时文字。")
     );
-    assert!(runtime.device.session.active_file_id.is_some());
+    assert!(runtime.device.session.status().has_active_file);
     local_result(&mut runtime, operation, "离线实时文字。", 0, true);
     assert_eq!(
         runtime
@@ -939,7 +954,9 @@ fn local_only_words_are_durable_before_hardware_stop() {
             .unwrap()
             .aggregate
             .spine
-            .segments()[1]
+            .iter()
+            .nth(1)
+            .unwrap()
             .text,
         "停录后的尾句。"
     );
@@ -980,7 +997,8 @@ fn local_final_and_finish_wait_for_storage_and_old_callbacks_cannot_touch_new_ca
             .unwrap()
             .aggregate
             .spine
-            .segments()[0]
+            .first()
+            .unwrap()
             .text,
         "等待保存的尾句。"
     );
@@ -1104,7 +1122,7 @@ fn local_result_queue_overflow_keeps_accepted_finals_until_storage_recovers() {
     runtime.poll_timers(0, NOW);
     let record = runtime.workspace().record(&id).unwrap();
     assert_eq!(record.aggregate.spine.len(), 2);
-    assert_eq!(record.aggregate.spine.segments()[0].text, text);
+    assert_eq!(record.aggregate.spine.first().unwrap().text, text);
     assert!(
         matches!(&record.analysis, AnalysisState::Failed { message, .. } if message.contains("超出范围"))
     );
@@ -1228,7 +1246,7 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
                 pcm
             );
             assert_eq!(
-                record.aggregate.spine.segments()[0].text,
+                record.aggregate.spine.first().unwrap().text,
                 "保存收到的录音。"
             );
         } else {
@@ -1257,7 +1275,7 @@ fn all_day_bean_segments_keep_distinct_assets_and_partial_custody_after_reopen()
     let first_id = first.aggregate.recording_id.clone();
     assert_eq!(first.all_day.as_ref().unwrap().ordinal, 1);
     assert!(!runtime.is_device_file_synced(950));
-    assert_eq!(runtime.device.session.active_file_id, Some(950));
+    assert!(runtime.device.session.is_file_in_flight(950));
     assert_eq!(runtime.device.session.total_slice_offset(), 15000);
     runtime.ingest_ble_chunk(&slices(15000..15002), NOW);
     runtime.ingest_ble_chunk(&rx(0x0a, &950u32.to_le_bytes()), NOW);
@@ -1501,7 +1519,7 @@ fn cloud_interim_sentences_do_not_persist_or_wipe_live_minutes() {
     let record = runtime.workspace().record(&id).unwrap();
     assert_eq!(runtime.workspace().revision(), revision_before);
     assert_eq!(record.aggregate.spine.len(), 1);
-    assert_eq!(record.aggregate.spine.segments()[0].text, FIRST);
+    assert_eq!(record.aggregate.spine.first().unwrap().text, FIRST);
     assert_eq!(record.aggregate.minutes.as_ref(), Some(&minutes));
     assert!(matches!(record.live_summary, AnalysisState::Ready { .. }));
     assert!(

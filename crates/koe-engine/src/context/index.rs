@@ -3,7 +3,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::domain::{SegmentId, UtteranceSegment};
+use crate::domain::{SegmentId, UtteranceSegment, UtteranceSpine};
 use crate::hash::sha256;
 
 const fn pack_pair(c1: char, c2: char) -> u32 {
@@ -611,6 +611,11 @@ impl WorkspaceSearchIndex {
         self.update_title(record_id, title);
     }
 
+    /// Indexes transcript text and its speaker labels from an utterance spine.
+    pub fn upsert_spine(&mut self, record_id: &str, title: &str, spine: &UtteranceSpine) {
+        self.upsert_transcript_iter(record_id, title, spine.iter());
+    }
+
     /// Indexes transcript text and its speaker labels, with a separate record title.
     pub fn upsert_transcript(
         &mut self,
@@ -618,8 +623,17 @@ impl WorkspaceSearchIndex {
         title: &str,
         segments: &[UtteranceSegment],
     ) {
+        self.upsert_transcript_iter(record_id, title, segments);
+    }
+
+    fn upsert_transcript_iter<'a>(
+        &mut self,
+        record_id: &str,
+        title: &str,
+        segments: impl IntoIterator<Item = &'a UtteranceSegment>,
+    ) {
         let documents: Vec<_> = segments
-            .iter()
+            .into_iter()
             .map(|segment| (segment.id, transcript_text(segment)))
             .collect();
         let borrowed: Vec<_> = documents
@@ -629,6 +643,58 @@ impl WorkspaceSearchIndex {
         self.upsert_titled_record(record_id, title, &borrowed);
     }
 
+    /// Synchronizes an indexed record between two snapshots, appending suffixes when possible.
+    pub fn sync_transcript(
+        &mut self,
+        record_id: &str,
+        previous: Option<(&str, &UtteranceSpine)>,
+        current: Option<(&str, &UtteranceSpine)>,
+    ) -> bool {
+        let (prev_title, prev_spine) = match previous {
+            Some((title, spine)) => (title, Some(spine)),
+            None => ("", None),
+        };
+        let (curr_title, curr_spine) = match current {
+            Some((title, spine)) => (title, Some(spine)),
+            None => ("", None),
+        };
+        let prev_len = prev_spine.map_or(0, UtteranceSpine::len);
+        let curr_len = curr_spine.map_or(0, UtteranceSpine::len);
+        let same_prefix = curr_len >= prev_len
+            && match (prev_spine, curr_spine) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(prev), Some(curr)) => prev.iter().zip(curr.iter()).all(|(a, b)| {
+                    a.id == b.id
+                        && a.text == b.text
+                        && a.speaker.as_deref().unwrap_or_default()
+                            == b.speaker.as_deref().unwrap_or_default()
+                }),
+            };
+        if prev_len == curr_len && same_prefix {
+            if prev_title == curr_title {
+                return false;
+            }
+            self.update_title(record_id, curr_title);
+            return true;
+        }
+        if prev_len > 0 && curr_len > prev_len && same_prefix {
+            if let Some(curr) = curr_spine {
+                if self.append_transcript_suffix_iter(record_id, curr.iter().skip(prev_len)) {
+                    if prev_title != curr_title {
+                        self.update_title(record_id, curr_title);
+                    }
+                    return true;
+                }
+            }
+        }
+        match curr_spine {
+            Some(curr) => self.upsert_spine(record_id, curr_title, curr),
+            None => self.remove_record(record_id),
+        }
+        true
+    }
+
     /// Appends strictly increasing transcript IDs after an existing record's last ID.
     /// Returns false without changing the index if the suffix cannot be appended.
     pub fn append_transcript_suffix(
@@ -636,6 +702,15 @@ impl WorkspaceSearchIndex {
         record_id: &str,
         suffix: &[UtteranceSegment],
     ) -> bool {
+        self.append_transcript_suffix_iter(record_id, suffix)
+    }
+
+    fn append_transcript_suffix_iter<'a>(
+        &mut self,
+        record_id: &str,
+        suffix: impl IntoIterator<Item = &'a UtteranceSegment>,
+    ) -> bool {
+        let suffix: Vec<&UtteranceSegment> = suffix.into_iter().collect();
         let Some((key, _)) = self.records.get_key_value(record_id) else {
             return false;
         };
@@ -654,7 +729,7 @@ impl WorkspaceSearchIndex {
         {
             return false;
         }
-        for segment in suffix {
+        for &segment in &suffix {
             let (length, cjk, latin) = document_terms(&transcript_text(segment));
             record.lengths.insert(segment.id, length);
             record.total_chars += u64::from(length);

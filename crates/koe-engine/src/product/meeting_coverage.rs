@@ -71,20 +71,19 @@ pub fn compute_meeting_coverage(
     capture_active: bool,
 ) -> MeetingCoverage {
     let spine = &record.aggregate.spine;
-    let segments = spine.segments();
-    let total_segments = segments.len();
+    let total_segments = spine.len();
     let audio_duration_ms = record.aggregate.duration_ms.max(live_duration_ms);
-    let max_end_ms = segments.iter().map(|s| s.end_ms).max().unwrap_or(0);
+    let max_end_ms = spine.max_end_ms();
 
     let (transcribed_duration_ms, transcript_percent) = if audio_duration_ms > 0 {
-        if !segments.is_empty() && max_end_ms == 0 {
+        if !spine.is_empty() && max_end_ms == 0 {
             (audio_duration_ms, 100)
         } else {
             let covered = max_end_ms.min(audio_duration_ms);
             let pct = ((covered.saturating_mul(100)) / audio_duration_ms).min(100) as u8;
             (covered, pct)
         }
-    } else if segments.is_empty() {
+    } else if spine.is_empty() {
         (0, 0)
     } else {
         (0, 100)

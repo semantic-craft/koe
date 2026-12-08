@@ -751,22 +751,24 @@ fn ble_session_real_code_trace_replay() {
     assert!(out.session_key_established);
     session.ingest_ble_chunk(&telemetry_rx(0), NOW);
     assert_eq!(session.connection_phase, ConnectionPhaseTag::Connected);
-    let sk = session.session_key.unwrap();
+    let sk: [u8; 32] = DeviceCrypto::hkdf_sha256(&shared, &[1, 2, 3], &[1, 2, 3], 32)
+        .try_into()
+        .unwrap();
 
     session.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 42, u32::MAX), NOW);
-    assert!(session.active_file_key.is_some());
+    assert!(session.status().decrypt_ready);
     session.ingest_ble_chunk(&encrypted_slice_rx(0), NOW);
     assert!(session.finalize_active_transfer(NOW).is_some());
 
     session.ingest_ble_chunk(&short_file_head_rx(42, 166), NOW);
     assert!(
-        session.active_file_key.is_some(),
+        session.status().decrypt_ready,
         "PR #676: connection-scoped decryption key must survive finalize on same BLE link"
     );
     session.on_disconnected();
     session.ingest_ble_chunk(&short_file_head_rx(42, 166), NOW);
     assert!(
-        session.active_file_key.is_none(),
+        !session.status().decrypt_ready,
         "decryption key must clear on disconnect"
     );
 

@@ -191,6 +191,15 @@ impl Default for UtteranceSpine {
     }
 }
 
+impl<'a> IntoIterator for &'a UtteranceSpine {
+    type Item = &'a UtteranceSegment;
+    type IntoIter = std::slice::Iter<'a, UtteranceSegment>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.segments.iter()
+    }
+}
+
 impl UtteranceSpine {
     /// Creates an empty [`UtteranceSpine`] for `session_id`.
     #[must_use]
@@ -227,10 +236,55 @@ impl UtteranceSpine {
         self.segments.is_empty()
     }
 
-    /// Returns an immutable slice of all segments in `S1..Sn` order.
+    /// Iterates over all segments in `S1..Sn` order.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &UtteranceSegment> + ExactSizeIterator {
+        self.segments.iter()
+    }
+
+    /// Returns the first segment (`S1`), if any.
     #[must_use]
-    pub fn segments(&self) -> &[UtteranceSegment] {
-        &self.segments
+    pub fn first(&self) -> Option<&UtteranceSegment> {
+        self.segments.first()
+    }
+
+    /// Returns the last segment (`Sn`), if any.
+    #[must_use]
+    pub fn last(&self) -> Option<&UtteranceSegment> {
+        self.segments.last()
+    }
+
+    /// Returns the maximum segment end timestamp in milliseconds, or `0` if empty.
+    #[must_use]
+    pub fn max_end_ms(&self) -> u64 {
+        self.segments.iter().map(|s| s.end_ms).max().unwrap_or(0)
+    }
+
+    /// Collects all segment identifiers in `S1..Sn` order.
+    #[must_use]
+    pub fn segment_ids(&self) -> Vec<SegmentId> {
+        self.segments.iter().map(|s| s.id).collect()
+    }
+
+    /// Returns `true` when `prefix` matches the leading segments of `self`.
+    #[must_use]
+    pub fn starts_with_spine(&self, prefix: &Self) -> bool {
+        self.segments.starts_with(&prefix.segments)
+    }
+
+    /// Returns `true` when at least one segment is attributed to `speaker`.
+    #[must_use]
+    pub fn has_speaker(&self, speaker: &str) -> bool {
+        self.segments
+            .iter()
+            .any(|seg| seg.speaker.as_deref() == Some(speaker))
+    }
+
+    /// Finds the first segment whose `[start_ms, end_ms]` range covers `timestamp_ms`.
+    #[must_use]
+    pub fn segment_covering_ms(&self, timestamp_ms: u64) -> Option<&UtteranceSegment> {
+        self.segments
+            .iter()
+            .find(|s| s.start_ms <= timestamp_ms && timestamp_ms <= s.end_ms)
     }
 
     /// Looks up a segment by its 1-based [`SegmentId`].

@@ -24,7 +24,6 @@ impl KoeRuntime {
                     .record(id)?
                     .aggregate
                     .spine
-                    .segments()
                     .last()
                     .map(|s| s.text.as_str())
             })

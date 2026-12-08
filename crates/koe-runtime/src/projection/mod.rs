@@ -17,7 +17,6 @@ use crate::*;
 use koe_engine::{
     context::{AskRole, AskStatus},
     session::TransferPhaseTag,
-    transport::OPUS_FRAME_BYTES,
 };
 use serde::{ser::SerializeSeq, Serialize, Serializer};
 use serde_json::value::{to_raw_value, RawValue};
@@ -443,14 +442,12 @@ impl KoeRuntime {
             record
                 .aggregate
                 .spine
-                .segments()
                 .last()
                 .map(|s| s.text.as_str())
         } else {
             record
                 .aggregate
                 .spine
-                .segments()
                 .first()
                 .map(|s| s.text.as_str())
         }
@@ -746,7 +743,6 @@ impl KoeRuntime {
                 let preview = record
                     .aggregate
                     .spine
-                    .segments()
                     .first()
                     .map(|s| s.text.chars().take(100).collect::<String>())
                     .unwrap_or_default();
@@ -880,7 +876,6 @@ impl KoeRuntime {
         };
         let segments: Vec<_> = aggregate
             .spine
-            .segments()
             .iter()
             .map(TranscriptLine::from)
             .collect();
@@ -907,12 +902,7 @@ impl KoeRuntime {
             .collect();
         let mut highlighted = record.highlighted_segments.clone();
         for mark in &aggregate.bookmarks {
-            if let Some(segment) = aggregate
-                .spine
-                .segments()
-                .iter()
-                .find(|s| s.start_ms <= *mark && *mark <= s.end_ms)
-            {
+            if let Some(segment) = aggregate.spine.segment_covering_ms(*mark) {
                 highlighted.insert(segment.id);
             }
         }
@@ -1038,15 +1028,18 @@ impl KoeRuntime {
 
     pub(crate) fn live_bean_capture_progress(&self) -> (Option<&str>, u64) {
         let device = &self.device.session;
-        let live_record_id = device
-            .active_file_id
-            .and_then(|fid| self.captures.active.get(&fid))
+        let live_record_id = self
+            .captures
+            .active
+            .iter()
+            .find(|&(&fid, _)| device.is_file_in_flight(fid))
+            .map(|(_, id)| id)
             .or_else(|| self.captures.active.values().next())
             .map(String::as_str);
         let live_duration_ms = if device.device_recording_active
             || matches!(device.transfer.phase, TransferPhaseTag::StreamingRealtime)
         {
-            let opus_ms = ((device.opus_buffer.len() / OPUS_FRAME_BYTES) as u64) * 20;
+            let opus_ms = u64::from(device.received_slice_count()) * 20;
             let pcm_ms = live_record_id
                 .and_then(|id| self.captures.sessions.get(id))
                 .map_or(0, |c| c.captured_pcm_bytes / 32);

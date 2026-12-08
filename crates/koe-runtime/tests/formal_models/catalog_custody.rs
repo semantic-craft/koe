@@ -747,7 +747,7 @@ fn catalog_custody_real_code_trace_replay() {
     assert!(session.catalog_started_for_subscribe);
     let page0_out = session.ingest_ble_chunk(&catalog_1b0e_rx(&pre_start_page0), NOW + 1);
     assert!(
-        session.active_file_id.is_none(),
+        !session.status().has_active_file,
         "PR #649: full page 0 must paginate instead of selecting stale pre-start file"
     );
     assert_eq!(page0_out.outbound_tx_frames.len(), 1);
@@ -758,9 +758,8 @@ fn catalog_custody_real_code_trace_replay() {
         duration_ms: 0,
     }];
     let page1_out = session.ingest_ble_chunk(&catalog_1b0e_rx(&page1_new), NOW + 2);
-    assert_eq!(
-        session.active_file_id,
-        Some(200),
+    assert!(
+        session.is_file_in_flight(200),
         "PR #649: page 1 open entry 200 must be selected"
     );
     assert!(session.active_is_realtime);
@@ -775,7 +774,7 @@ fn catalog_custody_real_code_trace_replay() {
         session.active_is_realtime,
         "PR #592: zero-size 1A/07 head must preserve active_is_realtime"
     );
-    assert_eq!(session.active_file_id, Some(200));
+    assert!(session.is_file_in_flight(200));
 
     session.reset_active_transfer();
     session.device_recording_active = false;

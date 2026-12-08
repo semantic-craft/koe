@@ -64,7 +64,7 @@ fn verify_all_day(runtime: &mut KoeRuntime, audio: &std::path::Path) -> Result<V
         r.workspace()
             .records()
             .values()
-            .map(|record| record.aggregate.spine.segments().len())
+            .map(|record| record.aggregate.spine.len())
             .sum::<usize>()
     };
     let mut offset = 0;

@@ -524,10 +524,11 @@ impl KoeRuntime {
         }
         // Raw Opus may advance without emitting a decoded audio event.
         while self.active_capture.all_day_is_bean()
-            && self.device.session.active_is_realtime
             && self.device.session.received_slice_count() >= BEAN_HARD_CAP_SLICES
         {
-            let file_id = self.device.session.active_file_id.ok_or("录音豆缺少实时文件")?;
+            let Some(file_id) = self.device.session.status().realtime_file_id else {
+                break;
+            };
             let id = self.ensure_capture(file_id, now)?;
             let recording = self
                 .device
@@ -548,7 +549,7 @@ impl KoeRuntime {
     }
 
     fn catalog_can_salvage_bean(&self, file_id: u32) -> bool {
-        self.device.session.catalog.iter().any(|entry| {
+        self.device.session.iter_catalog().any(|entry| {
             entry.file_id == file_id && entry.has_duration() && entry.end_time != Some(0)
         })
     }
@@ -609,8 +610,8 @@ impl KoeRuntime {
     fn checkpoint_deferred_bean(&mut self, now: u64) {
         let session = &mut self.device.session;
         let slices = session.received_slice_count();
-        if let Some(file_id) = session.active_file_id {
-            if session.active_is_realtime && slices >= BEAN_HARD_CAP_SLICES {
+        if let Some(file_id) = session.status().realtime_file_id {
+            if slices >= BEAN_HARD_CAP_SLICES {
                 let suffix_bytes = session.realtime_suffix_pcm_bytes(slices - BEAN_HARD_CAP_SLICES);
                 if let Some(recording) = session.checkpoint_realtime_prefix(BEAN_HARD_CAP_SLICES, now)
                 {
@@ -655,8 +656,7 @@ impl KoeRuntime {
         pcm16: &[u8],
     ) -> Result<Option<(u32, usize)>, String> {
         if !self.active_capture.all_day_is_bean()
-            || self.device.session.active_file_id != Some(file_id)
-            || !self.device.session.active_is_realtime
+            || self.device.session.status().realtime_file_id != Some(file_id)
         {
             return Ok(None);
         }

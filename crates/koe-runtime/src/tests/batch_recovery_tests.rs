@@ -221,7 +221,7 @@ fn downloaded_batch_serializes_file_sessions_without_overflowing_offline_worker(
         let record = runtime.workspace().record(id).unwrap();
         assert_eq!(record.aggregate.spine.len(), 1);
         assert_eq!(
-            record.aggregate.spine.segments()[0].text,
+            record.aggregate.spine.first().unwrap().text,
             format!("Transcript for {id}")
         );
         assert!(matches!(record.analysis, AnalysisState::Idle));
@@ -1503,7 +1503,7 @@ fn reopen_recovers_bound_local_interrupted_job_even_after_switching_default_engi
     let recovered = reopened.workspace().record("bound-apple-running").unwrap();
     assert_eq!(recovered.aggregate.spine.len(), 1);
     assert_eq!(
-        recovered.aggregate.spine.segments()[0].text,
+        recovered.aggregate.spine.first().unwrap().text,
         "Recovered on AppleSpeech after cloud switch"
     );
     assert!(matches!(recovered.analysis, AnalysisState::Idle));
@@ -1691,11 +1691,11 @@ fn reopen_recovers_partial_local_transcription_across_two_consecutive_interrupti
     assert!(matches!(finished.analysis, AnalysisState::Idle));
     assert_eq!(finished.aggregate.spine.len(), 2);
     assert_eq!(
-        finished.aggregate.spine.segments()[0].text,
+        finished.aggregate.spine.first().unwrap().text,
         "First half before crash 1"
     );
     assert_eq!(
-        finished.aggregate.spine.segments()[1].text,
+        finished.aggregate.spine.iter().nth(1).unwrap().text,
         "Second half after crash 2"
     );
     assert!(reopen2.auto_transcribe.is_empty());

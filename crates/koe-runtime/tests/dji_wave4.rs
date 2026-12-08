@@ -245,7 +245,7 @@ fn cross_volume_non_overlapping_tx1_tx2_stay_independent_solo_relay_with_primary
             }),
         );
         send(&mut rt, json!({"type": "local_asr_finished", "operationId": op}));
-        let segs = rt.workspace().record(record_id).unwrap().aggregate.spine.segments();
+        let segs: Vec<_> = rt.workspace().record(record_id).unwrap().aggregate.spine.iter().collect();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].speaker.as_deref(), Some("我"));
     }
@@ -377,7 +377,7 @@ fn cross_volume_overlapping_tx1_tx2_auto_merges_with_ncc_alignment_speakers_rena
     );
     send(&mut rt, json!({"type": "local_asr_finished", "operationId": op2}));
 
-    let segs = rt.workspace().record(&record_id).unwrap().aggregate.spine.segments();
+    let segs: Vec<_> = rt.workspace().record(&record_id).unwrap().aggregate.spine.iter().collect();
     assert_eq!(segs.len(), 2);
     // Must be sorted chronologically: TX2 (~450ms) first, then TX1 (1000ms)!
     assert_eq!(segs[0].text, "好的我先说结论");
@@ -398,7 +398,7 @@ fn cross_volume_overlapping_tx1_tx2_auto_merges_with_ncc_alignment_speakers_rena
         }),
     );
     assert!(renamed["error"].is_null(), "rename_speaker error: {}", renamed["error"]);
-    let segs = rt.workspace().record(&record_id).unwrap().aggregate.spine.segments();
+    let segs: Vec<_> = rt.workspace().record(&record_id).unwrap().aggregate.spine.iter().collect();
     assert_eq!(segs[0].speaker.as_deref(), Some("王总"));
     assert_eq!(segs[1].speaker.as_deref(), Some("我"));
 
@@ -668,7 +668,7 @@ fn live_desktop_rx_stereo_lr_split_persists_both_lanes_respects_primary_tx_and_k
     );
     send(&mut rt, json!({"type": "local_asr_finished", "operationId": op2}));
 
-    let segs = rt.workspace().record(&rec_id).unwrap().aggregate.spine.segments();
+    let segs: Vec<_> = rt.workspace().record(&rec_id).unwrap().aggregate.spine.iter().collect();
     assert_eq!(segs.len(), 2);
     assert_eq!(segs[0].text, "左声道发言");
     assert_eq!(segs[0].speaker.as_deref(), Some("对方"));
@@ -879,7 +879,7 @@ fn cloud_retry_preserves_dual_tx_tracks_lanes_and_speaker_labels() {
         json!({"type": "local_asr_result", "operationId": op2, "text": "旧稿二", "startMs": 0, "endMs": 500, "isFinal": true}),
     );
     send(&mut rt, json!({"type": "local_asr_finished", "operationId": op2}));
-    assert_eq!(rt.workspace().record(&orig_id).unwrap().aggregate.spine.segments().len(), 2);
+    assert_eq!(rt.workspace().record(&orig_id).unwrap().aggregate.spine.len(), 2);
 
     // Now configure Cloud DeepSeek ASR and retry transcription on the dual-TX record.
     let (endpoint, server) = spawn_mock_deepseek_asr(vec!["云端重转TX1内容", "云端重转TX2内容"]);
@@ -921,7 +921,7 @@ fn cloud_retry_preserves_dual_tx_tracks_lanes_and_speaker_labels() {
     assert_eq!(retry_record.capture_lanes.len(), 2);
     assert!(retry_record.capture_lanes.iter().any(|l| l.lane == "dji_tx1"));
     assert!(retry_record.capture_lanes.iter().any(|l| l.lane == "dji_tx2"));
-    let segs = retry_record.aggregate.spine.segments();
+    let segs: Vec<_> = retry_record.aggregate.spine.iter().collect();
     assert_eq!(segs.len(), 2, "both TX1 and TX2 must be transcribed on cloud retry: {segs:?}");
     assert_eq!(segs[0].text, "云端重转TX1内容");
     assert_eq!(segs[0].speaker.as_deref(), Some("我"));
@@ -1074,10 +1074,10 @@ fn simultaneous_case_volumes_auto_transcribe_both_tracks_with_consent() {
     loop {
         rt.poll_timers(5, NOW);
         let record = rt.workspace().records().values().next().unwrap();
-        let segments = record.aggregate.spine.segments();
-        if segments.len() == 2 {
+        let spine = &record.aggregate.spine;
+        if spine.len() == 2 {
             for (text, speaker) in [("first track", "我"), ("second track", "对方")] {
-                assert!(segments
+                assert!(spine
                     .iter()
                     .any(|s| s.text == text && s.speaker.as_deref() == Some(speaker)));
             }
@@ -1141,7 +1141,8 @@ fn later_tx_preserves_finished_transcript_and_gets_its_own_transcription() {
                     .unwrap()
                     .aggregate
                     .spine
-                    .segments()[0]
+                    .first()
+                    .unwrap()
                     .text,
                 "track 1"
             );

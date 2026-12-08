@@ -1333,7 +1333,7 @@ fn persisted_workspace_messy_speakers_normalize_on_reopen_without_bumping_edit_r
     let runtime = dir.open();
     let record = runtime.workspace().record(&record_id).unwrap();
     assert_eq!(record.content_revision, 1);
-    let seg = &record.aggregate.spine.segments()[0];
+    let seg = record.aggregate.spine.first().unwrap();
     let spk = seg.speaker.as_deref().unwrap();
     assert_eq!(spk.chars().count(), 40);
     assert!(!spk.chars().any(char::is_control));

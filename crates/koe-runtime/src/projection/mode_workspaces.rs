@@ -840,7 +840,6 @@ impl KoeRuntime {
                     record
                         .aggregate
                         .spine
-                        .segments()
                         .iter()
                         .map(TranscriptLine::from)
                         .collect()
@@ -848,9 +847,8 @@ impl KoeRuntime {
                     record
                         .aggregate
                         .spine
-                        .segments()
-                        .iter()
-                        .take(1)
+                        .first()
+                        .into_iter()
                         .map(TranscriptLine::from)
                         .collect()
                 };

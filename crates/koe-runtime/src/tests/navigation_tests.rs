@@ -26,7 +26,7 @@ fn command(runtime: &mut KoeRuntime, command: Value) -> Value {
 fn pending_recording_start_blocks_conflicting_commands_and_times_out() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.session_key = Some([1; 32]);
+    runtime.device.session.set_session_key([1; 32]);
     let first = command(&mut runtime, json!({"type":"device_start"}));
     assert!(first["error"].is_null());
     assert_eq!(first["device"]["busy"], true);
@@ -180,7 +180,8 @@ fn connect_guide_transitions_to_onboarding_when_both_ecdh_and_telemetry_complete
     );
     assert_eq!(ready["device"]["phase"], "handshaking");
     assert_eq!(ready["device"]["connected"], false);
-    assert_eq!(runtime.drain_outbound_ble_frames().len(), 2);
+    let outbound = runtime.drain_outbound_ble_frames();
+    assert_eq!(outbound.len(), 2);
 
     let mut payload = vec![0u8; 40];
     payload[0] = 1;
@@ -206,12 +207,13 @@ fn connect_guide_transitions_to_onboarding_when_both_ecdh_and_telemetry_complete
     assert_eq!(after_telemetry["device"]["boxBatteryPercent"], 100);
     assert_eq!(after_telemetry["device"]["guide"]["mode"], "connect_guide");
 
-    let priv_key = runtime.device.session.ecdh_private_key.unwrap();
-    let pub_key = koe_engine::crypto::DeviceCrypto::p256_public_key(&priv_key).unwrap();
+    let client_pub = &outbound[0][9..74];
+    let bean_priv = [0x24u8; 32];
+    let bean_pub = koe_engine::crypto::DeviceCrypto::p256_public_key(&bean_priv).unwrap();
     let shared =
-        koe_engine::crypto::DeviceCrypto::p256_ecdh_shared_secret(&priv_key, &pub_key).unwrap();
+        koe_engine::crypto::DeviceCrypto::p256_ecdh_shared_secret(&bean_priv, client_pub).unwrap();
     let mut ecdh_payload = Vec::with_capacity(97);
-    ecdh_payload.extend_from_slice(&pub_key);
+    ecdh_payload.extend_from_slice(&bean_pub);
     ecdh_payload.extend_from_slice(&shared);
     let ecdh_frame = rx_frame(0x2E, 0x01, &ecdh_payload);
     runtime.ingest_ble_chunk(&ecdh_frame, 1800000002);
@@ -274,7 +276,7 @@ fn scanning_resets_stale_connecting_and_handshake_watchdog_retries() {
 fn bean_all_day_keeps_its_mode_until_stop_acknowledgement() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.session_key = Some([1; 32]);
+    runtime.device.session.set_session_key([1; 32]);
     let started = command(&mut runtime, json!({"type":"start_capture_mode","mode":"all_day"}));
     assert_eq!(started["activeCapture"]["mode"], "all_day");
     let stopped = command(&mut runtime, json!({"type":"capture_action","action":"end"}));
@@ -291,7 +293,7 @@ fn bean_all_day_keeps_its_mode_until_stop_acknowledgement() {
 fn bean_meeting_stamps_record_mode() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.session.session_key = Some([1; 32]);
+    runtime.device.session.set_session_key([1; 32]);
     let started = command(
         &mut runtime,
         json!({"type":"start_capture_mode","mode":"meeting","stayOnPage":true}),

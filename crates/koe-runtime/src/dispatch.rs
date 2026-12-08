@@ -494,8 +494,7 @@ impl KoeRuntime {
                 let entry = self
                     .device
                     .session
-                    .catalog
-                    .iter()
+                    .iter_catalog()
                     .find(|v| v.file_id == file_id)
                     .cloned()
                     .ok_or("设备上没有这条录音")?;
