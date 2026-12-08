@@ -1,4 +1,4 @@
-use super::DjiVolumeDescriptor;
+use crate::command::DjiVolumeDescriptor;
 use chrono::{FixedOffset, Local, TimeZone};
 use koe_client_base::atomic_fs::reject_symlink_path;
 use koe_client_services::recording_assets::{self, ImportedRecording};

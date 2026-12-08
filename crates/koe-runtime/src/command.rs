@@ -1,4 +1,75 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub(crate) const ALL_DAY_SEGMENT_MS: u64 = 5 * 60 * 1000;
+
+#[derive(Debug)]
+pub(crate) struct JobSequence(u64);
+
+impl Default for JobSequence {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+impl JobSequence {
+    pub(crate) fn alloc(&mut self) -> u64 {
+        let id = self.0;
+        self.0 += 1;
+        id
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CaptureOrigin {
+    Microphone,
+    Bean,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AudioInputTransport {
+    Bluetooth,
+    Usb,
+    BuiltIn,
+    External,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AudioInputDescriptor {
+    pub id: String,
+    pub name: String,
+    pub transport: AudioInputTransport,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DjiVolumeDescriptor {
+    pub volume_id: String,
+    pub label: String,
+    pub mount_path: PathBuf,
+    pub is_removable: bool,
+    pub relative_wav_paths: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DjiVolumeBatch {
+    pub index: usize,
+    pub last: bool,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Readiness {
+    Preparing,
+    Ready,
+    #[default]
+    Unavailable,
+}
 
 #[derive(Clone, Copy, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -369,11 +440,11 @@ pub(crate) enum AdapterEvent {
     DjiUsbPacket { hex: String },
     DjiOutboundAck { up_to_seq: u64 },
     DjiVolumesChanged {
-        volumes: Vec<crate::device::DjiVolumeDescriptor>,
-        batch: Option<crate::device::DjiVolumeBatch>,
+        volumes: Vec<DjiVolumeDescriptor>,
+        batch: Option<DjiVolumeBatch>,
     },
     SyncAudioInputs {
-        inputs: Vec<crate::capture::studio::AudioInputDescriptor>,
+        inputs: Vec<AudioInputDescriptor>,
     },
     SyncAppMetadata {
         version: String,
@@ -430,7 +501,7 @@ pub(crate) enum AdapterEvent {
         epoch: Option<u64>,
     },
     LocalAsrReadiness {
-        state: crate::speech::local_asr::Readiness,
+        state: Readiness,
         message: String,
     },
     LocalAsrResult {
@@ -512,4 +583,35 @@ pub(crate) struct Playback {
     pub request_id: u64,
     pub position_ms: u64,
     pub playing: bool,
+}
+
+pub(crate) fn source_ref(
+    record: &str,
+    segment: &str,
+) -> Result<koe_engine::product::SourceRef, String> {
+    Ok(koe_engine::product::SourceRef {
+        record_id: record.into(),
+        segment_id: koe_engine::domain::SegmentId::parse_citation(segment)
+            .ok_or("原文片段标识无效")?,
+    })
+}
+
+pub(crate) fn search_scope(
+    scope: &str,
+    id: Option<String>,
+) -> Result<koe_engine::product::SearchScope, String> {
+    match scope {
+        "all" => Ok(koe_engine::product::SearchScope::All),
+        "record" => Ok(koe_engine::product::SearchScope::Record(
+            id.ok_or("先选择一条记录")?,
+        )),
+        _ => Err("无效的问答范围".into()),
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TrackTranscriptionSpec {
+    pub asset_id: String,
+    pub offset_ms: u64,
+    pub speaker: String,
 }

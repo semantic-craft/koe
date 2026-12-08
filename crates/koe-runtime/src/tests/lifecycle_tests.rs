@@ -1,14 +1,17 @@
-use crate::*;
+use crate::{credentials, KoeRuntime, MicrophonePcmChunk, PcmIngestStatus, RecordQuery, RuntimeEnv};
 use koe_client_providers::{ProviderEvent, ProviderOutput, TranscriptSegment};
+use koe_client_services::recording_assets;
 use koe_engine::{
     crypto::{AesCtrStreamDecrypt, DeviceCrypto},
     frame::{ProtocolFrame, RX_MAGIC},
+    product::{AnalysisStage, RecordOrigin},
     session::REAL_OPUS_20MS_440HZ_PACKET,
     transport::OPUS_FRAME_BYTES,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     fs,
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -77,9 +80,9 @@ fn queue_transcript(runtime: &mut KoeRuntime, id: &str, operation: u64, text: &s
         .transact(|w| w.begin_analysis(id, AnalysisStage::Transcribing))
         .unwrap();
     runtime
-        .pending
-        .insert(operation, PendingWork::Transcription(key));
-    runtime.completed.push_back(ProviderEvent {
+        .processing
+        .test_queue_pending_transcription(operation, key);
+    runtime.processing.test_push_completed(ProviderEvent {
         operation_id: operation,
         record_id: id.into(),
         result: Ok(ProviderOutput::Transcript {
@@ -390,7 +393,7 @@ fn quiet_drain_before_catalog_reply_waits_for_salvage_and_preserves_record_ident
     runtime.poll_timers(2_000, NOW + 2);
     assert!(!runtime.device.test_session().status().has_active_file);
     assert!(
-        runtime.captures.sessions.is_empty(),
+        runtime.speech.test_sessions().is_empty(),
         "fixture must rely on catalog custody, not an ASR session"
     );
     assert_eq!(
@@ -501,13 +504,16 @@ fn cancel_then_new_request_rejects_late_old_success_and_failure() {
             .unwrap();
         queue_transcript(&mut runtime, "r", 20, "Must be ignored");
         if late_failure {
-            runtime.completed.front_mut().unwrap().result = Err("Old request failed".into());
+            runtime
+                .processing
+                .test_fail_front_completed("Old request failed");
         }
         dispatch(&mut runtime, json!({"type":"request_quit"}));
         dispatch(&mut runtime, json!({"type":"cancel_quit"}));
-        let PendingWork::Transcription(old_key) = runtime.pending[&20].clone() else {
-            panic!()
-        };
+        let old_key = runtime
+            .processing
+            .test_pending_transcription_key(20)
+            .unwrap();
         runtime
             .commit(|w| w.fail_analysis(&old_key, "Cancelled for retry"))
             .unwrap();
@@ -537,7 +543,9 @@ fn cancel_then_new_request_rejects_late_old_success_and_failure() {
 fn idle_quit_does_not_start_unconfigured_automatic_work() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.auto_summarize.insert("absent".into());
+    runtime
+        .processing
+        .test_auto_summarize_insert("absent".into());
     assert!(!keep_awake(&runtime));
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     assert_eq!(quit_phase(&runtime), "ready");
@@ -1149,4 +1157,156 @@ fn ingest_microphone_pcm_fast_path_receipt_tracks_clean_and_dirty_transitions() 
     );
     assert!(paused["error"].is_null(), "{paused}");
     assert_eq!(paused["microphone"]["phase"], "paused");
+}
+
+#[test]
+fn cancelling_nonempty_microphone_recording_clears_speech_selection_and_quit_blockers() {
+    for cloud_deferred in [false, true] {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        if cloud_deferred {
+            let configured = dispatch(
+                &mut runtime,
+                json!({
+                    "type": "configure_provider",
+                    "apiKey": "deferred-cancel-test-key",
+                    "asrModel": "qwen-audio-3.1-asr-flash",
+                    "model": "deepseek-flash"
+                }),
+            );
+            assert!(configured["error"].is_null(), "{configured}");
+            let speech = dispatch(
+                &mut runtime,
+                json!({"type":"configure_speech","engine":"cloud"}),
+            );
+            assert!(speech["error"].is_null(), "{speech}");
+            let policy = dispatch(
+                &mut runtime,
+                json!({"type":"set_meeting_audio_policy","policy":"cloud_allowed"}),
+            );
+            assert!(policy["error"].is_null(), "{policy}");
+        } else {
+            dispatch(
+                &mut runtime,
+                json!({"type":"local_asr_readiness","state":"ready","message":"ready"}),
+            );
+        }
+        let started = dispatch(
+            &mut runtime,
+            json!({"type":"start_capture_mode","mode":"meeting"}),
+        );
+        assert!(started["error"].is_null(), "{started}");
+        let record_id = started["microphone"]["recordId"].as_str().unwrap().to_owned();
+        let session_id = started["microphone"]["sessionId"].as_str().unwrap().to_owned();
+        assert_eq!(
+            started["workspaces"]["liveMinutes"]["selectedRecordId"],
+            record_id
+        );
+        let ready = dispatch(
+            &mut runtime,
+            json!({"type":"microphone_started","recordId":record_id,"sessionId":session_id,"lane":"microphone","sampleRate":16_000}),
+        );
+        assert!(ready["error"].is_null(), "{ready}");
+
+        let chunk = vec![256i16; 320];
+        let receipt = runtime.ingest_microphone_pcm(MicrophonePcmChunk {
+            record_id: &record_id,
+            session_id: &session_id,
+            lane: "microphone",
+            sequence: 0,
+            samples: &chunk,
+            timing: None,
+            last_projected_now_sec: 0,
+            now: NOW,
+        });
+        assert_eq!(receipt.status, PcmIngestStatus::Accepted);
+        assert!(runtime.record(&record_id).is_some());
+        assert!(runtime.speech.test_sessions().contains_key(&record_id));
+
+        let opened = dispatch(&mut runtime, json!({"type":"select_record","recordId":record_id}));
+        assert_eq!(opened["section"], "detail");
+        assert_eq!(opened["selectedRecordId"], record_id);
+
+        let cancelling = dispatch(&mut runtime, json!({"type":"cancel_microphone"}));
+        assert!(cancelling["error"].is_null(), "{cancelling}");
+        let stopped = dispatch(
+            &mut runtime,
+            json!({"type":"microphone_stopped","recordId":record_id,"sessionId":session_id,"lane":"microphone","sequence":1}),
+        );
+        assert!(stopped["error"].is_null(), "{stopped}");
+        assert!(stopped["microphone"].is_null());
+        assert!(stopped["activeCapture"].is_null());
+        assert!(runtime.record(&record_id).is_none());
+        assert!(
+            runtime.speech.test_sessions().is_empty(),
+            "cloud_deferred={cloud_deferred}: cancelling a non-empty mic capture must remove its speech session"
+        );
+        assert!(
+            !runtime.quit_blocker_codes().contains(&"pending_captures"),
+            "cloud_deferred={cloud_deferred}: cancelled non-empty mic capture must not leave pending_captures quit blocker: {:?}",
+            runtime.quit_blocker_codes()
+        );
+        assert!(stopped["workspaces"]["liveMinutes"]["selectedRecordId"].is_null());
+        assert_ne!(stopped["section"], "detail");
+        assert!(stopped["selectedRecordId"].is_null());
+        assert!(runtime.selection.playback.record.is_none());
+
+        let quit = dispatch(&mut runtime, json!({"type":"request_quit"}));
+        assert_eq!(quit["lifecycle"]["quitPhase"], "ready");
+    }
+}
+
+#[test]
+fn retry_microphone_save_while_producer_active_sets_waiting_error_and_blocker() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let started = dispatch(
+        &mut runtime,
+        json!({"type":"start_microphone","inputId":"","includeSystem":false}),
+    );
+    assert!(started["error"].is_null(), "{started}");
+    let record_id = started["microphone"]["recordId"].as_str().unwrap().to_owned();
+    let session_id = started["microphone"]["sessionId"].as_str().unwrap().to_owned();
+    dispatch(
+        &mut runtime,
+        json!({"type":"microphone_started","recordId":record_id,"sessionId":session_id,"lane":"microphone","sampleRate":16_000}),
+    );
+    dispatch(&mut runtime, json!({"type":"stop_microphone"}));
+
+    for attempt in 0..2 {
+        let retry = dispatch(&mut runtime, json!({"type":"retry_microphone_save"}));
+        assert_eq!(
+            retry["error"], "正在等待音源停止并排空音频",
+            "attempt {attempt}: {retry}"
+        );
+        assert_eq!(
+            retry["microphone"]["error"], "正在等待音源停止并排空音频",
+            "attempt {attempt}: {retry}"
+        );
+        assert_eq!(
+            retry["activeCapture"]["error"], "正在等待音源停止并排空音频",
+            "attempt {attempt}: {retry}"
+        );
+        let actions = retry["activeCapture"]["actions"].as_array().unwrap();
+        assert!(
+            actions.contains(&json!("retry_save")),
+            "attempt {attempt} missing retry_save in actions: {actions:?}"
+        );
+        assert!(
+            runtime
+                .quit_blocker_codes()
+                .contains(&"microphone_save_error"),
+            "attempt {attempt} missing microphone_save_error in {:?}",
+            runtime.quit_blocker_codes()
+        );
+    }
+
+    let stopped = dispatch(
+        &mut runtime,
+        json!({"type":"microphone_stopped","recordId":record_id,"sessionId":session_id,"lane":"microphone","sequence":0}),
+    );
+    assert!(stopped["error"].is_null(), "{stopped}");
+    assert!(stopped["microphone"].is_null());
+    assert!(stopped["activeCapture"].is_null());
+    assert_eq!(runtime.quit_blocker_codes(), Vec::<&str>::new());
 }

@@ -1,5 +1,8 @@
-use crate::*;
-use serde_json::json;
+use crate::KoeRuntime;
+use koe_client_services::recording_assets;
+use koe_engine::product::{AnalysisState, RecordMode, RecordOrigin};
+use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Sandbox(PathBuf);
@@ -111,28 +114,29 @@ fn analysis_queue_retains_storage_failure_but_consumes_permanent_rejection() {
         json!({"type":"create_note","title":"Queue","text":"Keep the original source."}),
     );
     let id = note["selectedRecordId"].as_str().unwrap().to_string();
-    runtime.settings.deepseek =
-        crate::processing::provider_settings::CredentialSlotState::Ready {
-            secret: "   ".into(),
-        };
+    runtime
+        .processing
+        .test_set_deepseek_ready_secret("   ");
     let mut configuration = runtime.store_state().provider.clone();
     configuration.chat_endpoint = "https://remote.invalid/chat".into();
     runtime
         .commit(|w| w.configure_provider(configuration))
         .unwrap();
-    runtime.auto_summarize.insert(id.clone());
+    runtime
+        .processing
+        .test_auto_summarize_insert(id.clone());
     let path = dir.0.join("product-workspace.json");
     let saved = dir.0.join("saved.json");
     std::fs::rename(&path, &saved).unwrap();
     std::fs::create_dir(&path).unwrap();
     runtime.poll_timers(250, 1800000000);
-    assert!(runtime.auto_summarize.contains(&id));
+    assert!(runtime.processing.is_auto_summarize_queued(&id));
     std::fs::remove_dir(&path).unwrap();
     std::fs::rename(&saved, &path).unwrap();
     runtime.poll_timers(250, 1800000000);
     runtime.poll_timers(250, 1800000000);
-    assert!(runtime.auto_summarize.is_empty());
-    assert!(runtime.pending.is_empty());
+    assert!(runtime.processing.test_auto_summarize_snapshot().is_empty());
+    assert!(runtime.processing.test_pending_is_empty());
     assert!(matches!(
         runtime.record(&id).unwrap().analysis,
         AnalysisState::Failed { .. }
@@ -304,7 +308,7 @@ fn bean_meeting_stamps_record_mode() {
         .test_captures_mut()
         .push_back(koe_engine::session::CaptureEvent::Started { file_id: 91 });
     runtime.process_capture_events(1800000005).unwrap();
-    let live_id = runtime.captures.active.get(&91).cloned().unwrap();
+    let live_id = runtime.capture.test_active_captures().get(&91).cloned().unwrap();
     assert_eq!(
         runtime.record(&live_id).unwrap().mode,
         RecordMode::Meeting

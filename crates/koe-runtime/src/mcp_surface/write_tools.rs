@@ -6,10 +6,8 @@ use super::blocking::{
 };
 use super::{McpToolCallState, McpToolError};
 use crate::command::{AdapterEvent, DispatchMessage, HostIntent};
-use crate::*;
-use koe_engine::product::{
-    normalize_minutes_vocabulary, ItemKind, MAX_MINUTES_VOCABULARY_TERMS,
-};
+use crate::KoeRuntime;
+use koe_engine::product::{normalize_minutes_vocabulary, ItemKind, MAX_MINUTES_VOCABULARY_TERMS};
 
 pub(in crate::mcp_surface) fn call_write_tool(
     rt: &mut KoeRuntime,

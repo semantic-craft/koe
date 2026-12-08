@@ -3,8 +3,12 @@ mod dji;
 mod dji_case;
 mod replay;
 
-pub(crate) use dji::{DjiSettingInput, DjiSnapshotDto, DjiUsbAdapterEvent};
-pub(crate) use dji_case::{DjiRecordingSource, DjiVolumeBatch, DjiVolumeDescriptor};
+pub(crate) use custody::SaveRecordingContext;
+pub(crate) use dji::{
+    DjiSettingInput, DjiSnapshotDto, DjiTxRecordingIntent, DjiUsbAdapterEvent,
+    DjiUsbIngestOutcome, DjiUsbInput,
+};
+pub(crate) use dji_case::{AudioInventoryUpdate, DjiImportContext, DjiRecordingSource};
 pub(crate) use replay::BleReplay;
 
 use crate::observability::{
@@ -22,7 +26,6 @@ use koe_engine::{
     },
 };
 use serde::Serialize;
-use serde_json::Value;
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,6 +77,12 @@ pub(crate) struct DeviceHub {
     handshake_retried: bool,
     status_poll_elapsed_ms: u64,
     audio_inventory_cache: custody::AudioInventoryCache,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BeanControlOwner {
+    ThisDevice,
+    Released,
 }
 
 impl DeviceHub {
@@ -734,6 +743,18 @@ impl DeviceHub {
         self.tick(elapsed_ms, now)
     }
 
+    pub(crate) fn bean_control_owner(&self, ble_auto_connect: bool) -> BeanControlOwner {
+        let dev = self.view();
+        if !ble_auto_connect
+            && !dev.ble_connected
+            && matches!(dev.ble_connection_phase, ConnectionPhaseTag::Disconnected)
+        {
+            BeanControlOwner::Released
+        } else {
+            BeanControlOwner::ThisDevice
+        }
+    }
+
     pub(crate) fn drain_outbound_ble(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.outbound)
     }
@@ -951,17 +972,5 @@ impl DeviceHub {
 
     pub(crate) fn test_invalidate_audio_inventory(&self) {
         self.invalidate_audio_inventory_cache();
-    }
-}
-
-impl crate::KoeRuntime {
-    pub(crate) fn device_json(&self) -> Value {
-        let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
-        serde_json::to_value(
-            self.device
-                .snapshot_dtos(&self.root, &self.store, live_record_id, live_duration_ms)
-                .0,
-        )
-        .unwrap_or(Value::Null)
     }
 }

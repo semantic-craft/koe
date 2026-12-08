@@ -5,7 +5,7 @@ use self::case_import::{
     clean_verified_volume_files, recording_timestamp, ImportCache, ImportWorker, MountedCase,
 };
 use super::{transact_store, DeviceHub};
-use crate::{KoeRuntime, SpeechEngine};
+use crate::command::{DjiVolumeBatch, DjiVolumeDescriptor, TrackTranscriptionSpec};
 use koe_client_base::atomic_fs::{reject_symlink_path, write_atomic_private};
 use koe_client_services::{
     product_store::ProductStore,
@@ -14,6 +14,7 @@ use koe_client_services::{
 use koe_engine::dji::{align, import};
 use koe_engine::product::{
     AllDaySegment, CaptureLaneRecord, CaptureSpan, ProductRecord, RecordMode, RecordOrigin,
+    SpeechEngine,
 };
 use koe_engine::wav::{pcm16_wave_mono_window, pcm_wave_format_and_frames};
 use serde::{Deserialize, Serialize};
@@ -23,23 +24,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{mpsc::TryRecvError, Arc},
 };
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct DjiVolumeDescriptor {
-    volume_id: String,
-    label: String,
-    mount_path: PathBuf,
-    is_removable: bool,
-    relative_wav_paths: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct DjiVolumeBatch {
-    index: usize,
-    last: bool,
-}
 
 #[derive(Default)]
 struct VolumeScan {
@@ -204,7 +188,7 @@ struct ActiveImport {
 }
 
 #[derive(Default)]
-pub(super) enum AudioInventoryUpdate {
+pub(crate) enum AudioInventoryUpdate {
     #[default]
     None,
     Refresh,
@@ -212,21 +196,21 @@ pub(super) enum AudioInventoryUpdate {
 }
 
 #[derive(Default)]
-pub(super) struct ImportPoll {
-    changed: bool,
-    error: Option<String>,
-    notice: Option<String>,
-    inventory: AudioInventoryUpdate,
-    auto_transcribe_ids: Vec<String>,
-    store_reopen_required: bool,
+pub(crate) struct ImportPoll {
+    pub(crate) changed: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) notice: Option<String>,
+    pub(crate) inventory: AudioInventoryUpdate,
+    pub(crate) auto_transcribe_ids: Vec<String>,
+    pub(crate) store_reopen_required: bool,
 }
 
-struct DjiImportContext<'a> {
-    root: &'a Path,
-    store: &'a mut ProductStore,
-    tz_offset: Option<i32>,
-    is_active_mic_record: &'a dyn Fn(&str) -> bool,
-    cloud_asr_authorized: bool,
+pub(crate) struct DjiImportContext<'a> {
+    pub(crate) root: &'a Path,
+    pub(crate) store: &'a mut ProductStore,
+    pub(crate) tz_offset: Option<i32>,
+    pub(crate) is_active_mic_record: &'a dyn Fn(&str) -> bool,
+    pub(crate) cloud_asr_authorized: bool,
 }
 
 pub(super) enum DjiCasePreference {
@@ -576,7 +560,7 @@ impl DjiCase {
     fn transcription_tracks(
         &self,
         record: &ProductRecord,
-    ) -> Option<Vec<crate::TrackTranscriptionSpec>> {
+    ) -> Option<Vec<TrackTranscriptionSpec>> {
         let primary_slot = self.primary_tx_slot();
         let tx_lanes: Vec<&CaptureLaneRecord> = record
             .capture_lanes
@@ -586,7 +570,7 @@ impl DjiCase {
             })
             .collect();
         if !tx_lanes.is_empty() {
-            let specs: Vec<crate::TrackTranscriptionSpec> = tx_lanes
+            let specs: Vec<TrackTranscriptionSpec> = tx_lanes
                 .into_iter()
                 .filter_map(|lane| {
                     let asset_id = lane.asset_id.clone()?;
@@ -596,7 +580,7 @@ impl DjiCase {
                         .first()
                         .map_or(0, |span| span.start_ns / 1_000_000);
                     let speaker = import::dji_tx_speaker_label(slot, primary_slot).to_owned();
-                    Some(crate::TrackTranscriptionSpec {
+                    Some(TrackTranscriptionSpec {
                         asset_id,
                         offset_ms,
                         speaker,
@@ -612,7 +596,7 @@ impl DjiCase {
             .imported_tx_meta
             .contains_key(&record.aggregate.recording_id)
         {
-            return Some(vec![crate::TrackTranscriptionSpec {
+            return Some(vec![TrackTranscriptionSpec {
                 asset_id: record.aggregate.recording_id.clone(),
                 offset_ms: 0,
                 speaker: import::DJI_PRIMARY_SPEAKER_LABEL.to_owned(),
@@ -1188,7 +1172,7 @@ impl DeviceHub {
     pub(crate) fn dji_transcription_tracks(
         &self,
         record: &ProductRecord,
-    ) -> Option<Vec<crate::TrackTranscriptionSpec>> {
+    ) -> Option<Vec<TrackTranscriptionSpec>> {
         self.dji_case.transcription_tracks(record)
     }
 
@@ -1229,7 +1213,7 @@ impl DeviceHub {
         self.dji_case.queue_import(id, now, speech_engine, false)
     }
 
-    fn poll_dji_case_import(&mut self, ctx: DjiImportContext<'_>) -> ImportPoll {
+    pub(crate) fn poll_dji_case_import(&mut self, ctx: DjiImportContext<'_>) -> ImportPoll {
         if !self.dji_case.importing() {
             return ImportPoll::default();
         }
@@ -1273,80 +1257,6 @@ impl DeviceHub {
         } else {
             "没有符合三重核验条件的已入库文件，卡内原文件已全部保留".into()
         }))
-    }
-}
-
-impl KoeRuntime {
-    pub(crate) fn dji_volumes_changed(
-        &mut self,
-        volumes: Vec<DjiVolumeDescriptor>,
-        batch: Option<DjiVolumeBatch>,
-        now: u64,
-    ) -> Result<(), String> {
-        let engine = (!self.is_quitting() && !self.env.is_replay_mode())
-            .then(|| self.store.state().provider.speech_engine.clone());
-        self.device.handle_dji_volumes(volumes, batch, now, engine)
-    }
-    pub(crate) fn queue_case_import(&mut self, id: &str, now: u64) -> Result<(), String> {
-        let speech_engine = self.store.state().provider.speech_engine.clone();
-        self.device
-            .queue_dji_case_import(id, now, speech_engine, self.env.is_replay_mode())
-    }
-
-    pub(crate) fn poll_dji_import(&mut self) -> bool {
-        let cloud_asr_authorized =
-            self.ensure_meeting_audio_upload().is_ok() && !self.active_asr_key().is_empty();
-        let active_mic = self.active_capture.microphone();
-        let is_active_mic_record = |id: &str| active_mic.is_some_and(|m| m.owns_id(id));
-        let update = self.device.poll_dji_case_import(DjiImportContext {
-            root: &self.root,
-            store: &mut self.store,
-            tz_offset: self.env.tz_offset_secs(),
-            is_active_mic_record: &is_active_mic_record,
-            cloud_asr_authorized,
-        });
-        if update.store_reopen_required {
-            self.settings.mark_all_reopen_required();
-        }
-        if let Some(error) = update.error {
-            self.set_error(error);
-        }
-        if let Some(notice) = update.notice {
-            self.notice = Some(notice);
-        }
-        self.auto_transcribe.extend(update.auto_transcribe_ids);
-        match update.inventory {
-            AudioInventoryUpdate::Reconcile => self.reconcile_orphan_audio(),
-            AudioInventoryUpdate::Refresh => self.refresh_audio_storage_summary(),
-            AudioInventoryUpdate::None => {}
-        }
-        update.changed
-    }
-
-    /// Manually deletes ONLY verified-imported WAV files on a mounted DJI volume after
-    /// explicit two-step user confirmation. Every file must pass all 3 safety checks
-    /// immediately prior to unlinking:
-    /// (a) mounted volume continuity + anti-symlink `safe_wav` validation,
-    /// (b) fresh streaming SHA-256 of the source file on the TX volume,
-    /// (c) live Koe record (standalone or `dji_backup` lane) exists for `import-<sha256>`
-    ///     AND local `audio/import-<sha256>.wav` exists and passes `pcm_wave_duration`.
-    pub(crate) fn clean_verified_dji_volume(
-        &mut self,
-        volume_id: &str,
-        expected_count: Option<usize>,
-        confirm_token: &str,
-    ) -> Result<(), String> {
-        if let Some(notice) = self.device.clean_verified_dji_volume(
-            &self.root,
-            &self.store,
-            self.env.is_replay_mode(),
-            volume_id,
-            expected_count,
-            confirm_token,
-        )? {
-            self.notice = Some(notice);
-        }
-        Ok(())
     }
 }
 

@@ -3,7 +3,6 @@ use super::{
     dji_case::{DjiCasePreference, DjiCaseSnapshot},
     DeviceHub,
 };
-use crate::KoeRuntime;
 use chrono::{Datelike, FixedOffset, Local, TimeZone, Timelike};
 use koe_engine::dji::duml::{
     self, DjiAutoRecordMode, DjiChannelMode, DjiClockTime, DjiEvent, DjiNoiseCancellation,
@@ -398,8 +397,6 @@ impl DjiRuntime {
     pub(super) fn is_audio_ready(&self) -> bool {
         self.session.is_audio_ready()
     }
-    /// Returns `true` when RX is connected in Stereo mode with at least two online
-    /// non-charging transmitters ready for live desktop L/R physical track separation.
     pub(super) fn is_stereo_split_ready(&self) -> bool {
         let (rx, _) = self.session.receiver();
         let stereo = rx.is_some_and(|r| r.stereo());
@@ -450,7 +447,6 @@ impl DjiRuntime {
         }
     }
 
-    /// Returns sanitized complete frames for the boundary recorder and any DUML events.
     fn ingest_usb_packet(
         &mut self,
         hex: &str,
@@ -699,15 +695,22 @@ pub(crate) struct DjiPollOutcome {
     pub notice: Option<String>,
 }
 
-enum DjiTxRecordingIntent {
+pub(crate) enum DjiTxRecordingIntent {
     None,
     StartQuickNote,
     EndQuickNote,
 }
 
-enum DjiUsbInput<'a> {
+pub(crate) enum DjiUsbInput<'a> {
     Hex(&'a str),
     Bytes(&'a [u8]),
+}
+
+#[derive(Default)]
+pub(crate) struct DjiUsbIngestOutcome {
+    pub changed: bool,
+    pub safe_hex: String,
+    pub tx_recording_changes: Vec<(usize, bool)>,
 }
 
 impl DeviceHub {
@@ -778,19 +781,31 @@ impl DeviceHub {
         self.dji.clear_tx_quicknote_trigger_if_matches(record_id);
     }
 
-    fn ingest_dji_usb_input(
+    pub(crate) fn ingest_dji_usb_input(
         &mut self,
         input: DjiUsbInput<'_>,
         now: u64,
         offset: Option<i32>,
-    ) -> Result<(bool, String, Vec<DjiEvent>), String> {
-        match input {
-            DjiUsbInput::Hex(hex) => self.dji.ingest_usb_packet(hex, now, offset),
-            DjiUsbInput::Bytes(bytes) => self.dji.ingest_usb_bytes(bytes, now, offset),
-        }
+    ) -> Result<DjiUsbIngestOutcome, String> {
+        let (changed, safe_hex, events) = match input {
+            DjiUsbInput::Hex(hex) => self.dji.ingest_usb_packet(hex, now, offset)?,
+            DjiUsbInput::Bytes(bytes) => self.dji.ingest_usb_bytes(bytes, now, offset)?,
+        };
+        let tx_recording_changes = events
+            .into_iter()
+            .filter_map(|event| match event {
+                DjiEvent::TxInternalRecordingChanged { slot, active } => Some((slot, active)),
+                _ => None,
+            })
+            .collect();
+        Ok(DjiUsbIngestOutcome {
+            changed,
+            safe_hex,
+            tx_recording_changes,
+        })
     }
 
-    fn begin_dji_tx_recording_step(
+    pub(crate) fn begin_dji_tx_recording_step(
         &mut self,
         slot: usize,
         active: bool,
@@ -823,20 +838,18 @@ impl DeviceHub {
         }
     }
 
-    fn complete_dji_quicknote_start(&mut self, slot: usize, record_id: String) -> String {
-        self.dji.set_tx_quicknote_trigger(slot, record_id);
-        let hint = format!("DJI TX{} 内录键已启动桌面随心闪记", slot + 1);
+    pub(crate) fn complete_dji_quicknote(&mut self, slot: usize, record_id: Option<String>) -> String {
+        let hint = if let Some(record_id) = record_id {
+            self.dji.set_tx_quicknote_trigger(slot, record_id);
+            format!("DJI TX{} 内录键已启动桌面随心闪记", slot + 1)
+        } else {
+            format!("DJI TX{} 停止内录，已结束桌面随心闪记", slot + 1)
+        };
         self.dji.note_hint(&hint);
         hint
     }
 
-    fn complete_dji_quicknote_end(&mut self, slot: usize) -> String {
-        let hint = format!("DJI TX{} 停止内录，已结束桌面随心闪记", slot + 1);
-        self.dji.note_hint(&hint);
-        hint
-    }
-
-    fn reconcile_dji_auto_stereo(&mut self, locked: bool) -> Result<bool, String> {
+    pub(crate) fn reconcile_dji_auto_stereo(&mut self, locked: bool) -> Result<bool, String> {
         self.dji
             .update_auto_stereo(self.dji_case.auto_stereo_on_dual_tx(), locked)
     }
@@ -868,143 +881,5 @@ impl DeviceHub {
             error,
             notice,
         }
-    }
-}
-
-impl KoeRuntime {
-    fn apply_dji_usb_step(&mut self, now: u64, input: DjiUsbInput<'_>) -> (bool, u64) {
-        self.env.note_now_sec(now);
-        let entry = self.enter_runtime_step(now);
-        let now = self.env.effective_now(now, 0);
-        let (mut changed, safe, events) =
-            match self
-                .device
-                .ingest_dji_usb_input(input, now, self.env.tz_offset_secs())
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    self.set_error(error);
-                    (false, String::new(), Vec::new())
-                }
-            };
-        for event in events {
-            if let DjiEvent::TxInternalRecordingChanged { slot, active } = event {
-                changed |= self.handle_dji_tx_internal_recording_changed(slot, active, now);
-            }
-        }
-        let locked = !self.active_capture.is_idle() || self.is_bean_meeting_recording();
-        match self.device.reconcile_dji_auto_stereo(locked) {
-            Ok(stereo_changed) => changed |= stereo_changed,
-            Err(error) => {
-                self.set_error(error);
-                changed = true;
-            }
-        }
-        let step_changed = self.finish_runtime_step(entry, changed);
-        if !safe.is_empty() || step_changed {
-            self.flight_recorder.record(
-                crate::RuntimeInput::DispatchJson {
-                    command: serde_json::json!({"type":"dji_usb_packet","hex":safe}),
-                    now,
-                },
-                self.generation,
-            );
-        }
-        (step_changed, now)
-    }
-
-    pub(crate) fn ingest_dji_usb_bytes_inner(&mut self, bytes: &[u8], now: u64) -> bool {
-        self.apply_dji_usb_step(now, DjiUsbInput::Bytes(bytes)).0
-    }
-
-    pub(crate) fn dispatch_dji_packet(&mut self, hex: &str, now: u64) -> String {
-        let (_, eff_now) = self.apply_dji_usb_step(now, DjiUsbInput::Hex(hex));
-        self.snapshot_json(eff_now)
-    }
-
-    fn handle_dji_tx_internal_recording_changed(
-        &mut self,
-        slot: usize,
-        active: bool,
-        now: u64,
-    ) -> bool {
-        use crate::capture::{ActiveCaptureSession, SingleShotMode};
-        use crate::command::CaptureAction;
-
-        let active_idle = self.active_capture.is_idle();
-        let can_start = !self.is_quitting()
-            && !self.store.requires_reopen()
-            && self.dji_ready()
-            && active_idle
-            && !self.is_bean_meeting_recording();
-        let dji_input_id = can_start
-            .then(|| self.dji_audio_input().map(|input| input.id.clone()))
-            .flatten();
-        let quicknote_record_id = (self.active_capture.single_shot_mic_mode()
-            == Some(SingleShotMode::QuickNote))
-        .then(|| {
-            self.active_capture
-                .microphone()
-                .filter(|m| m.uses_dji_input())
-                .map(|m| m.current_record_id().to_owned())
-        })
-        .flatten();
-
-        match self.device.begin_dji_tx_recording_step(
-            slot,
-            active,
-            active_idle,
-            can_start && dji_input_id.is_some(),
-            quicknote_record_id.as_deref(),
-        ) {
-            DjiTxRecordingIntent::None => false,
-            DjiTxRecordingIntent::StartQuickNote => {
-                let Some(dji_input_id) = dji_input_id else {
-                    return false;
-                };
-                let include_system =
-                    self.platform.supports_system_audio && self.capture_studio.include_system_audio;
-                match self.build_microphone_session(dji_input_id, include_system, None, now, true)
-                {
-                    Ok(mut session) => {
-                        session.set_dji_tx_slot(slot);
-                        let record_id = session.current_record_id().to_owned();
-                        self.active_capture = ActiveCaptureSession::SingleShotMic {
-                            session: Box::new(session),
-                            mode: Some(SingleShotMode::QuickNote),
-                        };
-                        self.notice = Some(self.device.complete_dji_quicknote_start(slot, record_id));
-                        true
-                    }
-                    Err(_) => false,
-                }
-            }
-            DjiTxRecordingIntent::EndQuickNote => {
-                if self.capture_action(CaptureAction::End, None).is_ok() {
-                    self.notice = Some(self.device.complete_dji_quicknote_end(slot));
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    pub(crate) fn poll_dji(&mut self, elapsed: u64) -> bool {
-        use crate::capture::microphone::Phase;
-        let recording = self.active_capture.microphone().is_some_and(|m| {
-            matches!(m.phase, Phase::Starting | Phase::Recording) && m.uses_dji_input()
-        });
-        let (changed, pause) = self.device.poll_dji_tick(elapsed, recording);
-        let pause_ok = pause.then(|| self.pause_microphone().is_ok());
-        let locked = !self.active_capture.is_idle() || self.is_bean_meeting_recording();
-        let outcome = self.device.finish_dji_poll(locked, pause_ok);
-        if let Some(error) = outcome.error {
-            self.set_error(error);
-        }
-        if let Some(notice) = outcome.notice {
-            self.notice = Some(notice);
-        }
-        changed || outcome.changed
     }
 }

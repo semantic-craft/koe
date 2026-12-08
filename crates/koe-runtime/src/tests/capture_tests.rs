@@ -1,6 +1,10 @@
-use crate::*;
+pub(super) use crate::{KoeRuntime, MicrophonePcmChunk, PcmIngestStatus, RecordQuery};
+pub(super) use koe_client_services::recording_assets;
+pub(super) use koe_engine::product::AnalysisState;
+pub(super) use serde_json::Value;
 pub(super) use std::fs;
 use std::net::{TcpListener, TcpStream};
+pub(super) use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -710,7 +714,7 @@ fn hardware_stop_with_zero_live_slices_auto_pulls_offline_audio_into_live_record
     assert!(runtime.device.test_session().has_disk_custody(802));
     runtime.drive_analysis_queue();
     assert!(
-        !runtime.pending.is_empty(),
+        !runtime.processing.test_pending_is_empty(),
         "offline audio needs transcription when no live PCM arrived"
     );
     let stream = accept_before_deadline(&listener);
@@ -742,10 +746,10 @@ fn local_capture_is_not_uploaded_automatically_when_cloud_is_enabled_before_stop
     runtime.poll_timers(2_000, NOW + 2);
     poll_until(&mut runtime, |runtime| {
         recording_assets::audio_path(&dir.0, &id).unwrap().exists()
-            && runtime.captures.sessions.is_empty()
+            && runtime.speech.test_sessions().is_empty()
     });
     assert!(
-        runtime.pending.is_empty(),
+        runtime.processing.test_pending_is_empty(),
         "cancelled capture was automatically queued for cloud transcription"
     );
     drop(runtime);
@@ -919,7 +923,7 @@ fn local_only_words_are_durable_before_hardware_stop() {
         2
     );
     assert!(runtime.snapshot(NOW)["liveCaption"].is_null());
-    assert!(runtime.auto_summarize.contains(&id));
+    assert!(runtime.processing.is_auto_summarize_queued(&id));
     assert_eq!(runtime.snapshot(NOW)["lifecycle"]["quitPhase"], "ready");
     command(
         &mut runtime,
@@ -1134,13 +1138,7 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
             &mut runtime,
             json!({"type":"local_asr_readiness","state":"ready","message":"本机识别已就绪"}),
         );
-        runtime.active_capture = crate::capture::ActiveCaptureSession::AllDay {
-            run: crate::capture::AllDayRun {
-                id: "bean-error-run".into(),
-                stopping: false,
-            },
-            source: crate::capture::AllDayActiveSource::Bean,
-        };
+        runtime.capture.test_set_all_day_bean("bean-error-run");
         let (id, operation) = if with_audio {
             prepare_capture(&mut runtime, 950, true);
             runtime.ingest_ble_chunk(&slices(0..1), NOW);
@@ -1194,7 +1192,7 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
             runtime.snapshot(NOW + 3)["workspaces"]["allDay"]["isActive"],
             false
         );
-        assert!(runtime.captures.sessions.is_empty());
+        assert!(runtime.speech.test_sessions().is_empty());
         let quit = command(&mut runtime, json!({"type":"request_quit"}));
         assert_eq!(quit["lifecycle"]["quitPhase"], "ready");
         let expected_audio = if with_audio {
@@ -1237,13 +1235,7 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
 fn all_day_bean_segments_keep_distinct_assets_and_partial_custody_after_reopen() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.active_capture = crate::capture::ActiveCaptureSession::AllDay {
-        run: crate::capture::AllDayRun {
-            id: "bean-run".into(),
-            stopping: false,
-        },
-        source: crate::capture::AllDayActiveSource::Bean,
-    };
+    runtime.capture.test_set_all_day_bean("bean-run");
     prepare_capture(&mut runtime, 950, true);
     for start in (0..15000).step_by(100) {
         runtime.ingest_ble_chunk(&slices(start..start + 100), NOW);

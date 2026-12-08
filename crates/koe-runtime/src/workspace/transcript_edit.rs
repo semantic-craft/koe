@@ -1,26 +1,18 @@
-use crate::*;
+use crate::command::source_ref;
+use crate::KoeRuntime;
+use koe_engine::product::{ProductError, RecordOrigin, SpeakerName, TranscriptEditReceipt};
 
 impl KoeRuntime {
     pub(crate) fn record_custody_busy_reason(&self, id: &str) -> Option<&'static str> {
-        if self.active_capture.microphone().is_some_and(|m| m.owns_id(id)) {
-            return Some("录音仍在进行或等待保存，完成后才能");
-        }
-        let in_captures = self.captures.active.values().any(|rid| rid == id)
-            || self.captures.sessions.contains_key(id)
-            || self.captures.targets.iter().any(|(_, rid)| rid == id);
-        if in_captures {
-            return Some("这条录音正在同步或保存中，请等待完成后再");
-        }
         let bean_file_id = self
             .store
             .record(id)
             .filter(|r| r.origin == RecordOrigin::Bean && r.aggregate.file_id > 0)
             .map(|r| r.aggregate.file_id);
-        let capture_busy = bean_file_id.is_some_and(|fid| {
-            self.captures.active.contains_key(&fid)
-                || self.captures.targets.iter().any(|(f, _)| *f == fid)
-        });
-        if capture_busy || self.device.is_record_in_flight(id, bean_file_id) {
+        if let Some(reason) = self.capture.custody_busy_reason(id, bean_file_id, &self.speech) {
+            return Some(reason);
+        }
+        if self.device.is_record_in_flight(id, bean_file_id) {
             return Some("这条录音正在同步或保存中，请等待完成后再");
         }
         None
@@ -43,19 +35,7 @@ impl KoeRuntime {
         record
             .ensure_transcript_editable()
             .map_err(|e| e.to_string())?;
-        let transcription_pending = self
-            .pending
-            .values()
-            .any(|work| matches!(work, PendingWork::Transcription(key) if key.record_id == id))
-            || self.completed.iter().any(|event| {
-                event.record_id == id
-                    && matches!(
-                        self.pending.get(&event.operation_id),
-                        Some(PendingWork::Transcription(_))
-                    )
-            })
-            || self.auto_transcribe.contains(id);
-        if transcription_pending {
+        if self.processing.is_transcription_pending(id) {
             return Err("这条录音正在转写中，请等待完成后再编辑原文".into());
         }
         Ok(())

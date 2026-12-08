@@ -1,9 +1,9 @@
 use crate::{
-    capture::{live_minutes::SourceView, microphone::Phase},
-    projection::{WorkspaceItemDto, WorkspaceProjection},
-    *,
+    projection::{live_minutes::SourceView, WorkspaceItemDto, WorkspaceProjection},
+    KoeRuntime,
 };
 use chrono::NaiveDate;
+use koe_engine::product::{build_day_timeline, DayTimelineSpan, ProductRecord, RecordMode};
 use serde::Serialize;
 use std::collections::BTreeSet;
 
@@ -138,21 +138,13 @@ impl KoeRuntime {
             ..
         } = *context;
         let can_control = !self.is_quitting() && !self.store.requires_reopen();
-        let is_active = self.active_capture.all_day_run().is_some();
-        let is_paused = is_active
-            && self
-                .active_capture
-                .microphone()
-                .is_some_and(|m| m.phase == Phase::Paused);
-        let can_pause = can_control
-            && is_active
-            && self
-                .active_capture
-                .microphone()
-                .is_some_and(|m| m.can_pause());
+        let cap = self.capture.view();
+        let is_active = cap.all_day_active;
+        let is_paused = is_active && cap.mic_is_paused;
+        let can_pause = can_control && is_active && cap.mic_can_pause;
         let can_resume = can_control && is_paused;
         let source_label = if is_active {
-            if self.active_capture.all_day_is_microphone() {
+            if cap.all_day_is_mic {
                 microphone.map_or_else(
                     || capture_selection.label.clone(),
                     |m| m.input_label.clone(),
@@ -236,7 +228,7 @@ impl KoeRuntime {
         (
             AllDayWorkspaceDto {
                 is_active,
-                can_start: can_control && self.can_start_capture_mode(capture_selection),
+                can_start: can_control && capture_selection.can_start && cap.is_idle,
                 is_paused,
                 can_pause,
                 can_resume,

@@ -1,18 +1,8 @@
-use serde::Deserialize;
 use std::collections::VecDeque;
 
 pub(super) const MAX_PCM_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 const DRAIN_PCM_BYTES: usize = 256 * 1024;
-
-#[derive(Clone, Copy, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Readiness {
-    Preparing,
-    Ready,
-    #[default]
-    Unavailable,
-}
 
 /// Typed outbound instruction queued for the native Apple speech adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,33 +91,21 @@ impl LocalAsrEffect {
     }
 }
 
-pub(crate) struct LocalAsr {
-    pub state: Readiness,
-    pub message: String,
+#[derive(Default)]
+pub(super) struct LocalAsr {
     effects: VecDeque<LocalAsrEffect>,
     pcm_bytes: usize,
 }
 
-impl Default for LocalAsr {
-    fn default() -> Self {
-        Self {
-            state: Readiness::Unavailable,
-            message: "当前宿主未提供本机语音识别".into(),
-            effects: VecDeque::new(),
-            pcm_bytes: 0,
-        }
-    }
-}
-
 impl LocalAsr {
-    pub fn start(&mut self, operation_id: u64) {
+    pub(super) fn start(&mut self, operation_id: u64) {
         self.effects.push_back(LocalAsrEffect::Start {
             operation_id,
             locale: "zh-CN",
         });
     }
 
-    pub fn audio(&mut self, operation_id: u64, bytes: &[u8]) -> Result<(), String> {
+    pub(super) fn audio(&mut self, operation_id: u64, bytes: &[u8]) -> Result<(), String> {
         let aligned_len = bytes.len() - (bytes.len() % 2);
         if self.pcm_bytes.saturating_add(aligned_len) > MAX_PCM_BYTES {
             return Err("本机识别音频队列已满，原始录音仍会保留".into());
@@ -142,12 +120,12 @@ impl LocalAsr {
         Ok(())
     }
 
-    pub fn finish(&mut self, operation_id: u64) {
+    pub(super) fn finish(&mut self, operation_id: u64) {
         self.effects
             .push_back(LocalAsrEffect::Finish { operation_id });
     }
 
-    pub fn complete(&mut self, operation_id: u64) {
+    pub(super) fn complete(&mut self, operation_id: u64) {
         self.effects
             .retain(|effect| effect.operation_id() != operation_id);
         self.pcm_bytes = self
@@ -157,13 +135,13 @@ impl LocalAsr {
             .sum();
     }
 
-    pub fn cancel(&mut self, operation_id: u64) {
+    pub(super) fn cancel(&mut self, operation_id: u64) {
         self.complete(operation_id);
         self.effects
             .push_back(LocalAsrEffect::Cancel { operation_id });
     }
 
-    pub fn drain_effects(&mut self) -> Vec<LocalAsrEffect> {
+    pub(super) fn drain_effects(&mut self) -> Vec<LocalAsrEffect> {
         let mut batch = Vec::new();
         let mut pcm_bytes = 0;
         while let Some(effect) = self.effects.front() {
@@ -180,7 +158,7 @@ impl LocalAsr {
         batch
     }
 
-    pub fn drain_binary(&mut self) -> Vec<u8> {
+    pub(super) fn drain_binary(&mut self) -> Vec<u8> {
         let batch = self.drain_effects();
         if batch.is_empty() {
             return Vec::new();

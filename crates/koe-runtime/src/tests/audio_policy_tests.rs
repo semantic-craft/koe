@@ -1,9 +1,11 @@
-use crate::*;
+use crate::{drive_mcp_tool_blocking, KoeRuntime, RecordQuery};
+use koe_engine::product::{AnalysisStage, AnalysisState, RecordOrigin, SpeechEngine};
 use koe_engine::session::CaptureEvent;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     fs,
     net::TcpListener,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::Duration,
@@ -79,7 +81,7 @@ fn file_upload_is_blocked(automatic: bool) {
     policy(&mut runtime, "local_only");
     let id = imported(&mut runtime, &dir.0);
     if automatic {
-        runtime.auto_transcribe.insert(id.clone());
+        runtime.processing.test_auto_transcribe_insert(id.clone());
         runtime.drive_analysis_queue();
     } else {
         dispatch(&mut runtime, json!({"type":"transcribe","recordId":id}));
@@ -140,7 +142,7 @@ fn policy_survives_restart_and_provider_edits() {
 fn switching_policy_discards_queued_uploads_without_resuming_them() {
     let (dir, mut runtime, listener) = setup();
     let id = imported(&mut runtime, &dir.0);
-    runtime.auto_transcribe.insert(id);
+    runtime.processing.test_auto_transcribe_insert(id);
     policy(&mut runtime, "local_only");
     policy(&mut runtime, "cloud_allowed");
     runtime.drive_analysis_queue();
@@ -158,13 +160,13 @@ fn revoked_attempt_cannot_write_late_results_after_policy_is_restored() {
         .transact(|w| w.begin_analysis(&id, AnalysisStage::Transcribing))
         .unwrap();
     runtime
-        .pending
-        .insert(1, PendingWork::Transcription(key.clone()));
+        .processing
+        .test_queue_pending_transcription(1, key.clone());
     policy(&mut runtime, "local_only");
     policy(&mut runtime, "cloud_allowed");
     runtime
-        .completed
-        .push_back(koe_client_providers::ProviderEvent {
+        .processing
+        .test_push_completed(koe_client_providers::ProviderEvent {
             operation_id: 1,
             record_id: id.clone(),
             result: Ok(koe_client_providers::ProviderOutput::Transcript {
@@ -305,7 +307,7 @@ fn start_waiting_audio(
             },
         ]);
         runtime.process_capture_events(NOW).unwrap();
-        runtime.captures.active[&999].clone()
+        runtime.capture.test_active_captures()[&999].clone()
     } else {
         let id = imported(runtime, root);
         let result = dispatch(runtime, json!({"type":"transcribe","recordId":id}));
@@ -517,7 +519,7 @@ fn local_only_keeps_text_summary_and_ask_available() {
                 .unwrap()
                 .contains("Mina")
         );
-        wait_result(&mut runtime, |r| r.pending.is_empty());
+        wait_result(&mut runtime, |r| r.processing.view(&r.store).pending_count == 0);
         assert!(
             runtime.snapshot(NOW)["error"].is_null(),
             "{}",
@@ -590,7 +592,7 @@ fn refused_audio_submission_does_not_cancel_the_active_text_request() {
     let _ = asr_server.join();
     chat_release.send(()).unwrap();
     chat_server.join().unwrap();
-    wait_result(&mut runtime, |r| r.pending.is_empty());
+    wait_result(&mut runtime, |r| r.processing.view(&r.store).pending_count == 0);
     assert_eq!(runtime.snapshot(NOW)["ask"]["phase"], "ready");
 }
 
@@ -667,15 +669,17 @@ fn wave_a3_local_only_keeps_effective_local_asr_queue() {
     drop(runtime);
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
     // Cloud interrupted work is deliberately not recovered; enqueue it as ordinary waiting work.
-    runtime.auto_transcribe.insert("cloud-pending".into());
-    assert_eq!(runtime.auto_transcribe.len(), 3);
+    runtime
+        .processing
+        .test_auto_transcribe_insert("cloud-pending".into());
+    assert_eq!(runtime.processing.test_auto_transcribe_len(), 3);
     // Apply policy without driving the scheduler until Apple becomes ready.
     runtime.set_meeting_audio_policy("local_only").unwrap();
     assert_eq!(
         runtime
-            .auto_transcribe
-            .iter()
-            .map(String::as_str)
+            .processing
+            .test_auto_transcribe_snapshot()
+            .into_iter()
             .collect::<Vec<_>>(),
         vec!["apple-pending", "downloaded-pending"]
     );

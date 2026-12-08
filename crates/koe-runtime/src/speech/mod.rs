@@ -1,16 +1,21 @@
 mod apple;
+mod dji_bleed;
 mod live;
 pub(crate) mod local_asr;
 mod models;
 #[cfg(test)]
 mod tests;
 
-use crate::*;
-use local_asr::{LocalPhase, LocalSession, Readiness, MAX_MESSAGE_BYTES};
+pub(crate) use dji_bleed::{merge_segments, SpeakerEnergy};
+use crate::command::{CaptureOrigin, JobSequence, Readiness};
 use koe_client_providers::{
     LiveEvent, LiveTranscription, OfflineSpeechWorker, ProviderConfig,
 };
-use std::collections::VecDeque;
+use koe_client_services::product_store::ProductStore;
+use koe_engine::product::{AnalysisStage, AnalysisState, ProductRecord, RequestKey, SpeechEngine, DEFAULT_ASR_MODEL};
+use local_asr::{LocalPhase, LocalSession};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
 
 const WINDOW_SAMPLES: usize = 16_000 * 15;
 const MAX_PENDING_WINDOWS: usize = 4;
@@ -28,10 +33,59 @@ pub struct LocalSpeechJobView {
     pub engine: String,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum CaptureOrigin {
-    Microphone,
-    Bean,
+#[derive(PartialEq, Eq)]
+pub(crate) struct SpeechSessionFingerprint {
+    pub id: String,
+    pub source: Option<u8>,
+    pub terminal: bool,
+    pub deferred_batch: bool,
+    pub draining: bool,
+    pub drafts: Vec<String>,
+}
+
+pub(crate) struct SpeechHost<'a> {
+    pub store: &'a mut ProductStore,
+    pub job_seq: &'a mut JobSequence,
+    pub replay_mode: bool,
+    pub cloud_configured: bool,
+    pub upload_blocked: Option<&'a str>,
+    pub asr_key: &'a str,
+    pub notice: &'a mut Option<String>,
+    pub error_out: &'a mut Option<String>,
+}
+
+pub(crate) enum LocalAsrInput {
+    Readiness {
+        state: Readiness,
+        message: String,
+    },
+    Result {
+        operation_id: u64,
+        text: String,
+        start_ms: u64,
+        end_ms: u64,
+        is_final: bool,
+    },
+    Finished {
+        operation_id: u64,
+    },
+    Failed {
+        operation_id: u64,
+        message: String,
+    },
+}
+
+pub(crate) enum SpeechModelCommand<'a> {
+    Configure {
+        engine: &'a str,
+        model_id: Option<String>,
+        replay_mode: bool,
+    },
+    Prepare {
+        model_id: &'a str,
+        replay_mode: bool,
+    },
+    Cancel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,54 +140,53 @@ pub(crate) struct SpeechSession {
     pub(in crate::speech) active_speaker: Option<String>,
     pub(in crate::speech) track_base_offset_ms: u64,
     pub(in crate::speech) queued_file_tracks: VecDeque<FileSpeechTrack>,
-    pub(in crate::speech) track_energy: Vec<crate::processing::dji_bleed::SpeakerEnergy>,
+    pub(in crate::speech) track_energy: Vec<SpeakerEnergy>,
     pub(in crate::speech) collected_finals: Vec<koe_client_providers::TranscriptSegment>,
     pub(in crate::speech) results: VecDeque<LiveEvent>,
-    pub(crate) minutes_schedule: crate::capture::live_minutes::LiveMinutesSchedule,
     pub saved: bool,
     pub captured_pcm_bytes: u64,
 }
 
 impl SpeechSession {
-    pub(crate) const fn is_terminal(&self) -> bool {
+    fn is_terminal(&self) -> bool {
         self.phase.is_terminal()
     }
 
-    pub(crate) const fn is_draining(&self) -> bool {
+    fn is_draining(&self) -> bool {
         matches!(self.phase, SpeechPhase::Draining)
     }
 
-    pub(crate) fn capture_source(&self) -> Option<CaptureOrigin> {
+    fn capture_source(&self) -> Option<CaptureOrigin> {
         self.source
     }
 
-    pub(in crate::speech) const fn is_cloud(&self) -> bool {
+    fn is_cloud(&self) -> bool {
         matches!(
             self.backend,
             SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch
         )
     }
 
-    pub(in crate::speech) const fn is_apple(&self) -> bool {
+    fn is_apple(&self) -> bool {
         matches!(self.backend, SpeechBackend::AppleLocal { .. })
     }
 
-    pub(in crate::speech) const fn is_downloaded(&self) -> bool {
+    fn is_downloaded(&self) -> bool {
         matches!(self.backend, SpeechBackend::DownloadedLocal { .. })
     }
 
-    pub(in crate::speech) const fn is_local(&self) -> bool {
+    fn is_local(&self) -> bool {
         matches!(
             self.backend,
             SpeechBackend::AppleLocal { .. } | SpeechBackend::DownloadedLocal { .. }
         )
     }
 
-    pub(in crate::speech) const fn is_file_backed(&self) -> bool {
+    fn is_file_backed(&self) -> bool {
         self.source.is_none()
     }
 
-    pub(in crate::speech) fn local_job_view(&self, record_id: &str) -> Option<LocalSpeechJobView> {
+    fn local_job_view(&self, record_id: &str) -> Option<LocalSpeechJobView> {
         if self.is_terminal() {
             return None;
         }
@@ -161,11 +214,11 @@ impl SpeechSession {
         })
     }
 
-    pub(crate) const fn is_deferred_batch(&self) -> bool {
+    fn is_deferred_batch(&self) -> bool {
         matches!(self.backend, SpeechBackend::CloudDeferredBatch)
     }
 
-    pub(in crate::speech) const fn provider_label(&self) -> &'static str {
+    fn provider_label(&self) -> &'static str {
         match self.backend {
             SpeechBackend::AppleLocal { .. } => "apple-speech",
             SpeechBackend::DownloadedLocal { .. } => "downloaded-speech",
@@ -173,7 +226,7 @@ impl SpeechSession {
         }
     }
 
-    pub(in crate::speech) fn local_operations(&self) -> Option<&BTreeMap<u64, LocalSession>> {
+    fn local_operations(&self) -> Option<&BTreeMap<u64, LocalSession>> {
         match &self.backend {
             SpeechBackend::AppleLocal { operations, .. }
             | SpeechBackend::DownloadedLocal { operations, .. } => Some(operations),
@@ -181,7 +234,7 @@ impl SpeechSession {
         }
     }
 
-    pub(in crate::speech) fn local_operations_mut(
+    fn local_operations_mut(
         &mut self,
     ) -> Option<&mut BTreeMap<u64, LocalSession>> {
         match &mut self.backend {
@@ -191,27 +244,26 @@ impl SpeechSession {
         }
     }
 
-    pub(in crate::speech) fn clear_live_draft(&mut self) {
-        if let SpeechBackend::CloudLive { live_draft, .. } = &mut self.backend {
+    fn reset_live_buffers(&mut self, drop_stream: bool, clear_local_pcm: bool) {
+        if let SpeechBackend::CloudLive {
+            stream, live_draft, ..
+        } = &mut self.backend
+        {
+            if drop_stream {
+                *stream = None;
+            }
             live_draft.clear();
         }
-    }
-
-    pub(in crate::speech) fn drop_cloud_stream(&mut self) {
-        if let SpeechBackend::CloudLive { stream, .. } = &mut self.backend {
-            *stream = None;
+        if clear_local_pcm {
+            match &mut self.backend {
+                SpeechBackend::AppleLocal { pcm, .. } => pcm.clear(),
+                SpeechBackend::DownloadedLocal { pcm, .. } => *pcm = Vec::new(),
+                SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
+            }
         }
     }
 
-    pub(in crate::speech) fn clear_local_pcm(&mut self) {
-        match &mut self.backend {
-            SpeechBackend::AppleLocal { pcm, .. } => pcm.clear(),
-            SpeechBackend::DownloadedLocal { pcm, .. } => *pcm = Vec::new(),
-            SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
-        }
-    }
-
-    pub(in crate::speech) fn set_consumed_samples(&mut self, samples: u64) {
+    fn set_consumed_samples(&mut self, samples: u64) {
         match &mut self.backend {
             SpeechBackend::AppleLocal {
                 consumed_samples, ..
@@ -223,7 +275,7 @@ impl SpeechSession {
         }
     }
 
-    pub(in crate::speech) fn has_inflight_work(&self) -> bool {
+    pub(super) fn has_inflight_work(&self) -> bool {
         match &self.backend {
             SpeechBackend::CloudLive { stream, .. } => stream.is_some(),
             SpeechBackend::CloudDeferredBatch => false,
@@ -236,7 +288,7 @@ impl SpeechSession {
         }
     }
 
-    pub(crate) fn drafts(&self) -> impl Iterator<Item = &str> {
+    fn drafts(&self) -> impl Iterator<Item = &str> {
         let (live, ops): (Option<&str>, Option<&BTreeMap<u64, LocalSession>>) = match &self.backend
         {
             SpeechBackend::CloudLive { live_draft, .. } => (
@@ -267,14 +319,43 @@ pub(in crate::speech) struct ModelPreparation {
     pub(in crate::speech) cancelled: bool,
 }
 
-pub(crate) struct SpeechState {
-    pub(in crate::speech) worker: Option<OfflineSpeechWorker>,
-    pub(in crate::speech) worker_error: Option<String>,
-    pub(in crate::speech) loaded_model_id: Option<String>,
-    pub(in crate::speech) preparation: Option<ModelPreparation>,
-    pub(in crate::speech) apple_owner: Option<u64>,
-    pub(in crate::speech) models: BTreeMap<String, ModelState>,
+pub(crate) struct SpeechView {
+    pub session_count: usize,
+    pub has_sessions: bool,
+    pub caption_revision: u64,
+    pub local_asr_unavailable: bool,
 }
+
+pub(crate) struct SpeechRecordStatus<'a> {
+    pub has_session: bool,
+    pub is_active: bool,
+    pub is_active_capture: bool,
+    pub draft: Option<&'a str>,
+    pub captured_pcm_ms: u64,
+}
+
+pub(crate) struct SpeechSessionSummary<'a> {
+    pub id: &'a String,
+    pub source: Option<CaptureOrigin>,
+    pub is_terminal: bool,
+    pub is_cloud: bool,
+    pub drafts: Vec<&'a str>,
+}
+
+pub(crate) struct SpeechState {
+    worker: Option<OfflineSpeechWorker>,
+    worker_error: Option<String>,
+    loaded_model_id: Option<String>,
+    preparation: Option<ModelPreparation>,
+    apple_owner: Option<u64>,
+    models: BTreeMap<String, ModelState>,
+    sessions: BTreeMap<String, SpeechSession>,
+    local_asr: local_asr::LocalAsr,
+    local_asr_state: Readiness,
+    local_asr_message: String,
+    caption_revision: u64,
+}
+
 impl SpeechState {
     pub fn new(root: &Path) -> Self {
         let (worker, worker_error) = match OfflineSpeechWorker::new(root.join("speech-models")) {
@@ -288,84 +369,97 @@ impl SpeechState {
             preparation: None,
             apple_owner: None,
             models: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            local_asr: local_asr::LocalAsr::default(),
+            local_asr_state: Readiness::Unavailable,
+            local_asr_message: "当前宿主未提供本机语音识别".into(),
+            caption_revision: 0,
         }
     }
-}
-pub(crate) fn record_effective_speech_engine<'a>(
-    record: &'a ProductRecord,
-    configured_engine: &'a SpeechEngine,
-) -> &'a SpeechEngine {
-    if matches!(
-        record.analysis,
-        AnalysisState::Interrupted {
-            stage: None | Some(AnalysisStage::Transcribing),
-            ..
-        }
-    ) {
-        record.speech_engine.as_ref().unwrap_or(configured_engine)
-    } else {
-        configured_engine
-    }
-}
 
-impl KoeRuntime {
-    /// Returns read-only views of all active on-device speech transcription sessions.
-    #[must_use]
-    pub fn active_local_speech_jobs(&self) -> Vec<LocalSpeechJobView> {
-        self.captures
-            .sessions
+    pub(crate) fn view(&self) -> SpeechView {
+        SpeechView {
+            session_count: self.sessions.len(),
+            has_sessions: !self.sessions.is_empty(),
+            caption_revision: self.caption_revision,
+            local_asr_unavailable: self.local_asr_state == Readiness::Unavailable,
+        }
+    }
+
+    pub(crate) fn record_status(&self, id: &str) -> SpeechRecordStatus<'_> {
+        let session = self.sessions.get(id);
+        SpeechRecordStatus {
+            has_session: session.is_some(),
+            is_active: session.is_some_and(|s| !s.is_terminal()),
+            is_active_capture: session
+                .is_some_and(|s| !s.is_terminal() && s.capture_source().is_some()),
+            draft: session.and_then(|s| s.drafts().next()),
+            captured_pcm_ms: session.map_or(0, |s| s.captured_pcm_bytes / 32),
+        }
+    }
+
+    pub(crate) fn mark_saved(&mut self, id: &str, only_if_unsaved: bool) -> bool {
+        if let Some(session) = self.sessions.get_mut(id) {
+            if !only_if_unsaved || !session.saved {
+                session.saved = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn session_summaries(&self) -> Vec<SpeechSessionSummary<'_>> {
+        self.sessions
+            .iter()
+            .map(|(id, s)| SpeechSessionSummary {
+                id,
+                source: s.capture_source(),
+                is_terminal: s.is_terminal(),
+                is_cloud: s.is_cloud(),
+                drafts: s.drafts().collect(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn projection_fingerprint(&self) -> Vec<SpeechSessionFingerprint> {
+        self.sessions
+            .iter()
+            .map(|(id, s)| SpeechSessionFingerprint {
+                id: id.clone(),
+                source: s.capture_source().map(|source| source as u8),
+                terminal: s.is_terminal(),
+                deferred_batch: s.is_deferred_batch(),
+                draining: s.is_draining(),
+                drafts: s.drafts().map(str::to_owned).collect(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn active_local_speech_jobs(&self) -> Vec<LocalSpeechJobView> {
+        self.sessions
             .iter()
             .filter_map(|(record_id, session)| session.local_job_view(record_id))
             .collect()
     }
 
-    pub(crate) fn has_active_file_speech_session(&self) -> bool {
-        self.captures
-            .sessions
-            .values()
-            .any(|s| !s.is_terminal() && s.is_local() && s.is_file_backed())
-    }
-
-    fn downloaded_worker_outstanding(&self) -> usize {
-        self.speech
-            .worker
-            .as_ref()
-            .map_or(0, OfflineSpeechWorker::outstanding)
-    }
-
-    pub(super) fn tracked_downloaded_operation_count(&self) -> usize {
-        self.captures
-            .sessions
-            .values()
-            .filter(|s| s.is_downloaded())
-            .map(|s| s.local_operations().map_or(0, BTreeMap::len))
-            .sum()
-    }
-
-    fn active_downloaded_operation_count(&self) -> usize {
-        self.tracked_downloaded_operation_count()
-            .max(self.downloaded_worker_outstanding())
-    }
-
-    fn is_downloaded_speech_busy(&self) -> bool {
-        self.speech.preparation.is_some()
-            || self.active_downloaded_operation_count() > 0
-            || self
-                .captures
-                .sessions
-                .values()
-                .any(|s| !s.is_terminal() && s.is_downloaded())
-    }
-
-    pub(crate) fn can_admit_local_file_speech(&self, engine: &SpeechEngine) -> bool {
-        if !self.speech_ready(engine) || self.has_active_file_speech_session() {
+    pub(crate) fn speech_ready(&self, engine: &SpeechEngine, cloud_configured: bool, for_file: bool) -> bool {
+        let ready = match engine {
+            SpeechEngine::AppleSpeech => self.local_asr_state == Readiness::Ready,
+            SpeechEngine::Downloaded(id) => {
+                self.loaded_model_id.as_deref() == Some(id.as_str())
+            }
+            SpeechEngine::Cloud => cloud_configured,
+        };
+        if !for_file {
+            return ready;
+        }
+        if !ready || self.has_active_file_speech_session() {
             return false;
         }
         match engine {
             SpeechEngine::AppleSpeech => {
-                self.speech.apple_owner.is_none()
+                self.apple_owner.is_none()
                     && !self
-                        .captures
                         .sessions
                         .values()
                         .any(|s| !s.is_terminal() && s.is_apple())
@@ -375,225 +469,43 @@ impl KoeRuntime {
         }
     }
 
-    fn local_file_speech_rejection(&self, engine: &SpeechEngine) -> String {
-        match engine {
-            SpeechEngine::AppleSpeech if self.local_asr.state == Readiness::Unavailable => format!(
-                "本机语音识别不可用：{}；原始录音已保留",
-                self.local_asr.message
-            ),
-            SpeechEngine::AppleSpeech if self.local_asr.state == Readiness::Preparing => {
-                "本机语音识别正在准备中，请稍后重试".into()
-            }
-            SpeechEngine::Downloaded(id)
-                if self.speech.loaded_model_id.as_deref() != Some(id.as_str()) =>
-            {
-                "请先准备选中的本机语音模型；原始录音已保留".into()
-            }
-            _ => "已有本机转写正在处理，请稍后重试".into(),
-        }
-    }
-
-    #[cfg(all(test, feature = "offline-speech"))]
-    pub(crate) fn mark_downloaded_model_ready_for_test(&mut self, model_id: &str) {
-        self.speech.loaded_model_id = Some(model_id.to_owned());
-        self.speech.preparation = None;
-        self.speech.models.insert(
-            model_id.to_owned(),
-            ModelState {
-                state: "ready".into(),
-                bytes: 1,
-                message: None,
-            },
-        );
-    }
-
-    #[cfg(all(test, feature = "offline-speech"))]
-    pub(crate) fn drain_offline_worker_slots_for_test(&mut self) -> usize {
-        self.speech
-            .worker
-            .as_ref()
-            .map_or(0, |worker| worker.poll().len())
-    }
-
-    pub(crate) fn record_speech_engine(&self, id: &str) -> SpeechEngine {
-        let configured = &self.store.state().provider.speech_engine;
-        self.store.record(id).map_or_else(
-            || configured.clone(),
-            |record| record_effective_speech_engine(record, configured).clone(),
-        )
-    }
-    pub(crate) fn speech_ready(&self, engine: &SpeechEngine) -> bool {
-        match engine {
-            SpeechEngine::AppleSpeech => self.local_asr.state == Readiness::Ready,
-            SpeechEngine::Downloaded(id) => {
-                self.speech.loaded_model_id.as_deref() == Some(id.as_str())
-            }
-            SpeechEngine::Cloud => self.cloud_asr_configured(),
-        }
-    }
-    pub(in crate::speech) fn ensure_speech_session(&mut self, id: &str, source: Option<CaptureOrigin>) -> Result<(), String> {
-        if self.captures.sessions.contains_key(id) {
-            return Ok(());
-        }
-        if self.store.requires_reopen() {
-            return Err("工作区保存结果尚未确认，请重新打开 Koe".into());
-        }
-        let engine = self.record_speech_engine(id);
-        if engine == SpeechEngine::AppleSpeech && self.local_asr.state == Readiness::Unavailable {
-            return Err(format!(
-                "本机语音识别不可用：{}；原始录音已保留",
-                self.local_asr.message
-            ));
-        }
-        if matches!(&engine,SpeechEngine::Downloaded(id) if self.speech.loaded_model_id.as_deref()!=Some(id.as_str()))
-        {
-            return Err("请先准备选中的本机语音模型；原始录音已保留".into());
-        }
-        let blocked = if engine == SpeechEngine::Cloud {
-            self.ensure_meeting_audio_upload().err()
-        } else {
-            None
-        };
-        let is_non_realtime_cloud = engine == SpeechEngine::Cloud
-            && blocked.is_none()
-            && self.cloud_asr_configured()
-            && !self
-                .store
-                .state()
-                .provider
-                .is_realtime_cloud_asr();
-        if is_non_realtime_cloud {
-            self.commit(|w| w.bind_speech_engine(id, engine))?;
-            let session = SpeechSession {
-                key: RequestKey {
-                    record_id: id.into(),
-                    attempt: 0,
-                    input_revision: 0,
-                },
-                backend: SpeechBackend::CloudDeferredBatch,
-                phase: SpeechPhase::Accepting,
-                source,
-                file_audio: None,
-                active_speaker: None,
-                track_base_offset_ms: 0,
-                queued_file_tracks: VecDeque::new(),
-                track_energy: Vec::new(),
-                collected_finals: Vec::new(),
-                results: VecDeque::new(),
-                minutes_schedule: Default::default(),
-                saved: false,
-                captured_pcm_bytes: 0,
-            };
-            self.captures.sessions.insert(id.into(), session);
-            return Ok(());
-        }
-        let key = self.commit(|w| {
-            w.bind_speech_engine(id, engine.clone())?;
-            w.begin_analysis(id, AnalysisStage::Transcribing)
-        })?;
-        let mut results = VecDeque::new();
-        let backend = match engine {
-            SpeechEngine::Cloud => {
-                let mut stream = None;
-                if let Some(error) = blocked {
-                    results.push_back(LiveEvent::Failed(error));
-                } else if !self.cloud_asr_configured() {
-                    results.push_back(LiveEvent::Failed(
-                        "请先配置云端语音凭据；原始录音已保留".into(),
-                    ));
-                } else if !self.env.is_replay_mode() {
-                    let cfg = self.store.state().provider;
-                    let asr_model = if cfg.asr_model.trim().is_empty() {
-                        DEFAULT_ASR_MODEL.to_string()
-                    } else {
-                        cfg.asr_model.clone()
-                    };
-                    match LiveTranscription::start(ProviderConfig::new(
-                        cfg.asr_endpoint.clone(),
-                        asr_model,
-                        self.active_asr_key().to_owned(),
-                    )) {
-                        Ok(live) => stream = Some(live),
-                        Err(e) => results.push_back(LiveEvent::Failed(e)),
-                    }
-                }
-                SpeechBackend::CloudLive {
-                    stream,
-                    live_draft: String::new(),
-                }
-            }
-            SpeechEngine::AppleSpeech => SpeechBackend::AppleLocal {
-                operations: BTreeMap::new(),
-                active_operation: None,
-                pcm: Vec::new(),
-                consumed_samples: 0,
-            },
-            SpeechEngine::Downloaded(_) => SpeechBackend::DownloadedLocal {
-                operations: BTreeMap::new(),
-                pcm: Vec::new(),
-                consumed_samples: 0,
-            },
-        };
-        let session = SpeechSession {
-            key,
-            backend,
-            phase: SpeechPhase::Accepting,
-            source,
-            file_audio: None,
-            active_speaker: None,
-            track_base_offset_ms: 0,
-            queued_file_tracks: VecDeque::new(),
-            track_energy: Vec::new(),
-            collected_finals: Vec::new(),
-            results,
-            minutes_schedule: Default::default(),
-            saved: false,
-            captured_pcm_bytes: 0,
-        };
-        self.captures.sessions.insert(id.into(), session);
-        Ok(())
-    }
-    pub(crate) fn start_file_speech(&mut self, id: &str, pcm: Vec<u8>) -> Result<(), String> {
-        self.start_file_speech_tracks(
-            id,
-            vec![FileSpeechTrack {
-                pcm,
-                offset_ms: 0,
-                speaker: None,
-            }],
-        )
-    }
-
     pub(crate) fn start_file_speech_tracks(
         &mut self,
+        host: &mut SpeechHost<'_>,
         id: &str,
         mut tracks: Vec<FileSpeechTrack>,
     ) -> Result<(), String> {
         if tracks.is_empty() {
             return Err("没有可转写的音频轨".into());
         }
-        if !self.captures.sessions.contains_key(id) {
-            let engine = self.record_speech_engine(id);
-            if !self.can_admit_local_file_speech(&engine) {
+        if !self.sessions.contains_key(id) {
+            let engine = record_speech_engine(host.store, id);
+            if !self.speech_ready(&engine, host.cloud_configured, true) {
                 return Err(self.local_file_speech_rejection(&engine));
             }
         }
         let multi_track = tracks.len() > 1;
-        let track_energy = tracks.iter().filter(|_| multi_track).filter_map(|track| {
-            Some(crate::processing::dji_bleed::SpeakerEnergy::new(
-                track.speaker.as_deref()?, track.offset_ms, &track.pcm,
-            ))
-        }).collect();
+        let track_energy = tracks
+            .iter()
+            .filter(|_| multi_track)
+            .filter_map(|track| {
+                Some(SpeakerEnergy::new(
+                    track.speaker.as_deref()?,
+                    track.offset_ms,
+                    &track.pcm,
+                ))
+            })
+            .collect();
         let first = tracks.remove(0);
         let offset = if multi_track {
             0
         } else {
-            self.store
+            host.store
                 .record(id)
                 .map_or(0, |r| r.aggregate.spine.max_end_ms())
         };
-        self.ensure_speech_session(id, None)?;
-        if let Some(s) = self.captures.sessions.get_mut(id) {
+        self.ensure_speech_session(host, id, None)?;
+        if let Some(s) = self.sessions.get_mut(id) {
             s.saved = true;
             let skip = (offset as usize).saturating_mul(32).min(first.pcm.len());
             s.file_audio = Some(first.pcm[skip..].to_vec().into());
@@ -605,95 +517,22 @@ impl KoeRuntime {
             s.set_consumed_samples(offset.saturating_mul(16));
             s.captured_pcm_bytes = offset.saturating_mul(32);
         }
-        self.drive_speech_files();
+        self.drive_speech_files(host);
         Ok(())
     }
 
-    pub(in crate::speech) fn advance_queued_file_track(session: &mut SpeechSession) -> bool {
-        let Some(next) = session.queued_file_tracks.pop_front() else {
-            return false;
-        };
-        session.active_speaker = next.speaker;
-        session.track_base_offset_ms = next.offset_ms;
-        session.file_audio = Some(next.pcm.into());
-        session.set_consumed_samples(0);
-        session.phase = SpeechPhase::Accepting;
-        true
-    }
-    pub(crate) fn drive_speech_files(&mut self) -> bool {
-        let ids: Vec<_> = self
-            .captures
-            .sessions
-            .iter()
-            .filter(|(_, s)| {
-                !s.is_terminal()
-                    && s.file_audio.is_some()
-                    && s.local_operations().map_or(0, BTreeMap::len) < MAX_PENDING_WINDOWS
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        let mut changed = false;
-        for id in ids {
-            let Some((is_apple, is_downloaded)) = self
-                .captures
-                .sessions
-                .get(&id)
-                .map(|s| (s.is_apple(), s.is_downloaded()))
-            else {
-                continue;
-            };
-            if is_apple && self.speech.apple_owner.is_some() {
-                continue;
-            }
-            if is_downloaded
-                && (self.speech.preparation.is_some()
-                    || self.active_downloaded_operation_count() >= MAX_PENDING_WINDOWS)
-            {
-                continue;
-            }
-            let Some(s) = self.captures.sessions.get_mut(&id) else {
-                continue;
-            };
-            let Some(audio) = s.file_audio.as_mut() else {
-                continue;
-            };
-            changed = true;
-            let n = audio.len().min(WINDOW_SAMPLES * 2);
-            let chunk: Vec<u8> = audio.drain(..n).collect();
-            let finished = audio.is_empty();
-            if finished {
-                s.file_audio = None;
-            }
-            if let Err(error) = self.feed_speech(&id, &chunk, None) {
-                self.set_error(error);
-            }
-            if finished {
-                self.finish_speech(&id);
-            }
-        }
-        changed
-    }
-    fn queued_downloaded_samples(&self) -> usize {
-        self.captures
-            .sessions
-            .values()
-            .filter_map(|session| match &session.backend {
-                SpeechBackend::DownloadedLocal { pcm, .. } => Some(pcm.len()),
-                _ => None,
-            })
-            .sum()
-    }
     pub(crate) fn feed_speech(
         &mut self,
+        host: &mut SpeechHost<'_>,
         id: &str,
         pcm16: &[u8],
         source: Option<CaptureOrigin>,
     ) -> Result<(), String> {
-        if let Err(error) = self.ensure_speech_session(id, source) {
-            self.notice = Some(error);
+        if let Err(error) = self.ensure_speech_session(host, id, source) {
+            *host.notice = Some(error);
             return Ok(());
         }
-        let Some(mut session) = self.captures.sessions.remove(id) else {
+        let Some(mut session) = self.sessions.remove(id) else {
             return Ok(());
         };
         session.captured_pcm_bytes = session
@@ -741,7 +580,9 @@ impl KoeRuntime {
                                     .copied()
                                     .map(i16::from_le_bytes),
                             );
-                            if let Err(error) = self.flush_speech_window(&mut session, false) {
+                            if let Err(error) =
+                                self.flush_speech_window(host.job_seq, &mut session, false)
+                            {
                                 session.results.push_back(LiveEvent::Failed(error));
                             }
                         }
@@ -749,11 +590,352 @@ impl KoeRuntime {
                 }
             }
         }
-        self.captures.sessions.insert(id.into(), session);
-        self.poll_captures();
+        self.sessions.insert(id.into(), session);
         Ok(())
     }
-    fn flush_speech_window(&mut self, s: &mut SpeechSession, finish: bool) -> Result<(), String> {
+
+    pub(crate) fn finish_speech(&mut self, host: &mut SpeechHost<'_>, id: &str) {
+        if let Some(mut s) = self.sessions.remove(id) {
+            if !s.phase.is_terminal() {
+                if s.is_deferred_batch() {
+                    s.phase = SpeechPhase::DeferredReady;
+                } else {
+                    s.phase = SpeechPhase::Draining;
+                    match &mut s.backend {
+                        SpeechBackend::CloudLive {
+                            stream: Some(stream),
+                            ..
+                        } => {
+                            s.results.extend(stream.poll());
+                            if let Err(error) = stream.finish() {
+                                s.results.extend(stream.poll());
+                                if !s.results.iter().any(|event| {
+                                    matches!(event, LiveEvent::Finished | LiveEvent::Failed(_))
+                                }) {
+                                    s.results.push_back(LiveEvent::Failed(error));
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Err(error) =
+                                self.flush_speech_window(host.job_seq, &mut s, true)
+                            {
+                                s.results.push_back(LiveEvent::Failed(error));
+                            }
+                        }
+                    }
+                    if !s.has_inflight_work()
+                        && !s.phase.is_terminal()
+                        && !s
+                            .results
+                            .iter()
+                            .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+                    {
+                        if Self::advance_queued_file_track(&mut s) {
+                            self.sessions.insert(id.into(), s);
+                            self.drive_speech_files(host);
+                            return;
+                        }
+                        s.results.push_back(LiveEvent::Finished);
+                    }
+                }
+            }
+            self.sessions.insert(id.into(), s);
+        }
+    }
+
+    pub(crate) fn poll_timers(&mut self, host: &mut SpeechHost<'_>, elapsed_ms: u64) -> bool {
+        self.tick_local_asr(elapsed_ms);
+        self.poll_offline_speech(host)
+            | self.reap_stopped_downloaded_worker()
+            | self.drive_downloaded_speech(host.job_seq)
+            | self.drive_speech_files(host)
+            | self.drive_apple_speech(host.job_seq)
+    }
+
+    #[cfg(all(test, feature = "offline-speech"))]
+    pub(crate) fn test_drive_speech_files(&mut self, host: &mut SpeechHost<'_>) -> bool {
+        self.drive_speech_files(host)
+    }
+
+    fn has_active_file_speech_session(&self) -> bool {
+        self.sessions
+            .values()
+            .any(|s| !s.is_terminal() && s.is_local() && s.is_file_backed())
+    }
+
+    fn downloaded_worker_outstanding(&self) -> usize {
+        self.worker
+            .as_ref()
+            .map_or(0, OfflineSpeechWorker::outstanding)
+    }
+
+    pub(super) fn tracked_downloaded_operation_count(&self) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| s.is_downloaded())
+            .map(|s| s.local_operations().map_or(0, BTreeMap::len))
+            .sum()
+    }
+
+    fn active_downloaded_operation_count(&self) -> usize {
+        self.tracked_downloaded_operation_count()
+            .max(self.downloaded_worker_outstanding())
+    }
+
+    fn is_downloaded_speech_busy(&self) -> bool {
+        self.preparation.is_some()
+            || self.active_downloaded_operation_count() > 0
+            || self
+                .sessions
+                .values()
+                .any(|s| !s.is_terminal() && s.is_downloaded())
+    }
+
+    fn local_file_speech_rejection(&self, engine: &SpeechEngine) -> String {
+        match engine {
+            SpeechEngine::AppleSpeech if self.local_asr_state == Readiness::Unavailable => format!(
+                "本机语音识别不可用：{}；原始录音已保留",
+                self.local_asr_message
+            ),
+            SpeechEngine::AppleSpeech if self.local_asr_state == Readiness::Preparing => {
+                "本机语音识别正在准备中，请稍后重试".into()
+            }
+            SpeechEngine::Downloaded(id) if self.loaded_model_id.as_deref() != Some(id.as_str()) => {
+                "请先准备选中的本机语音模型；原始录音已保留".into()
+            }
+            _ => "已有本机转写正在处理，请稍后重试".into(),
+        }
+    }
+
+    #[cfg(all(test, feature = "offline-speech"))]
+    pub(crate) fn mark_downloaded_model_ready_for_test(&mut self, model_id: &str) {
+        self.loaded_model_id = Some(model_id.to_owned());
+        self.preparation = None;
+        self.models.insert(
+            model_id.to_owned(),
+            ModelState {
+                state: "ready".into(),
+                bytes: 1,
+                message: None,
+            },
+        );
+    }
+
+    #[cfg(all(test, feature = "offline-speech"))]
+    pub(crate) fn drain_offline_worker_slots_for_test(&mut self) -> usize {
+        self.worker
+            .as_ref()
+            .map_or(0, |worker| worker.poll().len())
+    }
+
+    fn ensure_speech_session(
+        &mut self,
+        host: &mut SpeechHost<'_>,
+        id: &str,
+        source: Option<CaptureOrigin>,
+    ) -> Result<(), String> {
+        if self.sessions.contains_key(id) {
+            return Ok(());
+        }
+        if host.store.requires_reopen() {
+            return Err("工作区保存结果尚未确认，请重新打开 Koe".into());
+        }
+        let engine = record_speech_engine(host.store, id);
+        if engine == SpeechEngine::AppleSpeech && self.local_asr_state == Readiness::Unavailable {
+            return Err(format!(
+                "本机语音识别不可用：{}；原始录音已保留",
+                self.local_asr_message
+            ));
+        }
+        if matches!(&engine, SpeechEngine::Downloaded(id) if self.loaded_model_id.as_deref() != Some(id.as_str()))
+        {
+            return Err("请先准备选中的本机语音模型；原始录音已保留".into());
+        }
+        let cloud_configured = host.cloud_configured;
+        let blocked = (engine == SpeechEngine::Cloud)
+            .then_some(host.upload_blocked)
+            .flatten();
+        let is_non_realtime_cloud = engine == SpeechEngine::Cloud
+            && blocked.is_none()
+            && cloud_configured
+            && !host.store.state().provider.is_realtime_cloud_asr();
+        if is_non_realtime_cloud {
+            host.store
+                .transact(|w| w.bind_speech_engine(id, engine))
+                .map_err(|e| e.to_string())?;
+            let session = SpeechSession {
+                key: RequestKey {
+                    record_id: id.into(),
+                    attempt: 0,
+                    input_revision: 0,
+                },
+                backend: SpeechBackend::CloudDeferredBatch,
+                phase: SpeechPhase::Accepting,
+                source,
+                file_audio: None,
+                active_speaker: None,
+                track_base_offset_ms: 0,
+                queued_file_tracks: VecDeque::new(),
+                track_energy: Vec::new(),
+                collected_finals: Vec::new(),
+                results: VecDeque::new(),
+                saved: false,
+                captured_pcm_bytes: 0,
+            };
+            self.sessions.insert(id.into(), session);
+            return Ok(());
+        }
+        let key = host
+            .store
+            .transact(|w| {
+                w.bind_speech_engine(id, engine.clone())?;
+                w.begin_analysis(id, AnalysisStage::Transcribing)
+            })
+            .map_err(|e| e.to_string())?;
+        let mut results = VecDeque::new();
+        let backend = match engine {
+            SpeechEngine::Cloud => {
+                let mut stream = None;
+                if let Some(error) = blocked {
+                    results.push_back(LiveEvent::Failed(error.to_owned()));
+                } else if !cloud_configured {
+                    results.push_back(LiveEvent::Failed(
+                        "请先配置云端语音凭据；原始录音已保留".into(),
+                    ));
+                } else if !host.replay_mode {
+                    let cfg = host.store.state().provider;
+                    let asr_model = if cfg.asr_model.trim().is_empty() {
+                        DEFAULT_ASR_MODEL.to_string()
+                    } else {
+                        cfg.asr_model.clone()
+                    };
+                    match LiveTranscription::start(ProviderConfig::new(
+                        cfg.asr_endpoint.clone(),
+                        asr_model,
+                        host.asr_key.to_owned(),
+                    )) {
+                        Ok(live) => stream = Some(live),
+                        Err(e) => results.push_back(LiveEvent::Failed(e)),
+                    }
+                }
+                SpeechBackend::CloudLive {
+                    stream,
+                    live_draft: String::new(),
+                }
+            }
+            SpeechEngine::AppleSpeech => SpeechBackend::AppleLocal {
+                operations: BTreeMap::new(),
+                active_operation: None,
+                pcm: Vec::new(),
+                consumed_samples: 0,
+            },
+            SpeechEngine::Downloaded(_) => SpeechBackend::DownloadedLocal {
+                operations: BTreeMap::new(),
+                pcm: Vec::new(),
+                consumed_samples: 0,
+            },
+        };
+        let session = SpeechSession {
+            key,
+            backend,
+            phase: SpeechPhase::Accepting,
+            source,
+            file_audio: None,
+            active_speaker: None,
+            track_base_offset_ms: 0,
+            queued_file_tracks: VecDeque::new(),
+            track_energy: Vec::new(),
+            collected_finals: Vec::new(),
+            results,
+            saved: false,
+            captured_pcm_bytes: 0,
+        };
+        self.sessions.insert(id.into(), session);
+        Ok(())
+    }
+
+    fn advance_queued_file_track(session: &mut SpeechSession) -> bool {
+        let Some(next) = session.queued_file_tracks.pop_front() else {
+            return false;
+        };
+        session.active_speaker = next.speaker;
+        session.track_base_offset_ms = next.offset_ms;
+        session.file_audio = Some(next.pcm.into());
+        session.set_consumed_samples(0);
+        session.phase = SpeechPhase::Accepting;
+        true
+    }
+
+    pub(super) fn drive_speech_files(&mut self, host: &mut SpeechHost<'_>) -> bool {
+        let ids: Vec<_> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                !s.is_terminal()
+                    && s.file_audio.is_some()
+                    && s.local_operations().map_or(0, BTreeMap::len) < MAX_PENDING_WINDOWS
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut changed = false;
+        for id in ids {
+            let Some((is_apple, is_downloaded)) = self
+                .sessions
+                .get(&id)
+                .map(|s| (s.is_apple(), s.is_downloaded()))
+            else {
+                continue;
+            };
+            if is_apple && self.apple_owner.is_some() {
+                continue;
+            }
+            if is_downloaded
+                && (self.preparation.is_some()
+                    || self.active_downloaded_operation_count() >= MAX_PENDING_WINDOWS)
+            {
+                continue;
+            }
+            let Some((chunk, finished)) = (|| {
+                let s = self.sessions.get_mut(&id)?;
+                let audio = s.file_audio.as_mut()?;
+                let n = audio.len().min(WINDOW_SAMPLES * 2);
+                let chunk: Vec<u8> = audio.drain(..n).collect();
+                let finished = audio.is_empty();
+                if finished {
+                    s.file_audio = None;
+                }
+                Some((chunk, finished))
+            })() else {
+                continue;
+            };
+            changed = true;
+            if let Err(error) = self.feed_speech(host, &id, &chunk, None) {
+                *host.error_out = Some(error);
+            }
+            if finished {
+                self.finish_speech(host, &id);
+            }
+        }
+        changed
+    }
+
+    fn queued_downloaded_samples(&self) -> usize {
+        self.sessions
+            .values()
+            .filter_map(|session| match &session.backend {
+                SpeechBackend::DownloadedLocal { pcm, .. } => Some(pcm.len()),
+                _ => None,
+            })
+            .sum()
+    }
+
+    pub(super) fn flush_speech_window(
+        &mut self,
+        job_seq: &mut JobSequence,
+        s: &mut SpeechSession,
+        finish: bool,
+    ) -> Result<(), String> {
         match &mut s.backend {
             SpeechBackend::AppleLocal {
                 operations,
@@ -764,14 +946,13 @@ impl KoeRuntime {
                 if pcm.len() > WINDOW_SAMPLES * MAX_PENDING_WINDOWS {
                     return Err(LOCAL_PCM_BACKLOG_FULL.into());
                 }
-                if active_operation.is_none() && self.speech.apple_owner.is_some() {
+                if active_operation.is_none() && self.apple_owner.is_some() {
                     return Ok(());
                 }
                 if active_operation.is_none() && !pcm.is_empty() {
-                    let op = self.next_job;
-                    self.next_job += 1;
+                    let op = job_seq.alloc();
                     self.local_asr.start(op);
-                    self.speech.apple_owner = Some(op);
+                    self.apple_owner = Some(op);
                     operations.insert(
                         op,
                         LocalSession {
@@ -825,10 +1006,8 @@ impl KoeRuntime {
                     } else {
                         pcm.drain(..n).collect()
                     };
-                    let op = self.next_job;
-                    self.next_job += 1;
-                    self.speech
-                        .worker
+                    let op = job_seq.alloc();
+                    self.worker
                         .as_ref()
                         .ok_or("本机识别不可用")?
                         .transcribe(op, window)?;
@@ -854,12 +1033,12 @@ impl KoeRuntime {
         }
         Ok(())
     }
-    pub(crate) fn reap_stopped_downloaded_worker(&mut self) -> bool {
-        let worker_missing = self.speech.worker.is_none();
+
+    fn reap_stopped_downloaded_worker(&mut self) -> bool {
+        let worker_missing = self.worker.is_none();
         #[cfg(feature = "offline-speech")]
         let worker_missing = worker_missing
             || self
-                .speech
                 .worker
                 .as_ref()
                 .is_some_and(|worker| !worker.is_alive());
@@ -867,11 +1046,10 @@ impl KoeRuntime {
         if !worker_missing {
             return false;
         }
-        let preparing = self.speech.preparation.is_some();
-        if self.speech.worker.is_none()
+        let preparing = self.preparation.is_some();
+        if self.worker.is_none()
             && !preparing
             && !self
-                .captures
                 .sessions
                 .values()
                 .any(|s| s.is_downloaded() && !s.is_terminal())
@@ -880,12 +1058,11 @@ impl KoeRuntime {
         }
 
         let error = "本机识别工作线程已停止，请重新打开 Koe，音频已保留";
-        let mut changed = self.speech.worker.take().is_some() || preparing;
-        self.speech.worker_error = Some(error.into());
-        self.speech.loaded_model_id = None;
-        self.speech.preparation = None;
+        let mut changed = self.worker.take().is_some() || preparing;
+        self.worker_error = Some(error.into());
+        self.loaded_model_id = None;
+        self.preparation = None;
         for model in self
-            .speech
             .models
             .values_mut()
             .filter(|m| matches!(m.state.as_str(), "ready" | "preparing"))
@@ -894,7 +1071,6 @@ impl KoeRuntime {
             model.message = Some(error.into());
         }
         for s in self
-            .captures
             .sessions
             .values_mut()
             .filter(|s| s.is_downloaded() && !s.is_terminal())
@@ -902,7 +1078,7 @@ impl KoeRuntime {
             if let Some(ops) = s.local_operations_mut() {
                 ops.clear();
             }
-            s.clear_local_pcm();
+            s.reset_live_buffers(true, true);
             if !s
                 .results
                 .iter()
@@ -915,79 +1091,67 @@ impl KoeRuntime {
         changed
     }
 
-    pub(crate) fn drive_downloaded_speech(&mut self) -> bool {
+    pub(super) fn drive_downloaded_speech(&mut self, job_seq: &mut JobSequence) -> bool {
         let mut changed = false;
         while self.active_downloaded_operation_count() < MAX_PENDING_WINDOWS {
-            let id = self.captures.sessions.iter()
-                .filter(|(_, s)| {
-                    !s.is_terminal()
-                        && matches!(&s.backend, SpeechBackend::DownloadedLocal { pcm, .. }
-                            if pcm.len() >= WINDOW_SAMPLES || (s.phase == SpeechPhase::Draining && !pcm.is_empty()))
-                        && !s.results.iter().any(|e| matches!(e, LiveEvent::Failed(_)))
-                })
-                .min_by_key(|(_, s)| s.key.attempt)
-                .map(|(id, _)| id.clone());
-            let Some((id, mut s)) = id.and_then(|id| self.captures.sessions.remove_entry(&id))
-            else {
+            let Some((id, mut s)) = (|| {
+                let id = self
+                    .sessions
+                    .iter()
+                    .filter(|(_, s)| {
+                        !s.is_terminal()
+                            && matches!(&s.backend, SpeechBackend::DownloadedLocal { pcm, .. }
+                                if pcm.len() >= WINDOW_SAMPLES || (s.phase == SpeechPhase::Draining && !pcm.is_empty()))
+                            && !s.results.iter().any(|e| matches!(e, LiveEvent::Failed(_)))
+                    })
+                    .min_by_key(|(_, s)| s.key.attempt)
+                    .map(|(id, _)| id.clone())?;
+                self.sessions.remove_entry(&id)
+            })() else {
                 break;
             };
             let finish = s.phase == SpeechPhase::Draining;
-            if let Err(error) = self.flush_speech_window(&mut s, finish) {
+            if let Err(error) = self.flush_speech_window(job_seq, &mut s, finish) {
                 s.results.push_back(LiveEvent::Failed(error));
             }
-            self.captures.sessions.insert(id, s);
+            self.sessions.insert(id, s);
             changed = true;
         }
         changed
     }
 
-    pub(crate) fn finish_speech(&mut self, id: &str) {
-        if let Some(mut s) = self.captures.sessions.remove(id) {
-            if !s.phase.is_terminal() {
-                if s.is_deferred_batch() {
-                    s.phase = SpeechPhase::DeferredReady;
-                } else {
-                    s.phase = SpeechPhase::Draining;
-                    match &mut s.backend {
-                        SpeechBackend::CloudLive {
-                            stream: Some(stream),
-                            ..
-                        } => {
-                            s.results.extend(stream.poll());
-                            if let Err(error) = stream.finish() {
-                                s.results.extend(stream.poll());
-                                if !s.results.iter().any(|event| {
-                                    matches!(event, LiveEvent::Finished | LiveEvent::Failed(_))
-                                }) {
-                                    s.results.push_back(LiveEvent::Failed(error));
-                                }
-                            }
-                        }
-                        _ => {
-                            if let Err(error) = self.flush_speech_window(&mut s, true) {
-                                s.results.push_back(LiveEvent::Failed(error));
-                            }
-                        }
-                    }
-                    if !s.has_inflight_work()
-                        && !s.phase.is_terminal()
-                        && !s
-                            .results
-                            .iter()
-                            .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
-                    {
-                        if Self::advance_queued_file_track(&mut s) {
-                            self.captures.sessions.insert(id.into(), s);
-                            self.drive_speech_files();
-                            self.poll_captures();
-                            return;
-                        }
-                        s.results.push_back(LiveEvent::Finished);
-                    }
-                }
-            }
-            self.captures.sessions.insert(id.into(), s);
+    #[cfg(test)]
+    pub(crate) fn test_sessions(&self) -> &BTreeMap<String, SpeechSession> {
+        &self.sessions
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_sessions_mut(&mut self) -> &mut BTreeMap<String, SpeechSession> {
+        &mut self.sessions
+    }
+}
+
+pub(crate) fn record_speech_engine(store: &ProductStore, id: &str) -> SpeechEngine {
+    let configured = &store.state().provider.speech_engine;
+    store.record(id).map_or_else(
+        || configured.clone(),
+        |record| record_effective_speech_engine(record, configured).clone(),
+    )
+}
+
+pub(crate) fn record_effective_speech_engine<'a>(
+    record: &'a ProductRecord,
+    configured_engine: &'a SpeechEngine,
+) -> &'a SpeechEngine {
+    if matches!(
+        record.analysis,
+        AnalysisState::Interrupted {
+            stage: None | Some(AnalysisStage::Transcribing),
+            ..
         }
-        self.poll_captures();
+    ) {
+        record.speech_engine.as_ref().unwrap_or(configured_engine)
+    } else {
+        configured_engine
     }
 }

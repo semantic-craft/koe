@@ -1,5 +1,11 @@
 use super::*;
+use crate::command::CaptureOrigin;
+use crate::KoeRuntime;
 use koe_client_providers::OfflineSpeechEvent;
+use koe_client_services::recording_assets;
+use koe_engine::product::{AnalysisStage, RecordOrigin};
+use serde_json::{json, Value};
+use std::path::PathBuf;
 
     #[test]
     fn preparation_is_single_owner_and_cancelled_ready_never_reenables_a_model() {
@@ -74,7 +80,7 @@ use koe_client_providers::OfflineSpeechEvent;
             .collect::<Vec<_>>();
         recording_assets::save_audio(&root, "rec-deferred", &wav).unwrap();
 
-        runtime.captures.sessions.insert(
+        runtime.speech.test_sessions_mut().insert(
             "rec-deferred".into(),
             SpeechSession {
                 key: RequestKey {
@@ -92,7 +98,6 @@ use koe_client_providers::OfflineSpeechEvent;
                 track_energy: Vec::new(),
                 collected_finals: Vec::new(),
                 results: VecDeque::new(),
-                minutes_schedule: Default::default(),
                 saved: false,
                 captured_pcm_bytes: 0,
             },
@@ -100,7 +105,7 @@ use koe_client_providers::OfflineSpeechEvent;
 
         runtime.cancel_cloud_captures();
         assert_eq!(
-            runtime.captures.sessions["rec-deferred"].phase,
+            runtime.speech.test_sessions()["rec-deferred"].phase,
             SpeechPhase::Cancelled
         );
 
@@ -108,8 +113,8 @@ use koe_client_providers::OfflineSpeechEvent;
         runtime.capture_saved("rec-deferred");
         runtime.poll_captures();
 
-        assert!(runtime.captures.sessions.is_empty());
-        assert!(!runtime.auto_transcribe.contains("rec-deferred"));
+        assert!(runtime.speech.test_sessions().is_empty());
+        assert!(!runtime.processing.is_auto_transcribe_queued("rec-deferred"));
         drop(runtime);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -242,7 +247,7 @@ where
     let key = runtime
         .commit(|w| w.begin_analysis(RECORD, AnalysisStage::Transcribing))
         .unwrap();
-    runtime.captures.sessions.insert(
+    runtime.speech.test_sessions_mut().insert(
         RECORD.into(),
         SpeechSession {
             key,
@@ -259,7 +264,6 @@ where
             track_energy: Vec::new(),
             collected_finals: Vec::new(),
             results: VecDeque::new(),
-            minutes_schedule: Default::default(),
             saved: false,
             captured_pcm_bytes: 0,
         },
@@ -320,7 +324,7 @@ fn finish_speech_keeps_websocket_tail_and_server_failure_after_disconnect() {
     let SpeechBackend::CloudLive {
         stream: Some(stream),
         ..
-    } = &runtime.captures.sessions[RECORD].backend
+    } = &runtime.speech.test_sessions()[RECORD].backend
     else {
         panic!("expected cloud stream");
     };
@@ -332,7 +336,7 @@ fn finish_speech_keeps_websocket_tail_and_server_failure_after_disconnect() {
     runtime.finish_speech(RECORD);
     wait_for(|| {
         runtime.poll_captures();
-        runtime.captures.sessions[RECORD].is_terminal()
+        runtime.speech.test_sessions()[RECORD].is_terminal()
     });
     let record = runtime.record(RECORD).unwrap();
     let texts: Vec<_> = record
@@ -408,13 +412,13 @@ fn cloud_interim_flood_does_not_starve_finals_while_store_is_blocked() {
         runtime.drain_error.is_some(),
         "first persistence attempt must fail"
     );
-    assert_eq!(runtime.captures.sessions[RECORD].results.len(), 1);
+    assert_eq!(runtime.speech.test_sessions()[RECORD].results.len(), 1);
 
     more.send(()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         runtime.poll_captures();
-        assert!(runtime.captures.sessions[RECORD].results.len() <= 64);
+        assert!(runtime.speech.test_sessions()[RECORD].results.len() <= 64);
         if finished.try_recv().is_ok() {
             break;
         }
@@ -430,7 +434,7 @@ fn cloud_interim_flood_does_not_starve_finals_while_store_is_blocked() {
     // This recovery performs 100 real workspace commits, including fsyncs under suite load.
     wait_for_with_timeout(Duration::from_secs(25), || {
         runtime.poll_captures();
-        runtime.captures.sessions[RECORD].is_terminal()
+        runtime.speech.test_sessions()[RECORD].is_terminal()
     });
     let record = runtime.record(RECORD).unwrap();
     assert_eq!(record.aggregate.spine.len(), 100);
@@ -444,7 +448,7 @@ fn seed_downloaded_operation(runtime: &mut KoeRuntime, operation: u64) {
     let key = runtime
         .commit(|w| w.begin_analysis(RECORD, AnalysisStage::Transcribing))
         .unwrap();
-    runtime.captures.sessions.insert(
+    runtime.speech.test_sessions_mut().insert(
         RECORD.into(),
         SpeechSession {
             key,
@@ -472,7 +476,6 @@ fn seed_downloaded_operation(runtime: &mut KoeRuntime, operation: u64) {
             track_energy: Vec::new(),
             collected_finals: Vec::new(),
             results: VecDeque::new(),
-            minutes_schedule: Default::default(),
             saved: false,
             captured_pcm_bytes: 0,
         },
@@ -515,7 +518,7 @@ fn fill_downloaded_windows(runtime: &mut KoeRuntime) -> Vec<u64> {
             )
             .unwrap();
     }
-    let jobs: Vec<_> = runtime.captures.sessions[RECORD]
+    let jobs: Vec<_> = runtime.speech.test_sessions()[RECORD]
         .local_operations()
         .unwrap()
         .keys()
@@ -537,8 +540,8 @@ fn downloaded_finish_waits_for_slot_and_persists_every_window_and_tail() {
     runtime.finish_speech(RECORD);
     assert!(
         runtime
-            .captures
-            .sessions
+            .speech
+            .test_sessions()
             .get(RECORD)
             .is_some_and(|s| s.phase == SpeechPhase::Draining),
         "stop must not discard the four occupied windows: {:?}",
@@ -565,7 +568,7 @@ fn downloaded_finish_waits_for_slot_and_persists_every_window_and_tail() {
         text: "tail".into(),
         segments: Vec::new(),
     });
-    assert!(!runtime.captures.sessions.contains_key(RECORD));
+    assert!(!runtime.speech.test_sessions().contains_key(RECORD));
     let record = runtime.record(RECORD).unwrap();
     assert_eq!(record.aggregate.spine.len(), 5);
     assert_eq!(record.aggregate.spine.last().unwrap().text, "tail");
@@ -618,7 +621,7 @@ fn start_empty_bean_speech(
         pcm16: vec![1; pcm_bytes],
     });
     runtime.process_capture_events(NOW).unwrap();
-    let id = runtime.captures.active[&file_id].clone();
+    let id = runtime.capture.test_active_captures()[&file_id].clone();
     let operation = runtime.active_local_speech_jobs().remove(0).operation_id;
     (id, operation)
 }
@@ -739,7 +742,7 @@ fn downloaded_runtime_rejects_pcm_over_budget_across_two_recordings() {
         AnalysisState::Failed { message, .. } if message.contains("本机识别队列已满"))
     );
     assert!(
-        runtime.captures.sessions[RECORD]
+        runtime.speech.test_sessions()[RECORD]
             .local_operations()
             .unwrap()
             .len()
@@ -796,7 +799,7 @@ fn unsaved_bean_record_survives_while_its_catalog_response_is_pending() {
         "catalog may still provide salvageable audio"
     );
     assert!(
-        runtime.captures.sessions.contains_key(&id),
+        runtime.speech.test_sessions().contains_key(&id),
         "keep the existing speech binding while catalog is pending"
     );
 }
@@ -842,4 +845,72 @@ fn slow_live_downloaded_worker_keeps_its_model_and_finishes_after_twenty_seconds
     assert_eq!(record.aggregate.spine.len(), 4);
     assert_eq!(record.aggregate.spine.last().unwrap().text, "slow result 3");
     assert!(matches!(record.analysis, AnalysisState::Idle));
+}
+
+#[test]
+fn speech_store_uncertain_failure_marks_processing_reopen_required() {
+    use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
+
+    for test_ensure_session in [false, true] {
+        let (_root, mut runtime) = SpeechTestRoot::open(if test_ensure_session {
+            "store-dir-sync-ensure-session"
+        } else {
+            "store-dir-sync-configure-speech"
+        });
+        let configured: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({
+                "type": "configure_provider",
+                "apiKey": "test-qwen-key",
+                "deepseekApiKey": "test-ds-key",
+                "model": "deepseek-chat",
+                "asrEndpoint": "https://dashscope.aliyuncs.com/api-ws/v1/inference",
+                "chatEndpoint": "https://api.deepseek.com/chat/completions"
+            })
+            .to_string(),
+            NOW,
+        ))
+        .unwrap();
+        assert!(configured["error"].is_null(), "{configured}");
+        assert_eq!(configured["provider"]["configured"], true);
+        assert_eq!(configured["provider"]["asrConfigured"], true);
+        assert_eq!(configured["provider"]["credentialState"], "ready");
+
+        if test_ensure_session {
+            runtime.configure_speech("apple_speech", None).unwrap();
+            runtime
+                .local_asr_readiness(Readiness::Ready, String::new())
+                .unwrap();
+            seed_record(&mut runtime);
+            let _fault =
+                arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "injected speech store dir sync");
+            let err = runtime.start_file_speech(RECORD, vec![1; 320]).unwrap_err();
+            assert!(err.contains("无法确认保存结果"), "{err}");
+        } else {
+            let _fault =
+                arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "injected speech store dir sync");
+            let failed: Value = serde_json::from_str(
+                &runtime.dispatch_json(r#"{"type":"configure_speech","engine":"cloud"}"#, NOW),
+            )
+            .unwrap();
+            assert!(
+                failed["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("无法确认保存结果")),
+                "{failed}"
+            );
+        }
+
+        assert!(runtime.store.requires_reopen());
+        let snap = runtime.snapshot(NOW);
+        assert_eq!(snap["provider"]["configured"], false, "{snap}");
+        assert_eq!(snap["provider"]["asrConfigured"], false, "{snap}");
+        assert_eq!(snap["provider"]["qwenConfigured"], false, "{snap}");
+        assert_eq!(snap["provider"]["deepseekConfigured"], false, "{snap}");
+        assert_eq!(snap["provider"]["credentialState"], "reopen_required", "{snap}");
+        assert_eq!(
+            snap["provider"]["deepseekCredentialState"],
+            "reopen_required",
+            "{snap}"
+        );
+    }
 }
