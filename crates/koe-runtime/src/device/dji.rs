@@ -210,6 +210,14 @@ impl DjiRuntime {
         let has_per_tx = patch.tx_float32.is_some()
             || patch.tx_auto_record_mode.is_some()
             || patch.tx_low_battery_auto_record.is_some();
+        if let Some(slot) = patch.tx_slot {
+            if !has_per_tx {
+                if slot >= 4 {
+                    return Err("无效的 DJI 发射器槽位".into());
+                }
+                return Err("指定 DJI 发射器槽位时需至少包含一项发射器设置".into());
+            }
+        }
         let has_duml = has_per_tx
             || patch.mic_led_off.is_some()
             || patch.noise_cancellation.is_some()

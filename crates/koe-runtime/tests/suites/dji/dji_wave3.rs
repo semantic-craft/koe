@@ -646,23 +646,35 @@ fn configure_dji_validates_atomically_and_rolls_back_all_side_effects_on_error()
     let mut rt = open_rt(&tmp.0);
     connect_ready_tx1(&mut rt);
 
-    // Empty ConfigureDji or bare txSlot without any per-TX field must reject cleanly.
-    for empty_cmd in [
-        json!({"type": "configure_dji"}),
-        json!({"type": "configure_dji", "txSlot": 0}),
+    for (cmd, expected_fragment) in [
+        (json!({"type": "configure_dji"}), "至少需要指定一项"),
+        (json!({"type": "configure_dji", "txSlot": 0}), "发射器设置"),
+        (json!({"type": "configure_dji", "txSlot": 99}), "无效的 DJI 发射器槽位"),
+        (
+            json!({"type": "configure_dji", "autoImport": false, "txSlot": 0}),
+            "发射器设置",
+        ),
+        (
+            json!({"type": "configure_dji", "autoImport": false, "txSlot": 99}),
+            "无效的 DJI 发射器槽位",
+        ),
+        (
+            json!({"type": "configure_dji", "micLedOff": true, "txSlot": 99}),
+            "无效的 DJI 发射器槽位",
+        ),
     ] {
-        let resp = send(&mut rt, empty_cmd);
+        let resp = send(&mut rt, cmd);
         assert!(
             resp["error"]
                 .as_str()
-                .is_some_and(|e| e.contains("至少需要指定一项")),
+                .is_some_and(|e| e.contains(expected_fragment)),
             "{resp}"
         );
+        assert_eq!(resp["dji"]["autoImportEnabled"], true);
         assert!(!tmp.0.join("dji-preferences.json").exists());
         assert!(resp["dji"]["pendingOutbound"].as_array().unwrap().is_empty());
     }
 
-    // Per-TX setting without txSlot must reject cleanly with no side effects.
     for missing_slot in [
         json!({"type": "configure_dji", "autoImport": false, "txFloat32": true}),
         json!({"type": "configure_dji", "txAutoRecordMode": "startup"}),
@@ -680,7 +692,6 @@ fn configure_dji_validates_atomically_and_rolls_back_all_side_effects_on_error()
         assert!(resp["dji"]["pendingOutbound"].as_array().unwrap().is_empty());
     }
 
-    // Multi-field patch with ONE invalid field must NOT write preferences or queue ANY DUML frame.
     let invalid_channel = send(
         &mut rt,
         json!({
@@ -704,7 +715,6 @@ fn configure_dji_validates_atomically_and_rolls_back_all_side_effects_on_error()
         .is_empty());
     assert!(invalid_channel["dji"]["statusHint"].is_null());
 
-    // Multi-field patch with invalid primaryTxSlot must NOT queue valid DUML frames.
     let invalid_primary = send(
         &mut rt,
         json!({
@@ -723,8 +733,6 @@ fn configure_dji_validates_atomically_and_rolls_back_all_side_effects_on_error()
         .unwrap()
         .is_empty());
 
-    // Fill DUML outbound queue to 62/64 (first frame moves to pendingOutbound with 250ms cooldown,
-    // next 62 stay queued inside DjiSession.outbound).
     for i in 0..63 {
         let ok = send(
             &mut rt,
@@ -735,8 +743,6 @@ fn configure_dji_validates_atomically_and_rolls_back_all_side_effects_on_error()
     let prefs_before = fs::read(tmp.0.join("dji-preferences.json")).ok();
     assert!(prefs_before.is_none());
 
-    // Patch requiring 3 DUML frames (1 micLedOff + 2 noiseCancellation=strong) must fail atomically
-    // without touching dji-preferences.json or queuing partial frames (62 + 3 = 65 > 64).
     let overflow = send(
         &mut rt,
         json!({
@@ -755,7 +761,6 @@ fn configure_dji_validates_atomically_and_rolls_back_all_side_effects_on_error()
     assert_eq!(overflow["dji"]["autoImportEnabled"], true);
     assert!(!tmp.0.join("dji-preferences.json").exists());
 
-    // A patch requiring exactly 2 remaining slots (62 + 2 = 64) succeeds atomically!
     let fits = send(
         &mut rt,
         json!({
@@ -775,7 +780,6 @@ fn configure_dji_multi_field_patch_and_dji_action_validation() {
     let mut rt = open_rt(&tmp.0);
     connect_ready_tx1(&mut rt);
 
-    // Combined preference + hardware multi-field patch applies once and queues deterministic DUML order.
     let combined = send(
         &mut rt,
         json!({
@@ -800,8 +804,6 @@ fn configure_dji_multi_field_patch_and_dji_action_validation() {
     assert_eq!(combined["dji"]["txQuickNoteSyncEnabled"], false);
     assert_eq!(combined["dji"]["primaryTxSlot"], 2);
 
-    // Expect 8 DUML frames in deterministic order with monotonic duml_seq 2..=9:
-    // tx_float32(2), mic_led_off(3), nc(4,5), auto_record(6), low_battery(7), rx_channel(8), rx_safety(9).
     let expected_hexes = [
         hex(&encode_set_tx_float32(2, 0, true).unwrap()),
         hex(&encode_set_mic_led_off(3, true)),
@@ -827,17 +829,20 @@ fn configure_dji_multi_field_patch_and_dji_action_validation() {
         .unwrap()
         .is_empty());
 
-    // DjiAction missing required fields must fail cleanly without mutating state.
     for bad_action in [
         json!({"type": "dji_action", "action": "set_tx_internal_recording", "slot": 0}),
         json!({"type": "dji_action", "action": "set_tx_internal_recording", "active": true}),
+        json!({"type": "dji_action", "action": "set_tx_internal_recording", "slot": 0, "active": true, "volumeId": "v1"}),
         json!({"type": "dji_action", "action": "import_volume"}),
+        json!({"type": "dji_action", "action": "import_volume", "volumeId": "v1", "slot": 0}),
         json!({"type": "dji_action", "action": "remember_volume"}),
+        json!({"type": "dji_action", "action": "remember_volume", "volumeId": "v1", "confirmToken": "t1"}),
         json!({"type": "dji_action", "action": "clean_verified_volume", "volumeId": "v1"}),
         json!({"type": "dji_action", "action": "clean_verified_volume", "confirmToken": "t1"}),
+        json!({"type": "dji_action", "action": "clean_verified_volume", "volumeId": "v1", "confirmToken": "t1", "slot": 0}),
     ] {
         let resp = send(&mut rt, bad_action);
-        assert!(resp["error"].is_string(), "missing field must fail: {resp}");
+        assert!(resp["error"].is_string(), "invalid action must fail: {resp}");
         assert!(resp["dji"]["pendingOutbound"].as_array().unwrap().is_empty());
     }
 }

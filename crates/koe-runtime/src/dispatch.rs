@@ -654,19 +654,42 @@ impl KoeRuntime {
     fn dispatch_dji_action(&mut self, params: DjiActionParams, now: u64) -> Result<(), String> {
         match params.action {
             DjiActionKind::SetTxInternalRecording => {
+                if params.volume_id.is_some()
+                    || params.expected_count.is_some()
+                    || params.confirm_token.is_some()
+                {
+                    return Err("DJI 内录指令包含不适用参数".into());
+                }
                 let slot = params.slot.ok_or("缺少 DJI 发射器槽位")?;
                 let active = params.active.ok_or("缺少 DJI 内录开关状态")?;
                 self.device.set_dji_tx_internal_recording(slot, active, now)
             }
             DjiActionKind::ImportVolume => {
+                if params.slot.is_some()
+                    || params.active.is_some()
+                    || params.expected_count.is_some()
+                    || params.confirm_token.is_some()
+                {
+                    return Err("DJI 充电仓导入指令包含不适用参数".into());
+                }
                 let volume_id = params.volume_id.as_deref().ok_or("缺少 DJI 充电仓卷标识")?;
                 self.queue_case_import(volume_id, now)
             }
             DjiActionKind::RememberVolume => {
+                if params.slot.is_some()
+                    || params.active.is_some()
+                    || params.expected_count.is_some()
+                    || params.confirm_token.is_some()
+                {
+                    return Err("DJI 充电仓记忆指令包含不适用参数".into());
+                }
                 let volume_id = params.volume_id.as_deref().ok_or("缺少 DJI 充电仓卷标识")?;
                 self.device.remember_dji_volume(&self.root, volume_id)
             }
             DjiActionKind::CleanVerifiedVolume => {
+                if params.slot.is_some() || params.active.is_some() {
+                    return Err("DJI 充电仓清理指令包含不适用参数".into());
+                }
                 let volume_id = params.volume_id.as_deref().ok_or("缺少 DJI 充电仓卷标识")?;
                 let confirm_token = params
                     .confirm_token

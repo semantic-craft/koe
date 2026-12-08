@@ -63,7 +63,7 @@ struct DjiHostIntegrationTests {
         store.bridgeActions = HostBridgeActions(flushDjiOutbound: { sent = $0 })
         store.djiUsbConnected(productID: 0x4015)
         #expect(store.djiSlice.connected)
-        // Same validated frame fixtures as crates/koe-runtime/tests/dji_runtime.rs.
+        // Same validated frame fixtures as crates/koe-runtime/tests/suites/dji/dji_runtime.rs.
         store.djiUsbPacket(hex: "5536043d5a02b4ec005b0303260003000000002080310c0000000000000000000000000000000000030000000000000012000000d290")
         #expect(!store.djiSlice.audioReady)
         store.pollTimers(elapsedMs: 250)
