@@ -12,13 +12,12 @@ use crate::capture::{CaptureSelection, MicrophoneStatus};
 use crate::command::Page;
 use crate::device;
 use crate::projection::live_minutes::{SourceView, SummarySection, TranscriptLine};
-use crate::{KoeRuntime, RecordQuery, KOE_HOST_SNAPSHOT_VERSION};
+use crate::{KoeRuntime, RecordHeader, RecordQuery, KOE_HOST_SNAPSHOT_VERSION};
 use koe_client_services::recording_assets;
 use koe_engine::context::{AskRole, AskStatus};
 use koe_engine::product::{
-    provider_catalog, AnalysisStage, AnalysisState, ItemKind, MeetingAudioPolicy, ProductRecord,
-    ProviderCatalog, ProviderConfiguration, RecordMode, RecordOrigin, ReviewState, SearchScope,
-    SourceRef, SpeechEngine,
+    provider_catalog, ItemKind, MeetingAudioPolicy, ProductRecord, ProviderCatalog,
+    ProviderConfiguration, RecordOrigin, ReviewState, SearchScope, SourceRef, SpeechEngine,
 };
 use serde::{ser::SerializeSeq, Serialize, Serializer};
 use serde_json::{
@@ -156,7 +155,7 @@ struct SourcedItemRowDto<'a> {
     state: &'static str,
     completed: bool,
     due: Option<&'a str>,
-    sources: Vec<SourceView<'a>>,
+    sources: Vec<SourceView>,
 }
 
 #[derive(Clone, Serialize)]
@@ -186,12 +185,12 @@ impl<'a> SourcedItems<'a> {
 
     fn for_day(
         &self,
-        records: &[&ProductRecord],
+        records: &[&RecordHeader],
     ) -> impl Iterator<Item = WorkspaceItemDto<'a>> + '_ {
         // Indices retain workspace item order while merging and deduplicating records' matches.
         let indices: BTreeSet<_> = records
             .iter()
-            .filter_map(|record| self.by_record.get(record.aggregate.recording_id.as_str()))
+            .filter_map(|record| self.by_record.get(record.id()))
             .flatten()
             .copied()
             .collect();
@@ -202,7 +201,7 @@ impl<'a> SourcedItems<'a> {
 }
 
 struct WorkspaceProjection<'a, 'p> {
-    records: &'p [&'a ProductRecord],
+    records: &'p [&'a RecordHeader],
     items: &'p SourcedItems<'a>,
     live_record_id: Option<&'a str>,
     live_duration_ms: u64,
@@ -210,7 +209,7 @@ struct WorkspaceProjection<'a, 'p> {
     capture_selection: &'p CaptureSelection,
 }
 
-type MinutesSections<'a> = Shared<Vec<SummarySection<'a>>>;
+type MinutesSections = Shared<Vec<SummarySection>>;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -219,7 +218,7 @@ struct AskMessageDto<'a> {
     role: &'static str,
     text: &'a str,
     mode: &'static str,
-    sources: Vec<SourceView<'a>>,
+    sources: Vec<SourceView>,
 }
 
 #[derive(Serialize)]
@@ -294,12 +293,12 @@ struct SpeakerSummaryDto {
 struct ImportedSummaryDto<'a> {
     title: String,
     text: &'a str,
-    sources: [SourceView<'a>; 0],
+    sources: [SourceView; 0],
 }
 
 struct DetailSummaryDto<'a> {
     imported: Vec<ImportedSummaryDto<'a>>,
-    minutes: MinutesSections<'a>,
+    minutes: MinutesSections,
 }
 
 impl Serialize for DetailSummaryDto<'_> {
@@ -326,12 +325,12 @@ struct CaptureSpanDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CaptureLaneDto<'a> {
-    lane: &'a str,
+struct CaptureLaneDto {
+    lane: String,
     audio_path: Option<String>,
     sample_rate: Option<u32>,
     duration_ms: u64,
-    interruption: Option<&'a str>,
+    interruption: Option<String>,
     timeline: Vec<CaptureSpanDto>,
 }
 
@@ -349,13 +348,13 @@ struct RecordDetailDto<'a> {
     ordinal: Option<u64>,
     status: &'static str,
     archived: bool,
-    segments: Vec<TranscriptLine<'a>>,
+    segments: Vec<TranscriptLine>,
     speakers: Vec<SpeakerSummaryDto>,
     minutes_stale: bool,
     can_edit_transcript: bool,
-    capture_lanes: Vec<CaptureLaneDto<'a>>,
+    capture_lanes: Vec<CaptureLaneDto>,
     summary: DetailSummaryDto<'a>,
-    highlights: Vec<SourceView<'a>>,
+    highlights: Vec<SourceView>,
     audio_path: Option<String>,
     can_retranscribe: bool,
     is_processing: bool,
@@ -407,7 +406,7 @@ struct ProjectionFragments {
 #[derive(Default)]
 pub(crate) struct ProjectionCache(RefCell<Option<(ProjectionKey, Shared<ProjectionFragments>)>>);
 
-type ProjectionKey = (Value, Vec<(Option<u64>, bool, Option<chrono::NaiveDate>)>);
+type ProjectionKey = (Value, Vec<Option<u64>>);
 
 type FragmentResult = Result<Shared<ProjectionFragments>, serde_json::Error>;
 
@@ -420,76 +419,68 @@ fn serialize_value<T: Serialize>(value: T) -> Value {
 }
 
 impl KoeRuntime {
-    pub(crate) fn sorted_records(&self) -> Vec<&ProductRecord> {
-        let mut records = self.store.query_records(RecordQuery::All);
+    pub(crate) fn sorted_records(&self) -> Vec<&RecordHeader> {
+        let mut records = self.store.query_headers(RecordQuery::All);
         records.sort_by(|a, b| {
-            b.aggregate
-                .created_at_epoch_sec
-                .cmp(&a.aggregate.created_at_epoch_sec)
-                .then_with(|| b.aggregate.recording_id.cmp(&a.aggregate.recording_id))
+            b.created_at_epoch_sec()
+                .cmp(&a.created_at_epoch_sec())
+                .then_with(|| b.id().cmp(a.id()))
         });
         records
     }
 
     fn live_record_row_dto<'a>(
         &self,
-        record: &'a ProductRecord,
+        record: &'a RecordHeader,
         live_record_id: Option<&str>,
         live_duration_ms: u64,
     ) -> LiveRecordRowDto<'a> {
-        let is_live = Some(record.aggregate.recording_id.as_str()) == live_record_id;
+        let is_live = Some(record.id()) == live_record_id;
         let duration_ms = if is_live {
-            record.aggregate.duration_ms.max(live_duration_ms)
+            record.duration_ms().max(live_duration_ms)
         } else {
-            record.aggregate.duration_ms
+            record.duration_ms()
         };
-        let preview = if is_live {
-            record
-                .aggregate
-                .spine
-                .last()
-                .map(|s| s.text.as_str())
-        } else {
-            record
-                .aggregate
-                .spine
-                .first()
-                .map(|s| s.text.as_str())
-        }
-        .or_else(|| self.speech.record_status(&record.aggregate.recording_id).draft)
-        .map(|text| text.chars().take(100).collect::<String>())
-        .unwrap_or_default();
+        let preview = (record.segment_count() > 0)
+            .then(|| {
+                if is_live {
+                    record.last_segment_preview()
+                } else {
+                    record.first_segment_preview()
+                }
+            })
+            .or_else(|| self.speech.record_status(record.id()).draft)
+            .map(|text| text.chars().take(100).collect::<String>())
+            .unwrap_or_default();
         LiveRecordRowDto {
-            id: &record.aggregate.recording_id,
-            title: &record.title,
-            created_at_epoch_sec: record.aggregate.created_at_epoch_sec,
+            id: record.id(),
+            title: record.title(),
+            created_at_epoch_sec: record.created_at_epoch_sec(),
             duration_ms,
             source: self.record_source_label(record),
-            mode: record.mode.as_str(),
-            project: record.project.as_deref(),
-            run_id: record.all_day.as_ref().map(|s| s.run_id.as_str()),
-            ordinal: record.all_day.as_ref().map(|s| s.ordinal),
+            mode: record.mode().as_str(),
+            project: record.project(),
+            run_id: record.all_day_run_id(),
+            ordinal: record.all_day_ordinal(),
             status: self.record_status(record),
-            segment_count: record.aggregate.spine.len(),
+            segment_count: record.segment_count(),
             preview,
             archived: record.is_archived(),
             can_trash: self.record_can_trash(record),
-            is_transcribing: record_is_transcribing(record),
+            is_transcribing: record.is_transcribing(),
         }
     }
 
-    fn record_can_trash(&self, record: &ProductRecord) -> bool {
+    fn record_can_trash(&self, record: &RecordHeader) -> bool {
         !record.is_archived()
             && !self.is_quitting()
             && !self.store.requires_reopen()
-            && self
-                .ensure_record_deletable(&record.aggregate.recording_id)
-                .is_ok()
+            && self.ensure_record_deletable(record.id()).is_ok()
     }
 
     pub(crate) fn live_record_row_json(
         &self,
-        record: &ProductRecord,
+        record: &RecordHeader,
         live_record_id: Option<&str>,
         live_duration_ms: u64,
     ) -> Value {
@@ -656,9 +647,6 @@ impl KoeRuntime {
         serialize_value(self.provider_dto())
     }
 
-    // Compare the actual volatile row fields: revision alone cannot cover custody,
-    // drafts, selection, timezone changes or trash expiry within a calendar day.
-    // isTranscribing and record status are persisted and covered by revision.
     fn projection_key(
         &self,
         now: u64,
@@ -668,15 +656,21 @@ impl KoeRuntime {
     ) -> ProjectionKey {
         let dev = self.device.view();
         let store_state = self.store.state();
-        let rows = self.store.query_records(RecordQuery::All).into_iter().map(|r| {
-            let date = (self.env.tz_offset_secs().is_none() && r.is_live() && r.mode == RecordMode::AllDay)
-                .then(|| self.local_date(r.aggregate.created_at_epoch_sec)).flatten();
-            (trash_remaining_days(r, now), r.is_live() && self.record_can_trash(r), date)
-        }).collect();
+        let trashed_days: Vec<Option<u64>> = if store_state.has_trashed_records {
+            self.store
+                .query_headers(RecordQuery::Trashed)
+                .into_iter()
+                .map(|r| trash_remaining_days(r, now))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let cap = self.capture.view();
         let crate::capture::ProjectionCaptureKey {
             active_mic,
+            mic_asset_ids,
             active_captures,
+            active_targets,
         } = self.capture.projection_key_fragments(mic);
         let drafts: Vec<_> = self
             .speech
@@ -689,13 +683,23 @@ impl KoeRuntime {
             && self
                 .capture
                 .bean_capture_pending(&self.root, &self.store, &self.device);
+        let device_in_flight = self.device.projection_in_flight_key();
+        let dji_verified_local_count = self.device.dji_verified_local_count();
+        let processing_busy = self.processing.projection_busy_key();
         let state = serde_json::json!([
-            [store_state.revision, now == 0, self.env.tz_offset_secs(), self.local_date(now).map(|d| d.to_string())],
+            [
+                store_state.revision,
+                now == 0,
+                self.env.tz_offset_secs(),
+                self.env.effective_tz_offset_secs(),
+                self.local_date(now).map(|d| d.to_string()),
+            ],
             live, self.selection.selected_quick_note_record,
             self.selection.selected_all_day_date, self.selection.selected_live_minutes_record,
             [self.is_quitting(), self.store.requires_reopen(), self.text_provider_configured()],
             [self.platform.kind.as_str(), self.platform.host_display_name],
-            cap.active_tag, self.active_capture_mode_tag(), active_mic, drafts, active_captures,
+            cap.active_tag, self.active_capture_mode_tag(), active_mic, mic_asset_ids, drafts,
+            active_captures, active_targets, device_in_flight, processing_busy,
             bean_pending,
             dev.ble_device_name, dev.ble_connection_phase as u8, dev.ble_transfer_phase as u8,
             [dev.ble_quiet_draining, dev.ble_awaiting_stop, dev.ble_recording_active],
@@ -703,11 +707,11 @@ impl KoeRuntime {
             [dev.dji_connected, dev.dji_audio_ready, dev.dji_has_charging_tx, dji_ready],
             dev.dji_online_tx_summary,
             [dev.dji_case_has_volumes, dev.dji_case_importing],
-            dev.dji_case_picker_summary,
+            dev.dji_case_picker_summary, dji_verified_local_count,
             [selection.source, selection.label, selection.badge], selection.active_source,
             selection.can_start,
         ]);
-        (state, rows)
+        (state, trashed_days)
     }
 
     fn projection_fragments(
@@ -727,17 +731,13 @@ impl KoeRuntime {
             .filter(|r| r.is_live())
             .map(|record| self.live_record_row_dto(record, live_record_id, live_duration_ms))
             .collect();
-        let mut trashed_records = self.store.query_records(RecordQuery::Trashed);
+        let mut trashed_records = self.store.query_headers(RecordQuery::Trashed);
         trashed_records.sort_by(|a, b| {
             b.retention()
                 .trashed_at_ms()
                 .cmp(&a.retention().trashed_at_ms())
-                .then_with(|| {
-                    b.aggregate
-                        .created_at_epoch_sec
-                        .cmp(&a.aggregate.created_at_epoch_sec)
-                })
-                .then_with(|| a.aggregate.recording_id.cmp(&b.aggregate.recording_id))
+                .then_with(|| b.created_at_epoch_sec().cmp(&a.created_at_epoch_sec()))
+                .then_with(|| a.id().cmp(b.id()))
         });
         let trash_rows: Vec<_> = trashed_records
             .iter()
@@ -745,19 +745,18 @@ impl KoeRuntime {
                 let trashed_at_ms = record.retention().trashed_at_ms()?;
                 let expires_at_ms = record.retention().expires_at_ms()?;
                 let remaining_days = trash_remaining_days(record, now)?;
-                let preview = record
-                    .aggregate
-                    .spine
-                    .first()
-                    .map(|s| s.text.chars().take(100).collect::<String>())
-                    .unwrap_or_default();
+                let preview = if record.segment_count() > 0 {
+                    record.first_segment_preview().chars().take(100).collect()
+                } else {
+                    String::new()
+                };
                 Some(TrashRecordRowDto {
-                    id: &record.aggregate.recording_id,
-                    title: &record.title,
-                    created_at_epoch_sec: record.aggregate.created_at_epoch_sec,
-                    duration_ms: record.aggregate.duration_ms,
+                    id: record.id(),
+                    title: record.title(),
+                    created_at_epoch_sec: record.created_at_epoch_sec(),
+                    duration_ms: record.duration_ms(),
                     source: self.record_source_label(record),
-                    segment_count: record.aggregate.spine.len(),
+                    segment_count: record.segment_count(),
                     preview,
                     trashed_at_ms,
                     expires_at_ms,
@@ -831,15 +830,17 @@ impl KoeRuntime {
             .location
             .record
             .as_deref()
-            .and_then(|id| self.store.record(id))
+            .and_then(|id| self.store.record_header(id))
             .filter(|r| r.is_live())
-            .map(|r| {
-                self.detail_dto(
-                    r,
+            .and_then(|header| {
+                let record = self.store.record(header.id())?;
+                Some(self.detail_dto(
+                    header,
+                    &record,
                     live_record_id,
                     live_duration_ms,
-                    Shared::new(self.minutes_sections(r)),
-                )
+                    Shared::new(self.minutes_sections(&record)),
+                ))
             });
         let (device, dji) =
             self.device
@@ -884,16 +885,17 @@ impl KoeRuntime {
 
     fn detail_dto<'a>(
         &'a self,
-        record: &'a ProductRecord,
+        header: &'a RecordHeader,
+        record: &ProductRecord,
         live_record_id: Option<&str>,
         live_duration_ms: u64,
-        minutes: MinutesSections<'a>,
+        minutes: MinutesSections,
     ) -> RecordDetailDto<'a> {
         let aggregate = &record.aggregate;
-        let duration_ms = if Some(aggregate.recording_id.as_str()) == live_record_id {
-            aggregate.duration_ms.max(live_duration_ms)
+        let duration_ms = if Some(header.id()) == live_record_id {
+            header.duration_ms().max(live_duration_ms)
         } else {
-            aggregate.duration_ms
+            header.duration_ms()
         };
         let segments: Vec<_> = aggregate
             .spine
@@ -915,7 +917,7 @@ impl KoeRuntime {
             .migrations
             .iter()
             .flat_map(|migration| &migration.summaries)
-            .filter(|summary| summary.record_id == aggregate.recording_id)
+            .filter(|summary| summary.record_id == header.id())
             .map(|summary| ImportedSummaryDto {
                 title: format!("旧版纪要（未验证来源） {}", summary.slot),
                 text: &summary.text,
@@ -930,13 +932,13 @@ impl KoeRuntime {
         }
         let highlights: Vec<_> = highlighted
             .iter()
-            .filter_map(|s| self.source_view(&aggregate.recording_id, *s))
+            .filter_map(|s| self.source_view(header.id(), *s))
             .collect();
-        let audio = recording_assets::audio_path(&self.root, &aggregate.recording_id)
+        let audio = recording_assets::audio_path(&self.root, header.id())
             .ok()
             .filter(|p| p.exists())
             .or_else(|| {
-                recording_assets::opus_path(&self.root, &aggregate.recording_id)
+                recording_assets::opus_path(&self.root, header.id())
                     .ok()
                     .filter(|p| p.is_file())
             });
@@ -950,11 +952,11 @@ impl KoeRuntime {
                     .and_then(|id| recording_assets::audio_path(&self.root, id).ok())
                     .filter(|p| p.is_file());
                 CaptureLaneDto {
-                    lane: &l.lane,
+                    lane: l.lane.clone(),
                     audio_path: path.map(|p| p.to_string_lossy().into_owned()),
                     sample_rate: l.sample_rate,
                     duration_ms: l.duration_ms,
-                    interruption: l.interruption.as_deref(),
+                    interruption: l.interruption.clone(),
                     timeline: l
                         .timeline
                         .iter()
@@ -968,86 +970,68 @@ impl KoeRuntime {
                 }
             })
             .collect();
-        let can_retranscribe = audio.is_some()
-            && matches!(
-                record.analysis,
-                AnalysisState::Failed { .. } | AnalysisState::Interrupted { .. }
-            );
+        let can_retranscribe =
+            audio.is_some() && (header.is_analysis_failed() || header.is_analysis_interrupted());
         RecordDetailDto {
-            id: &aggregate.recording_id,
-            title: &record.title,
-            created_at_epoch_sec: aggregate.created_at_epoch_sec,
+            id: header.id(),
+            title: header.title(),
+            created_at_epoch_sec: header.created_at_epoch_sec(),
             duration_ms,
-            source: self.record_source_label(record),
-            mode: record.mode.as_str(),
-            project: record.project.as_deref(),
-            run_id: record.all_day.as_ref().map(|s| s.run_id.as_str()),
-            ordinal: record.all_day.as_ref().map(|s| s.ordinal),
-            status: self.record_status(record),
-            archived: record.is_archived(),
+            source: self.record_source_label(header),
+            mode: header.mode().as_str(),
+            project: header.project(),
+            run_id: header.all_day_run_id(),
+            ordinal: header.all_day_ordinal(),
+            status: self.record_status(header),
+            archived: header.is_archived(),
             segments,
             speakers,
-            minutes_stale: record.is_minutes_stale(),
-            can_edit_transcript: self.can_edit_record(&aggregate.recording_id),
+            minutes_stale: header.is_minutes_stale(),
+            can_edit_transcript: self.can_edit_record(header.id()),
             capture_lanes,
             summary: DetailSummaryDto { imported, minutes },
             highlights,
             audio_path: audio.map(|p| p.to_string_lossy().to_string()),
             can_retranscribe,
-            is_processing: matches!(record.analysis, AnalysisState::Pending { .. }),
-            can_trash: self.record_can_trash(record),
+            is_processing: header.is_analysis_pending(),
+            can_trash: self.record_can_trash(header),
         }
     }
 
-    pub(crate) fn record_status(&self, record: &ProductRecord) -> &'static str {
-        match &record.analysis {
-            AnalysisState::Pending {
-                stage: AnalysisStage::Transcribing,
-                ..
-            } => "转写中",
-            AnalysisState::Pending {
-                stage: AnalysisStage::Summarizing,
-                ..
-            } => "整理中",
-            AnalysisState::Failed { .. } => "处理失败",
-            AnalysisState::Interrupted { .. } => "处理已中断",
-            _ if record
-                .capture_lanes
-                .iter()
-                .any(|l| l.interruption.is_some()) =>
-            {
-                "采集不完整"
-            }
-            _ if record.aggregate.spine.is_empty()
-                && record.origin == RecordOrigin::ImportedAudio
-                && self
-                    .device
-                    .dji_recording_source(&record.aggregate.recording_id)
-                    .is_some()
-                && !self
-                    .processing
-                    .is_auto_transcribe_queued(&record.aggregate.recording_id)
-                && self.record_speech_engine(&record.aggregate.recording_id) == SpeechEngine::Cloud =>
-            {
-                "待手动转写"
-            }
-            _ if record.aggregate.spine.is_empty() => "等待转写",
-            _ if record.is_minutes_stale() => "原文已变更待重算",
-            _ if record.aggregate.minutes.is_some() => "已整理",
-            _ => "已有文字",
-        }
-    }
-
-    pub(crate) fn record_source_label(&self, record: &ProductRecord) -> String {
-        if record.has_dji_tx_lanes()
-            || self
-                .device
-                .dji_recording_source(&record.aggregate.recording_id)
-                .is_some()
+    pub(crate) fn record_status(&self, record: &RecordHeader) -> &'static str {
+        if record.is_transcribing_pending() {
+            "转写中"
+        } else if record.is_summarizing_pending() {
+            "整理中"
+        } else if record.is_analysis_failed() {
+            "处理失败"
+        } else if record.is_analysis_interrupted() {
+            "处理已中断"
+        } else if record.has_interrupted_capture_lane() {
+            "采集不完整"
+        } else if record.segment_count() == 0
+            && record.origin() == RecordOrigin::ImportedAudio
+            && self.device.dji_recording_source(record.id()).is_some()
+            && !self.processing.is_auto_transcribe_queued(record.id())
+            && self.record_speech_engine(record.id()) == SpeechEngine::Cloud
         {
+            "待手动转写"
+        } else if record.segment_count() == 0 {
+            "等待转写"
+        } else if record.is_minutes_stale() {
+            "原文已变更待重算"
+        } else if record.has_minutes() {
+            "已整理"
+        } else {
+            "已有文字"
+        }
+    }
+
+    pub(crate) fn record_source_label(&self, record: &RecordHeader) -> String {
+        if record.has_dji_tx_lanes() || self.device.dji_recording_source(record.id()).is_some() {
             return "DJI Mic Mini 2S".into();
         }
-        match record.origin {
+        match record.origin() {
             RecordOrigin::Microphone => self.platform.mic_label(),
             RecordOrigin::Bean => "录音豆".into(),
             RecordOrigin::ImportedAudio => "导入音频".into(),
@@ -1057,14 +1041,16 @@ impl KoeRuntime {
     }
 
     pub(crate) fn record_detail_json(&self, id: &str) -> Result<Value, String> {
+        let header = self.store.record_header(id).ok_or("记录不存在")?;
+        header.ensure_live().map_err(|e| e.to_string())?;
         let record = self.store.record(id).ok_or("记录不存在")?;
-        record.ensure_live().map_err(|e| e.to_string())?;
         let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
         Ok(serialize_value(self.detail_dto(
-            record,
+            header,
+            &record,
             live_record_id,
             live_duration_ms,
-            Shared::new(self.minutes_sections(record)),
+            Shared::new(self.minutes_sections(&record)),
         )))
     }
 
@@ -1074,7 +1060,7 @@ impl KoeRuntime {
     }
 }
 
-pub(crate) fn trash_remaining_days(record: &ProductRecord, now_sec: u64) -> Option<u64> {
+pub(crate) fn trash_remaining_days(record: &RecordHeader, now_sec: u64) -> Option<u64> {
     let trashed_at_ms = record.retention().trashed_at_ms()?;
     let expires_at_ms = record.retention().expires_at_ms()?;
     let reference_now_ms = if now_sec > 0 {
@@ -1100,24 +1086,4 @@ pub(crate) fn origin_slug(source: RecordOrigin) -> &'static str {
         RecordOrigin::ImportedText => "imported_text",
         RecordOrigin::Note => "note",
     }
-}
-
-pub(crate) fn record_is_transcribing(record: &ProductRecord) -> bool {
-    matches!(
-        record.analysis,
-        AnalysisState::Pending {
-            stage: AnalysisStage::Transcribing,
-            ..
-        }
-    ) || (record.aggregate.spine.is_empty()
-        && !matches!(
-            record.analysis,
-            AnalysisState::Pending { .. }
-                | AnalysisState::Failed { .. }
-                | AnalysisState::Interrupted { .. }
-        )
-        && !record
-            .capture_lanes
-            .iter()
-            .any(|l| l.interruption.is_some()))
 }

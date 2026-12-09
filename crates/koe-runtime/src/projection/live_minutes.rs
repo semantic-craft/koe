@@ -3,45 +3,45 @@ use crate::{
     projection::{MinutesSections, Shared, WorkspaceItemDto, WorkspaceProjection},
     KoeRuntime,
 };
+use koe_client_services::product_store::RecordHeader;
 use koe_engine::domain::{SegmentId, UtteranceSegment};
 use koe_engine::product::{
-    compute_meeting_coverage, AnalysisState, ConsolidationStage, ProductRecord, RecordMode,
-    RecordOrigin, SourceRef,
+    compute_meeting_coverage, ConsolidationStage, ProductRecord, RecordMode, RecordOrigin, SourceRef,
 };
 use serde::Serialize;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct TranscriptLine<'a> {
+pub(crate) struct TranscriptLine {
     id: String,
-    text: &'a str,
-    original_text: Option<&'a str>,
+    text: String,
+    original_text: Option<String>,
     is_edited: bool,
     start_ms: u64,
     end_ms: u64,
     timed: bool,
-    speaker: Option<&'a str>,
+    speaker: Option<String>,
 }
 
-impl<'a> From<&'a UtteranceSegment> for TranscriptLine<'a> {
-    fn from(line: &'a UtteranceSegment) -> Self {
+impl From<&UtteranceSegment> for TranscriptLine {
+    fn from(line: &UtteranceSegment) -> Self {
         Self {
             id: line.id.to_string(),
-            text: &line.text,
-            original_text: line.original_text.as_deref(),
+            text: line.text.clone(),
+            original_text: line.original_text.clone(),
             is_edited: line.is_edited(),
             start_ms: line.start_ms,
             end_ms: line.end_ms,
             timed: line.end_ms > line.start_ms,
-            speaker: line.speaker.as_deref(),
+            speaker: line.speaker.clone(),
         }
     }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct SourceView<'a> {
-    record_id: &'a str,
+pub(crate) struct SourceView {
+    record_id: String,
     segment_id: String,
     title: String,
     quote: String,
@@ -49,10 +49,10 @@ pub(crate) struct SourceView<'a> {
 }
 
 #[derive(Serialize)]
-pub(crate) struct SummarySection<'a> {
-    pub title: &'a str,
-    pub text: &'a str,
-    pub sources: Vec<SourceView<'a>>,
+pub(crate) struct SummarySection {
+    pub title: String,
+    pub text: String,
+    pub sources: Vec<SourceView>,
 }
 
 #[derive(Serialize)]
@@ -70,10 +70,10 @@ pub(super) struct LiveMinutesWorkspaceDto<'a> {
     can_summarize: bool,
     error: Option<&'a str>,
     coverage: Option<CoverageDto>,
-    segments: Vec<TranscriptLine<'a>>,
+    segments: Vec<TranscriptLine>,
     drafts: Vec<&'a str>,
-    pub(super) live_sections: MinutesSections<'a>,
-    final_sections: MinutesSections<'a>,
+    pub(super) live_sections: MinutesSections,
+    final_sections: MinutesSections,
     action_items: Vec<WorkspaceItemDto<'a>>,
     pub(super) past_meetings: Vec<PastMeetingDto<'a>>,
 }
@@ -136,35 +136,38 @@ impl KoeRuntime {
             None
         };
 
-        let meeting_records: Vec<&ProductRecord> = records
+        let meeting_records: Vec<&RecordHeader> = records
             .iter()
             .copied()
-            .filter(|r| r.is_live() && r.mode == RecordMode::Meeting)
+            .filter(|r| r.is_live() && r.mode() == RecordMode::Meeting)
             .collect();
 
         let past_meetings: Vec<_> = meeting_records
             .iter()
-            .filter(|r| Some(r.aggregate.recording_id.as_str()) != active_record_id)
+            .filter(|r| Some(r.id()) != active_record_id)
             .map(|r| {
-                let rec_id = r.aggregate.recording_id.as_str();
+                let rec_id = r.id();
                 let duration_ms = if Some(rec_id) == live_record_id {
-                    r.aggregate.duration_ms.max(live_duration_ms)
+                    r.duration_ms().max(live_duration_ms)
                 } else {
-                    r.aggregate.duration_ms
+                    r.duration_ms()
+                };
+                let decision_count = if r.has_minutes() {
+                    self.store
+                        .minutes_summary(rec_id)
+                        .map_or(0, |summary| summary.decision_count())
+                } else {
+                    0
                 };
                 PastMeetingDto {
                     id: rec_id,
-                    title: &r.title,
-                    created_at_epoch_sec: r.aggregate.created_at_epoch_sec,
+                    title: r.title(),
+                    created_at_epoch_sec: r.created_at_epoch_sec(),
                     duration_ms,
                     source: self.record_source_label(r),
                     status: self.record_status(r),
-                    segment_count: r.aggregate.spine.len(),
-                    decision_count: r
-                        .aggregate
-                        .minutes
-                        .as_ref()
-                        .map_or(0, |m| m.decisions.len()),
+                    segment_count: r.segment_count(),
+                    decision_count,
                 }
             })
             .collect();
@@ -177,22 +180,19 @@ impl KoeRuntime {
                 .as_deref()
                 .filter(|id| {
                     self.store
-                        .record(id)
-                        .is_some_and(|r| r.is_live() && r.mode == RecordMode::Meeting)
+                        .record_header(id)
+                        .is_some_and(|r| r.is_live() && r.mode() == RecordMode::Meeting)
                 })
-                .or_else(|| {
-                    meeting_records
-                        .first()
-                        .map(|r| r.aggregate.recording_id.as_str())
-                })
+                .or_else(|| meeting_records.first().map(|r| r.id()))
         };
 
-        let selected_record = selected_record_id
-            .and_then(|id| self.store.record(id))
-            .filter(|r| r.is_live() && r.mode == RecordMode::Meeting);
+        let selected_header = selected_record_id
+            .and_then(|id| self.store.record_header(id))
+            .filter(|r| r.is_live() && r.mode() == RecordMode::Meeting);
+        let selected_record = selected_header.and_then(|h| self.store.record(h.id()));
 
-        let (speech_active, speech_drafts) = selected_record.map_or((false, Vec::new()), |r| {
-            let source = match r.origin {
+        let (speech_active, speech_drafts) = selected_header.map_or((false, Vec::new()), |r| {
+            let source = match r.origin() {
                 RecordOrigin::Microphone => crate::command::CaptureOrigin::Microphone,
                 RecordOrigin::Bean => crate::command::CaptureOrigin::Bean,
                 _ => return (false, Vec::new()),
@@ -200,7 +200,7 @@ impl KoeRuntime {
             self.speech
                 .session_summaries()
                 .into_iter()
-                .find(|s| s.id == &r.aggregate.recording_id && s.source == Some(source))
+                .find(|s| s.id == r.id() && s.source == Some(source))
                 .map_or((false, Vec::new()), |s| (!s.is_terminal, s.drafts))
         });
 
@@ -217,7 +217,7 @@ impl KoeRuntime {
             }
         } else if speech_active {
             "finishing"
-        } else if selected_record.is_some() {
+        } else if selected_header.is_some() {
             "ended"
         } else {
             "idle"
@@ -237,21 +237,15 @@ impl KoeRuntime {
                     .unwrap_or("Soundcore Work")
                     .to_owned()
             }
-        } else if let Some(r) = selected_record {
+        } else if let Some(r) = selected_header {
             self.record_source_label(r)
         } else {
             capture_selection.label.clone()
         };
 
-        let error = selected_record.and_then(|r| match &r.live_summary {
-            AnalysisState::Failed { message, .. } => Some(message.as_str()),
-            _ => match &r.analysis {
-                AnalysisState::Failed { message, .. } => Some(message.as_str()),
-                _ => None,
-            },
-        });
+        let error = selected_header.and_then(RecordHeader::latest_failure_message);
 
-        let cov_data = selected_record.map(|r| {
+        let cov_data = selected_record.as_deref().map(|r| {
             let rec_id = r.aggregate.recording_id.as_str();
             let eff_live_ms = if Some(rec_id) == live_record_id {
                 live_duration_ms
@@ -276,6 +270,7 @@ impl KoeRuntime {
         });
 
         let segments: Vec<_> = selected_record
+            .as_deref()
             .map(|r| {
                 r.aggregate
                     .spine
@@ -285,8 +280,11 @@ impl KoeRuntime {
             })
             .unwrap_or_default();
         let drafts: Vec<&str> = speech_drafts;
-        let live_sections =
-            Shared::new(selected_record.map_or_else(Vec::new, |r| self.minutes_sections(r)));
+        let live_sections = Shared::new(
+            selected_record
+                .as_deref()
+                .map_or_else(Vec::new, |r| self.minutes_sections(r)),
+        );
         let final_sections = if !is_active
             && cov_data
                 .as_ref()
@@ -299,11 +297,8 @@ impl KoeRuntime {
         let action_items = selected_record_id
             .map(|id| items.for_record(id))
             .unwrap_or_default();
-        let can_summarize = selected_record.is_some_and(|r| {
-            !r.aggregate.spine.is_empty()
-                && configured
-                && !matches!(r.analysis, AnalysisState::Pending { .. })
-        });
+        let can_summarize = selected_header
+            .is_some_and(|r| r.segment_count() > 0 && configured && !r.is_analysis_pending());
         let can_start = capture_selection.can_start && cap.is_idle;
 
         LiveMinutesWorkspaceDto {
@@ -314,8 +309,8 @@ impl KoeRuntime {
             source_label,
             active_record_id,
             selected_record_id,
-            selected_title: selected_record.map(|r| r.title.as_str()),
-            minutes_stale: selected_record.is_some_and(ProductRecord::is_minutes_stale),
+            selected_title: selected_header.map(RecordHeader::title),
+            minutes_stale: selected_header.is_some_and(RecordHeader::is_minutes_stale),
             can_summarize,
             error,
             coverage,
@@ -330,11 +325,7 @@ impl KoeRuntime {
 }
 
 impl KoeRuntime {
-    pub(crate) fn source_view<'a>(
-        &self,
-        record_id: &'a str,
-        segment_id: SegmentId,
-    ) -> Option<SourceView<'a>> {
+    pub(crate) fn source_view(&self, record_id: &str, segment_id: SegmentId) -> Option<SourceView> {
         let evidence = self
             .store
             .resolve_live_source(&SourceRef {
@@ -343,7 +334,7 @@ impl KoeRuntime {
             })
             .ok()?;
         Some(SourceView {
-            record_id,
+            record_id: record_id.to_owned(),
             segment_id: segment_id.to_string(),
             title: evidence.title,
             quote: evidence.quote,
@@ -351,7 +342,7 @@ impl KoeRuntime {
         })
     }
 
-    pub(crate) fn minutes_sections<'a>(&self, record: &'a ProductRecord) -> Vec<SummarySection<'a>> {
+    pub(crate) fn minutes_sections(&self, record: &ProductRecord) -> Vec<SummarySection> {
         let aggregate = &record.aggregate;
         let Some(minutes) = &aggregate.minutes else {
             return Vec::new();
@@ -364,19 +355,19 @@ impl KoeRuntime {
         let mut sections = Vec::new();
         if !minutes.overview.is_empty() {
             sections.push(SummarySection {
-                title: "摘要",
-                text: &minutes.overview,
+                title: "摘要".to_owned(),
+                text: minutes.overview.clone(),
                 sources: vec![],
             });
         }
         sections.extend(minutes.topics.iter().map(|topic| SummarySection {
-            title: &topic.title,
-            text: &topic.summary,
+            title: topic.title.clone(),
+            text: topic.summary.clone(),
             sources: sources(&topic.citations),
         }));
         sections.extend(minutes.decisions.iter().map(|decision| SummarySection {
-            title: "决定",
-            text: &decision.claim,
+            title: "决定".to_owned(),
+            text: decision.claim.clone(),
             sources: sources(&decision.citations),
         }));
         sections

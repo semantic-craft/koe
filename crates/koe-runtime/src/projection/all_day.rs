@@ -3,9 +3,11 @@ use crate::{
     KoeRuntime,
 };
 use chrono::NaiveDate;
+use koe_client_services::product_store::RecordHeader;
 use koe_engine::product::{build_day_timeline, DayTimelineSpan, ProductRecord, RecordMode};
 use serde::Serialize;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,11 +24,11 @@ pub(super) struct AllDayWorkspaceDto<'a> {
     pub(super) event_count: usize,
     pause_count: usize,
     gap_count: usize,
-    spans: Vec<DaySpanDto<'a>>,
+    spans: Vec<DaySpanDto>,
     review_tasks: Vec<WorkspaceItemDto<'a>>,
     review_memories: Vec<WorkspaceItemDto<'a>>,
-    review_decisions: Vec<DayDecisionDto<'a>>,
-    daily_review: Option<DailyReviewDto<'a>>,
+    review_decisions: Vec<DayDecisionDto>,
+    daily_review: Option<DailyReviewDto>,
 }
 
 #[derive(Serialize)]
@@ -35,8 +37,8 @@ pub(super) struct AllDayWorkspaceDto<'a> {
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
-enum DaySpanDto<'a> {
-    Event(Box<DayEventDto<'a>>),
+enum DaySpanDto {
+    Event(Box<DayEventDto>),
     Pause {
         id: String,
         record_id: String,
@@ -54,7 +56,7 @@ enum DaySpanDto<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DayEventDto<'a> {
+struct DayEventDto {
     id: String,
     title: String,
     start_epoch_sec: u64,
@@ -62,7 +64,7 @@ struct DayEventDto<'a> {
     duration_ms: u64,
     record_ids: Vec<String>,
     primary_record_id: Option<String>,
-    first_segment: Option<SourceView<'a>>,
+    first_segment: Option<SourceView>,
     preview: String,
     summary_points: Vec<String>,
     speakers: Vec<String>,
@@ -71,26 +73,26 @@ struct DayEventDto<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DayDecisionDto<'a> {
+struct DayDecisionDto {
     id: String,
-    record_id: &'a str,
-    text: &'a str,
-    sources: Vec<SourceView<'a>>,
+    record_id: String,
+    text: String,
+    sources: Vec<SourceView>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DailyReviewDto<'a> {
+struct DailyReviewDto {
     overview: String,
     highlights: Vec<String>,
-    sources: Vec<SourceView<'a>>,
+    sources: Vec<SourceView>,
 }
 
 impl KoeRuntime {
     pub(super) fn all_day_dates_and_selection(
         &self,
         now: u64,
-        records: &[&ProductRecord],
+        records: &[&RecordHeader],
     ) -> (String, Vec<String>, Option<NaiveDate>) {
         let today = (now > 0).then(|| self.local_date(now)).flatten();
         let mut date_set: BTreeSet<NaiveDate> = BTreeSet::new();
@@ -98,8 +100,8 @@ impl KoeRuntime {
             date_set.insert(t);
         }
         for rec in records {
-            if rec.is_live() && rec.mode == RecordMode::AllDay {
-                if let Some(d) = self.local_date(rec.aggregate.created_at_epoch_sec) {
+            if rec.is_live() && rec.mode() == RecordMode::AllDay {
+                if let Some(d) = self.local_date(rec.created_at_epoch_sec()) {
                     date_set.insert(d);
                 }
             }
@@ -163,23 +165,28 @@ impl KoeRuntime {
         let (selected_date, available_dates, parsed_selected) =
             self.all_day_dates_and_selection(now, records);
 
-        let mut day_records: Vec<&ProductRecord> = records
+        let mut day_headers: Vec<&RecordHeader> = records
             .iter()
             .copied()
             .filter(|r| {
                 r.is_live()
-                    && r.mode == RecordMode::AllDay
+                    && r.mode() == RecordMode::AllDay
                     && parsed_selected.is_some()
-                    && self.local_date(r.aggregate.created_at_epoch_sec) == parsed_selected
+                    && self.local_date(r.created_at_epoch_sec()) == parsed_selected
             })
             .collect();
-        day_records.sort_by_key(|r| {
+        day_headers.sort_by_key(|r| {
             (
-                r.aggregate.created_at_epoch_sec,
-                r.all_day.as_ref().map_or(0, |s| s.ordinal),
-                r.aggregate.recording_id.as_str(),
+                r.created_at_epoch_sec(),
+                r.all_day_ordinal().unwrap_or(0),
+                r.id(),
             )
         });
+        let day_hydrated: Vec<Arc<ProductRecord>> = day_headers
+            .iter()
+            .filter_map(|h| self.store.record(h.id()))
+            .collect();
+        let day_records: Vec<&ProductRecord> = day_hydrated.iter().map(Arc::as_ref).collect();
 
         let timeline = build_day_timeline(&day_records);
         let spans = timeline
@@ -195,10 +202,9 @@ impl KoeRuntime {
                     duration_ms: ev.duration_ms,
                     primary_record_id: ev.record_ids.first().cloned(),
                     record_ids: ev.record_ids,
-                    first_segment: ev.first_segment.and_then(|source| {
-                        let record = self.store.record(&source.record_id)?;
-                        self.source_view(&record.aggregate.recording_id, source.segment_id)
-                    }),
+                    first_segment: ev
+                        .first_segment
+                        .and_then(|source| self.source_view(&source.record_id, source.segment_id)),
                     preview: ev.preview,
                     summary_points: ev.summary_points,
                     speakers: ev.speakers,
@@ -221,7 +227,7 @@ impl KoeRuntime {
             .collect();
 
         let (review_tasks, review_memories) = items
-            .for_day(&day_records)
+            .for_day(&day_headers)
             .partition(|item| item.kind == "task");
         let (review_decisions, daily_review) = self.build_daily_review_and_decisions(&day_records);
 
@@ -249,10 +255,10 @@ impl KoeRuntime {
         )
     }
 
-    fn build_daily_review_and_decisions<'a>(
+    fn build_daily_review_and_decisions(
         &self,
-        day_records: &[&'a ProductRecord],
-    ) -> (Vec<DayDecisionDto<'a>>, Option<DailyReviewDto<'a>>) {
+        day_records: &[&ProductRecord],
+    ) -> (Vec<DayDecisionDto>, Option<DailyReviewDto>) {
         let mut review_decisions = Vec::new();
         let mut overviews = Vec::new();
         let mut highlights = Vec::new();
@@ -291,15 +297,15 @@ impl KoeRuntime {
             for (dec_idx, dec) in minutes.decisions.iter().enumerate() {
                 let claim = dec.claim.trim();
                 if !claim.is_empty() {
-                    let dec_sources: Vec<SourceView<'_>> = dec
+                    let dec_sources: Vec<SourceView> = dec
                         .citations
                         .iter()
                         .filter_map(|sid| self.source_view(rec_id, *sid))
                         .collect();
                     review_decisions.push(DayDecisionDto {
                         id: format!("decision-{rec_id}-{dec_idx}"),
-                        record_id: rec_id,
-                        text: claim,
+                        record_id: rec_id.to_owned(),
+                        text: claim.to_owned(),
                         sources: dec_sources,
                     });
                     if !highlights.iter().any(|h| h == claim) {

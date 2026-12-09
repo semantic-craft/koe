@@ -266,6 +266,24 @@ struct RecordMetadataDto {
     completed_request: Option<KeyDto>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordHeaderMetadataDto {
+    #[serde(default)]
+    speech_engine: Option<String>,
+    #[serde(default)]
+    speech_model_id: Option<String>,
+    #[serde(default)]
+    capture_lanes: Vec<CaptureLaneDto>,
+    bookmarks: serde::de::IgnoredAny,
+    highlighted_segments: serde::de::IgnoredAny,
+    analysis: AnalysisDto,
+    #[serde(default)]
+    live_summary: Option<AnalysisDto>,
+    final_keys: serde::de::IgnoredAny,
+    completed_request: Option<KeyDto>,
+}
+
 #[derive(Serialize)]
 struct RecordMetadataRef<'a> {
     speech_engine: Option<&'static str>,
@@ -1216,12 +1234,12 @@ pub(super) fn encode_meta_blobs(
     ))
 }
 
-pub(super) fn decode_meta_blobs(
+fn build_persisted_meta_state(
     blobs: (&str, &str, &str, Option<&str>, &str, &str),
     scalars: (u64, u64, bool, Option<u64>),
     records: Vec<PersistedProductRecord>,
     items: Vec<SourcedItem>,
-) -> Result<ProductWorkspace, StoreError> {
+) -> Result<PersistedWorkspaceState, StoreError> {
     let (provider_json, ask_scope_json, ask_session_json, pending_ask_json, purged_json, mig_json) =
         blobs;
     let (revision, next_operation, ble_auto_connect, last_ask_operation) = scalars;
@@ -1242,7 +1260,7 @@ pub(super) fn decode_meta_blobs(
         serde_json::from_str(purged_json).map_err(|e| invalid(e.to_string()))?;
     let migrations_dto: Vec<MigrationDto> =
         serde_json::from_str(mig_json).map_err(|e| invalid(e.to_string()))?;
-    let state = PersistedWorkspaceState {
+    Ok(PersistedWorkspaceState {
         provider_configuration: provider.into(),
         ble_auto_connect,
         migrations: migrations_dto.into_iter().map(Into::into).collect(),
@@ -1265,8 +1283,77 @@ pub(super) fn decode_meta_blobs(
         ask_scope: decode_scope(scope_raw),
         pending_ask,
         last_ask_operation,
-    };
+    })
+}
+
+pub(super) fn decode_meta_blobs(
+    blobs: (&str, &str, &str, Option<&str>, &str, &str),
+    scalars: (u64, u64, bool, Option<u64>),
+    records: Vec<PersistedProductRecord>,
+    items: Vec<SourcedItem>,
+) -> Result<ProductWorkspace, StoreError> {
+    let state = build_persisted_meta_state(blobs, scalars, records, items)?;
     ProductWorkspace::restore_persisted(state).map_err(|e| invalid(e.to_string()))
+}
+
+pub(super) fn decode_meta_only(
+    blobs: (&str, &str, &str, Option<&str>, &str, &str),
+    scalars: (u64, u64, bool, Option<u64>),
+    items: Vec<SourcedItem>,
+    record_meta: impl Fn(&str) -> Option<(bool, usize)>,
+    max_record_attempt: u64,
+) -> Result<ProductWorkspace, StoreError> {
+    let state = build_persisted_meta_state(blobs, scalars, Vec::new(), items)?;
+    ProductWorkspace::restore_meta_only(state, record_meta, max_record_attempt)
+        .map_err(|e| invalid(e.to_string()))
+}
+
+pub(super) type DecodedHeaderMeta = (
+    AnalysisState,
+    AnalysisState,
+    Option<SpeechEngine>,
+    Vec<CaptureLaneRecord>,
+    Option<RequestKey>,
+);
+
+pub(super) fn decode_record_header_metadata(
+    raw: &str,
+    expected_analysis_kind: &str,
+) -> Result<DecodedHeaderMeta, StoreError> {
+    let dto: RecordHeaderMetadataDto =
+        serde_json::from_str(raw).map_err(|e| invalid(e.to_string()))?;
+    let _ = (dto.bookmarks, dto.highlighted_segments, dto.final_keys);
+    let analysis = dto.analysis.into_analysis()?;
+    check_analysis_kind(&analysis, expected_analysis_kind)?;
+    let live_summary = dto
+        .live_summary
+        .map(AnalysisDto::into_analysis)
+        .transpose()?
+        .unwrap_or_default();
+    let capture_lanes = dto.capture_lanes.into_iter().map(Into::into).collect();
+    let speech_engine = parse_speech_engine(dto.speech_engine.as_deref(), dto.speech_model_id)?;
+    let completed_request = dto.completed_request.map(KeyDto::into_key);
+    Ok((
+        analysis,
+        live_summary,
+        speech_engine,
+        capture_lanes,
+        completed_request,
+    ))
+}
+
+fn check_analysis_kind(analysis: &AnalysisState, expected: &str) -> Result<(), StoreError> {
+    let actual_kind = match analysis {
+        AnalysisState::Idle => "idle",
+        AnalysisState::Pending { .. } => "pending",
+        AnalysisState::Ready { .. } => "ready",
+        AnalysisState::Failed { .. } => "failed",
+        AnalysisState::Interrupted { .. } => "interrupted",
+    };
+    if actual_kind != expected {
+        return Err(invalid("record analysis_kind does not match metadata_json"));
+    }
+    Ok(())
 }
 
 pub(super) fn encode_record_metadata(record: &ProductRecord) -> Result<String, StoreError> {
@@ -1298,16 +1385,7 @@ pub(super) fn apply_record_metadata(
         out.aggregate.add_bookmark(timestamp);
     }
     let analysis = dto.analysis.into_analysis()?;
-    let actual_kind = match &analysis {
-        AnalysisState::Idle => "idle",
-        AnalysisState::Pending { .. } => "pending",
-        AnalysisState::Ready { .. } => "ready",
-        AnalysisState::Failed { .. } => "failed",
-        AnalysisState::Interrupted { .. } => "interrupted",
-    };
-    if actual_kind != expected_analysis_kind {
-        return Err(invalid("record analysis_kind does not match metadata_json"));
-    }
+    check_analysis_kind(&analysis, expected_analysis_kind)?;
     out.analysis = analysis;
     out.live_summary = dto
         .live_summary

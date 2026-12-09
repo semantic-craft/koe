@@ -38,7 +38,7 @@ pub use speech::LocalSpeechJobView;
 use capture::CaptureSelection;
 use device::{BleCommand, DeviceHub, SaveRecordingContext};
 use koe_client_services::{product_store::ProductStore, recording_assets};
-pub use koe_client_services::product_store::{RecordQuery, StoreState};
+pub use koe_client_services::product_store::{RecordHeader, RecordQuery, StoreState};
 use koe_engine::{product::*, session::TransferPhaseTag};
 use processing::ProcessingHub;
 use speech::{FileSpeechTrack, LocalAsrInput, SpeechHost, SpeechModelCommand};
@@ -685,15 +685,27 @@ impl KoeRuntime {
         self.store.state()
     }
 
+    /// Returns lightweight committed metadata for one recording without hydrating segments.
+    #[must_use]
+    pub fn record_header(&self, id: &str) -> Option<&RecordHeader> {
+        self.store.record_header(id)
+    }
+
+    /// Queries lightweight committed recording headers matching `query` in deterministic identifier order.
+    #[must_use]
+    pub fn query_headers(&self, query: RecordQuery) -> Vec<&RecordHeader> {
+        self.store.query_headers(query)
+    }
+
     /// Returns one committed recording by identifier.
     #[must_use]
-    pub fn record(&self, id: &str) -> Option<&ProductRecord> {
+    pub fn record(&self, id: &str) -> Option<std::sync::Arc<ProductRecord>> {
         self.store.record(id)
     }
 
     /// Queries committed recordings matching `query` in deterministic identifier order.
     #[must_use]
-    pub fn query_records(&self, query: RecordQuery) -> Vec<&ProductRecord> {
+    pub fn query_records(&self, query: RecordQuery) -> Vec<std::sync::Arc<ProductRecord>> {
         self.store.query_records(query)
     }
 
@@ -701,12 +713,12 @@ impl KoeRuntime {
         self.store.state().has_trashed_records
             && self
                 .store
-                .query_records(RecordQuery::Trashed)
+                .query_headers(RecordQuery::Trashed)
                 .into_iter()
-                .any(|r| {
+                .any(|h| {
                     last_projected_now_sec == 0
-                        || projection::trash_remaining_days(r, eff_now)
-                            != projection::trash_remaining_days(r, last_projected_now_sec)
+                        || projection::trash_remaining_days(h, eff_now)
+                            != projection::trash_remaining_days(h, last_projected_now_sec)
                 })
     }
     /// UI change generation, independent of wall-clock time.
@@ -1009,6 +1021,23 @@ impl KoeRuntime {
         })
     }
 
+    fn commit_record<T>(
+        &mut self,
+        record_id: &str,
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, String> {
+        self.store.transact_record(record_id, change).map_err(|e| {
+            if matches!(
+                e,
+                koe_client_services::product_store::StoreError::CommitUncertain(_)
+                    | koe_client_services::product_store::StoreError::Unavailable
+            ) {
+                self.processing.mark_reopen_required();
+            }
+            e.to_string()
+        })
+    }
+
 
     pub(crate) fn release_to_phone_block_reason(&self) -> Option<&'static str> {
         use koe_engine::session::TransferPhaseTag;
@@ -1062,8 +1091,8 @@ impl KoeRuntime {
     }
 
     fn open_record(&mut self, id: &str, segment: Option<String>) -> Result<(), String> {
-        let record = self.store.record(id).ok_or("记录不存在")?;
-        record.ensure_live().map_err(|e| e.to_string())?;
+        let header = self.store.record_header(id).ok_or("记录不存在")?;
+        header.ensure_live().map_err(|e| e.to_string())?;
         self.go(Location {
             page: Page::Detail,
             record: Some(id.into()),
@@ -1084,7 +1113,7 @@ impl KoeRuntime {
             return Err("先写下一段内容".into());
         }
         let id = format!("note-{now}-{}", self.store.state().revision + 1);
-        self.commit(|workspace| {
+        self.commit_record(&id, |workspace| {
             workspace.insert_record(id.clone(), title, RecordOrigin::Note, 0, now, 0)?;
             for paragraph in text.lines().map(str::trim).filter(|v| !v.is_empty()) {
                 workspace.append_transcript(&id, paragraph, 0, 0, "manual")?;
@@ -1105,7 +1134,7 @@ impl KoeRuntime {
         segment_id: &str,
     ) -> Result<String, String> {
         let source = source_ref(record_id, segment_id)?;
-        let item_id = self.commit(|w| {
+        let item_id = self.commit_record(record_id, |w| {
             let evidence = w.resolve_live_source(&source)?;
             let id = w.propose_item(kind, &evidence.quote, vec![source])?;
             w.review_item(&id, ReviewDecision::Accept)?;
@@ -1121,7 +1150,7 @@ impl KoeRuntime {
         segment_id: &str,
     ) -> Result<(), String> {
         let source = source_ref(record_id, segment_id)?;
-        self.commit(|w| w.add_highlight(source))
+        self.commit_record(record_id, |w| w.add_highlight(source))
     }
 
     pub(crate) fn enter_runtime_step(&mut self, now: u64) -> RuntimeStepEntry {
@@ -1342,10 +1371,10 @@ impl KoeRuntime {
         record_id: &str,
         action: &str,
     ) -> Option<&'static str> {
-        let record = self.store.record(record_id).filter(|r| r.is_live())?;
+        let header = self.store.record_header(record_id).filter(|h| h.is_live())?;
         match action {
             "transcribe" => {
-                if matches!(record.analysis, AnalysisState::Pending { .. })
+                if header.is_analysis_pending()
                     || self.speech.record_status(record_id).is_active
                     || self.processing.has_pending_transcription(record_id)
                 {
@@ -1356,14 +1385,14 @@ impl KoeRuntime {
                 }
                 let can_resume_local_partial = self.record_speech_engine(record_id)
                     != SpeechEngine::Cloud
-                    && has_recoverable_partial_transcription(record);
-                if !record.aggregate.spine.is_empty() && !can_resume_local_partial {
+                    && header.has_recoverable_partial_transcription();
+                if header.segment_count() > 0 && !can_resume_local_partial {
                     return Some("already_transcribed");
                 }
                 None
             }
             "summarize" => {
-                if matches!(record.analysis, AnalysisState::Pending { .. })
+                if header.is_analysis_pending()
                     || self.processing.has_pending_summary(record_id)
                 {
                     return Some("already_processing");
@@ -1371,7 +1400,7 @@ impl KoeRuntime {
                 if self.processing.is_auto_summarize_queued(record_id) {
                     return Some("already_queued");
                 }
-                if record.aggregate.minutes.is_some() && !record.is_minutes_stale() {
+                if header.has_minutes() && !header.is_minutes_stale() {
                     return Some("already_summarized");
                 }
                 None
@@ -1483,8 +1512,8 @@ impl KoeRuntime {
         {
             let opus_ms = u64::from(dev.ble_received_slices) * 20;
             let record_ms = live_record_id
-                .and_then(|id| self.store.record(id))
-                .map_or(0, |r| r.aggregate.duration_ms);
+                .and_then(|id| self.store.record_header(id))
+                .map_or(0, RecordHeader::duration_ms);
             opus_ms.max(pcm_ms).max(record_ms)
         } else {
             0
@@ -1539,13 +1568,13 @@ impl KoeRuntime {
             protected_ids.insert(id.to_owned());
         }
         let mut trashed_ids = BTreeSet::new();
-        for record in self.store.query_records(RecordQuery::All) {
-            let id = &record.aggregate.recording_id;
-            if matches!(record.analysis, AnalysisState::Pending { .. }) {
-                protected_ids.insert(id.clone());
+        for header in self.store.query_headers(RecordQuery::All) {
+            let id = header.id();
+            if header.is_analysis_pending() {
+                protected_ids.insert(id.to_owned());
             }
-            if record.is_trashed() {
-                trashed_ids.insert(id.clone());
+            if header.is_trashed() {
+                trashed_ids.insert(id.to_owned());
             }
         }
         self.device.reclaim_cold_opus_wavs(
@@ -1656,21 +1685,5 @@ impl KoeRuntime {
 
     pub(crate) fn local_date(&self, epoch: u64) -> Option<chrono::NaiveDate> {
         self.env.local_date(epoch)
-    }
-}
-
-fn has_recoverable_partial_transcription(record: &ProductRecord) -> bool {
-    match &record.analysis {
-        AnalysisState::Interrupted { key, stage } | AnalysisState::Failed { key, stage, .. } => {
-            match stage {
-                Some(AnalysisStage::Transcribing) => true,
-                Some(AnalysisStage::Summarizing) => false,
-                None => {
-                    record.completed_request().is_none()
-                        && key.input_revision < record.content_revision
-                }
-            }
-        }
-        AnalysisState::Idle | AnalysisState::Pending { .. } | AnalysisState::Ready { .. } => false,
     }
 }

@@ -1,6 +1,6 @@
 use super::is_free_local_speech_engine;
 use crate::KoeRuntime;
-use koe_engine::product::{AnalysisStage, AnalysisState, MeetingAudioPolicy};
+use koe_engine::product::MeetingAudioPolicy;
 
 const LOCAL_ASR_UNAVAILABLE: &str = "音频只留本机；请在语音设置选择 Apple 或已下载的本机模型。文字纪要与问答仍可使用已配置的文字服务。";
 
@@ -35,7 +35,7 @@ impl KoeRuntime {
             let store = &self.store;
             let configured = &store.state().provider.speech_engine;
             self.processing.revoke_cloud_for_audio_policy(|id| {
-                store.record(id).is_some_and(|record| {
+                store.record_header(id).is_some_and(|record| {
                     is_free_local_speech_engine(crate::speech::record_effective_speech_engine(
                         record, configured,
                     ))
@@ -51,12 +51,11 @@ impl KoeRuntime {
                 let keys: Vec<_> = workspace
                     .records()
                     .values()
-                    .filter_map(|record| match &record.analysis {
-                        AnalysisState::Pending {
-                            key,
-                            stage: AnalysisStage::Transcribing,
-                        } if !local_records.contains(&key.record_id) => Some(key.clone()),
-                        _ => None,
+                    .filter_map(|record| {
+                        record
+                            .pending_transcription_key()
+                            .filter(|key| !local_records.contains(&key.record_id))
+                            .cloned()
                     })
                     .collect();
                 for key in keys {

@@ -1,11 +1,11 @@
-use super::{transact_store, BeanCaptureStepInfo, DeviceHub};
+use super::{transact_store_record, BeanCaptureStepInfo, DeviceHub};
 use koe_client_services::{
-    product_store::{ProductStore, RecordQuery},
+    product_store::{ProductStore, RecordHeader, RecordQuery},
     recording_assets,
 };
 use koe_engine::hash::sha256_hex;
 use koe_engine::models::OfflineFileEntry;
-use koe_engine::product::{AllDaySegment, ProductRecord, RecordMode, RecordOrigin};
+use koe_engine::product::{AllDaySegment, RecordMode, RecordOrigin};
 use koe_engine::session::{CaptureEvent, CustodyReceipt, TransferPhaseTag, TRANSFER_ERR_BUFFER_LIMIT};
 use koe_engine::wav::{OpusWave, WAV_SAMPLE_RATE};
 use std::{
@@ -174,7 +174,7 @@ impl AudioInventoryCache {
 pub(super) struct CatalogRecord<'a> {
     file: &'a OfflineFileEntry,
     pub(super) synced: bool,
-    pub(super) latest_record: Option<&'a ProductRecord>,
+    pub(super) latest_record: Option<&'a RecordHeader>,
 }
 
 pub(crate) struct SavedBeanRecording {
@@ -201,7 +201,7 @@ pub(crate) struct SaveRecordingResult {
 }
 
 impl DeviceHub {
-    fn has_saved_audio(root: &Path, record: &ProductRecord, file: Option<&OfflineFileEntry>) -> bool {
+    fn has_saved_audio(root: &Path, record: &RecordHeader, file: Option<&OfflineFileEntry>) -> bool {
         Self::has_saved_audio_matching(record, file, |id, allow_wav| {
             recording_assets::opus_path(root, id).is_ok_and(|p| p.is_file())
                 || (allow_wav && recording_assets::audio_path(root, id).is_ok_and(|p| p.is_file()))
@@ -209,23 +209,20 @@ impl DeviceHub {
     }
 
     fn has_saved_audio_matching(
-        record: &ProductRecord,
+        record: &RecordHeader,
         file: Option<&OfflineFileEntry>,
         exists: impl FnOnce(&str, bool) -> bool,
     ) -> bool {
-        let id = &record.aggregate.recording_id;
+        let id = record.id();
         // Live subtitles can set the duration before the original Opus is saved.
-        record.aggregate.duration_ms > 0
+        record.duration_ms() > 0
             && (!id.starts_with("live-")
                 || file.is_none_or(|file| {
                     file.end_time == Some(0)
                         || !file.has_duration()
-                        || record.aggregate.duration_ms >= u64::from(file.duration_ms)
+                        || record.duration_ms() >= u64::from(file.duration_ms)
                 }))
-            && exists(
-                id,
-                !id.starts_with("live-") || record.aggregate.spine.is_empty(),
-            )
+            && exists(id, !id.starts_with("live-") || record.segment_count() == 0)
     }
 
     pub(crate) fn invalidate_audio_inventory(&self) {
@@ -490,16 +487,16 @@ impl DeviceHub {
             .iter_catalog()
             .find(|file| file.file_id == file_id);
         store
-            .query_records(RecordQuery::Live)
+            .query_headers(RecordQuery::Live)
             .into_iter()
             .filter(|record| {
-                record.origin == RecordOrigin::Bean
-                    && record.all_day.is_none()
-                    && record.aggregate.file_id == file_id
+                record.origin() == RecordOrigin::Bean
+                    && !record.is_all_day_grouped()
+                    && record.file_id() == file_id
                     && !Self::has_saved_audio(root, record, file)
             })
-            .max_by_key(|record| record.aggregate.created_at_epoch_sec)
-            .map(|record| record.aggregate.recording_id.clone())
+            .max_by_key(|record| record.created_at_epoch_sec())
+            .map(|record| record.id().to_owned())
     }
 
     pub(super) fn is_device_file_synced(
@@ -518,10 +515,10 @@ impl DeviceHub {
             .session
             .iter_catalog()
             .find(|file| file.file_id == file_id);
-        store.query_records(RecordQuery::All).into_iter().any(|record| {
-            record.origin == RecordOrigin::Bean
-                && record.all_day.is_none()
-                && record.aggregate.file_id == file_id
+        store.query_headers(RecordQuery::All).into_iter().any(|record| {
+            record.origin() == RecordOrigin::Bean
+                && !record.is_all_day_grouped()
+                && record.file_id() == file_id
                 && Self::has_saved_audio(root, record, file)
         })
     }
@@ -550,11 +547,11 @@ impl DeviceHub {
             return index;
         }
         let audio_inventory = self.audio_inventory(root);
-        for record in store.query_records(RecordQuery::All) {
-            if record.origin != RecordOrigin::Bean || record.all_day.is_some() {
+        for record in store.query_headers(RecordQuery::All) {
+            if record.origin() != RecordOrigin::Bean || record.is_all_day_grouped() {
                 continue;
             }
-            let Some(entry) = index.get_mut(&record.aggregate.file_id) else {
+            let Some(entry) = index.get_mut(&record.file_id()) else {
                 continue;
             };
             entry.synced = entry.synced
@@ -569,8 +566,8 @@ impl DeviceHub {
                     None => Self::has_saved_audio(root, record, Some(entry.file)),
                 };
             if record.is_live()
-                && entry.latest_record.is_none_or(|latest: &ProductRecord| {
-                    latest.aggregate.created_at_epoch_sec <= record.aggregate.created_at_epoch_sec
+                && entry.latest_record.is_none_or(|latest: &RecordHeader| {
+                    latest.created_at_epoch_sec() <= record.created_at_epoch_sec()
                 })
             {
                 entry.latest_record = Some(record);
@@ -668,12 +665,12 @@ impl DeviceHub {
             let id = capture_id
                 .clone()
                 .unwrap_or_else(|| format!("bean-{}-{}", entry.id, &digest[..16]));
-            let saved_record = ctx.store.record(&id);
+            let saved_record = ctx.store.record_header(&id);
             let is_new = saved_record.is_none();
             let byte_count = recording.ogg_opus_bytes.len() as u32;
             let factory = self.session.decoder_factory();
             let reused_audio = if recording.base_slice_offset > 0
-                && saved_record.is_some_and(|r| r.aggregate.duration_ms > 0)
+                && saved_record.is_some_and(|r| r.duration_ms() > 0)
             {
                 let check_preview = OpusWave::has_decodable_raw_frame(
                     &recording.raw_opus_frames,
@@ -694,7 +691,7 @@ impl DeviceHub {
             } else {
                 let repairing = !is_realtime
                     && saved_record.is_some_and(|r| {
-                        r.aggregate.duration_ms < entry.duration_ms
+                        r.duration_ms() < entry.duration_ms
                             && Self::has_saved_audio(ctx.root, r, None)
                     });
                 let preview_id = if repairing {
@@ -746,10 +743,13 @@ impl DeviceHub {
                 sha256_hex: digest,
                 fsynced_at_epoch_sec: ctx.now,
             };
-            let was_trashed = ctx.store.record(&id).is_some_and(ProductRecord::is_trashed);
+            let was_trashed = ctx
+                .store
+                .record_header(&id)
+                .is_some_and(RecordHeader::is_trashed);
             let realtime_group = (is_new && is_realtime).then_some(ctx.realtime_group).flatten();
             let realtime_mode = (is_new && is_realtime).then_some(ctx.realtime_mode).flatten();
-            transact_store(ctx.store, &mut reopen_required, |w| {
+            transact_store_record(ctx.store, &mut reopen_required, &id, |w| {
                 w.insert_record(
                     id.clone(),
                     format!("录音 {}", entry.id),
@@ -758,7 +758,7 @@ impl DeviceHub {
                     entry.created_at_epoch_sec,
                     entry.duration_ms,
                 )?;
-                if w.record(&id).is_some_and(ProductRecord::is_trashed) {
+                if w.record(&id).is_some_and(|r| r.is_trashed()) {
                     w.restore_record(&id)?;
                 }
                 if let Some(group) = realtime_group {
@@ -770,7 +770,10 @@ impl DeviceHub {
             })?;
             if self.finalized[0].is_complete
                 && reused_audio.is_none()
-                && ctx.store.record(&id).is_none_or(|r| r.all_day.is_none())
+                && ctx
+                    .store
+                    .record_header(&id)
+                    .is_none_or(|r| !r.is_all_day_grouped())
             {
                 self.session.confirm_disk_custody(receipt);
             }

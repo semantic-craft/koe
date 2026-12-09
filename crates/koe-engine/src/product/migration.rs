@@ -32,9 +32,9 @@ impl ProductWorkspace {
         &self.migrations
     }
 
-    pub(super) fn validate_migration(
-        &self,
+    pub(super) fn validate_migration_with(
         receipt: &MigrationReceipt,
+        record_exists: impl Fn(&str) -> bool,
     ) -> Result<(), ProductError> {
         if receipt.fingerprint.len() != 64
             || !receipt.fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
@@ -43,7 +43,7 @@ impl ProductWorkspace {
             return Err(ProductError::InvalidPersistedState);
         }
         for id in &receipt.record_ids {
-            if !self.records.contains_key(id) {
+            if !record_exists(id) {
                 return Err(ProductError::UnknownRecord);
             }
         }

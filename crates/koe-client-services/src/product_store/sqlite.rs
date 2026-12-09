@@ -8,23 +8,34 @@ use std::path::{Path, PathBuf};
 use koe_client_base::atomic_fs::reject_symlink_path;
 use koe_client_base::fault_injection::{check, FsFaultPoint};
 use koe_engine::context::{tokenize_for_index, tokenize_for_query, WorkspaceSearchHit};
-use koe_engine::domain::{MeetingMinutes, RecordingAggregate, SegmentId, UtteranceSegment};
+use koe_engine::domain::{
+    MeetingMinutes, RecordingAggregate, SegmentId, UtteranceSegment, UtteranceSpine,
+};
 use koe_engine::minutes::encode_meeting_minutes_json;
 use koe_engine::product::{
     AllDaySegment, AnalysisState, ItemKind, PersistedProductRecord, ProductRecord,
     ProductWorkspace, RecordMode, RecordOrigin, RecordRetention, ReviewState, SourceRef,
     SourcedItem, sanitize_speaker_lossy,
 };
-use rusqlite::{params, Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction,
+    TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 
 use super::codec;
+use super::header::{preview_text, PersistedRecordHeader, RecordHeader, RecordMinutesSummary};
 use super::StoreError;
 
 pub(super) const SCHEMA_VERSION: i64 = 1;
 pub(super) const MIGRATION_COMPLETE: &str = "complete";
 const MAX_INDEXED_TITLE_CHARS: usize = 4_096;
-const MAX_PREVIEW_CHARS: usize = 200;
+
+pub(super) struct RecordChange<'a> {
+    pub(super) id: &'a str,
+    pub(super) old: Option<&'a ProductRecord>,
+    pub(super) new: Option<(&'a ProductRecord, u64)>,
+}
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS workspace_meta (
@@ -132,6 +143,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS record_title_fts USING fts5(
 struct SourceRefJson {
     record_id: String,
     segment_id: u32,
+}
+
+#[derive(Deserialize)]
+struct MinutesSummaryJson {
+    overview: String,
+    #[serde(default)]
+    decisions: Option<Vec<serde::de::IgnoredAny>>,
 }
 
 #[derive(Debug)]
@@ -270,56 +288,7 @@ impl SqliteBackend {
     }
 
     pub(super) fn load_workspace(&self) -> Result<ProductWorkspace, StoreError> {
-        let meta = self
-            .conn
-            .query_row(
-                "SELECT schema_version, migration_state, revision, next_operation, \
-                 ble_auto_connect, provider_json, ask_scope_json, ask_session_json, \
-                 pending_ask_json, last_ask_operation, purged_bean_file_ids_json, \
-                 migrations_json FROM workspace_meta WHERE id = 1",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, Option<i64>>(9)?,
-                        row.get::<_, String>(10)?,
-                        row.get::<_, String>(11)?,
-                    ))
-                },
-            )
-            .map_err(map_open_error)?;
-
-        let (
-            schema_version,
-            migration_state,
-            revision,
-            next_operation,
-            ble_auto_connect,
-            provider_json,
-            ask_scope_json,
-            ask_session_json,
-            pending_ask_json,
-            last_ask_operation,
-            purged_json,
-            migrations_json,
-        ) = meta;
-        if schema_version != SCHEMA_VERSION || migration_state != MIGRATION_COMPLETE {
-            return Err(invalid("unsupported SQLite workspace schema or migration state"));
-        }
-        let ble_auto_connect = match ble_auto_connect {
-            0 => false,
-            1 => true,
-            _ => return Err(invalid("invalid ble_auto_connect flag")),
-        };
-
+        let meta = read_meta_row(&self.conn)?;
         let (mut records, expected_seg_counts, index_by_id) = load_records(&self.conn)?;
         load_segments(&self.conn, &mut records, &index_by_id)?;
         for (record, expected_count) in records.iter().zip(expected_seg_counts) {
@@ -332,30 +301,214 @@ impl SqliteBackend {
 
         let workspace = codec::decode_meta_blobs(
             (
-                &provider_json,
-                &ask_scope_json,
-                &ask_session_json,
-                pending_ask_json.as_deref(),
-                &purged_json,
-                &migrations_json,
+                &meta.provider_json,
+                &meta.ask_scope_json,
+                &meta.ask_session_json,
+                meta.pending_ask_json.as_deref(),
+                &meta.purged_json,
+                &meta.migrations_json,
             ),
             (
-                sql_to_u64(revision),
-                sql_to_u64(next_operation),
-                ble_auto_connect,
-                last_ask_operation.map(sql_to_u64),
+                meta.revision,
+                meta.next_operation,
+                meta.ble_auto_connect,
+                meta.last_ask_operation,
             ),
             records,
             items,
         )?;
-        verify_fts_tables_present(&self.conn, &workspace)?;
+        let expected_titles = workspace
+            .records()
+            .values()
+            .filter(|r| r.is_live() && !r.aggregate.spine.is_empty())
+            .count();
+        let expected_segments: usize = workspace
+            .records()
+            .values()
+            .filter(|r| r.is_live())
+            .map(|r| r.aggregate.spine.len())
+            .sum();
+        verify_fts_counts(&self.conn, expected_titles, expected_segments)?;
         Ok(workspace)
     }
 
-    pub(super) fn commit_diff(
+    pub(super) fn load_headers_and_meta(
+        &self,
+    ) -> Result<(ProductWorkspace, BTreeMap<String, RecordHeader>), StoreError> {
+        let meta_row = read_meta_row(&self.conn)?;
+        let (headers, max_record_attempt) = load_headers(&self.conn)?;
+        let items = load_items(&self.conn)?;
+        let meta = codec::decode_meta_only(
+            (
+                &meta_row.provider_json,
+                &meta_row.ask_scope_json,
+                &meta_row.ask_session_json,
+                meta_row.pending_ask_json.as_deref(),
+                &meta_row.purged_json,
+                &meta_row.migrations_json,
+            ),
+            (
+                meta_row.revision,
+                meta_row.next_operation,
+                meta_row.ble_auto_connect,
+                meta_row.last_ask_operation,
+            ),
+            items,
+            |id| headers.get(id).map(|h| (h.is_live(), h.segment_count())),
+            max_record_attempt,
+        )?;
+        verify_structural_counts(&self.conn, &headers)?;
+        let expected_titles = headers
+            .values()
+            .filter(|h| h.is_live() && h.segment_count() > 0)
+            .count();
+        let expected_segments: usize = headers
+            .values()
+            .filter(|h| h.is_live())
+            .map(RecordHeader::segment_count)
+            .sum();
+        verify_fts_counts(&self.conn, expected_titles, expected_segments)?;
+        Ok((meta, headers))
+    }
+
+    pub(super) fn load_single_record(&self, id: &str) -> Result<Option<ProductRecord>, StoreError> {
+        check(FsFaultPoint::StoreRecordRead)?;
+        let row_opt = {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT id, created_at, duration_ms, origin, mode, project, \
+                            all_day_run_id, all_day_ordinal, retention_kind, trashed_at_ms, \
+                            file_id, title, segment_count, analysis_kind, content_revision, \
+                            minutes_revision, metadata_json \
+                     FROM records WHERE id = ?1",
+                )
+                .map_err(map_open_error)?;
+            let mut rows = stmt.query([id]).map_err(map_open_error)?;
+            match rows.next().map_err(map_open_error)? {
+                Some(row) => Some(decode_persisted_record_row(row)?),
+                None => None,
+            }
+        };
+        let Some((mut persisted, expected_seg_count)) = row_opt else {
+            return Ok(None);
+        };
+        {
+            let mut seg_stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT segment_id, start_ms, end_ms, speaker, text, \
+                            original_text, language, provider, translation, target_language \
+                     FROM record_segments WHERE record_id = ?1 ORDER BY segment_id ASC",
+                )
+                .map_err(map_open_error)?;
+            let mut seg_rows = seg_stmt.query([id]).map_err(map_open_error)?;
+            while let Some(row) = seg_rows.next().map_err(map_open_error)? {
+                append_segment_from_row(&mut persisted.aggregate, row, 0)?;
+            }
+        }
+        if persisted.aggregate.spine.len() != expected_seg_count {
+            return Err(invalid("record segment_count mismatch"));
+        }
+        persisted.minutes_json = self
+            .conn
+            .prepare_cached("SELECT minutes_json FROM record_minutes WHERE record_id = ?1")
+            .map_err(map_open_error)?
+            .query_row([id], |row| row.get(0))
+            .optional()
+            .map_err(map_open_error)?;
+        let record =
+            ProductRecord::restore_persisted(persisted).map_err(|e| invalid(e.to_string()))?;
+        Ok(Some(record))
+    }
+
+    pub(super) fn load_all_records(&self) -> Result<Vec<ProductRecord>, StoreError> {
+        let (mut records, expected_seg_counts, index_by_id) = load_records(&self.conn)?;
+        load_segments(&self.conn, &mut records, &index_by_id)?;
+        for (record, expected_count) in records.iter().zip(expected_seg_counts) {
+            if record.aggregate.spine.len() != expected_count {
+                return Err(invalid("record segment_count mismatch"));
+            }
+        }
+        load_minutes(&self.conn, &mut records, &index_by_id)?;
+        records
+            .into_iter()
+            .map(|persisted| {
+                ProductRecord::restore_persisted(persisted).map_err(|e| invalid(e.to_string()))
+            })
+            .collect()
+    }
+
+    pub(super) fn load_segment_evidence(
+        &self,
+        record_id: &str,
+        segment_id: SegmentId,
+    ) -> Result<Option<(String, u64)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT text, start_ms FROM record_segments \
+                 WHERE record_id = ?1 AND segment_id = ?2",
+            )
+            .map_err(map_open_error)?;
+        let row: Option<(String, i64)> = stmt
+            .query_row(params![record_id, i64::from(segment_id.ordinal())], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map_err(map_open_error)?;
+        Ok(row.map(|(text, start_ms)| (text, sql_to_u64(start_ms))))
+    }
+
+    pub(super) fn load_first_segment(
+        &self,
+        record_id: &str,
+        max_duration_ms: u64,
+    ) -> Result<Option<UtteranceSegment>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT segment_id, start_ms, end_ms, speaker, text, \
+                        original_text, language, provider, translation, target_language \
+                 FROM record_segments WHERE record_id = ?1 AND segment_id = 1",
+            )
+            .map_err(map_open_error)?;
+        let mut rows = stmt.query([record_id]).map_err(map_open_error)?;
+        let Some(row) = rows.next().map_err(map_open_error)? else {
+            return Ok(None);
+        };
+        let mut spine = UtteranceSpine::new(record_id.to_owned());
+        append_segment_to_spine(&mut spine, Some(max_duration_ms), row, 0)?;
+        Ok(spine.first().cloned())
+    }
+
+    pub(super) fn load_minutes_summary(
+        &self,
+        record_id: &str,
+    ) -> Result<Option<RecordMinutesSummary>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .prepare_cached("SELECT minutes_json FROM record_minutes WHERE record_id = ?1")
+            .map_err(map_open_error)?
+            .query_row([record_id], |row| row.get(0))
+            .optional()
+            .map_err(map_open_error)?;
+        let Some(json) = raw else {
+            return Ok(None);
+        };
+        let parsed: MinutesSummaryJson =
+            serde_json::from_str(&json).map_err(|e| invalid(e.to_string()))?;
+        Ok(Some(RecordMinutesSummary::new(
+            parsed.overview.trim().to_owned(),
+            parsed.decisions.map_or(0, |d| d.len()),
+        )))
+    }
+
+    pub(super) fn commit_changes(
         &mut self,
-        previous: &ProductWorkspace,
-        candidate: &ProductWorkspace,
+        previous_meta: &ProductWorkspace,
+        candidate_meta: &ProductWorkspace,
+        changes: &[RecordChange<'_>],
     ) -> Result<usize, StoreError> {
         let tx = self
             .conn
@@ -363,43 +516,40 @@ impl SqliteBackend {
             .map_err(map_write_error)?;
         let mut written_records = 0usize;
 
-        for id in previous.records().keys() {
-            if candidate.record_version(id).is_none() {
-                delete_record_fts(&tx, id)?;
-                tx.prepare_cached("DELETE FROM records WHERE id = ?1")
-                    .map_err(map_write_error)?
-                    .execute([id.as_str()])
-                    .map_err(map_write_error)?;
-                written_records += 1;
+        for change in changes {
+            match change.new {
+                None => {
+                    delete_record_fts(&tx, change.id)?;
+                    tx.prepare_cached("DELETE FROM records WHERE id = ?1")
+                        .map_err(map_write_error)?
+                        .execute([change.id])
+                        .map_err(map_write_error)?;
+                    written_records += 1;
+                }
+                Some((new_rec, version)) => {
+                    sync_changed_record(&tx, change.id, change.old, new_rec, version)?;
+                    written_records += 1;
+                }
             }
         }
 
-        for (id, new_rec) in candidate.records() {
-            if previous.record_version(id) == candidate.record_version(id) {
-                continue;
-            }
-            written_records += 1;
-            let version = candidate.record_version(id).unwrap_or(0);
-            sync_changed_record(&tx, id, previous.record(id), new_rec, version)?;
-        }
-
-        if previous.items() != candidate.items() {
-            for id in previous.items().keys() {
-                if !candidate.items().contains_key(id) {
+        if previous_meta.items() != candidate_meta.items() {
+            for id in previous_meta.items().keys() {
+                if !candidate_meta.items().contains_key(id) {
                     tx.prepare_cached("DELETE FROM sourced_items WHERE id = ?1")
                         .map_err(map_write_error)?
                         .execute([id.as_str()])
                         .map_err(map_write_error)?;
                 }
             }
-            for (id, item) in candidate.items() {
-                if previous.items().get(id) != Some(item) {
+            for (id, item) in candidate_meta.items() {
+                if previous_meta.items().get(id) != Some(item) {
                     upsert_item(&tx, item)?;
                 }
             }
         }
 
-        write_workspace_meta(&tx, candidate, false)?;
+        write_workspace_meta(&tx, candidate_meta, false)?;
 
         check(FsFaultPoint::AtomicWrite)?;
         check(FsFaultPoint::AtomicSync)?;
@@ -998,26 +1148,94 @@ fn upsert_item(tx: &Transaction<'_>, item: &SourcedItem) -> Result<(), StoreErro
     Ok(())
 }
 
-type LoadedRecords = (
-    Vec<PersistedProductRecord>,
-    Vec<usize>,
-    HashMap<String, usize>,
-);
+struct MetaRow {
+    revision: u64,
+    next_operation: u64,
+    ble_auto_connect: bool,
+    provider_json: String,
+    ask_scope_json: String,
+    ask_session_json: String,
+    pending_ask_json: Option<String>,
+    last_ask_operation: Option<u64>,
+    purged_json: String,
+    migrations_json: String,
+}
 
-fn load_records(conn: &Connection) -> Result<LoadedRecords, StoreError> {
+fn read_meta_row(conn: &Connection) -> Result<MetaRow, StoreError> {
+    let raw = conn
+        .query_row(
+            "SELECT schema_version, migration_state, revision, next_operation, \
+             ble_auto_connect, provider_json, ask_scope_json, ask_session_json, \
+             pending_ask_json, last_ask_operation, purged_bean_file_ids_json, \
+             migrations_json FROM workspace_meta WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
+                ))
+            },
+        )
+        .map_err(map_open_error)?;
+    let (
+        schema_version,
+        migration_state,
+        revision,
+        next_operation,
+        ble_auto_connect,
+        provider_json,
+        ask_scope_json,
+        ask_session_json,
+        pending_ask_json,
+        last_ask_operation,
+        purged_json,
+        migrations_json,
+    ) = raw;
+    if schema_version != SCHEMA_VERSION || migration_state != MIGRATION_COMPLETE {
+        return Err(invalid("unsupported SQLite workspace schema or migration state"));
+    }
+    let ble_auto_connect = match ble_auto_connect {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid("invalid ble_auto_connect flag")),
+    };
+    Ok(MetaRow {
+        revision: sql_to_u64(revision),
+        next_operation: sql_to_u64(next_operation),
+        ble_auto_connect,
+        provider_json,
+        ask_scope_json,
+        ask_session_json,
+        pending_ask_json,
+        last_ask_operation: last_ask_operation.map(sql_to_u64),
+        purged_json,
+        migrations_json,
+    })
+}
+
+fn load_headers(conn: &Connection) -> Result<(BTreeMap<String, RecordHeader>, u64), StoreError> {
     let mut stmt = conn
         .prepare(
             "SELECT id, created_at, duration_ms, origin, mode, project, \
                     all_day_run_id, all_day_ordinal, retention_kind, trashed_at_ms, \
-                    file_id, title, segment_count, analysis_kind, content_revision, \
-                    minutes_revision, metadata_json \
+                    file_id, title, segment_count, first_segment_preview, last_segment_preview, \
+                    analysis_kind, content_revision, minutes_revision, metadata_json \
              FROM records ORDER BY id ASC",
         )
         .map_err(map_open_error)?;
     let mut rows = stmt.query([]).map_err(map_open_error)?;
-    let mut records = Vec::new();
-    let mut expected_counts = Vec::new();
-    let mut index_by_id = HashMap::new();
+    let mut headers = BTreeMap::new();
+    let mut max_attempt = 0u64;
 
     while let Some(row) = rows.next().map_err(map_open_error)? {
         let id: String = row.get(0).map_err(map_open_error)?;
@@ -1033,13 +1251,15 @@ fn load_records(conn: &Connection) -> Result<LoadedRecords, StoreError> {
         let file_id_raw: i64 = row.get(10).map_err(map_open_error)?;
         let title: String = row.get(11).map_err(map_open_error)?;
         let seg_count_raw: i64 = row.get(12).map_err(map_open_error)?;
-        let analysis_kind: String = row.get(13).map_err(map_open_error)?;
-        let content_revision = sql_to_u64(row.get::<_, i64>(14).map_err(map_open_error)?);
-        let minutes_revision: Option<i64> = row.get(15).map_err(map_open_error)?;
-        let metadata_json: String = row.get(16).map_err(map_open_error)?;
+        let first_segment_preview: String = row.get(13).map_err(map_open_error)?;
+        let last_segment_preview: String = row.get(14).map_err(map_open_error)?;
+        let analysis_kind: String = row.get(15).map_err(map_open_error)?;
+        let content_revision = sql_to_u64(row.get::<_, i64>(16).map_err(map_open_error)?);
+        let minutes_revision: Option<i64> = row.get(17).map_err(map_open_error)?;
+        let metadata_json: String = row.get(18).map_err(map_open_error)?;
 
         let file_id = u32::try_from(file_id_raw).map_err(|_| invalid("invalid file_id"))?;
-        let seg_count =
+        let segment_count =
             usize::try_from(seg_count_raw).map_err(|_| invalid("invalid segment_count"))?;
         let origin = parse_origin(&origin_raw)?;
         let retention = parse_retention(&retention_kind, trashed_at_ms.map(sql_to_u64))?;
@@ -1060,35 +1280,194 @@ fn load_records(conn: &Connection) -> Result<LoadedRecords, StoreError> {
         let project = project
             .map(|p| p.trim().to_owned())
             .filter(|trimmed| !trimmed.is_empty());
-
-        let mut persisted = PersistedProductRecord {
-            aggregate: RecordingAggregate::new(id.clone(), file_id, created_at, duration_ms),
-            minutes_json: None,
+        let (analysis, live_summary, speech_engine, capture_lanes, completed_request) =
+            codec::decode_record_header_metadata(&metadata_json, &analysis_kind)?;
+        let (header, record_max_attempt) = RecordHeader::from_persisted(PersistedRecordHeader {
+            id: id.clone(),
+            file_id,
+            created_at_epoch_sec: created_at,
+            duration_ms,
             title,
             origin,
             mode,
             project,
-            analysis: AnalysisState::Idle,
-            live_summary: AnalysisState::Idle,
+            all_day,
+            retention,
+            analysis,
+            live_summary,
+            speech_engine,
             content_revision,
             minutes_revision: minutes_revision.map(sql_to_u64),
-            highlighted_segments: Default::default(),
-            capture_lanes: Vec::new(),
-            all_day,
-            speech_engine: None,
-            retention,
-            final_keys: BTreeMap::new(),
-            completed_request: None,
-        };
-        codec::apply_record_metadata(&metadata_json, &analysis_kind, &mut persisted)?;
+            segment_count,
+            first_segment_preview,
+            last_segment_preview,
+            capture_lanes,
+            completed_request,
+            record_version: ProductWorkspace::alloc_record_version(),
+        })
+        .map_err(|e| invalid(e.to_string()))?;
+        max_attempt = max_attempt.max(record_max_attempt);
+        if headers.insert(id, header).is_some() {
+            return Err(invalid("duplicate record id"));
+        }
+    }
+    Ok((headers, max_attempt))
+}
 
+type LoadedRecords = (
+    Vec<PersistedProductRecord>,
+    Vec<usize>,
+    HashMap<String, usize>,
+);
+
+fn decode_persisted_record_row(row: &Row<'_>) -> Result<(PersistedProductRecord, usize), StoreError> {
+    let id: String = row.get(0).map_err(map_open_error)?;
+    let created_at = sql_to_u64(row.get::<_, i64>(1).map_err(map_open_error)?);
+    let duration_ms = sql_to_u64(row.get::<_, i64>(2).map_err(map_open_error)?);
+    let origin_raw: String = row.get(3).map_err(map_open_error)?;
+    let mode_raw: String = row.get(4).map_err(map_open_error)?;
+    let project: Option<String> = row.get(5).map_err(map_open_error)?;
+    let all_day_run_id: Option<String> = row.get(6).map_err(map_open_error)?;
+    let all_day_ordinal: Option<i64> = row.get(7).map_err(map_open_error)?;
+    let retention_kind: String = row.get(8).map_err(map_open_error)?;
+    let trashed_at_ms: Option<i64> = row.get(9).map_err(map_open_error)?;
+    let file_id_raw: i64 = row.get(10).map_err(map_open_error)?;
+    let title: String = row.get(11).map_err(map_open_error)?;
+    let seg_count_raw: i64 = row.get(12).map_err(map_open_error)?;
+    let analysis_kind: String = row.get(13).map_err(map_open_error)?;
+    let content_revision = sql_to_u64(row.get::<_, i64>(14).map_err(map_open_error)?);
+    let minutes_revision: Option<i64> = row.get(15).map_err(map_open_error)?;
+    let metadata_json: String = row.get(16).map_err(map_open_error)?;
+
+    let file_id = u32::try_from(file_id_raw).map_err(|_| invalid("invalid file_id"))?;
+    let seg_count =
+        usize::try_from(seg_count_raw).map_err(|_| invalid("invalid segment_count"))?;
+    let origin = parse_origin(&origin_raw)?;
+    let retention = parse_retention(&retention_kind, trashed_at_ms.map(sql_to_u64))?;
+    let all_day = match (all_day_run_id, all_day_ordinal.map(sql_to_u64)) {
+        (Some(run_id), Some(ordinal)) if !run_id.is_empty() && ordinal > 0 => {
+            Some(AllDaySegment { run_id, ordinal })
+        }
+        (None, None) => None,
+        _ => return Err(invalid("invalid all-day grouping")),
+    };
+    let parsed_mode =
+        RecordMode::parse(&mode_raw).ok_or_else(|| invalid("invalid recording mode"))?;
+    let mode = if all_day.is_some() {
+        RecordMode::AllDay
+    } else {
+        parsed_mode
+    };
+    let project = project
+        .map(|p| p.trim().to_owned())
+        .filter(|trimmed| !trimmed.is_empty());
+
+    let mut persisted = PersistedProductRecord {
+        aggregate: RecordingAggregate::new(id, file_id, created_at, duration_ms),
+        minutes_json: None,
+        title,
+        origin,
+        mode,
+        project,
+        analysis: AnalysisState::Idle,
+        live_summary: AnalysisState::Idle,
+        content_revision,
+        minutes_revision: minutes_revision.map(sql_to_u64),
+        highlighted_segments: Default::default(),
+        capture_lanes: Vec::new(),
+        all_day,
+        speech_engine: None,
+        retention,
+        final_keys: BTreeMap::new(),
+        completed_request: None,
+    };
+    codec::apply_record_metadata(&metadata_json, &analysis_kind, &mut persisted)?;
+    Ok((persisted, seg_count))
+}
+
+fn load_records(conn: &Connection) -> Result<LoadedRecords, StoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, created_at, duration_ms, origin, mode, project, \
+                    all_day_run_id, all_day_ordinal, retention_kind, trashed_at_ms, \
+                    file_id, title, segment_count, analysis_kind, content_revision, \
+                    minutes_revision, metadata_json \
+             FROM records ORDER BY id ASC",
+        )
+        .map_err(map_open_error)?;
+    let mut rows = stmt.query([]).map_err(map_open_error)?;
+    let mut records = Vec::new();
+    let mut expected_counts = Vec::new();
+    let mut index_by_id = HashMap::new();
+
+    while let Some(row) = rows.next().map_err(map_open_error)? {
+        let (persisted, seg_count) = decode_persisted_record_row(row)?;
         let idx = records.len();
-        index_by_id.insert(id, idx);
+        index_by_id.insert(persisted.aggregate.recording_id.clone(), idx);
         records.push(persisted);
         expected_counts.push(seg_count);
     }
 
     Ok((records, expected_counts, index_by_id))
+}
+
+fn append_segment_from_row(
+    agg: &mut RecordingAggregate,
+    row: &Row<'_>,
+    col_offset: usize,
+) -> Result<(), StoreError> {
+    append_segment_to_spine(&mut agg.spine, Some(agg.duration_ms), row, col_offset)
+}
+
+fn append_segment_to_spine(
+    spine: &mut UtteranceSpine,
+    max_duration_ms: Option<u64>,
+    row: &Row<'_>,
+    col_offset: usize,
+) -> Result<(), StoreError> {
+    let seg_id_raw: i64 = row.get(col_offset).map_err(map_open_error)?;
+    let start_ms = sql_to_u64(row.get::<_, i64>(col_offset + 1).map_err(map_open_error)?);
+    let end_ms = sql_to_u64(row.get::<_, i64>(col_offset + 2).map_err(map_open_error)?);
+    let speaker: String = row.get(col_offset + 3).map_err(map_open_error)?;
+    let text: String = row.get(col_offset + 4).map_err(map_open_error)?;
+    let original_text: Option<String> = row.get(col_offset + 5).map_err(map_open_error)?;
+    let language: Option<String> = row.get(col_offset + 6).map_err(map_open_error)?;
+    let provider: Option<String> = row.get(col_offset + 7).map_err(map_open_error)?;
+    let translation: Option<String> = row.get(col_offset + 8).map_err(map_open_error)?;
+    let target_language: Option<String> = row.get(col_offset + 9).map_err(map_open_error)?;
+
+    let expected_ordinal = spine.len() + 1;
+    let seg_ordinal =
+        u32::try_from(seg_id_raw).map_err(|_| invalid("invalid transcript segment id"))?;
+    if seg_ordinal as usize != expected_ordinal
+        || end_ms < start_ms
+        || max_duration_ms.is_some_and(|dur| end_ms > dur)
+    {
+        return Err(invalid("invalid transcript sequence or duration"));
+    }
+    let id = spine
+        .append_segment(
+            text,
+            start_ms,
+            end_ms,
+            language.unwrap_or_default(),
+            provider.unwrap_or_default(),
+        )
+        .ok_or_else(|| invalid("empty transcript segment"))?;
+    if let Some(orig) = original_text {
+        if !spine.restore_original_text(id, orig) {
+            return Err(invalid("invalid segment original_text"));
+        }
+    }
+    if !speaker.is_empty() {
+        if let Some(clean_speaker) = sanitize_speaker_lossy(&speaker) {
+            spine.set_speaker(id, Some(clean_speaker));
+        }
+    }
+    if let Some(tr) = translation {
+        spine.set_translation(id, tr, target_language.unwrap_or_default());
+    }
+    Ok(())
 }
 
 fn load_segments(
@@ -1106,52 +1485,10 @@ fn load_segments(
     let mut rows = stmt.query([]).map_err(map_open_error)?;
     while let Some(row) = rows.next().map_err(map_open_error)? {
         let record_id: String = row.get(0).map_err(map_open_error)?;
-        let seg_id_raw: i64 = row.get(1).map_err(map_open_error)?;
-        let start_ms = sql_to_u64(row.get::<_, i64>(2).map_err(map_open_error)?);
-        let end_ms = sql_to_u64(row.get::<_, i64>(3).map_err(map_open_error)?);
-        let speaker: String = row.get(4).map_err(map_open_error)?;
-        let text: String = row.get(5).map_err(map_open_error)?;
-        let original_text: Option<String> = row.get(6).map_err(map_open_error)?;
-        let language: Option<String> = row.get(7).map_err(map_open_error)?;
-        let provider: Option<String> = row.get(8).map_err(map_open_error)?;
-        let translation: Option<String> = row.get(9).map_err(map_open_error)?;
-        let target_language: Option<String> = row.get(10).map_err(map_open_error)?;
-
         let &rec_idx = index_by_id
             .get(&record_id)
             .ok_or_else(|| invalid("orphan segment row"))?;
-        let agg = &mut records[rec_idx].aggregate;
-        let expected_ordinal = agg.spine.len() + 1;
-        let seg_ordinal = u32::try_from(seg_id_raw)
-            .map_err(|_| invalid("invalid transcript segment id"))?;
-        if seg_ordinal as usize != expected_ordinal || end_ms < start_ms || end_ms > agg.duration_ms
-        {
-            return Err(invalid("invalid transcript sequence or duration"));
-        }
-        let id = agg
-            .spine
-            .append_segment(
-                text,
-                start_ms,
-                end_ms,
-                language.unwrap_or_default(),
-                provider.unwrap_or_default(),
-            )
-            .ok_or_else(|| invalid("empty transcript segment"))?;
-        if let Some(orig) = original_text {
-            if !agg.spine.restore_original_text(id, orig) {
-                return Err(invalid("invalid segment original_text"));
-            }
-        }
-        if !speaker.is_empty() {
-            if let Some(clean_speaker) = sanitize_speaker_lossy(&speaker) {
-                agg.spine.set_speaker(id, Some(clean_speaker));
-            }
-        }
-        if let Some(tr) = translation {
-            agg.spine
-                .set_translation(id, tr, target_language.unwrap_or_default());
-        }
+        append_segment_from_row(&mut records[rec_idx].aggregate, row, 1)?;
     }
     Ok(())
 }
@@ -1235,27 +1572,51 @@ fn load_items(conn: &Connection) -> Result<Vec<SourcedItem>, StoreError> {
     Ok(items)
 }
 
-fn verify_fts_tables_present(
+fn verify_structural_counts(
     conn: &Connection,
-    workspace: &ProductWorkspace,
+    headers: &BTreeMap<String, RecordHeader>,
 ) -> Result<(), StoreError> {
-    let expected_titles = workspace
-        .records()
+    let minutes_mismatch: i64 = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM records r LEFT JOIN record_minutes m ON m.record_id = r.id WHERE (r.minutes_revision IS NOT NULL) != (m.record_id IS NOT NULL))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_open_error)?;
+    if minutes_mismatch != 0 {
+        return Err(invalid("record_minutes presence mismatch"));
+    }
+    let expected_minutes = headers.values().filter(|h| h.has_minutes()).count();
+    let actual_minutes: i64 = conn
+        .query_row("SELECT COUNT(*) FROM record_minutes", [], |row| row.get(0))
+        .map_err(map_open_error)?;
+    if usize::try_from(actual_minutes).ok() != Some(expected_minutes) {
+        return Err(invalid("record_minutes presence mismatch"));
+    }
+    let expected_segments = headers
         .values()
-        .filter(|r| r.is_live() && !r.aggregate.spine.is_empty())
-        .count();
+        .try_fold(0usize, |acc, h| acc.checked_add(h.segment_count()))
+        .ok_or_else(|| invalid("record_segments count mismatch"))?;
+    let actual_segments: i64 = conn
+        .query_row("SELECT COUNT(*) FROM record_segments", [], |row| row.get(0))
+        .map_err(map_open_error)?;
+    if usize::try_from(actual_segments).ok() != Some(expected_segments) {
+        return Err(invalid("record_segments count mismatch"));
+    }
+    Ok(())
+}
+
+fn verify_fts_counts(
+    conn: &Connection,
+    expected_titles: usize,
+    expected_segments: usize,
+) -> Result<(), StoreError> {
     let title_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM record_title_fts", [], |row| row.get(0))
         .map_err(map_open_error)?;
     if usize::try_from(title_count).ok() != Some(expected_titles) {
         return Err(invalid("FTS5 title index out of sync with live records"));
     }
-    let expected_segments: usize = workspace
-        .records()
-        .values()
-        .filter(|r| r.is_live())
-        .map(|r| r.aggregate.spine.len())
-        .sum();
     let seg_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM record_search_fts", [], |row| row.get(0))
         .map_err(map_open_error)?;
@@ -1271,13 +1632,6 @@ fn segment_searchable_text(segment: &UtteranceSegment) -> Cow<'_, str> {
         Cow::Borrowed(segment.text.as_str())
     } else {
         Cow::Owned(format!("{speaker} {}", segment.text))
-    }
-}
-
-fn preview_text(text: &str) -> &str {
-    match text.char_indices().nth(MAX_PREVIEW_CHARS) {
-        Some((idx, _)) => &text[..idx],
-        None => text,
     }
 }
 

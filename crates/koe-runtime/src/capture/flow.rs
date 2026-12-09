@@ -200,9 +200,8 @@ impl CaptureHub {
                             && self.captures.active.is_empty()
                             && !speech.session_summaries().into_iter().any(|s| {
                                 store
-                                    .record(s.id)
-                                    .and_then(|r| r.all_day.as_ref())
-                                    .is_some_and(|g| g.run_id == run.id)
+                                    .record_header(s.id)
+                                    .is_some_and(|r| r.all_day_run_id() == Some(run.id.as_str()))
                             })
                     }
                     _ => false,

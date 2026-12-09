@@ -542,3 +542,145 @@ fn device_snapshot_explicit_disconnect_count_tracks_explicit_disconnects_and_ign
     );
     assert_eq!(dropped_again["device"]["explicitDisconnectCount"], json!(3));
 }
+
+#[test]
+fn snapshot_with_many_summarized_notes_and_meetings_avoids_lru_thrashing() {
+    use koe_engine::minutes::parse_meeting_minutes_json;
+    use koe_engine::product::RecordMode;
+
+    let dir = Sandbox::new();
+    {
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime
+            .commit(|w| {
+                for i in 0..40usize {
+                    let id = format!("qn-{i:03}");
+                    let text = format!("Quick note utterance {i}");
+                    w.insert_record(
+                        id.clone(),
+                        format!("Quick Note {i}"),
+                        RecordOrigin::Note,
+                        0,
+                        1_800_000_000 + i as u64,
+                        5_000,
+                    )?;
+                    w.set_record_mode(&id, RecordMode::QuickNote)?;
+                    if i % 3 == 1 {
+                        w.set_record_project(&id, Some("Alpha"))?;
+                    } else if i % 3 == 2 {
+                        w.set_record_project(&id, Some("Beta"))?;
+                    }
+                    w.append_transcript(&id, &text, 0, 4_000, "manual")?;
+                    let key = w.begin_analysis(&id, AnalysisStage::Summarizing)?;
+                    let spine = w.record(&id).unwrap().aggregate.spine.clone();
+                    let raw = json!({
+                        "schemaVersion": 2,
+                        "title": format!("Quick Note {i}"),
+                        "overview": format!("Overview for {id}"),
+                        "topics": [{"text": "Note", "summary": text, "sources": ["S1"]}],
+                        "decisions": [{"text": text, "sources": ["S1"]}],
+                        "actions": [],
+                        "questions": [],
+                        "terms": [],
+                        "reviewItems": []
+                    })
+                    .to_string();
+                    let minutes = parse_meeting_minutes_json(&raw, &spine).unwrap();
+                    w.complete_summary(&key, minutes)?;
+                }
+                for i in 0..40usize {
+                    let id = format!("mtg-{i:03}");
+                    let text = format!("Meeting utterance {i}");
+                    w.insert_record(
+                        id.clone(),
+                        format!("Meeting {i}"),
+                        RecordOrigin::Note,
+                        0,
+                        1_800_001_000 + i as u64,
+                        5_000,
+                    )?;
+                    w.set_record_mode(&id, RecordMode::Meeting)?;
+                    w.append_transcript(&id, &text, 0, 4_000, "manual")?;
+                    let key = w.begin_analysis(&id, AnalysisStage::Summarizing)?;
+                    let spine = w.record(&id).unwrap().aggregate.spine.clone();
+                    let raw = json!({
+                        "schemaVersion": 2,
+                        "title": format!("Meeting {i}"),
+                        "overview": format!("Meeting overview {id}"),
+                        "topics": [{"text": "Topic", "summary": text, "sources": ["S1"]}],
+                        "decisions": [{"text": text, "sources": ["S1"]}],
+                        "actions": [],
+                        "questions": [],
+                        "terms": [],
+                        "reviewItems": []
+                    })
+                    .to_string();
+                    let minutes = parse_meeting_minutes_json(&raw, &spine).unwrap();
+                    w.complete_summary(&key, minutes)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let runtime = KoeRuntime::open(&dir.0).unwrap();
+    assert_eq!(runtime.store.hydrated_cache_len(), 0);
+
+    let snap = runtime.snapshot(1_800_002_000);
+    let qn_cards = snap["workspaces"]["quickNote"]["cards"].as_array().unwrap();
+    assert_eq!(qn_cards.len(), 40);
+    for card in qn_cards {
+        let id = card["id"].as_str().unwrap();
+        assert_eq!(card["gist"].as_str(), Some(format!("Overview for {id}").as_str()));
+        assert_eq!(card["segments"].as_array().unwrap().len(), 1);
+    }
+
+    let past_meetings = snap["workspaces"]["liveMinutes"]["pastMeetings"]
+        .as_array()
+        .unwrap();
+    assert_eq!(past_meetings.len(), 40);
+    for meeting in past_meetings {
+        assert_eq!(meeting["decisionCount"], json!(1));
+    }
+
+    assert!(
+        runtime.store.hydrated_cache_len() <= 8,
+        "snapshot thrashed LRU cache: hydrated_cache_len={}",
+        runtime.store.hydrated_cache_len()
+    );
+}
+
+#[test]
+fn projection_cache_invalidates_when_dji_verified_local_sha256_updates() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                "dji-skip".into(),
+                "Skip Import Audio".into(),
+                RecordOrigin::ImportedAudio,
+                0,
+                1_800_000_000,
+                5_000,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let rev_before = runtime.store_state().revision;
+    let before = runtime.snapshot(1_800_000_010);
+    assert_eq!(find_row(&before, "dji-skip")["source"], json!("导入音频"));
+
+    runtime
+        .device
+        .test_record_verified_local_sha256(&dir.0, "dji-skip", "deadbeef")
+        .unwrap();
+    assert_eq!(runtime.store_state().revision, rev_before);
+
+    let after = runtime.snapshot(1_800_000_010);
+    assert_eq!(
+        find_row(&after, "dji-skip")["source"],
+        json!("DJI Mic Mini 2S")
+    );
+}

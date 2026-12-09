@@ -8,14 +8,15 @@ use std::time::Instant;
 
 use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
 use koe_client_services::product_store::{
-    ProductStore, StoreError, LEGACY_WORKSPACE_BACKUP_FILE, PRODUCT_WORKSPACE_FILE,
+    ProductStore, RecordQuery, StoreError, LEGACY_WORKSPACE_BACKUP_FILE, PRODUCT_WORKSPACE_FILE,
     WORKSPACE_DB_FILE,
 };
 use koe_engine::domain::SegmentId;
 use koe_engine::hash::sha256;
+use koe_engine::minutes::parse_meeting_minutes_json;
 use koe_engine::product::{
-    AnalysisStage, AnalysisState, ProductError, ProductRecord, ProductWorkspace, RecordOrigin,
-    SearchScope, SourceRef, TranscriptFinal,
+    AnalysisStage, AnalysisState, ProductError, ProductWorkspace, RecordOrigin, SearchScope,
+    SourceRef, TranscriptFinal,
 };
 
 struct Directory(PathBuf);
@@ -131,7 +132,7 @@ fn damaged_sqlite_db_fails_closed_without_overwriting() {
 fn primary_faults_and_dir_sync_preserve_commit_boundaries() {
     let dir = Directory::new();
     let mut store = seed(&dir);
-    let initial_ptr = store.record("a").unwrap() as *const ProductRecord as usize;
+    let initial_ptr = std::sync::Arc::as_ptr(&store.record("a").unwrap()) as usize;
     let initial_revision = store.state().revision;
 
     let rejected = store.transact(|workspace| {
@@ -140,7 +141,7 @@ fn primary_faults_and_dir_sync_preserve_commit_boundaries() {
     });
     assert!(matches!(rejected, Err(StoreError::Domain(_))));
     assert_eq!(
-        store.record("a").unwrap() as *const ProductRecord as usize,
+        std::sync::Arc::as_ptr(&store.record("a").unwrap()) as usize,
         initial_ptr
     );
     assert_eq!(store.state().revision, initial_revision);
@@ -159,7 +160,7 @@ fn primary_faults_and_dir_sync_preserve_commit_boundaries() {
         drop(fault);
         assert!(!store.requires_reopen());
         assert_eq!(
-            store.record("a").unwrap() as *const ProductRecord as usize,
+            std::sync::Arc::as_ptr(&store.record("a").unwrap()) as usize,
             initial_ptr
         );
         assert_eq!(store.state().revision, initial_revision);
@@ -1193,4 +1194,523 @@ fn workspace_open_rejects_symlinks_in_db_family() {
             "symlink at {target_name} must be rejected"
         );
     }
+}
+
+#[test]
+fn cold_open_hydrates_zero_records_and_lru_stays_bounded() {
+    let dir = Directory::new();
+    {
+        let mut store = dir.open();
+        store
+            .transact(|w| {
+                for i in 0..100 {
+                    let id = format!("rec-{i:03}");
+                    insert(w, &id)?;
+                    w.append_transcript(&id, &format!("first segment {i}"), 0, 100, "manual")?;
+                    w.append_transcript(&id, &format!("second segment {i}"), 100, 200, "manual")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let store = dir.open();
+    assert_eq!(store.hydrated_cache_len(), 0);
+    let headers = store.query_headers(RecordQuery::All);
+    assert_eq!(headers.len(), 100);
+    assert_eq!(headers.iter().map(|h| h.segment_count()).sum::<usize>(), 200);
+    assert_eq!(store.hydrated_cache_len(), 0);
+
+    let first = store.record("rec-000").unwrap();
+    assert_eq!(store.hydrated_cache_len(), 1);
+    let first_again = store.record("rec-000").unwrap();
+    assert!(std::sync::Arc::ptr_eq(&first, &first_again));
+    assert_eq!(store.hydrated_cache_len(), 1);
+
+    let mut latest = None;
+    for i in 0..100 {
+        let id = format!("rec-{i:03}");
+        let rec = store.record(&id).unwrap();
+        assert_eq!(rec.aggregate.spine.len(), 2);
+        assert!(store.hydrated_cache_len() <= 64);
+        if i == 99 {
+            latest = Some(rec);
+        }
+    }
+    assert_eq!(store.hydrated_cache_len(), 64);
+    assert!(std::sync::Arc::ptr_eq(
+        latest.as_ref().unwrap(),
+        &store.record("rec-099").unwrap()
+    ));
+
+    let reloaded = store.record("rec-000").unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&first, &reloaded));
+    assert_eq!(reloaded.aggregate.spine.len(), 2);
+    assert_eq!(store.hydrated_cache_len(), 64);
+}
+
+#[test]
+fn commit_uncertain_isolates_uncached_and_cached_records_across_reads_sources_and_search() {
+    let dir = Directory::new();
+    {
+        let mut store = dir.open();
+        store
+            .transact(|w| {
+                insert(w, "cached")?;
+                w.append_transcript("cached", "applecache", 0, 100, "manual")?;
+                insert(w, "uncached")?;
+                w.append_transcript("uncached", "bananacold", 0, 100, "manual")?;
+                insert(w, "to-delete")?;
+                w.append_transcript("to-delete", "elderdelete", 0, 100, "manual")?;
+                w.trash_record("to-delete", 200)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let mut store = dir.open();
+    assert_eq!(store.hydrated_cache_len(), 0);
+    let _cached = store.record("cached").unwrap();
+    assert_eq!(store.hydrated_cache_len(), 1);
+    {
+        let _fault = arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "uncached dir sync");
+        let err = store.transact_record("uncached", |w| {
+            w.edit_segment_text(&source("uncached"), "cherryleak")?;
+            Ok(())
+        });
+        assert!(matches!(err, Err(StoreError::CommitUncertain(_))));
+    }
+    assert!(store.requires_reopen());
+    assert_eq!(
+        store.record("uncached").unwrap().aggregate.spine.first().unwrap().text,
+        "bananacold"
+    );
+    assert_eq!(
+        store.resolve_live_source(&source("uncached")).unwrap().quote,
+        "bananacold"
+    );
+    assert_text(&store, "bananacold", "cherryleak");
+    drop(store);
+
+    let mut store = dir.open();
+    assert_text(&store, "cherryleak", "bananacold");
+
+    {
+        let _fault = arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "insert dir sync");
+        let err = store.transact_record("brand-new", |w| {
+            insert(w, "brand-new")?;
+            w.append_transcript("brand-new", "duriannew", 0, 100, "manual")?;
+            Ok(())
+        });
+        assert!(matches!(err, Err(StoreError::CommitUncertain(_))));
+    }
+    assert!(store.requires_reopen());
+    assert!(store.record_header("brand-new").is_none());
+    assert!(store.record("brand-new").is_none());
+    assert_eq!(
+        store.resolve_live_source(&source("brand-new")),
+        Err(ProductError::InvalidSource)
+    );
+    assert!(store
+        .search(&SearchScope::All, "duriannew", 10)
+        .unwrap()
+        .is_empty());
+    drop(store);
+
+    let mut store = dir.open();
+    assert_text(&store, "duriannew", "bananacold");
+
+    assert_eq!(store.hydrated_cache_len(), 0);
+    {
+        let _fault = arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "purge dir sync");
+        let err = store.transact(|w| w.purge_record("to-delete"));
+        assert!(matches!(err, Err(StoreError::CommitUncertain(_))));
+    }
+    assert!(store.requires_reopen());
+    assert!(store.record_header("to-delete").is_some());
+    assert_eq!(
+        store.record("to-delete").unwrap().aggregate.spine.first().unwrap().text,
+        "elderdelete"
+    );
+    drop(store);
+
+    let store = dir.open();
+    assert!(store.record_header("to-delete").is_none());
+    assert!(store.record("to-delete").is_none());
+}
+
+#[test]
+fn transact_record_preserves_domain_invariants_summary_items_and_rollbacks() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+
+    store
+        .transact_record("rec-a", |w| {
+            insert(w, "rec-a")?;
+            w.append_transcript("rec-a", "alpha milestone release", 0, 1_000, "manual")?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.last_record_write_count(), 1);
+    store
+        .transact_record("rec-b", |w| {
+            insert(w, "rec-b")?;
+            w.append_transcript("rec-b", "beta unrelated note", 0, 1_000, "manual")?;
+            Ok(())
+        })
+        .unwrap();
+    let rev_before = store.state().revision;
+
+    let domain_err = store.transact_record("rec-a", |w| {
+        w.edit_segment_text(&source("rec-a"), "rollbackdomain")?;
+        Err::<(), _>(ProductError::Busy)
+    });
+    assert!(matches!(domain_err, Err(StoreError::Domain(ProductError::Busy))));
+    assert_eq!(store.state().revision, rev_before);
+    assert_text(&store, "alpha milestone release", "rollbackdomain");
+
+    {
+        let _fault = arm_fs_fault(FsFaultPoint::AtomicRename, 0, "io rollback");
+        let io_err = store.transact_record("rec-a", |w| {
+            w.edit_segment_text(&source("rec-a"), "rollbackio")?;
+            Ok(())
+        });
+        assert!(matches!(io_err, Err(StoreError::Io(_))));
+    }
+    assert!(!store.requires_reopen());
+    assert_eq!(store.state().revision, rev_before);
+    assert_text(&store, "alpha milestone release", "rollbackio");
+
+    let ask_req = store
+        .begin_ask(SearchScope::All, "alpha", 1_000, false)
+        .unwrap()
+        .expect("cloud ask should be started");
+    store
+        .transact_record("rec-a", |w| {
+            w.edit_segment_text(&source("rec-a"), "alpha milestone revised")?;
+            w.append_transcript("rec-a", "gamma follow-up action", 1_000, 2_000, "manual")?;
+            Ok(())
+        })
+        .unwrap();
+    let stale_err = store.transact(|w| w.complete_ask(ask_req.operation, "stale answer [S1]"));
+    assert!(matches!(
+        stale_err,
+        Err(StoreError::Domain(ProductError::StaleRequest))
+    ));
+    store
+        .transact(|w| w.fail_ask(ask_req.operation, "stale"))
+        .unwrap();
+
+    let summary_key = store
+        .transact_record("rec-a", |w| w.begin_analysis("rec-a", AnalysisStage::Summarizing))
+        .unwrap();
+    let spine = store.record("rec-a").unwrap().aggregate.spine.clone();
+    let minutes = parse_meeting_minutes_json(
+        r#"{"schemaVersion":2,"title":"rec-a","overview":"完成里程碑发布","topics":[{"text":"发布","summary":"确认里程碑发布","sources":["S1"]}],"decisions":[{"text":"周五上线","sources":["S1"]}],"actions":[{"text":"提交发版单","owner":"我","due":"周五","sources":["S2"]}],"questions":[],"terms":[],"reviewItems":[]}"#,
+        &spine,
+    )
+    .unwrap();
+    store
+        .transact_record("rec-a", |w| w.complete_summary(&summary_key, minutes))
+        .unwrap();
+    assert_eq!(store.state().items.len(), 2);
+    assert!(store.record_header("rec-a").unwrap().has_minutes());
+
+    let exported = store.export_json().unwrap();
+    drop(store);
+    let reopened = dir.open();
+    assert_eq!(reopened.hydrated_cache_len(), 0);
+    assert_eq!(reopened.state().items.len(), 2);
+    assert!(reopened.record_header("rec-a").unwrap().has_minutes());
+    assert_eq!(reopened.export_json().unwrap(), exported);
+}
+
+#[test]
+fn resolve_live_source_uses_pk_lookup_without_hydrating_lru_cache() {
+    let dir = Directory::new();
+    {
+        let mut store = dir.open();
+        store
+            .transact_record("pk-rec", |w| {
+                insert(w, "pk-rec")?;
+                for i in 1..=10u64 {
+                    w.append_transcript(
+                        "pk-rec",
+                        &format!("utterance number {i}"),
+                        i * 1_000,
+                        i * 1_000 + 800,
+                        "manual",
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let store = dir.open();
+    assert_eq!(store.hydrated_cache_len(), 0);
+
+    let evidence = store
+        .resolve_live_source(&SourceRef {
+            record_id: "pk-rec".into(),
+            segment_id: SegmentId::new(7).unwrap(),
+        })
+        .unwrap();
+    assert_eq!(evidence.title, "pk-rec");
+    assert_eq!(evidence.quote, "utterance number 7");
+    assert_eq!(evidence.start_ms, 7_000);
+    assert_eq!(
+        store.hydrated_cache_len(),
+        0,
+        "resolve_live_source must use PK segment lookup without hydrating the full record"
+    );
+
+    let first = store.first_segment("pk-rec").unwrap();
+    assert_eq!(first.text, "utterance number 1");
+    assert_eq!(
+        store.hydrated_cache_len(),
+        0,
+        "first_segment must use PK lookup without hydrating the full record"
+    );
+}
+
+#[test]
+fn open_rejects_record_minutes_presence_and_segment_count_mismatch() {
+    let missing_minutes_dir = Directory::new();
+    {
+        let mut store = missing_minutes_dir.open();
+        store
+            .transact_record("sum-rec", |w| {
+                insert(w, "sum-rec")?;
+                w.append_transcript("sum-rec", "alpha decision", 0, 1_000, "manual")?;
+                let key = w.begin_analysis("sum-rec", AnalysisStage::Summarizing)?;
+                let spine = w.record("sum-rec").unwrap().aggregate.spine.clone();
+                let minutes = parse_meeting_minutes_json(
+                    r#"{"schemaVersion":2,"title":"sum-rec","overview":"alpha decision","topics":[{"text":"alpha","summary":"alpha decision","sources":["S1"]}],"decisions":[{"text":"alpha decision","sources":["S1"]}],"actions":[],"questions":[],"terms":[],"reviewItems":[]}"#,
+                    &spine,
+                )
+                .unwrap();
+                w.complete_summary(&key, minutes)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(missing_minutes_dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute("DELETE FROM record_minutes WHERE record_id = 'sum-rec'", [])
+            .unwrap();
+    }
+    let err = ProductStore::open(&missing_minutes_dir.0).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidData(ref msg) if msg.contains("record_minutes")),
+        "expected record_minutes presence mismatch error, got {err:?}"
+    );
+
+    let extra_minutes_dir = Directory::new();
+    {
+        let mut store = extra_minutes_dir.open();
+        store
+            .transact_record("plain-rec", |w| {
+                insert(w, "plain-rec")?;
+                w.append_transcript("plain-rec", "plain utterance", 0, 1_000, "manual")?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(extra_minutes_dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute(
+            "INSERT INTO record_minutes (record_id, minutes_json) VALUES ('plain-rec', '{}')",
+            [],
+        )
+        .unwrap();
+    }
+    let err = ProductStore::open(&extra_minutes_dir.0).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidData(ref msg) if msg.contains("record_minutes")),
+        "expected unexpected record_minutes mismatch error, got {err:?}"
+    );
+
+    let seg_mismatch_dir = Directory::new();
+    {
+        let mut store = seg_mismatch_dir.open();
+        store
+            .transact_record("seg-rec", |w| {
+                insert(w, "seg-rec")?;
+                w.append_transcript("seg-rec", "first line", 0, 500, "manual")?;
+                w.append_transcript("seg-rec", "second line", 500, 1_000, "manual")?;
+                w.trash_record("seg-rec", 2_000)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(seg_mismatch_dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute(
+            "DELETE FROM record_segments WHERE record_id = 'seg-rec' AND segment_id = 2",
+            [],
+        )
+        .unwrap();
+    }
+    let err = ProductStore::open(&seg_mismatch_dir.0).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidData(ref msg) if msg.contains("record_segments")),
+        "expected record_segments count mismatch error, got {err:?}"
+    );
+}
+
+#[test]
+fn first_segment_rejects_segment_exceeding_record_duration() {
+    let dir = Directory::new();
+    {
+        let mut store = dir.open();
+        store
+            .transact_record("dur-rec", |w| {
+                w.insert_record(
+                    "dur-rec".into(),
+                    "dur-rec".into(),
+                    RecordOrigin::Note,
+                    0,
+                    100,
+                    1_000,
+                )?;
+                w.append_transcript("dur-rec", "valid line", 0, 800, "manual")?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute(
+            "UPDATE record_segments SET end_ms = 5000 WHERE record_id = 'dur-rec' AND segment_id = 1",
+            [],
+        )
+        .unwrap();
+    }
+    let store = dir.open();
+    assert!(
+        store.first_segment("dur-rec").is_none(),
+        "first_segment must reject segments with end_ms > record duration_ms"
+    );
+}
+
+#[test]
+fn try_record_surfaces_invalid_data_on_corrupted_minutes_json() {
+    let dir = Directory::new();
+    {
+        let mut store = dir.open();
+        store
+            .transact_record("corrupt-min", |w| {
+                insert(w, "corrupt-min")?;
+                w.append_transcript("corrupt-min", "alpha decision", 0, 1_000, "manual")?;
+                let key = w.begin_analysis("corrupt-min", AnalysisStage::Summarizing)?;
+                let spine = w.record("corrupt-min").unwrap().aggregate.spine.clone();
+                let minutes = parse_meeting_minutes_json(
+                    r#"{"schemaVersion":2,"title":"corrupt-min","overview":"alpha decision","topics":[{"text":"alpha","summary":"alpha decision","sources":["S1"]}],"decisions":[{"text":"alpha decision","sources":["S1"]}],"actions":[],"questions":[],"terms":[],"reviewItems":[]}"#,
+                    &spine,
+                )
+                .unwrap();
+                w.complete_summary(&key, minutes)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute(
+            "UPDATE record_minutes SET minutes_json = '{corrupted json' WHERE record_id = 'corrupt-min'",
+            [],
+        )
+        .unwrap();
+    }
+    let store = dir.open();
+    assert_eq!(store.hydrated_cache_len(), 0);
+    let err = store.try_record("corrupt-min").unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidData(_)),
+        "expected StoreError::InvalidData from try_record, got {err:?}"
+    );
+    assert!(store.record("corrupt-min").is_none());
+}
+
+#[test]
+fn minutes_summary_reads_without_hydrating_and_invalidates_on_update_delete_and_uncertain() {
+    let dir = Directory::new();
+    {
+        let mut store = dir.open();
+        store
+            .transact_record("ms-rec", |w| {
+                insert(w, "ms-rec")?;
+                w.append_transcript("ms-rec", "first decision and second decision", 0, 1_000, "manual")?;
+                let key = w.begin_analysis("ms-rec", AnalysisStage::Summarizing)?;
+                let spine = w.record("ms-rec").unwrap().aggregate.spine.clone();
+                let minutes = parse_meeting_minutes_json(
+                    r#"{"schemaVersion":2,"title":"ms-rec","overview":"initial overview","topics":[{"text":"t","summary":"first decision","sources":["S1"]}],"decisions":[{"text":"first decision","sources":["S1"]},{"text":"second decision","sources":["S1"]}],"actions":[],"questions":[],"terms":[],"reviewItems":[]}"#,
+                    &spine,
+                )
+                .unwrap();
+                w.complete_summary(&key, minutes)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let mut store = dir.open();
+    assert_eq!(store.hydrated_cache_len(), 0);
+    let summary = store.minutes_summary("ms-rec").unwrap();
+    assert_eq!(summary.overview(), "initial overview");
+    assert_eq!(summary.decision_count(), 2);
+    assert_eq!(store.hydrated_cache_len(), 0);
+
+    store
+        .transact_record("ms-rec", |w| {
+            let key = w.begin_analysis("ms-rec", AnalysisStage::Summarizing)?;
+            let spine = w.record("ms-rec").unwrap().aggregate.spine.clone();
+            let minutes = parse_meeting_minutes_json(
+                r#"{"schemaVersion":2,"title":"ms-rec","overview":"updated overview","topics":[{"text":"t","summary":"first decision","sources":["S1"]}],"decisions":[{"text":"first decision","sources":["S1"]}],"actions":[],"questions":[],"terms":[],"reviewItems":[]}"#,
+                &spine,
+            )
+            .unwrap();
+            w.complete_summary(&key, minutes)?;
+            Ok(())
+        })
+        .unwrap();
+    let updated = store.minutes_summary("ms-rec").unwrap();
+    assert_eq!(updated.overview(), "updated overview");
+    assert_eq!(updated.decision_count(), 1);
+
+    {
+        let _fault = arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "uncertain summary update");
+        let err = store.transact_record("ms-rec", |w| {
+            let key = w.begin_analysis("ms-rec", AnalysisStage::Summarizing)?;
+            let spine = w.record("ms-rec").unwrap().aggregate.spine.clone();
+            let minutes = parse_meeting_minutes_json(
+                r#"{"schemaVersion":2,"title":"ms-rec","overview":"leaked overview","topics":[{"text":"t","summary":"first decision","sources":["S1"]}],"decisions":[],"actions":[],"questions":[],"terms":[],"reviewItems":[]}"#,
+                &spine,
+            )
+            .unwrap();
+            w.complete_summary(&key, minutes)?;
+            Ok(())
+        });
+        assert!(matches!(err, Err(StoreError::CommitUncertain(_))));
+    }
+    let pinned = store.minutes_summary("ms-rec").unwrap();
+    assert_eq!(pinned.overview(), "updated overview");
+    assert_eq!(pinned.decision_count(), 1);
+    drop(store);
+
+    let mut reopened = dir.open();
+    assert_eq!(reopened.hydrated_cache_len(), 0);
+    let healed = reopened.minutes_summary("ms-rec").unwrap();
+    assert_eq!(healed.overview(), "leaked overview");
+    assert_eq!(healed.decision_count(), 0);
+    assert_eq!(reopened.hydrated_cache_len(), 0);
+
+    reopened
+        .transact(|w| {
+            w.trash_record("ms-rec", 2_000)?;
+            w.purge_record("ms-rec")
+        })
+        .unwrap();
+    assert!(reopened.minutes_summary("ms-rec").is_none());
 }

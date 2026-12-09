@@ -614,8 +614,30 @@ impl VersionedRecords {
         self.values.values().map(Arc::as_ref)
     }
 
+    /// The addressed recording as a shared pointer.
+    #[must_use]
+    pub fn get_arc(&self, id: &str) -> Option<Arc<ProductRecord>> {
+        self.values.get(id).map(Arc::clone)
+    }
+
     pub(super) fn version(&self, id: &str) -> Option<u64> {
         self.versions.get(id).copied()
+    }
+
+    pub(super) fn insert_arc(&mut self, id: RecordId, record: Arc<ProductRecord>, version: u64) {
+        self.versions.insert(id.clone(), version);
+        self.values.insert(id, record);
+    }
+
+    pub(super) fn into_entries(self) -> BTreeMap<RecordId, (Arc<ProductRecord>, u64)> {
+        let mut versions = self.versions;
+        self.values
+            .into_iter()
+            .map(|(id, record)| {
+                let version = versions.remove(&id).unwrap_or_else(next_record_version);
+                (id, (record, version))
+            })
+            .collect()
     }
 
     fn insert(&mut self, id: RecordId, record: ProductRecord) -> Option<Arc<ProductRecord>> {
@@ -709,6 +731,45 @@ impl ProductWorkspace {
     #[must_use]
     pub fn records(&self) -> &VersionedRecords {
         &self.records
+    }
+
+    /// Allocates a process-local monotonic recording mutation version.
+    #[must_use]
+    pub fn alloc_record_version() -> u64 {
+        next_record_version()
+    }
+
+    /// Clones non-record workspace state with only the provided recording subset installed.
+    #[must_use]
+    pub fn fork_with_records(
+        &self,
+        subset: impl IntoIterator<Item = (RecordId, Arc<ProductRecord>, u64)>,
+    ) -> Self {
+        let mut records = VersionedRecords::default();
+        for (id, record, version) in subset {
+            records.insert_arc(id, record, version);
+        }
+        Self {
+            provider_configuration: self.provider_configuration.clone(),
+            ble_auto_connect: self.ble_auto_connect,
+            migrations: self.migrations.clone(),
+            purged_bean_file_ids: self.purged_bean_file_ids.clone(),
+            revision: self.revision,
+            next_operation: self.next_operation,
+            records,
+            items: self.items.clone(),
+            ask_session: self.ask_session.clone(),
+            ask_scope: self.ask_scope.clone(),
+            pending_ask: self.pending_ask.clone(),
+            last_ask_operation: self.last_ask_operation,
+        }
+    }
+
+    /// Separates non-record workspace metadata from the owned recording entries.
+    #[must_use]
+    pub fn split_records(mut self) -> (Self, BTreeMap<RecordId, (Arc<ProductRecord>, u64)>) {
+        let records = std::mem::take(&mut self.records);
+        (self, records.into_entries())
     }
 
     /// Returns the process-local mutation version of an existing recording.

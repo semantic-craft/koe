@@ -1,13 +1,14 @@
 use crate::KoeRuntime;
 use chrono::NaiveDate;
 use koe_client_base::write_atomic;
-use koe_client_services::product_store::RecordQuery;
+use koe_client_services::product_store::{RecordHeader, RecordQuery};
 use koe_engine::product::{
     build_day_timeline, format_day_markdown, format_record_markdown, MarkdownExportOptions,
     ProductRecord, RecordMode, SourcedItem,
 };
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
 fn sanitize_export_filename(title: &str) -> String {
     let cleaned: String = title
@@ -46,7 +47,7 @@ impl KoeRuntime {
         record_id: &str,
         project: Option<&str>,
     ) -> Result<(), String> {
-        self.commit(|w| w.set_record_project(record_id, project))?;
+        self.commit_record(record_id, |w| w.set_record_project(record_id, project))?;
         self.notice = Some("已更新项目归类".into());
         Ok(())
     }
@@ -55,7 +56,7 @@ impl KoeRuntime {
         if self.capture.is_active_mic_record(record_id) {
             return Err("正在录制中的记录暂不可切换模式".into());
         }
-        self.commit(|w| w.promote_record_to_meeting(record_id))?;
+        self.commit_record(record_id, |w| w.promote_record_to_meeting(record_id))?;
         self.selection.selected_live_minutes_record = Some(record_id.to_owned());
         self.notice = Some("已转为实时纪要".into());
         Ok(())
@@ -71,7 +72,7 @@ impl KoeRuntime {
             .iter()
             .map(|id| id.trim())
             .filter(|id| !id.is_empty() && seen.insert((*id).to_owned()))
-            .filter(|id| self.store.record(id).is_some_and(|r| r.is_live()))
+            .filter(|id| self.store.record_header(id).is_some_and(RecordHeader::is_live))
             .map(ToOwned::to_owned)
             .collect();
         if live_ids.is_empty() {
@@ -97,7 +98,7 @@ impl KoeRuntime {
         record_id: Option<String>,
     ) -> Result<(), String> {
         if let Some(id) = &record_id {
-            let record = self.store.record(id).ok_or("记录不存在")?;
+            let record = self.store.record_header(id).ok_or("记录不存在")?;
             if !record.is_live() {
                 return Err("记录不存在".into());
             }
@@ -119,11 +120,11 @@ impl KoeRuntime {
         record_id: Option<String>,
     ) -> Result<(), String> {
         if let Some(id) = &record_id {
-            let record = self.store.record(id).ok_or("记录不存在")?;
+            let record = self.store.record_header(id).ok_or("记录不存在")?;
             if !record.is_live() {
                 return Err("记录不存在".into());
             }
-            if record.mode != RecordMode::Meeting {
+            if record.mode() != RecordMode::Meeting {
                 return Err("该记录不是实时纪要会议".into());
             }
         }
@@ -159,30 +160,45 @@ impl KoeRuntime {
         };
         let live_items = self.live_sourced_items();
         if let Some(id) = record_id {
-            let record = self.store.record(id).ok_or("记录不存在")?;
+            let record = self
+                .store
+                .try_record(id)
+                .map_err(|e| e.to_string())?
+                .ok_or("记录不存在")?;
             record.ensure_live().map_err(|e| e.to_string())?;
-            let output = format_record_markdown(record, &live_items, options);
+            let output = format_record_markdown(&record, &live_items, options);
             self.write_exported_markdown(path, &output, "已导出 Markdown")
         } else if let Some(d) = date {
             let trimmed = d.trim();
             let parsed = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
                 .map_err(|_| "日期格式无效".to_string())?;
-            let mut day_records: Vec<&ProductRecord> = self
+            let mut day_ids: Vec<(u64, u64, String)> = self
                 .store
-                .query_records(RecordQuery::Live)
+                .query_headers(RecordQuery::Live)
                 .into_iter()
                 .filter(|r| {
-                    r.mode == RecordMode::AllDay
-                        && self.local_date(r.aggregate.created_at_epoch_sec) == Some(parsed)
+                    r.mode() == RecordMode::AllDay
+                        && self.local_date(r.created_at_epoch_sec()) == Some(parsed)
+                })
+                .map(|r| {
+                    (
+                        r.created_at_epoch_sec(),
+                        r.all_day_ordinal().unwrap_or(0),
+                        r.id().to_owned(),
+                    )
                 })
                 .collect();
-            day_records.sort_by_key(|r| {
-                (
-                    r.aggregate.created_at_epoch_sec,
-                    r.all_day.as_ref().map_or(0, |s| s.ordinal),
-                    r.aggregate.recording_id.as_str(),
-                )
-            });
+            day_ids.sort();
+            let mut hydrated: Vec<Arc<ProductRecord>> = Vec::with_capacity(day_ids.len());
+            for (_, _, id) in &day_ids {
+                let record = self
+                    .store
+                    .try_record(id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("记录不存在")?;
+                hydrated.push(record);
+            }
+            let day_records: Vec<&ProductRecord> = hydrated.iter().map(Arc::as_ref).collect();
             let timeline = build_day_timeline(&day_records);
             let output =
                 format_day_markdown(trimmed, &timeline, &day_records, &live_items, options);
@@ -210,7 +226,7 @@ impl KoeRuntime {
             .iter()
             .map(|id| id.trim())
             .filter(|id| !id.is_empty() && seen.insert((*id).to_owned()))
-            .filter(|id| self.store.record(id).is_some_and(|r| r.is_live()))
+            .filter(|id| self.store.record_header(id).is_some_and(RecordHeader::is_live))
             .map(ToOwned::to_owned)
             .collect();
         if live_ids.is_empty() {
@@ -224,8 +240,12 @@ impl KoeRuntime {
         let mut used_names = BTreeSet::new();
         let mut exported = 0usize;
         for id in &live_ids {
-            let record = self.store.record(id).ok_or("记录不存在")?;
-            let output = format_record_markdown(record, &live_items, options);
+            let record = self
+                .store
+                .try_record(id)
+                .map_err(|e| e.to_string())?
+                .ok_or("记录不存在")?;
+            let output = format_record_markdown(&record, &live_items, options);
             let stem = sanitize_export_filename(&record.title);
             let mut candidate_idx = 1usize;
             let path = loop {

@@ -325,13 +325,13 @@ impl KoeRuntime {
                     self.refresh_audio_storage_summary();
                 }
                 let id = imported.id.clone();
-                if let Some(existing) = self.store.record(&id) {
+                if let Some(existing) = self.store.record_header(&id) {
                     if existing.is_trashed() {
-                        self.commit(|w| w.restore_record(&id))?;
+                        self.commit_record(&id, |w| w.restore_record(&id))?;
                         self.clear_undo_trash_for(&id);
                     }
                 } else {
-                    self.commit(|workspace| {
+                    self.commit_record(&id, |workspace| {
                         let origin = if imported.has_audio {
                             RecordOrigin::ImportedAudio
                         } else {
@@ -359,7 +359,7 @@ impl KoeRuntime {
                 self.notice = Some("导入完成".into());
             }
             HostIntent::RenameRecord { record_id, title } => {
-                self.commit(|w| w.rename_record(&record_id, &title))?
+                self.commit_record(&record_id, |w| w.rename_record(&record_id, &title))?
             }
             HostIntent::SetRecordProject { record_id, project } => {
                 self.set_record_project(&record_id, project.as_deref())?
@@ -1044,7 +1044,7 @@ impl KoeRuntime {
         samples: &[i16],
     ) -> Result<(), String> {
         let id = delivery.record_id;
-        if self.store.record(&id).is_none() {
+        if self.store.record_header(&id).is_none() {
             let group = self
                 .capture
                 .all_day_group(&self.store, CaptureOrigin::Microphone);
@@ -1061,7 +1061,7 @@ impl KoeRuntime {
             if delivery.uses_dji_input {
                 let _ = self.device.remember_dji_live_record(&self.root, &id);
             }
-            self.commit(|w| {
+            self.commit_record(&id, |w| {
                 w.insert_record(
                     id.clone(),
                     record_title,
@@ -1137,7 +1137,7 @@ impl KoeRuntime {
             self.refresh_audio_storage_summary();
         }
         if let Some(id) = cancel_uncommitted_id {
-            if self.store.record(&id).is_none() {
+            if self.store.record_header(&id).is_none() {
                 self.detach_records_from_session(&BTreeSet::from([id]));
             }
         }

@@ -24,6 +24,8 @@ pub enum FsFaultPoint {
     AtomicRename,
     /// During directory `sync_all` after atomic commit in `ProductStore::commit`.
     StoreDirSync,
+    /// Before hydrating a full record from SQLite in `ProductStore`.
+    StoreRecordRead,
     /// After writing PCM payload bytes but before checkpointing WAV header in `CaptureAsset::append`.
     CaptureAssetAppend,
     /// Before sealing/publishing a capture asset in `CaptureAsset::publish`.

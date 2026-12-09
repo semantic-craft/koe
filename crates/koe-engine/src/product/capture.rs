@@ -33,21 +33,14 @@ impl CaptureLaneRecord {
         (self.is_dji_backup() || matches!(self.lane.as_str(), "dji_tx1" | "dji_tx2"))
             && self.asset_id.as_deref() == Some(id)
     }
-}
 
-impl ProductRecord {
-    /// Whether this recording contains a dedicated transmitter channel.
-    pub fn has_dji_tx_lanes(&self) -> bool {
-        self.capture_lanes.iter().any(|l| matches!(l.lane.as_str(), "dji_tx1" | "dji_tx2"))
-    }
-
-    /// Validates restored capture outcomes before they enter the product workspace.
-    pub fn restore_capture_lanes(
-        &mut self,
-        lanes: Vec<CaptureLaneRecord>,
+    /// Validates restored capture lane metadata for a recording identifier.
+    pub fn validate_lanes(
+        record_id: &str,
+        lanes: &[CaptureLaneRecord],
     ) -> Result<(), ProductError> {
         let mut names = BTreeSet::new();
-        for l in &lanes {
+        for l in lanes {
             let allow_initial_offset = matches!(l.lane.as_str(), "dji_tx1" | "dji_tx2");
             super::capture_timeline::validate_timeline(
                 &l.timeline,
@@ -57,29 +50,22 @@ impl ProductRecord {
                 allow_initial_offset,
             )?;
             let valid_asset = match l.lane.as_str() {
-                "microphone" => l
-                    .asset_id
-                    .as_deref()
-                    .is_none_or(|id| id == self.aggregate.recording_id),
+                "microphone" => l.asset_id.as_deref().is_none_or(|id| id == record_id),
                 "system" => {
-                    let expected = format!("{}-system", self.aggregate.recording_id);
+                    let expected = format!("{record_id}-system");
                     l.asset_id.as_deref().is_none_or(|id| id == expected)
                 }
                 _ if l.is_dji_backup() => l.asset_id.as_deref().is_some_and(is_valid_import_asset_id),
                 "dji_tx1" => {
-                    let expected_live = format!("{}-dji-tx1", self.aggregate.recording_id);
+                    let expected_live = format!("{record_id}-dji-tx1");
                     l.asset_id.as_deref().is_none_or(|id| {
-                        id == self.aggregate.recording_id
-                            || id == expected_live
-                            || is_valid_import_asset_id(id)
+                        id == record_id || id == expected_live || is_valid_import_asset_id(id)
                     })
                 }
                 "dji_tx2" => {
-                    let expected_live = format!("{}-dji-tx2", self.aggregate.recording_id);
+                    let expected_live = format!("{record_id}-dji-tx2");
                     l.asset_id.as_deref().is_none_or(|id| {
-                        id == self.aggregate.recording_id
-                            || id == expected_live
-                            || is_valid_import_asset_id(id)
+                        id == record_id || id == expected_live || is_valid_import_asset_id(id)
                     })
                 }
                 _ => return Err(ProductError::InvalidPersistedState),
@@ -96,6 +82,22 @@ impl ProductRecord {
                 return Err(ProductError::InvalidPersistedState);
             }
         }
+        Ok(())
+    }
+}
+
+impl ProductRecord {
+    /// Whether this recording contains a dedicated transmitter channel.
+    pub fn has_dji_tx_lanes(&self) -> bool {
+        self.capture_lanes.iter().any(|l| matches!(l.lane.as_str(), "dji_tx1" | "dji_tx2"))
+    }
+
+    /// Validates restored capture outcomes before they enter the product workspace.
+    pub fn restore_capture_lanes(
+        &mut self,
+        lanes: Vec<CaptureLaneRecord>,
+    ) -> Result<(), ProductError> {
+        CaptureLaneRecord::validate_lanes(&self.aggregate.recording_id, &lanes)?;
         self.capture_lanes = lanes;
         Ok(())
     }

@@ -215,7 +215,7 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
             .query_records(RecordQuery::All).into_iter()
             .any(|record| !record.aggregate.spine.is_empty())
     });
-    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
+    let id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next().unwrap();
     let before_stop = command(&mut runtime, json!({"type":"select_record","recordId":id}));
     assert_eq!(before_stop["detail"]["segments"][0]["text"], FIRST);
     assert_eq!(before_stop["liveCaption"]["recordId"], id);
@@ -329,7 +329,7 @@ fn busy_device_rejects_start_and_download_without_discarding_captured_audio() {
         assert!(runtime.drain_outbound_ble_frames().is_empty());
     }
     runtime.ingest_ble_chunk(&rx(0x0a, &702u32.to_le_bytes()), NOW);
-    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap();
+    let id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id()).next().unwrap();
     assert!(recording_assets::audio_path(&dir.0, id).unwrap().exists());
     assert!(runtime.device.test_session().has_disk_custody(702));
 }
@@ -399,7 +399,7 @@ fn reused_bean_file_id_with_changed_content_preserves_both_recordings() {
     prepare_capture(&mut runtime, 703, false);
     runtime.ingest_ble_chunk(&slices(0..1), NOW);
     runtime.ingest_ble_chunk(&rx(0x0a, &703u32.to_le_bytes()), NOW);
-    let first_id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
+    let first_id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next().unwrap();
     let first_path = recording_assets::audio_path(&dir.0, &first_id).unwrap();
     let original = fs::read(&first_path).unwrap();
     prepare_capture(&mut runtime, 703, false);
@@ -409,8 +409,10 @@ fn reused_bean_file_id_with_changed_content_preserves_both_recordings() {
     assert_eq!(runtime.query_records(RecordQuery::All).len(), 2);
     assert_eq!(fs::read(first_path).unwrap(), original);
     let second_id = runtime
-        .query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id)
-        .find(|id| **id != first_id)
+        .query_headers(RecordQuery::All)
+        .into_iter()
+        .map(|r| r.id())
+        .find(|id| *id != first_id)
         .unwrap();
     let second = fs::read(recording_assets::audio_path(&dir.0, second_id).unwrap()).unwrap();
     assert_eq!(
@@ -446,7 +448,7 @@ fn recovering_disk_write_during_idle_poll_publishes_a_new_generation() {
     assert!(runtime.snapshot(NOW)["error"].is_null());
     assert!(runtime.generation() > generation);
     assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
-    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap();
+    let id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id()).next().unwrap();
     assert!(recording_assets::audio_path(&dir.0, id).unwrap().exists());
     assert!(runtime.device.test_session().has_disk_custody(704));
     drop(runtime);
@@ -630,13 +632,8 @@ fn live_head_with_zero_size_creates_record_immediately_and_hardware_stop_finaliz
             .first()
             .is_some_and(|s| s.text == REVISED)
     });
-    let seg = runtime
-        .record(&live_id)
-        .unwrap()
-        .aggregate
-        .spine
-        .first()
-        .unwrap();
+    let record = runtime.record(&live_id).unwrap();
+    let seg = record.aggregate.spine.first().unwrap();
     assert_eq!(seg.end_ms, 40);
     assert!(runtime.store_state().revision > revision_before_interim);
 
@@ -679,7 +676,7 @@ fn hardware_stop_with_zero_live_slices_auto_pulls_offline_audio_into_live_record
 
     runtime.ingest_ble_chunk(&file_head_rx(802, 0), NOW);
     assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
-    let live_id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
+    let live_id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next().unwrap();
 
     runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x00]), NOW + 1);
     let tx_stop = runtime.drain_outbound_ble_frames();
@@ -740,7 +737,7 @@ fn local_capture_is_not_uploaded_automatically_when_cloud_is_enabled_before_stop
     );
     prepare_capture(&mut runtime, 703, true);
     runtime.ingest_ble_chunk(&slices(0..2), NOW);
-    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
+    let id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next().unwrap();
     command(
         &mut runtime,
         json!({"type":"set_meeting_audio_policy","policy":"cloud_allowed"}),
@@ -808,7 +805,7 @@ fn start_local(runtime: &mut KoeRuntime, file_id: u32) -> (String, u64) {
     );
     prepare_capture(runtime, file_id, true);
     runtime.ingest_ble_chunk(&slices(0..1), NOW);
-    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next_back().unwrap().clone();
+    let id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next_back().unwrap();
     let effects = local_effects(runtime);
     assert_eq!(effects[0]["kind"], "start");
     assert_eq!(effects[0]["locale"], "zh-CN");
@@ -1141,14 +1138,14 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
         let (id, operation) = if with_audio {
             prepare_capture(&mut runtime, 950, true);
             runtime.ingest_ble_chunk(&slices(0..1), NOW);
-            let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
+            let id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next().unwrap();
             let effects = local_effects(&mut runtime);
             assert_eq!(effects[0]["kind"], "start");
             (id, effects[0]["operationId"].as_u64())
         } else {
             runtime.ingest_ble_chunk(&rx(0x06, &950u32.to_le_bytes()), NOW);
             (
-                runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone(),
+                runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next().unwrap(),
                 None,
             )
         };
@@ -1458,7 +1455,7 @@ fn cloud_interim_sentences_do_not_persist_or_wipe_live_minutes() {
             .query_records(RecordQuery::All).into_iter()
             .any(|record| !record.aggregate.spine.is_empty())
     });
-    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
+    let id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next().unwrap();
     let snapshot_spine = runtime.record(&id).unwrap().aggregate.spine.clone();
     let live_key = runtime
         .store

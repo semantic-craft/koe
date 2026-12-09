@@ -170,7 +170,7 @@ fn coalesced_empty_and_non_empty_transfers() {
     coalesced.extend_from_slice(&rx(0x0a, &952u32.to_le_bytes()));
     runtime.ingest_ble_chunk(&coalesced, NOW + 1);
 
-    let ids: Vec<String> = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).cloned().collect();
+    let ids: Vec<String> = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).collect();
     assert!(
         !ids.iter().any(|id| id.starts_with("live-951-")),
         "empty 951 shell must not steal 952 audio or remain in workspace: {ids:?}"
@@ -224,7 +224,7 @@ fn queued_offline_pull_not_hijacked_by_aborted_live_capture() {
     aborted_live.extend_from_slice(&rx(0x0a, &200u32.to_le_bytes()));
     runtime.ingest_ble_chunk(&aborted_live, NOW + 1);
 
-    let ids: Vec<String> = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).cloned().collect();
+    let ids: Vec<String> = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).collect();
     assert!(
         ids.iter().any(|id| id.starts_with("bean-100-")),
         "queued offline pull 100 must save as standalone bean-100-*, got {ids:?}"
@@ -289,7 +289,7 @@ fn aborted_empty_bean_capture_purges_shell_and_device_release_finishes_all_day()
     );
     assert!(
         !runtime
-            .query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id)
+            .query_headers(RecordQuery::All).into_iter().map(|r| r.id())
             .any(|id| id.starts_with("live-960-")),
         "0-second empty shell 960 must be purged"
     );
@@ -471,10 +471,11 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
         }
         assert_eq!(runtime.device.test_session().received_slice_count(), 0);
         let seg1_id = runtime
-            .query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id)
+            .query_headers(RecordQuery::All)
+            .into_iter()
+            .map(|r| r.id().to_owned())
             .next()
-            .unwrap()
-            .clone();
+            .unwrap();
         settle_local_speech(&mut runtime, NOW);
 
         runtime.dispatch_json(
@@ -502,10 +503,11 @@ fn all_day_bean_disconnect_finishes_run_and_reconnect_pulls_full_hardware_file()
         runtime.drain_outbound_ble_frames();
         runtime.ingest_ble_chunk(&rx(0x06, &953u32.to_le_bytes()), NOW + 2);
         let shell_953_id = runtime
-            .query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id)
-            .find(|id| *id != &seg1_id)
-            .unwrap()
-            .clone();
+            .query_headers(RecordQuery::All)
+            .into_iter()
+            .map(|r| r.id().to_owned())
+            .find(|id| id != &seg1_id)
+            .unwrap();
         assert_eq!(runtime.device.test_session().received_slice_count(), 0);
 
         runtime.dispatch_json(

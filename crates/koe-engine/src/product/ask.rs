@@ -70,18 +70,58 @@ impl ProductWorkspace {
         question: &str,
         now: u64,
     ) -> Result<Option<AskRequest>, ProductError> {
-        self.begin_ask_inner(scope, question, now, AskRetrieval::Rebuild)
+        let stats = self.compute_ask_scope(&scope);
+        self.begin_ask_inner(scope, question, now, stats, None, AskRetrieval::Rebuild)
     }
 
-    /// Prepares an Ask using pre-ranked search hits produced by an external index such as SQLite FTS5.
+    /// Prepares an Ask using pre-ranked search hits and header-computed corpus stats,
+    /// allowing callers to hydrate only the records referenced by `hits`.
     pub fn begin_ask_with_hits(
         &mut self,
         scope: SearchScope,
         question: &str,
         now: u64,
+        stats: AskScope,
+        is_record_live: impl Fn(&str) -> bool,
         hits: Vec<WorkspaceSearchHit>,
     ) -> Result<Option<AskRequest>, ProductError> {
-        self.begin_ask_inner(scope, question, now, AskRetrieval::Hits(hits))
+        self.begin_ask_inner(
+            scope,
+            question,
+            now,
+            stats,
+            Some(&is_record_live),
+            AskRetrieval::Hits(hits),
+        )
+    }
+
+    fn compute_ask_scope(&self, scope: &SearchScope) -> AskScope {
+        let selected: Vec<_> = self
+            .records
+            .iter()
+            .filter(|(id, record)| {
+                record.is_live()
+                    && (matches!(scope, SearchScope::All)
+                        || matches!(scope, SearchScope::Record(wanted) if *id == wanted))
+            })
+            .collect();
+        AskScope {
+            with_text: selected
+                .iter()
+                .filter(|(_, r)| !r.aggregate.spine.is_empty())
+                .count(),
+            without_text: selected
+                .iter()
+                .filter(|(_, r)| r.aggregate.spine.is_empty())
+                .count(),
+            processing: selected
+                .iter()
+                .filter(|(_, r)| {
+                    r.aggregate.spine.is_empty()
+                        && matches!(r.analysis, AnalysisState::Pending { .. })
+                })
+                .count(),
+        }
     }
 
     /// Returns the follow-up expanded search query when `question` refers back to prior Ask turns
@@ -100,6 +140,8 @@ impl ProductWorkspace {
         scope: SearchScope,
         question: &str,
         now: u64,
+        stats: AskScope,
+        is_record_live: Option<&dyn Fn(&str) -> bool>,
         retrieval: AskRetrieval,
     ) -> Result<Option<AskRequest>, ProductError> {
         self.validate_scope(&scope)?;
@@ -107,32 +149,6 @@ impl ProductWorkspace {
         if self.pending_ask.is_some() || self.ask_session.in_flight {
             return Err(ProductError::Busy);
         }
-        let selected: Vec<_> = self
-            .records
-            .iter()
-            .filter(|(id, record)| {
-                record.is_live()
-                    && (matches!(&scope, SearchScope::All)
-                        || matches!(&scope, SearchScope::Record(wanted) if *id == wanted))
-            })
-            .collect();
-        let stats = AskScope {
-            with_text: selected
-                .iter()
-                .filter(|(_, r)| !r.aggregate.spine.is_empty())
-                .count(),
-            without_text: selected
-                .iter()
-                .filter(|(_, r)| r.aggregate.spine.is_empty())
-                .count(),
-            processing: selected
-                .iter()
-                .filter(|(_, r)| {
-                    r.aggregate.spine.is_empty()
-                        && matches!(r.analysis, AnalysisState::Pending { .. })
-                })
-                .count(),
-        };
         let record_id = match &scope {
             SearchScope::All => None,
             SearchScope::Record(id) => Some(id.as_str()),
@@ -148,10 +164,11 @@ impl ProductWorkspace {
             false,
             now,
             stats,
-            (record_id, |line: &SourceLine| {
-                records
+            (record_id, |line: &SourceLine| match is_record_live {
+                Some(check) => check(&line.source.recording_key),
+                None => records
                     .get(&line.source.recording_key)
-                    .is_some_and(|record| record.is_live())
+                    .is_some_and(|record| record.is_live()),
             }),
             |question, previous| {
                 AskSession::pack_ranked_sources(

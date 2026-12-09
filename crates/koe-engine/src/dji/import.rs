@@ -426,8 +426,24 @@ pub struct LiveRecordingWindow {
 impl LiveRecordingWindow {
     /// The desktop capture interval, excluding any subsequently attached onboard tail.
     pub fn from_capture(record: &crate::product::ProductRecord, marked_dji: bool) -> Self {
-        let elapsed = record
-            .capture_lanes
+        Self::from_fields(
+            record.aggregate.recording_id.clone(),
+            record.aggregate.created_at_epoch_sec,
+            record.aggregate.duration_ms,
+            &record.capture_lanes,
+            marked_dji,
+        )
+    }
+
+    /// Builds a desktop capture window directly from lightweight recording metadata fields.
+    pub fn from_fields(
+        record_id: String,
+        start_epoch_sec: u64,
+        fallback_duration_ms: u64,
+        capture_lanes: &[crate::product::CaptureLaneRecord],
+        marked_dji: bool,
+    ) -> Self {
+        let elapsed = capture_lanes
             .iter()
             .filter(|l| {
                 matches!(
@@ -443,12 +459,15 @@ impl LiveRecordingWindow {
             })
             .max()
             .filter(|&ms| ms > 0)
-            .unwrap_or(record.aggregate.duration_ms);
+            .unwrap_or(fallback_duration_ms);
+        let has_dji_tx_lanes = capture_lanes
+            .iter()
+            .any(|l| matches!(l.lane.as_str(), "dji_tx1" | "dji_tx2"));
         Self {
-            record_id: record.aggregate.recording_id.clone(),
-            start_epoch_sec: record.aggregate.created_at_epoch_sec,
+            record_id,
+            start_epoch_sec,
             duration_ms: elapsed,
-            is_dji_live: marked_dji || record.has_dji_tx_lanes(),
+            is_dji_live: marked_dji || has_dji_tx_lanes,
         }
     }
 }
