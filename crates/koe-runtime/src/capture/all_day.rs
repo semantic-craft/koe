@@ -29,11 +29,9 @@ impl CaptureHub {
     ) -> Option<AllDaySegment> {
         let run = self.active.all_day_run_for(origin)?;
         let ordinal = store
-            .query_records(RecordQuery::All)
+            .query_headers(RecordQuery::All)
             .into_iter()
-            .filter_map(|r| r.all_day.as_ref())
-            .filter(|s| s.run_id == run.id)
-            .map(|s| s.ordinal)
+            .filter_map(|r| r.all_day_ordinal_in_run(&run.id))
             .max()
             .unwrap_or(0)
             + 1;

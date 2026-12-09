@@ -11,8 +11,8 @@ use crate::command::{CaptureOrigin, JobSequence, Readiness};
 use koe_client_providers::{
     LiveEvent, LiveTranscription, OfflineSpeechWorker, ProviderConfig,
 };
-use koe_client_services::product_store::ProductStore;
-use koe_engine::product::{AnalysisStage, AnalysisState, ProductRecord, RequestKey, SpeechEngine, DEFAULT_ASR_MODEL};
+use koe_client_services::product_store::{ProductStore, RecordHeader};
+use koe_engine::product::{AnalysisStage, RequestKey, SpeechEngine, DEFAULT_ASR_MODEL};
 use local_asr::{LocalPhase, LocalSession};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -499,10 +499,20 @@ impl SpeechState {
         let first = tracks.remove(0);
         let offset = if multi_track {
             0
-        } else {
+        } else if host
+            .store
+            .record_header(id)
+            .is_some_and(|h| h.segment_count() > 0)
+        {
             host.store
-                .record(id)
-                .map_or(0, |r| r.aggregate.spine.max_end_ms())
+                .try_record(id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "记录不存在".to_string())?
+                .aggregate
+                .spine
+                .max_end_ms()
+        } else {
+            0
         };
         self.ensure_speech_session(host, id, None)?;
         if let Some(s) = self.sessions.get_mut(id) {
@@ -762,7 +772,7 @@ impl SpeechState {
             && !host.store.state().provider.is_realtime_cloud_asr();
         if is_non_realtime_cloud {
             host.store
-                .transact(|w| w.bind_speech_engine(id, engine))
+                .transact_record(id, |w| w.bind_speech_engine(id, engine))
                 .map_err(|e| e.to_string())?;
             let session = SpeechSession {
                 key: RequestKey {
@@ -788,7 +798,7 @@ impl SpeechState {
         }
         let key = host
             .store
-            .transact(|w| {
+            .transact_record(id, |w| {
                 w.bind_speech_engine(id, engine.clone())?;
                 w.begin_analysis(id, AnalysisStage::Transcribing)
             })
@@ -1133,24 +1143,18 @@ impl SpeechState {
 
 pub(crate) fn record_speech_engine(store: &ProductStore, id: &str) -> SpeechEngine {
     let configured = &store.state().provider.speech_engine;
-    store.record(id).map_or_else(
+    store.record_header(id).map_or_else(
         || configured.clone(),
-        |record| record_effective_speech_engine(record, configured).clone(),
+        |header| record_effective_speech_engine(header, configured).clone(),
     )
 }
 
 pub(crate) fn record_effective_speech_engine<'a>(
-    record: &'a ProductRecord,
+    header: &'a RecordHeader,
     configured_engine: &'a SpeechEngine,
 ) -> &'a SpeechEngine {
-    if matches!(
-        record.analysis,
-        AnalysisState::Interrupted {
-            stage: None | Some(AnalysisStage::Transcribing),
-            ..
-        }
-    ) {
-        record.speech_engine.as_ref().unwrap_or(configured_engine)
+    if header.is_transcription_interrupted() {
+        header.effective_speech_engine(configured_engine)
     } else {
         configured_engine
     }

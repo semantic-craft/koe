@@ -98,13 +98,12 @@ impl CaptureHub {
                     {
                         return None;
                     }
-                    let record = store.record(id)?;
+                    let record = store.record_header(id)?;
                     let included = record.is_live()
-                        && (record.mode == RecordMode::Meeting
-                            || record.all_day.as_ref().is_some_and(|group| {
-                                active_all_day_run == Some(group.run_id.as_str())
-                            }));
-                    included.then_some((record.content_revision, record.aggregate.spine.len()))
+                        && (record.mode() == RecordMode::Meeting
+                            || (active_all_day_run.is_some()
+                                && record.all_day_run_id() == active_all_day_run));
+                    included.then_some((record.content_revision(), record.segment_count()))
                 })
                 .flatten();
             let due = self

@@ -251,7 +251,12 @@ fn check_import_summary(case: bool) {
             "volumeId":"case","label":"NO NAME","mountPath":volume.0,"isRemovable":true,"relativeWavPaths":[name]
         }]}));
         poll_until(&mut runtime, |rt| rt.query_records(RecordQuery::All).into_iter().any(|r| r.has_pending_analysis()));
-        runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone()
+        runtime
+            .query_headers(RecordQuery::All)
+            .into_iter()
+            .map(|r| r.id().to_owned())
+            .next()
+            .unwrap()
     } else {
         let imported = command(&mut runtime, json!({"type":"import_file","path":input}));
         let id = imported["selectedRecordId"].as_str().unwrap().to_string();
@@ -371,13 +376,13 @@ fn invalid_cloud_citations_fail_without_mutating_recording_evidence() {
         .unwrap();
     assert!(last["sources"].as_array().unwrap().is_empty());
     assert!(!last["text"].as_str().unwrap().contains("S999"));
-    assert_eq!(runtime.record(&recording).unwrap(), &before);
+    assert_eq!(runtime.record(&recording).unwrap(), before);
     assert!(runtime.store_state().items.is_empty());
     chat.join().unwrap();
     drop(runtime);
     let reopened = KoeRuntime::open(&dir.0).unwrap();
     assert_eq!(reopened.snapshot(NOW)["ask"]["phase"], "failed");
-    assert_eq!(reopened.record(&recording).unwrap(), &before);
+    assert_eq!(reopened.record(&recording).unwrap(), before);
 }
 
 #[test]

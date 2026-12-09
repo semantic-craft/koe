@@ -677,24 +677,12 @@ fn edited_segments_stale_minutes_and_legacy_v1_records_round_trip_cleanly() {
     reset_to_legacy_json(&dir.0, &serde_json::to_string(&redundant_orig).unwrap());
 
     let mut healed_store = ProductStore::open(&dir.0).unwrap();
-    let healed_seg0 = healed_store
-        .record("m1")
-        .unwrap()
-        .aggregate
-        .spine
-        .first()
-        .unwrap();
+    let healed_rec = healed_store.record("m1").unwrap();
+    let healed_seg0 = healed_rec.aggregate.spine.first().unwrap();
     assert!(!healed_seg0.is_edited());
     assert_eq!(healed_seg0.original_text, None);
     assert_eq!(healed_seg0.speaker.as_deref(), Some("发言人 1"));
-    let healed_seg1 = healed_store
-        .record("m1")
-        .unwrap()
-        .aggregate
-        .spine
-        .iter()
-        .nth(1)
-        .unwrap();
+    let healed_seg1 = healed_rec.aggregate.spine.iter().nth(1).unwrap();
     assert_eq!(
         healed_seg1.speaker.as_deref(),
         Some("长".repeat(MAX_SPEAKER_NAME_CHARS).as_str())
@@ -1495,7 +1483,7 @@ fn historical_schema_corpus_round_trip_is_idempotent() {
             store
                 .query_records(RecordQuery::All)
                 .into_iter()
-                .cloned()
+                .map(|r| (*r).clone())
                 .collect::<Vec<_>>(),
         )
     };

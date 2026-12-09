@@ -8,7 +8,7 @@ use super::{McpToolCallState, McpToolError};
 use crate::projection;
 use crate::KoeRuntime;
 use koe_engine::product::{
-    ItemKind, ProductRecord, RecordOrigin, ReviewState, SearchScope, SourcedItem,
+    ItemKind, RecordOrigin, ReviewState, SearchScope, SourcedItem,
 };
 
 const MCP_RESPONSE_BYTE_BUDGET: usize = 1_200_000;
@@ -435,13 +435,13 @@ pub(in crate::mcp_surface) fn call_read_tool(
             ensure_allowed_keys(obj, &[])?;
             let eff_now = rt.effective_now_sec(now);
             let today = rt.local_date(eff_now);
-            let live_records: Vec<&ProductRecord> = rt
+            let live_records: Vec<&crate::RecordHeader> = rt
                 .sorted_records()
                 .into_iter()
                 .filter(|r| r.is_live())
                 .collect();
             let live_count = live_records.len();
-            let live_non_archived: Vec<&ProductRecord> = live_records
+            let live_non_archived: Vec<&crate::RecordHeader> = live_records
                 .iter()
                 .copied()
                 .filter(|r| !r.is_archived())
@@ -449,11 +449,9 @@ pub(in crate::mcp_surface) fn call_read_tool(
             let today_record_ids: Vec<&str> = live_records
                 .iter()
                 .filter(|r| {
-                    today.is_some_and(|t| {
-                        rt.local_date(r.aggregate.created_at_epoch_sec) == Some(t)
-                    })
+                    today.is_some_and(|t| rt.local_date(r.created_at_epoch_sec()) == Some(t))
                 })
-                .map(|r| r.aggregate.recording_id.as_str())
+                .map(|r| r.id())
                 .collect();
             let today_count = today_record_ids.len();
             let (live_record_id, live_duration_ms) = rt.live_bean_capture_progress();
@@ -533,7 +531,7 @@ pub(in crate::mcp_surface) fn call_read_tool(
                     if r.is_archived() && !include_archived {
                         return false;
                     }
-                    origin_filter.is_none_or(|wanted| r.origin == wanted)
+                    origin_filter.is_none_or(|wanted| r.origin() == wanted)
                 })
                 .collect();
             let total = filtered.len();
@@ -542,21 +540,20 @@ pub(in crate::mcp_surface) fn call_read_tool(
                 .skip(offset)
                 .take(limit)
                 .map(|record| {
-                    let preview = record
-                        .aggregate
-                        .spine
-                        .first()
-                        .map(|s| s.text.chars().take(100).collect::<String>())
-                        .unwrap_or_default();
+                    let preview = if record.segment_count() > 0 {
+                        record.first_segment_preview().chars().take(100).collect()
+                    } else {
+                        String::new()
+                    };
                     json!({
-                        "id": record.aggregate.recording_id,
-                        "title": record.title,
-                        "createdAtEpochSec": record.aggregate.created_at_epoch_sec,
-                        "durationMs": record.aggregate.duration_ms,
-                        "origin": projection::origin_slug(record.origin),
+                        "id": record.id(),
+                        "title": record.title(),
+                        "createdAtEpochSec": record.created_at_epoch_sec(),
+                        "durationMs": record.duration_ms(),
+                        "origin": projection::origin_slug(record.origin()),
                         "source": rt.record_source_label(record),
                         "status": rt.record_status(record),
-                        "segmentCount": record.aggregate.spine.len(),
+                        "segmentCount": record.segment_count(),
                         "preview": preview,
                         "archived": record.is_archived(),
                         "trashed": record.is_trashed()

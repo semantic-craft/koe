@@ -100,7 +100,8 @@ fn sqlite_wal_fts5_3000_records_120000_segments_benchmark() {
 
     {
         let settled = ProductStore::open(&dir.0).unwrap();
-        assert_eq!(settled.query_records(RecordQuery::All).len(), RECORDS);
+        assert_eq!(settled.hydrated_cache_len(), 0);
+        assert_eq!(settled.query_headers(RecordQuery::All).len(), RECORDS);
     }
 
     let file_size_bytes = |name: &str| fs::metadata(dir.0.join(name)).map(|m| m.len()).unwrap_or(0);
@@ -123,9 +124,14 @@ fn sqlite_wal_fts5_3000_records_120000_segments_benchmark() {
         let start = Instant::now();
         let store = ProductStore::open(&dir.0).unwrap();
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let all = store.query_records(RecordQuery::All);
-        let seg_total: usize = all.iter().map(|r| r.aggregate.spine.len()).sum();
-        if all.len() != RECORDS || seg_total != TOTAL_SEGMENTS {
+        assert_eq!(
+            store.hydrated_cache_len(),
+            0,
+            "cold open must hydrate 0 full records"
+        );
+        let all = store.query_headers(RecordQuery::All);
+        let seg_total: usize = all.iter().map(|r| r.segment_count()).sum();
+        if all.len() != RECORDS || seg_total != TOTAL_SEGMENTS || store.hydrated_cache_len() != 0 {
             errors += 1;
         }
         black_box(&store);
@@ -143,7 +149,7 @@ fn sqlite_wal_fts5_3000_records_120000_segments_benchmark() {
             "增量转写片段 #{iter}：实时会议补充确认 SQLite WAL 写入延迟与检索一致性。"
         );
         let start = Instant::now();
-        let res = store.transact(|w| {
+        let res = store.transact_record("record-1500", |w| {
             w.append_transcript(
                 "record-1500",
                 &text,
@@ -225,6 +231,26 @@ fn sqlite_wal_fts5_3000_records_120000_segments_benchmark() {
         }
     }
     summarize("record_scope_search", record_scope_samples);
+
+    let mut ask_samples = Vec::with_capacity(12);
+    for round in 0..3u64 {
+        for (q_idx, &(query, _)) in queries.iter().enumerate() {
+            let now = 1_900_000_000 + round * 100 + q_idx as u64;
+            let start = Instant::now();
+            let res = store.begin_ask(SearchScope::All, query, now, true);
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            match res {
+                Ok(None) if store.hydrated_cache_len() <= 64 => {
+                    black_box(store.state().revision);
+                }
+                _ => {
+                    errors += 1;
+                }
+            }
+            ask_samples.push(elapsed_ms);
+        }
+    }
+    summarize("begin_ask_local", ask_samples);
 
     drop(store);
     let post_db_bytes = file_size_bytes(WORKSPACE_DB_FILE);

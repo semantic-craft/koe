@@ -6,9 +6,9 @@ impl KoeRuntime {
     pub(crate) fn record_custody_busy_reason(&self, id: &str) -> Option<&'static str> {
         let bean_file_id = self
             .store
-            .record(id)
-            .filter(|r| r.origin == RecordOrigin::Bean && r.aggregate.file_id > 0)
-            .map(|r| r.aggregate.file_id);
+            .record_header(id)
+            .filter(|r| r.origin() == RecordOrigin::Bean && r.file_id() > 0)
+            .map(|r| r.file_id());
         if let Some(reason) = self.capture.custody_busy_reason(id, bean_file_id, &self.speech) {
             return Some(reason);
         }
@@ -30,7 +30,7 @@ impl KoeRuntime {
         }
         let record = self
             .store
-            .record(id)
+            .record_header(id)
             .ok_or_else(|| ProductError::UnknownRecord.to_string())?;
         record
             .ensure_transcript_editable()
@@ -53,7 +53,7 @@ impl KoeRuntime {
     ) -> Result<(), String> {
         self.ensure_record_editable(record_id)?;
         let source = source_ref(record_id, segment_id)?;
-        let receipt = self.commit(|w| w.edit_segment_text(&source, text))?;
+        let receipt = self.commit_record(record_id, |w| w.edit_segment_text(&source, text))?;
         self.clear_error();
         if receipt.updated_segments > 0 {
             let _ = self.reclaim_stale_summaries();
@@ -71,7 +71,8 @@ impl KoeRuntime {
     ) -> Result<(), String> {
         self.ensure_record_editable(record_id)?;
         let source = source_ref(record_id, segment_id)?;
-        let receipt = self.commit(|w| w.set_segment_speaker(&source, speaker))?;
+        let receipt =
+            self.commit_record(record_id, |w| w.set_segment_speaker(&source, speaker))?;
         self.clear_error();
         if receipt.updated_segments > 0 {
             let _ = self.reclaim_stale_summaries();
@@ -89,7 +90,9 @@ impl KoeRuntime {
     ) -> Result<TranscriptEditReceipt, String> {
         self.ensure_record_editable(record_id)?;
         let target = SpeakerName::parse(to_speaker).map_err(|e| e.to_string())?;
-        let receipt = self.commit(|w| w.rename_speaker(record_id, from_speaker, target.as_str()))?;
+        let receipt = self.commit_record(record_id, |w| {
+            w.rename_speaker(record_id, from_speaker, target.as_str())
+        })?;
         self.clear_error();
         if receipt.updated_segments > 0 {
             let _ = self.reclaim_stale_summaries();

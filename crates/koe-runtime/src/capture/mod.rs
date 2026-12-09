@@ -345,7 +345,9 @@ pub(crate) struct CaptureView<'a> {
 
 pub(crate) struct ProjectionCaptureKey<'a> {
     pub active_mic: Option<(&'a str, bool, &'a str, u64, &'a str)>,
+    pub mic_asset_ids: Vec<&'a str>,
     pub active_captures: Vec<(&'a u32, &'a String)>,
+    pub active_targets: Vec<(u32, &'a str)>,
 }
 
 #[derive(Default)]
@@ -362,6 +364,20 @@ fn transact_capture_store<T>(
     change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
 ) -> Result<T, String> {
     store.transact(change).map_err(|e| {
+        if matches!(e, StoreError::CommitUncertain(_) | StoreError::Unavailable) {
+            *reopen_required = true;
+        }
+        e.to_string()
+    })
+}
+
+pub(super) fn transact_capture_record<T>(
+    store: &mut ProductStore,
+    record_id: &str,
+    reopen_required: &mut bool,
+    change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+) -> Result<T, String> {
+    store.transact_record(record_id, change).map_err(|e| {
         if matches!(e, StoreError::CommitUncertain(_) | StoreError::Unavailable) {
             *reopen_required = true;
         }
@@ -494,10 +510,23 @@ impl CaptureHub {
                 status.input_label.as_str(),
             )
         });
+        let mic_asset_ids = self
+            .active
+            .microphone()
+            .map(|m| m.lane_asset_ids())
+            .unwrap_or_default();
         let active_captures = self.captures.active.iter().collect();
+        let active_targets = self
+            .captures
+            .targets
+            .iter()
+            .map(|(fid, id)| (*fid, id.as_str()))
+            .collect();
         ProjectionCaptureKey {
             active_mic,
+            mic_asset_ids,
             active_captures,
+            active_targets,
         }
     }
 
@@ -525,8 +554,8 @@ impl CaptureHub {
     fn can_salvage_bean(&self, device: &DeviceHub, store: &ProductStore, id: &str) -> bool {
         device.view().ble_connected
             && store
-                .record(id)
-                .is_some_and(|r| r.is_live() && r.all_day.is_none())
+                .record_header(id)
+                .is_some_and(|r| r.is_live() && !r.is_all_day_grouped())
     }
 
     pub(crate) fn has_pending_bean_salvage(&self, device: &DeviceHub, store: &ProductStore) -> bool {
@@ -631,7 +660,7 @@ impl CaptureHub {
         let id = format!("live-{file_id}-{now}-{}", store.state().revision + 1);
         let group = self.all_day_group(store, CaptureOrigin::Bean);
         let bean_mode = self.active.bean_single_shot_mode();
-        transact_capture_store(store, reopen_required, |w| {
+        transact_capture_record(store, &id, reopen_required, |w| {
             w.insert_record(
                 id.clone(),
                 format!("录音 {file_id}"),
@@ -798,8 +827,8 @@ impl CaptureHub {
             }
             let mut purged = false;
             if !has_recording_asset(root, id).unwrap_or(true)
-                && store.record(id).is_some_and(|r| {
-                    r.is_live() && r.aggregate.duration_ms == 0 && r.aggregate.spine.is_empty()
+                && store.record_header(id).is_some_and(|r| {
+                    r.is_live() && r.duration_ms() == 0 && r.segment_count() == 0
                 })
             {
                 let now_ms = now.max(1).saturating_mul(1000);

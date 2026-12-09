@@ -10,10 +10,12 @@ use crate::{
     },
     KoeRuntime,
 };
-use koe_engine::product::{build_day_timeline, AnalysisState, ProductRecord, RecordMode};
+use koe_client_services::product_store::RecordHeader;
+use koe_engine::product::{build_day_timeline, ProductRecord, RecordMode};
 use koe_engine::session::{ConnectionPhaseTag, TransferPhaseTag};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub(crate) const QUICK_NOTE_MCP_READ_NOTE: &str =
     "外部 Agent 可通过只读 MCP 检索已保存闪记原文与已采纳行动，不会自动改写记录。";
@@ -99,18 +101,18 @@ struct QuickNoteCardDto<'a> {
     is_inbox: bool,
     minutes_stale: bool,
     can_summarize: bool,
-    segments: Vec<TranscriptLine<'a>>,
-    gist: Option<&'a str>,
-    topics: Vec<QuickNoteTopicDto<'a>>,
+    segments: Vec<TranscriptLine>,
+    gist: Option<String>,
+    topics: Vec<QuickNoteTopicDto>,
     next_steps: Vec<WorkspaceItemDto<'a>>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct QuickNoteTopicDto<'a> {
-    title: &'a str,
-    summary: &'a str,
-    sources: Vec<SourceView<'a>>,
+struct QuickNoteTopicDto {
+    title: String,
+    summary: String,
+    sources: Vec<SourceView>,
 }
 
 struct ModePickerCounts {
@@ -140,16 +142,18 @@ impl KoeRuntime {
         let (today_events, today_ms) = if selected_date.is_some() && selected_date == today {
             (all_day.event_count, all_day.total_recorded_ms)
         } else {
-            let records: Vec<_> = context
+            let hydrated: Vec<Arc<ProductRecord>> = context
                 .records
                 .iter()
                 .copied()
                 .filter(|r| {
                     r.is_live()
-                        && r.mode == RecordMode::AllDay
-                        && self.local_date(r.aggregate.created_at_epoch_sec) == today
+                        && r.mode() == RecordMode::AllDay
+                        && self.local_date(r.created_at_epoch_sec()) == today
                 })
+                .filter_map(|h| self.store.record(h.id()))
                 .collect();
+            let records: Vec<&ProductRecord> = hydrated.iter().map(Arc::as_ref).collect();
             let timeline = build_day_timeline(&records);
             (timeline.event_count, timeline.total_recorded_ms)
         };
@@ -500,10 +504,10 @@ impl KoeRuntime {
             capture_selection.label.clone()
         };
 
-        let quick_records: Vec<&ProductRecord> = records
+        let quick_records: Vec<&RecordHeader> = records
             .iter()
             .copied()
-            .filter(|r| r.is_live() && !r.is_archived() && r.mode == RecordMode::QuickNote)
+            .filter(|r| r.is_live() && !r.is_archived() && r.mode() == RecordMode::QuickNote)
             .collect();
         let inbox_count = quick_records
             .iter()
@@ -512,7 +516,7 @@ impl KoeRuntime {
 
         let mut project_counts: BTreeMap<&str, usize> = BTreeMap::new();
         for rec in &quick_records {
-            if let Some(proj) = rec.project.as_deref() {
+            if let Some(proj) = rec.project() {
                 *project_counts.entry(proj).or_insert(0) += 1;
             }
         }
@@ -525,16 +529,8 @@ impl KoeRuntime {
             .selection
             .selected_quick_note_record
             .as_deref()
-            .filter(|id| {
-                quick_records
-                    .iter()
-                    .any(|r| r.aggregate.recording_id == *id)
-            })
-            .or_else(|| {
-                quick_records
-                    .first()
-                    .map(|r| r.aggregate.recording_id.as_str())
-            });
+            .filter(|id| quick_records.iter().any(|r| r.id() == *id))
+            .or_else(|| quick_records.first().map(|r| r.id()));
 
         let mut inspectable_ids: std::collections::HashSet<&str> =
             std::collections::HashSet::with_capacity(projects.len() + 2);
@@ -542,18 +538,18 @@ impl KoeRuntime {
             inspectable_ids.insert(id);
         }
         if let Some(first) = quick_records.first() {
-            inspectable_ids.insert(first.aggregate.recording_id.as_str());
+            inspectable_ids.insert(first.id());
         }
         let mut seen_inbox = false;
         let mut seen_projects: std::collections::HashSet<&str> =
             std::collections::HashSet::with_capacity(projects.len());
         for record in &quick_records {
-            let id = record.aggregate.recording_id.as_str();
+            let id = record.id();
             if !seen_inbox && record.is_quick_note_inbox() {
                 seen_inbox = true;
                 inspectable_ids.insert(id);
             }
-            if let Some(project) = record.project.as_deref() {
+            if let Some(project) = record.project() {
                 if seen_projects.insert(project) {
                     inspectable_ids.insert(id);
                 }
@@ -564,78 +560,98 @@ impl KoeRuntime {
         let cards: Vec<_> = quick_records
             .iter()
             .map(|record| {
-                let rec_id = record.aggregate.recording_id.as_str();
+                let rec_id = record.id();
                 let is_inspectable = inspectable_ids.contains(rec_id);
                 let duration_ms = if Some(rec_id) == live_record_id {
-                    record.aggregate.duration_ms.max(live_duration_ms)
+                    record.duration_ms().max(live_duration_ms)
                 } else {
-                    record.aggregate.duration_ms
+                    record.duration_ms()
                 };
-                let segments: Vec<_> = if is_inspectable {
-                    record
-                        .aggregate
-                        .spine
-                        .iter()
-                        .map(TranscriptLine::from)
-                        .collect()
-                } else {
-                    record
-                        .aggregate
-                        .spine
-                        .first()
-                        .into_iter()
-                        .map(TranscriptLine::from)
-                        .collect()
-                };
-                let gist = record
-                    .aggregate
-                    .minutes
-                    .as_ref()
-                    .map(|m| m.overview.trim())
-                    .filter(|s| !s.is_empty());
-                let topics: Vec<_> = if is_inspectable {
-                    record
-                        .aggregate
-                        .minutes
-                        .as_ref()
-                        .map(|m| {
-                            m.topics
+                let (segments, gist, topics) = if is_inspectable {
+                    match self.store.record(rec_id) {
+                        Some(hydrated) => {
+                            let segments = hydrated
+                                .aggregate
+                                .spine
                                 .iter()
-                                .map(|topic| {
-                                    let sources: Vec<SourceView<'_>> = topic
-                                        .citations
+                                .map(TranscriptLine::from)
+                                .collect();
+                            let gist = hydrated
+                                .aggregate
+                                .minutes
+                                .as_ref()
+                                .map(|m| m.overview.trim())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            let topics = hydrated
+                                .aggregate
+                                .minutes
+                                .as_ref()
+                                .map(|m| {
+                                    m.topics
                                         .iter()
-                                        .filter_map(|sid| self.source_view(rec_id, *sid))
-                                        .collect();
-                                    QuickNoteTopicDto {
-                                        title: &topic.title,
-                                        summary: &topic.summary,
-                                        sources,
-                                    }
+                                        .map(|topic| {
+                                            let sources: Vec<SourceView> = topic
+                                                .citations
+                                                .iter()
+                                                .filter_map(|sid| self.source_view(rec_id, *sid))
+                                                .collect();
+                                            QuickNoteTopicDto {
+                                                title: topic.title.clone(),
+                                                summary: topic.summary.clone(),
+                                                sources,
+                                            }
+                                        })
+                                        .collect()
                                 })
-                                .collect()
-                        })
-                        .unwrap_or_default()
+                                .unwrap_or_default();
+                            (segments, gist, topics)
+                        }
+                        None => (Vec::new(), None, Vec::new()),
+                    }
+                } else if record.has_minutes() {
+                    let segments = if record.segment_count() > 0 {
+                        self.store
+                            .first_segment(rec_id)
+                            .into_iter()
+                            .map(|seg| TranscriptLine::from(&seg))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let gist = self
+                        .store
+                        .minutes_summary(rec_id)
+                        .map(|m| m.overview().trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    (segments, gist, Vec::new())
+                } else if record.segment_count() > 0 {
+                    let segments = self
+                        .store
+                        .first_segment(rec_id)
+                        .into_iter()
+                        .map(|seg| TranscriptLine::from(&seg))
+                        .collect();
+                    (segments, None, Vec::new())
                 } else {
-                    Vec::new()
+                    (Vec::new(), None, Vec::new())
                 };
                 let next_steps = if is_inspectable {
                     items.for_record(rec_id)
                 } else {
                     Vec::new()
                 };
-                let can_summarize = !record.aggregate.spine.is_empty()
-                    && configured
-                    && !matches!(record.analysis, AnalysisState::Pending { .. });
+                let can_summarize =
+                    record.segment_count() > 0 && configured && !record.is_analysis_pending();
                 QuickNoteCardDto {
                     id: rec_id,
-                    title: &record.title,
-                    created_at_epoch_sec: record.aggregate.created_at_epoch_sec,
+                    title: record.title(),
+                    created_at_epoch_sec: record.created_at_epoch_sec(),
                     duration_ms,
                     source: self.record_source_label(record),
                     status: self.record_status(record),
                     archived: record.is_archived(),
-                    project: record.project.as_deref(),
+                    project: record.project(),
                     is_inbox: record.is_quick_note_inbox(),
                     minutes_stale: record.is_minutes_stale(),
                     can_summarize,

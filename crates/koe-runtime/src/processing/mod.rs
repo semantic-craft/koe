@@ -14,15 +14,15 @@ use koe_client_providers::{
     ProviderRequest, ProviderTask, ThinkingMode,
 };
 use koe_client_services::capture_asset::CaptureAsset;
-use koe_client_services::product_store::{ProductStore, RecordQuery, StoreError};
+use koe_client_services::product_store::{ProductStore, RecordHeader, RecordQuery, StoreError};
 use koe_client_services::recording_assets;
 use koe_engine::domain::SegmentId;
 use koe_engine::minutes::{
     build_meeting_minutes_system_prompt, parse_meeting_minutes_json, MinutesValidationError,
 };
 use koe_engine::product::{
-    AnalysisStage, AnalysisState, CaptureLaneRecord, CloudAsrProvider, LlmProvider, ProductError,
-    ProductRecord, RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal,
+    AllDaySegment, AnalysisStage, AnalysisState, CaptureLaneRecord, CloudAsrProvider, LlmProvider,
+    ProductError, RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal,
     DEFAULT_ASR_MODEL, QWEN_FILETRANS_ASR_MODEL, QWEN_FLASH_ASR_MODEL,
 };
 use serde_json::{json, Value};
@@ -160,6 +160,12 @@ pub(crate) struct ProcessingHub {
     audio_policy_error: Option<String>,
 }
 
+pub(crate) type ProcessingBusyKey<'a> = (
+    Vec<(&'a u64, u8, Option<&'a str>)>,
+    Vec<(u64, &'a str)>,
+    Vec<&'a str>,
+);
+
 struct PollContext<'a> {
     store: &'a mut ProductStore,
     device: &'a DeviceHub,
@@ -263,6 +269,26 @@ impl ProcessingHub {
                     )
             })
             || self.auto_transcribe.contains(id)
+    }
+
+    pub(crate) fn projection_busy_key(&self) -> ProcessingBusyKey<'_> {
+        let pending = self
+            .pending
+            .iter()
+            .map(|(op, work)| match work {
+                PendingWork::Transcription(k) => (op, 0, Some(k.record_id.as_str())),
+                PendingWork::Summary(k) => (op, 1, Some(k.record_id.as_str())),
+                PendingWork::LiveSummary { key, .. } => (op, 2, Some(key.record_id.as_str())),
+                PendingWork::Ask(_) => (op, 3, None),
+            })
+            .collect();
+        let completed = self
+            .completed
+            .iter()
+            .map(|ev| (ev.operation_id, ev.record_id.as_str()))
+            .collect();
+        let auto_transcribe = self.auto_transcribe.iter().map(String::as_str).collect();
+        (pending, completed, auto_transcribe)
     }
 
     pub(crate) fn has_pending_or_completed_work_for(&self, id: &str, store: &ProductStore) -> bool {
@@ -420,19 +446,11 @@ impl ProcessingHub {
 
     fn is_stale_summary(&self, store: &ProductStore, work: &PendingWork) -> bool {
         match work {
-            PendingWork::Summary(key) => store.record(&key.record_id).is_none_or(|r| {
-                !r.is_live()
-                    || r.content_revision != key.input_revision
-                    || !matches!(
-                        &r.analysis,
-                        AnalysisState::Pending {
-                            key: cur,
-                            stage: AnalysisStage::Summarizing,
-                        } if cur == key
-                    )
-            }),
+            PendingWork::Summary(key) => store
+                .record_header(&key.record_id)
+                .is_none_or(|r| !r.is_pending_summary_for(key)),
             PendingWork::LiveSummary { key, .. } => {
-                store.record(&key.record_id).is_none_or(|r| !r.is_live())
+                store.record_header(&key.record_id).is_none_or(|r| !r.is_live())
             }
             PendingWork::Transcription(_) | PendingWork::Ask(_) => false,
         }
@@ -548,7 +566,7 @@ impl ProcessingHub {
         dji_tracks: Option<Vec<TrackTranscriptionSpec>>,
     ) -> Result<(), StartError> {
         let timeout = Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
-        let key = self.commit_provider_store(store, |w| {
+        let key = self.commit_provider_record(store, id, |w| {
             w.bind_speech_engine(id, SpeechEngine::Cloud)?;
             w.begin_analysis(id, AnalysisStage::Transcribing)
         })?;
@@ -604,7 +622,10 @@ impl ProcessingHub {
             return Ok(());
         }
         self.ensure_configured(store)?;
-        let record = store.record(id).ok_or("记录不存在")?;
+        let record = store
+            .try_record(id)
+            .map_err(StartError::Storage)?
+            .ok_or("记录不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
         if record.aggregate.spine.is_empty() {
             return Err("这条录音还没有文字，请先转写".into());
@@ -615,7 +636,7 @@ impl ProcessingHub {
             return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
         }
         let system = Self::minutes_system_prompt(store);
-        let key = self.commit_provider_store(store, |w| {
+        let key = self.commit_provider_record(store, id, |w| {
             w.begin_analysis(id, AnalysisStage::Summarizing)
         })?;
         let config = self.chat_config(store);
@@ -655,7 +676,10 @@ impl ProcessingHub {
         if self.has_pending_in_lane(ProviderLane::Summary) {
             return Err("已有云端任务正在处理，请稍后重试".into());
         }
-        let record = store.record(id).ok_or("记录不存在")?;
+        let record = store
+            .try_record(id)
+            .map_err(StartError::Storage)?
+            .ok_or("记录不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
         if record.aggregate.spine.is_empty() {
             return Err("这条录音还没有文字，请先转写".into());
@@ -663,7 +687,7 @@ impl ProcessingHub {
         let sources = record.aggregate.spine.clone();
         let source_text = sources.format_cited_sources().join("\n");
         let system = Self::minutes_system_prompt(store);
-        let key = self.commit_provider_store(store, |w| w.begin_live_summary(id))?;
+        let key = self.commit_provider_record(store, id, |w| w.begin_live_summary(id))?;
         on_dispatched(&key);
         let pending = PendingWork::LiveSummary { key, sources };
         let config = self.chat_config(store);
@@ -781,10 +805,9 @@ impl ProcessingHub {
                         }
                     }
                     if let PendingWork::LiveSummary { ref key, .. } = work {
-                        match ctx
-                            .store
-                            .transact(|w| w.fail_live_summary(key, "原文已更新，等待下一轮整理"))
-                        {
+                        match ctx.store.transact_record(&key.record_id, |w| {
+                            w.fail_live_summary(key, "原文已更新，等待下一轮整理")
+                        }) {
                             Ok(())
                             | Err(StoreError::Domain(
                                 ProductError::StaleRequest
@@ -818,12 +841,12 @@ impl ProcessingHub {
                         CompletionError::Invalid(e) | CompletionError::InvalidMinutesJson(e) => e,
                     };
                     let recorded = match &work {
-                        PendingWork::Transcription(key) | PendingWork::Summary(key) => {
-                            ctx.store.transact(|w| w.fail_analysis(key, &error))
-                        }
-                        PendingWork::LiveSummary { key, .. } => {
-                            ctx.store.transact(|w| w.fail_live_summary(key, &error))
-                        }
+                        PendingWork::Transcription(key) | PendingWork::Summary(key) => ctx
+                            .store
+                            .transact_record(&key.record_id, |w| w.fail_analysis(key, &error)),
+                        PendingWork::LiveSummary { key, .. } => ctx
+                            .store
+                            .transact_record(&key.record_id, |w| w.fail_live_summary(key, &error)),
                         PendingWork::Ask(operation) => {
                             ctx.store.transact(|w| w.fail_ask(*operation, &error))
                         }
@@ -968,7 +991,8 @@ impl ProcessingHub {
                             provider_tag,
                         )?;
                     }
-                    ctx.store.transact(|w| w.finish_transcription(key))?;
+                    ctx.store
+                        .transact_record(&key.record_id, |w| w.finish_transcription(key))?;
                     *ctx.notice = Some("转写完成".into());
                     return Ok(());
                 }
@@ -986,13 +1010,14 @@ impl ProcessingHub {
                         provider_tag,
                     )?;
                 }
-                ctx.store.transact(|w| w.finish_transcription(key))?;
+                ctx.store
+                    .transact_record(&key.record_id, |w| w.finish_transcription(key))?;
                 *ctx.notice = Some("转写完成".into());
             }
             (PendingWork::Summary(key), ProviderOutput::Chat { text }) if id == key.record_id => {
                 let record = ctx
                     .store
-                    .record(id)
+                    .try_record(id)?
                     .ok_or(StoreError::Domain(ProductError::UnknownRecord))?;
                 record.ensure_live().map_err(StoreError::Domain)?;
                 if record.content_revision != key.input_revision
@@ -1010,7 +1035,8 @@ impl ProcessingHub {
                 }
                 let minutes = parse_meeting_minutes_json(&text, &record.aggregate.spine)
                     .map_err(invalid_minutes)?;
-                ctx.store.transact(|w| w.complete_summary(key, minutes))?;
+                ctx.store
+                    .transact_record(&key.record_id, |w| w.complete_summary(key, minutes))?;
                 *ctx.notice = Some("整理完成，待办与记忆等待你的确认".into());
             }
             (PendingWork::LiveSummary { key, sources }, ProviderOutput::Chat { text })
@@ -1018,8 +1044,9 @@ impl ProcessingHub {
             {
                 let minutes =
                     parse_meeting_minutes_json(&text, sources).map_err(invalid_minutes)?;
-                ctx.store
-                    .transact(|w| w.complete_live_summary(key, sources, minutes))?;
+                ctx.store.transact_record(&key.record_id, |w| {
+                    w.complete_live_summary(key, sources, minutes)
+                })?;
                 *ctx.notice = Some("实时纪要已更新".into());
             }
             (PendingWork::Ask(operation), ProviderOutput::Chat { text }) if id == "ask" => {
@@ -1111,7 +1138,7 @@ fn accept_transcript_segment(
     segment: &koe_client_providers::TranscriptSegment,
     provider: &str,
 ) -> Result<SegmentId, StoreError> {
-    store.transact(|w| {
+    store.transact_record(&key.record_id, |w| {
         w.accept_transcript_with_speaker(
             key,
             TranscriptFinal {
@@ -1132,7 +1159,7 @@ impl KoeRuntime {
         Ok(())
     }
 
-    fn dji_transcription_tracks(&self, record: &ProductRecord) -> Option<Vec<TrackTranscriptionSpec>> {
+    fn dji_transcription_tracks(&self, record: &RecordHeader) -> Option<Vec<TrackTranscriptionSpec>> {
         self.device.dji_transcription_tracks(record)
     }
 
@@ -1142,23 +1169,12 @@ impl KoeRuntime {
 
     fn try_start_transcription(&mut self, id: &str) -> Result<(), StartError> {
         if self.record_speech_engine(id) != SpeechEngine::Cloud {
-            let record = self.store.record(id).ok_or("记录不存在")?;
+            let record = self.store.record_header(id).ok_or("记录不存在")?;
             record.ensure_live().map_err(|e| e.to_string())?;
-            if matches!(record.analysis, AnalysisState::Pending { .. }) {
+            if record.is_analysis_pending() {
                 return Err("这条记录仍在处理中".into());
             }
-            if !record.aggregate.spine.is_empty()
-                && !matches!(
-                    record.analysis,
-                    AnalysisState::Interrupted {
-                        stage: None | Some(AnalysisStage::Transcribing),
-                        ..
-                    } | AnalysisState::Failed {
-                        stage: None | Some(AnalysisStage::Transcribing),
-                        ..
-                    }
-                )
-            {
+            if record.segment_count() > 0 && !record.is_transcription_interrupted_or_failed() {
                 return Err("本机转写保留已有原文，请导入新副本后重新转写".into());
             }
             if let Some(specs) = self.dji_transcription_tracks(record) {
@@ -1192,29 +1208,31 @@ impl KoeRuntime {
         if self.processing.audio_lane_busy() {
             return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
         }
-        let record = self.store.record(id).ok_or("记录不存在")?;
+        let record = self.store.record_header(id).ok_or("记录不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
-        if matches!(record.analysis, AnalysisState::Pending { .. }) {
+        if record.is_analysis_pending() {
             return Err("这条记录仍在处理中".into());
         }
         let source_dji_tracks = self.dji_transcription_tracks(record);
-        let source_tx_lanes: Vec<CaptureLaneRecord> = record
-            .capture_lanes
-            .iter()
-            .filter(|lane| matches!(lane.lane.as_str(), "dji_tx1" | "dji_tx2"))
-            .cloned()
-            .collect();
-        let retry = if record.aggregate.spine.is_empty() {
+        let source_tx_lanes: Vec<CaptureLaneRecord> = record.dji_tx_lanes();
+        let retry = if record.segment_count() == 0 {
             None
         } else {
+            let all_day = record
+                .all_day_run_id()
+                .zip(record.all_day_ordinal())
+                .map(|(run_id, ordinal)| AllDaySegment {
+                    run_id: run_id.to_owned(),
+                    ordinal,
+                });
             Some((
                 format!("{id}-retry-{}", self.store.state().revision + 1),
-                format!("{}（重新转写）", record.title),
-                record.aggregate.created_at_epoch_sec,
-                record.aggregate.duration_ms,
-                record.mode,
-                record.project.clone(),
-                record.all_day.clone(),
+                format!("{}（重新转写）", record.title()),
+                record.created_at_epoch_sec(),
+                record.duration_ms(),
+                record.mode(),
+                record.project().map(str::to_owned),
+                all_day,
             ))
         };
         let retry_id;
@@ -1245,27 +1263,28 @@ impl KoeRuntime {
                 recording_assets::clone_audio(&self.root, id, &new_id)?;
             }
             self.refresh_audio_storage_summary();
-            self.processing.commit_provider_store(&mut self.store, |w| {
-                w.insert_record(
-                    new_id.clone(),
-                    title,
-                    RecordOrigin::ImportedAudio,
-                    0,
-                    created,
-                    duration,
-                )?;
-                w.set_record_mode(&new_id, mode)?;
-                if let Some(proj) = project.as_deref() {
-                    w.set_record_project(&new_id, Some(proj))?;
-                }
-                if let Some(seg) = all_day {
-                    w.group_all_day(&new_id, seg)?;
-                }
-                if !cloned_tx_lanes.is_empty() {
-                    w.set_capture_lanes(&new_id, cloned_tx_lanes)?;
-                }
-                Ok(())
-            })?;
+            self.processing
+                .commit_provider_record(&mut self.store, &new_id, |w| {
+                    w.insert_record(
+                        new_id.clone(),
+                        title,
+                        RecordOrigin::ImportedAudio,
+                        0,
+                        created,
+                        duration,
+                    )?;
+                    w.set_record_mode(&new_id, mode)?;
+                    if let Some(proj) = project.as_deref() {
+                        w.set_record_project(&new_id, Some(proj))?;
+                    }
+                    if let Some(seg) = all_day {
+                        w.group_all_day(&new_id, seg)?;
+                    }
+                    if !cloned_tx_lanes.is_empty() {
+                        w.set_capture_lanes(&new_id, cloned_tx_lanes)?;
+                    }
+                    Ok(())
+                })?;
             self.open_record(&new_id, None)?;
             self.notice = Some("正在完整转写新副本，原记录和来源引用仍保留".into());
             retry_id = new_id;
@@ -1275,7 +1294,7 @@ impl KoeRuntime {
         };
         let dji_tracks = self
             .store
-            .record(id)
+            .record_header(id)
             .and_then(|record| self.dji_transcription_tracks(record))
             .or_else(|| {
                 source_dji_tracks.map(|mut tracks| {
@@ -1382,7 +1401,7 @@ impl KoeRuntime {
             let device = &self.device;
             self.processing.retain_and_list_auto_transcribe(|id| {
                 let configured = &store.state().provider.speech_engine;
-                let engine = store.record(id).map_or(configured, |record| {
+                let engine = store.record_header(id).map_or(configured, |record| {
                     crate::speech::record_effective_speech_engine(record, configured)
                 });
                 // A later engine switch must not turn a local import into paid work.
@@ -1415,21 +1434,13 @@ impl KoeRuntime {
     }
 
     fn drive_next_auto_item(&mut self, id: &str, summary: bool) {
-        let needed = self.store.record(id).is_some_and(|record| {
+        let needed = self.store.record_header(id).is_some_and(|record| {
             record.is_live()
                 && if summary {
-                    !record.aggregate.spine.is_empty()
-                        && (!matches!(record.analysis, AnalysisState::Ready { input_revision } if input_revision == record.content_revision)
-                            || record.is_minutes_stale())
+                    record.segment_count() > 0
+                        && (!record.is_analysis_ready_for_current() || record.is_minutes_stale())
                 } else {
-                    record.aggregate.spine.is_empty()
-                        || matches!(
-                            record.analysis,
-                            AnalysisState::Interrupted {
-                                stage: None | Some(AnalysisStage::Transcribing),
-                                ..
-                            }
-                        )
+                    record.segment_count() == 0 || record.is_transcription_interrupted()
                 }
         });
         let result = if !needed {
@@ -1464,13 +1475,13 @@ impl KoeRuntime {
     pub(crate) fn recover_local_captures(&mut self) -> Result<(), String> {
         let ids: Vec<_> = self
             .store
-            .query_records(RecordQuery::Live)
+            .query_headers(RecordQuery::Live)
             .into_iter()
             .map(|r| {
                 (
-                    r.aggregate.recording_id.clone(),
-                    r.origin == RecordOrigin::Microphone,
-                    !r.capture_lanes.is_empty(),
+                    r.id().to_owned(),
+                    r.origin() == RecordOrigin::Microphone,
+                    r.has_capture_lanes(),
                 )
             })
             .collect();
@@ -1507,7 +1518,7 @@ impl KoeRuntime {
             }
             let duration = outcomes.iter().map(|l| l.duration_ms).max();
             if let Some(duration) = duration {
-                self.commit(|w| {
+                self.commit_record(&id, |w| {
                     w.finish_capture(&id, duration, &[])?;
                     if microphone {
                         w.set_capture_lanes(&id, outcomes)?;
@@ -1525,29 +1536,23 @@ impl KoeRuntime {
             let configured_engine = self.store.state().provider.speech_engine.clone();
             let recoverable: Vec<String> = self
                 .store
-                .query_records(RecordQuery::Live)
+                .query_headers(RecordQuery::Live)
                 .into_iter()
                 .filter(|record| {
-                    let has_audio =
-                        recording_assets::audio_path(&self.root, &record.aggregate.recording_id)
-                            .is_ok_and(|path| path.is_file())
-                            || recording_assets::opus_path(
-                                &self.root,
-                                &record.aggregate.recording_id,
-                            )
+                    let has_audio = recording_assets::audio_path(&self.root, record.id())
+                        .is_ok_and(|path| path.is_file())
+                        || recording_assets::opus_path(&self.root, record.id())
                             .is_ok_and(|path| path.is_file());
                     should_recover_local_transcription(record, &configured_engine, has_audio)
-                        || (self
-                            .device
-                            .dji_recording_source(&record.aggregate.recording_id)
+                        || (self.device.dji_recording_source(record.id())
                             == Some(DjiRecordingSource::LocalImport)
                             && record.is_live()
                             && has_audio
-                            && matches!(record.analysis, AnalysisState::Idle)
-                            && record.aggregate.spine.is_empty()
+                            && record.is_analysis_idle()
+                            && record.segment_count() == 0
                             && is_free_local_speech_engine(&configured_engine))
                 })
-                .map(|record| record.aggregate.recording_id.clone())
+                .map(|record| record.id().to_owned())
                 .collect();
             self.processing.enqueue_auto_transcribe(recoverable);
         }
@@ -1563,43 +1568,24 @@ pub(super) fn is_free_local_speech_engine(engine: &SpeechEngine) -> bool {
 }
 
 fn should_recover_local_transcription(
-    record: &ProductRecord,
+    record: &RecordHeader,
     configured_engine: &SpeechEngine,
     has_wav_audio: bool,
 ) -> bool {
     if !record.is_live() || !has_wav_audio {
         return false;
     }
-    match &record.analysis {
-        AnalysisState::Interrupted { key, stage } => {
-            let is_transcription = match stage {
-                Some(AnalysisStage::Transcribing) => true,
-                Some(AnalysisStage::Summarizing) => false,
-                None => {
-                    record.aggregate.spine.is_empty()
-                        || (record.completed_request().is_none()
-                            && key.input_revision < record.content_revision)
-                }
-            };
-            is_transcription
-                && is_free_local_speech_engine(crate::speech::record_effective_speech_engine(
-                    record,
-                    configured_engine,
-                ))
-        }
-        AnalysisState::Idle => {
-            is_free_local_speech_engine(configured_engine)
-                && record.origin == RecordOrigin::Bean
-                && record.aggregate.spine.is_empty()
-                && record
-                    .speech_engine
-                    .as_ref()
-                    .is_none_or(is_free_local_speech_engine)
-        }
-        AnalysisState::Pending { .. }
-        | AnalysisState::Ready { .. }
-        | AnalysisState::Failed { .. } => false,
+    if record.needs_local_transcription_recovery() {
+        return is_free_local_speech_engine(crate::speech::record_effective_speech_engine(
+            record,
+            configured_engine,
+        ));
     }
+    record.is_analysis_idle()
+        && is_free_local_speech_engine(configured_engine)
+        && record.origin() == RecordOrigin::Bean
+        && record.segment_count() == 0
+        && is_free_local_speech_engine(record.effective_speech_engine(configured_engine))
 }
 
 #[cfg(test)]
@@ -1706,6 +1692,192 @@ mod tests {
             assert!(
                 runtime.processing.is_auto_transcribe_queued(&id),
                 "{label}: transient StoreError must keep record in auto_transcribe"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_completion_retains_cloud_result_on_transient_record_read_error() {
+        let dir = TempDir::new("summary-read-err");
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let target_id = "sum-target";
+        let summary_key = runtime
+            .commit(|w| {
+                w.insert_record(
+                    target_id.into(),
+                    "Target Summary".into(),
+                    RecordOrigin::Note,
+                    0,
+                    1_800_000_000,
+                    1_000,
+                )?;
+                w.append_transcript(target_id, "Confirm launch timeline", 0, 1_000, "manual")?;
+                let key = w.begin_analysis(target_id, AnalysisStage::Summarizing)?;
+                for i in 0..64usize {
+                    let pad = format!("pad-{i:02}");
+                    w.insert_record(
+                        pad.clone(),
+                        pad.clone(),
+                        RecordOrigin::Note,
+                        0,
+                        1_800_000_001 + i as u64,
+                        1_000,
+                    )?;
+                    w.append_transcript(&pad, "padding", 0, 1_000, "manual")?;
+                }
+                Ok(key)
+            })
+            .unwrap();
+        for i in 0..64usize {
+            let _ = runtime.store.record(&format!("pad-{i:02}"));
+        }
+
+        let summary_json = json!({
+            "schemaVersion": 2,
+            "title": "Target Summary",
+            "overview": "Confirm launch timeline",
+            "topics": [{"text": "Launch", "summary": "Confirm launch timeline", "sources": ["S1"]}],
+            "decisions": [{"text": "Confirm launch timeline", "sources": ["S1"]}],
+            "actions": [],
+            "questions": [],
+            "terms": [],
+            "reviewItems": []
+        })
+        .to_string();
+        let op_id = 42u64;
+        runtime
+            .processing
+            .pending
+            .insert(op_id, PendingWork::Summary(summary_key));
+        runtime.processing.completed.push_back(ProviderEvent {
+            operation_id: op_id,
+            record_id: target_id.to_owned(),
+            result: Ok(ProviderOutput::Chat { text: summary_json }),
+        });
+
+        {
+            let _fault = arm_fs_fault(
+                FsFaultPoint::StoreRecordRead,
+                0,
+                "transient sqlite read error",
+            );
+            runtime.poll_timers(5, 1_800_000_100);
+        }
+        assert!(
+            runtime
+                .drain_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("结果等待保存")),
+            "transient read failure must retain cloud summary with drain_error, got drain_error={:?} notice={:?}",
+            runtime.drain_error,
+            runtime.notice
+        );
+        assert!(
+            !runtime.processing.test_pending_is_empty(),
+            "pending summary must not be dropped as UnknownRecord"
+        );
+        assert!(
+            !runtime.processing.test_completed_is_empty(),
+            "completed cloud summary output must be preserved for retry"
+        );
+
+        runtime.poll_timers(5, 1_800_000_101);
+        assert!(runtime.drain_error.is_none());
+        assert!(runtime.processing.test_pending_is_empty());
+        assert!(runtime.processing.test_completed_is_empty());
+        assert!(runtime.store.record_header(target_id).unwrap().has_minutes());
+    }
+
+    #[test]
+    fn file_speech_resume_and_markdown_export_surface_record_read_error() {
+        let dir = TempDir::new("read-err-surfaces");
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.configure_speech("apple_speech", None).unwrap();
+        runtime
+            .local_asr_readiness(crate::command::Readiness::Ready, "ready".into())
+            .unwrap();
+        runtime
+            .commit(|w| {
+                w.insert_record(
+                    "allday-1".into(),
+                    "All Day One".into(),
+                    RecordOrigin::Note,
+                    0,
+                    1_800_000_000,
+                    2_000,
+                )?;
+                w.set_record_mode("allday-1", koe_engine::product::RecordMode::AllDay)?;
+                w.append_transcript("allday-1", "already transcribed", 0, 1_500, "manual")?;
+                for i in 0..64usize {
+                    let pad = format!("pad-{i:02}");
+                    w.insert_record(
+                        pad.clone(),
+                        pad.clone(),
+                        RecordOrigin::Note,
+                        0,
+                        1_800_000_001 + i as u64,
+                        1_000,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let evict_target = |rt: &KoeRuntime| {
+            for i in 0..64usize {
+                let _ = rt.store.record(&format!("pad-{i:02}"));
+            }
+        };
+
+        evict_target(&runtime);
+        {
+            let _fault = arm_fs_fault(FsFaultPoint::StoreRecordRead, 0, "speech read error");
+            let err = runtime
+                .start_file_speech("allday-1", vec![0u8; 64_000])
+                .unwrap_err();
+            assert!(
+                err.contains("speech read error"),
+                "start_file_speech must surface storage error instead of resetting offset to 0, got: {err}"
+            );
+        }
+
+        evict_target(&runtime);
+        let single_out = dir.0.join("single.md");
+        {
+            let _fault = arm_fs_fault(FsFaultPoint::StoreRecordRead, 0, "single export read error");
+            let err = runtime
+                .export_workspace_markdown(Some("allday-1"), None, &single_out, true, true)
+                .unwrap_err();
+            assert!(
+                err.contains("single export read error"),
+                "single-record export must surface storage error instead of 记录不存在, got: {err}"
+            );
+        }
+
+        evict_target(&runtime);
+        let day_out = dir.0.join("day.md");
+        let day_str = runtime.local_date(1_800_000_000).unwrap().to_string();
+        {
+            let _fault = arm_fs_fault(FsFaultPoint::StoreRecordRead, 0, "day export read error");
+            let err = runtime
+                .export_workspace_markdown(None, Some(&day_str), &day_out, true, true)
+                .unwrap_err();
+            assert!(
+                err.contains("day export read error"),
+                "day export must surface storage error instead of dropping record, got: {err}"
+            );
+        }
+
+        evict_target(&runtime);
+        let batch_dir = dir.0.join("batch");
+        std::fs::create_dir_all(&batch_dir).unwrap();
+        {
+            let _fault = arm_fs_fault(FsFaultPoint::StoreRecordRead, 0, "batch export read error");
+            let err = runtime
+                .export_records_markdown(&["allday-1".to_owned()], &batch_dir, true, true)
+                .unwrap_err();
+            assert!(
+                err.contains("batch export read error"),
+                "batch export must surface storage error instead of 记录不存在, got: {err}"
             );
         }
     }

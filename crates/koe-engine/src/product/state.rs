@@ -191,10 +191,93 @@ impl ProductWorkspace {
         )
     }
 
+    /// Restores non-record workspace metadata without hydrating full records, validating
+    /// cross-record references against a `(is_live, segment_count)` header summary callback.
+    pub fn restore_meta_only(
+        state: PersistedWorkspaceState,
+        record_meta: impl Fn(&str) -> Option<(bool, usize)>,
+        max_record_attempt: u64,
+    ) -> Result<Self, ProductError> {
+        state.provider_configuration.validate()?;
+        if state.purged_bean_file_ids.contains(&0) || !state.records.is_empty() {
+            return Err(ProductError::InvalidPersistedState);
+        }
+        Self::restore_validated_tail(
+            VersionedRecords::default(),
+            WorkspaceTail {
+                provider_configuration: state.provider_configuration,
+                ble_auto_connect: state.ble_auto_connect,
+                migrations: state.migrations,
+                purged_bean_file_ids: state.purged_bean_file_ids,
+                revision: state.revision,
+                next_operation: state.next_operation,
+                items: state.items,
+                ask_session: state.ask_session,
+                ask_scope: state.ask_scope,
+                pending_ask: state.pending_ask,
+                last_ask_operation: state.last_ask_operation,
+            },
+            record_meta,
+            max_record_attempt,
+        )
+    }
+
     fn restore_from_validated_records(
         records: VersionedRecords,
         tail: WorkspaceTail,
     ) -> Result<Self, ProductError> {
+        let mut max_record_attempt = 0u64;
+        for record in records.values() {
+            for slot in record.analysis_slots() {
+                if let AnalysisState::Pending { key, .. }
+                | AnalysisState::Failed { key, .. }
+                | AnalysisState::Interrupted { key, .. } = slot
+                {
+                    max_record_attempt = max_record_attempt.max(key.attempt);
+                }
+            }
+            if let Some(key) = &record.completed_request {
+                max_record_attempt = max_record_attempt.max(key.attempt);
+            }
+        }
+        let meta_index: BTreeMap<String, (bool, usize)> = records
+            .iter()
+            .map(|(id, record)| (id.clone(), (record.is_live(), record.aggregate.spine.len())))
+            .collect();
+        Self::restore_validated_tail(
+            records,
+            tail,
+            |id| meta_index.get(id).copied(),
+            max_record_attempt,
+        )
+    }
+
+    fn restore_validated_tail(
+        records: VersionedRecords,
+        tail: WorkspaceTail,
+        record_meta: impl Fn(&str) -> Option<(bool, usize)>,
+        max_record_attempt: u64,
+    ) -> Result<Self, ProductError> {
+        let validate_scope = |scope: &SearchScope| -> Result<(), ProductError> {
+            if let SearchScope::Record(id) = scope {
+                let (is_live, _) = record_meta(id).ok_or(ProductError::UnknownRecord)?;
+                if !is_live {
+                    return Err(ProductError::RecordTrashed);
+                }
+            }
+            Ok(())
+        };
+        let validate_source = |source: &SourceRef, require_live: bool| -> Result<(), ProductError> {
+            let (is_live, seg_count) =
+                record_meta(&source.record_id).ok_or(ProductError::InvalidSource)?;
+            if require_live && !is_live {
+                return Err(ProductError::RecordTrashed);
+            }
+            if (source.segment_id.ordinal() as usize) > seg_count {
+                return Err(ProductError::InvalidSource);
+            }
+            Ok(())
+        };
         let mut workspace = Self {
             provider_configuration: tail.provider_configuration,
             ble_auto_connect: tail.ble_auto_connect,
@@ -210,23 +293,13 @@ impl ProductWorkspace {
             last_ask_operation: tail.last_ask_operation,
         };
         for receipt in &workspace.migrations {
-            workspace.validate_migration(receipt)?;
+            Self::validate_migration_with(receipt, |id| record_meta(id).is_some())?;
         }
-        workspace.validate_scope(&workspace.ask_scope)?;
-        let mut max_operation = workspace.last_ask_operation.unwrap_or(0);
-        for record in workspace.records.values() {
-            for slot in record.analysis_slots() {
-                if let AnalysisState::Pending { key, .. }
-                | AnalysisState::Failed { key, .. }
-                | AnalysisState::Interrupted { key, .. } = slot
-                {
-                    max_operation = max_operation.max(key.attempt);
-                }
-            }
-            if let Some(key) = &record.completed_request {
-                max_operation = max_operation.max(key.attempt);
-            }
-        }
+        validate_scope(&workspace.ask_scope)?;
+        let mut max_operation = workspace
+            .last_ask_operation
+            .unwrap_or(0)
+            .max(max_record_attempt);
         for item in tail.items {
             nonempty(&item.id)?;
             nonempty(&item.text)?;
@@ -238,7 +311,7 @@ impl ProductWorkspace {
                 return Err(ProductError::InvalidPersistedState);
             }
             for source in &item.sources {
-                workspace.resolve_source(source)?;
+                validate_source(source, false)?;
             }
             if let Some(n) = item
                 .id
@@ -253,7 +326,7 @@ impl ProductWorkspace {
         }
         for message in &workspace.ask_session.messages {
             for line in &message.sources {
-                workspace.resolve_source(&super::ask::source_ref(line))?;
+                validate_source(&super::ask::source_ref(line), false)?;
             }
         }
         let pending_count = workspace
@@ -263,12 +336,12 @@ impl ProductWorkspace {
             .filter(|m| m.status == AskStatus::Pending)
             .count();
         if let Some(request) = &workspace.pending_ask {
-            workspace.validate_scope(&request.scope)?;
+            validate_scope(&request.scope)?;
             if request.operation == 0 || request.evidence.is_empty() {
                 return Err(ProductError::InvalidPersistedState);
             }
             for evidence in &request.evidence {
-                workspace.resolve_live_source(&evidence.source)?;
+                validate_source(&evidence.source, true)?;
                 if matches!(&request.scope, SearchScope::Record(id) if id != &evidence.source.record_id)
                 {
                     return Err(ProductError::InvalidPersistedState);

@@ -249,6 +249,10 @@ impl MicrophoneSession {
         self.current_record_id == id || self.lanes.values().any(|l| l.asset_id == id)
     }
 
+    pub(super) fn lane_asset_ids(&self) -> Vec<&str> {
+        self.lanes.values().map(|l| l.asset_id.as_str()).collect()
+    }
+
     pub(super) fn audio_filenames(&self) -> BTreeSet<String> {
         let mut files = BTreeSet::from([
             format!("{}.wav", self.record_id),
@@ -716,7 +720,7 @@ impl CaptureHub {
                 break;
             }
             if driver.progress.delivered_samples < driver.progress.written_samples {
-                if lane == "microphone" || store.record(m.current_record_id()).is_none() {
+                if lane == "microphone" || store.record_header(m.current_record_id()).is_none() {
                     let start = driver.progress.delivered_samples;
                     let end = driver.progress.written_samples;
                     let m_mut = self.active.microphone_mut().ok_or("没有活动录音")?;
@@ -1063,9 +1067,9 @@ impl CaptureHub {
                 return Err(error);
             }
             let id = m.current_record_id.clone();
-            let committed = store.record(&id).is_some_and(|record| {
-                record.capture_lanes.iter().any(|lane| lane.asset_id.is_some())
-            });
+            let committed = store
+                .record_header(&id)
+                .is_some_and(koe_client_services::product_store::RecordHeader::has_committed_capture_lane);
             self.active.restore_microphone(m, slot);
             if !committed {
                 return Ok(MicSavePrep::CancelUncommitted(id));
@@ -1116,12 +1120,12 @@ impl CaptureHub {
                     }
                     let id = &m.current_record_id;
                     // Rollover may have committed the old segment before opening the next spool.
-                    committed = store.record(id).is_some_and(|record| {
-                        record.capture_lanes.iter().any(|lane| lane.asset_id.is_some())
-                    });
+                    committed = store
+                        .record_header(id)
+                        .is_some_and(koe_client_services::product_store::RecordHeader::has_committed_capture_lane);
                     if committed {
                         finish_speech_id = Some(id.clone());
-                    } else if store.record(id).is_some() {
+                    } else if store.record_header(id).is_some() {
                         super::transact_capture_store(store, reopen_required, |w| {
                             if let Some(record) = w.record(id).filter(|r| r.is_live()) {
                                 let analysis_key = match &record.analysis {
@@ -1223,7 +1227,7 @@ impl CaptureHub {
             if m.uses_dji_input() {
                 let _ = device.remember_dji_live_record(root, &m.current_record_id);
             }
-            super::transact_capture_store(store, reopen_required, |w| {
+            super::transact_capture_record(store, &m.current_record_id, reopen_required, |w| {
                 w.insert_record(
                     m.current_record_id.clone(),
                     record_title,
@@ -1309,7 +1313,7 @@ impl CaptureHub {
                 duration_ms: asset.duration_ms(),
                 interruption: None,
             };
-            super::transact_capture_store(store, reopen_required, |w| {
+            super::transact_capture_record(store, &m.current_record_id, reopen_required, |w| {
                 w.finish_capture(&m.current_record_id, duration, &[])?;
                 w.set_capture_lanes(&m.current_record_id, vec![outcome])
             })?;

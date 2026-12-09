@@ -1,22 +1,30 @@
 //! Single-writer SQLite WAL + FTS5 persistence for the product workspace.
 
 mod codec;
+mod header;
 mod migrate;
 mod sqlite;
 
-use std::collections::{BTreeMap, BTreeSet};
+pub use header::{RecordHeader, RecordMinutesSummary};
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use koe_client_base::atomic_fs::WorkspaceLockGuard;
 use koe_client_base::fault_injection::{check, FsFaultPoint};
-use koe_engine::context::{AskSession, ASK_TOP_K_LIMIT};
+use koe_engine::context::{AskScope, AskSession, ASK_TOP_K_LIMIT};
+use koe_engine::domain::UtteranceSegment;
 use koe_engine::product::{
     AskRequest, Evidence, MigrationReceipt, ProductError, ProductRecord, ProductWorkspace,
     ProviderConfiguration, SearchScope, SourceRef, SourcedItem,
 };
+
+use sqlite::RecordChange;
 
 /// Legacy JSON workspace snapshot filename (migrated automatically on open).
 pub const PRODUCT_WORKSPACE_FILE: &str = "product-workspace.json";
@@ -26,6 +34,8 @@ pub const WORKSPACE_DB_FILE: &str = "workspace.db";
 
 /// Permanent backup created before migrating a legacy JSON workspace snapshot.
 pub const LEGACY_WORKSPACE_BACKUP_FILE: &str = "product-workspace.json.bak";
+
+const HYDRATED_RECORD_LRU_CAPACITY: usize = 64;
 
 /// Storage failures remain distinct from rejected domain operations.
 #[derive(Debug)]
@@ -129,11 +139,69 @@ impl StoreState<'_> {
     }
 }
 
-/// Exclusive writer whose successful SQLite WAL transactions are durable before becoming visible.
+#[derive(Debug, Default)]
+struct RecordLru {
+    entries: HashMap<String, (Arc<ProductRecord>, u64)>,
+    tick: u64,
+}
+
+impl RecordLru {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn get(&mut self, id: &str) -> Option<Arc<ProductRecord>> {
+        let tick = self.next_tick();
+        let entry = self.entries.get_mut(id)?;
+        entry.1 = tick;
+        Some(Arc::clone(&entry.0))
+    }
+
+    fn peek(&self, id: &str) -> Option<Arc<ProductRecord>> {
+        self.entries.get(id).map(|(rec, _)| Arc::clone(rec))
+    }
+
+    fn insert(&mut self, id: String, record: Arc<ProductRecord>) {
+        let tick = self.next_tick();
+        if let Some(slot) = self.entries.get_mut(&id) {
+            slot.0 = record;
+            slot.1 = tick;
+            return;
+        }
+        if self.entries.len() >= HYDRATED_RECORD_LRU_CAPACITY {
+            if let Some(evict_id) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_id);
+            }
+        }
+        self.entries.insert(id, (record, tick));
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.entries.remove(id);
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Exclusive single-writer SQLite WAL (`synchronous = NORMAL`) store whose
+/// committed transactions are application-crash durable and power-loss
+/// crash-consistent before becoming visible.
 #[derive(Debug)]
 pub struct ProductStore {
     directory: PathBuf,
-    workspace: ProductWorkspace,
+    meta: ProductWorkspace,
+    headers: BTreeMap<String, RecordHeader>,
+    cache: RefCell<RecordLru>,
+    minutes_summary_cache: RefCell<HashMap<String, Option<RecordMinutesSummary>>>,
+    uncertain_pinned: HashMap<String, Option<Arc<ProductRecord>>>,
     last_record_write_count: usize,
     has_trashed_records: bool,
     next_trashed_expiry_ms: Option<u64>,
@@ -144,16 +212,25 @@ pub struct ProductStore {
     _lock: WorkspaceLockGuard,
 }
 
-fn compute_trash_summary(workspace: &ProductWorkspace) -> (bool, Option<u64>) {
+fn compute_trash_summary(headers: &BTreeMap<String, RecordHeader>) -> (bool, Option<u64>) {
     let mut has_trashed = false;
     let mut next_expiry: Option<u64> = None;
-    for record in workspace.records().values() {
-        if let Some(expires_at) = record.retention().expires_at_ms() {
+    for header in headers.values() {
+        if let Some(expires_at) = header.retention().expires_at_ms() {
             has_trashed = true;
             next_expiry = Some(next_expiry.map_or(expires_at, |cur| cur.min(expires_at)));
         }
     }
     (has_trashed, next_expiry)
+}
+
+fn matches_query(header: &RecordHeader, query: RecordQuery) -> bool {
+    match query {
+        RecordQuery::All => true,
+        RecordQuery::Live => header.is_live(),
+        RecordQuery::Trashed => header.is_trashed(),
+        RecordQuery::ExpiredTrash(now_ms) => header.retention().is_expired_at(now_ms),
+    }
 }
 
 impl ProductStore {
@@ -162,11 +239,15 @@ impl ProductStore {
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, StoreError> {
         let directory = directory.as_ref();
         let lock = WorkspaceLockGuard::acquire(directory)?;
-        let (backend, workspace) = migrate::open_or_migrate(directory)?;
-        let (has_trashed_records, next_trashed_expiry_ms) = compute_trash_summary(&workspace);
+        let (backend, meta, headers) = migrate::open_or_migrate(directory)?;
+        let (has_trashed_records, next_trashed_expiry_ms) = compute_trash_summary(&headers);
         let mut store = Self {
             directory: directory.to_path_buf(),
-            workspace,
+            meta,
+            headers,
+            cache: RefCell::new(RecordLru::default()),
+            minutes_summary_cache: RefCell::new(HashMap::new()),
+            uncertain_pinned: HashMap::new(),
             last_record_write_count: 0,
             has_trashed_records,
             next_trashed_expiry_ms,
@@ -175,13 +256,88 @@ impl ProductStore {
             backend,
             _lock: lock,
         };
-        if store.workspace.has_pending_work() {
-            let mut recovered = store.workspace.clone();
-            if recovered.interrupt_pending() {
-                store.commit(recovered)?;
-            }
+        let pending_ids: Vec<String> = store
+            .headers
+            .values()
+            .filter(|h| h.has_pending_analysis())
+            .map(|h| h.id().to_owned())
+            .collect();
+        if !pending_ids.is_empty() || store.meta.pending_ask().is_some() {
+            store.recover_pending_on_open(&pending_ids)?;
         }
         Ok(store)
+    }
+
+    fn recover_pending_on_open(&mut self, pending_ids: &[String]) -> Result<(), StoreError> {
+        let mut old_records = BTreeMap::new();
+        let mut subset = Vec::with_capacity(pending_ids.len());
+        for id in pending_ids {
+            if let Some(header) = self.headers.get(id) {
+                if let Some(arc) = self.load_record_arc(id)? {
+                    old_records.insert(id.clone(), Arc::clone(&arc));
+                    subset.push((id.clone(), arc, header.record_version()));
+                }
+            }
+        }
+        let mut candidate = self.meta.fork_with_records(subset);
+        if !candidate.interrupt_pending() {
+            return Ok(());
+        }
+        let (candidate_meta, candidate_entries) = candidate.split_records();
+        struct UpdatedRecord {
+            id: String,
+            old: Option<Arc<ProductRecord>>,
+            new: Arc<ProductRecord>,
+            version: u64,
+        }
+        let mut updated: Vec<UpdatedRecord> = Vec::new();
+        for (id, (new_arc, new_ver)) in candidate_entries {
+            let old_ver = self.headers.get(&id).map(RecordHeader::record_version);
+            let old_arc = old_records.get(&id).cloned();
+            if old_ver == Some(new_ver) {
+                continue;
+            }
+            if old_arc
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &new_arc) || **old == *new_arc)
+            {
+                continue;
+            }
+            updated.push(UpdatedRecord {
+                id,
+                old: old_arc,
+                new: new_arc,
+                version: new_ver,
+            });
+        }
+        let changes: Vec<RecordChange<'_>> = updated
+            .iter()
+            .map(|entry| RecordChange {
+                id: entry.id.as_str(),
+                old: entry.old.as_deref(),
+                new: Some((entry.new.as_ref(), entry.version)),
+            })
+            .collect();
+        let written = self
+            .backend
+            .commit_changes(&self.meta, &candidate_meta, &changes)?;
+        if let Err(error) = self.durability_barrier() {
+            self.uncertain = true;
+            for entry in updated {
+                self.uncertain_pinned.insert(entry.id, entry.old);
+            }
+            return Err(StoreError::CommitUncertain(error));
+        }
+        self.last_record_write_count = written;
+        self.meta = candidate_meta;
+        let mut minutes_cache = self.minutes_summary_cache.borrow_mut();
+        for entry in updated {
+            let new_header = RecordHeader::from_record(&entry.new, entry.version);
+            self.headers.insert(entry.id.clone(), new_header);
+            minutes_cache.remove(&entry.id);
+            self.cache.borrow_mut().insert(entry.id, entry.new);
+        }
+        Ok(())
     }
 
     /// An uncertain durability barrier requires reopening before further operations.
@@ -190,48 +346,209 @@ impl ProductStore {
         self.uncertain
     }
 
+    /// Returns the number of full records currently hydrated in the bounded LRU cache.
+    #[must_use]
+    pub fn hydrated_cache_len(&self) -> usize {
+        self.cache.borrow().len()
+    }
+
     /// Returns a zero-copy view of committed scalar, configuration, item, and Ask state.
     #[must_use]
     pub fn state(&self) -> StoreState<'_> {
         StoreState {
-            revision: self.workspace.revision(),
-            ble_auto_connect: self.workspace.ble_auto_connect(),
-            provider: self.workspace.provider_configuration(),
-            ask_scope: self.workspace.ask_scope(),
-            ask_session: self.workspace.ask_session(),
-            pending_ask: self.workspace.pending_ask(),
+            revision: self.meta.revision(),
+            ble_auto_connect: self.meta.ble_auto_connect(),
+            provider: self.meta.provider_configuration(),
+            ask_scope: self.meta.ask_scope(),
+            ask_session: self.meta.ask_session(),
+            pending_ask: self.meta.pending_ask(),
             has_trashed_records: self.has_trashed_records,
             next_trashed_expiry_ms: self.next_trashed_expiry_ms,
-            purged_bean_file_ids: self.workspace.purged_bean_file_ids(),
-            items: self.workspace.items(),
-            migrations: self.workspace.migrations(),
+            purged_bean_file_ids: self.meta.purged_bean_file_ids(),
+            items: self.meta.items(),
+            migrations: self.meta.migrations(),
         }
     }
 
-    /// Returns one committed recording by identifier.
+    /// Returns lightweight committed metadata for one recording without hydrating segments or minutes.
     #[must_use]
-    pub fn record(&self, id: &str) -> Option<&ProductRecord> {
-        self.workspace.record(id)
+    pub fn record_header(&self, id: &str) -> Option<&RecordHeader> {
+        self.headers.get(id)
     }
 
-    /// Queries committed recordings matching `query` in deterministic identifier order.
+    /// Queries lightweight committed recording headers matching `query` in deterministic identifier order.
     #[must_use]
-    pub fn query_records(&self, query: RecordQuery) -> Vec<&ProductRecord> {
-        self.workspace
-            .records()
+    pub fn query_headers(&self, query: RecordQuery) -> Vec<&RecordHeader> {
+        self.headers
             .values()
-            .filter(|record| match query {
-                RecordQuery::All => true,
-                RecordQuery::Live => record.is_live(),
-                RecordQuery::Trashed => record.is_trashed(),
-                RecordQuery::ExpiredTrash(now_ms) => record.retention().is_expired_at(now_ms),
-            })
+            .filter(|header| matches_query(header, query))
             .collect()
     }
 
-    /// Resolves a live recording utterance source into displayable evidence.
+    /// Returns one committed recording by identifier, hydrating lazily into the bounded LRU cache.
+    #[must_use]
+    pub fn record(&self, id: &str) -> Option<Arc<ProductRecord>> {
+        self.load_record_arc(id).ok().flatten()
+    }
+
+    /// Returns one committed recording by identifier, hydrating lazily into the bounded LRU cache
+    /// and surfacing storage or integrity errors instead of collapsing them to `None`.
+    pub fn try_record(&self, id: &str) -> Result<Option<Arc<ProductRecord>>, StoreError> {
+        self.load_record_arc(id)
+    }
+
+    /// Queries committed full recordings matching `query` in deterministic identifier order.
+    #[must_use]
+    pub fn query_records(&self, query: RecordQuery) -> Vec<Arc<ProductRecord>> {
+        let matching_ids: Vec<&str> = self
+            .headers
+            .values()
+            .filter(|h| matches_query(h, query))
+            .map(RecordHeader::id)
+            .collect();
+        if matching_ids.is_empty() {
+            return Vec::new();
+        }
+        if matching_ids.len() <= HYDRATED_RECORD_LRU_CAPACITY {
+            return matching_ids
+                .into_iter()
+                .filter_map(|id| self.record(id))
+                .collect();
+        }
+        let Ok(all_records) = self.backend.load_all_records() else {
+            return Vec::new();
+        };
+        let mut by_id: HashMap<String, Arc<ProductRecord>> = all_records
+            .into_iter()
+            .map(|r| (r.aggregate.recording_id.clone(), Arc::new(r)))
+            .collect();
+        if self.uncertain {
+            for (id, pinned) in &self.uncertain_pinned {
+                match pinned {
+                    Some(rec) => {
+                        by_id.insert(id.clone(), Arc::clone(rec));
+                    }
+                    None => {
+                        by_id.remove(id);
+                    }
+                }
+            }
+        }
+        matching_ids
+            .into_iter()
+            .filter_map(|id| by_id.remove(id))
+            .collect()
+    }
+
+    /// Returns the first transcript segment of a recording via a single indexed lookup
+    /// without hydrating the full record into the LRU cache.
+    #[must_use]
+    pub fn first_segment(&self, id: &str) -> Option<UtteranceSegment> {
+        let header = self.headers.get(id)?;
+        if header.segment_count() == 0 {
+            return None;
+        }
+        if self.uncertain {
+            if let Some(pinned) = self.uncertain_pinned.get(id) {
+                return pinned.as_ref().and_then(|r| r.aggregate.spine.first().cloned());
+            }
+        }
+        if let Some(hit) = self.cache.borrow().peek(id) {
+            return hit.aggregate.spine.first().cloned();
+        }
+        self.backend
+            .load_first_segment(id, header.duration_ms())
+            .ok()
+            .flatten()
+    }
+
+    /// Returns lightweight overview and decision count from `record_minutes` without hydrating
+    /// transcript segments or evicting entries from the bounded full-record LRU cache.
+    #[must_use]
+    pub fn minutes_summary(&self, id: &str) -> Option<RecordMinutesSummary> {
+        let header = self.headers.get(id)?;
+        if !header.has_minutes() {
+            return None;
+        }
+        if self.uncertain {
+            if let Some(pinned) = self.uncertain_pinned.get(id) {
+                return pinned
+                    .as_ref()
+                    .and_then(|r| r.aggregate.minutes.as_ref())
+                    .map(RecordMinutesSummary::from_minutes);
+            }
+        }
+        if let Some(cached) = self.minutes_summary_cache.borrow().get(id) {
+            return cached.clone();
+        }
+        if let Some(hit) = self.cache.borrow().peek(id) {
+            let summary = hit
+                .aggregate
+                .minutes
+                .as_ref()
+                .map(RecordMinutesSummary::from_minutes);
+            self.minutes_summary_cache
+                .borrow_mut()
+                .insert(id.to_owned(), summary.clone());
+            return summary;
+        }
+        let Ok(summary) = self.backend.load_minutes_summary(id) else {
+            return None;
+        };
+        self.minutes_summary_cache
+            .borrow_mut()
+            .insert(id.to_owned(), summary.clone());
+        summary
+    }
+
+    /// Resolves a live recording utterance source into displayable evidence without hydrating full records.
     pub fn resolve_live_source(&self, source: &SourceRef) -> Result<Evidence, ProductError> {
-        self.workspace.resolve_live_source(source)
+        let header = self
+            .headers
+            .get(&source.record_id)
+            .ok_or(ProductError::InvalidSource)?;
+        header.ensure_live()?;
+        if self.uncertain {
+            if let Some(pinned) = self.uncertain_pinned.get(&source.record_id) {
+                let record = pinned.as_ref().ok_or(ProductError::InvalidSource)?;
+                record.ensure_live()?;
+                let segment = record
+                    .aggregate
+                    .spine
+                    .get(source.segment_id)
+                    .ok_or(ProductError::InvalidSource)?;
+                return Ok(Evidence {
+                    source: source.clone(),
+                    title: record.title.clone(),
+                    quote: segment.text.clone(),
+                    start_ms: segment.start_ms,
+                });
+            }
+        }
+        if let Some(record) = self.cache.borrow().peek(&source.record_id) {
+            let segment = record
+                .aggregate
+                .spine
+                .get(source.segment_id)
+                .ok_or(ProductError::InvalidSource)?;
+            return Ok(Evidence {
+                source: source.clone(),
+                title: record.title.clone(),
+                quote: segment.text.clone(),
+                start_ms: segment.start_ms,
+            });
+        }
+        let (quote, start_ms) = self
+            .backend
+            .load_segment_evidence(&source.record_id, source.segment_id)
+            .map_err(|_| ProductError::InvalidPersistedState)?
+            .ok_or(ProductError::InvalidSource)?;
+        Ok(Evidence {
+            source: source.clone(),
+            title: header.title().to_owned(),
+            quote,
+            start_ms,
+        })
     }
 
     /// Number of record rows inserted, updated, or deleted by the last confirmed commit.
@@ -242,7 +559,8 @@ impl ProductStore {
 
     /// Encodes the committed workspace state into the canonical v1 JSON snapshot format.
     pub fn export_json(&self) -> Result<String, StoreError> {
-        let bytes = codec::encode_canonical(&self.workspace)?;
+        let workspace = self.materialize_workspace()?;
+        let bytes = codec::encode_canonical(&workspace)?;
         String::from_utf8(bytes).map_err(|err| StoreError::InvalidData(err.to_string()))
     }
 
@@ -253,9 +571,23 @@ impl ProductStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<Evidence>, ProductError> {
-        self.workspace.validate_scope(scope)?;
-        if self.uncertain || matches!(scope, SearchScope::Record(_)) {
-            return self.workspace.search(scope, query, limit);
+        self.validate_scope_headers(scope)?;
+        if self.uncertain {
+            let workspace = self
+                .materialize_workspace()
+                .map_err(|_| ProductError::InvalidPersistedState)?;
+            return workspace.search(scope, query, limit);
+        }
+        if let SearchScope::Record(id) = scope {
+            let header = self.headers.get(id).ok_or(ProductError::UnknownRecord)?;
+            let record = self
+                .load_record_arc(id)
+                .map_err(|_| ProductError::InvalidPersistedState)?
+                .ok_or(ProductError::UnknownRecord)?;
+            let shell =
+                self.meta
+                    .fork_with_records([(id.clone(), record, header.record_version())]);
+            return shell.search(scope, query, limit);
         }
         let hits = self
             .backend
@@ -263,7 +595,7 @@ impl ProductStore {
             .map_err(|_| ProductError::InvalidPersistedState)?;
         hits.into_iter()
             .map(|hit| {
-                self.workspace.resolve_live_source(&SourceRef {
+                self.resolve_live_source(&SourceRef {
                     record_id: hit.record_id,
                     segment_id: hit.segment_id,
                 })
@@ -271,8 +603,8 @@ impl ProductStore {
             .collect()
     }
 
-    /// Starts a durable Ask using the SQLite FTS5 index. Local retrieval is completed
-    /// in the same transaction and returns no provider request.
+    /// Starts a durable Ask using the SQLite FTS5 index without hydrating the full corpus.
+    /// Local retrieval is completed in the same transaction and returns no provider request.
     pub fn begin_ask(
         &mut self,
         scope: SearchScope,
@@ -283,14 +615,25 @@ impl ProductStore {
         if self.uncertain {
             return Err(StoreError::Unavailable);
         }
-        self.workspace.validate_scope(&scope)?;
-        let mut candidate = self.workspace.clone();
-        let request = match &scope {
-            SearchScope::Record(_) => candidate.begin_ask(scope, question, now)?,
+        self.validate_scope_headers(&scope)?;
+        let (mut candidate, request) = match &scope {
+            SearchScope::Record(id) => {
+                let header = self
+                    .headers
+                    .get(id)
+                    .ok_or(StoreError::Domain(ProductError::UnknownRecord))?;
+                let ver = header.record_version();
+                let arc = self
+                    .load_record_arc(id)?
+                    .ok_or(StoreError::Domain(ProductError::UnknownRecord))?;
+                let mut candidate = self.meta.fork_with_records([(id.clone(), arc, ver)]);
+                let request = candidate.begin_ask(scope, question, now)?;
+                (candidate, request)
+            }
             SearchScope::All => {
+                let stats = self.ask_scope_stats_all();
                 let mut direct = self.backend.search_hits(question, ASK_TOP_K_LIMIT)?;
-                let hits = if let Some(expanded_q) = self.workspace.followup_query(&scope, question)
-                {
+                let hits = if let Some(expanded_q) = self.meta.followup_query(&scope, question) {
                     let expanded = self.backend.search_hits(&expanded_q, ASK_TOP_K_LIMIT)?;
                     let mut merged = Vec::with_capacity(direct.len() + expanded.len());
                     let mut iter = direct.drain(..);
@@ -303,7 +646,27 @@ impl ProductStore {
                 } else {
                     direct
                 };
-                candidate.begin_ask_with_hits(scope, question, now, hits)?
+                let hit_ids: BTreeSet<String> =
+                    hits.iter().map(|hit| hit.record_id.clone()).collect();
+                let mut subset = Vec::with_capacity(hit_ids.len());
+                for id in hit_ids {
+                    if let Some(header) = self.headers.get(&id).filter(|h| h.is_live()) {
+                        let ver = header.record_version();
+                        if let Some(arc) = self.load_record_arc(&id)? {
+                            subset.push((id, arc, ver));
+                        }
+                    }
+                }
+                let mut candidate = self.meta.fork_with_records(subset);
+                let request = candidate.begin_ask_with_hits(
+                    scope,
+                    question,
+                    now,
+                    stats,
+                    |id| self.headers.get(id).is_some_and(RecordHeader::is_live),
+                    hits,
+                )?;
+                (candidate, request)
             }
         };
         let output = if local {
@@ -314,13 +677,116 @@ impl ProductStore {
         } else {
             request
         };
-        if candidate.revision() != self.workspace.revision() || candidate != self.workspace {
-            self.commit(candidate)?;
+        let (candidate_meta, _) = candidate.split_records();
+        if candidate_meta.revision() != self.meta.revision() || candidate_meta != self.meta {
+            let written = self
+                .backend
+                .commit_changes(&self.meta, &candidate_meta, &[])?;
+            if let Err(error) = self.durability_barrier() {
+                self.uncertain = true;
+                return Err(StoreError::CommitUncertain(error));
+            }
+            self.last_record_write_count = written;
+            self.meta = candidate_meta;
         }
         Ok(output)
     }
 
-    /// Validates a candidate, commits it atomically, then exposes the new state and result.
+    /// Executes a single-record domain transaction without cloning or hydrating untouched records.
+    pub fn transact_record<T>(
+        &mut self,
+        record_id: &str,
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, StoreError> {
+        if self.uncertain {
+            return Err(StoreError::Unavailable);
+        }
+        let old_header = self.headers.get(record_id);
+        let old_ver = old_header.map(RecordHeader::record_version);
+        let old_was_trashed = old_header.is_some_and(RecordHeader::is_trashed);
+        let old_rec = if old_header.is_some() {
+            self.load_record_arc(record_id)?
+        } else {
+            None
+        };
+        let mut candidate = if let (Some(arc), Some(ver)) = (&old_rec, old_ver) {
+            self.meta
+                .fork_with_records([(record_id.to_owned(), Arc::clone(arc), ver)])
+        } else {
+            self.meta.fork_with_records([])
+        };
+        let output = change(&mut candidate)?;
+        let (candidate_meta, mut candidate_entries) = candidate.split_records();
+        let new_entry = candidate_entries.remove(record_id);
+        if !candidate_entries.is_empty() {
+            return Err(StoreError::InvalidData(
+                "transact_record may only insert or update the targeted record".into(),
+            ));
+        }
+
+        let changed_record = match (&old_rec, &new_entry) {
+            (None, None) => None,
+            (None, Some((new_arc, new_ver))) => Some((new_arc.as_ref(), *new_ver)),
+            (Some(old_arc), Some((new_arc, new_ver)))
+                if old_ver != Some(*new_ver)
+                    && !Arc::ptr_eq(old_arc, new_arc)
+                    && **old_arc != **new_arc =>
+            {
+                Some((new_arc.as_ref(), *new_ver))
+            }
+            (Some(_), Some(_)) => None,
+            (Some(_), None) => {
+                return Err(StoreError::InvalidData(
+                    "transact_record may only insert or update the targeted record".into(),
+                ));
+            }
+        };
+        let record_changed = changed_record.is_some();
+        let meta_changed =
+            candidate_meta.revision() != self.meta.revision() || candidate_meta != self.meta;
+        if !meta_changed && !record_changed {
+            return Ok(output);
+        }
+
+        let changes_storage = changed_record.map(|(new_rec, new_ver)| RecordChange {
+            id: record_id,
+            old: old_rec.as_deref(),
+            new: Some((new_rec, new_ver)),
+        });
+        let changes = changes_storage.as_slice();
+        let written = self
+            .backend
+            .commit_changes(&self.meta, &candidate_meta, changes)?;
+        if let Err(error) = self.durability_barrier() {
+            self.uncertain = true;
+            if record_changed {
+                self.uncertain_pinned
+                    .insert(record_id.to_owned(), old_rec);
+            }
+            return Err(StoreError::CommitUncertain(error));
+        }
+
+        self.last_record_write_count = written;
+        self.meta = candidate_meta;
+        if record_changed {
+            if let Some((new_arc, new_ver)) = new_entry {
+                let new_header = RecordHeader::from_record(&new_arc, new_ver);
+                let new_is_trashed = new_header.is_trashed();
+                self.headers.insert(record_id.to_owned(), new_header);
+                self.minutes_summary_cache.borrow_mut().remove(record_id);
+                self.cache
+                    .borrow_mut()
+                    .insert(record_id.to_owned(), new_arc);
+                if old_was_trashed || new_is_trashed {
+                    (self.has_trashed_records, self.next_trashed_expiry_ms) =
+                        compute_trash_summary(&self.headers);
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    /// Validates a workspace-wide candidate, commits it atomically, then exposes the new state and result.
     pub fn transact<T>(
         &mut self,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
@@ -328,17 +794,99 @@ impl ProductStore {
         if self.uncertain {
             return Err(StoreError::Unavailable);
         }
-        let mut candidate = self.workspace.clone();
+        let previous = self.materialize_workspace()?;
+        let mut candidate = previous.clone();
         let output = change(&mut candidate)?;
-        if candidate.revision() != self.workspace.revision() || candidate != self.workspace {
-            self.commit(candidate)?;
+        if candidate.revision() == previous.revision() && candidate == previous {
+            return Ok(output);
         }
+        self.commit_full(&previous, candidate)?;
         Ok(output)
     }
 
-    fn commit(&mut self, candidate: ProductWorkspace) -> Result<(), StoreError> {
-        let written = self.backend.commit_diff(&self.workspace, &candidate)?;
-        let barrier = if !self.wal_dir_synced {
+    fn commit_full(
+        &mut self,
+        previous: &ProductWorkspace,
+        candidate: ProductWorkspace,
+    ) -> Result<(), StoreError> {
+        let mut deleted_ids = Vec::new();
+        for id in previous.records().keys() {
+            if candidate.record_version(id).is_none() {
+                deleted_ids.push(id.clone());
+            }
+        }
+        let mut upserted_ids = Vec::new();
+        for (id, new_rec) in candidate.records() {
+            if previous.record_version(id) == candidate.record_version(id) {
+                continue;
+            }
+            if previous.record(id).is_some_and(|old| old == new_rec) {
+                continue;
+            }
+            upserted_ids.push(id.clone());
+        }
+
+        let mut changes = Vec::with_capacity(deleted_ids.len() + upserted_ids.len());
+        for id in &deleted_ids {
+            changes.push(RecordChange {
+                id: id.as_str(),
+                old: previous.record(id),
+                new: None,
+            });
+        }
+        for id in &upserted_ids {
+            let new_rec = candidate
+                .record(id)
+                .ok_or_else(|| StoreError::InvalidData("missing candidate record".into()))?;
+            let version = candidate
+                .record_version(id)
+                .unwrap_or_else(ProductWorkspace::alloc_record_version);
+            changes.push(RecordChange {
+                id: id.as_str(),
+                old: previous.record(id),
+                new: Some((new_rec, version)),
+            });
+        }
+
+        let written = self
+            .backend
+            .commit_changes(previous, &candidate, &changes)?;
+        if let Err(error) = self.durability_barrier() {
+            self.uncertain = true;
+            for id in deleted_ids.into_iter().chain(upserted_ids) {
+                self.uncertain_pinned
+                    .insert(id.clone(), previous.records().get_arc(&id));
+            }
+            return Err(StoreError::CommitUncertain(error));
+        }
+
+        let (candidate_meta, mut candidate_entries) = candidate.split_records();
+        self.last_record_write_count = written;
+        self.meta = candidate_meta;
+        {
+            let mut cache = self.cache.borrow_mut();
+            let mut minutes_cache = self.minutes_summary_cache.borrow_mut();
+            for id in deleted_ids {
+                self.headers.remove(&id);
+                cache.remove(&id);
+                minutes_cache.remove(&id);
+            }
+            for id in upserted_ids {
+                if let Some((new_arc, new_ver)) = candidate_entries.remove(&id) {
+                    let header = RecordHeader::from_record(&new_arc, new_ver);
+                    self.headers.insert(id.clone(), header);
+                    minutes_cache.remove(&id);
+                    cache.insert(id, new_arc);
+                }
+            }
+        }
+        (self.has_trashed_records, self.next_trashed_expiry_ms) =
+            compute_trash_summary(&self.headers);
+        Ok(())
+    }
+
+    fn durability_barrier(&mut self) -> io::Result<()> {
+        if !self.wal_dir_synced {
             fs::File::open(&self.directory)
                 .and_then(|directory| directory.sync_all())
                 .and_then(|()| {
@@ -347,16 +895,106 @@ impl ProductStore {
                 })
         } else {
             check(FsFaultPoint::StoreDirSync)
-        };
-        if let Err(error) = barrier {
-            self.uncertain = true;
-            return Err(StoreError::CommitUncertain(error));
         }
-        self.last_record_write_count = written;
-        self.workspace = candidate;
-        (self.has_trashed_records, self.next_trashed_expiry_ms) =
-            compute_trash_summary(&self.workspace);
+    }
+
+    fn validate_scope_headers(&self, scope: &SearchScope) -> Result<(), ProductError> {
+        if let SearchScope::Record(id) = scope {
+            let header = self.headers.get(id).ok_or(ProductError::UnknownRecord)?;
+            header.ensure_live()?;
+        }
         Ok(())
+    }
+
+    fn ask_scope_stats_all(&self) -> AskScope {
+        let mut with_text = 0usize;
+        let mut without_text = 0usize;
+        let mut processing = 0usize;
+        for header in self.headers.values().filter(|h| h.is_live()) {
+            if header.segment_count() > 0 {
+                with_text += 1;
+            } else {
+                without_text += 1;
+                if header.is_analysis_pending() {
+                    processing += 1;
+                }
+            }
+        }
+        AskScope {
+            with_text,
+            without_text,
+            processing,
+        }
+    }
+
+    fn load_record_arc(&self, id: &str) -> Result<Option<Arc<ProductRecord>>, StoreError> {
+        if self.uncertain {
+            if let Some(pinned) = self.uncertain_pinned.get(id) {
+                return Ok(pinned.clone());
+            }
+        }
+        if !self.headers.contains_key(id) {
+            return Ok(None);
+        }
+        if let Some(hit) = self.cache.borrow_mut().get(id) {
+            return Ok(Some(hit));
+        }
+        let Some(record) = self.backend.load_single_record(id)? else {
+            return Ok(None);
+        };
+        let arc = Arc::new(record);
+        self.cache.borrow_mut().insert(id.to_owned(), Arc::clone(&arc));
+        Ok(Some(arc))
+    }
+
+    fn materialize_workspace(&self) -> Result<ProductWorkspace, StoreError> {
+        if self.headers.is_empty() {
+            return Ok(self.meta.clone());
+        }
+        let mut subset = Vec::with_capacity(self.headers.len());
+        let mut missing = Vec::new();
+        {
+            let cache = self.cache.borrow();
+            for (id, header) in &self.headers {
+                if self.uncertain {
+                    if let Some(pinned) = self.uncertain_pinned.get(id) {
+                        if let Some(arc) = pinned {
+                            subset.push((id.clone(), Arc::clone(arc), header.record_version()));
+                        }
+                        continue;
+                    }
+                }
+                if let Some(hit) = cache.peek(id) {
+                    subset.push((id.clone(), hit, header.record_version()));
+                } else {
+                    missing.push(id.as_str());
+                }
+            }
+        }
+        if !missing.is_empty() {
+            if missing.len() <= 8 {
+                for id in missing {
+                    if let Some(header) = self.headers.get(id) {
+                        if let Some(rec) = self.backend.load_single_record(id)? {
+                            subset.push((id.to_owned(), Arc::new(rec), header.record_version()));
+                        }
+                    }
+                }
+            } else {
+                let mut loaded: HashMap<String, Arc<ProductRecord>> = self
+                    .backend
+                    .load_all_records()?
+                    .into_iter()
+                    .map(|r| (r.aggregate.recording_id.clone(), Arc::new(r)))
+                    .collect();
+                for id in missing {
+                    if let (Some(header), Some(arc)) = (self.headers.get(id), loaded.remove(id)) {
+                        subset.push((id.to_owned(), arc, header.record_version()));
+                    }
+                }
+            }
+        }
+        Ok(self.meta.fork_with_records(subset))
     }
 }
 
@@ -410,48 +1048,45 @@ mod tests {
         let dir = TempDir::new();
         let mut store = ProductStore::open(&dir.0).unwrap();
         seed_pair(&mut store);
-        let before = store.workspace.clone();
-        let a_version = before.record_version("a");
-        let b_version = before.record_version("b");
+        let before_a = store.record("a").unwrap();
+        let before_b = store.record("b").unwrap();
+        let a_version = store.record_header("a").unwrap().record_version();
+        let b_version = store.record_header("b").unwrap().record_version();
 
         store.transact(|_| Ok(())).unwrap();
-        assert_eq!(&store.workspace, &before);
-        assert!(std::ptr::eq(
-            before.record("a").unwrap(),
-            store.record("a").unwrap()
-        ));
-        let mut unchanged = before.clone();
-        unchanged.rename_record("a", "a").unwrap();
-        assert_ne!(unchanged.record_version("a"), a_version);
-        assert_eq!(unchanged, before);
-        store.transact(|w| w.rename_record("a", "a")).unwrap();
-        assert_eq!(store.workspace.record_version("a"), a_version);
+        assert!(Arc::ptr_eq(&before_a, &store.record("a").unwrap()));
+        store.transact_record("a", |w| w.rename_record("a", "a")).unwrap();
+        assert_eq!(
+            store.record_header("a").unwrap().record_version(),
+            a_version
+        );
+        assert!(Arc::ptr_eq(&before_a, &store.record("a").unwrap()));
 
-        store.transact(|w| w.rename_record("a", "renamed")).unwrap();
-        let after = &store.workspace;
-        assert!(std::ptr::eq(
-            before.record("b").unwrap(),
-            after.record("b").unwrap()
-        ));
-        assert!(!std::ptr::eq(
-            before.record("a").unwrap(),
-            after.record("a").unwrap()
-        ));
-        assert_eq!(before.record("a").unwrap().title, "a");
-        assert_eq!(after.record("a").unwrap().title, "renamed");
-        assert_ne!(after.record_version("a"), a_version);
-        assert_eq!(after.record_version("b"), b_version);
-        assert_eq!(before.record_version("a"), a_version);
+        store
+            .transact_record("a", |w| w.rename_record("a", "renamed"))
+            .unwrap();
+        let after_a = store.record("a").unwrap();
+        let after_b = store.record("b").unwrap();
+        assert!(Arc::ptr_eq(&before_b, &after_b));
+        assert!(!Arc::ptr_eq(&before_a, &after_a));
+        assert_eq!(before_a.title, "a");
+        assert_eq!(after_a.title, "renamed");
+        assert_ne!(
+            store.record_header("a").unwrap().record_version(),
+            a_version
+        );
+        assert_eq!(
+            store.record_header("b").unwrap().record_version(),
+            b_version
+        );
 
         drop(store);
-        assert_eq!(
-            ProductStore::open(&dir.0)
-                .unwrap()
-                .record("a")
-                .unwrap()
-                .title,
-            "renamed"
-        );
+        let reopened = ProductStore::open(&dir.0).unwrap();
+        assert_eq!(reopened.hydrated_cache_len(), 0);
+        assert_eq!(reopened.record_header("a").unwrap().title(), "renamed");
+        assert_eq!(reopened.hydrated_cache_len(), 0);
+        assert_eq!(reopened.record("a").unwrap().title, "renamed");
+        assert_eq!(reopened.hydrated_cache_len(), 1);
     }
 
     #[test]
@@ -489,10 +1124,10 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let all = store.query_records(RecordQuery::All);
+        let all = store.query_headers(RecordQuery::All);
         assert_eq!(all.len(), 3000);
         assert_eq!(
-            all.iter().map(|r| r.aggregate.spine.len()).sum::<usize>(),
+            all.iter().map(|r| r.segment_count()).sum::<usize>(),
             300_000
         );
 
@@ -511,23 +1146,18 @@ mod tests {
             );
         }
 
-        measure("clone_rename_eq", 50, |i| {
-            let original = &store.workspace;
-            let mut candidate = black_box(original).clone();
-            candidate
-                .rename_record("record-1500", &format!("memory {i}"))
-                .unwrap();
-            assert_ne!(black_box(&candidate), black_box(original));
-            black_box(candidate);
-        });
-        measure("store_rename", 30, |i| {
+        measure("store_rename_single_record", 30, |i| {
             store
-                .transact(|w| w.rename_record("record-1500", &format!("disk {i}")))
+                .transact_record("record-1500", |w| {
+                    w.rename_record("record-1500", &format!("disk {i}"))
+                })
                 .unwrap();
         });
         let revision = store.state().revision;
-        measure("store_noop", 30, |_| {
-            black_box(&mut store).transact(|_| Ok(())).unwrap();
+        measure("store_noop_single_record", 30, |_| {
+            black_box(&mut store)
+                .transact_record("record-1500", |_| Ok(()))
+                .unwrap();
         });
         assert_eq!(store.state().revision, revision);
     }

@@ -822,7 +822,7 @@ fn catalog_custody_real_code_trace_replay() {
     coalesced.extend_from_slice(&rx_cmd(0x1A, 0x0A, &952u32.to_le_bytes()));
     rt.ingest_ble_chunk(&coalesced, NOW + 10);
 
-    let ids: Vec<String> = rt.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).cloned().collect();
+    let ids: Vec<String> = rt.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).collect();
     assert!(
         !ids.iter().any(|id| id.starts_with("live-951-")),
         "PR #704: empty aborted 951 shell must be purged: {ids:?}"

@@ -226,7 +226,7 @@ fn cross_volume_non_overlapping_tx1_tx2_stay_independent_solo_relay_with_primary
         &mut rt,
         json!({"type": "local_asr_readiness", "state": "ready", "message": "ready"}),
     );
-    let ids: Vec<String> = rt.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).cloned().collect();
+    let ids: Vec<String> = rt.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).collect();
     for (idx, record_id) in ids.iter().enumerate() {
         if rt.active_local_speech_jobs().iter().all(|j| j.record_id != *record_id) {
             let snap = send(&mut rt, json!({"type": "transcribe", "recordId": record_id}));
@@ -245,7 +245,8 @@ fn cross_volume_non_overlapping_tx1_tx2_stay_independent_solo_relay_with_primary
             }),
         );
         send(&mut rt, json!({"type": "local_asr_finished", "operationId": op}));
-        let segs: Vec<_> = rt.record(record_id).unwrap().aggregate.spine.iter().collect();
+        let record = rt.record(record_id).unwrap();
+        let segs: Vec<_> = record.aggregate.spine.iter().collect();
         assert_eq!(segs.len(), 1);
         assert_eq!(segs[0].speaker.as_deref(), Some("我"));
     }
@@ -377,7 +378,8 @@ fn cross_volume_overlapping_tx1_tx2_auto_merges_with_ncc_alignment_speakers_rena
     );
     send(&mut rt, json!({"type": "local_asr_finished", "operationId": op2}));
 
-    let segs: Vec<_> = rt.record(&record_id).unwrap().aggregate.spine.iter().collect();
+    let record = rt.record(&record_id).unwrap();
+    let segs: Vec<_> = record.aggregate.spine.iter().collect();
     assert_eq!(segs.len(), 2);
     // Must be sorted chronologically: TX2 (~450ms) first, then TX1 (1000ms)!
     assert_eq!(segs[0].text, "好的我先说结论");
@@ -398,7 +400,8 @@ fn cross_volume_overlapping_tx1_tx2_auto_merges_with_ncc_alignment_speakers_rena
         }),
     );
     assert!(renamed["error"].is_null(), "rename_speaker error: {}", renamed["error"]);
-    let segs: Vec<_> = rt.record(&record_id).unwrap().aggregate.spine.iter().collect();
+    let record = rt.record(&record_id).unwrap();
+    let segs: Vec<_> = record.aggregate.spine.iter().collect();
     assert_eq!(segs[0].speaker.as_deref(), Some("王总"));
     assert_eq!(segs[1].speaker.as_deref(), Some("我"));
 
@@ -670,7 +673,8 @@ fn live_desktop_rx_stereo_lr_split_persists_both_lanes_respects_primary_tx_and_k
     );
     send(&mut rt, json!({"type": "local_asr_finished", "operationId": op2}));
 
-    let segs: Vec<_> = rt.record(&rec_id).unwrap().aggregate.spine.iter().collect();
+    let record = rt.record(&rec_id).unwrap();
+    let segs: Vec<_> = record.aggregate.spine.iter().collect();
     assert_eq!(segs.len(), 2);
     assert_eq!(segs[0].text, "左声道发言");
     assert_eq!(segs[0].speaker.as_deref(), Some("对方"));
@@ -859,7 +863,7 @@ fn cloud_retry_preserves_dual_tx_tracks_lanes_and_speaker_labels() {
     send(&mut rt, json!({"type": "dji_action", "action": "import_volume", "volumeId": "vol-tx2"}));
     wait_for_import_done(&mut rt);
 
-    let orig_id = rt.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
+    let orig_id = rt.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next().unwrap();
     assert_eq!(rt.record(&orig_id).unwrap().capture_lanes.len(), 2);
 
     // Seed an existing transcript via AppleSpeech so a subsequent Cloud transcribe takes the `-retry-` path.
@@ -1355,9 +1359,8 @@ fn all_day_rollover_attaches_dji_backup_to_sealed_segment1_and_skips_active_segm
         .capture_lanes
         .iter()
         .any(|l| l.lane == "dji_backup"));
-    let seg2_final_lanes: Vec<&str> = rt
-        .record(&seg2_id)
-        .unwrap()
+    let seg2 = rt.record(&seg2_id).unwrap();
+    let seg2_final_lanes: Vec<&str> = seg2
         .capture_lanes
         .iter()
         .map(|l| l.lane.as_str())

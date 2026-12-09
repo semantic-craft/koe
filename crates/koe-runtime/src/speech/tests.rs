@@ -3,7 +3,7 @@ use crate::command::CaptureOrigin;
 use crate::KoeRuntime;
 use koe_client_providers::OfflineSpeechEvent;
 use koe_client_services::recording_assets;
-use koe_engine::product::{AnalysisStage, RecordOrigin};
+use koe_engine::product::{AnalysisStage, AnalysisState, RecordOrigin};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -195,13 +195,8 @@ fn unsalvageable_bean_finish_releases_quit_edit_and_next_capture() {
     assert_eq!(runtime.lifecycle_json()["quitPhase"], "ready");
 
     runtime.dispatch_json(r#"{"type":"cancel_quit"}"#, NOW);
-    let segment = runtime
-        .record(&job.record_id)
-        .unwrap()
-        .aggregate
-        .spine
-        .first()
-        .unwrap();
+    let record = runtime.record(&job.record_id).unwrap();
+    let segment = record.aggregate.spine.first().unwrap();
     let segment_id = segment.id.to_string();
     runtime
         .edit_segment_text(&job.record_id, &segment_id, "edited caption")

@@ -311,6 +311,11 @@ impl RuntimeEnv {
     pub fn local_date(&self, epoch: u64) -> Option<NaiveDate> {
         local_date_with_offset(epoch, self.tz_offset_secs)
     }
+
+    pub(crate) fn effective_tz_offset_secs(&self) -> i32 {
+        self.tz_offset_secs
+            .unwrap_or_else(|| Local::now().offset().local_minus_utc())
+    }
 }
 
 /// Resolves a Unix epoch second to a calendar date using `offset_secs` or `chrono::Local`.

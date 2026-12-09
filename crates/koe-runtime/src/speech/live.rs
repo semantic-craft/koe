@@ -28,7 +28,7 @@ fn accept_speech_final(
     segment: &TranscriptSegment,
     provider: &str,
 ) -> Result<SegmentId, StoreError> {
-    store.transact(|w| {
+    store.transact_record(&key.record_id, |w| {
         w.accept_transcript_with_speaker(
             key,
             TranscriptFinal {
@@ -123,7 +123,7 @@ impl SpeechState {
                             }
                             match commit_res {
                                 Ok(()) => store
-                                    .transact(|w| {
+                                    .transact_record(id, |w| {
                                         if w.record(id)
                                             .is_some_and(|r| !r.aggregate.spine.is_empty())
                                         {
@@ -140,7 +140,7 @@ impl SpeechState {
                             }
                         } else {
                             store
-                                .transact(|w| {
+                                .transact_record(id, |w| {
                                     if w.record(id).is_some_and(|r| !r.aggregate.spine.is_empty()) {
                                         w.finish_transcription(&s.key)
                                     } else {
@@ -151,7 +151,7 @@ impl SpeechState {
                         }
                     }
                     LiveEvent::Failed(error) => store
-                        .transact(|w| w.fail_analysis(&s.key, error))
+                        .transact_record(id, |w| w.fail_analysis(&s.key, error))
                         .map(|_| ()),
                 };
                 match result {
@@ -167,8 +167,8 @@ impl SpeechState {
                             LiveEvent::Finished => {
                                 s.reset_live_buffers(true, false);
                                 let succeeded = store
-                                    .record(id)
-                                    .is_some_and(|r| !r.aggregate.spine.is_empty());
+                                    .record_header(id)
+                                    .is_some_and(|h| h.segment_count() > 0);
                                 s.phase = SpeechPhase::Completed { succeeded };
                             }
                             LiveEvent::Failed(error) => {
@@ -237,12 +237,13 @@ impl SpeechState {
         let Some((id, s)) = self.sessions.iter().find(|(_, s)| !s.is_terminal()) else {
             return Value::Null;
         };
+        let cached_record = (s.drafts().next().is_none()).then(|| store.record(id)).flatten();
         let text = s
             .drafts()
             .next()
             .or_else(|| {
-                store
-                    .record(id)?
+                cached_record
+                    .as_ref()?
                     .aggregate
                     .spine
                     .last()

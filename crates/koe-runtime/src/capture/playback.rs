@@ -4,16 +4,16 @@ use koe_engine::product::{CaptureLaneRecord, ProductRecord};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-struct PlaybackLane<'a> {
-    id: &'a str,
-    asset_id: Option<&'a str>,
+struct PlaybackLane {
+    id: String,
+    asset_id: Option<String>,
     wav_path: Option<PathBuf>,
     available: bool,
-    capture: Option<&'a CaptureLaneRecord>,
+    capture: Option<CaptureLaneRecord>,
 }
 
 impl KoeRuntime {
-    fn playback_lanes<'a>(&self, record: &'a ProductRecord) -> Vec<PlaybackLane<'a>> {
+    fn playback_lanes(&self, record: &ProductRecord) -> Vec<PlaybackLane> {
         let wav_path = |id: &str| {
             recording_assets::audio_path(&self.root, id)
                 .ok()
@@ -29,8 +29,8 @@ impl KoeRuntime {
             let wav = wav_path(asset_id);
             let available = wav.is_some() || has_opus(asset_id);
             vec![PlaybackLane {
-                id: "original",
-                asset_id: Some(asset_id),
+                id: "original".to_owned(),
+                asset_id: Some(asset_id.to_owned()),
                 wav_path: wav,
                 available,
                 capture: None,
@@ -44,27 +44,27 @@ impl KoeRuntime {
                     let wav = asset_id.and_then(wav_path);
                     let available = wav.is_some() || asset_id.is_some_and(has_opus);
                     PlaybackLane {
-                        id: &l.lane,
-                        asset_id,
+                        id: l.lane.clone(),
+                        asset_id: l.asset_id.clone(),
                         wav_path: wav,
                         available,
-                        capture: Some(l),
+                        capture: Some(l.clone()),
                     }
                 })
                 .collect()
         }
     }
 
-    fn selected_playback_lane(&self) -> Option<PlaybackLane<'_>> {
+    fn selected_playback_lane(&self) -> Option<PlaybackLane> {
         let record = self
             .store
             .record(self.selection.playback.record.as_deref()?)
             .filter(|r| r.is_live())?;
-        let lanes = self.playback_lanes(record);
+        let lanes = self.playback_lanes(&record);
         let index = lanes
             .iter()
             .position(|l| {
-                Some(l.id) == self.selection.playback.lane.as_deref() && l.available
+                Some(l.id.as_str()) == self.selection.playback.lane.as_deref() && l.available
             })
             .or_else(|| lanes.iter().position(|l| l.available))?;
         lanes.into_iter().nth(index)
@@ -81,17 +81,11 @@ impl KoeRuntime {
             let record = self.store.record(&record_id).ok_or("录音不存在")?;
             record.ensure_live().map_err(|e| e.to_string())?;
             let found = self
-                .playback_lanes(record)
+                .playback_lanes(&record)
                 .into_iter()
                 .find(|l| l.id == lane && l.available);
             match found {
-                Some(l) => (
-                    true,
-                    l.wav_path
-                        .is_none()
-                        .then(|| l.asset_id.map(str::to_owned))
-                        .flatten(),
-                ),
+                Some(l) => (true, l.wav_path.is_none().then_some(l.asset_id).flatten()),
                 None => (false, None),
             }
         };
@@ -103,7 +97,7 @@ impl KoeRuntime {
         }
         let record = self.store.record(&record_id).ok_or("录音不存在")?;
         if !self
-            .playback_lanes(record)
+            .playback_lanes(&record)
             .iter()
             .any(|l| l.id == lane && l.wav_path.is_some())
         {
@@ -121,9 +115,9 @@ impl KoeRuntime {
             .record
             .clone()
             .ok_or("先选择一条录音")?;
-        let record = self.store.record(&id).ok_or("录音不存在")?;
+        let record = self.store.record_header(&id).ok_or("录音不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
-        let duration = record.aggregate.duration_ms;
+        let duration = record.duration_ms();
         self.selection.playback.record = Some(id.clone());
         self.selection.playback.position_ms = position_ms.min(duration);
         self.selection.playback.request_id = self.selection.playback.request_id.saturating_add(1);
@@ -133,17 +127,14 @@ impl KoeRuntime {
 
     pub(crate) fn set_playback(&mut self, playing: bool) -> Result<(), String> {
         if let Some(id) = self.selection.playback.record.as_deref() {
-            if let Some(record) = self.store.record(id) {
+            if let Some(record) = self.store.record_header(id) {
                 record.ensure_live().map_err(|e| e.to_string())?;
             }
         }
         if playing {
-            let asset_to_materialize = self.selected_playback_lane().and_then(|l| {
-                l.wav_path
-                    .is_none()
-                    .then(|| l.asset_id.map(str::to_owned))
-                    .flatten()
-            });
+            let asset_to_materialize = self
+                .selected_playback_lane()
+                .and_then(|l| l.wav_path.is_none().then_some(l.asset_id).flatten());
             if let Some(asset_id) = asset_to_materialize {
                 self.ensure_opus_preview(&asset_id)?;
             }
@@ -170,8 +161,8 @@ impl KoeRuntime {
         {
             return None;
         }
-        let record = self.store.record(record_id).filter(|r| r.is_live())?;
-        Some(position_ms.min(record.aggregate.duration_ms))
+        let record = self.store.record_header(record_id).filter(|r| r.is_live())?;
+        Some(position_ms.min(record.duration_ms()))
     }
 
     pub(crate) fn playback_json(&self) -> Value {
@@ -182,27 +173,28 @@ impl KoeRuntime {
             .and_then(|id| self.store.record(id))
             .filter(|r| r.is_live());
         let lanes: Vec<_> = record
+            .as_deref()
             .map(|r| self.playback_lanes(r))
             .unwrap_or_default()
             .iter()
             .map(|l| {
                 json!({
                     "id":l.id,"available":l.available,
-                    "interruption":l.capture.and_then(|l|l.interruption.as_deref())
+                    "interruption":l.capture.as_ref().and_then(|l|l.interruption.as_deref())
                 })
             })
             .collect();
         let selected = self.selected_playback_lane();
         let asset = selected.as_ref().and_then(|l| {
             let audio_path = l.wav_path.as_ref()?;
-            let duration_ns = record.map_or(0, |r| r.capture_lanes.iter().filter_map(|l| l.timeline.last()?.end_ns(l.sample_rate?))
+            let duration_ns = record.as_deref().map_or(0, |r| r.capture_lanes.iter().filter_map(|l| l.timeline.last()?.end_ns(l.sample_rate?))
                 .max().unwrap_or(0).max(r.aggregate.duration_ms.saturating_mul(1_000_000)));
-            let segments: Vec<_> = l.capture.map(|l| l.timeline.iter().map(|s| json!({
+            let segments: Vec<_> = l.capture.as_ref().map(|l| l.timeline.iter().map(|s| json!({
                 "sourceStartSample":s.sample_offset,"sampleCount":s.sample_count,"timelineStartNs":s.start_ns
             })).collect()).unwrap_or_default();
-            Some(json!({"audioPath":audio_path.to_string_lossy(),"sampleRate":l.capture.and_then(|l|l.sample_rate),"durationNs":duration_ns,"segments":segments}))
+            Some(json!({"audioPath":audio_path.to_string_lossy(),"sampleRate":l.capture.as_ref().and_then(|l|l.sample_rate),"durationNs":duration_ns,"segments":segments}))
         });
-        json!({"recordId":record.map(|r| &r.aggregate.recording_id),"requestId":playback.request_id,"lane":selected.map(|l|l.id),
+        json!({"recordId":record.as_deref().map(|r| &r.aggregate.recording_id),"requestId":playback.request_id,"lane":selected.as_ref().map(|l|l.id.as_str()),
             "positionMs":playback.position_ms,"isPlaying":playback.playing,"lanes":lanes,"asset":asset})
     }
 }

@@ -1,6 +1,9 @@
 use crate::KoeRuntime;
-use koe_client_services::{product_store::RecordQuery, recording_assets};
-use koe_engine::product::{ProductRecord, PurgeReceipt};
+use koe_client_services::{
+    product_store::{RecordHeader, RecordQuery},
+    recording_assets,
+};
+use koe_engine::product::PurgeReceipt;
 use std::collections::BTreeSet;
 
 pub(crate) const UNDO_TRASH_WINDOW_MS: u64 = 8_000;
@@ -31,8 +34,8 @@ impl KoeRuntime {
         }
         let record_pending = self
             .store
-            .record(id)
-            .is_some_and(ProductRecord::has_pending_analysis);
+            .record_header(id)
+            .is_some_and(RecordHeader::has_pending_analysis);
         let processing_busy = self
             .processing
             .has_pending_or_completed_work_for(id, &self.store);
@@ -77,8 +80,8 @@ impl KoeRuntime {
         if let Some(primary_id) = next_primary {
             let title = self
                 .store
-                .record(&primary_id)
-                .map(|r| r.title.clone());
+                .record_header(&primary_id)
+                .map(|r| r.title().to_owned());
             if let (Some(banner), Some(title)) = (&mut self.undo_trash, title) {
                 banner.title = title;
             }
@@ -93,7 +96,7 @@ impl KoeRuntime {
         let revealed = {
             let store = &self.store;
             self.selection.detach_records(removed_ids, |id| {
-                store.record(id).is_some_and(ProductRecord::is_live)
+                store.record_header(id).is_some_and(RecordHeader::is_live)
             });
             let purged_bean_ids = store.state().purged_bean_file_ids;
             self.device.retain_custody_receipts(purged_bean_ids);
@@ -113,7 +116,7 @@ impl KoeRuntime {
         record_id: &str,
         archived: bool,
     ) -> Result<(), String> {
-        self.commit(|w| w.set_record_archived(record_id, archived))?;
+        self.commit_record(record_id, |w| w.set_record_archived(record_id, archived))?;
         self.notice = Some(
             if archived {
                 "已开启归档保护"
@@ -136,7 +139,7 @@ impl KoeRuntime {
         }
         let live_ids: Vec<String> = ids
             .into_iter()
-            .filter(|id| self.store.record(id).is_some_and(|r| r.is_live()))
+            .filter(|id| self.store.record_header(id).is_some_and(RecordHeader::is_live))
             .collect();
         if live_ids.is_empty() {
             return Err("所选记录不存在或已在回收站中".into());
@@ -160,7 +163,7 @@ impl KoeRuntime {
         let _ = self.reclaim_stale_summaries();
         self.ensure_record_deletable(record_id)?;
         let now_ms = now.max(1).saturating_mul(1000);
-        let title = self.commit(|w| {
+        let title = self.commit_record(record_id, |w| {
             w.trash_record(record_id, now_ms)?;
             Ok(w.record(record_id)
                 .map(|r| r.title.clone())
@@ -189,7 +192,7 @@ impl KoeRuntime {
         let mut deletable = Vec::new();
         let mut skipped_protected = 0usize;
         for id in &ids {
-            let Some(record) = self.store.record(id) else {
+            let Some(record) = self.store.record_header(id) else {
                 continue;
             };
             if record.is_trashed() {
@@ -237,7 +240,7 @@ impl KoeRuntime {
     }
 
     pub(crate) fn handle_restore_record(&mut self, record_id: &str) -> Result<(), String> {
-        self.commit(|w| w.restore_record(record_id))?;
+        self.commit_record(record_id, |w| w.restore_record(record_id))?;
         self.clear_undo_trash_for(record_id);
         self.clear_error();
         self.notice = Some("已从回收站恢复记录".into());
@@ -254,7 +257,11 @@ impl KoeRuntime {
         }
         let restorable: Vec<String> = ids
             .into_iter()
-            .filter(|id| self.store.record(id).is_some_and(|r| r.is_trashed()))
+            .filter(|id| {
+                self.store
+                    .record_header(id)
+                    .is_some_and(RecordHeader::is_trashed)
+            })
             .collect();
         if restorable.is_empty() {
             return Err("所选记录不在回收站中".into());
@@ -294,9 +301,9 @@ impl KoeRuntime {
         let _ = self.reclaim_stale_summaries();
         let trashed_ids: Vec<String> = self
             .store
-            .query_records(RecordQuery::Trashed)
+            .query_headers(RecordQuery::Trashed)
             .into_iter()
-            .map(|r| r.aggregate.recording_id.clone())
+            .map(|r| r.id().to_owned())
             .collect();
         for id in &trashed_ids {
             self.ensure_record_deletable(id)?;
@@ -344,10 +351,10 @@ impl KoeRuntime {
         }
         let mut deletable_expired = Vec::new();
         let mut any_runtime_blocked = false;
-        for record in self.store.query_records(RecordQuery::ExpiredTrash(now_ms)) {
-            let id = &record.aggregate.recording_id;
+        for record in self.store.query_headers(RecordQuery::ExpiredTrash(now_ms)) {
+            let id = record.id();
             if self.ensure_record_deletable(id).is_ok() {
-                deletable_expired.push(id.clone());
+                deletable_expired.push(id.to_owned());
             } else {
                 any_runtime_blocked = true;
             }
@@ -391,9 +398,9 @@ impl KoeRuntime {
         }
         let mut retained: BTreeSet<String> = self
             .store
-            .query_records(RecordQuery::All)
+            .query_headers(RecordQuery::All)
             .into_iter()
-            .flat_map(ProductRecord::owned_audio_filenames)
+            .flat_map(RecordHeader::owned_audio_filenames)
             .collect();
         retained.extend(self.active_runtime_audio_filenames());
         let result = recording_assets::reconcile_audio_directory(&self.root, &retained);

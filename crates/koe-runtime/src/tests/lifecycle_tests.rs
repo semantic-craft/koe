@@ -61,7 +61,7 @@ fn live(runtime: &mut KoeRuntime) -> String {
     runtime.ingest_ble_chunk(&rx(0x1a, 0x06, &912u32.to_le_bytes()), NOW);
     runtime.drain_outbound_ble_frames();
     runtime.ingest_ble_chunk(&audio(0), NOW);
-    runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone()
+    runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next().unwrap()
 }
 fn keep_awake(runtime: &KoeRuntime) -> bool {
     runtime.snapshot(NOW)["lifecycle"]["keepAwake"]
@@ -344,7 +344,7 @@ fn quit_salvages_zero_live_audio_without_starting_unrelated_catalog_work() {
     runtime.device.test_session_mut().set_session_key(SESSION_KEY);
     dispatch(&mut runtime, json!({"type":"device_start"}));
     runtime.ingest_ble_chunk(&file_head(913, 0), NOW);
-    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
+    let id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next().unwrap();
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW);
     runtime.ingest_ble_chunk(&catalog(913), NOW + 1);
@@ -369,7 +369,7 @@ fn stop_empty_live_before_catalog(runtime: &mut KoeRuntime, file_id: u32) -> Str
     runtime.device.test_session_mut().set_session_key(SESSION_KEY);
     dispatch(runtime, json!({"type":"device_start"}));
     runtime.ingest_ble_chunk(&file_head(file_id, 0), NOW);
-    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap().clone();
+    let id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id().to_owned()).next().unwrap();
     dispatch(runtime, json!({"type":"request_quit"}));
     runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW);
     id
@@ -461,7 +461,7 @@ fn disconnected_offline_pull_blocks_quit_until_reconnected_and_saved() {
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     assert_eq!(quit_phase(&runtime), "ready");
     assert!(runtime.device.test_session().has_disk_custody(914));
-    let id = runtime.query_records(RecordQuery::All).into_iter().map(|r| &r.aggregate.recording_id).next().unwrap();
+    let id = runtime.query_headers(RecordQuery::All).into_iter().map(|r| r.id()).next().unwrap();
     let mut packet = [0; OPUS_FRAME_BYTES];
     packet[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
     assert_eq!(

@@ -73,15 +73,12 @@ fn finish(runtime: &mut KoeRuntime) {
 }
 
 fn asset_id(runtime: &KoeRuntime, count: u32) -> &str {
-    let records = runtime.query_records(RecordQuery::All);
+    let records = runtime.query_headers(RecordQuery::All);
     assert_eq!(records.len(), 1, "{}", runtime.snapshot(NOW));
     let record = records[0];
-    assert_eq!(record.aggregate.file_id, FILE_ID);
-    assert_eq!(
-        record.aggregate.duration_ms,
-        (u64::from(count) * 20).max(400)
-    );
-    &record.aggregate.recording_id
+    assert_eq!(record.file_id(), FILE_ID);
+    assert_eq!(record.duration_ms(), (u64::from(count) * 20).max(400));
+    record.id()
 }
 
 fn padded_frame(packet: &[u8]) -> [u8; OPUS_FRAME_BYTES] {

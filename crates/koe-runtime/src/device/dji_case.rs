@@ -4,17 +4,16 @@ mod case_import;
 use self::case_import::{
     clean_verified_volume_files, recording_timestamp, ImportCache, ImportWorker, MountedCase,
 };
-use super::{transact_store, DeviceHub};
+use super::{transact_store_record, DeviceHub};
 use crate::command::{DjiVolumeBatch, DjiVolumeDescriptor, TrackTranscriptionSpec};
 use koe_client_base::atomic_fs::{reject_symlink_path, write_atomic_private};
 use koe_client_services::{
-    product_store::ProductStore,
+    product_store::{ProductStore, RecordHeader},
     recording_assets::{self, ImportedRecording},
 };
 use koe_engine::dji::{align, import};
 use koe_engine::product::{
-    AllDaySegment, CaptureLaneRecord, CaptureSpan, ProductRecord, RecordMode, RecordOrigin,
-    SpeechEngine,
+    AllDaySegment, CaptureLaneRecord, CaptureSpan, RecordMode, RecordOrigin, SpeechEngine,
 };
 use koe_engine::wav::{pcm16_wave_mono_window, pcm_wave_format_and_frames};
 use serde::{Deserialize, Serialize};
@@ -491,18 +490,21 @@ impl DjiCase {
         }))
     }
 
-    fn available_backup_lane(&self, lanes: &[CaptureLaneRecord], slot: Option<u8>) -> Option<&'static str> {
-        let mut backups = lanes.iter().filter(|lane| lane.is_dji_backup());
-        let Some(first) = backups.next() else {
+    fn available_backup_lane(
+        &self,
+        backups: &[(&str, Option<&str>)],
+        slot: Option<u8>,
+    ) -> Option<&'static str> {
+        let Some(&(first_lane, first_asset)) = backups.first() else {
             return Some(if slot == Some(2) { "dji_backup_tx2" } else { "dji_backup" });
         };
-        if backups.next().is_some() {
+        if backups.len() > 1 {
             return None;
         }
-        match (first.lane.as_str(), slot) {
+        match (first_lane, slot) {
             ("dji_backup", Some(incoming @ (1 | 2))) => {
                 // Older stores attached either transmitter under the unqualified name.
-                let previous = first.asset_id.as_ref().and_then(|id| self.preferences.imported_tx_meta.get(id));
+                let previous = first_asset.and_then(|id| self.preferences.imported_tx_meta.get(id));
                 if previous.is_some_and(|m| m.slot == incoming) {
                     None
                 } else {
@@ -513,6 +515,23 @@ impl DjiCase {
             ("dji_backup_tx1", Some(2)) => Some("dji_backup_tx2"),
             _ => None,
         }
+    }
+
+    pub(super) fn verified_local_count(&self) -> usize {
+        self.preferences.verified_local_sha256.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_record_verified_local_sha256(
+        &mut self,
+        root: &Path,
+        id: &str,
+        sha256: &str,
+    ) -> Result<(), String> {
+        let mut next = self.preferences.clone();
+        next.verified_local_sha256
+            .insert(id.to_owned(), sha256.to_owned());
+        self.save_preferences(root, next)
     }
 
     fn recording_source(&self, id: &str) -> Option<DjiRecordingSource> {
@@ -586,21 +605,19 @@ impl DjiCase {
     }
     fn transcription_tracks(
         &self,
-        record: &ProductRecord,
+        record: &RecordHeader,
     ) -> Option<Vec<TrackTranscriptionSpec>> {
         let primary_slot = self.primary_tx_slot();
-        let tx_lanes: Vec<&CaptureLaneRecord> = record
-            .capture_lanes
-            .iter()
-            .filter(|lane| {
-                matches!(lane.lane.as_str(), "dji_tx1" | "dji_tx2") && lane.asset_id.is_some()
-            })
+        let tx_lanes: Vec<CaptureLaneRecord> = record
+            .dji_tx_lanes()
+            .into_iter()
+            .filter(|lane| lane.asset_id.is_some())
             .collect();
         if !tx_lanes.is_empty() {
             let specs: Vec<TrackTranscriptionSpec> = tx_lanes
                 .into_iter()
                 .filter_map(|lane| {
-                    let asset_id = lane.asset_id.clone()?;
+                    let asset_id = lane.asset_id?;
                     let slot = if lane.lane == "dji_tx2" { 2u8 } else { 1u8 };
                     let offset_ms = lane
                         .timeline
@@ -618,13 +635,9 @@ impl DjiCase {
                 return Some(specs);
             }
         }
-        if self
-            .preferences
-            .imported_tx_meta
-            .contains_key(&record.aggregate.recording_id)
-        {
+        if self.preferences.imported_tx_meta.contains_key(record.id()) {
             return Some(vec![TrackTranscriptionSpec {
-                asset_id: record.aggregate.recording_id.clone(),
+                asset_id: record.id().to_owned(),
                 offset_ms: 0,
                 speaker: import::DJI_PRIMARY_SPEAKER_LABEL.to_owned(),
             }]);
@@ -893,10 +906,12 @@ impl DjiCase {
             .and_then(|s| s.to_str())
             .and_then(import::parse_dji_tx_info);
         self.remember_case_file(ctx.root, record, tx_info)?;
-        if ctx.store.record(id).is_some()
-            || ctx.store.query_records(RecordQuery::Live).into_iter().any(|existing| {
-                existing.capture_lanes.iter().any(|l| l.references_dji_asset(id))
-            })
+        if ctx.store.record_header(id).is_some()
+            || ctx
+                .store
+                .query_headers(RecordQuery::Live)
+                .into_iter()
+                .any(|existing| existing.references_dji_asset(id))
         {
             return Ok(false);
         }
@@ -907,17 +922,18 @@ impl DjiCase {
         // Never attach to an in-flight active capture whose final `save_microphone` will overwrite lanes.
         let live_candidates: Vec<import::LiveRecordingWindow> = ctx
             .store
-            .query_records(RecordQuery::Live)
+            .query_headers(RecordQuery::Live)
             .into_iter()
             .filter(|existing| {
-                existing.origin == RecordOrigin::Microphone
-                    && !(ctx.is_active_mic_record)(&existing.aggregate.recording_id)
-                    && self.available_backup_lane(&existing.capture_lanes, slot).is_some()
+                existing.origin() == RecordOrigin::Microphone
+                    && !(ctx.is_active_mic_record)(existing.id())
+                    && self
+                        .available_backup_lane(&existing.dji_backup_lanes(), slot)
+                        .is_some()
             })
             .map(|existing| {
-                import::LiveRecordingWindow::from_capture(
-                    existing,
-                    self.preferences.dji_live_records.contains(&existing.aggregate.recording_id),
+                existing.live_recording_window(
+                    self.preferences.dji_live_records.contains(existing.id()),
                 )
             })
             .collect();
@@ -926,11 +942,14 @@ impl DjiCase {
             import::match_overlapping_live_recording(created, record.duration_ms, &live_candidates)
         {
             let target_id = overlap.record_id;
-            let existing = ctx
-                .store
-                .record(&target_id)
-                .ok_or("目标录音不存在")?
-                .clone();
+            let backup_lane_name = {
+                let existing = ctx.store.record_header(&target_id).ok_or("目标录音不存在")?;
+                self.available_backup_lane(&existing.dji_backup_lanes(), slot)
+                    .ok_or("备份音轨已占用")?
+            };
+            let existing = ctx.store.record(&target_id).ok_or("目标录音不存在")?;
+            let existing_duration_ms = existing.aggregate.duration_ms;
+            let existing_created = existing.aggregate.created_at_epoch_sec;
             let mut lanes = existing.capture_lanes.clone();
             if lanes.is_empty() {
                 if let Ok(primary_path) = recording_assets::audio_path(ctx.root, &target_id) {
@@ -940,7 +959,7 @@ impl DjiCase {
                             lane: "microphone".into(),
                             asset_id: Some(target_id.clone()),
                             sample_rate: Some(primary_rate),
-                            duration_ms: existing.aggregate.duration_ms,
+                            duration_ms: existing_duration_ms,
                             interruption: None,
                             timeline: Vec::new(),
                         });
@@ -956,10 +975,7 @@ impl DjiCase {
                 )
             });
             lanes.push(CaptureLaneRecord {
-                lane: self
-                    .available_backup_lane(&existing.capture_lanes, slot)
-                    .ok_or("备份音轨已占用")?
-                    .into(),
+                lane: backup_lane_name.into(),
                 asset_id: Some(id.clone()),
                 sample_rate: Some(record.sample_rate.unwrap_or(48_000)),
                 duration_ms: record.duration_ms,
@@ -967,19 +983,22 @@ impl DjiCase {
                 timeline: Vec::new(),
             });
             let backup_end_ms = created.saturating_mul(1_000).saturating_add(record.duration_ms);
-            let live_start_ms = existing.aggregate.created_at_epoch_sec.saturating_mul(1_000);
-            let full_duration = existing
-                .aggregate
-                .duration_ms
+            let live_start_ms = existing_created.saturating_mul(1_000);
+            let full_duration = existing_duration_ms
                 .max(record.duration_ms)
                 .max(backup_end_ms.saturating_sub(live_start_ms));
-            transact_store(ctx.store, &mut update.store_reopen_required, |w| {
-                if full_duration > existing.aggregate.duration_ms {
-                    w.finish_capture(&target_id, full_duration, &[])?;
-                }
-                w.set_capture_lanes(&target_id, lanes)?;
-                Ok(())
-            })?;
+            transact_store_record(
+                ctx.store,
+                &mut update.store_reopen_required,
+                &target_id,
+                |w| {
+                    if full_duration > existing_duration_ms {
+                        w.finish_capture(&target_id, full_duration, &[])?;
+                    }
+                    w.set_capture_lanes(&target_id, lanes)?;
+                    Ok(())
+                },
+            )?;
             update.notice = Some(if tail_recovered {
                 format!(
                     "已将重叠的 DJI 内录挂载为备份音轨，并补全 {} 秒离桌尾段",
@@ -1003,34 +1022,31 @@ impl DjiCase {
         if let Some(incoming_info) = tx_info.filter(|info| (1..=2).contains(&info.slot)) {
             let tx_candidates: Vec<import::TxRecordingWindow> = ctx
                 .store
-                .query_records(RecordQuery::Live)
+                .query_headers(RecordQuery::Live)
                 .into_iter()
                 .filter(|existing| {
-                    existing.origin == RecordOrigin::ImportedAudio
-                        && (!authorized_cloud || existing.speech_engine == Some(SpeechEngine::Cloud))
-                        && existing.aggregate.spine.is_empty()
+                    existing.origin() == RecordOrigin::ImportedAudio
+                        && (!authorized_cloud || existing.is_bound_to_cloud_speech())
+                        && existing.segment_count() == 0
                         && !existing.has_pending_analysis()
-                        && !existing
-                            .capture_lanes
-                            .iter()
-                            .any(|l| matches!(l.lane.as_str(), "dji_tx1" | "dji_tx2"))
+                        && !existing.has_dji_tx_lanes()
                 })
                 .filter_map(|existing| {
                     let (slot, variant) = self
                         .preferences
                         .imported_tx_meta
-                        .get(&existing.aggregate.recording_id)
+                        .get(existing.id())
                         .map(|m| (m.slot, m.parsed_variant()))
                         .or_else(|| {
-                            import::parse_dji_tx_info(&existing.title)
+                            import::parse_dji_tx_info(existing.title())
                                 .map(|info| (info.slot, info.variant))
                         })?;
                     Some(import::TxRecordingWindow {
-                        record_id: existing.aggregate.recording_id.clone(),
+                        record_id: existing.id().to_owned(),
                         slot,
                         variant,
-                        start_epoch_sec: existing.aggregate.created_at_epoch_sec,
-                        duration_ms: existing.aggregate.duration_ms,
+                        start_epoch_sec: existing.created_at_epoch_sec(),
+                        duration_ms: existing.duration_ms(),
                     })
                 })
                 .collect();
@@ -1043,17 +1059,20 @@ impl DjiCase {
                 &tx_candidates,
             ) {
                 let target_id = tx_overlap.record_id;
-                let existing = ctx
-                    .store
-                    .record(&target_id)
-                    .ok_or("目标录音不存在")?
-                    .clone();
+                let (existing_created, existing_duration_ms, existing_lanes) = {
+                    let existing = ctx.store.record(&target_id).ok_or("目标录音不存在")?;
+                    (
+                        existing.aggregate.created_at_epoch_sec,
+                        existing.aggregate.duration_ms,
+                        existing.capture_lanes.clone(),
+                    )
+                };
                 let existing_path = recording_assets::audio_path(ctx.root, &target_id)?;
                 let incoming_path = recording_assets::audio_path(ctx.root, id)?;
                 let alignment = align_dual_tx_wavs(
                     &existing_path,
-                    existing.aggregate.created_at_epoch_sec.saturating_mul(1_000),
-                    existing.aggregate.duration_ms,
+                    existing_created.saturating_mul(1_000),
+                    existing_duration_ms,
                     &incoming_path,
                     created.saturating_mul(1_000),
                     record.duration_ms,
@@ -1078,7 +1097,7 @@ impl DjiCase {
                     tx_overlap.existing_slot,
                     &target_id,
                     &existing_path,
-                    existing.aggregate.duration_ms,
+                    existing_duration_ms,
                     existing_offset_ns,
                     None,
                 );
@@ -1097,8 +1116,7 @@ impl DjiCase {
                 };
                 // Preserve any unrelated existing lanes (none expected for imported audio).
                 lanes.extend(
-                    existing
-                        .capture_lanes
+                    existing_lanes
                         .into_iter()
                         .filter(|l| !matches!(l.lane.as_str(), "dji_tx1" | "dji_tx2")),
                 );
@@ -1111,14 +1129,19 @@ impl DjiCase {
                             .map_or(l.duration_ms, |ns| ns / 1_000_000)
                     })
                     .max()
-                    .unwrap_or(existing.aggregate.duration_ms.max(record.duration_ms));
-                transact_store(ctx.store, &mut update.store_reopen_required, |w| {
-                    if full_duration > existing.aggregate.duration_ms {
-                        w.finish_capture(&target_id, full_duration, &[])?;
-                    }
-                    w.set_capture_lanes(&target_id, lanes)?;
-                    Ok(())
-                })?;
+                    .unwrap_or(existing_duration_ms.max(record.duration_ms));
+                transact_store_record(
+                    ctx.store,
+                    &mut update.store_reopen_required,
+                    &target_id,
+                    |w| {
+                        if full_duration > existing_duration_ms {
+                            w.finish_capture(&target_id, full_duration, &[])?;
+                        }
+                        w.set_capture_lanes(&target_id, lanes)?;
+                        Ok(())
+                    },
+                )?;
                 if local {
                     self.remember_local_import(ctx.root, &target_id)?;
                 }
@@ -1142,13 +1165,25 @@ impl DjiCase {
             self.remember_local_import(ctx.root, id)?;
         }
         let target_mode = import::route_dji_import_mode(record.duration_ms);
-        let all_day_run_id = (target_mode == RecordMode::AllDay).then(|| {
+        let all_day_segment = (target_mode == RecordMode::AllDay).then(|| {
             let date_tag = crate::observability::env::local_date_with_offset(created, ctx.tz_offset)
                 .map(|d| d.format("%Y%m%d").to_string())
                 .unwrap_or_else(|| "unknown".into());
-            format!("dji-day-{date_tag}")
+            let run_id = format!("dji-day-{date_tag}");
+            let next_ordinal = ctx
+                .store
+                .query_headers(RecordQuery::All)
+                .into_iter()
+                .filter_map(|r| r.all_day_ordinal_in_run(&run_id))
+                .max()
+                .unwrap_or(0)
+                + 1;
+            AllDaySegment {
+                run_id,
+                ordinal: next_ordinal,
+            }
         });
-        transact_store(ctx.store, &mut update.store_reopen_required, |w| {
+        transact_store_record(ctx.store, &mut update.store_reopen_required, id, |w| {
             w.insert_record(
                 id.clone(),
                 record.title.clone(),
@@ -1157,23 +1192,8 @@ impl DjiCase {
                 created,
                 record.duration_ms,
             )?;
-            if let Some(run_id) = &all_day_run_id {
-                let next_ordinal = w
-                    .records()
-                    .values()
-                    .filter_map(|r| r.all_day.as_ref())
-                    .filter(|seg| seg.run_id == *run_id)
-                    .map(|seg| seg.ordinal)
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                w.group_all_day(
-                    id,
-                    AllDaySegment {
-                        run_id: run_id.clone(),
-                        ordinal: next_ordinal,
-                    },
-                )?;
+            if let Some(segment) = all_day_segment {
+                w.group_all_day(id, segment)?;
             }
             if local || authorized_cloud {
                 w.bind_speech_engine(id, engine.clone())?;
@@ -1198,7 +1218,7 @@ impl DeviceHub {
 
     pub(crate) fn dji_transcription_tracks(
         &self,
-        record: &ProductRecord,
+        record: &RecordHeader,
     ) -> Option<Vec<TrackTranscriptionSpec>> {
         self.dji_case.transcription_tracks(record)
     }
@@ -1267,12 +1287,11 @@ impl DeviceHub {
             expected_count,
             confirm_token,
             |expected_id| {
-                store.record(expected_id).is_some_and(|r| r.is_live())
-                    || store.query_records(RecordQuery::Live).into_iter().any(|r| {
-                        r.capture_lanes
-                            .iter()
-                            .any(|l| l.references_dji_asset(expected_id))
-                    })
+                store.record_header(expected_id).is_some_and(RecordHeader::is_live)
+                    || store
+                        .query_headers(RecordQuery::Live)
+                        .into_iter()
+                        .any(|r| r.references_dji_asset(expected_id))
             },
         )?;
         Ok(Some(if deleted_count > 0 && preserved_count == 0 {

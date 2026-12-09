@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
@@ -10,6 +11,7 @@ use koe_engine::hash::sha256;
 use koe_engine::product::ProductWorkspace;
 
 use super::codec;
+use super::header::RecordHeader;
 use super::sqlite::{
     reject_db_family_symlinks, repair_private_permissions, repair_private_permissions_if_present,
     SqliteBackend, MIGRATION_COMPLETE, SCHEMA_VERSION,
@@ -23,9 +25,9 @@ const LEGACY_SEARCH_CACHE_FILE: &str = "search-index.cache";
 
 static BACKUP_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub(super) fn open_or_migrate(
-    directory: &Path,
-) -> Result<(SqliteBackend, ProductWorkspace), StoreError> {
+pub(super) type OpenedWorkspace = (SqliteBackend, ProductWorkspace, BTreeMap<String, RecordHeader>);
+
+pub(super) fn open_or_migrate(directory: &Path) -> Result<OpenedWorkspace, StoreError> {
     let db_path = directory.join(WORKSPACE_DB_FILE);
     let legacy_path = directory.join(PRODUCT_WORKSPACE_FILE);
     let backup_path = directory.join(LEGACY_WORKSPACE_BACKUP_FILE);
@@ -40,14 +42,14 @@ pub(super) fn open_or_migrate(
         let backend = SqliteBackend::open_existing(&db_path)?;
         match backend.read_migration_header() {
             Ok((version, state)) if version == SCHEMA_VERSION && state == MIGRATION_COMPLETE => {
-                let workspace = backend.load_workspace()?;
+                let (meta, headers) = backend.load_headers_and_meta()?;
                 backend.enable_wal(&db_path)?;
                 repair_private_permissions_if_present(&backup_path)?;
                 if legacy_path.exists() && backup_path.exists() {
                     remove_if_present(&legacy_path);
                     remove_if_present(&directory.join(LEGACY_SEARCH_CACHE_FILE));
                 }
-                return Ok((backend, workspace));
+                return Ok((backend, meta, headers));
             }
             Ok((_, state)) if state != MIGRATION_COMPLETE && legacy_path.exists() => {
                 drop(backend);
@@ -73,10 +75,7 @@ pub(super) fn open_or_migrate(
     create_fresh_staged(directory, &db_path)
 }
 
-fn create_fresh_staged(
-    directory: &Path,
-    db_path: &Path,
-) -> Result<(SqliteBackend, ProductWorkspace), StoreError> {
+fn create_fresh_staged(directory: &Path, db_path: &Path) -> Result<OpenedWorkspace, StoreError> {
     let workspace = ProductWorkspace::new();
     let staging_path = directory.join(STAGING_DB_FILE);
     remove_db_family(&staging_path);
@@ -98,7 +97,7 @@ fn create_fresh_staged(
 
     let backend = SqliteBackend::open_existing(db_path)?;
     backend.enable_wal(db_path)?;
-    Ok((backend, workspace))
+    Ok((backend, workspace, BTreeMap::new()))
 }
 
 fn migrate_legacy_json(
@@ -106,7 +105,7 @@ fn migrate_legacy_json(
     legacy_path: &Path,
     backup_path: &Path,
     db_path: &Path,
-) -> Result<(SqliteBackend, ProductWorkspace), StoreError> {
+) -> Result<OpenedWorkspace, StoreError> {
     let raw = read_checked_string(legacy_path)?;
     let decoded = codec::decode(&raw)?;
 
@@ -132,7 +131,12 @@ fn migrate_legacy_json(
     let backend = SqliteBackend::open_existing(db_path)?;
     backend.enable_wal(db_path)?;
     repair_private_permissions_if_present(backup_path)?;
-    Ok((backend, decoded))
+    let (meta, entries) = decoded.split_records();
+    let headers = entries
+        .into_iter()
+        .map(|(id, (record, version))| (id, RecordHeader::from_record(&record, version)))
+        .collect();
+    Ok((backend, meta, headers))
 }
 
 fn ensure_verified_backup(

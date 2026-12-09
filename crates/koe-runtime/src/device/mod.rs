@@ -15,7 +15,7 @@ use crate::observability::{
     env::RuntimeEnv,
     flight_recorder::{FlightRecorder, ScrubbedBleFrame},
 };
-use koe_client_services::product_store::ProductStore;
+use koe_client_services::product_store::{ProductStore, RecordHeader};
 use koe_engine::{
     commands::DeviceCommands,
     frame::DecodedPacket,
@@ -821,7 +821,7 @@ impl DeviceHub {
                     record_id: entry
                         .filter(|entry| entry.synced)
                         .and_then(|entry| entry.latest_record)
-                        .map(|record| record.aggregate.recording_id.as_str()),
+                        .map(RecordHeader::id),
                 }
             })
             .collect();
@@ -894,14 +894,35 @@ impl DeviceHub {
             guide: self.guide_dto(),
         }
     }
+    pub(crate) fn dji_verified_local_count(&self) -> usize {
+        self.dji_case.verified_local_count()
+    }
+
+    pub(crate) fn projection_in_flight_key(&self) -> DeviceInFlightKey {
+        let status = self.session.status();
+        let finalized = self
+            .finalized
+            .iter()
+            .map(|r| (r.entry.id, r.ogg_opus_bytes.len()))
+            .collect();
+        (
+            status.downloading_file_id,
+            status.realtime_file_id,
+            self.session.transfer.file_id,
+            finalized,
+        )
+    }
 }
 
-pub(super) fn transact_store<T>(
+pub(crate) type DeviceInFlightKey = (Option<u32>, Option<u32>, u32, Vec<(u32, usize)>);
+
+pub(super) fn transact_store_record<T>(
     store: &mut ProductStore,
     reopen_required: &mut bool,
+    record_id: &str,
     change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
 ) -> Result<T, String> {
-    store.transact(change).map_err(|e| {
+    store.transact_record(record_id, change).map_err(|e| {
         if matches!(
             e,
             koe_client_services::product_store::StoreError::CommitUncertain(_)
@@ -972,5 +993,14 @@ impl DeviceHub {
 
     pub(crate) fn test_invalidate_audio_inventory(&self) {
         self.invalidate_audio_inventory_cache();
+    }
+
+    pub(crate) fn test_record_verified_local_sha256(
+        &mut self,
+        root: &Path,
+        id: &str,
+        sha256: &str,
+    ) -> Result<(), String> {
+        self.dji_case.test_record_verified_local_sha256(root, id, sha256)
     }
 }

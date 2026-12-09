@@ -1136,8 +1136,8 @@ fn assert_bean_disconnect_preserves_deferred_audio_and_marks(file_done: bool) {
         packet[..tone.len()].copy_from_slice(tone);
     }
     for (record, raw, marks) in [
-        (records[1], prefix, &[299_980][..]),
-        (records[2], tail, &[0, 40][..]),
+        (&records[1], prefix, &[299_980][..]),
+        (&records[2], tail, &[0, 40][..]),
     ] {
         assert_eq!(record.aggregate.bookmarks, marks);
         let id = &record.aggregate.recording_id;

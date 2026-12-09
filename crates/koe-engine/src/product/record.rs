@@ -790,9 +790,26 @@ impl ProductRecord {
         Ok(())
     }
 
+    /// Returns the active transcription request key if this recording is currently transcribing.
+    #[must_use]
+    pub const fn pending_transcription_key(&self) -> Option<&RequestKey> {
+        match &self.analysis {
+            AnalysisState::Pending {
+                key,
+                stage: AnalysisStage::Transcribing,
+            } => Some(key),
+            _ => None,
+        }
+    }
+
     /// Reconstructs a pure record from persisted values, validating all local references.
     pub fn restore(state: RestoredProductRecord) -> Result<Self, ProductError> {
         Self::restore_inner(state, RestoreMinutes::PreParsed)
+    }
+
+    /// Restores a single persisted boundary record in one validation pass.
+    pub fn restore_persisted(input: PersistedProductRecord) -> Result<Self, ProductError> {
+        Self::restore_persisted_record(input)
     }
 
     pub(super) fn restore_persisted_record(
