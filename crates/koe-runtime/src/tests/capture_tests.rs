@@ -24,6 +24,15 @@ pub(super) const FILE_NONCE: [u8; 16] = [0x23; 16];
 const FIRST: &str = "The first live sentence.";
 const REVISED: &str = "The corrected live sentence.";
 
+fn workspace_disk_contains(dir: &std::path::Path, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    ["workspace.db", "workspace.db-wal"].iter().any(|name| {
+        fs::read(dir.join(name))
+            .map(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+            .unwrap_or(false)
+    })
+}
+
 pub(super) struct Sandbox(pub(super) PathBuf);
 impl Sandbox {
     pub(super) fn new() -> Self {
@@ -213,11 +222,7 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
     assert_eq!(before_stop["liveCaption"]["text"], FIRST);
     assert_eq!(before_stop["device"]["busy"], true);
     assert!(before_stop["detail"]["audioPath"].is_null());
-    assert!(
-        fs::read_to_string(dir.0.join("product-workspace.json"))
-            .unwrap()
-            .contains(FIRST)
-    );
+    assert!(workspace_disk_contains(&dir.0, FIRST));
 
     let other = command(
         &mut runtime,
@@ -610,9 +615,7 @@ fn live_head_with_zero_size_creates_record_immediately_and_hardware_stop_finaliz
         "interim sentence must not bump workspace revision"
     );
     assert!(
-        !fs::read_to_string(dir.0.join("product-workspace.json"))
-            .unwrap()
-            .contains(FIRST),
+        !workspace_disk_contains(&dir.0, FIRST),
         "interim sentence must not persist to disk"
     );
     assert!(snap_interim["device"]["liveDurationMs"].as_u64().unwrap() >= 20);
@@ -878,11 +881,7 @@ fn local_only_words_are_durable_before_hardware_stop() {
             .text,
         "离线实时文字。"
     );
-    assert!(
-        fs::read_to_string(dir.0.join("product-workspace.json"))
-            .unwrap()
-            .contains("离线实时文字。")
-    );
+    assert!(workspace_disk_contains(&dir.0, "离线实时文字。"));
     assert!(runtime.device.test_session().status().has_active_file);
     local_result(&mut runtime, operation, "离线实时文字。", 0, true);
     assert_eq!(
@@ -957,9 +956,10 @@ fn local_final_and_finish_wait_for_storage_and_old_callbacks_cannot_touch_new_ca
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
     let (id, operation) = start_local(&mut runtime, 920);
     runtime.ingest_ble_chunk(&rx(0x0a, &920u32.to_le_bytes()), NOW);
-    let path = dir.0.join("product-workspace.json");
-    fs::rename(&path, dir.0.join("original.json")).unwrap();
-    fs::create_dir(&path).unwrap();
+    let block = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked storage",
+    );
     runtime.dispatch_json(&json!({"type":"local_asr_result","operationId":operation,"text":"等待保存的尾句。","startMs":0,"endMs":20,"isFinal":true}).to_string(), NOW);
     runtime.dispatch_json(
         &json!({"type":"local_asr_finished","operationId":operation}).to_string(),
@@ -974,8 +974,7 @@ fn local_final_and_finish_wait_for_storage_and_old_callbacks_cannot_touch_new_ca
             .is_empty()
     );
     assert_eq!(runtime.snapshot(NOW)["liveCaption"]["recordId"], id);
-    fs::remove_dir(&path).unwrap();
-    fs::rename(dir.0.join("original.json"), &path).unwrap();
+    drop(block);
     runtime.poll_timers(0, NOW);
     assert_eq!(
         runtime
@@ -1083,9 +1082,10 @@ fn local_result_queue_overflow_keeps_accepted_finals_until_storage_recovers() {
     let (id, operation) = start_local(&mut runtime, 940);
     runtime.ingest_ble_chunk(&rx(0x0a, &940u32.to_le_bytes()), NOW);
     local_effects(&mut runtime);
-    let path = dir.0.join("product-workspace.json");
-    fs::rename(&path, dir.0.join("original.json")).unwrap();
-    fs::create_dir(&path).unwrap();
+    let block = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked storage",
+    );
     let text = "字".repeat(10_000);
     for start in [0, 20, 40] {
         runtime.dispatch_json(&json!({"type":"local_asr_result","operationId":operation,"text":text,"startMs":start,"endMs":start+20,"isFinal":true}).to_string(), NOW);
@@ -1099,8 +1099,7 @@ fn local_result_queue_overflow_keeps_accepted_finals_until_storage_recovers() {
             .spine
             .is_empty()
     );
-    fs::remove_dir(&path).unwrap();
-    fs::rename(dir.0.join("original.json"), &path).unwrap();
+    drop(block);
     runtime.poll_timers(0, NOW);
     let record = runtime.record(&id).unwrap();
     assert_eq!(record.aggregate.spine.len(), 2);
@@ -1488,11 +1487,10 @@ fn cloud_interim_sentences_do_not_persist_or_wipe_live_minutes() {
     assert_eq!(record.aggregate.spine.first().unwrap().text, FIRST);
     assert_eq!(record.aggregate.minutes.as_ref(), Some(&minutes));
     assert!(matches!(record.live_summary, AnalysisState::Ready { .. }));
-    assert!(
-        !fs::read_to_string(dir.0.join("product-workspace.json"))
-            .unwrap()
-            .contains("Interim revision must stay transient")
-    );
+    assert!(!workspace_disk_contains(
+        &dir.0,
+        "Interim revision must stay transient"
+    ));
 
     command(
         &mut runtime,

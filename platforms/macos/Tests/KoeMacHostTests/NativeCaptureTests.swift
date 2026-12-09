@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import Koe
 @testable import KoeAppleCore
@@ -177,18 +178,27 @@ final class NativeCaptureIntegrationTests: XCTestCase {
             await self.awaitRecording(store)
             let id = try XCTUnwrap(store.snapshot.microphone?.recordId)
             source.receive?([1, 2]); capture.apply()
-            let metadata = root.appendingPathComponent("product-workspace.json")
-            try FileManager.default.removeItem(at: metadata)
-            try FileManager.default.createDirectory(at: metadata, withIntermediateDirectories: false)
+            let dbPath = root.appendingPathComponent("workspace.db").path
+            var blocker: OpaquePointer?
+            XCTAssertEqual(sqlite3_open_v2(dbPath, &blocker, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+            XCTAssertEqual(sqlite3_exec(blocker, "BEGIN IMMEDIATE;", nil, nil, nil), SQLITE_OK)
+            defer {
+                if let blocker {
+                    sqlite3_exec(blocker, "ROLLBACK;", nil, nil, nil)
+                    sqlite3_close(blocker)
+                }
+            }
             store.send(.requestQuit); capture.apply()
             XCTAssertEqual(store.snapshot.lifecycle?.quitPhase, "blocked")
             XCTAssertEqual(store.snapshot.records.map(\.id), [id])
             store.send(.cancelQuit)
             XCTAssertEqual(store.snapshot.lifecycle?.quitPhase, "running")
-            try FileManager.default.removeItem(at: metadata)
+            XCTAssertEqual(sqlite3_exec(blocker, "ROLLBACK;", nil, nil, nil), SQLITE_OK)
+            sqlite3_close(blocker)
+            blocker = nil
             store.pollTimers(elapsedMs: 250)
             XCTAssertEqual(store.snapshot.microphone?.recordId, id)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: metadata.path))
+            XCTAssertTrue(try SavedCapture.read(root).captureLanes.isEmpty)
             store.send(.captureAction(action: .retrySave))
             XCTAssertNil(store.snapshot.microphone)
             XCTAssertEqual(store.snapshot.records.map(\.id), [id])

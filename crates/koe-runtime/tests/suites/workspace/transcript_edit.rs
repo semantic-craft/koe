@@ -1318,9 +1318,10 @@ fn persisted_workspace_messy_speakers_normalize_on_reopen_without_bumping_edit_r
         snap["selectedRecordId"].as_str().unwrap().to_owned()
     };
 
-    let ws_path = dir.0.join("product-workspace.json");
-    let mut persisted: Value =
-        serde_json::from_str(&fs::read_to_string(&ws_path).unwrap()).unwrap();
+    let mut persisted: Value = {
+        let store = koe_client_services::product_store::ProductStore::open(&dir.0).unwrap();
+        serde_json::from_str(&store.export_json().unwrap()).unwrap()
+    };
     let rec_json = persisted["records"]
         .as_array_mut()
         .unwrap()
@@ -1328,7 +1329,15 @@ fn persisted_workspace_messy_speakers_normalize_on_reopen_without_bumping_edit_r
         .find(|r| r["id"].as_str() == Some(record_id.as_str()))
         .unwrap();
     rec_json["segments"][0]["speaker"] = json!(messy_speaker);
-    fs::write(&ws_path, persisted.to_string()).unwrap();
+    for name in [
+        "workspace.db",
+        "workspace.db-wal",
+        "workspace.db-shm",
+        "product-workspace.json.bak",
+    ] {
+        let _ = fs::remove_file(dir.0.join(name));
+    }
+    fs::write(dir.0.join("product-workspace.json"), persisted.to_string()).unwrap();
 
     let runtime = dir.open();
     let record = runtime.record(&record_id).unwrap();

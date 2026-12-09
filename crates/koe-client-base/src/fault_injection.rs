@@ -22,23 +22,24 @@ pub enum FsFaultPoint {
     AtomicSync,
     /// Before renaming an atomic temporary file over its target path.
     AtomicRename,
-    /// During directory `sync_all` after atomic rename in `ProductStore::commit`.
+    /// During directory `sync_all` after atomic commit in `ProductStore::commit`.
     StoreDirSync,
-    /// Before refreshing the derived workspace search index.
-    SearchIndexCacheWrite,
-    /// Before removing an obsolete workspace search index cache.
-    SearchIndexCacheRemove,
     /// After writing PCM payload bytes but before checkpointing WAV header in `CaptureAsset::append`.
     CaptureAssetAppend,
     /// Before sealing/publishing a capture asset in `CaptureAsset::publish`.
     CaptureAssetPublish,
 }
 
+enum FaultBehavior {
+    OneShot(Option<Box<dyn FnOnce() -> io::Result<()>>>),
+    Persistent(String),
+}
+
 struct ArmedFault {
     id: u64,
     point: FsFaultPoint,
     remaining_skips: usize,
-    action: Option<Box<dyn FnOnce() -> io::Result<()>>>,
+    behavior: FaultBehavior,
 }
 
 thread_local! {
@@ -77,6 +78,11 @@ pub fn arm_fs_fault(
     arm_fs_action(point, skip_hits, move || Err(io::Error::other(message)))
 }
 
+/// Arms a persistent thread-local fault at `point` that fails every hit until dropped.
+pub fn arm_persistent_fs_fault(point: FsFaultPoint, message: impl Into<String>) -> FsFaultGuard {
+    arm_entry(point, 0, FaultBehavior::Persistent(message.into()))
+}
+
 /// Runs a one-shot callback on the current thread at a filesystem boundary.
 pub fn run_at_fs_fault(point: FsFaultPoint, action: impl FnOnce() + 'static) -> FsFaultGuard {
     arm_fs_action(point, 0, move || {
@@ -90,6 +96,10 @@ fn arm_fs_action(
     skip_hits: usize,
     action: impl FnOnce() -> io::Result<()> + 'static,
 ) -> FsFaultGuard {
+    arm_entry(point, skip_hits, FaultBehavior::OneShot(Some(Box::new(action))))
+}
+
+fn arm_entry(point: FsFaultPoint, skip_hits: usize, behavior: FaultBehavior) -> FsFaultGuard {
     let id = NEXT_GUARD_ID.fetch_add(1, Ordering::Relaxed);
     let inserted = THREAD_FAULTS
         .try_with(|cell| {
@@ -98,7 +108,7 @@ fn arm_fs_action(
                     id,
                     point,
                     remaining_skips: skip_hits,
-                    action: Some(Box::new(action)),
+                    behavior,
                 });
                 true
             } else {
@@ -127,20 +137,32 @@ pub fn check(point: FsFaultPoint) -> io::Result<()> {
 
 #[cold]
 fn check_slow(point: FsFaultPoint) -> io::Result<()> {
-    let triggered = THREAD_FAULTS
+    let triggered: Option<Box<dyn FnOnce() -> io::Result<()>>> = THREAD_FAULTS
         .try_with(|cell| {
             let Ok(mut faults) = cell.try_borrow_mut() else {
                 return None;
             };
             for entry in faults.iter_mut() {
-                if entry.point != point || entry.action.is_none() {
+                if entry.point != point {
                     continue;
                 }
-                if entry.remaining_skips > 0 {
-                    entry.remaining_skips -= 1;
-                    return None;
+                match &mut entry.behavior {
+                    FaultBehavior::OneShot(slot) => {
+                        if slot.is_none() {
+                            continue;
+                        }
+                        if entry.remaining_skips > 0 {
+                            entry.remaining_skips -= 1;
+                            return None;
+                        }
+                        return slot.take();
+                    }
+                    FaultBehavior::Persistent(message) => {
+                        let msg = message.clone();
+                        return Some(Box::new(move || Err(io::Error::other(msg)))
+                            as Box<dyn FnOnce() -> io::Result<()>>);
+                    }
                 }
-                return entry.action.take();
             }
             None
         })

@@ -46,9 +46,10 @@ pub use koepack::{
 };
 pub use context::{
     cited_labels, is_delegation_request, is_followup_question, rank_texts, relabel_citations,
-    render_source_lines, AskMessage, AskPromptPlan, AskRole, AskScope, AskSession, AskStatus,
-    AskStepOutcome, ContextSearchIndex, ScoringMode, SearchHit, SourceLine, SourcePointer,
-    ASK_MAX_CORPUS_CHARS, ASK_SYSTEM_PROMPT, ASK_TOP_K_LIMIT, DELEGATION_CLOSED_NOTICE,
+    render_source_lines, tokenize_for_index, tokenize_for_query, AskMessage, AskPromptPlan,
+    AskRole, AskScope, AskSession, AskStatus, AskStepOutcome, ContextSearchIndex, ScoringMode,
+    SearchHit, SourceLine, SourcePointer, ASK_MAX_CORPUS_CHARS, ASK_SYSTEM_PROMPT,
+    ASK_TOP_K_LIMIT, DELEGATION_CLOSED_NOTICE,
 };
 pub use domain::{
     FinalUtterance, MeetingMinutes, MinuteCause, MinuteCustomSection, MinuteFishbone, MinutePoint,

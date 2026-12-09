@@ -147,11 +147,10 @@ fn failed_commit_blocks_quit_cancel_quit_preserves_audio_for_retry() {
     let mut r = KoeRuntime::open(&root.0).unwrap();
     let t = started(&mut r);
     chunk(&mut r, &t, 0, vec![3; 160]);
-    let file = root.0.join("product-workspace.json");
-    if file.exists() {
-        fs::remove_file(&file).unwrap();
-    }
-    fs::create_dir(&file).unwrap();
+    let block = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked storage",
+    );
     send(&mut r, json!({"type":"request_quit"}));
     event(
         &mut r,
@@ -167,7 +166,7 @@ fn failed_commit_blocks_quit_cancel_quit_preserves_audio_for_retry() {
         .is_empty());
     send(&mut r, json!({"type":"cancel_quit"}));
     assert_eq!(r.snapshot(100)["microphone"]["recordId"], t["recordId"]);
-    fs::remove_dir(&file).unwrap();
+    drop(block);
     send(&mut r, json!({"type":"retry_microphone_save"}));
     assert!(r
         .record(t["recordId"].as_str().unwrap())

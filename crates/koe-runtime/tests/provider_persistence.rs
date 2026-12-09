@@ -171,9 +171,16 @@ fn secure_credential_survives_restart_without_leaking() {
     assert_eq!(snapshot["provider"]["qwenConfigured"], true);
     assert_eq!(snapshot["provider"]["asrConfigured"], true);
     assert!(!snapshot.to_string().contains("fixture-sensitive-value"));
-    assert!(!fs::read_to_string(root.0.join("product-workspace.json"))
-        .unwrap()
-        .contains("fixture-sensitive-value"));
+    let leaked = ["workspace.db", "workspace.db-wal"].iter().any(|name| {
+        fs::read(root.0.join(name))
+            .map(|bytes| {
+                bytes
+                    .windows("fixture-sensitive-value".len())
+                    .any(|w| w == b"fixture-sensitive-value")
+            })
+            .unwrap_or(false)
+    });
+    assert!(!leaked);
 }
 #[test]
 fn storage_write_failure_does_not_replace_working_configuration() {
@@ -246,10 +253,10 @@ fn metadata_failure_keeps_old_reference_and_discards_uncommitted_secret() {
         json!({"type":"create_note","title":"Persistence fixture","text":"A stored record."}),
     );
     configure(&mut runtime, "old-fixture");
-    let path = root.0.join("product-workspace.json");
-    let saved = root.0.join("saved.json");
-    fs::rename(&path, &saved).unwrap();
-    fs::create_dir(&path).unwrap();
+    let block = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked storage",
+    );
     let response = configure(&mut runtime, "new-fixture");
     assert!(!response["error"].is_null());
     assert_eq!(response["provider"]["qwenConfigured"], true);
@@ -264,8 +271,7 @@ fn metadata_failure_keeps_old_reference_and_discards_uncommitted_secret() {
             .collect::<Vec<_>>(),
         vec!["old-fixture"]
     );
-    fs::remove_dir(&path).unwrap();
-    fs::rename(&saved, &path).unwrap();
+    drop(block);
     drop(runtime);
     let runtime = open(&root, &adapter);
     assert_eq!(runtime.snapshot(100)["provider"]["qwenConfigured"], true);
@@ -342,7 +348,7 @@ fn endpoint_embedded_secrets_are_rejected_before_any_storage_write() {
         assert!(!response["error"].is_null());
     }
     assert!(adapter.0.lock().unwrap().items.is_empty());
-    assert!(!root.0.join("product-workspace.json").exists());
+    assert_eq!(runtime.store_state().revision, 0);
 }
 #[test]
 fn replacement_cleanup_is_retried_without_losing_current_secret() {
@@ -404,15 +410,17 @@ fn isolated_cli_does_not_acknowledge_deletion_of_system_items() {
 #[cfg(unix)]
 #[test]
 fn uncertain_clear_requires_reopen_and_retry_cannot_restore_old_secret() {
-    use std::os::unix::fs::PermissionsExt;
     let root = Sandbox::new();
     let adapter = Adapter::default();
     let mut runtime = open(&root, &adapter);
     configure(&mut runtime, "old-fixture");
-    let permissions = fs::metadata(&root.0).unwrap().permissions();
-    fs::set_permissions(&root.0, fs::Permissions::from_mode(0o300)).unwrap();
+    let fault = koe_client_base::fault_injection::arm_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::StoreDirSync,
+        0,
+        "simulated dir sync failure",
+    );
     let response = send(&mut runtime, json!({"type":"clear_provider_credential"}));
-    fs::set_permissions(&root.0, permissions).unwrap();
+    drop(fault);
     assert!(response["error"]
         .as_str()
         .unwrap()
@@ -617,8 +625,8 @@ impl CredentialStore for FileVault {
 
 #[cfg(unix)]
 fn saved_reference(root: &Sandbox) -> String {
-    let raw = fs::read_to_string(root.0.join("product-workspace.json")).unwrap();
-    let value: Value = serde_json::from_str(&raw).unwrap();
+    let store = koe_client_services::product_store::ProductStore::open(&root.0).unwrap();
+    let value: Value = serde_json::from_str(&store.export_json().unwrap()).unwrap();
     value["provider"]["credential"]["reference"]
         .as_str()
         .unwrap()
@@ -659,7 +667,7 @@ fn real_sigkill_after_create_reclaims_orphan_without_touching_other_workspace_or
     value["engines-v1"] = json!(legacy);
     vault.save(&value);
     let (ref_a, ref_b) = (saved_reference(&ws_a), saved_reference(&ws_b));
-    let workspace_b = fs::read(ws_b.0.join("product-workspace.json")).unwrap();
+    let workspace_b = fs::read(ws_b.0.join("workspace.db")).unwrap();
     let crash = |root: &Sandbox, key: Option<&str>| {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child
@@ -697,7 +705,7 @@ fn real_sigkill_after_create_reclaims_orphan_without_touching_other_workspace_or
     assert_eq!(vault.items(), expected);
     assert_eq!(saved_reference(&ws_a), ref_a);
     assert_eq!(
-        fs::read(ws_b.0.join("product-workspace.json")).unwrap(),
+        fs::read(ws_b.0.join("workspace.db")).unwrap(),
         workspace_b
     );
     assert_eq!(vault.load()["engines-v1"], json!(legacy));
@@ -1056,12 +1064,23 @@ fn legacy_qwen_llm_workspace_migrates_to_deepseek_flash_while_preserving_qwen_as
     );
     drop(initial);
 
-    let path = root.0.join("product-workspace.json");
-    let mut disk: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    let mut disk: Value = {
+        let store = koe_client_services::product_store::ProductStore::open(&root.0).unwrap();
+        serde_json::from_str(&store.export_json().unwrap()).unwrap()
+    };
     disk["provider"]["llm_provider"] = json!("qwen");
     disk["provider"]["model"] = json!("qwen3.8-flash");
     disk["provider"]["chat_endpoint"] =
         json!("https://ws-bj-legacy.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions");
+    for name in [
+        "workspace.db",
+        "workspace.db-wal",
+        "workspace.db-shm",
+        "product-workspace.json.bak",
+    ] {
+        let _ = fs::remove_file(root.0.join(name));
+    }
+    let path = root.0.join("product-workspace.json");
     fs::write(&path, serde_json::to_string(&disk).unwrap()).unwrap();
 
     let reopened = open(&root, &vault);
@@ -1094,6 +1113,14 @@ fn legacy_qwen_llm_workspace_migrates_to_deepseek_flash_while_preserving_qwen_as
     disk["provider"]["model"] = json!("qwen-plus");
     disk["provider"]["chat_endpoint"] =
         json!("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions");
+    for name in [
+        "workspace.db",
+        "workspace.db-wal",
+        "workspace.db-shm",
+        "product-workspace.json.bak",
+    ] {
+        let _ = fs::remove_file(root.0.join(name));
+    }
     fs::write(&path, serde_json::to_string(&disk).unwrap()).unwrap();
 
     let pre_v25 = open(&root, &vault);
@@ -1350,8 +1377,10 @@ fn legacy_workspace_without_minutes_vocabulary_opens_and_persisted_vocabulary_su
     assert!(seed["error"].is_null(), "{seed}");
     drop(runtime);
 
-    let ws_path = root.0.join("product-workspace.json");
-    let legacy_raw: Value = serde_json::from_str(&fs::read_to_string(&ws_path).unwrap()).unwrap();
+    let legacy_raw: Value = {
+        let store = koe_client_services::product_store::ProductStore::open(&root.0).unwrap();
+        serde_json::from_str(&store.export_json().unwrap()).unwrap()
+    };
     assert!(
         legacy_raw["provider"].get("minutes_vocabulary").is_none(),
         "empty vocabulary must omit minutes_vocabulary in workspace JSON"
@@ -1388,8 +1417,10 @@ fn legacy_workspace_without_minutes_vocabulary_opens_and_persisted_vocabulary_su
     assert!(updated_model_only["error"].is_null(), "{updated_model_only}");
     drop(reopened);
 
-    let persisted_raw: Value =
-        serde_json::from_str(&fs::read_to_string(&ws_path).unwrap()).unwrap();
+    let persisted_raw: Value = {
+        let store = koe_client_services::product_store::ProductStore::open(&root.0).unwrap();
+        serde_json::from_str(&store.export_json().unwrap()).unwrap()
+    };
     assert_eq!(
         persisted_raw["provider"]["minutes_vocabulary"],
         json!(["Kido Kantai", "Kotone", "Responsay"])
@@ -1424,7 +1455,10 @@ fn legacy_workspace_without_minutes_vocabulary_opens_and_persisted_vocabulary_su
     assert_eq!(cleared["count"], 0);
     drop(reopened_again);
 
-    let cleared_raw: Value = serde_json::from_str(&fs::read_to_string(&ws_path).unwrap()).unwrap();
+    let cleared_raw: Value = {
+        let store = koe_client_services::product_store::ProductStore::open(&root.0).unwrap();
+        serde_json::from_str(&store.export_json().unwrap()).unwrap()
+    };
     assert!(
         cleared_raw["provider"].get("minutes_vocabulary").is_none(),
         "cleared vocabulary should be omitted by skip_serializing_if"
@@ -1446,8 +1480,11 @@ fn open_rejects_manually_edited_unnormalized_or_invalid_minutes_vocabulary() {
     assert!(configured["error"].is_null(), "{configured}");
     drop(runtime);
 
+    let base_raw: Value = {
+        let store = koe_client_services::product_store::ProductStore::open(&root.0).unwrap();
+        serde_json::from_str(&store.export_json().unwrap()).unwrap()
+    };
     let ws_path = root.0.join("product-workspace.json");
-    let base_raw: Value = serde_json::from_str(&fs::read_to_string(&ws_path).unwrap()).unwrap();
 
     for invalid_terms in [
         json!(["  LeadingWhitespace  "]),
@@ -1457,6 +1494,14 @@ fn open_rejects_manually_edited_unnormalized_or_invalid_minutes_vocabulary() {
     ] {
         let mut tampered = base_raw.clone();
         tampered["provider"]["minutes_vocabulary"] = invalid_terms.clone();
+        for name in [
+            "workspace.db",
+            "workspace.db-wal",
+            "workspace.db-shm",
+            "product-workspace.json.bak",
+        ] {
+            let _ = fs::remove_file(root.0.join(name));
+        }
         fs::write(&ws_path, serde_json::to_string(&tampered).unwrap()).unwrap();
 
         let err = match KoeRuntime::open(&root.0) {

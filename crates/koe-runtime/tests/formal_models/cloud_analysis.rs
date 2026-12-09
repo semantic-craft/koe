@@ -9,6 +9,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+use koe_client_base::fault_injection::{arm_persistent_fs_fault, FsFaultPoint};
 use koe_client_services::product_store::ProductStore;
 use koe_engine::{
     minutes::parse_meeting_minutes_json,
@@ -811,9 +812,7 @@ fn cloud_analysis_real_code_trace_replay() {
     server.join().unwrap();
     assert_eq!(req_count.load(Ordering::SeqCst), 2);
 
-    #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let retain_dir = Sandbox::new("pr587-retain");
         let retain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let retain_endpoint = format!(
@@ -857,7 +856,10 @@ fn cloud_analysis_real_code_trace_replay() {
         assert!(started["error"].is_null(), "{started}");
         resp_sent_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        fs::set_permissions(&retain_dir.0, fs::Permissions::from_mode(0o500)).unwrap();
+        let block = arm_persistent_fs_fault(
+            FsFaultPoint::AtomicRename,
+            "simulated disk commit failure",
+        );
         let fail_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             rt_retain.poll_timers(10, 1_800_000_010);
@@ -879,7 +881,7 @@ fn cloud_analysis_real_code_trace_replay() {
             AnalysisState::Pending { .. }
         ));
 
-        fs::set_permissions(&retain_dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(block);
         let commit_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             rt_retain.poll_timers(10, 1_800_000_015);

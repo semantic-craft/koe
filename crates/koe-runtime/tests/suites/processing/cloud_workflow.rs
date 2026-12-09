@@ -310,8 +310,12 @@ fn check_import_summary(case: bool) {
     chat.join().unwrap();
     drop(runtime);
 
-    let stored = fs::read_to_string(dir.0.join("product-workspace.json")).unwrap();
-    assert!(!stored.contains(TEST_KEY), "test credential was persisted");
+    let key_present = ["workspace.db", "workspace.db-wal"].iter().any(|name| {
+        fs::read(dir.0.join(name))
+            .map(|bytes| bytes.windows(TEST_KEY.len()).any(|w| w == TEST_KEY.as_bytes()))
+            .unwrap_or(false)
+    });
+    assert!(!key_present, "test credential was persisted");
     let mut reopened = KoeRuntime::open(&dir.0).unwrap();
     let reopened_detail = command(
         &mut reopened,
@@ -411,10 +415,10 @@ fn successful_paid_result_survives_local_save_failure_without_resending() {
     );
     wait_audio.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    let state = dir.0.join("product-workspace.json");
-    let backup = dir.0.join("pending-result-backup.json");
-    fs::rename(&state, &backup).unwrap();
-    fs::create_dir(&state).unwrap();
+    let block = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked storage",
+    );
     release_finals.send(()).unwrap();
     let blocked = poll_until(&mut runtime, |runtime| {
         runtime.snapshot(NOW)["error"].is_string()
@@ -432,8 +436,7 @@ fn successful_paid_result_survives_local_save_failure_without_resending() {
         "a successful cloud result was converted to a failed provider job"
     );
 
-    fs::remove_dir(&state).unwrap();
-    fs::rename(&backup, &state).unwrap();
+    drop(block);
     // Only pump the runtime after restoring storage: no new transcribe command,
     // process restart, or network retry can supply the lost result.
     let completed = poll_until(&mut runtime, |runtime| {

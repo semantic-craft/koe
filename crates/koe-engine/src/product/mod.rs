@@ -910,8 +910,14 @@ impl ProductWorkspace {
 
     fn build_search_index(&self, scope: Option<&str>) -> WorkspaceSearchIndex {
         let mut index = WorkspaceSearchIndex::default();
+        if let Some(wanted) = scope {
+            if let Some(record) = self.records.get(wanted).filter(|record| record.is_live()) {
+                index.upsert_spine(wanted, &record.title, &record.aggregate.spine);
+            }
+            return index;
+        }
         for (id, record) in &self.records {
-            if record.is_live() && scope.is_none_or(|wanted| id == wanted) {
+            if record.is_live() {
                 index.upsert_spine(id, &record.title, &record.aggregate.spine);
             }
         }

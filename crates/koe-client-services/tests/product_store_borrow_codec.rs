@@ -4,7 +4,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use koe_client_services::product_store::{ProductStore, StoreError, PRODUCT_WORKSPACE_FILE};
+use koe_client_services::product_store::{
+    ProductStore, StoreError, LEGACY_WORKSPACE_BACKUP_FILE, PRODUCT_WORKSPACE_FILE,
+    WORKSPACE_DB_FILE,
+};
 use koe_engine::hash::sha256_hex;
 use koe_engine::minutes::parse_meeting_minutes_json;
 use koe_engine::product::*;
@@ -203,14 +206,25 @@ fn populate_rich_workspace(store: &mut ProductStore) {
         .unwrap();
 }
 
+fn reset_to_legacy_json(dir: &std::path::Path, json: &str) {
+    for name in [
+        WORKSPACE_DB_FILE,
+        "workspace.db-wal",
+        "workspace.db-shm",
+        LEGACY_WORKSPACE_BACKUP_FILE,
+    ] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    fs::write(dir.join(PRODUCT_WORKSPACE_FILE), json).unwrap();
+}
+
 #[test]
 fn borrow_codec_serializes_byte_exact_json_and_round_trips_all_workspace_fields() {
     let dir = TempWorkspace::new();
     let mut store = ProductStore::open(&dir.0).unwrap();
     populate_rich_workspace(&mut store);
 
-    let json_path = dir.0.join(PRODUCT_WORKSPACE_FILE);
-    let raw_before_reopen = fs::read_to_string(&json_path).unwrap();
+    let raw_before_reopen = store.export_json().unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&raw_before_reopen).unwrap();
     assert_eq!(parsed["version"], 1);
     assert_eq!(parsed["ble_auto_connect"], false);
@@ -255,10 +269,13 @@ fn borrow_codec_serializes_byte_exact_json_and_round_trips_all_workspace_fields(
     assert!(reopened.record("rec-archived").unwrap().is_archived());
     assert!(reopened.record("rec-trashed").unwrap().is_trashed());
 
-    let mtime_before = fs::metadata(&json_path).unwrap().modified().unwrap();
+    let db_path = dir.0.join(WORKSPACE_DB_FILE);
+    let mtime_before = fs::metadata(&db_path).unwrap().modified().unwrap();
+    let rev_before_noop = reopened.state().revision;
     reopened.transact(|_| Ok(())).unwrap();
+    assert_eq!(reopened.state().revision, rev_before_noop);
     assert_eq!(
-        fs::metadata(&json_path).unwrap().modified().unwrap(),
+        fs::metadata(&db_path).unwrap().modified().unwrap(),
         mtime_before
     );
 
@@ -280,10 +297,8 @@ fn single_pass_decode_enforces_all_minutes_grounding_and_revision_invariants() {
     let dir = TempWorkspace::new();
     let mut store = ProductStore::open(&dir.0).unwrap();
     populate_rich_workspace(&mut store);
+    let valid_raw = store.export_json().unwrap();
     drop(store);
-
-    let json_path = dir.0.join(PRODUCT_WORKSPACE_FILE);
-    let valid_raw = fs::read_to_string(&json_path).unwrap();
 
     let mut ungrounded: serde_json::Value = serde_json::from_str(&valid_raw).unwrap();
     for rec in ungrounded["records"].as_array_mut().unwrap() {
@@ -293,7 +308,7 @@ fn single_pass_decode_enforces_all_minutes_grounding_and_revision_invariants() {
             );
         }
     }
-    fs::write(&json_path, serde_json::to_string(&ungrounded).unwrap()).unwrap();
+    reset_to_legacy_json(&dir.0, &serde_json::to_string(&ungrounded).unwrap());
     assert!(ProductStore::open(&dir.0).is_ok());
 
     let mut bad_stale_citation: serde_json::Value = serde_json::from_str(&valid_raw).unwrap();
@@ -304,11 +319,7 @@ fn single_pass_decode_enforces_all_minutes_grounding_and_revision_invariants() {
             );
         }
     }
-    fs::write(
-        &json_path,
-        serde_json::to_string(&bad_stale_citation).unwrap(),
-    )
-    .unwrap();
+    reset_to_legacy_json(&dir.0, &serde_json::to_string(&bad_stale_citation).unwrap());
     assert!(matches!(
         ProductStore::open(&dir.0),
         Err(StoreError::InvalidData(_))
@@ -320,16 +331,12 @@ fn single_pass_decode_enforces_all_minutes_grounding_and_revision_invariants() {
             rec["minutes_revision"] = serde_json::json!(1);
         }
     }
-    fs::write(
-        &json_path,
-        serde_json::to_string(&orphan_minutes_rev).unwrap(),
-    )
-    .unwrap();
+    reset_to_legacy_json(&dir.0, &serde_json::to_string(&orphan_minutes_rev).unwrap());
     assert!(matches!(
         ProductStore::open(&dir.0),
         Err(StoreError::InvalidData(_))
     ));
 
-    fs::write(&json_path, &valid_raw).unwrap();
+    reset_to_legacy_json(&dir.0, &valid_raw);
     assert!(ProductStore::open(&dir.0).is_ok());
 }

@@ -1356,14 +1356,22 @@ fn manage_record_if_idle_handles_legacy_stage_none_partial_transcription_and_sum
         save_silent_pcm_wav(&sandbox.0, summary_id, 3_000);
     }
 
-    drop(ProductStore::open(&sandbox.0).unwrap());
-
-    let ws_path = sandbox.0.join(PRODUCT_WORKSPACE_FILE);
-    let mut raw: Value = serde_json::from_slice(&fs::read(&ws_path).unwrap()).unwrap();
+    let mut raw: Value = {
+        let store = ProductStore::open(&sandbox.0).unwrap();
+        serde_json::from_str(&store.export_json().unwrap()).unwrap()
+    };
     for rec in raw["records"].as_array_mut().unwrap() {
         rec["analysis"].as_object_mut().unwrap().remove("stage");
     }
-    fs::write(&ws_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    for name in [
+        "workspace.db",
+        "workspace.db-wal",
+        "workspace.db-shm",
+        "product-workspace.json.bak",
+    ] {
+        let _ = fs::remove_file(sandbox.0.join(name));
+    }
+    fs::write(sandbox.0.join(PRODUCT_WORKSPACE_FILE), serde_json::to_vec(&raw).unwrap()).unwrap();
 
     let mut reopened = KoeRuntime::open(&sandbox.0).unwrap();
     assert!(matches!(

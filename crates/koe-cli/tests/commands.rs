@@ -1708,17 +1708,43 @@ fn wave_a3_mcp_ask_bounds_history_and_keeps_latest_pair() {
 #[test]
 fn wave_a3_mcp_ask_trims_standalone_notices() {
     let workspace = Workspace::new();
-    let mut runtime = KoeRuntime::open(&workspace.0).unwrap();
     let now = 1_800_000_000;
-    runtime.call_mcp_tool_step("ask", &json!({"question":"旧问题"}), now).unwrap();
-    drop(runtime);
-
-    let path = workspace.0.join("product-workspace.json");
-    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    let history = saved["ask"]["messages"].as_array_mut().unwrap();
-    history.remove(0);
-    history[0]["text"] = json!("旧".repeat(420_000));
-    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let legacy = json!({
+        "version": 1,
+        "revision": 1,
+        "next_operation": 2,
+        "ble_auto_connect": true,
+        "migrations": [],
+        "purged_bean_file_ids": [],
+        "records": [],
+        "items": [],
+        "ask": {
+            "id": "product-ask",
+            "created_at": 0,
+            "draft": "",
+            "in_flight": false,
+            "scope": null,
+            "pending": null,
+            "last_operation": null,
+            "messages": [{
+                "id": format!("k{now}_1"),
+                "role": "assistant",
+                "text": "旧".repeat(420_000),
+                "at": now,
+                "sources": [],
+                "status": "done",
+                "grounded": false,
+                "via_voice": false,
+                "notice": true
+            }]
+        }
+    });
+    std::fs::create_dir_all(&workspace.0).unwrap();
+    std::fs::write(
+        workspace.0.join("product-workspace.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
 
     let mut runtime = KoeRuntime::open(&workspace.0).unwrap();
     let latest = runtime.call_mcp_tool_step("ask", &json!({"question":"最新问题"}), now + 1).unwrap();

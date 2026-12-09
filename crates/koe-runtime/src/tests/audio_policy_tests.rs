@@ -197,15 +197,30 @@ fn revoked_attempt_cannot_write_late_results_after_policy_is_restored() {
 
 #[test]
 fn missing_policy_defaults_to_local_only_without_uploading() {
+    use koe_client_services::product_store::{
+        ProductStore, LEGACY_WORKSPACE_BACKUP_FILE, PRODUCT_WORKSPACE_FILE, WORKSPACE_DB_FILE,
+    };
     let (dir, runtime, listener) = setup();
     drop(runtime);
-    let path = dir.0.join("product-workspace.json");
-    let mut saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let raw = ProductStore::open(&dir.0).unwrap().export_json().unwrap();
+    let mut saved: Value = serde_json::from_str(&raw).unwrap();
     saved["provider"]
         .as_object_mut()
         .unwrap()
         .remove("meeting_audio_policy");
-    fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    for name in [
+        WORKSPACE_DB_FILE,
+        "workspace.db-wal",
+        "workspace.db-shm",
+        LEGACY_WORKSPACE_BACKUP_FILE,
+    ] {
+        let _ = fs::remove_file(dir.0.join(name));
+    }
+    fs::write(
+        dir.0.join(PRODUCT_WORKSPACE_FILE),
+        serde_json::to_vec(&saved).unwrap(),
+    )
+    .unwrap();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
     let id = imported(&mut runtime, &dir.0);
     dispatch(
@@ -379,16 +394,15 @@ fn failed_policy_save_suspends_audio_until_explicit_policy_retry() {
     let (endpoint, ready, release, server) = waiting_asr();
     let _id = start_waiting_audio(&mut runtime, &dir.0, true, &endpoint);
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
-    let path = dir.0.join("product-workspace.json");
-    let backup = dir.0.join("backup.json");
-    fs::rename(&path, &backup).unwrap();
-    fs::create_dir(&path).unwrap();
+    let block = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked storage",
+    );
     let result = policy(&mut runtime, "local_only");
     assert!(result["error"].is_string());
     release.send(()).unwrap();
     assert_eq!(server.join().unwrap(), 0);
-    fs::remove_dir(&path).unwrap();
-    fs::rename(&backup, &path).unwrap();
+    drop(block);
     assert!(runtime.snapshot(NOW)["provider"]["meetingAudioStatus"].is_string());
     assert_eq!(
         runtime.snapshot(NOW)["provider"]["meetingAudioPolicy"],
@@ -596,18 +610,19 @@ fn refused_audio_submission_does_not_cancel_the_active_text_request() {
     assert_eq!(runtime.snapshot(NOW)["ask"]["phase"], "ready");
 }
 
-#[cfg(unix)]
 #[test]
 fn uncertain_policy_save_stops_audio_and_requires_reopen() {
-    use std::os::unix::fs::PermissionsExt;
     let (dir, mut runtime, _listener) = setup();
     let (endpoint, ready, release, server) = waiting_asr();
     start_waiting_audio(&mut runtime, &dir.0, true, &endpoint);
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
-    let permissions = fs::metadata(&dir.0).unwrap().permissions();
-    fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o300)).unwrap();
+    let fault = koe_client_base::fault_injection::arm_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::StoreDirSync,
+        0,
+        "simulated dir sync failure",
+    );
     let result = policy(&mut runtime, "local_only");
-    fs::set_permissions(&dir.0, permissions).unwrap();
+    drop(fault);
     release.send(()).unwrap();
     assert_eq!(server.join().unwrap(), 0);
     assert!(

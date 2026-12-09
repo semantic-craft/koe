@@ -110,16 +110,6 @@ fn independent_sequences_tail_barrier_and_reopen_preserve_both_assets() {
     );
     drop(r);
     let r = KoeRuntime::open(&p.0).unwrap();
-    let data: Value =
-        serde_json::from_str(&fs::read_to_string(p.0.join("product-workspace.json")).unwrap())
-            .unwrap();
-    assert_eq!(
-        data["records"][0]["capture_lanes"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
     let record = r.record(id).unwrap();
     assert_eq!(record.capture_lanes.len(), 2);
     assert_eq!(record.capture_lanes[0].asset_id.as_deref(), Some(id));
@@ -149,13 +139,14 @@ fn failed_lane_is_persisted_as_incomplete_and_old_callbacks_are_isolated() {
         .capture_lanes
         .is_empty());
     stop(&mut r, &t, "microphone", 1);
-    let data: Value =
-        serde_json::from_str(&fs::read_to_string(p.0.join("product-workspace.json")).unwrap())
-            .unwrap();
-    let lanes = data["records"][0]["capture_lanes"].as_array().unwrap();
-    let system = lanes.iter().find(|l| l["lane"] == "system").unwrap();
-    assert_eq!(system["interruption"], "permission denied");
-    assert!(system["asset_id"].is_null());
+    let rec = r.record(t["recordId"].as_str().unwrap()).unwrap();
+    let system = rec
+        .capture_lanes
+        .iter()
+        .find(|l| l.lane == "system")
+        .unwrap();
+    assert_eq!(system.interruption.as_deref(), Some("permission denied"));
+    assert!(system.asset_id.is_none());
     assert_eq!(r.snapshot(100)["detail"]["status"], "采集不完整");
     assert_eq!(
         r.snapshot(100)["detail"]["captureLanes"][1]["interruption"],

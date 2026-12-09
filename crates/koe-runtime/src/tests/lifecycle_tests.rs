@@ -194,9 +194,10 @@ fn quit_preserves_completed_result_until_metadata_save_succeeds() {
         })
         .unwrap();
     queue_transcript(&mut runtime, "r", 11, "Late durable result");
-    let path = dir.0.join("product-workspace.json");
-    fs::rename(&path, dir.0.join("original.json")).unwrap();
-    fs::create_dir(&path).unwrap();
+    let block = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked storage",
+    );
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     runtime.poll_timers(0, NOW);
     assert_eq!(quit_phase(&runtime), "blocked");
@@ -207,8 +208,7 @@ fn quit_preserves_completed_result_until_metadata_save_succeeds() {
         .aggregate
         .spine
         .is_empty());
-    fs::remove_dir(&path).unwrap();
-    fs::rename(dir.0.join("original.json"), &path).unwrap();
+    drop(block);
     runtime.poll_timers(0, NOW);
     assert_eq!(quit_phase(&runtime), "ready");
     drop(runtime);

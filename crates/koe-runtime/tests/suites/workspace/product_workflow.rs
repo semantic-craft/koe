@@ -152,7 +152,10 @@ fn reviewed_items_and_untimed_highlights_survive_reopen() {
 fn failed_save_is_visible_and_does_not_publish_uncommitted_record() {
     let dir = Sandbox::new();
     let mut runtime = dir.open();
-    std::fs::create_dir(dir.0.join("product-workspace.json")).unwrap();
+    let _block = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked storage",
+    );
     let value: Value = serde_json::from_str(&runtime.dispatch_json(
         r#"{"type":"create_note","title":"Blocked","text":"Must not be acknowledged"}"#,
         1800000000,

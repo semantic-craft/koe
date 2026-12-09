@@ -1,7 +1,7 @@
 use super::*;
 use crate::context::{
     cited_labels, AskRole, AskScope, AskStatus, AskStepOutcome, SourceLine, SourcePointer,
-    WorkspaceSearchIndex, ASK_TOP_K_LIMIT,
+    WorkspaceSearchHit, ASK_TOP_K_LIMIT,
 };
 use crate::domain::UtteranceSegment;
 
@@ -70,18 +70,29 @@ impl ProductWorkspace {
         question: &str,
         now: u64,
     ) -> Result<Option<AskRequest>, ProductError> {
-        self.begin_ask_inner(scope, question, now, None)
+        self.begin_ask_inner(scope, question, now, AskRetrieval::Rebuild)
     }
 
-    /// Prepares an Ask using the committed workspace's incremental search index.
-    pub fn begin_ask_with_index(
+    /// Prepares an Ask using pre-ranked search hits produced by an external index such as SQLite FTS5.
+    pub fn begin_ask_with_hits(
         &mut self,
         scope: SearchScope,
         question: &str,
         now: u64,
-        index: &WorkspaceSearchIndex,
+        hits: Vec<WorkspaceSearchHit>,
     ) -> Result<Option<AskRequest>, ProductError> {
-        self.begin_ask_inner(scope, question, now, Some(index))
+        self.begin_ask_inner(scope, question, now, AskRetrieval::Hits(hits))
+    }
+
+    /// Returns the follow-up expanded search query when `question` refers back to prior Ask turns
+    /// within `scope`.
+    #[must_use]
+    pub fn followup_query(&self, scope: &SearchScope, question: &str) -> Option<String> {
+        let record_id = match scope {
+            SearchScope::All => None,
+            SearchScope::Record(id) => Some(id.as_str()),
+        };
+        self.ask_session.followup_expanded_query(record_id, question)
     }
 
     fn begin_ask_inner(
@@ -89,7 +100,7 @@ impl ProductWorkspace {
         scope: SearchScope,
         question: &str,
         now: u64,
-        index: Option<&WorkspaceSearchIndex>,
+        retrieval: AskRetrieval,
     ) -> Result<Option<AskRequest>, ProductError> {
         self.validate_scope(&scope)?;
         let question = nonempty(question)?;
@@ -126,12 +137,9 @@ impl ProductWorkspace {
             SearchScope::All => None,
             SearchScope::Record(id) => Some(id.as_str()),
         };
-        let rebuilt;
-        let index = if let Some(index) = index {
-            index
-        } else {
-            rebuilt = self.build_search_index(record_id);
-            &rebuilt
+        let (index, mut precomputed) = match retrieval {
+            AskRetrieval::Rebuild => (Some(self.build_search_index(record_id)), None),
+            AskRetrieval::Hits(hits) => (None, Some(hits)),
         };
         self.ask_scope = scope.clone();
         let records = &self.records;
@@ -150,16 +158,25 @@ impl ProductWorkspace {
                     question,
                     previous,
                     |query| {
-                        index
-                            .search_scoped(
-                                record_id,
-                                query,
-                                ASK_TOP_K_LIMIT,
-                                ScoringMode::default(),
-                            )
-                            .into_iter()
-                            .map(|hit| (hit.record_id, hit.segment_id))
-                            .collect()
+                        if let Some(index) = index.as_ref() {
+                            index
+                                .search_scoped(
+                                    record_id,
+                                    query,
+                                    ASK_TOP_K_LIMIT,
+                                    ScoringMode::default(),
+                                )
+                                .into_iter()
+                                .map(|hit| (hit.record_id, hit.segment_id))
+                                .collect()
+                        } else {
+                            precomputed
+                                .take()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .map(|hit| (hit.record_id, hit.segment_id))
+                                .collect()
+                        }
                     },
                     |id, segment| {
                         let record = records.get(id).filter(|record| record.is_live())?;
@@ -305,6 +322,11 @@ impl ProductWorkspace {
         }
         Ok(())
     }
+}
+
+enum AskRetrieval {
+    Rebuild,
+    Hits(Vec<WorkspaceSearchHit>),
 }
 
 pub(super) fn source_ref(line: &SourceLine) -> SourceRef {

@@ -125,14 +125,13 @@ fn analysis_queue_retains_storage_failure_but_consumes_permanent_rejection() {
     runtime
         .processing
         .test_auto_summarize_insert(id.clone());
-    let path = dir.0.join("product-workspace.json");
-    let saved = dir.0.join("saved.json");
-    std::fs::rename(&path, &saved).unwrap();
-    std::fs::create_dir(&path).unwrap();
+    let block = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked storage",
+    );
     runtime.poll_timers(250, 1800000000);
     assert!(runtime.processing.is_auto_summarize_queued(&id));
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(&saved, &path).unwrap();
+    drop(block);
     runtime.poll_timers(250, 1800000000);
     runtime.poll_timers(250, 1800000000);
     assert!(runtime.processing.test_auto_summarize_snapshot().is_empty());

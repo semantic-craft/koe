@@ -364,16 +364,13 @@ async fn ping_barrier(ws: &mut TestSocket) {
     }
 }
 
-fn block_speech_store(root: &SpeechTestRoot) {
-    let path = root.0.join("product-workspace.json");
-    std::fs::rename(&path, root.0.join("original.json")).unwrap();
-    std::fs::create_dir(&path).unwrap();
-}
-
-fn recover_speech_store(root: &SpeechTestRoot) {
-    let path = root.0.join("product-workspace.json");
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(root.0.join("original.json"), path).unwrap();
+fn block_speech_store(
+    _root: &SpeechTestRoot,
+) -> koe_client_base::fault_injection::FsFaultGuard {
+    koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked speech store",
+    )
 }
 
 #[test]
@@ -406,7 +403,7 @@ fn cloud_interim_flood_does_not_starve_finals_while_store_is_blocked() {
         done.send(()).unwrap();
     });
     received.recv_timeout(Duration::from_secs(5)).unwrap();
-    block_speech_store(&root);
+    let block = block_speech_store(&root);
     runtime.poll_captures();
     assert!(
         runtime.drain_error.is_some(),
@@ -430,7 +427,7 @@ fn cloud_interim_flood_does_not_starve_finals_while_store_is_blocked() {
     }
     server.join().unwrap();
 
-    recover_speech_store(&root);
+    drop(block);
     // This recovery performs 100 real workspace commits, including fsyncs under suite load.
     wait_for_with_timeout(Duration::from_secs(25), || {
         runtime.poll_captures();
@@ -642,7 +639,7 @@ fn local_stop_completes_after_persisting_a_previously_blocked_final() {
         )
         .unwrap();
     let op = runtime.active_local_speech_jobs().remove(0).operation_id;
-    block_speech_store(&root);
+    let block = block_speech_store(&root);
     runtime
         .local_asr_result(op, "final awaiting storage".into(), 0, 100, true)
         .unwrap();
@@ -652,7 +649,7 @@ fn local_stop_completes_after_persisting_a_previously_blocked_final() {
     runtime.capture_saved(RECORD);
     runtime.request_quit();
 
-    recover_speech_store(&root);
+    drop(block);
     runtime.poll_timers(0, NOW + 1);
     let record = runtime.record(RECORD).unwrap();
     assert_eq!(

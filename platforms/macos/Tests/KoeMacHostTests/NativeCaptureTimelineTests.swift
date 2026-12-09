@@ -1,10 +1,14 @@
 import Foundation
 import KoeMacUI
+import SQLite3
 import XCTest
 @testable import Koe
 
-struct SavedCapture: Decodable {
-    struct Record: Decodable {
+struct SavedCapture {
+    struct Metadata: Decodable {
+        let captureLanes: [Record.Lane]
+    }
+    struct Record {
         struct Lane: Decodable {
             struct Span: Decodable {
                 let epoch: UInt64
@@ -18,12 +22,31 @@ struct SavedCapture: Decodable {
         let durationMs: UInt64
         let captureLanes: [Lane]
     }
-    let records: [Record]
     static func read(_ root: URL) throws -> Record {
+        let dbPath = root.appendingPathComponent("workspace.db").path
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
+            sqlite3_close(db)
+            throw NSError(domain: "SavedCapture", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        let sql = "SELECT duration_ms, metadata_json FROM records ORDER BY rowid ASC LIMIT 1"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            let msg = String(cString: sqlite3_errmsg(db))
+            throw NSError(domain: "SavedCapture", code: 2, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            throw NSError(domain: "SavedCapture", code: 3, userInfo: [NSLocalizedDescriptionKey: "no record row"])
+        }
+        let durationMs = UInt64(bitPattern: sqlite3_column_int64(stmt, 0))
+        let metadataText = String(cString: sqlite3_column_text(stmt, 1))
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let saved = try decoder.decode(Self.self, from: Data(contentsOf: root.appendingPathComponent("product-workspace.json")))
-        return try XCTUnwrap(saved.records.first)
+        let meta = try decoder.decode(Metadata.self, from: Data(metadataText.utf8))
+        return Record(durationMs: durationMs, captureLanes: meta.captureLanes)
     }
 }
 

@@ -1,7 +1,8 @@
-//! Atomic persistence for the single product workspace; the codec is private.
+//! Single-writer SQLite WAL + FTS5 persistence for the product workspace.
 
-#[path = "product_store_codec.rs"]
 mod codec;
+mod migrate;
+mod sqlite;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -9,28 +10,33 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use koe_client_base::atomic_fs::{read_checked_string, write_atomic, WorkspaceLockGuard};
-use koe_engine::context::{AskSession, ScoringMode, WorkspaceSearchIndex};
+use koe_client_base::atomic_fs::WorkspaceLockGuard;
+use koe_client_base::fault_injection::{check, FsFaultPoint};
+use koe_engine::context::{AskSession, ASK_TOP_K_LIMIT};
 use koe_engine::product::{
     AskRequest, Evidence, MigrationReceipt, ProductError, ProductRecord, ProductWorkspace,
     ProviderConfiguration, SearchScope, SourceRef, SourcedItem,
 };
 
-use crate::search_index_cache;
-
-/// Filename of the versioned product metadata snapshot.
+/// Legacy JSON workspace snapshot filename (migrated automatically on open).
 pub const PRODUCT_WORKSPACE_FILE: &str = "product-workspace.json";
+
+/// SQLite WAL + FTS5 workspace database filename.
+pub const WORKSPACE_DB_FILE: &str = "workspace.db";
+
+/// Permanent backup created before migrating a legacy JSON workspace snapshot.
+pub const LEGACY_WORKSPACE_BACKUP_FILE: &str = "product-workspace.json.bak";
 
 /// Storage failures remain distinct from rejected domain operations.
 #[derive(Debug)]
 pub enum StoreError {
-    /// Filesystem or exclusive-lock failure before a confirmed commit.
+    /// Filesystem, SQLite, or exclusive-lock failure before a confirmed commit.
     Io(io::Error),
     /// Existing data does not satisfy the supported schema or domain invariants.
     InvalidData(String),
     /// The requested product operation was rejected.
     Domain(ProductError),
-    /// Rename succeeded but the durability barrier failed; this store stops writing.
+    /// Commit succeeded but the durability barrier failed; this store stops writing.
     CommitUncertain(io::Error),
     /// A prior uncertain commit requires closing and reopening the store.
     Unavailable,
@@ -123,19 +129,19 @@ impl StoreState<'_> {
     }
 }
 
-/// Exclusive writer whose successful transactions are durable before becoming visible.
+/// Exclusive writer whose successful SQLite WAL transactions are durable before becoming visible.
 #[derive(Debug)]
 pub struct ProductStore {
-    path: PathBuf,
+    directory: PathBuf,
     workspace: ProductWorkspace,
-    record_json_cache: codec::RecordJsonCache,
-    last_record_encode_misses: usize,
-    search_index: WorkspaceSearchIndex,
-    search_cache_dirty: bool,
+    last_record_write_count: usize,
     has_trashed_records: bool,
     next_trashed_expiry_ms: Option<u64>,
-    _lock: WorkspaceLockGuard,
+    wal_dir_synced: bool,
     uncertain: bool,
+    // Drop order: SQLite connection must close completely before `.koe-workspace.lock` unlocks.
+    backend: sqlite::SqliteBackend,
+    _lock: WorkspaceLockGuard,
 }
 
 fn compute_trash_summary(workspace: &ProductWorkspace) -> (bool, Option<u64>) {
@@ -151,29 +157,23 @@ fn compute_trash_summary(workspace: &ProductWorkspace) -> (bool, Option<u64>) {
 }
 
 impl ProductStore {
-    /// Opens an existing valid snapshot or an empty workspace. Corrupt data is never replaced.
+    /// Opens an existing SQLite workspace, auto-migrating legacy `product-workspace.json`
+    /// with crash-safe backup and parity verification. Corrupt data is never replaced.
     pub fn open(directory: impl AsRef<Path>) -> Result<Self, StoreError> {
         let directory = directory.as_ref();
         let lock = WorkspaceLockGuard::acquire(directory)?;
-        let path = directory.join(PRODUCT_WORKSPACE_FILE);
-        let workspace = match read_checked_string(&path) {
-            Ok(raw) => codec::decode(&raw)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => ProductWorkspace::new(),
-            Err(error) => return Err(StoreError::Io(error)),
-        };
-        let (search_index, search_cache_clean) = search_index_cache::open(directory, &workspace);
+        let (backend, workspace) = migrate::open_or_migrate(directory)?;
         let (has_trashed_records, next_trashed_expiry_ms) = compute_trash_summary(&workspace);
         let mut store = Self {
-            path,
+            directory: directory.to_path_buf(),
             workspace,
-            record_json_cache: codec::RecordJsonCache::new(),
-            last_record_encode_misses: 0,
-            search_index,
-            search_cache_dirty: !search_cache_clean,
+            last_record_write_count: 0,
             has_trashed_records,
             next_trashed_expiry_ms,
-            _lock: lock,
+            wal_dir_synced: false,
             uncertain: false,
+            backend,
+            _lock: lock,
         };
         if store.workspace.has_pending_work() {
             let mut recovered = store.workspace.clone();
@@ -234,13 +234,19 @@ impl ProductStore {
         self.workspace.resolve_live_source(source)
     }
 
-    /// Number of record JSON fragments encoded by the last confirmed commit in this store.
+    /// Number of record rows inserted, updated, or deleted by the last confirmed commit.
     #[must_use]
-    pub const fn last_record_encode_misses(&self) -> usize {
-        self.last_record_encode_misses
+    pub const fn last_record_write_count(&self) -> usize {
+        self.last_record_write_count
     }
 
-    /// Searches live recording evidence using the committed workspace index.
+    /// Encodes the committed workspace state into the canonical v1 JSON snapshot format.
+    pub fn export_json(&self) -> Result<String, StoreError> {
+        let bytes = codec::encode_canonical(&self.workspace)?;
+        String::from_utf8(bytes).map_err(|err| StoreError::InvalidData(err.to_string()))
+    }
+
+    /// Searches live recording evidence using the committed SQLite FTS5 index.
     pub fn search(
         &self,
         scope: &SearchScope,
@@ -248,13 +254,14 @@ impl ProductStore {
         limit: usize,
     ) -> Result<Vec<Evidence>, ProductError> {
         self.workspace.validate_scope(scope)?;
-        let record_id = match scope {
-            SearchScope::All => None,
-            SearchScope::Record(id) => Some(id.as_str()),
-        };
-        self.search_index
-            .search_scoped(record_id, query, limit, ScoringMode::default())
-            .into_iter()
+        if self.uncertain || matches!(scope, SearchScope::Record(_)) {
+            return self.workspace.search(scope, query, limit);
+        }
+        let hits = self
+            .backend
+            .search_hits(query, limit)
+            .map_err(|_| ProductError::InvalidPersistedState)?;
+        hits.into_iter()
             .map(|hit| {
                 self.workspace.resolve_live_source(&SourceRef {
                     record_id: hit.record_id,
@@ -264,7 +271,7 @@ impl ProductStore {
             .collect()
     }
 
-    /// Starts a durable Ask using the incremental index. Local retrieval is completed
+    /// Starts a durable Ask using the SQLite FTS5 index. Local retrieval is completed
     /// in the same transaction and returns no provider request.
     pub fn begin_ask(
         &mut self,
@@ -273,17 +280,44 @@ impl ProductStore {
         now: u64,
         local: bool,
     ) -> Result<Option<AskRequest>, StoreError> {
-        self.transact_with_index(|workspace, index| {
-            let request = workspace.begin_ask_with_index(scope, question, now, index)?;
-            if local {
-                if let Some(request) = request {
-                    workspace.complete_retrieval(request.operation)?;
-                }
-                Ok(None)
-            } else {
-                Ok(request)
+        if self.uncertain {
+            return Err(StoreError::Unavailable);
+        }
+        self.workspace.validate_scope(&scope)?;
+        let mut candidate = self.workspace.clone();
+        let request = match &scope {
+            SearchScope::Record(_) => candidate.begin_ask(scope, question, now)?,
+            SearchScope::All => {
+                let mut direct = self.backend.search_hits(question, ASK_TOP_K_LIMIT)?;
+                let hits = if let Some(expanded_q) = self.workspace.followup_query(&scope, question)
+                {
+                    let expanded = self.backend.search_hits(&expanded_q, ASK_TOP_K_LIMIT)?;
+                    let mut merged = Vec::with_capacity(direct.len() + expanded.len());
+                    let mut iter = direct.drain(..);
+                    if let Some(best_direct) = iter.next() {
+                        merged.push(best_direct);
+                    }
+                    merged.extend(expanded);
+                    merged.extend(iter);
+                    merged
+                } else {
+                    direct
+                };
+                candidate.begin_ask_with_hits(scope, question, now, hits)?
             }
-        })
+        };
+        let output = if local {
+            if let Some(request) = request {
+                candidate.complete_retrieval(request.operation)?;
+            }
+            None
+        } else {
+            request
+        };
+        if candidate.revision() != self.workspace.revision() || candidate != self.workspace {
+            self.commit(candidate)?;
+        }
+        Ok(output)
     }
 
     /// Validates a candidate, commits it atomically, then exposes the new state and result.
@@ -291,18 +325,11 @@ impl ProductStore {
         &mut self,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, StoreError> {
-        self.transact_with_index(|workspace, _| change(workspace))
-    }
-
-    fn transact_with_index<T>(
-        &mut self,
-        change: impl FnOnce(&mut ProductWorkspace, &WorkspaceSearchIndex) -> Result<T, ProductError>,
-    ) -> Result<T, StoreError> {
         if self.uncertain {
             return Err(StoreError::Unavailable);
         }
         let mut candidate = self.workspace.clone();
-        let output = change(&mut candidate, &self.search_index)?;
+        let output = change(&mut candidate)?;
         if candidate.revision() != self.workspace.revision() || candidate != self.workspace {
             self.commit(candidate)?;
         }
@@ -310,52 +337,25 @@ impl ProductStore {
     }
 
     fn commit(&mut self, candidate: ProductWorkspace) -> Result<(), StoreError> {
-        let (raw, updates) = codec::encode(&candidate, &self.record_json_cache)?;
-        write_atomic(&self.path, &raw)?;
-        drop(raw);
-        let parent = self
-            .path
-            .parent()
-            .ok_or_else(|| StoreError::InvalidData("工作区路径无父目录".to_string()))?;
-        if let Err(error) = fs::File::open(parent)
-            .and_then(|directory| directory.sync_all())
-            .and_then(|()| {
-                koe_client_base::fault_injection::check(
-                    koe_client_base::fault_injection::FsFaultPoint::StoreDirSync,
-                )
-            })
-        {
+        let written = self.backend.commit_diff(&self.workspace, &candidate)?;
+        let barrier = if !self.wal_dir_synced {
+            fs::File::open(&self.directory)
+                .and_then(|directory| directory.sync_all())
+                .and_then(|()| {
+                    self.wal_dir_synced = true;
+                    check(FsFaultPoint::StoreDirSync)
+                })
+        } else {
+            check(FsFaultPoint::StoreDirSync)
+        };
+        if let Err(error) = barrier {
             self.uncertain = true;
             return Err(StoreError::CommitUncertain(error));
         }
-        let mut corpus_changed = false;
-        for (id, record) in self.workspace.records() {
-            if candidate.record_version(id).is_none() {
-                corpus_changed |=
-                    search_index_cache::update(&mut self.search_index, id, Some(record), None);
-            }
-        }
-        for (id, record) in candidate.records() {
-            if self.workspace.record_version(id) != candidate.record_version(id) {
-                corpus_changed |= search_index_cache::update(
-                    &mut self.search_index,
-                    id,
-                    self.workspace.record(id),
-                    Some(record),
-                );
-            }
-        }
-        self.record_json_cache
-            .retain(|id, _| candidate.records().contains_key(id));
-        self.last_record_encode_misses = updates.len();
-        self.record_json_cache.extend(updates);
+        self.last_record_write_count = written;
         self.workspace = candidate;
         (self.has_trashed_records, self.next_trashed_expiry_ms) =
             compute_trash_summary(&self.workspace);
-        if corpus_changed || self.search_cache_dirty {
-            self.search_cache_dirty =
-                !search_index_cache::refresh(parent, &self.workspace, &self.search_index);
-        }
         Ok(())
     }
 }
