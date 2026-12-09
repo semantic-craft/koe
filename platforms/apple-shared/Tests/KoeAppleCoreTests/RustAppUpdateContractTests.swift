@@ -355,4 +355,79 @@ struct RustAppUpdateContractTests {
         #expect(micLane.timeline.first?.sampleCount == 320)
         try assertRawSnapshotDecodes(handle: store.handle, now: t0 + 12)
     }
+
+    @Test("Real Rust snapshot decodes RecordDetailSnapshot runId/ordinal and MicrophoneSnapshot includeSystem/lane durationMs")
+    @MainActor
+    func realRustRecordDetailAllDayAndMicrophoneLaneContract() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+        let t0: UInt64 = 1_800_400_000
+
+        store.send(.setCaptureSystemAudio(enabled: true), nowEpochSec: t0)
+        store.send(.startCaptureMode(mode: .meeting, stayOnPage: true), nowEpochSec: t0 + 1)
+        let dualMic = try #require(store.snapshot.microphone)
+        #expect(dualMic.includeSystem == true)
+        #expect(dualMic.lanes["system"] != nil)
+
+        store.send(.microphonePrepared(recordId: dualMic.recordId, sessionId: dualMic.sessionId, epoch: 0, clockNs: 1_000_000_000), nowEpochSec: t0 + 1)
+        store.send(.microphoneStarted(recordId: dualMic.recordId, sessionId: dualMic.sessionId, lane: "microphone", sampleRate: 16000), nowEpochSec: t0 + 1)
+        store.send(.microphoneStarted(recordId: dualMic.recordId, sessionId: dualMic.sessionId, lane: "system", sampleRate: 16000), nowEpochSec: t0 + 1)
+        let dualIngest = store.ingestMicrophonePCM(
+            recordId: dualMic.recordId,
+            sessionId: dualMic.sessionId,
+            lane: "microphone",
+            sequence: 0,
+            epoch: 0,
+            capturedStartNs: 1_000_000_000,
+            samples: [Int16](repeating: 300, count: 1600),
+            nowEpochSec: t0 + 1
+        )
+        #expect(dualIngest.status == .accepted)
+
+        let rawPtr = try #require(koe_host_session_snapshot_json(store.handle, t0 + 1))
+        defer { koe_host_string_free(rawPtr) }
+        let dualDecoded = try JSONDecoder().decode(HostSnapshot.self, from: Data(String(cString: rawPtr).utf8))
+        let decodedMic = try #require(dualDecoded.microphone)
+        #expect(decodedMic.includeSystem == true)
+        #expect(decodedMic.lanes["microphone"]?.durationMs == 100)
+        #expect(decodedMic.lanes["system"]?.durationMs == 0)
+
+        store.send(.captureAction(action: .end), nowEpochSec: t0 + 2)
+        store.send(.microphoneStopped(recordId: dualMic.recordId, sessionId: dualMic.sessionId, lane: "microphone", sequence: 1, epoch: 0), nowEpochSec: t0 + 2)
+        store.send(.microphoneStopped(recordId: dualMic.recordId, sessionId: dualMic.sessionId, lane: "system", sequence: 0, epoch: 0), nowEpochSec: t0 + 2)
+
+        store.send(.setCaptureSystemAudio(enabled: false), nowEpochSec: t0 + 3)
+        store.send(.startCaptureMode(mode: .allDay, stayOnPage: true), nowEpochSec: t0 + 4)
+        let allDayMic = try #require(store.snapshot.microphone)
+        #expect(allDayMic.includeSystem == false)
+        store.send(.microphonePrepared(recordId: allDayMic.recordId, sessionId: allDayMic.sessionId, epoch: 0, clockNs: 2_000_000_000), nowEpochSec: t0 + 4)
+        store.send(.microphoneStarted(recordId: allDayMic.recordId, sessionId: allDayMic.sessionId, lane: "microphone", sampleRate: 16000), nowEpochSec: t0 + 4)
+        let allDayIngest = store.ingestMicrophonePCM(
+            recordId: allDayMic.recordId,
+            sessionId: allDayMic.sessionId,
+            lane: "microphone",
+            sequence: 0,
+            epoch: 0,
+            capturedStartNs: 2_000_000_000,
+            samples: [Int16](repeating: 300, count: 1600),
+            nowEpochSec: t0 + 4
+        )
+        #expect(allDayIngest.status == .accepted)
+        store.send(.captureAction(action: .end), nowEpochSec: t0 + 5)
+        store.send(.microphoneStopped(recordId: allDayMic.recordId, sessionId: allDayMic.sessionId, lane: "microphone", sequence: 1, epoch: 0), nowEpochSec: t0 + 5)
+
+        store.send(.selectRecord(recordId: allDayMic.recordId), nowEpochSec: t0 + 6)
+        let detail = try #require(store.recordDetail.detail)
+        #expect(detail.id == allDayMic.recordId)
+        #expect(detail.runId?.hasPrefix("day-") == true)
+        #expect(detail.ordinal == 1)
+
+        let legacyLane = try JSONDecoder().decode(
+            CaptureLaneSnapshot.self,
+            from: Data(#"{"nextSequence":2,"sampleRate":16000,"started":true,"stopped":false,"error":null,"interruption":null}"#.utf8)
+        )
+        #expect(legacyLane.durationMs == 0)
+    }
 }

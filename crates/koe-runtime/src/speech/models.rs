@@ -1,8 +1,31 @@
 use super::{ModelPreparation, ModelState, SpeechHost, SpeechModelCommand, SpeechState};
+use crate::command::Readiness;
 use koe_client_providers::{offline_speech_models, OfflineSpeechEvent, OfflineSpeechWorker};
 use koe_client_services::product_store::ProductStore;
 use koe_engine::product::SpeechEngine;
-use serde_json::{json, Value};
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpeechModelDto<'a> {
+    id: &'static str,
+    name: &'static str,
+    size_bytes: u64,
+    languages: &'static [&'static str],
+    state: &'a str,
+    downloaded_bytes: u64,
+    message: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SpeechSnapshotDto<'a> {
+    engine: &'static str,
+    model_id: Option<&'a str>,
+    models: Vec<SpeechModelDto<'a>>,
+    apple_state: Readiness,
+    apple_message: &'a str,
+}
 
 impl SpeechState {
     pub(crate) fn apply_model_command(
@@ -135,11 +158,32 @@ impl SpeechState {
         }
     }
 
-    pub(crate) fn speech_json(&self, store: &ProductStore) -> Value {
+    pub(crate) fn speech_dto<'a>(&'a self, store: &'a ProductStore) -> SpeechSnapshotDto<'a> {
         let engine = &store.state().provider.speech_engine;
-        json!({"engine":engine.as_str(),"modelId":match engine { SpeechEngine::Downloaded(id)=>Some(id),_=>None },
-            "models":offline_speech_models().iter().map(|m| {let s=self.models.get(m.id);json!({"id":m.id,"name":m.name,"sizeBytes":m.size_bytes,"languages":m.languages,"state":s.map_or("missing",|s|s.state.as_str()),"downloadedBytes":s.map_or(0,|s|s.bytes),"message":s.and_then(|s|s.message.as_ref())})}).collect::<Vec<_>>(),
-            "appleState":self.local_asr_state,"appleMessage":self.local_asr_message})
+        SpeechSnapshotDto {
+            engine: engine.as_str(),
+            model_id: match engine {
+                SpeechEngine::Downloaded(id) => Some(id.as_str()),
+                _ => None,
+            },
+            models: offline_speech_models()
+                .iter()
+                .map(|m| {
+                    let s = self.models.get(m.id);
+                    SpeechModelDto {
+                        id: m.id,
+                        name: m.name,
+                        size_bytes: m.size_bytes,
+                        languages: m.languages,
+                        state: s.map_or("missing", |s| s.state.as_str()),
+                        downloaded_bytes: s.map_or(0, |s| s.bytes),
+                        message: s.and_then(|s| s.message.as_deref()),
+                    }
+                })
+                .collect(),
+            apple_state: self.local_asr_state,
+            apple_message: &self.local_asr_message,
+        }
     }
 
     pub(super) fn poll_offline_speech(&mut self, host: &mut SpeechHost<'_>) -> bool {

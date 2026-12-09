@@ -168,10 +168,11 @@ public struct ActiveCaptureSnapshot: Codable, Equatable, Sendable {
 }
 
 extension CaptureLaneSnapshot {
-    func updatingNextSequence(_ nextSequence: UInt64) -> CaptureLaneSnapshot {
+    func updatingProgress(nextSequence: UInt64, durationMs: UInt64) -> CaptureLaneSnapshot {
         CaptureLaneSnapshot(
             nextSequence: nextSequence,
             sampleRate: sampleRate,
+            durationMs: durationMs,
             started: started,
             stopped: stopped,
             error: error,
@@ -185,11 +186,24 @@ extension MicrophoneSnapshot {
         lane: String,
         nextSequence: UInt64,
         durationMs: UInt64,
-        level: Double
+        level: Double,
+        sampleCount: Int
     ) -> MicrophoneSnapshot {
         var updatedLanes = lanes
         if let existingLane = updatedLanes[lane] {
-            updatedLanes[lane] = existingLane.updatingNextSequence(nextSequence)
+            let sessionDelta = durationMs > self.durationMs ? (durationMs - self.durationMs) : 0
+            let laneDelta: UInt64
+            if lanes.count == 1 {
+                laneDelta = sessionDelta
+            } else if sampleCount > 0, let rate = existingLane.sampleRate, rate > 0 {
+                laneDelta = UInt64(sampleCount) * 1_000 / UInt64(rate)
+            } else {
+                laneDelta = 0
+            }
+            updatedLanes[lane] = existingLane.updatingProgress(
+                nextSequence: nextSequence,
+                durationMs: existingLane.durationMs + laneDelta
+            )
         }
         return MicrophoneSnapshot(
             recordId: recordId,
@@ -206,6 +220,7 @@ extension MicrophoneSnapshot {
             interruption: interruption,
             epoch: epoch,
             clockNs: clockNs,
+            includeSystem: includeSystem,
             stereoSplit: stereoSplit,
             lanes: updatedLanes
         )
@@ -297,13 +312,15 @@ extension HostSnapshot {
         lane: String,
         nextSequence: UInt64,
         durationMs: UInt64,
-        level: Double
+        level: Double,
+        sampleCount: Int
     ) -> HostSnapshot {
         let nextMicrophone = microphone?.updatingProgress(
             lane: lane,
             nextSequence: nextSequence,
             durationMs: durationMs,
-            level: level
+            level: level,
+            sampleCount: sampleCount
         )
         let nextActiveCapture = activeCapture?.updatingProgress(
             durationMs: durationMs,

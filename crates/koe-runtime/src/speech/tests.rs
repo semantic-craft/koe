@@ -189,10 +189,10 @@ fn unsalvageable_bean_finish_releases_quit_edit_and_next_capture() {
     });
     runtime.process_capture_events(NOW).unwrap();
     runtime.request_quit();
-    assert_eq!(runtime.lifecycle_json()["quitPhase"], "draining");
+    assert_eq!(serde_json::to_value(runtime.lifecycle_dto()).unwrap()["quitPhase"], "draining");
     runtime.local_asr_finished(job.operation_id);
     assert_eq!(runtime.quit_blocker_codes(), Vec::<&str>::new());
-    assert_eq!(runtime.lifecycle_json()["quitPhase"], "ready");
+    assert_eq!(serde_json::to_value(runtime.lifecycle_dto()).unwrap()["quitPhase"], "ready");
 
     runtime.dispatch_json(r#"{"type":"cancel_quit"}"#, NOW);
     let record = runtime.record(&job.record_id).unwrap();
@@ -652,7 +652,7 @@ fn local_stop_completes_after_persisting_a_previously_blocked_final() {
         "final awaiting storage"
     );
     assert_eq!(runtime.quit_blocker_codes(), Vec::<&str>::new());
-    assert_eq!(runtime.lifecycle_json()["quitPhase"], "ready");
+    assert_eq!(serde_json::to_value(runtime.lifecycle_dto()).unwrap()["quitPhase"], "ready");
 }
 
 #[cfg(feature = "offline-speech")]
@@ -818,7 +818,7 @@ fn slow_live_downloaded_worker_keeps_its_model_and_finishes_after_twenty_seconds
     runtime.request_quit();
     runtime.poll_timers(20_000, NOW + 20);
     assert_eq!(
-        runtime.lifecycle_json()["quitPhase"],
+        serde_json::to_value(runtime.lifecycle_dto()).unwrap()["quitPhase"],
         "draining",
         "{:?}",
         runtime.error_str()
@@ -832,7 +832,7 @@ fn slow_live_downloaded_worker_keeps_its_model_and_finishes_after_twenty_seconds
             segments: Vec::new(),
         });
     }
-    assert_eq!(runtime.lifecycle_json()["quitPhase"], "ready");
+    assert_eq!(serde_json::to_value(runtime.lifecycle_dto()).unwrap()["quitPhase"], "ready");
     let record = runtime.record(RECORD).unwrap();
     assert_eq!(record.aggregate.spine.len(), 4);
     assert_eq!(record.aggregate.spine.last().unwrap().text, "slow result 3");

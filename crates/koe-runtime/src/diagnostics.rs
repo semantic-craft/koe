@@ -163,7 +163,7 @@ impl KoeRuntime {
             "version": proc_view.app_version,
             "build": proc_view.app_build,
             "generation": self.generation,
-            "appUpdate": self.app_update_json(),
+            "appUpdate": self.app_update_dto(),
             "device": device,
             "provider": self.provider_json(),
             "error": error,

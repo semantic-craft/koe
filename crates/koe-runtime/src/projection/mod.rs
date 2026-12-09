@@ -9,11 +9,18 @@ use std::{
     sync::Arc,
 };
 
-use crate::capture::{CaptureSelection, MicrophoneStatus};
+use crate::capture::{
+    ActiveCapture, CaptureSelection, CaptureStudioDto, MicrophoneSnapshotDto, MicrophoneStatus,
+    PlaybackSnapshotDto,
+};
 use crate::command::Page;
 use crate::device;
+use crate::host::platform::PlatformProfileDto;
+use crate::observability::lifecycle::LifecycleSnapshotDto;
+use crate::processing::AppUpdateDto;
 use crate::projection::live_minutes::{SourceView, SummarySection, TranscriptLine};
 use crate::projection::records::RecordWindowFilter;
+use crate::speech::{LiveCaptionDto, SpeechSnapshotDto};
 use crate::{KoeRuntime, RecordHeader, RecordQuery, KOE_HOST_SNAPSHOT_VERSION};
 use koe_client_services::recording_assets;
 use koe_engine::context::{AskRole, AskStatus};
@@ -373,12 +380,12 @@ struct RecordDetailDto<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SnapshotDto<'a> {
-    platform: Value,
-    speech: Value,
-    lifecycle: Value,
-    active_capture: Value,
-    microphone: Value,
-    capture: Value,
+    platform: PlatformProfileDto<'a>,
+    speech: SpeechSnapshotDto<'a>,
+    lifecycle: LifecycleSnapshotDto,
+    active_capture: Option<ActiveCapture<'a>>,
+    microphone: Option<MicrophoneSnapshotDto<'a>>,
+    capture: CaptureStudioDto<'a>,
     version: u32,
     generation: u64,
     section: Page,
@@ -392,10 +399,10 @@ pub(crate) struct SnapshotDto<'a> {
     ask: AskSnapshotDto<'a>,
     device: device::DeviceDto<'a>,
     dji: device::DjiSnapshotDto,
-    live_caption: Value,
-    app_update: Value,
+    live_caption: Option<LiveCaptionDto<'a>>,
+    app_update: AppUpdateDto<'a>,
     provider: ProviderSnapshotDto<'a>,
-    playback: Value,
+    playback: PlaybackSnapshotDto,
     error: Option<&'a str>,
     notice: Option<&'a str>,
 }
@@ -871,10 +878,10 @@ impl KoeRuntime {
                 .snapshot_dtos(&self.root, &self.store, live_record_id, live_duration_ms);
         let can_control = !self.is_quitting() && !self.store.requires_reopen();
         SnapshotDto {
-            platform: self.platform.to_json(),
-            speech: self.speech_json(),
-            lifecycle: self.lifecycle_json(),
-            active_capture: self.capture.active_capture_json(
+            platform: self.platform.to_dto(),
+            speech: self.speech_dto(),
+            lifecycle: self.lifecycle_dto(),
+            active_capture: self.capture.active_capture_dto(
                 microphone.as_ref(),
                 live_duration_ms,
                 &dev,
@@ -882,10 +889,10 @@ impl KoeRuntime {
                 can_control,
                 self.drain_error.as_deref(),
             ),
-            microphone: self.capture.microphone_json(microphone.as_ref()),
+            microphone: self.capture.microphone_dto(microphone.as_ref()),
             capture: self
                 .capture
-                .studio_json(&capture_selection, &self.platform, &self.root),
+                .studio_dto(capture_selection, &self.platform, &self.root),
             version: KOE_HOST_SNAPSHOT_VERSION,
             generation: self.generation,
             section: self.selection.location.page,
@@ -898,10 +905,10 @@ impl KoeRuntime {
             ask: self.ask_dto(),
             device,
             dji,
-            live_caption: self.live_caption_json(),
-            app_update: self.app_update_json(),
+            live_caption: self.live_caption_dto(),
+            app_update: self.app_update_dto(),
             provider: self.provider_dto(),
-            playback: self.playback_json(),
+            playback: self.playback_dto(),
             error: self.error_str(),
             notice: self.notice.as_deref(),
         }

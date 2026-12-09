@@ -1,4 +1,15 @@
-use serde_json::{json, Value};
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlatformProfileDto<'a> {
+    id: &'static str,
+    host_display_name: &'a str,
+    supports_native_speech: bool,
+    supports_system_audio: bool,
+    supports_self_update: bool,
+    native_speech_label: &'a str,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HostPlatformKind {
@@ -123,15 +134,15 @@ impl HostPlatformProfile {
         format!("{} 双路录音", self.host_display_name)
     }
 
-    pub(crate) fn to_json(&self) -> Value {
-        json!({
-            "id": self.kind.as_str(),
-            "hostDisplayName": self.host_display_name,
-            "supportsNativeSpeech": self.supports_native_speech,
-            "supportsSystemAudio": self.supports_system_audio,
-            "supportsSelfUpdate": self.supports_self_update,
-            "nativeSpeechLabel": self.native_speech_label,
-        })
+    pub(crate) fn to_dto(&self) -> PlatformProfileDto<'_> {
+        PlatformProfileDto {
+            id: self.kind.as_str(),
+            host_display_name: &self.host_display_name,
+            supports_native_speech: self.supports_native_speech,
+            supports_system_audio: self.supports_system_audio,
+            supports_self_update: self.supports_self_update,
+            native_speech_label: &self.native_speech_label,
+        }
     }
 }
 

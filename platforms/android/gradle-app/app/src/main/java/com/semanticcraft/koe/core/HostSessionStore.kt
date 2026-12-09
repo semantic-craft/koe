@@ -292,7 +292,7 @@ class HostSessionStore(
                 raw.prevGeneration == currentSnapshot.generation && requestGate.acceptRustGeneration(raw.generation)
             ) {
                 val next = currentSnapshot.updatingMicrophoneProgress(
-                    raw.generation, lane, raw.nextSequence, raw.durationMs, raw.level,
+                    raw.generation, lane, raw.nextSequence, raw.durationMs, raw.level, sampleCount,
                 )
                 publishedSeq = commitFastPathLocked(next, raw.nowEpochSec)
                 slices.updateMicrophoneProgress(next.activeCapture, next.workspaces?.liveMinutes?.coverage)

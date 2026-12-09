@@ -364,8 +364,8 @@ impl KoeRuntime {
         blockers
     }
 
-    pub(crate) fn lifecycle_json(&self) -> Value {
-        self.lifecycle_state().to_json()
+    pub(crate) fn lifecycle_dto(&self) -> observability::lifecycle::LifecycleSnapshotDto {
+        self.lifecycle_state().into_dto()
     }
 
     pub(crate) fn save_captures(&mut self, now: u64) -> Result<(), String> {
@@ -522,12 +522,12 @@ impl KoeRuntime {
         );
     }
 
-    pub(crate) fn speech_json(&self) -> Value {
-        self.speech.speech_json(&self.store)
+    pub(crate) fn speech_dto(&self) -> speech::SpeechSnapshotDto<'_> {
+        self.speech.speech_dto(&self.store)
     }
 
-    pub(crate) fn live_caption_json(&self) -> Value {
-        self.speech.live_caption_json(&self.store)
+    pub(crate) fn live_caption_dto(&self) -> Option<speech::LiveCaptionDto<'_>> {
+        self.speech.live_caption_dto(&self.store)
     }
 
     pub(crate) fn local_capture_record_ids(&self) -> std::collections::BTreeSet<String> {

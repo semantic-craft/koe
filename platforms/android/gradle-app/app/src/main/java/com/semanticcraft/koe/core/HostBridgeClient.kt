@@ -59,6 +59,37 @@ interface HostBridgeClient {
     fun sessionExportDiagnosticsJson(handle: Long, nowEpochSec: Long): String? = null
 }
 
+internal fun unpackPcmReceipt(values: LongArray?, nowEpochSec: Long): PcmIngestReceipt {
+    if (values == null || values.size < 8) {
+        return PcmIngestReceipt(0L, 0L, 0L, 0L, nowEpochSec, 0.0, PcmIngestStatus.REJECTED, true)
+    }
+    return PcmIngestReceipt(
+        generation = values[0],
+        prevGeneration = values[1],
+        nextSequence = values[2],
+        durationMs = values[3],
+        nowEpochSec = values[4],
+        level = values[5].toDouble() / 1_000.0,
+        status = PcmIngestStatus.fromCode(values[6].toInt()),
+        needsFullSnapshot = values[7] != 0L,
+    )
+}
+
+internal fun unpackPlaybackReceipt(values: LongArray?, nowEpochSec: Long): PlaybackProgressReceipt {
+    if (values == null || values.size < 7) {
+        return PlaybackProgressReceipt(0L, 0L, 0L, nowEpochSec, false, false, true)
+    }
+    return PlaybackProgressReceipt(
+        generation = values[0],
+        prevGeneration = values[1],
+        positionMs = values[2],
+        nowEpochSec = values[3],
+        isPlaying = values[4] != 0L,
+        applied = values[5] != 0L,
+        needsFullSnapshot = values[6] != 0L,
+    )
+}
+
 class JniHostBridgeClient : HostBridgeClient {
     override fun apiVersion(): Int {
         ensureLibrariesLoaded()
@@ -147,19 +178,7 @@ class JniHostBridgeClient : HostBridgeClient {
             lastProjectedNowSec,
             nowEpochSec,
         )
-        if (raw == null || raw.size < 8) {
-            return PcmIngestReceipt(0L, 0L, 0L, 0L, nowEpochSec, 0.0, PcmIngestStatus.REJECTED, true)
-        }
-        return PcmIngestReceipt(
-            generation = raw[0],
-            prevGeneration = raw[1],
-            nextSequence = raw[2],
-            durationMs = raw[3],
-            nowEpochSec = raw[4],
-            level = raw[5].toDouble() / 1_000.0,
-            status = PcmIngestStatus.fromCode(raw[6].toInt()),
-            needsFullSnapshot = raw[7] != 0L,
-        )
+        return unpackPcmReceipt(raw, nowEpochSec)
     }
 
     override fun sessionReportPlaybackProgress(
@@ -181,18 +200,7 @@ class JniHostBridgeClient : HostBridgeClient {
             lastProjectedNowSec,
             nowEpochSec,
         )
-        if (raw == null || raw.size < 7) {
-            return PlaybackProgressReceipt(0L, 0L, 0L, nowEpochSec, false, false, true)
-        }
-        return PlaybackProgressReceipt(
-            generation = raw[0],
-            prevGeneration = raw[1],
-            positionMs = raw[2],
-            nowEpochSec = raw[3],
-            isPlaying = raw[4] != 0L,
-            applied = raw[5] != 0L,
-            needsFullSnapshot = raw[6] != 0L,
-        )
+        return unpackPlaybackReceipt(raw, nowEpochSec)
     }
 
     override fun sessionDrainBleTx(handle: Long): ByteArray? {
