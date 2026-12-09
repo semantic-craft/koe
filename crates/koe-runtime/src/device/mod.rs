@@ -15,6 +15,7 @@ use crate::observability::{
     env::RuntimeEnv,
     flight_recorder::{FlightRecorder, ScrubbedBleFrame},
 };
+use koe_client_providers::WakeupSignal;
 use koe_client_services::product_store::{ProductStore, RecordHeader};
 use koe_engine::{
     commands::DeviceCommands,
@@ -77,6 +78,9 @@ pub(crate) struct DeviceHub {
     handshake_retried: bool,
     status_poll_elapsed_ms: u64,
     audio_inventory_cache: custody::AudioInventoryCache,
+    auto_pull_idle_key: Option<custody::AutoPullIdleKey>,
+    #[cfg(test)]
+    auto_pull_evals: std::cell::Cell<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +146,7 @@ impl DeviceHub {
 
     fn refresh(&mut self) {
         self.auto_pull_attempted.clear();
+        self.auto_pull_idle_key = None;
         self.outbound.extend(self.session.refresh_frames());
     }
 
@@ -153,6 +158,7 @@ impl DeviceHub {
         self.pending_start_ms = 0;
         self.outbound.clear();
         self.auto_pull_attempted.clear();
+        self.auto_pull_idle_key = None;
         self.handshake_retry_ms = 0;
         self.handshake_retried = false;
         self.status_poll_elapsed_ms = 0;
@@ -240,6 +246,7 @@ impl DeviceHub {
                 self.connection = None;
                 self.outbound.clear();
                 self.auto_pull_attempted.clear();
+                self.auto_pull_idle_key = None;
                 self.handshake_retry_ms = 0;
                 self.handshake_retried = false;
                 self.status_poll_elapsed_ms = 0;
@@ -357,6 +364,12 @@ impl DeviceHub {
             if let Some(frame) = self.session.resume_offline_pull() {
                 self.outbound.push(frame);
             }
+        }
+        if outcome.catalog_updated
+            || outcome.finalized_file_id.is_some()
+            || outcome.session_key_established
+        {
+            self.auto_pull_idle_key = None;
         }
         self.collect_finalized();
         changed
@@ -528,9 +541,9 @@ pub(crate) struct BeanCaptureStepInfo {
 }
 
 impl DeviceHub {
-    pub(crate) fn open(root: &Path) -> Result<Self, String> {
+    pub(crate) fn open(root: &Path, wakeup: WakeupSignal) -> Result<Self, String> {
         Ok(Self {
-            dji_case: dji_case::DjiCase::open(root)?,
+            dji_case: dji_case::DjiCase::open(root, wakeup)?,
             dji: dji::DjiRuntime::default(),
             session: TransportSession::with_decoder_factory(Some(koe_opus::create_libopus_decoder)),
             awaiting_stop: false,
@@ -552,7 +565,40 @@ impl DeviceHub {
             handshake_retried: false,
             status_poll_elapsed_ms: 0,
             audio_inventory_cache: custody::AudioInventoryCache::default(),
+            auto_pull_idle_key: None,
+            #[cfg(test)]
+            auto_pull_evals: std::cell::Cell::new(0),
         })
+    }
+
+    pub(crate) fn next_timer_delay_ms(&self, dji_recording_active: bool) -> Option<u64> {
+        if !self.finalized.is_empty()
+            || !self.captures.is_empty()
+            || self.dji_case.has_ready_work()
+        {
+            return Some(0);
+        }
+        let mut best: Option<u64> = None;
+        let mut consider = |delay: Option<u64>| {
+            if let Some(d) = delay {
+                best = Some(best.map_or(d, |cur| cur.min(d)));
+            }
+        };
+        let status = self.session.status();
+        if status.awaiting_realtime_start {
+            consider(Some(15_000u64.saturating_sub(self.pending_start_ms)));
+        }
+        if self.session.connection_phase == ConnectionPhaseTag::Handshaking
+            && !self.handshake_retried
+        {
+            consider(Some(2_000u64.saturating_sub(self.handshake_retry_ms)));
+        }
+        if self.connection.is_some() && status.can_poll_device_info {
+            consider(Some(5_000u64.saturating_sub(self.status_poll_elapsed_ms)));
+        }
+        consider(self.session.next_timer_delay_ms());
+        consider(self.dji.next_timer_delay_ms(dji_recording_active));
+        best
     }
 
     pub(crate) fn view(&self) -> DeviceView<'_> {
@@ -663,6 +709,7 @@ impl DeviceHub {
             }
             BleCommand::ClearAutoPullAttempts => {
                 self.auto_pull_attempted.clear();
+                self.auto_pull_idle_key = None;
             }
             BleCommand::SetProgressThrottling(throttled) => {
                 self.throttle_ble_progress = throttled;
@@ -989,6 +1036,14 @@ impl DeviceHub {
 
     pub(crate) fn test_audio_inventory_scan_count(&self) -> usize {
         self.audio_inventory_scan_count()
+    }
+
+    pub(crate) fn test_audio_inventory_stat_count(&self) -> usize {
+        self.audio_inventory_cache.stat_check_count()
+    }
+
+    pub(crate) fn test_auto_pull_eval_count(&self) -> usize {
+        self.auto_pull_evals.get()
     }
 
     pub(crate) fn test_invalidate_audio_inventory(&self) {

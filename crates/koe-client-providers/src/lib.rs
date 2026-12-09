@@ -11,6 +11,7 @@ pub use offline_speech::{
 
 mod http_client;
 mod network;
+mod wakeup;
 pub use network::{
     parse_release_payload, validate_remote_http_url, validate_update_endpoint, AsrTransportMode,
     LiveEvent, LiveTranscription, ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput,
@@ -18,3 +19,4 @@ pub use network::{
     TranscriptSegment, UpdateCheckOutcome, DASHSCOPE_ASR_ENDPOINT, DASHSCOPE_ASR_MODEL,
     DEEPSEEK_CHAT_ENDPOINT, DEEPSEEK_CHAT_MODEL,
 };
+pub use wakeup::WakeupSignal;

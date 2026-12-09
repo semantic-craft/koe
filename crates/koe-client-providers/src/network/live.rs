@@ -7,6 +7,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{asr, ProviderConfig, TranscriptSegment};
+use crate::wakeup::WakeupSignal;
 
 const AUDIO_QUEUE_CAPACITY: usize = 256;
 const EVENT_QUEUE_CAPACITY: usize = 64;
@@ -55,6 +56,14 @@ pub struct LiveTranscription {
 impl LiveTranscription {
     /// Starts a background session using the explicit endpoint, model and credential.
     pub fn start(config: ProviderConfig) -> Result<Self, String> {
+        Self::start_with_wakeup(config, WakeupSignal::new())
+    }
+
+    /// Starts a background session that fires `wakeup` whenever an event is enqueued.
+    pub fn start_with_wakeup(
+        config: ProviderConfig,
+        wakeup: WakeupSignal,
+    ) -> Result<Self, String> {
         super::validate_endpoint(&config, "wss", "ws")?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -71,7 +80,7 @@ impl LiveTranscription {
                     _ = cancellation.changed() => None,
                     result = tokio::time::timeout(
                         SESSION_TIMEOUT,
-                        stream(config, input, &mut finish, output.clone()),
+                        stream(config, input, &mut finish, output.clone(), wakeup.clone()),
                     ) => {
                         Some(result.unwrap_or_else(|_| Err("实时转写已达到四小时会话上限".into())))
                     }
@@ -84,7 +93,11 @@ impl LiveTranscription {
                         tokio::select! {
                             biased;
                             _ = cancellation.changed() => {}
-                            _ = output.send(terminal) => {}
+                            sent = output.send(terminal) => {
+                                if sent.is_ok() {
+                                    wakeup.notify();
+                                }
+                            }
                         }
                     }
                 }
@@ -128,6 +141,12 @@ impl LiveTranscription {
             .map_err(|_| "实时转写连接已结束".into())
     }
 
+    /// Reports whether any live event is queued for [`LiveTranscription::poll`].
+    #[must_use]
+    pub fn has_pending_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
     /// Drains available sentences, then delivers the terminal result once.
     pub fn poll(&mut self) -> Vec<LiveEvent> {
         self.poll_up_to(EVENT_QUEUE_CAPACITY)
@@ -163,6 +182,7 @@ async fn stream(
     mut audio: mpsc::Receiver<Vec<u8>>,
     finish: &mut watch::Receiver<bool>,
     output: mpsc::Sender<LiveEvent>,
+    wakeup: WakeupSignal,
 ) -> Result<(), String> {
     let ready = tokio::time::timeout(CONNECT_TIMEOUT, asr::connect(&config, true))
         .await
@@ -267,12 +287,17 @@ async fn stream(
                         asr::Event::Interim(Some((sequence, segment))) => {
                             drop(permit);
                             // At most one draft can occupy the queue; finals never wait for draft spam.
-                            if output.capacity() == EVENT_QUEUE_CAPACITY {
-                                let _ = output.try_send(LiveEvent::Interim { sequence, segment });
+                            if output.capacity() == EVENT_QUEUE_CAPACITY
+                                && output
+                                    .try_send(LiveEvent::Interim { sequence, segment })
+                                    .is_ok()
+                            {
+                                wakeup.notify();
                             }
                         }
                         asr::Event::Final { sequence, segment } => {
                             permit.send(LiveEvent::Final { sequence, segment });
+                            wakeup.notify();
                         }
                         asr::Event::Interim(None) => {}
                         asr::Event::Finished if finished_sending.load(Ordering::Acquire) => {

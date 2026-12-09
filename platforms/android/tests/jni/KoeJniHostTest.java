@@ -1,6 +1,12 @@
 package com.semanticcraft.koe.bridge;
 
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -16,7 +22,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -30,14 +38,19 @@ public final class KoeJniHostTest {
   private static native boolean nativeTestPendingExceptionPreserved(
       KoeNativeBridge.CredentialBridge bridge);
 
+  private static native int nativeStressPersistentWakeupThread(
+      KoeNativeBridge.WakeupBridge bridge, int iterations);
+
   public static void main(String[] args) throws Exception {
     KoeNativeBridge.loadLibrary("koe_android_test");
 
     testApiVersion();
     testDetachedThreadStressAndExceptionRecovery();
     testPendingExceptionPreserved();
+    testPersistentWakeupThreadAttachment();
     testRealRuntimeSessionEndToEnd();
     testPlainSessionCreateAndDestroy();
+    testWakeupCallbackAndNextTimerDelay();
     testNegativeLongInputsRejected();
     testConcurrentSessionDestroy();
 
@@ -104,6 +117,24 @@ public final class KoeJniHostTest {
     }
     assertTrue(caught, "expected pre-existing IllegalStateException to remain pending");
     assertEquals(0, invoked.get(), "bridge must not be invoked when exception is pending");
+  }
+
+  private static void testPersistentWakeupThreadAttachment() {
+    AtomicInteger calls = new AtomicInteger();
+    Set<Thread> observedThreads = Collections.synchronizedSet(new HashSet<>());
+    KoeNativeBridge.WakeupBridge bridge = () -> {
+      calls.incrementAndGet();
+      observedThreads.add(Thread.currentThread());
+    };
+    int rc = nativeStressPersistentWakeupThread(bridge, 20);
+    assertEquals(0L, rc, "persistent wakeup stress returned error code " + rc);
+    assertEquals(20L, calls.get(), "expected 20 wakeup invocations");
+    assertEquals(
+        1L,
+        observedThreads.size(),
+        "detached worker thread must stay persistently attached across wakeups, saw "
+            + observedThreads.size()
+            + " JVM threads");
   }
 
   private static void testRealRuntimeSessionEndToEnd() throws IOException {
@@ -521,6 +552,188 @@ public final class KoeJniHostTest {
     }
   }
 
+  private static void testWakeupCallbackAndNextTimerDelay() throws Exception {
+    Path tempDir = Files.createTempDirectory("koe-jni-wakeup-");
+    long handle = 0;
+    ServerSocket server = new ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"));
+    AtomicBoolean serving = new AtomicBoolean(true);
+    Thread httpThread = new Thread(() -> {
+      byte[] body = ("{\"tag_name\":\"v9.9.9\",\"name\":\"Koe 9.9.9\",\"draft\":false,"
+          + "\"prerelease\":false,\"published_at\":\"2026-12-09T00:00:00Z\","
+          + "\"html_url\":\"https://example.com\",\"body\":\"wakeup test\",\"assets\":[]}")
+          .getBytes(StandardCharsets.UTF_8);
+      byte[] headers = ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+          + body.length + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII);
+      while (serving.get()) {
+        try (Socket client = server.accept()) {
+          client.setSoTimeout(3000);
+          BufferedReader reader = new BufferedReader(
+              new InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII));
+          String line;
+          while ((line = reader.readLine()) != null && !line.isEmpty()) {}
+          OutputStream out = client.getOutputStream();
+          out.write(headers);
+          out.write(body);
+          out.flush();
+        } catch (IOException ignored) {
+          if (!serving.get()) {
+            break;
+          }
+        }
+      }
+    }, "koe-jni-wakeup-http");
+    httpThread.setDaemon(true);
+    httpThread.start();
+
+    try {
+      handle = KoeNativeBridge.nativeSessionCreate(utf8(tempDir.toString()));
+      assertTrue(handle > 0, "wakeup test session creation must succeed");
+      final long sessionHandle = handle;
+      final long now = 1_800_050_000L;
+
+      assertEquals(
+          -1L,
+          KoeNativeBridge.nativeSessionNextTimerDelayMs(handle, now),
+          "idle session nextTimerDelayMs must be -1");
+
+      String created = dispatch(
+          handle,
+          "{\"type\":\"create_note\",\"title\":\"Wakeup Timer\",\"text\":\"undo check\"}",
+          now);
+      assertContains(created, "\"error\":null", "create_note must succeed");
+      String recordId = extractJsonString(
+          created, "\"records\"\\s*:\\s*\\[\\s*\\{[^\\}]*\"id\"\\s*:\\s*\"([^\"]+)\"");
+      assertEquals(
+          -1L,
+          KoeNativeBridge.nativeSessionNextTimerDelayMs(handle, now),
+          "session after create_note must remain idle (-1)");
+
+      String trashed = dispatch(
+          handle,
+          "{\"type\":\"trash_record\",\"recordId\":\"" + recordId + "\"}",
+          now);
+      assertContains(trashed, "\"error\":null", "trash_record must succeed");
+      long undoDelay = KoeNativeBridge.nativeSessionNextTimerDelayMs(handle, now);
+      assertTrue(
+          undoDelay > 0L && undoDelay <= 8_000L,
+          "undoTrash timer delay must be in (0, 8000], got " + undoDelay);
+      assertEquals(8_000L, undoDelay, "fresh undoTrash timer delay must be 8000ms");
+
+      KoeNativeBridge.nativeSessionPollTimers(handle, 3_000L, now + 3);
+      assertEquals(
+          5_000L,
+          KoeNativeBridge.nativeSessionNextTimerDelayMs(handle, now + 3),
+          "undoTrash timer delay must advance after pollTimers");
+
+      dispatch(
+          handle,
+          "{\"type\":\"restore_record\",\"recordId\":\"" + recordId + "\"}",
+          now + 4);
+      assertEquals(
+          -1L,
+          KoeNativeBridge.nativeSessionNextTimerDelayMs(handle, now + 4),
+          "session after restore_record must return to idle (-1)");
+
+      AtomicInteger staleCalls = new AtomicInteger(0);
+      assertTrue(
+          KoeNativeBridge.nativeSessionSetWakeupCallback(handle, staleCalls::incrementAndGet),
+          "initial setWakeupCallback must return true");
+
+      AtomicInteger wakeupCalls = new AtomicInteger(0);
+      AtomicBoolean reentrantSetBlocked = new AtomicBoolean(false);
+      AtomicBoolean reentrantDestroyBlocked = new AtomicBoolean(false);
+      AtomicBoolean reentrantDelayBlocked = new AtomicBoolean(false);
+      CountDownLatch firstWakeup = new CountDownLatch(1);
+      CountDownLatch secondWakeup = new CountDownLatch(2);
+
+      KoeNativeBridge.WakeupBridge activeBridge = () -> {
+        int count = wakeupCalls.incrementAndGet();
+        if (count == 1) {
+          reentrantSetBlocked.set(
+              !KoeNativeBridge.nativeSessionSetWakeupCallback(sessionHandle, null));
+          reentrantDestroyBlocked.set(
+              !KoeNativeBridge.nativeSessionDestroy(sessionHandle));
+          reentrantDelayBlocked.set(
+              KoeNativeBridge.nativeSessionNextTimerDelayMs(sessionHandle, now) == -1L);
+          firstWakeup.countDown();
+          secondWakeup.countDown();
+          throw new RuntimeException("simulated wakeup exception must be cleared cleanly");
+        }
+        secondWakeup.countDown();
+      };
+      assertTrue(
+          KoeNativeBridge.nativeSessionSetWakeupCallback(handle, activeBridge),
+          "replacing wakeup callback must return true");
+
+      String endpoint = "http://127.0.0.1:" + server.getLocalPort() + "/latest";
+      dispatch(
+          handle,
+          "{\"type\":\"sync_app_metadata\",\"version\":\"2.7.1\",\"build\":\"17\","
+              + "\"updateEndpoint\":\"" + endpoint + "\",\"platform\":\"android\","
+              + "\"supportsSelfUpdate\":true}",
+          now + 5);
+      dispatch(handle, "{\"type\":\"check_app_update\"}", now + 6);
+      assertTrue(
+          firstWakeup.await(5, TimeUnit.SECONDS),
+          "expected Rust background worker to fire JNI wakeup callback");
+      assertEquals(0L, staleCalls.get(), "replaced wakeup bridge must not be called");
+      assertTrue(reentrantSetBlocked.get(), "reentrant setWakeupCallback must be rejected");
+      assertTrue(reentrantDestroyBlocked.get(), "reentrant destroy must be rejected");
+      assertTrue(reentrantDelayBlocked.get(), "reentrant nextTimerDelayMs must return -1");
+      assertEquals(
+          0L,
+          KoeNativeBridge.nativeSessionNextTimerDelayMs(handle, now + 6),
+          "completed background update check must report 0ms immediate drain delay");
+      KoeNativeBridge.nativeSessionPollTimers(handle, 0L, now + 6);
+
+      dispatch(handle, "{\"type\":\"check_app_update\"}", now + 7);
+      assertTrue(
+          secondWakeup.await(5, TimeUnit.SECONDS),
+          "wakeup callback must keep firing after recovering from Java exception");
+      KoeNativeBridge.nativeSessionPollTimers(handle, 0L, now + 7);
+
+      assertTrue(
+          KoeNativeBridge.nativeSessionSetWakeupCallback(handle, null),
+          "clearing wakeup callback with null must return true");
+      int callsBeforeClearedCheck = wakeupCalls.get();
+      dispatch(handle, "{\"type\":\"check_app_update\"}", now + 8);
+      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+      while (KoeNativeBridge.nativeSessionNextTimerDelayMs(handle, now + 8) != 0L
+          && System.nanoTime() < deadline) {
+        Thread.sleep(10L);
+      }
+      assertEquals(
+          callsBeforeClearedCheck,
+          wakeupCalls.get(),
+          "cleared wakeup callback must not be invoked");
+      KoeNativeBridge.nativeSessionPollTimers(handle, 0L, now + 8);
+
+      assertTrue(
+          KoeNativeBridge.nativeSessionSetWakeupCallback(handle, activeBridge),
+          "re-registering wakeup callback before destroy must return true");
+      assertTrue(KoeNativeBridge.nativeSessionDestroy(handle), "destroy with armed wakeup must return true");
+      long destroyedHandle = handle;
+      handle = 0;
+
+      assertTrue(
+          !KoeNativeBridge.nativeSessionSetWakeupCallback(destroyedHandle, activeBridge),
+          "setWakeupCallback after destroy must return false");
+      assertEquals(
+          -1L,
+          KoeNativeBridge.nativeSessionNextTimerDelayMs(destroyedHandle, now + 9),
+          "nextTimerDelayMs after destroy must return -1");
+    } finally {
+      serving.set(false);
+      try {
+        server.close();
+      } catch (IOException ignored) {}
+      if (handle != 0) {
+        KoeNativeBridge.nativeSessionDestroy(handle);
+      }
+      deleteRecursively(tempDir);
+    }
+  }
+
   private static void testNegativeLongInputsRejected() throws IOException {
     Path tempDir = Files.createTempDirectory("koe-jni-neg-");
     long handle = 0;
@@ -646,6 +859,28 @@ public final class KoeJniHostTest {
       assertEquals(0L, KoeNativeBridge.nativeSessionPollTimers(-1L, 100L, now + 3), "negative handle pollTimers must return 0");
       assertEquals(0L, KoeNativeBridge.nativeSessionPollTimers(handle, -1L, now + 3), "negative elapsedMs pollTimers must return 0");
       assertEquals(0L, KoeNativeBridge.nativeSessionPollTimers(handle, 100L, -1L), "negative nowEpochSec pollTimers must return 0");
+
+      assertTrue(
+          !KoeNativeBridge.nativeSessionSetWakeupCallback(-1L, () -> {}),
+          "negative handle setWakeupCallback must return false");
+      assertTrue(
+          !KoeNativeBridge.nativeSessionSetWakeupCallback(0L, () -> {}),
+          "zero handle setWakeupCallback must return false");
+      assertTrue(
+          !KoeNativeBridge.nativeSessionSetWakeupCallback(-1L, null),
+          "negative handle clear wakeup must return false");
+      assertEquals(
+          -1L,
+          KoeNativeBridge.nativeSessionNextTimerDelayMs(-1L, now + 3),
+          "negative handle nextTimerDelayMs must return -1");
+      assertEquals(
+          -1L,
+          KoeNativeBridge.nativeSessionNextTimerDelayMs(0L, now + 3),
+          "zero handle nextTimerDelayMs must return -1");
+      assertEquals(
+          -1L,
+          KoeNativeBridge.nativeSessionNextTimerDelayMs(handle, -1L),
+          "idle session with negative nowEpochSec must clamp to 0 and return -1");
 
       byte[] badBleTx = KoeNativeBridge.nativeSessionDrainBleTx(-1L);
       assertTrue(badBleTx != null && badBleTx.length == 0, "negative handle drainBleTx must return empty bytes");

@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 class HostSessionStore(
     val workspacePath: String,
-    private val bridge: HostBridgeClient = JniHostBridgeClient(),
+    internal val bridge: HostBridgeClient = JniHostBridgeClient(),
     private val credentials: KoeNativeBridge.CredentialBridge? = null,
     private val isolatedCredentials: Boolean = true,
     private val allowDebugFixture: Boolean = false,
@@ -19,7 +19,7 @@ class HostSessionStore(
     private val verificationTrace: Boolean = false,
     private val commandExecutor: Executor? = null,
 ) {
-    private val stateLock = Any()
+    internal val stateLock = Any()
     private var currentSnapshot: HostSnapshot = HostSnapshot.empty
     private var publishSequence: Long = 0L
     private var lastProjectedNowSec: Long = 0L
@@ -32,14 +32,12 @@ class HostSessionStore(
         private set
     var nativeError: String? = null
         private set
-    @Volatile
-    var bridgeActions: HostBridgeActions = HostBridgeActions()
-    @Volatile
-    var onSnapshotChanged: ((HostSnapshot) -> Unit)? = null
-    @Volatile
-    internal var onSnapshotPublished: ((HostSnapshot, Long) -> Unit)? = null
-    @Volatile
-    var onTraceUpdated: (() -> Unit)? = null
+    @Volatile var bridgeActions: HostBridgeActions = HostBridgeActions()
+    @Volatile var onSnapshotChanged: ((HostSnapshot) -> Unit)? = null
+    @Volatile internal var onSnapshotPublished: ((HostSnapshot, Long) -> Unit)? = null
+    @Volatile var onStateMutated: (() -> Unit)? = null
+    @Volatile var onTraceUpdated: (() -> Unit)? = null
+    @Volatile internal var registeredWakeupCallback: (() -> Unit)? = null
 
     val platform: StateFlow<HostPlatformSnapshot> = slices.platform
     val navigation: StateFlow<NavigationChromeSlice> = slices.navigation
@@ -62,18 +60,13 @@ class HostSessionStore(
     val activeCapture: StateFlow<ActiveCaptureSnapshot?> = slices.activeCapture
     val liveCaption: StateFlow<LiveCaptionSnapshot?> = slices.liveCaption
 
-    val currentGeneration: Long
-        get() = synchronized(stateLock) { currentSnapshot.generation }
+    val currentGeneration: Long get() = synchronized(stateLock) { currentSnapshot.generation }
 
     fun currentLifecycle(): LifecycleSnapshot? = synchronized(stateLock) { currentSnapshot.lifecycle }
 
     fun currentMicrophone(): MicrophoneSnapshot? = synchronized(stateLock) { currentSnapshot.microphone }
 
-    init {
-        if (autoOpen) {
-            openSession()
-        }
-    }
+    init { if (autoOpen) openSession() }
 
     fun openSession(): Boolean {
         var pendingLog: KoeLogger.PendingError? = null
@@ -94,6 +87,7 @@ class HostSessionStore(
                     false
                 } else {
                     handle = created
+                    registeredWakeupCallback?.let { bridge.sessionSetWakeupCallback(created, it) }
                     true
                 }
             }
@@ -101,12 +95,15 @@ class HostSessionStore(
         pendingLog?.emit()
         if (!opened) return false
         refreshSnapshot()
+        onStateMutated?.invoke()
         return true
     }
 
     fun shutdown() {
         synchronized(stateLock) {
+            registeredWakeupCallback = null
             if (handle == 0L) return
+            bridge.sessionSetWakeupCallback(handle, null)
             bridge.sessionDestroy(handle)
             handle = 0L
         }
@@ -196,8 +193,7 @@ class HostSessionStore(
         dispatchEncodedJson(json, traceKind = "event", commandType = event.eventType, nowEpochSec = nowEpochSec)
     }
 
-    val canReleaseToPhone: Boolean
-        get() = today.value.picker?.canReleaseToPhone ?: (device.value.transferPhase != "pulling_offline")
+    val canReleaseToPhone: Boolean get() = today.value.picker?.canReleaseToPhone ?: (device.value.transferPhase != "pulling_offline")
 
     fun startCapture(mode: CaptureMode, stayOnPage: Boolean = false) {
         enqueueOrRun {
@@ -207,13 +203,8 @@ class HostSessionStore(
     }
 
     fun toggleModeSession(card: ModePickerCardSnapshot) {
-        if (card.isSessionActive) {
-            performCaptureAction(CaptureAction.END)
-        } else {
-            CaptureMode.fromRaw(card.mode)?.let { mode ->
-                startCapture(mode, stayOnPage = true)
-            }
-        }
+        if (card.isSessionActive) performCaptureAction(CaptureAction.END)
+        else CaptureMode.fromRaw(card.mode)?.let { startCapture(it, stayOnPage = true) }
     }
 
     fun performCaptureAction(action: CaptureAction) {
@@ -301,6 +292,7 @@ class HostSessionStore(
             raw
         }
         notifySnapshotPublished(changedSnapshot, publishedSeq)
+        onStateMutated?.invoke()
         return receipt
     }
 
@@ -335,6 +327,7 @@ class HostSessionStore(
         } else if (minRefreshGeneration != null) {
             refreshSnapshotIfNeeded(minRefreshGeneration, nowEpochSec)
         }
+        onStateMutated?.invoke()
     }
 
     private fun commitFastPathLocked(next: HostSnapshot, projectedNowSec: Long): Long {
@@ -350,6 +343,7 @@ class HostSessionStore(
             bridge.sessionIngestBle(handle, bytes, nowEpochSec)
         }
         refreshSnapshotIfNeeded(nextGeneration, nowEpochSec)
+        onStateMutated?.invoke()
     }
 
     fun pollTimers(elapsedMs: Long, nowEpochSec: Long = 0L) {
@@ -358,6 +352,7 @@ class HostSessionStore(
             bridge.sessionPollTimers(handle, elapsedMs, nowEpochSec)
         }
         refreshSnapshotIfNeeded(nextGeneration, nowEpochSec)
+        onStateMutated?.invoke()
     }
 
     fun drainOutboundBleFrames(): List<ByteArray> {
@@ -432,6 +427,7 @@ class HostSessionStore(
         }
         result.diagnostic?.emit()
         notifySnapshotPublished(result.changed, result.publishSequence)
+        onStateMutated?.invoke()
         onTraceUpdated?.invoke()
         return result.error
     }
@@ -489,7 +485,7 @@ class HostSessionStore(
         )
     }
 
-    private fun resolveNowEpochSec(requested: Long): Long =
+    internal fun resolveNowEpochSec(requested: Long): Long =
         if (requested > 0L) requested else clockEpochSec().coerceAtLeast(0L)
 
     companion object {

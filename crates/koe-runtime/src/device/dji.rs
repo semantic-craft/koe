@@ -656,6 +656,19 @@ impl DjiRuntime {
             .contains(&DjiEvent::AllTransmittersUnavailable);
         (self.release_outbound(elapsed), pause)
     }
+
+    pub(super) fn next_timer_delay_ms(&self, recording_active: bool) -> Option<u64> {
+        let mut best = self
+            .session
+            .next_timer_delay_ms(recording_active, self.pending.len() < 16);
+        for queue in &self.pending_remote_rec {
+            for entry in queue {
+                let d = entry.remaining_ms;
+                best = Some(best.map_or(d, |cur| cur.min(d)));
+            }
+        }
+        best
+    }
     fn telemetry(&self, include_levels: bool) -> Telemetry {
         let (rx, identity) = self.session.receiver();
         let first_tx = (0..4).find_map(|slot| self.session.tx(slot));

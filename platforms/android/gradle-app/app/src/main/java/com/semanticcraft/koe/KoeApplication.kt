@@ -183,6 +183,7 @@ open class KoeApplication : Application() {
         previous?.onTraceUpdated = null
         previous?.onSnapshotPublished = null
         previous?.onSnapshotChanged = null
+        previous?.onStateMutated = null
         previous?.shutdown()
     }
 

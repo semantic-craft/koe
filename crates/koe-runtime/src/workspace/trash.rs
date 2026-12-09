@@ -336,6 +336,30 @@ impl KoeRuntime {
         false
     }
 
+    pub(crate) fn next_trash_timer_delay_ms(&self, now_epoch_sec: u64) -> Option<u64> {
+        let mut best = self.undo_trash.as_ref().map(|banner| banner.remaining_ms);
+        if !self.is_quitting() && now_epoch_sec > 0 && !self.store.requires_reopen() {
+            if let Some(exp_ms) = self.store.state().next_trashed_expiry_ms {
+                let now_ms = now_epoch_sec.saturating_mul(1000);
+                let remaining = exp_ms.saturating_sub(now_ms);
+                let delay = if remaining == 0 {
+                    let any_deletable = self
+                        .store
+                        .query_headers(RecordQuery::ExpiredTrash(now_ms))
+                        .into_iter()
+                        .any(|record| self.ensure_record_deletable(record.id()).is_ok());
+                    any_deletable.then_some(0)
+                } else {
+                    Some(remaining.min(86_400_000))
+                };
+                if let Some(d) = delay {
+                    best = Some(best.map_or(d, |cur| cur.min(d)));
+                }
+            }
+        }
+        best
+    }
+
     pub(crate) fn reconcile_expired_trash(&mut self, now_epoch_sec: u64) -> bool {
         if now_epoch_sec == 0 || self.store.requires_reopen() {
             return false;

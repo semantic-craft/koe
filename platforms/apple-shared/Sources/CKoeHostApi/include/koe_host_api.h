@@ -65,6 +65,12 @@ KoePlaybackReceipt koe_host_session_report_playback_progress(
 KoeOwnedBytes koe_host_session_drain_ble_tx(uint64_t handle);
 KoeOwnedBytes koe_host_session_drain_local_asr(uint64_t handle);
 uint64_t koe_host_session_poll_timers(uint64_t handle, uint64_t elapsed_ms, uint64_t now_epoch_sec);
+/* Asynchronous wakeup signal fired from background threads when queued work
+ * becomes ready or a local bridge request mutates session state.
+ * Must be lightweight, thread-safe, and non-reentrant. Pass NULL to clear. */
+typedef void (*KoeWakeupCallback)(void *context);
+bool koe_host_session_set_wakeup_callback(uint64_t handle, KoeWakeupCallback callback, void *context);
+int64_t koe_host_session_next_timer_delay_ms(uint64_t handle, uint64_t now_epoch_sec);
 void koe_host_bytes_free(KoeOwnedBytes bytes);
 void koe_host_string_free(char *ptr);
 

@@ -27,6 +27,8 @@ REQUIRED_C_SYMBOLS = [
     'koe_host_session_drain_ble_tx',
     'koe_host_session_drain_local_asr',
     'koe_host_session_poll_timers',
+    'koe_host_session_set_wakeup_callback',
+    'koe_host_session_next_timer_delay_ms',
     'koe_host_bytes_free',
     'koe_host_string_free',
 ]
@@ -48,6 +50,8 @@ REQUIRED_JNI_SYMBOLS = [
     'Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionDrainBleTx',
     'Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionDrainLocalAsr',
     'Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionPollTimers',
+    'Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionSetWakeupCallback',
+    'Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionNextTimerDelayMs',
 ]
 
 MOCK_READELF = '''#!/usr/bin/env python3
@@ -162,6 +166,7 @@ class AndroidNativeScriptsTest(unittest.TestCase):
         arm64 = self.run_verify(self.valid_spec('AArch64', '0x4000'), abi='arm64-v8a')
         self.assertEqual(arm64.returncode, 0, arm64.stderr)
         self.assertIn('verify-native passed', arm64.stdout)
+        self.assertIn('19 C ABI + 18 JNI symbols', arm64.stdout)
 
         x86 = self.run_verify(
             self.valid_spec('Advanced Micro Devices X86-64', '0x10000'),
@@ -219,6 +224,22 @@ class AndroidNativeScriptsTest(unittest.TestCase):
         res_jni = self.run_verify(missing_jni)
         self.assertNotEqual(res_jni.returncode, 0)
         self.assertIn('nativeSessionDrainLocalAsr', res_jni.stderr)
+
+        missing_wakeup_c = self.valid_spec()
+        missing_wakeup_c['libkoe_host_api.so']['dynsyms'].remove(
+            'koe_host_session_set_wakeup_callback'
+        )
+        res_wakeup_c = self.run_verify(missing_wakeup_c)
+        self.assertNotEqual(res_wakeup_c.returncode, 0)
+        self.assertIn('koe_host_session_set_wakeup_callback', res_wakeup_c.stderr)
+
+        missing_wakeup_jni = self.valid_spec()
+        missing_wakeup_jni['libkoe_android.so']['dynsyms'].remove(
+            'Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionNextTimerDelayMs'
+        )
+        res_wakeup_jni = self.run_verify(missing_wakeup_jni)
+        self.assertNotEqual(res_wakeup_jni.returncode, 0)
+        self.assertIn('nativeSessionNextTimerDelayMs', res_wakeup_jni.stderr)
 
     def test_rejects_wrong_elf_class_or_machine(self):
         wrong_machine = self.valid_spec()

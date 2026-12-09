@@ -180,6 +180,28 @@ impl TransportSession {
         }
     }
 
+    /// Returns remaining milliseconds until the next transport session deadline, or `None` when idle.
+    #[must_use]
+    pub fn next_timer_delay_ms(&self) -> Option<u64> {
+        let mut delay = self
+            .is_catalog_loading()
+            .then(|| 3_000u64.saturating_sub(self.catalog_page_elapsed_ms));
+        let transfer_delay = match self.runtime_state {
+            TransferRuntimeState::PullingOffline { inactivity_ms, .. } => {
+                Some(OFFLINE_WATCHDOG_TIMEOUT_MS.saturating_sub(inactivity_ms))
+            }
+            TransferRuntimeState::StreamingRealtime {
+                quiet_drain_elapsed_ms: Some(waited),
+                ..
+            } => Some(REALTIME_QUIET_DRAIN_MS.saturating_sub(waited)),
+            _ => None,
+        };
+        if let Some(ms) = transfer_delay {
+            delay = Some(delay.map_or(ms, |cur| cur.min(ms)));
+        }
+        delay
+    }
+
     /// Advances the 5,000 ms offline pull watchdog (up to 2 retries per file) and the 2,000 ms
     /// realtime post-stop quiet-drain timer by `elapsed_ms`.
     pub fn poll_timers(&mut self, elapsed_ms: u64, now_epoch_sec: u64) -> SessionIngestOutcome {

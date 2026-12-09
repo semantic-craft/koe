@@ -60,6 +60,12 @@ public final class NativeCapture {
 
     private var orderedRuns: [LaneRun] { runs.keys.sorted().compactMap { runs[$0] } }
 
+    public var isActive: Bool {
+        if pendingPermission != nil { return true }
+        if let current = store?.microphone, current.phase != "paused" { return true }
+        return runs.values.contains { !$0.fenced || $0.mailbox.peek() != nil || ($0.mailbox.error != nil && !$0.failureSent) }
+    }
+
     public func resume() {
         guard let current = store?.microphone, current.phase == "paused",
               pendingPermission == nil, session == CaptureSession(current) else { return }

@@ -19,6 +19,22 @@ public final class NotificationToken {
 public final class NativePlayback {
     public weak var store: HostSessionStore?
     public var currentItem: AVPlayerItem? { player.currentItem }
+
+    public var isActive: Bool {
+        guard let desired = store?.playbackRequest else {
+            return player.rate != 0 || sessionActive
+        }
+        if desired.isPlaying || player.rate != 0 || sessionActive {
+            return true
+        }
+        guard desired.recordId != nil, desired.asset != nil,
+              failedRequest != desired.requestId, appliedRequest != desired.requestId else {
+            return false
+        }
+        if loadTask != nil || seekRequest != nil { return false }
+        if let item = player.currentItem, item.status == .unknown { return false }
+        return true
+    }
     private let player: AVPlayer
     private let logger: Logger
     private let setSessionActive: (Bool) throws -> Void

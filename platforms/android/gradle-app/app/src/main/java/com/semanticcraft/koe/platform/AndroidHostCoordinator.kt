@@ -5,6 +5,8 @@ import com.semanticcraft.koe.core.HostBridgeActions
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.HostSnapshot
 import com.semanticcraft.koe.core.KoeLogger
+import com.semanticcraft.koe.core.nextTimerDelayMs
+import com.semanticcraft.koe.core.setWakeupCallback
 import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -54,9 +56,10 @@ class CoroutineTickScheduler(
 
 class AndroidHostCoordinator(
     private val tickIntervalMs: Long = 250L,
-    private val scheduler: TickScheduler = CoroutineTickScheduler(),
+    private val scheduler: TickScheduler? = null,
     private val clockElapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
     callbackExecutor: Executor? = null,
+    wakeupDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val ownedExecutor: ExecutorService? = if (callbackExecutor == null) {
         Executors.newSingleThreadExecutor { runnable ->
@@ -66,6 +69,7 @@ class AndroidHostCoordinator(
         null
     }
     private val adapterExecutor: Executor = callbackExecutor ?: requireNotNull(ownedExecutor)
+    private val inTick = ThreadLocal<Boolean>()
     private val lock = Any()
     private val adapters = mutableListOf<AndroidHostAdapter>()
     private var boundStore: HostSessionStore? = null
@@ -80,6 +84,17 @@ class AndroidHostCoordinator(
     private var tickerEpoch = 0L
     private var activeTicker: AutoCloseable? = null
     private var lastTickMs: Long? = null
+    private val wakeupScheduler: AndroidWakeupScheduler? = if (scheduler == null) {
+        AndroidWakeupScheduler(
+            activeIntervalMs = tickIntervalMs,
+            dispatcher = wakeupDispatcher,
+            stateProvider = ::currentWakeupState,
+            onTick = ::tickOnce,
+            onEnteringIdle = ::resetTickClock,
+        )
+    } else {
+        null
+    }
 
     fun registerAdapter(adapter: AndroidHostAdapter) {
         val currentStore = synchronized(lock) {
@@ -114,11 +129,19 @@ class AndroidHostCoordinator(
         if (previous != null) {
             previous.onSnapshotPublished = null
             previous.onSnapshotChanged = null
+            previous.onStateMutated = null
+            if (wakeupScheduler != null) previous.setWakeupCallback(null)
             adaptersToUnbind.forEach { it.onSessionUnbound() }
         }
         store.bridgeActions = bridgeActions
         store.onSnapshotPublished = { snapshot, publishSequence ->
             handleSnapshotChanged(store, snapshot, publishSequence)
+        }
+        val wakeup = wakeupScheduler
+        if (wakeup != null) {
+            store.onStateMutated = ::notifyWakeupIfExternal
+            store.setWakeupCallback(wakeup::signalWakeup)
+            wakeup.start()
         }
         val initialKeepAwake = store.currentLifecycle()?.keepAwake == true
         synchronized(lock) {
@@ -127,6 +150,7 @@ class AndroidHostCoordinator(
             }
         }
         adaptersToBind.forEach { it.onSessionBound(store) }
+        resetTickClock()
         reconcileTicker()
     }
 
@@ -147,8 +171,14 @@ class AndroidHostCoordinator(
             elapsedMs = if (previous == null) 0L else (now - previous).coerceAtLeast(0L)
             adapterSnapshot = adapters.toList()
         }
-        store.pollTimers(elapsedMs)
-        adapterSnapshot.forEach { it.onTick(elapsedMs) }
+        val wasInTick = inTick.get() == true
+        inTick.set(true)
+        try {
+            store.pollTimers(elapsedMs)
+            adapterSnapshot.forEach { it.onTick(elapsedMs) }
+        } finally {
+            inTick.set(wasInTick)
+        }
     }
 
     fun shutdown() {
@@ -172,10 +202,13 @@ class AndroidHostCoordinator(
             handleToClose = activeTicker
             activeTicker = null
         }
+        wakeupScheduler?.close()
         handleToClose?.close()
         if (previous != null) {
             previous.onSnapshotPublished = null
             previous.onSnapshotChanged = null
+            previous.onStateMutated = null
+            if (wakeupScheduler != null) previous.setWakeupCallback(null)
             adaptersToUnbind.forEach { it.onSessionUnbound() }
         }
         ownedExecutor?.shutdown()
@@ -207,7 +240,58 @@ class AndroidHostCoordinator(
         }
     }
 
+    private fun notifyWakeupIfExternal() {
+        if (inTick.get() == true) return
+        wakeupScheduler?.signalWakeup()
+    }
+
+    private fun resetTickClock() {
+        synchronized(lock) { lastTickMs = null }
+    }
+
+    private fun currentWakeupState(): WakeupScheduleState {
+        val (store, fg, awake) = synchronized(lock) {
+            if (isShutdown) {
+                Triple(null, false, false)
+            } else {
+                Triple(boundStore, foregroundActive, keepAwake)
+            }
+        }
+        if (store == null) {
+            return WakeupScheduleState(
+                foregroundActive = false,
+                keepAwake = false,
+                streamingActive = false,
+                rustDelayMs = AndroidWakeupScheduler.WAIT_INDEFINITELY,
+            )
+        }
+        val mic = store.currentMicrophone()
+        val device = store.device.value
+        val streaming = (mic != null && mic.phase != "paused") ||
+            store.playback.value.isPlaying ||
+            device.recording ||
+            device.busy ||
+            device.stopping ||
+            (device.transferPhase != "idle" && device.transferPhase.isNotEmpty())
+        val rustDelay = if (streaming || fg || awake) {
+            store.nextTimerDelayMs()
+        } else {
+            AndroidWakeupScheduler.WAIT_INDEFINITELY
+        }
+        return WakeupScheduleState(
+            foregroundActive = fg,
+            keepAwake = awake,
+            streamingActive = streaming,
+            rustDelayMs = rustDelay,
+        )
+    }
+
     private fun reconcileTicker() {
+        if (wakeupScheduler != null) {
+            notifyWakeupIfExternal()
+            return
+        }
+        val legacyScheduler = scheduler ?: return
         val epochToStart: Long?
         val handleToClose: AutoCloseable?
         synchronized(lock) {
@@ -232,7 +316,7 @@ class AndroidHostCoordinator(
         }
         handleToClose?.close()
         if (epochToStart != null) {
-            val started = scheduler.schedulePeriodic(tickIntervalMs) { tickOnce() }
+            val started = legacyScheduler.schedulePeriodic(tickIntervalMs) { tickOnce() }
             val obsolete = synchronized(lock) {
                 if (tickerDesired && tickerEpoch == epochToStart) {
                     activeTicker = started

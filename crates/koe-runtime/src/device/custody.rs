@@ -9,17 +9,17 @@ use koe_engine::product::{AllDaySegment, RecordMode, RecordOrigin};
 use koe_engine::session::{CaptureEvent, CustodyReceipt, TransferPhaseTag, TRANSFER_ERR_BUFFER_LIMIT};
 use koe_engine::wav::{OpusWave, WAV_SAMPLE_RATE};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fs, io,
     path::Path,
     sync::Arc,
 };
-#[cfg(test)]
-use std::cell::Cell;
 
 const HAS_OPUS: u8 = 1;
 const HAS_WAV: u8 = 2;
+
+type AudioInventory = Arc<HashMap<String, u8>>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DirStamp {
@@ -83,30 +83,53 @@ struct CachedAudioInventory {
 #[derive(Default)]
 pub(super) struct AudioInventoryCache {
     cached: RefCell<Option<CachedAudioInventory>>,
+    revision: Cell<u64>,
     #[cfg(test)]
     scans: Cell<usize>,
+    #[cfg(test)]
+    stat_checks: Cell<usize>,
 }
 
 impl AudioInventoryCache {
     pub(super) fn invalidate(&self) {
         self.cached.borrow_mut().take();
+        self.revision.set(self.revision.get().wrapping_add(1));
+    }
+
+    fn clear_cached_if_present(&self) {
+        if self.cached.borrow_mut().take().is_some() {
+            self.revision.set(self.revision.get().wrapping_add(1));
+        }
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.revision.get()
+    }
+
+    pub(super) fn is_cacheable(&self) -> bool {
+        self.cached
+            .borrow()
+            .as_ref()
+            .is_none_or(|cached| !cached.has_symlinks)
     }
 
     pub(super) fn get_or_scan(&self, root: &std::path::Path) -> Option<Arc<HashMap<String, u8>>> {
         let audio_dir = root.join("audio");
+        #[cfg(test)]
+        self.stat_checks.set(self.stat_checks.get() + 1);
         let meta = match fs::symlink_metadata(&audio_dir) {
             Ok(meta) => meta,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.invalidate();
+                self.clear_cached_if_present();
                 return Some(Arc::new(HashMap::new()));
             }
             Err(_) => {
-                self.invalidate();
+                self.clear_cached_if_present();
                 return None;
             }
         };
         if !meta.file_type().is_dir() {
-            self.invalidate();
+            self.clear_cached_if_present();
             return None;
         }
         let stamp = DirStamp::from_metadata(&meta);
@@ -122,11 +145,11 @@ impl AudioInventoryCache {
         let entries = match fs::read_dir(&audio_dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.invalidate();
+                self.clear_cached_if_present();
                 return Some(Arc::new(inventory));
             }
             Err(_) => {
-                self.invalidate();
+                self.clear_cached_if_present();
                 return None;
             }
         };
@@ -162,6 +185,7 @@ impl AudioInventoryCache {
             has_symlinks,
             entries: Arc::clone(&entries),
         });
+        self.revision.set(self.revision.get().wrapping_add(1));
         Some(entries)
     }
 
@@ -169,6 +193,54 @@ impl AudioInventoryCache {
     pub(super) fn scan_count(&self) -> usize {
         self.scans.get()
     }
+
+    #[cfg(test)]
+    pub(super) fn stat_check_count(&self) -> usize {
+        self.stat_checks.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_stat_check(&self) {
+        self.stat_checks.set(self.stat_checks.get() + 1);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct AutoPullIdleKey {
+    catalog_len: usize,
+    catalog_hash: u64,
+    store_revision: u64,
+    inventory_revision: u64,
+    attempted_len: usize,
+    attempted_hash: u64,
+    transfer_phase: TransferPhaseTag,
+    transfer_error_code: u8,
+    transfer_file_id: u32,
+    quitting: bool,
+    active_len: usize,
+    active_hash: u64,
+    targets_len: usize,
+    targets_hash: u64,
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
+
+fn fnv_u64(mut hash: u64, value: u64) -> u64 {
+    for byte in value.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn fnv_str(mut hash: u64, text: &str) -> u64 {
+    hash = fnv_u64(hash, text.len() as u64);
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
 }
 
 pub(super) struct CatalogRecord<'a> {
@@ -225,6 +297,80 @@ impl DeviceHub {
             && exists(id, !id.starts_with("live-") || record.segment_count() == 0)
     }
 
+    fn has_saved_audio_with_inventory(
+        &self,
+        root: &Path,
+        inventory: Option<&HashMap<String, u8>>,
+        record: &RecordHeader,
+        file: Option<&OfflineFileEntry>,
+    ) -> bool {
+        match inventory {
+            Some(inventory) => Self::has_saved_audio_matching(record, file, |id, allow_wav| {
+                inventory.get(id).is_some_and(|flags| {
+                    flags & HAS_OPUS != 0 || (allow_wav && flags & HAS_WAV != 0)
+                })
+            }),
+            None => {
+                #[cfg(test)]
+                self.audio_inventory_cache.note_stat_check();
+                Self::has_saved_audio(root, record, file)
+            }
+        }
+    }
+
+    fn auto_pull_idle_key(
+        &self,
+        store: &ProductStore,
+        quitting: bool,
+        active: &BTreeMap<u32, String>,
+        targets: &VecDeque<(u32, String)>,
+    ) -> AutoPullIdleKey {
+        let mut catalog_len = 0usize;
+        let mut catalog_hash = FNV_OFFSET;
+        for entry in self.session.iter_catalog() {
+            catalog_len += 1;
+            catalog_hash = fnv_u64(catalog_hash, u64::from(entry.file_id));
+            catalog_hash = fnv_u64(catalog_hash, u64::from(entry.duration_ms));
+            catalog_hash = fnv_u64(
+                catalog_hash,
+                u64::from(entry.end_time.unwrap_or(0))
+                    | (u64::from(entry.end_time.is_some()) << 32)
+                    | (u64::from(self.session.has_disk_custody(entry.file_id)) << 33),
+            );
+        }
+        let mut attempted_hash = FNV_OFFSET;
+        for &fid in &self.auto_pull_attempted {
+            attempted_hash = fnv_u64(attempted_hash, u64::from(fid));
+        }
+        let mut active_hash = FNV_OFFSET;
+        for (&fid, id) in active {
+            active_hash = fnv_u64(active_hash, u64::from(fid));
+            active_hash = fnv_str(active_hash, id);
+        }
+        let mut targets_hash = FNV_OFFSET;
+        for (fid, id) in targets {
+            targets_hash = fnv_u64(targets_hash, u64::from(*fid));
+            targets_hash = fnv_str(targets_hash, id);
+        }
+        let transfer = self.session.transfer;
+        AutoPullIdleKey {
+            catalog_len,
+            catalog_hash,
+            store_revision: store.state().revision,
+            inventory_revision: self.audio_inventory_cache.revision(),
+            attempted_len: self.auto_pull_attempted.len(),
+            attempted_hash,
+            transfer_phase: transfer.phase,
+            transfer_error_code: transfer.error_code,
+            transfer_file_id: transfer.file_id,
+            quitting,
+            active_len: active.len(),
+            active_hash,
+            targets_len: targets.len(),
+            targets_hash,
+        }
+    }
+
     pub(crate) fn invalidate_audio_inventory(&self) {
         self.invalidate_audio_inventory_cache();
     }
@@ -272,6 +418,7 @@ impl DeviceHub {
 
     pub(crate) fn retain_custody_receipts(&mut self, purged_bean_ids: &BTreeSet<u32>) {
         if !purged_bean_ids.is_empty() {
+            self.auto_pull_idle_key = None;
             self.session
                 .retain_custody_receipts(|fid| !purged_bean_ids.contains(&fid));
         }
@@ -473,6 +620,26 @@ impl DeviceHub {
         targets: &VecDeque<(u32, String)>,
         file_id: u32,
     ) -> Option<String> {
+        let inventory = self.audio_inventory(root);
+        self.unsaved_bean_capture_record_id_with_inventory(
+            root,
+            inventory.as_deref(),
+            store,
+            active,
+            targets,
+            file_id,
+        )
+    }
+
+    fn unsaved_bean_capture_record_id_with_inventory(
+        &self,
+        root: &Path,
+        inventory: Option<&HashMap<String, u8>>,
+        store: &ProductStore,
+        active: &BTreeMap<u32, String>,
+        targets: &VecDeque<(u32, String)>,
+        file_id: u32,
+    ) -> Option<String> {
         if file_id == 0 {
             return None;
         }
@@ -493,12 +660,13 @@ impl DeviceHub {
                 record.origin() == RecordOrigin::Bean
                     && !record.is_all_day_grouped()
                     && record.file_id() == file_id
-                    && !Self::has_saved_audio(root, record, file)
+                    && !self.has_saved_audio_with_inventory(root, inventory, record, file)
             })
             .max_by_key(|record| record.created_at_epoch_sec())
             .map(|record| record.id().to_owned())
     }
 
+    #[cfg(test)]
     pub(super) fn is_device_file_synced(
         &self,
         root: &Path,
@@ -515,11 +683,12 @@ impl DeviceHub {
             .session
             .iter_catalog()
             .find(|file| file.file_id == file_id);
+        let inventory = self.audio_inventory(root);
         store.query_headers(RecordQuery::All).into_iter().any(|record| {
             record.origin() == RecordOrigin::Bean
                 && !record.is_all_day_grouped()
                 && record.file_id() == file_id
-                && Self::has_saved_audio(root, record, file)
+                && self.has_saved_audio_with_inventory(root, inventory.as_deref(), record, file)
         })
     }
 
@@ -528,6 +697,14 @@ impl DeviceHub {
         root: &Path,
         store: &'a ProductStore,
     ) -> HashMap<u32, CatalogRecord<'a>> {
+        self.catalog_record_index_with_inventory(root, store).0
+    }
+
+    fn catalog_record_index_with_inventory<'a>(
+        &'a self,
+        root: &Path,
+        store: &'a ProductStore,
+    ) -> (HashMap<u32, CatalogRecord<'a>>, Option<AudioInventory>) {
         let session = &self.session;
         let mut index: HashMap<_, _> = session
             .iter_catalog()
@@ -544,7 +721,7 @@ impl DeviceHub {
             })
             .collect();
         if index.is_empty() {
-            return index;
+            return (index, None);
         }
         let audio_inventory = self.audio_inventory(root);
         for record in store.query_headers(RecordQuery::All) {
@@ -555,16 +732,12 @@ impl DeviceHub {
                 continue;
             };
             entry.synced = entry.synced
-                || match &audio_inventory {
-                    Some(inventory) => {
-                        Self::has_saved_audio_matching(record, Some(entry.file), |id, allow_wav| {
-                            inventory.get(id).is_some_and(|flags| {
-                                flags & HAS_OPUS != 0 || (allow_wav && flags & HAS_WAV != 0)
-                            })
-                        })
-                    }
-                    None => Self::has_saved_audio(root, record, Some(entry.file)),
-                };
+                || self.has_saved_audio_with_inventory(
+                    root,
+                    audio_inventory.as_deref(),
+                    record,
+                    Some(entry.file),
+                );
             if record.is_live()
                 && entry.latest_record.is_none_or(|latest: &RecordHeader| {
                     latest.created_at_epoch_sec() <= record.created_at_epoch_sec()
@@ -573,7 +746,7 @@ impl DeviceHub {
                 entry.latest_record = Some(record);
             }
         }
-        index
+        (index, audio_inventory)
     }
 
     pub(crate) fn maybe_start_auto_offline_pull(
@@ -596,31 +769,53 @@ impl DeviceHub {
             || self.session.is_catalog_loading()
             || (transfer.phase != TransferPhaseTag::Idle && !skip_oversized)
             || !self.finalized.is_empty()
+            || self.session.iter_catalog().next().is_none()
         {
             return (false, None);
         }
+        let key = self.auto_pull_idle_key(store, quitting, active, targets);
+        if self.auto_pull_idle_key == Some(key) {
+            return (false, None);
+        }
+        #[cfg(test)]
+        self.auto_pull_evals.set(self.auto_pull_evals.get() + 1);
+        let (index, inventory) = self.catalog_record_index_with_inventory(root, store);
         let next = self
             .session
             .iter_catalog()
             .find(|entry| {
                 (!quitting
                     || self
-                        .unsaved_bean_capture_record_id(root, store, active, targets, entry.file_id)
+                        .unsaved_bean_capture_record_id_with_inventory(
+                            root,
+                            inventory.as_deref(),
+                            store,
+                            active,
+                            targets,
+                            entry.file_id,
+                        )
                         .is_some())
                     && entry.has_duration()
                     && entry.end_time != Some(0)
                     && !self.auto_pull_attempted.contains(&entry.file_id)
                     && !store.state().is_bean_file_purged(entry.file_id)
-                    && !self.is_device_file_synced(root, store, entry.file_id)
+                    && !index.get(&entry.file_id).is_some_and(|c| c.synced)
             })
             .map(|entry| (entry.file_id, entry.duration_ms));
         if let Some((file_id, duration_ms)) = next {
+            self.auto_pull_idle_key = None;
             let skip_error = skip_oversized
                 .then(|| format!("录音豆文件 {} 超过单档缓冲上限，已跳过", transfer.file_id));
             self.auto_pull_attempted.insert(file_id);
             let frame = self.session.begin_offline_pull(file_id, duration_ms);
             self.outbound.push(frame);
             return (true, skip_error);
+        }
+        if inventory.is_some() && self.audio_inventory_cache.is_cacheable() {
+            self.auto_pull_idle_key =
+                Some(self.auto_pull_idle_key(store, quitting, active, targets));
+        } else {
+            self.auto_pull_idle_key = None;
         }
         (false, None)
     }
@@ -777,6 +972,7 @@ impl DeviceHub {
             {
                 self.session.confirm_disk_custody(receipt);
             }
+            self.auto_pull_idle_key = None;
             self.finalized.remove(0);
             if is_realtime
                 && ctx
@@ -1461,5 +1657,147 @@ mod tests {
             after_trash["playback"]["asset"]["audioPath"],
             cold_wav.to_string_lossy().as_ref()
         );
+    }
+
+    #[test]
+    fn steady_state_auto_pull_cache_skips_redundant_stat_and_header_rescans() {
+        use koe_engine::{commands::DeviceCommands, transport::SLICE_RECORD_BYTES};
+
+        let dir = Sandbox::new();
+        let saved_id = {
+            let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+            file_head(&mut runtime, 90, 97 * SLICE_RECORD_BYTES as u32);
+            plain_slices(&mut runtime, 0, 97);
+            runtime.ingest_ble_chunk(&rx(0x0a, &90u32.to_le_bytes()), 100);
+            runtime.query_records(RecordQuery::All)[0]
+                .aggregate
+                .recording_id
+                .clone()
+        };
+
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.device.test_session_mut().set_session_key([1; 32]);
+        runtime.ingest_ble_chunk(&catalog_rx(&[(90, 2_000, Some(200))]), 200);
+        assert!(runtime.drain_outbound_ble_frames().is_empty());
+
+        let evals_after_warm = runtime.device.test_auto_pull_eval_count();
+        let stats_after_warm = runtime.device.test_audio_inventory_stat_count();
+        let scans_after_warm = runtime.device.test_audio_inventory_scan_count();
+        assert_eq!(evals_after_warm, 1);
+        assert_eq!(stats_after_warm, 1);
+        assert_eq!(scans_after_warm, 1);
+
+        for tick in 0..20u64 {
+            runtime.poll_timers(250, 201 + tick);
+        }
+        assert_eq!(
+            runtime.device.test_auto_pull_eval_count(),
+            evals_after_warm,
+            "steady-state synced catalog must not rescan store headers on idle ticks"
+        );
+        assert_eq!(
+            runtime.device.test_audio_inventory_stat_count(),
+            stats_after_warm,
+            "steady-state synced catalog must perform zero stat() syscalls on idle ticks"
+        );
+        assert_eq!(
+            runtime.device.test_audio_inventory_scan_count(),
+            scans_after_warm
+        );
+        assert!(runtime.drain_outbound_ble_frames().is_empty());
+
+        // New unsynced catalog file invalidates steady-state cache and immediately pulls.
+        runtime.ingest_ble_chunk(
+            &catalog_rx(&[(90, 2_000, Some(200)), (91, 400, Some(201))]),
+            250,
+        );
+        assert!(
+            runtime
+                .drain_outbound_ble_frames()
+                .contains(&DeviceCommands::start_transport_audio_file(91, 0, 0)),
+            "new unsynced catalog file must start offline pull immediately"
+        );
+
+        // Removing existing audio + inventory invalidation immediately re-evaluates and pulls.
+        drop(runtime);
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.device.test_session_mut().set_session_key([1; 32]);
+        runtime.ingest_ble_chunk(&catalog_rx(&[(90, 2_000, Some(200))]), 260);
+        for tick in 0..5u64 {
+            runtime.poll_timers(250, 261 + tick);
+        }
+        assert_eq!(runtime.device.test_auto_pull_eval_count(), 1);
+        let opus_path = recording_assets::opus_path(&dir.0, &saved_id).unwrap();
+        let wav_path = recording_assets::audio_path(&dir.0, &saved_id).unwrap();
+        let opus_backup = fs::read(&opus_path).unwrap();
+        let wav_backup = fs::read(&wav_path).ok();
+        fs::remove_file(&opus_path).unwrap();
+        let _ = fs::remove_file(&wav_path);
+        runtime.refresh_audio_storage_summary();
+        runtime.poll_timers(0, 270);
+        assert!(
+            runtime
+                .drain_outbound_ble_frames()
+                .contains(&DeviceCommands::start_transport_audio_file(90, 0, 0)),
+            "removing saved audio and refreshing inventory must immediately start offline pull"
+        );
+
+        // Removing existing audio + store revision change (without explicit inventory refresh) also pulls.
+        fs::write(&opus_path, &opus_backup).unwrap();
+        if let Some(wav) = wav_backup {
+            fs::write(&wav_path, wav).unwrap();
+        }
+        drop(runtime);
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.device.test_session_mut().set_session_key([1; 32]);
+        runtime.ingest_ble_chunk(&catalog_rx(&[(90, 2_000, Some(200))]), 280);
+        for tick in 0..5u64 {
+            runtime.poll_timers(250, 281 + tick);
+        }
+        assert_eq!(runtime.device.test_auto_pull_eval_count(), 1);
+        fs::remove_file(&opus_path).unwrap();
+        let _ = fs::remove_file(&wav_path);
+        let _ = runtime.create_quick_note("bump rev".into(), "text", false, 290).unwrap();
+        runtime.poll_timers(0, 291);
+        assert!(
+            runtime
+                .drain_outbound_ble_frames()
+                .contains(&DeviceCommands::start_transport_audio_file(90, 0, 0)),
+            "removing saved audio when store revision advances must immediately start offline pull"
+        );
+    }
+
+    #[test]
+    fn next_timer_delay_ms_tracks_ble_status_poll_and_idle() {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        assert_eq!(runtime.next_timer_delay_ms(1_800_000_000), None);
+
+        runtime.device.test_set_connection(Some("ble-1".into()));
+        runtime.device.test_session_mut().set_session_key([1; 32]);
+        assert_eq!(runtime.next_timer_delay_ms(1_800_000_000), Some(5_000));
+
+        runtime.poll_timers(1_500, 1_800_000_001);
+        assert_eq!(runtime.next_timer_delay_ms(1_800_000_001), Some(3_500));
+
+        runtime.device.test_set_connection(None);
+        assert_eq!(runtime.next_timer_delay_ms(1_800_000_002), None);
+    }
+
+    #[test]
+    fn next_timer_delay_ms_keeps_ble_status_poll_when_outbound_frames_queued() {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.device.test_set_connection(Some("ble-1".into()));
+        runtime.device.test_session_mut().set_session_key([1; 32]);
+        assert_eq!(runtime.next_timer_delay_ms(1_800_000_000), Some(5_000));
+
+        let _ = runtime.dispatch_json(r#"{"type":"device_open_guide"}"#, 1_800_000_000);
+        assert!(
+            matches!(runtime.next_timer_delay_ms(1_800_000_000), Some(d) if (1..=5_000).contains(&d)),
+            "queued outbound BLE frame must not suppress 5s status poll deadline, got {:?}",
+            runtime.next_timer_delay_ms(1_800_000_000)
+        );
+        assert!(!runtime.drain_outbound_ble_frames().is_empty());
     }
 }

@@ -3,28 +3,6 @@ import KoeAppleCore
 import SwiftUI
 import UIKit
 
-private final class PollingTimer {
-    private let source: DispatchSourceTimer
-
-    init(interval: DispatchTimeInterval, handler: @escaping @MainActor @Sendable () -> Void) {
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + interval, repeating: interval)
-        timer.setEventHandler {
-            MainActor.assumeIsolated(handler)
-        }
-        timer.resume()
-        source = timer
-    }
-
-    func cancel() {
-        source.cancel()
-    }
-
-    deinit {
-        source.cancel()
-    }
-}
-
 @MainActor
 final class IOSHostCoordinator {
     private let store: HostSessionStore
@@ -40,10 +18,13 @@ final class IOSHostCoordinator {
     private let endBackgroundTask: EndBackgroundTask
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var backgroundInterval: UUID?
+    let wakeupScheduler = HostWakeupScheduler()
     private var interruptionObserver: NotificationToken?
+    private var dayChangedObserver: NotificationToken?
+    private static let shortTimerThresholdMs: UInt64 = 60_000
     private var scenePhase: ScenePhase = .background
-    private var timer: PollingTimer?
-    private var lastTick: TimeInterval = 0
+    private var lastTick: TimeInterval?
+    private var isTicking = false
 
     init(
         store: HostSessionStore,
@@ -94,16 +75,31 @@ final class IOSHostCoordinator {
                 MainActor.assumeIsolated { playback?.interrupt() }
             }
         )
+        dayChangedObserver = NotificationToken(
+            token: NotificationCenter.default.addObserver(
+                forName: .NSCalendarDayChanged, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.handleCalendarDayChanged() }
+            }
+        )
         store.bridgeActions = actions
         store.bridgeActions.resumeMicrophone = { [weak capture] in capture?.resume() }
         store.bridgeActions.requestBleScan = { [weak bridge] in bridge?.requestScan() }
         store.bridgeActions.flushBleOutbound = { [weak bridge] in bridge?.flushOutboundFrames() }
+        store.onBeforeDestroySession = { [weak self] handle in
+            self?.wakeupScheduler.detach(handle: handle)
+        }
+        store.onRuntimeStateMutated = { [weak self] in
+            self?.handleRuntimeStateMutated()
+        }
         store.onSnapshotChanged = { [weak self] snapshot in
             guard let self else { return }
             nowPlaying.sync(snapshot)
             self.bluetoothBridge.syncWithRuntimeDevice(snapshot.device)
             self.bluetoothBridge.flushOutboundFrames()
-            updatePolling()
+            self.localTranscription.apply()
+            guard !self.isTicking else { return }
+            rescheduleWakeup()
         }
         if allowsLocalSpeech { localTranscription.store = store }
         nowPlaying.sync(store.snapshot)
@@ -112,7 +108,10 @@ final class IOSHostCoordinator {
             bridge.restoreCentralIfNeeded(restoreIdentifiers: restoreIdentifiers)
         }
         bridge.activateHost(allowsCoreBluetooth: allowsCoreBluetooth)
-        updatePolling()
+        wakeupScheduler.attach(handle: store.handle) { [weak self] in
+            self?.tick()
+        }
+        rescheduleWakeup()
     }
 
     func setScenePhase(_ phase: ScenePhase) {
@@ -120,35 +119,68 @@ final class IOSHostCoordinator {
         bluetoothBridge.setSceneInBackground(phase != .active)
         store.setUISlicesActive(phase == .active)
         playback.tick()
-        updatePolling()
+        rescheduleWakeup()
     }
 
-    private func updatePolling() {
+    private var isHostStreamingActive: Bool {
+        capture.isActive || playback.isActive || localTranscription.isActive
+    }
+
+    private func handleRuntimeStateMutated() {
+        guard !isTicking else { return }
+        rescheduleWakeup()
+    }
+
+    private func handleCalendarDayChanged() {
+        guard scenePhase == .active || store.lifecycle?.keepAwake == true else { return }
+        tick()
+    }
+
+    private func rescheduleWakeup() {
         let keepAwake = store.lifecycle?.keepAwake == true
         let saving = store.snapshot.activeCapture?.phase == "saving"
         updateBackgroundTask(needed: saving || (scenePhase != .active && keepAwake))
         if UIApplication.shared.isIdleTimerDisabled != keepAwake {
             UIApplication.shared.isIdleTimerDisabled = keepAwake
         }
-        guard scenePhase == .active || keepAwake else {
-            timer?.cancel()
-            timer = nil
-            return
+        let suspendWhenIdle = scenePhase != .active && !keepAwake
+        let streamingActive = !suspendWhenIdle && isHostStreamingActive
+        wakeupScheduler.reschedule(
+            handle: store.handle,
+            streamingActive: streamingActive,
+            suspendWhenIdle: suspendWhenIdle
+        )
+        if wakeupScheduler.isTimerArmed,
+           let armedDelayMs = wakeupScheduler.armedDelayMs,
+           armedDelayMs < Self.shortTimerThresholdMs {
+            if lastTick == nil {
+                lastTick = ProcessInfo.processInfo.systemUptime
+            }
+        } else {
+            lastTick = nil
         }
-        guard timer == nil else { return }
+    }
 
-        lastTick = ProcessInfo.processInfo.systemUptime
-        timer = PollingTimer(interval: .milliseconds(250)) { [weak self] in
-            guard let self else { return }
-            let now = ProcessInfo.processInfo.systemUptime
-            let elapsed = UInt64(max(0, now - self.lastTick) * 1000)
-            self.lastTick = now
-            self.store.pollTimers(elapsedMs: elapsed)
-            self.capture.apply()
-            self.localTranscription.apply()
-            self.playback.tick()
-            self.store.bridgeActions.flushBleOutbound()
+    private func tick() {
+        guard !isTicking else { return }
+        isTicking = true
+        defer {
+            isTicking = false
+            rescheduleWakeup()
         }
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed: UInt64
+        if let previous = lastTick {
+            elapsed = UInt64(max(0, now - previous) * 1000)
+        } else {
+            elapsed = 0
+        }
+        lastTick = now
+        store.pollTimers(elapsedMs: elapsed)
+        capture.apply()
+        localTranscription.apply()
+        playback.tick()
+        store.bridgeActions.flushBleOutbound()
     }
 
     private func updateBackgroundTask(needed: Bool) {
@@ -188,10 +220,13 @@ final class IOSHostCoordinator {
     }
 
     func shutdown() {
+        lastTick = nil
         updateBackgroundTask(needed: false)
-        timer?.cancel()
-        timer = nil
+        wakeupScheduler.detach(handle: store.handle)
+        store.onRuntimeStateMutated = nil
+        store.onBeforeDestroySession = nil
         store.onSnapshotChanged = nil
+        dayChangedObserver = nil
         nowPlaying.shutdown()
         bluetoothBridge.shutdown()
         interruptionObserver = nil

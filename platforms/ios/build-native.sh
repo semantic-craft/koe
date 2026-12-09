@@ -7,7 +7,7 @@ Usage: platforms/ios/build-native.sh [device|simulator]
 
 Cross-compiles libkoe_host_api.a (--no-default-features) for iOS arm64
 (device: aarch64-apple-ios, simulator: aarch64-apple-ios-sim) and verifies
-arm64 architecture and all 17 exported C ABI v2 symbols.
+arm64 architecture and all 19 exported C ABI v2 symbols.
 USAGE
 }
 
@@ -96,6 +96,8 @@ REQUIRED_SYMBOLS=(
   "_koe_host_session_drain_ble_tx"
   "_koe_host_session_drain_local_asr"
   "_koe_host_session_poll_timers"
+  "_koe_host_session_set_wakeup_callback"
+  "_koe_host_session_next_timer_delay_ms"
   "_koe_host_bytes_free"
   "_koe_host_string_free"
 )

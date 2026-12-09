@@ -521,6 +521,14 @@ class RustSnapshotContractTest {
         override fun sessionPollTimers(handle: Long, elapsedMs: Long, nowEpochSec: Long): Long =
             KoeNativeBridge.nativeSessionPollTimers(handle, elapsedMs, nowEpochSec)
 
+        override fun sessionSetWakeupCallback(handle: Long, onWakeup: (() -> Unit)?): Boolean {
+            val bridge = onWakeup?.let { callback -> KoeNativeBridge.WakeupBridge { callback() } }
+            return KoeNativeBridge.nativeSessionSetWakeupCallback(handle, bridge)
+        }
+
+        override fun sessionNextTimerDelayMs(handle: Long, nowEpochSec: Long): Long =
+            KoeNativeBridge.nativeSessionNextTimerDelayMs(handle, nowEpochSec)
+
         override fun sessionExportDiagnosticsJson(handle: Long, nowEpochSec: Long): String? {
             val raw = KoeNativeBridge.nativeSessionExportDiagnosticsJson(handle, nowEpochSec) ?: return null
             return String(raw, StandardCharsets.UTF_8)

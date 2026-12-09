@@ -14,10 +14,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use koe_runtime::{KoeRuntime, McpToolCallState, resolve_bridge_socket_path};
+use koe_runtime::{KoeRuntime, McpToolCallState, WakeupSignal, resolve_bridge_socket_path};
 use serde_json::{Value, json};
 
-use crate::HostSessionGuard;
+use crate::{HostSessionGuard, koe_host_session_set_wakeup_callback};
 
 use super::BridgeServer;
 
@@ -111,7 +111,7 @@ fn local_bridge_start_preserves_non_socket_files() {
     fs::create_dir_all(&ws).unwrap();
     let path = resolve_bridge_socket_path(&ws).unwrap();
     fs::write(&path, b"unrelated file").unwrap();
-    let bridge = BridgeServer::start(Arc::new(Mutex::new(None)), &ws);
+    let bridge = BridgeServer::start(Arc::new(Mutex::new(None)), WakeupSignal::new(), &ws);
     let rejected = bridge.is_none();
     drop(bridge);
     let contents = fs::read(&path).ok();
@@ -617,5 +617,131 @@ fn manage_vocabulary_round_trips_over_live_bridge_and_rejects_invalid_terms() {
     drop(reader2);
     drop(client2);
     drop(reopened);
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn local_bridge_shutdown_wakes_poll_within_50ms() {
+    let ws = temp_workspace();
+    let _ = fs::remove_dir_all(&ws);
+    fs::create_dir_all(&ws).unwrap();
+
+    let bridge = BridgeServer::start(Arc::new(Mutex::new(None)), WakeupSignal::new(), &ws)
+        .expect("bridge should start");
+    // Give accept_thread time to block inside libc::poll(..., -1).
+    thread::sleep(Duration::from_millis(15));
+
+    let started = Instant::now();
+    drop(bridge);
+    let elapsed = started.elapsed();
+    let _ = fs::remove_dir_all(&ws);
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "BridgeServer::drop took {:?}, expected < 50ms",
+        elapsed
+    );
+}
+
+#[test]
+fn local_bridge_mcp_mutation_fires_wakeup_and_readonly_does_not() {
+    use std::ffi::c_void;
+    use std::sync::Condvar;
+
+    struct WakeupCounter {
+        count: Mutex<usize>,
+        cvar: Condvar,
+    }
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn on_wakeup(context: *mut c_void) {
+        // SAFETY: `context` points to a pinned `WakeupCounter` that outlives callback registration.
+        let counter = unsafe { &*(context.cast::<WakeupCounter>()) };
+        if let Ok(mut guard) = counter.count.lock() {
+            *guard += 1;
+            counter.cvar.notify_all();
+        }
+    }
+
+    let ws = temp_workspace();
+    let _ = fs::remove_dir_all(&ws);
+    let sock_path = resolve_bridge_socket_path(&ws).unwrap();
+    let session = HostSessionGuard::open(&ws).expect("host session should open");
+    let counter = Box::new(WakeupCounter {
+        count: Mutex::new(0),
+        cvar: Condvar::new(),
+    });
+    let ctx_ptr = (&raw const *counter).cast_mut().cast::<c_void>();
+
+    // SAFETY: `counter` outlives the registration which is explicitly cleared before drop.
+    #[allow(unsafe_code)]
+    let armed = unsafe {
+        koe_host_session_set_wakeup_callback(session.handle(), Some(on_wakeup), ctx_ptr)
+    };
+    assert!(armed);
+
+    let mut client = UnixStream::connect(&sock_path).unwrap();
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+
+    let mut send_rpc = |payload: Value| -> Value {
+        writeln!(client, "{payload}").unwrap();
+        client.flush().unwrap();
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let tools = send_rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "koe/mcp_tools_list"}));
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 17);
+    let vocab_get = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "koe/mcp_tool_call",
+        "params": {"name": "manage_vocabulary", "arguments": {"action": "get"}}
+    }));
+    assert_eq!(vocab_get["result"]["isError"], false);
+    assert_eq!(
+        *counter.count.lock().unwrap(),
+        0,
+        "read-only bridge calls must not fire wakeup callback"
+    );
+
+    let started = Instant::now();
+    let created = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "koe/mcp_tool_call",
+        "params": {
+            "name": "create_note",
+            "arguments": {"title": "Bridge Wakeup", "text": "Mutation should trigger wakeup"}
+        }
+    }));
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let (guard, timeout) = counter
+        .cvar
+        .wait_timeout_while(
+            counter.count.lock().unwrap(),
+            Duration::from_millis(50),
+            |&mut n| n == 0,
+        )
+        .unwrap();
+    let latency = started.elapsed();
+    assert!(
+        !timeout.timed_out() && *guard >= 1,
+        "MCP mutation over local bridge must fire wakeup callback within 50ms (count={}, elapsed={:?})",
+        *guard,
+        latency
+    );
+    drop(guard);
+
+    // SAFETY: Clearing callback with null pointer is always safe.
+    #[allow(unsafe_code)]
+    let cleared = unsafe {
+        koe_host_session_set_wakeup_callback(session.handle(), None, std::ptr::null_mut())
+    };
+    assert!(cleared);
+    drop(reader);
+    drop(client);
+    drop(session);
+    drop(counter);
     let _ = fs::remove_dir_all(&ws);
 }

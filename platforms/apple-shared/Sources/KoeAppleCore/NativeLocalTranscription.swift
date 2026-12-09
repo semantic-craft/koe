@@ -228,6 +228,10 @@ public final class NativeLocalTranscription {
         }
     }
 
+    public var isActive: Bool {
+        worker != nil || operation != nil || session != nil || cancellation != nil
+    }
+
     public func waitUntilIdle() async { await worker?.value }
 
     public func shutdown() {

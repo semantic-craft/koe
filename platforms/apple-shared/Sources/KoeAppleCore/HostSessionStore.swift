@@ -38,6 +38,8 @@ public final class HostSessionStore {
     @ObservationIgnored public let workspacePath: String
     @ObservationIgnored public var onSnapshotChanged: ((HostSnapshot) -> Void)?
     @ObservationIgnored public var onTraceRecorded: (() -> Void)?
+    @ObservationIgnored public var onRuntimeStateMutated: (() -> Void)?
+    @ObservationIgnored public var onBeforeDestroySession: ((UInt64) -> Void)?
     @ObservationIgnored public var bridgeActions = HostBridgeActions()
     @ObservationIgnored private var requestGate = ViewRequestGeneration()
     @ObservationIgnored private let credentials: HostCredentials?
@@ -126,6 +128,7 @@ public final class HostSessionStore {
 
     public func shutdown() {
         guard handle != 0 else { return }
+        onBeforeDestroySession?(handle)
         _ = koe_host_session_destroy(handle)
         handle = 0
     }
@@ -218,6 +221,7 @@ public final class HostSessionStore {
         defer { koe_host_string_free(response) }
         let outcome = decodeAndApplySnapshot(try Self.decodeSnapshot(response), projectedNowSec: effectiveNow)
         traceErrorDetail = outcome.errorDetail
+        onRuntimeStateMutated?()
         return outcome.error
     }
 
@@ -279,6 +283,7 @@ public final class HostSessionStore {
             syncMicrophoneProgressSlices()
             onSnapshotChanged?(next)
         }
+        onRuntimeStateMutated?()
         return PcmIngestReceipt(
             generation: raw.generation, prevGeneration: raw.prev_generation,
             nextSequence: raw.next_sequence, durationMs: raw.duration_ms,
@@ -295,6 +300,7 @@ public final class HostSessionStore {
         nowEpochSec: UInt64 = 0
     ) {
         guard handle != 0 else { return }
+        defer { onRuntimeStateMutated?() }
         let receipt = recordId.withCString { recordPtr in
             koe_host_session_report_playback_progress(
                 handle,
@@ -340,6 +346,7 @@ public final class HostSessionStore {
             koe_host_session_ingest_ble(handle, buffer.bindMemory(to: UInt8.self).baseAddress, data.count, nowEpochSec)
         }
         if generation > snapshot.generation { refreshSnapshot(nowEpochSec: nowEpochSec) }
+        onRuntimeStateMutated?()
     }
 
     public func ingestDjiUsbPacket(_ data: Data, nowEpochSec: UInt64 = 0) {
@@ -348,6 +355,7 @@ public final class HostSessionStore {
             koe_host_session_ingest_dji_usb(handle, buffer.bindMemory(to: UInt8.self).baseAddress, data.count, nowEpochSec)
         }
         if generation > snapshot.generation { refreshSnapshot(nowEpochSec: nowEpochSec) }
+        onRuntimeStateMutated?()
     }
 
     public func pollTimers(elapsedMs: UInt64, nowEpochSec: UInt64 = 0) {
@@ -358,6 +366,7 @@ public final class HostSessionStore {
         } else if !snapshot.dji.pendingOutbound.isEmpty {
             bridgeActions.flushDjiOutbound(snapshot.dji.pendingOutbound)
         }
+        onRuntimeStateMutated?()
     }
 
     public func drainOutboundBleFrames() -> [Data] {

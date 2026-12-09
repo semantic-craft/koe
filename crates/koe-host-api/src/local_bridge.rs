@@ -5,7 +5,7 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::Shutdown,
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             fs::{FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
@@ -20,13 +20,14 @@ use std::{
     time::Duration,
 };
 
-use koe_runtime::{drive_mcp_tool_blocking, resolve_bridge_socket_path, KoeRuntime, McpToolError};
+use koe_runtime::{
+    drive_mcp_tool_blocking, resolve_bridge_socket_path, KoeRuntime, McpToolError, WakeupSignal,
+};
 use serde_json::{json, Value};
 
 use crate::{now, with_runtime};
 
 const MAX_LINE_BYTES: u64 = 2 * 1024 * 1024;
-const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(25);
 
 #[derive(Default)]
 struct WorkerState {
@@ -75,6 +76,7 @@ pub(crate) struct BridgeServer {
     sock_path: PathBuf,
     sock_ino: Option<u64>,
     shutdown: Arc<AtomicBool>,
+    wakeup_write_fd: OwnedFd,
     active_streams: Arc<Mutex<BTreeMap<u64, UnixStream>>>,
     worker_state: Arc<WorkerState>,
     accept_thread: Option<JoinHandle<()>>,
@@ -83,10 +85,16 @@ pub(crate) struct BridgeServer {
 impl BridgeServer {
     // Stop new runtime calls when the registry removes this bridge, before joining workers.
     pub(crate) fn begin_shutdown(&self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        if !self.shutdown.swap(true, Ordering::SeqCst) {
+            signal_wakeup_pipe(self.wakeup_write_fd.as_raw_fd());
+        }
     }
 
-    pub(crate) fn start(entry: Arc<Mutex<Option<KoeRuntime>>>, workspace: &Path) -> Option<Self> {
+    pub(crate) fn start(
+        entry: Arc<Mutex<Option<KoeRuntime>>>,
+        wakeup: WakeupSignal,
+        workspace: &Path,
+    ) -> Option<Self> {
         let sock_path = resolve_bridge_socket_path(workspace)?;
         if let Some(parent) = sock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             let existed = parent.exists();
@@ -102,6 +110,7 @@ impl BridgeServer {
             unlink_matching_socket(&sock_path, Some(meta.ino()));
         }
 
+        let (wakeup_read_fd, wakeup_write_fd) = create_wakeup_pipe()?;
         let listener = UnixListener::bind(&sock_path).ok()?;
         let sock_ino = fs::symlink_metadata(&sock_path).ok().map(|m| m.ino());
         if listener.set_nonblocking(true).is_err()
@@ -120,42 +129,82 @@ impl BridgeServer {
         let accept_workers = Arc::clone(&worker_state);
         let accept_thread = thread::spawn(move || {
             static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
+            let _wakeup_read = wakeup_read_fd;
+            let listener_fd = listener.as_raw_fd();
+            let wakeup_fd = _wakeup_read.as_raw_fd();
             while !accept_shutdown.load(Ordering::Acquire) {
-                let stream = match listener.accept() {
-                    Ok((stream, _)) => stream,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        thread::park_timeout(ACCEPT_POLL_SLEEP);
+                let mut fds = [
+                    libc::pollfd {
+                        fd: listener_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wakeup_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: `fds` points to two valid `pollfd` entries referencing live fds owned by this thread.
+                #[allow(unsafe_code)]
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
                         continue;
                     }
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                };
-                if stream.set_nonblocking(false).is_err() {
+                    break;
+                }
+                if accept_shutdown.load(Ordering::Acquire)
+                    || (fds[1].revents
+                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                        != 0
+                {
+                    break;
+                }
+                if (fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    break;
+                }
+                if (fds[0].revents & libc::POLLIN) == 0 {
                     continue;
                 }
-                set_nosigpipe(&stream);
-                if accept_shutdown.load(Ordering::Acquire) || !verify_same_uid(&stream) {
-                    let _ = stream.shutdown(Shutdown::Both);
-                    continue;
+                loop {
+                    if accept_shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                        Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => return,
+                    };
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
+                    set_nosigpipe(&stream);
+                    if accept_shutdown.load(Ordering::Acquire) || !verify_same_uid(&stream) {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
+                    let Ok(ctrl_clone) = stream.try_clone() else {
+                        continue;
+                    };
+                    let conn_id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut map) = accept_streams.lock() {
+                        map.insert(conn_id, ctrl_clone);
+                    }
+                    let guard = WorkerGuard::acquire(
+                        conn_id,
+                        Arc::clone(&accept_streams),
+                        Arc::clone(&accept_workers),
+                    );
+                    let conn_shutdown = Arc::clone(&accept_shutdown);
+                    let conn_entry = Arc::clone(&entry);
+                    let conn_wakeup = wakeup.clone();
+                    thread::spawn(move || {
+                        let _guard = guard;
+                        serve_client(&conn_entry, &conn_wakeup, stream, conn_shutdown);
+                    });
                 }
-                let Ok(ctrl_clone) = stream.try_clone() else {
-                    continue;
-                };
-                let conn_id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
-                if let Ok(mut map) = accept_streams.lock() {
-                    map.insert(conn_id, ctrl_clone);
-                }
-                let guard = WorkerGuard::acquire(
-                    conn_id,
-                    Arc::clone(&accept_streams),
-                    Arc::clone(&accept_workers),
-                );
-                let conn_shutdown = Arc::clone(&accept_shutdown);
-                let conn_entry = Arc::clone(&entry);
-                thread::spawn(move || {
-                    let _guard = guard;
-                    serve_client(&conn_entry, stream, conn_shutdown);
-                });
             }
         });
 
@@ -163,6 +212,7 @@ impl BridgeServer {
             sock_path,
             sock_ino,
             shutdown,
+            wakeup_write_fd,
             active_streams,
             worker_state,
             accept_thread: Some(accept_thread),
@@ -174,7 +224,6 @@ impl Drop for BridgeServer {
     fn drop(&mut self) {
         self.begin_shutdown();
         if let Some(accept_thread) = self.accept_thread.take() {
-            accept_thread.thread().unpark();
             let _ = accept_thread.join();
         }
         unlink_matching_socket(&self.sock_path, self.sock_ino);
@@ -189,6 +238,54 @@ impl Drop for BridgeServer {
                 Duration::from_secs(2),
                 |&mut count| count > 0,
             );
+        }
+    }
+}
+
+fn create_wakeup_pipe() -> Option<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element `c_int` array for `pipe(2)`.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `pipe(2)` succeeded and returned two newly opened owned descriptors.
+    #[allow(unsafe_code)]
+    let (read_fd, write_fd) =
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    if !configure_fd(read_fd.as_raw_fd(), false) || !configure_fd(write_fd.as_raw_fd(), true) {
+        return None;
+    }
+    Some((read_fd, write_fd))
+}
+
+fn configure_fd(fd: libc::c_int, nonblocking: bool) -> bool {
+    // SAFETY: `fd` is an open file descriptor owned by the caller.
+    #[allow(unsafe_code)]
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0 {
+            return false;
+        }
+        if nonblocking {
+            let status = libc::fcntl(fd, libc::F_GETFL);
+            if status < 0 || libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) < 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn signal_wakeup_pipe(fd: libc::c_int) {
+    let byte: u8 = 1;
+    loop {
+        // SAFETY: `fd` is a valid non-blocking pipe write descriptor and `&byte` is a 1-byte buffer.
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1) };
+        if rc >= 0 || std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+            break;
         }
     }
 }
@@ -228,7 +325,12 @@ fn verify_same_uid(stream: &UnixStream) -> bool {
     }
 }
 
-fn serve_client(entry: &Mutex<Option<KoeRuntime>>, stream: UnixStream, shutdown: Arc<AtomicBool>) {
+fn serve_client(
+    entry: &Mutex<Option<KoeRuntime>>,
+    wakeup: &WakeupSignal,
+    stream: UnixStream,
+    shutdown: Arc<AtomicBool>,
+) {
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
@@ -280,7 +382,7 @@ fn serve_client(entry: &Mutex<Option<KoeRuntime>>, stream: UnixStream, shutdown:
         };
 
         let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let response = match handle_rpc_call(entry, method, &request, &shutdown) {
+        let response = match handle_rpc_call(entry, wakeup, method, &request, &shutdown) {
             Ok(result) => jsonrpc_result(id, result),
             Err((code, message)) => jsonrpc_error(id, code, &message),
         };
@@ -292,43 +394,54 @@ fn serve_client(entry: &Mutex<Option<KoeRuntime>>, stream: UnixStream, shutdown:
 
 fn with_bridge_runtime<R>(
     entry: &Mutex<Option<KoeRuntime>>,
+    wakeup: &WakeupSignal,
     shutdown: &AtomicBool,
     op: impl FnOnce(&mut KoeRuntime) -> R,
 ) -> Option<R> {
     if shutdown.load(Ordering::Acquire) {
         return None;
     }
-    with_runtime(entry, op)
+    let (result, mutated) = with_runtime(entry, |rt| {
+        let before = rt.generation();
+        let value = op(rt);
+        (value, rt.generation() > before)
+    })?;
+    if mutated {
+        wakeup.notify();
+    }
+    Some(result)
 }
 
 fn handle_rpc_call(
     entry: &Mutex<Option<KoeRuntime>>,
+    wakeup: &WakeupSignal,
     method: &str,
     request: &Value,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Value, (i64, String)> {
     match method {
-        "koe/status" => with_bridge_runtime(entry, shutdown, |rt| {
+        "koe/status" => with_bridge_runtime(entry, wakeup, shutdown, |rt| {
             let t = now(0);
             rt.poll_timers(0, t);
             rt.snapshot(t)
         })
         .ok_or_else(|| (-32000, "Koe 会话已关闭".to_string())),
-        "koe/doctor" => with_bridge_runtime(entry, shutdown, |rt| rt.doctor_snapshot(now(0)))
+        "koe/doctor" => with_bridge_runtime(entry, wakeup, shutdown, |rt| rt.doctor_snapshot(now(0)))
             .ok_or_else(|| (-32000, "Koe 会话已关闭".to_string())),
-        "koe/diagnostics" => with_bridge_runtime(entry, shutdown, |rt| {
+        "koe/diagnostics" => with_bridge_runtime(entry, wakeup, shutdown, |rt| {
             serde_json::to_value(rt.export_diagnostics_bundle(now(0)))
                 .map_err(|e| (-32603, format!("序列化诊断包失败：{e}")))
         })
         .ok_or_else(|| (-32000, "Koe 会话已关闭".to_string()))?,
         "koe/mcp_tools_list" => Ok(KoeRuntime::mcp_tools_list()),
-        "koe/mcp_tool_call" => handle_mcp_tool_call(entry, request, shutdown),
+        "koe/mcp_tool_call" => handle_mcp_tool_call(entry, wakeup, request, shutdown),
         _ => Err((-32601, "未知方法".to_string())),
     }
 }
 
 fn handle_mcp_tool_call(
     entry: &Mutex<Option<KoeRuntime>>,
+    wakeup: &WakeupSignal,
     request: &Value,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Value, (i64, String)> {
@@ -345,7 +458,7 @@ fn handle_mcp_tool_call(
     let outcome = drive_mcp_tool_blocking(
         (),
         |()| {
-            with_bridge_runtime(entry, shutdown, |rt| {
+            with_bridge_runtime(entry, wakeup, shutdown, |rt| {
                 rt.call_mcp_tool_step(name, &arguments, now(0))
             })
             .ok_or_else(|| McpToolError {
@@ -357,7 +470,7 @@ fn handle_mcp_tool_call(
             if shutdown.load(Ordering::Acquire) {
                 return Ok(Some(Err("Koe 会话正在关闭".into())));
             }
-            Ok(with_bridge_runtime(entry, shutdown, |rt| {
+            Ok(with_bridge_runtime(entry, wakeup, shutdown, |rt| {
                 rt.poll_mcp_ask_for(message_id, scope, 0, now(0))
             })
             .unwrap_or_else(|| Some(Err("Koe 会话已关闭".into()))))

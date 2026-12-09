@@ -6,6 +6,7 @@
 #include <cstring>
 #include <jni.h>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -60,6 +61,53 @@ class SessionContextRegistry {
 
 SessionContextRegistry &session_contexts() {
   static SessionContextRegistry registry;
+  return registry;
+}
+
+struct WakeupSlot {
+  std::mutex op_mutex;
+  void *context = nullptr;
+  bool retired = false;
+};
+
+class WakeupContextRegistry {
+ public:
+  std::shared_ptr<WakeupSlot> get_or_create(uint64_t handle) {
+    std::lock_guard<std::mutex> lock(map_mutex_);
+    auto &slot = entries_[handle];
+    if (slot == nullptr) {
+      slot = std::make_shared<WakeupSlot>();
+    }
+    return slot;
+  }
+
+  std::shared_ptr<WakeupSlot> take(uint64_t handle) noexcept {
+    std::lock_guard<std::mutex> lock(map_mutex_);
+    const auto it = entries_.find(handle);
+    if (it == entries_.end()) {
+      return nullptr;
+    }
+    auto slot = std::move(it->second);
+    entries_.erase(it);
+    return slot;
+  }
+
+  void erase_if_same(uint64_t handle,
+                     const std::shared_ptr<WakeupSlot> &slot) noexcept {
+    std::lock_guard<std::mutex> lock(map_mutex_);
+    const auto it = entries_.find(handle);
+    if (it != entries_.end() && it->second == slot) {
+      entries_.erase(it);
+    }
+  }
+
+ private:
+  std::mutex map_mutex_;
+  std::unordered_map<uint64_t, std::shared_ptr<WakeupSlot>> entries_;
+};
+
+WakeupContextRegistry &wakeup_contexts() {
+  static WakeupContextRegistry registry;
   return registry;
 }
 
@@ -243,6 +291,10 @@ static int32_t koe_credential_trampoline(void *context, uint32_t operation,
                                            output, capacity);
 }
 
+static void koe_wakeup_trampoline(void *context) {
+  koe::android::wakeup_callback(context);
+}
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
   if (vm == nullptr) {
     log_bridge_error("JNI_OnLoad received null JavaVM");
@@ -315,17 +367,28 @@ Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionCreateWithCredent
 JNIEXPORT jboolean JNICALL
 Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionDestroy(
     JNIEnv *, jclass, jlong handle) {
-  if (handle <= 0) {
+  if (handle <= 0 || koe::android::is_in_host_callback()) {
     return JNI_FALSE;
   }
   try {
     const auto session_handle = static_cast<uint64_t>(handle);
-    // Destroy the Rust session first so worker threads stop before releasing JNI state.
+    // Destroy the Rust session first so worker threads and wakeup callbacks stop before releasing JNI state.
     const bool destroyed = koe_host_session_destroy(session_handle);
     if (destroyed) {
       if (void *context = session_contexts().take(session_handle);
           context != nullptr) {
         koe::android::credential_bridge_destroy(context);
+      }
+      if (auto slot = wakeup_contexts().take(session_handle);
+          slot != nullptr) {
+        void *wakeup_ctx = nullptr;
+        {
+          std::lock_guard<std::mutex> lock(slot->op_mutex);
+          slot->retired = true;
+          wakeup_ctx = slot->context;
+          slot->context = nullptr;
+        }
+        koe::android::wakeup_bridge_destroy(wakeup_ctx);
       }
     }
     return destroyed ? JNI_TRUE : JNI_FALSE;
@@ -522,6 +585,69 @@ Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionPollTimers(
   return static_cast<jlong>(koe_host_session_poll_timers(
       static_cast<uint64_t>(handle), static_cast<uint64_t>(elapsedMs),
       static_cast<uint64_t>(nowEpochSec)));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionSetWakeupCallback(
+    JNIEnv *env, jclass, jlong handle, jobject bridge) {
+  if (handle <= 0 || koe::android::is_in_host_callback()) {
+    return JNI_FALSE;
+  }
+  void *new_ctx = nullptr;
+  if (bridge != nullptr) {
+    new_ctx = koe::android::wakeup_bridge_create(env, bridge);
+    if (new_ctx == nullptr) {
+      log_bridge_error("wakeup bridge initialization failed");
+      return JNI_FALSE;
+    }
+  }
+  try {
+    const auto session_handle = static_cast<uint64_t>(handle);
+    void *old_ctx = nullptr;
+    bool ok = false;
+    while (true) {
+      auto slot = wakeup_contexts().get_or_create(session_handle);
+      std::lock_guard<std::mutex> lock(slot->op_mutex);
+      if (slot->retired) {
+        continue;
+      }
+      // Rust swaps the wakeup callback under RwLock::write(), so once this
+      // returns no thread can invoke the previous context again.
+      ok = koe_host_session_set_wakeup_callback(
+          session_handle, new_ctx != nullptr ? &koe_wakeup_trampoline : nullptr,
+          new_ctx);
+      if (ok) {
+        old_ctx = slot->context;
+        slot->context = new_ctx;
+      } else if (slot->context == nullptr) {
+        slot->retired = true;
+        wakeup_contexts().erase_if_same(session_handle, slot);
+      }
+      break;
+    }
+    if (!ok) {
+      koe::android::wakeup_bridge_destroy(new_ctx);
+      return JNI_FALSE;
+    }
+    koe::android::wakeup_bridge_destroy(old_ctx);
+    return JNI_TRUE;
+  } catch (...) {
+    koe::android::wakeup_bridge_destroy(new_ctx);
+    log_bridge_error("nativeSessionSetWakeupCallback failed");
+    return JNI_FALSE;
+  }
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionNextTimerDelayMs(
+    JNIEnv *, jclass, jlong handle, jlong nowEpochSec) {
+  if (handle <= 0) {
+    return -1;
+  }
+  const uint64_t epoch =
+      nowEpochSec <= 0 ? 0ULL : static_cast<uint64_t>(nowEpochSec);
+  return static_cast<jlong>(
+      koe_host_session_next_timer_delay_ms(static_cast<uint64_t>(handle), epoch));
 }
 
 }  // extern "C"

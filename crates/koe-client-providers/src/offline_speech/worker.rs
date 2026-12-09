@@ -9,8 +9,21 @@ use transcribe_cpp::{Backend, CancelToken, Model, ModelOptions, RunOptions, Sess
 
 use super::artifacts::{artifact_for, ensure_artifact};
 use super::{OfflineSpeechEvent, OfflineSpeechSegment};
+use crate::wakeup::WakeupSignal;
 
 const MAX_OUTSTANDING: usize = 4;
+
+struct ExitWakeup {
+    exited: Arc<AtomicBool>,
+    wakeup: WakeupSignal,
+}
+
+impl Drop for ExitWakeup {
+    fn drop(&mut self) {
+        self.exited.store(true, Ordering::Release);
+        self.wakeup.notify();
+    }
+}
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -100,11 +113,12 @@ pub struct OfflineSpeechWorker {
     commands: mpsc::SyncSender<Command>,
     control: Arc<Control>,
     events: Arc<Mutex<Events>>,
+    exited: Arc<AtomicBool>,
 }
 
 impl OfflineSpeechWorker {
-    /// Creates a worker storing only model artifacts beneath `root`.
-    pub fn new(root: PathBuf) -> Result<Self, String> {
+    /// Creates a worker storing only model artifacts beneath `root` and firing `wakeup` on events or exit.
+    pub fn new(root: PathBuf, wakeup: WakeupSignal) -> Result<Self, String> {
         std::fs::create_dir_all(&root)
             .map_err(|error| format!("create model directory: {error}"))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -120,11 +134,17 @@ impl OfflineSpeechWorker {
         let (commands, receiver) = mpsc::sync_channel::<Command>(MAX_OUTSTANDING);
         let control = Arc::new(Control::new());
         let events = Arc::new(Mutex::new(Events::default()));
+        let exited = Arc::new(AtomicBool::new(false));
         let worker_control = Arc::clone(&control);
         let worker_events = Arc::clone(&events);
+        let worker_exited = Arc::clone(&exited);
         let thread = thread::Builder::new()
             .name("koe-offline-speech".into())
             .spawn(move || {
+                let _exit_wakeup = ExitWakeup {
+                    exited: worker_exited,
+                    wakeup: wakeup.clone(),
+                };
                 let mut loaded: Option<Session> = None;
                 while let Ok(command) = receiver.recv() {
                     if worker_control.stopped.load(Ordering::Acquire) {
@@ -146,6 +166,7 @@ impl OfflineSpeechWorker {
                                     &worker_control,
                                     command.epoch,
                                     &worker_events,
+                                    &wakeup,
                                 )
                             },
                             load_session,
@@ -170,6 +191,7 @@ impl OfflineSpeechWorker {
                         }
                     };
                     lock_unpoisoned(&worker_events).push(event);
+                    wakeup.notify();
                 }
             })
             .map_err(|error| format!("start offline speech worker: {error}"))?;
@@ -178,6 +200,7 @@ impl OfflineSpeechWorker {
             commands,
             control,
             events,
+            exited,
         })
     }
 
@@ -222,7 +245,7 @@ impl OfflineSpeechWorker {
     /// Reports whether the worker thread has not exited.
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        !self.thread.is_finished()
+        !self.exited.load(Ordering::Acquire) && !self.thread.is_finished()
     }
 
     /// Returns the number of operations currently occupying worker queue slots.
@@ -247,6 +270,12 @@ impl OfflineSpeechWorker {
                 task: Task::Stop,
             });
         }
+    }
+
+    /// Reports whether any progress or terminal event is queued for [`OfflineSpeechWorker::poll`].
+    #[must_use]
+    pub fn has_pending_events(&self) -> bool {
+        !lock_unpoisoned(&self.events).queue.is_empty()
     }
 
     /// Takes current progress and terminal events and releases their queue slots.
@@ -297,6 +326,7 @@ fn handle_prepare<P, S>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_artifact(
     root: &std::path::Path,
     model_id: &str,
@@ -305,6 +335,7 @@ fn fetch_artifact(
     control: &Control,
     epoch: u64,
     events: &Mutex<Events>,
+    wakeup: &WakeupSignal,
 ) -> Result<PathBuf, String> {
     control.check(epoch)?;
     let artifact = artifact_for(model_id)?;
@@ -320,6 +351,7 @@ fn fetch_artifact(
                 downloaded_bytes,
                 total_bytes: artifact.bytes,
             });
+            wakeup.notify();
         },
     ))
 }

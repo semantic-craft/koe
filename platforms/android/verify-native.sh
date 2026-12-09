@@ -64,6 +64,8 @@ REQUIRED_C_SYMBOLS=(
   "koe_host_session_drain_ble_tx"
   "koe_host_session_drain_local_asr"
   "koe_host_session_poll_timers"
+  "koe_host_session_set_wakeup_callback"
+  "koe_host_session_next_timer_delay_ms"
   "koe_host_bytes_free"
   "koe_host_string_free"
 )
@@ -85,6 +87,8 @@ REQUIRED_JNI_SYMBOLS=(
   "Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionDrainBleTx"
   "Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionDrainLocalAsr"
   "Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionPollTimers"
+  "Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionSetWakeupCallback"
+  "Java_com_semanticcraft_koe_bridge_KoeNativeBridge_nativeSessionNextTimerDelayMs"
 )
 
 is_allowed_needed() {

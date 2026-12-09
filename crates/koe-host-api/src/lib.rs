@@ -5,12 +5,17 @@ mod credentials;
 mod guard;
 #[cfg(feature = "local-bridge")]
 mod local_bridge;
+mod wakeup;
 
 pub use credentials::KoeCredentialCallback;
 pub use guard::{HostSessionGuard, PcmIngestInput};
 pub(crate) use guard::{
-    guarded, ingest_bounded_bytes, read_string, register_session, remove_session, string,
-    with_session,
+    guarded, in_host_callback, ingest_bounded_bytes, read_string, register_session, remove_session,
+    session_wakeup, string, with_session,
+};
+pub use wakeup::{
+    KoeWakeupCallback, koe_host_session_next_timer_delay_ms,
+    koe_host_session_set_wakeup_callback,
 };
 use koe_runtime::{KoeRuntime, PcmIngestStatus};
 use std::{
@@ -34,7 +39,7 @@ fn with_runtime<R>(
     entry: &Mutex<Option<KoeRuntime>>,
     op: impl FnOnce(&mut KoeRuntime) -> R,
 ) -> Option<R> {
-    if crate::credentials::in_credential_callback() {
+    if in_host_callback() {
         return None;
     }
     Some(op(entry.lock().ok()?.as_mut()?))

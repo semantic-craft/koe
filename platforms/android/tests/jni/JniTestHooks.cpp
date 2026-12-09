@@ -145,4 +145,27 @@ Java_com_semanticcraft_koe_bridge_KoeJniHostTest_nativeTestPendingExceptionPrese
   return still_pending;
 }
 
+JNIEXPORT jint JNICALL
+Java_com_semanticcraft_koe_bridge_KoeJniHostTest_nativeStressPersistentWakeupThread(
+    JNIEnv *env, jclass, jobject bridge, jint iterations) {
+  void *context = koe::android::wakeup_bridge_create(env, bridge);
+  if (context == nullptr) {
+    return -100;
+  }
+
+  std::thread worker([context, iterations]() {
+    for (jint i = 0; i < iterations; ++i) {
+      koe::android::wakeup_callback(context);
+    }
+  });
+  worker.join();
+
+  std::thread destroyer([context]() {
+    koe::android::wakeup_bridge_destroy(context);
+  });
+  destroyer.join();
+
+  return 0;
+}
+
 }  // extern "C"

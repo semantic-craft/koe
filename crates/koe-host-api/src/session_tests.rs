@@ -1459,3 +1459,436 @@ fn export_diagnostics_json_c_abi_returns_redacted_bundle_and_rejects_invalid_han
     let invalid = koe_host_session_export_diagnostics_json(999_999, now);
     assert!(invalid.is_null(), "invalid handle must return null");
 }
+
+#[test]
+fn wakeup_callback_fires_from_background_provider_without_polling() {
+    use std::ffi::c_void;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Condvar;
+    use std::time::{Duration, Instant};
+
+    struct WakeupState {
+        fired: Mutex<usize>,
+        cvar: Condvar,
+    }
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn on_wakeup(context: *mut c_void) {
+        // SAFETY: `context` points to a live `WakeupState` kept alive until callback is cleared.
+        let state = unsafe { &*(context.cast::<WakeupState>()) };
+        if let Ok(mut guard) = state.fired.lock() {
+            *guard += 1;
+            state.cvar.notify_all();
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let body = json!({
+                "tag_name": "v9.9.9",
+                "name": "Koe 9.9.9",
+                "draft": false,
+                "prerelease": false,
+                "published_at": "2026-12-01T00:00:00Z",
+                "html_url": "https://github.com/semantic-craft/koe/releases/tag/v9.9.9",
+                "body": "notes",
+                "assets": []
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+
+    let ws = TempWorkspace::new("wakeup-provider");
+    let session = HostSessionGuard::open(&ws.0).unwrap();
+    let handle = session.handle();
+    let state = Box::new(WakeupState {
+        fired: Mutex::new(0),
+        cvar: Condvar::new(),
+    });
+    let ctx_ptr = (&raw const *state).cast_mut().cast::<c_void>();
+
+    // SAFETY: `state` outlives registration and is cleared before drop.
+    #[allow(unsafe_code)]
+    let armed = unsafe { koe_host_session_set_wakeup_callback(handle, Some(on_wakeup), ctx_ptr) };
+    assert!(armed);
+
+    let now = 1_800_300_000u64;
+    let endpoint = format!("http://{addr}/repos/semantic-craft/koe/releases/latest");
+    let sync = send_json(
+        &session,
+        json!({
+            "type": "sync_app_metadata",
+            "version": "1.0.0",
+            "build": "1",
+            "updateEndpoint": endpoint,
+            "supportsSelfUpdate": true
+        }),
+        now,
+    );
+    assert!(sync["error"].is_null(), "{sync}");
+
+    let started = Instant::now();
+    let check = send_json(&session, json!({"type": "check_app_update"}), now + 1);
+    assert!(check["error"].is_null(), "{check}");
+
+    let (guard, wait_res) = state
+        .cvar
+        .wait_timeout_while(
+            state.fired.lock().unwrap(),
+            Duration::from_secs(2),
+            |&mut count| count == 0,
+        )
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        !wait_res.timed_out() && *guard >= 1,
+        "ProviderPool completion must trigger KoeWakeupCallback without polling"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "loopback wakeup took unexpectedly long: {elapsed:?}"
+    );
+    drop(guard);
+
+    assert_eq!(
+        koe_host_session_next_timer_delay_ms(handle, now + 2),
+        0,
+        "pending ProviderPool event must report immediate timer delay 0"
+    );
+    let _ = session.poll_timers(0, now + 2);
+    let after = parse_snapshot(&session, now + 2);
+    assert_eq!(after["appUpdate"]["phase"], "available");
+    assert_eq!(koe_host_session_next_timer_delay_ms(handle, now + 2), -1);
+
+    // SAFETY: Clearing callback is safe.
+    #[allow(unsafe_code)]
+    let cleared = unsafe { koe_host_session_set_wakeup_callback(handle, None, std::ptr::null_mut()) };
+    assert!(cleared);
+    let _ = server.join();
+    drop(session);
+    drop(state);
+}
+
+#[test]
+fn wakeup_callback_reentrancy_guard_blocks_all_c_abi_calls_without_deadlock() {
+    use std::ffi::c_void;
+    use std::sync::atomic::AtomicBool;
+
+    struct ReentryProbe {
+        handle: u64,
+        ran: AtomicBool,
+        gen_result: AtomicU64,
+        destroy_result: AtomicBool,
+        set_result: AtomicBool,
+        delay_result: std::sync::atomic::AtomicI64,
+    }
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn reentrant_wakeup(context: *mut c_void) {
+        // SAFETY: `context` points to `ReentryProbe` alive until after callback clears.
+        let probe = unsafe { &*(context.cast::<ReentryProbe>()) };
+        probe
+            .gen_result
+            .store(koe_host_session_generation(probe.handle), Ordering::SeqCst);
+        probe
+            .destroy_result
+            .store(koe_host_session_destroy(probe.handle), Ordering::SeqCst);
+        // SAFETY: Passing None/null inside callback tests reentrancy guard without dereferencing.
+        probe.set_result.store(
+            unsafe {
+                koe_host_session_set_wakeup_callback(probe.handle, None, std::ptr::null_mut())
+            },
+            Ordering::SeqCst,
+        );
+        probe.delay_result.store(
+            koe_host_session_next_timer_delay_ms(probe.handle, 1_800_310_000),
+            Ordering::SeqCst,
+        );
+        probe.ran.store(true, Ordering::SeqCst);
+    }
+
+    let ws = TempWorkspace::new("wakeup-reentry");
+    let session = HostSessionGuard::open(&ws.0).unwrap();
+    let handle = session.handle();
+    let probe = Box::new(ReentryProbe {
+        handle,
+        ran: AtomicBool::new(false),
+        gen_result: AtomicU64::new(99),
+        destroy_result: AtomicBool::new(true),
+        set_result: AtomicBool::new(true),
+        delay_result: std::sync::atomic::AtomicI64::new(99),
+    });
+    let ctx_ptr = (&raw const *probe).cast_mut().cast::<c_void>();
+
+    // SAFETY: `probe` outlives the registered callback.
+    #[allow(unsafe_code)]
+    let armed = unsafe {
+        koe_host_session_set_wakeup_callback(handle, Some(reentrant_wakeup), ctx_ptr)
+    };
+    assert!(armed);
+
+    let signal = session_wakeup(handle).expect("session wakeup signal must exist");
+    let t = std::thread::spawn(move || {
+        signal.notify();
+    });
+    t.join().unwrap();
+
+    assert!(probe.ran.load(Ordering::SeqCst));
+    assert_eq!(probe.gen_result.load(Ordering::SeqCst), 0);
+    assert!(!probe.destroy_result.load(Ordering::SeqCst));
+    assert!(!probe.set_result.load(Ordering::SeqCst));
+    assert_eq!(probe.delay_result.load(Ordering::SeqCst), -1);
+    assert!(
+        koe_host_session_generation(handle) > 0,
+        "reentrant destroy must not have destroyed the session"
+    );
+
+    // SAFETY: Clear callback before dropping probe.
+    #[allow(unsafe_code)]
+    let cleared = unsafe { koe_host_session_set_wakeup_callback(handle, None, std::ptr::null_mut()) };
+    assert!(cleared);
+    drop(session);
+    drop(probe);
+}
+
+#[test]
+fn wakeup_callback_teardown_stress_50_iterations_no_uaf_or_panic() {
+    use std::ffi::c_void;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    };
+
+    const SENTINEL_LIVE: u64 = 0xCAFE_BABE_1234_5678;
+    const SENTINEL_FREED: u64 = 0xDEAD_DEAD_DEAD_DEAD;
+
+    struct LiveProbe {
+        sentinel: AtomicU64,
+        calls: AtomicUsize,
+    }
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn stress_wakeup(context: *mut c_void) {
+        // SAFETY: `koe_host_session_destroy` must close the wakeup signal and wait for every
+        // in-flight callback before returning, so `context` MUST still hold `SENTINEL_LIVE`.
+        let probe = unsafe { &*(context.cast::<LiveProbe>()) };
+        assert_eq!(
+            probe.sentinel.load(Ordering::Acquire),
+            SENTINEL_LIVE,
+            "use-after-free detected in KoeWakeupCallback"
+        );
+        probe.calls.fetch_add(1, Ordering::Relaxed);
+        std::thread::yield_now();
+    }
+
+    for iter in 0..50usize {
+        let ws = TempWorkspace::new(&format!("wakeup-stress-{iter}"));
+        let c_path = CString::new(ws.0.to_str().unwrap()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated UTF-8 string.
+        #[allow(unsafe_code)]
+        let handle = unsafe { koe_host_session_create(c_path.as_ptr()) };
+        assert_ne!(handle, 0);
+
+        let probe = Box::new(LiveProbe {
+            sentinel: AtomicU64::new(SENTINEL_LIVE),
+            calls: AtomicUsize::new(0),
+        });
+        let ctx_ptr = (&raw const *probe).cast_mut().cast::<c_void>();
+
+        // SAFETY: `probe` stays alive and unmodified until after `koe_host_session_destroy` returns.
+        #[allow(unsafe_code)]
+        let armed = unsafe {
+            koe_host_session_set_wakeup_callback(handle, Some(stress_wakeup), ctx_ptr)
+        };
+        assert!(armed);
+
+        let signal = session_wakeup(handle).expect("session wakeup signal must exist");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for _ in 0..2 {
+            let sig = signal.clone();
+            let stop_flag = Arc::clone(&stop);
+            threads.push(std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    sig.notify();
+                }
+            }));
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(koe_host_session_destroy(handle));
+        probe.sentinel.store(SENTINEL_FREED, Ordering::Release);
+        drop(probe);
+
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        stop.store(true, Ordering::Release);
+        for t in threads {
+            t.join().expect("wakeup spammer thread must not panic");
+        }
+    }
+}
+
+#[test]
+fn next_timer_delay_ms_tracks_idle_undo_trash_dji_cooldown_ble_poll_and_trashed_expiry() {
+    let ws = TempWorkspace::new("next-timer-delay");
+    let session = HostSessionGuard::open(&ws.0).unwrap();
+    let handle = session.handle();
+    let now = 1_800_400_000u64;
+
+    assert_eq!(koe_host_session_next_timer_delay_ms(0, now), -1);
+    assert_eq!(koe_host_session_next_timer_delay_ms(999_999, now), -1);
+    assert_eq!(koe_host_session_next_timer_delay_ms(handle, now), -1);
+
+    let created = send_json(
+        &session,
+        json!({"type": "create_note", "title": "Timer Note", "text": "hello"}),
+        now,
+    );
+    let record_id = created["records"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(koe_host_session_next_timer_delay_ms(handle, now), -1);
+
+    let trashed = send_json(
+        &session,
+        json!({"type": "trash_record", "recordId": record_id}),
+        now,
+    );
+    assert!(trashed["error"].is_null(), "{trashed}");
+    let undo_delay = koe_host_session_next_timer_delay_ms(handle, now);
+    assert!(
+        (1..=8_000).contains(&undo_delay),
+        "expected undoTrash delay in 1..=8000, got {undo_delay}"
+    );
+    assert_eq!(undo_delay, 8_000);
+
+    let _ = session.poll_timers(3_000, now + 3);
+    assert_eq!(koe_host_session_next_timer_delay_ms(handle, now + 3), 5_000);
+
+    let _ = session.poll_timers(5_000, now + 8);
+    assert_eq!(
+        koe_host_session_next_timer_delay_ms(handle, now + 8),
+        86_400_000
+    );
+
+    let expiry_sec = now + 30 * 86_400;
+    assert_eq!(
+        koe_host_session_next_timer_delay_ms(handle, expiry_sec - 2),
+        2_000
+    );
+    assert_eq!(koe_host_session_next_timer_delay_ms(handle, expiry_sec), 0);
+    let _ = session.poll_timers(0, expiry_sec);
+    assert_eq!(koe_host_session_next_timer_delay_ms(handle, expiry_sec), -1);
+
+    let dji_conn = send_json(
+        &session,
+        json!({"type": "dji_usb_connected", "productId": 0x4015}),
+        expiry_sec + 1,
+    );
+    assert!(dji_conn["error"].is_null(), "{dji_conn}");
+    assert_eq!(
+        koe_host_session_next_timer_delay_ms(handle, expiry_sec + 1),
+        -1
+    );
+    let dji_cfg = send_json(
+        &session,
+        json!({
+            "type": "configure_dji",
+            "rxChannelMode": "stereo",
+            "rxSafetyTrack": true
+        }),
+        expiry_sec + 2,
+    );
+    assert!(dji_cfg["error"].is_null(), "{dji_cfg}");
+    let dji_delay = koe_host_session_next_timer_delay_ms(handle, expiry_sec + 2);
+    assert_eq!(dji_delay, 250, "expected DJI 250ms cooldown, got {dji_delay}");
+    let _ = session.poll_timers(100, expiry_sec + 2);
+    assert_eq!(
+        koe_host_session_next_timer_delay_ms(handle, expiry_sec + 2),
+        150
+    );
+    let _ = session.poll_timers(150, expiry_sec + 2);
+    assert_eq!(
+        koe_host_session_next_timer_delay_ms(handle, expiry_sec + 2),
+        -1
+    );
+    let _ = send_json(
+        &session,
+        json!({"type": "dji_usb_disconnected"}),
+        expiry_sec + 3,
+    );
+
+    let _ = send_json(
+        &session,
+        json!({"type": "device_event", "event": "connecting", "connectionId": "ble-test"}),
+        expiry_sec + 4,
+    );
+    let _ = send_json(
+        &session,
+        json!({"type": "device_event", "event": "ready", "connectionId": "ble-test"}),
+        expiry_sec + 4,
+    );
+    assert_eq!(
+        koe_host_session_next_timer_delay_ms(handle, expiry_sec + 4),
+        2_000,
+        "handshaking BLE session must report 2000ms handshake retry deadline"
+    );
+    let tx_frames = session.drain_ble_tx();
+    assert!(!tx_frames.is_empty());
+    let host_pub = &tx_frames[0][9..74];
+    assert_eq!(host_pub[0], 0x04);
+    // NIST P-256 generator G (peer private key = 1 => shared secret = host_pub.x).
+    const P256_G: [u8; 65] = [
+        0x04, 0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
+        0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45, 0xd8,
+        0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7, 0xeb, 0x4a,
+        0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce, 0xcb, 0xb6, 0x40,
+        0x68, 0x37, 0xbf, 0x51, 0xf5,
+    ];
+    let rx_frame = |cmd_type: u8, cmd_id: u8, payload: &[u8]| -> Vec<u8> {
+        let mut frame = vec![0x09, 0xFF, 0x00, 0x00, 0x01, cmd_type, cmd_id];
+        let total = u16::try_from(payload.len() + 10).unwrap();
+        frame.extend_from_slice(&total.to_le_bytes());
+        frame.extend_from_slice(payload);
+        let checksum = frame.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        frame.push(checksum);
+        frame
+    };
+    let mut auth_payload = Vec::with_capacity(97);
+    auth_payload.extend_from_slice(&P256_G);
+    auth_payload.extend_from_slice(&host_pub[1..33]);
+    let _ = session.ingest_ble(&rx_frame(0x2E, 0x01, &auth_payload), expiry_sec + 5);
+    let _ = session.ingest_ble(&rx_frame(0x01, 0x01, &[0u8; 8]), expiry_sec + 5);
+    let _ = session.drain_ble_tx();
+    let _ = session.ingest_ble(&rx_frame(0x1B, 0x0E, &[0, 0]), expiry_sec + 5);
+    let _ = session.drain_ble_tx();
+    let ble_delay = koe_host_session_next_timer_delay_ms(handle, expiry_sec + 5);
+    assert!(
+        (1..=5_000).contains(&ble_delay),
+        "authenticated idle BLE session must report status poll delay <= 5000ms, got {ble_delay}"
+    );
+    assert_eq!(ble_delay, 5_000);
+    let _ = session.poll_timers(1_200, expiry_sec + 6);
+    assert_eq!(
+        koe_host_session_next_timer_delay_ms(handle, expiry_sec + 6),
+        3_800
+    );
+    let _ = send_json(
+        &session,
+        json!({"type": "device_event", "event": "disconnected", "connectionId": "ble-test"}),
+        expiry_sec + 7,
+    );
+    assert_eq!(
+        koe_host_session_next_timer_delay_ms(handle, expiry_sec + 7),
+        -1
+    );
+}
