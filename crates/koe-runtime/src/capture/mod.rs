@@ -5,11 +5,12 @@ mod microphone;
 mod playback;
 mod studio;
 
-pub(crate) use flow::CaptureFlowDeps;
+pub(crate) use flow::{ActiveCapture, CaptureFlowDeps};
 pub(crate) use microphone::{
-    MicChunkStep, MicDelivery, MicSavePrep, MicrophoneStatus,
+    MicChunkStep, MicDelivery, MicSavePrep, MicrophoneSnapshotDto, MicrophoneStatus,
 };
-pub(crate) use studio::CaptureSelection;
+pub(crate) use playback::PlaybackSnapshotDto;
+pub(crate) use studio::{CaptureSelection, CaptureStudioDto};
 
 use self::microphone::MicrophoneSession;
 use crate::command::{CaptureMode, CaptureOrigin};

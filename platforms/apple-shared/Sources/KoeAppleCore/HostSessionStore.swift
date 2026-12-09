@@ -272,7 +272,7 @@ public final class HostSessionStore {
            raw.prev_generation == snapshot.generation, requestGate.acceptRustGeneration(raw.generation) {
             let next = snapshot.updatingMicrophoneProgress(
                 generation: raw.generation, lane: lane, nextSequence: raw.next_sequence,
-                durationMs: raw.duration_ms, level: level
+                durationMs: raw.duration_ms, level: level, sampleCount: samples.count
             )
             snapshot = next
             if raw.now_epoch_sec > 0 { lastProjectedNowSec = raw.now_epoch_sec }

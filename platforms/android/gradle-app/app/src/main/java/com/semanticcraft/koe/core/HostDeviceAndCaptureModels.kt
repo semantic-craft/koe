@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 data class CaptureLaneSnapshot(
     val nextSequence: Long = 0L,
     val sampleRate: Int? = null,
+    val durationMs: Long = 0L,
     val started: Boolean = false,
     val stopped: Boolean = false,
     val error: String? = null,
@@ -28,6 +29,7 @@ data class MicrophoneSnapshot(
     val interruption: String? = null,
     val epoch: Long = 0L,
     val clockNs: Long? = null,
+    val includeSystem: Boolean = false,
     val stereoSplit: Boolean = false,
     val lanes: Map<String, CaptureLaneSnapshot> = emptyMap(),
 ) {
@@ -36,10 +38,23 @@ data class MicrophoneSnapshot(
         nextSequence: Long,
         durationMs: Long,
         level: Double,
+        sampleCount: Int,
     ): MicrophoneSnapshot {
         val existingLane = lanes[lane]
         val updatedLanes = if (existingLane != null) {
-            lanes + (lane to existingLane.copy(nextSequence = nextSequence))
+            val sessionDelta = (durationMs - this.durationMs).coerceAtLeast(0L)
+            val rate = existingLane.sampleRate ?: 0
+            val laneDelta = when {
+                lanes.size == 1 -> sessionDelta
+                sampleCount > 0 && rate > 0 -> sampleCount.toLong() * 1_000L / rate.toLong()
+                else -> 0L
+            }
+            lanes + (
+                lane to existingLane.copy(
+                    nextSequence = nextSequence,
+                    durationMs = existingLane.durationMs + laneDelta,
+                )
+            )
         } else {
             lanes
         }
@@ -141,7 +156,7 @@ data class DeviceSnapshot(
     val boxCharging: Boolean = false,
     val serialNumber: String = "",
     val firmwareVersion: String = "",
-    val storageLabel: String = "-",
+    val storageLabel: String = "—",
     val storageUsedRatio: Double? = null,
     val files: List<DeviceFileSnapshot> = emptyList(),
     val progress: Double = 0.0,
@@ -207,7 +222,7 @@ data class SpeechModelSnapshot(
     val name: String,
     val sizeBytes: Long = 0L,
     val languages: List<String> = emptyList(),
-    val state: String = "not_downloaded",
+    val state: String = "missing",
     val downloadedBytes: Long = 0L,
     val message: String? = null,
 )

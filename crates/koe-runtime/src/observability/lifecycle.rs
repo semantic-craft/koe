@@ -1,4 +1,12 @@
-use serde_json::{json, Value};
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LifecycleSnapshotDto {
+    keep_awake: bool,
+    quit_phase: &'static str,
+    message: Option<String>,
+}
 
 #[derive(Default, PartialEq, Eq)]
 pub(crate) enum QuitState {
@@ -23,11 +31,11 @@ impl LifecycleState {
         }
     }
 
-    pub(crate) fn to_json(&self) -> Value {
-        json!({
-            "keepAwake": self.keep_awake,
-            "quitPhase": self.quit_phase,
-            "message": self.message
-        })
+    pub(crate) fn into_dto(self) -> LifecycleSnapshotDto {
+        LifecycleSnapshotDto {
+            keep_awake: self.keep_awake,
+            quit_phase: self.quit_phase,
+            message: self.message,
+        }
     }
 }

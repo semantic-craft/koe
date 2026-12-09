@@ -7,10 +7,18 @@ use koe_client_services::{
 };
 use koe_engine::domain::SegmentId;
 use koe_engine::product::{ProductError, RequestKey, TranscriptFinal};
-use serde_json::{json, Value};
+use serde::Serialize;
 use std::path::Path;
 
 const MAX_PENDING_CLOUD_RESULTS: usize = 64;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveCaptionDto<'a> {
+    record_id: &'a str,
+    text: String,
+    status: &'static str,
+}
 
 pub(crate) struct SpeechPollOutcome {
     pub changed: bool,
@@ -233,10 +241,8 @@ impl SpeechState {
         self.caption_revision = self.caption_revision.wrapping_add(1);
     }
 
-    pub(crate) fn live_caption_json(&self, store: &ProductStore) -> Value {
-        let Some((id, s)) = self.sessions.iter().find(|(_, s)| !s.is_terminal()) else {
-            return Value::Null;
-        };
+    pub(crate) fn live_caption_dto(&self, store: &ProductStore) -> Option<LiveCaptionDto<'_>> {
+        let (id, s) = self.sessions.iter().find(|(_, s)| !s.is_terminal())?;
         let cached_record = (s.drafts().next().is_none()).then(|| store.record(id)).flatten();
         let text = s
             .drafts()
@@ -257,7 +263,18 @@ impl SpeechState {
         } else {
             "正在转写"
         };
-        json!({"recordId":id,"text":text.chars().rev().take(120).collect::<Vec<_>>().into_iter().rev().collect::<String>(),"status":status})
+        Some(LiveCaptionDto {
+            record_id: id,
+            text: text
+                .chars()
+                .rev()
+                .take(120)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect(),
+            status,
+        })
     }
 
     pub(crate) fn cancel_cloud_captures(&mut self) {

@@ -30,6 +30,7 @@ python3 scripts/test_ci.py
 python3 -m unittest scripts/test_dji_smoke_check.py
 python3 -m unittest scripts/test_storage_accept_check.py
 python3 scripts/test_host_contracts.py
+python3 scripts/test_snapshot_and_jni_contracts.py
 python3 scripts/test_architecture_contracts.py
 python3 scripts/test_check_docs.py
 python3 scripts/check_docs.py

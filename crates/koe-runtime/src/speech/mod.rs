@@ -7,6 +7,8 @@ mod models;
 mod tests;
 
 pub(crate) use dji_bleed::{merge_segments, SpeakerEnergy};
+pub(crate) use live::LiveCaptionDto;
+pub(crate) use models::SpeechSnapshotDto;
 use crate::command::{CaptureOrigin, JobSequence, Readiness};
 use koe_client_providers::{
     LiveEvent, LiveTranscription, OfflineSpeechWorker, ProviderConfig,

@@ -186,6 +186,8 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let archived: Bool
     public var mode: String?
     public var project: String?
+    public var runId: String?
+    public var ordinal: UInt64?
     public let segments: [SegmentSnapshot]
     public let summary: [SummarySnapshot]
     public let highlights: [SourceSnapshot]
@@ -199,14 +201,15 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let captureLanes: [CaptureLaneDetailSnapshot]
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, createdAtEpochSec, durationMs, source, status, archived, mode, project
+        case id, title, createdAtEpochSec, durationMs, source, status, archived, mode, project, runId, ordinal
         case segments, summary, highlights, audioPath, canRetranscribe, isProcessing, canTrash
         case minutesStale, canEditTranscript, speakers, captureLanes
     }
 
     public init(id: String, title: String, createdAtEpochSec: UInt64, durationMs: UInt64,
                 source: String, status: String, archived: Bool = false, mode: String? = nil,
-                project: String? = nil, segments: [SegmentSnapshot],
+                project: String? = nil, runId: String? = nil, ordinal: UInt64? = nil,
+                segments: [SegmentSnapshot],
                 summary: [SummarySnapshot], highlights: [SourceSnapshot], audioPath: String? = nil,
                 canRetranscribe: Bool = false, isProcessing: Bool = false, canTrash: Bool? = nil,
                 minutesStale: Bool = false, canEditTranscript: Bool = false,
@@ -214,6 +217,7 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
                 captureLanes: [CaptureLaneDetailSnapshot] = []) {
         self.id = id; self.title = title; self.createdAtEpochSec = createdAtEpochSec; self.durationMs = durationMs
         self.source = source; self.status = status; self.archived = archived; self.mode = mode; self.project = project
+        self.runId = runId; self.ordinal = ordinal
         self.segments = segments; self.summary = summary; self.highlights = highlights; self.audioPath = audioPath
         self.canRetranscribe = canRetranscribe; self.isProcessing = isProcessing
         self.canTrash = canTrash ?? (!archived && !isProcessing)
@@ -235,6 +239,8 @@ extension RecordDetailSnapshot {
         archived = decodedArchived
         mode = try c.decodeIfPresent(String.self, forKey: .mode)
         project = try c.decodeIfPresent(String.self, forKey: .project)
+        runId = try c.decodeIfPresent(String.self, forKey: .runId)
+        ordinal = try c.decodeIfPresent(UInt64.self, forKey: .ordinal)
         segments = try c.decode([SegmentSnapshot].self, forKey: .segments)
         summary = try c.decode([SummarySnapshot].self, forKey: .summary)
         highlights = try c.decode([SourceSnapshot].self, forKey: .highlights)
@@ -320,10 +326,32 @@ public struct AskSnapshot: Codable, Equatable, Sendable {
 public struct CaptureLaneSnapshot: Codable, Equatable, Sendable {
     public let nextSequence: UInt64
     public let sampleRate: UInt32?
+    public var durationMs: UInt64 = 0
     public let started: Bool
     public let stopped: Bool
     public let error: String?
     public let interruption: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case nextSequence, sampleRate, durationMs, started, stopped, error, interruption
+    }
+
+    public init(nextSequence: UInt64, sampleRate: UInt32? = nil, durationMs: UInt64 = 0,
+                started: Bool, stopped: Bool, error: String? = nil, interruption: String? = nil) {
+        self.nextSequence = nextSequence; self.sampleRate = sampleRate; self.durationMs = durationMs
+        self.started = started; self.stopped = stopped; self.error = error; self.interruption = interruption
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        nextSequence = try c.decode(UInt64.self, forKey: .nextSequence)
+        sampleRate = try c.decodeIfPresent(UInt32.self, forKey: .sampleRate)
+        durationMs = try c.decodeIfPresent(UInt64.self, forKey: .durationMs) ?? 0
+        started = try c.decode(Bool.self, forKey: .started)
+        stopped = try c.decode(Bool.self, forKey: .stopped)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        interruption = try c.decodeIfPresent(String.self, forKey: .interruption)
+    }
 }
 
 public struct MicrophoneSnapshot: Codable, Equatable, Sendable {
@@ -341,12 +369,13 @@ public struct MicrophoneSnapshot: Codable, Equatable, Sendable {
     public let interruption: String?
     public let epoch: UInt64
     public let clockNs: UInt64?
+    public var includeSystem: Bool = false
     public var stereoSplit: Bool = false
     public let lanes: [String: CaptureLaneSnapshot]
 
     private enum CodingKeys: String, CodingKey {
         case recordId, sessionId, lane, inputId, inputLabel, inputBadge, phase, nextSequence, durationMs
-        case level, error, interruption, epoch, clockNs, stereoSplit, lanes
+        case level, error, interruption, epoch, clockNs, includeSystem, stereoSplit, lanes
     }
 }
 
@@ -367,6 +396,7 @@ extension MicrophoneSnapshot {
         interruption = try c.decodeIfPresent(String.self, forKey: .interruption)
         epoch = try c.decode(UInt64.self, forKey: .epoch)
         clockNs = try c.decodeIfPresent(UInt64.self, forKey: .clockNs)
+        includeSystem = try c.decodeIfPresent(Bool.self, forKey: .includeSystem) ?? false
         stereoSplit = try c.decodeIfPresent(Bool.self, forKey: .stereoSplit) ?? false
         lanes = try c.decode([String: CaptureLaneSnapshot].self, forKey: .lanes)
     }

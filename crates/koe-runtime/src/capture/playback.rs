@@ -1,8 +1,45 @@
 use crate::KoeRuntime;
 use koe_client_services::recording_assets;
 use koe_engine::product::{CaptureLaneRecord, ProductRecord};
-use serde_json::{json, Value};
+use serde::Serialize;
 use std::path::PathBuf;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackLaneDto {
+    id: String,
+    available: bool,
+    interruption: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackSegmentDto {
+    source_start_sample: u64,
+    sample_count: u64,
+    timeline_start_ns: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlaybackAssetDto {
+    audio_path: String,
+    sample_rate: Option<u32>,
+    duration_ns: u64,
+    segments: Vec<PlaybackSegmentDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlaybackSnapshotDto {
+    record_id: Option<String>,
+    request_id: u64,
+    lane: Option<String>,
+    position_ms: u64,
+    is_playing: bool,
+    lanes: Vec<PlaybackLaneDto>,
+    asset: Option<PlaybackAssetDto>,
+}
 
 struct PlaybackLane {
     id: String,
@@ -165,7 +202,7 @@ impl KoeRuntime {
         Some(position_ms.min(record.duration_ms()))
     }
 
-    pub(crate) fn playback_json(&self) -> Value {
+    pub(crate) fn playback_dto(&self) -> PlaybackSnapshotDto {
         let playback = &self.selection.playback;
         let record = playback
             .record
@@ -176,25 +213,55 @@ impl KoeRuntime {
             .as_deref()
             .map(|r| self.playback_lanes(r))
             .unwrap_or_default()
-            .iter()
-            .map(|l| {
-                json!({
-                    "id":l.id,"available":l.available,
-                    "interruption":l.capture.as_ref().and_then(|l|l.interruption.as_deref())
-                })
+            .into_iter()
+            .map(|l| PlaybackLaneDto {
+                id: l.id,
+                available: l.available,
+                interruption: l.capture.and_then(|c| c.interruption),
             })
             .collect();
         let selected = self.selected_playback_lane();
         let asset = selected.as_ref().and_then(|l| {
             let audio_path = l.wav_path.as_ref()?;
-            let duration_ns = record.as_deref().map_or(0, |r| r.capture_lanes.iter().filter_map(|l| l.timeline.last()?.end_ns(l.sample_rate?))
-                .max().unwrap_or(0).max(r.aggregate.duration_ms.saturating_mul(1_000_000)));
-            let segments: Vec<_> = l.capture.as_ref().map(|l| l.timeline.iter().map(|s| json!({
-                "sourceStartSample":s.sample_offset,"sampleCount":s.sample_count,"timelineStartNs":s.start_ns
-            })).collect()).unwrap_or_default();
-            Some(json!({"audioPath":audio_path.to_string_lossy(),"sampleRate":l.capture.as_ref().and_then(|l|l.sample_rate),"durationNs":duration_ns,"segments":segments}))
+            let duration_ns = record
+                .as_deref()
+                .map_or(0, |r| {
+                    r.capture_lanes
+                        .iter()
+                        .filter_map(|l| l.timeline.last()?.end_ns(l.sample_rate?))
+                        .max()
+                        .unwrap_or(0)
+                        .max(r.aggregate.duration_ms.saturating_mul(1_000_000))
+                });
+            let segments: Vec<_> = l
+                .capture
+                .as_ref()
+                .map(|l| {
+                    l.timeline
+                        .iter()
+                        .map(|s| PlaybackSegmentDto {
+                            source_start_sample: s.sample_offset,
+                            sample_count: s.sample_count,
+                            timeline_start_ns: s.start_ns,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(PlaybackAssetDto {
+                audio_path: audio_path.to_string_lossy().into_owned(),
+                sample_rate: l.capture.as_ref().and_then(|l| l.sample_rate),
+                duration_ns,
+                segments,
+            })
         });
-        json!({"recordId":record.as_deref().map(|r| &r.aggregate.recording_id),"requestId":playback.request_id,"lane":selected.as_ref().map(|l|l.id.as_str()),
-            "positionMs":playback.position_ms,"isPlaying":playback.playing,"lanes":lanes,"asset":asset})
+        PlaybackSnapshotDto {
+            record_id: record.as_deref().map(|r| r.aggregate.recording_id.clone()),
+            request_id: playback.request_id,
+            lane: selected.map(|l| l.id),
+            position_ms: playback.position_ms,
+            is_playing: playback.playing,
+            lanes,
+            asset,
+        }
     }
 }

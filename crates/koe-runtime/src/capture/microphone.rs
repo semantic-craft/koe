@@ -11,9 +11,43 @@ use koe_engine::product::{
 };
 use koe_engine::session::TransferPhaseTag;
 use koe_engine::SegmentDecision;
-use serde_json::{json, Value};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MicrophoneLaneDto<'a> {
+    next_sequence: u64,
+    sample_rate: Option<u32>,
+    duration_ms: u64,
+    stopped: bool,
+    error: Option<&'a str>,
+    interruption: Option<&'a str>,
+    started: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MicrophoneSnapshotDto<'a> {
+    record_id: &'a str,
+    session_id: &'a str,
+    epoch: u64,
+    clock_ns: Option<u64>,
+    lane: &'static str,
+    input_id: &'a str,
+    input_label: String,
+    input_badge: String,
+    phase: &'static str,
+    next_sequence: u64,
+    duration_ms: u64,
+    level: f64,
+    error: Option<&'a str>,
+    interruption: Option<&'a str>,
+    include_system: bool,
+    stereo_split: bool,
+    lanes: BTreeMap<&'a str, MicrophoneLaneDto<'a>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -1400,25 +1434,26 @@ impl CaptureHub {
         )))
     }
 
-    pub(crate) fn microphone_json(&self, status: Option<&MicrophoneStatus<'_>>) -> Value {
-        let Some((m, status)) = self.active.microphone().zip(status) else {
-            return Value::Null;
-        };
+    pub(crate) fn microphone_dto<'a>(
+        &'a self,
+        status: Option<&MicrophoneStatus<'a>>,
+    ) -> Option<MicrophoneSnapshotDto<'a>> {
+        let (m, status) = self.active.microphone().zip(status)?;
         let lanes: BTreeMap<_, _> = m
             .lanes
             .iter()
             .map(|(name, l)| {
                 (
-                    name,
-                    json!({
-                        "nextSequence": l.next_sequence,
-                        "sampleRate": l.sample_rate,
-                        "durationMs": l.asset.as_ref().map_or(0, |a| a.duration_ms()),
-                        "stopped": l.producer_stopped,
-                        "error": l.save_error,
-                        "interruption": l.interruption,
-                        "started": l.sample_rate.is_some(),
-                    }),
+                    name.as_str(),
+                    MicrophoneLaneDto {
+                        next_sequence: l.next_sequence,
+                        sample_rate: l.sample_rate,
+                        duration_ms: l.asset.as_ref().map_or(0, CaptureAsset::duration_ms),
+                        stopped: l.producer_stopped,
+                        error: l.save_error.as_deref(),
+                        interruption: l.interruption.as_deref(),
+                        started: l.sample_rate.is_some(),
+                    },
                 )
             })
             .collect();
@@ -1428,24 +1463,24 @@ impl CaptureHub {
             "microphone"
         };
         let next_sequence = m.lanes.get(primary_lane).map_or(0, |mic| mic.next_sequence);
-        json!({
-            "recordId": m.record_id,
-            "sessionId": m.session_id,
-            "epoch": m.epoch,
-            "clockNs": m.clock_ns,
-            "lane": primary_lane,
-            "inputId": m.input_id,
-            "inputLabel": status.input_label,
-            "inputBadge": status.input_badge,
-            "phase": status.phase,
-            "nextSequence": next_sequence,
-            "durationMs": status.duration_ms,
-            "level": m.level,
-            "error": m.save_error,
-            "interruption": status.interruption,
-            "includeSystem": m.lanes.contains_key("system"),
-            "stereoSplit": m.dji_stereo_split,
-            "lanes": lanes,
+        Some(MicrophoneSnapshotDto {
+            record_id: &m.record_id,
+            session_id: &m.session_id,
+            epoch: m.epoch,
+            clock_ns: m.clock_ns,
+            lane: primary_lane,
+            input_id: &m.input_id,
+            input_label: status.input_label.clone(),
+            input_badge: status.input_badge.clone(),
+            phase: status.phase,
+            next_sequence,
+            duration_ms: status.duration_ms,
+            level: m.level,
+            error: m.save_error.as_deref(),
+            interruption: status.interruption,
+            include_system: m.lanes.contains_key("system"),
+            stereo_split: m.dji_stereo_split,
+            lanes,
         })
     }
 }
@@ -1455,7 +1490,7 @@ mod tests {
     use crate::KoeRuntime;
 
     #[test]
-    fn microphone_json_does_not_panic_when_microphone_lane_is_missing() {
+    fn microphone_dto_does_not_panic_when_microphone_lane_is_missing() {
         let dir = std::env::temp_dir().join(format!(
             "koe-mic-missing-lane-{}",
             std::process::id()
@@ -1475,7 +1510,7 @@ mod tests {
         let status = runtime
             .capture
             .microphone_status(&runtime.device.view().dji_display_name, &runtime.platform);
-        let projected = runtime.capture.microphone_json(status.as_ref());
+        let projected = serde_json::to_value(runtime.capture.microphone_dto(status.as_ref())).unwrap();
         assert_eq!(projected["nextSequence"], 0);
         drop(runtime);
         let _ = std::fs::remove_dir_all(&dir);

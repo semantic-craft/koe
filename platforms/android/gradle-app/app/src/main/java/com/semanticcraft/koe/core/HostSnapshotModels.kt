@@ -284,6 +284,8 @@ data class RecordDetailSnapshot(
     val archived: Boolean = false,
     val mode: String? = null,
     val project: String? = null,
+    val runId: String? = null,
+    val ordinal: Long? = null,
     val segments: List<SegmentSnapshot> = emptyList(),
     val summary: List<SummarySnapshot> = emptyList(),
     val highlights: List<SourceSnapshot> = emptyList(),
@@ -417,12 +419,14 @@ data class HostSnapshot(
         nextSequence: Long,
         durationMs: Long,
         level: Double,
+        sampleCount: Int,
     ): HostSnapshot {
         val nextMicrophone = microphone?.updatingProgress(
             lane = lane,
             nextSequence = nextSequence,
             durationMs = durationMs,
             level = level,
+            sampleCount = sampleCount,
         )
         val nextActiveCapture = activeCapture?.updatingProgress(
             durationMs = durationMs,

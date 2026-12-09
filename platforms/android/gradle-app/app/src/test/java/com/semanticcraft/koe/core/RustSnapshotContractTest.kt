@@ -488,20 +488,8 @@ class RustSnapshotContractTest {
                 sampleCount,
                 lastProjectedNowSec,
                 nowEpochSec,
-            ) ?: return PcmIngestReceipt(0L, 0L, 0L, 0L, nowEpochSec, 0.0, PcmIngestStatus.REJECTED, true)
-            if (raw.size < 8) {
-                return PcmIngestReceipt(0L, 0L, 0L, 0L, nowEpochSec, 0.0, PcmIngestStatus.REJECTED, true)
-            }
-            return PcmIngestReceipt(
-                generation = raw[0],
-                prevGeneration = raw[1],
-                nextSequence = raw[2],
-                durationMs = raw[3],
-                nowEpochSec = raw[4],
-                level = raw[5].toDouble() / 1_000.0,
-                status = PcmIngestStatus.fromCode(raw[6].toInt()),
-                needsFullSnapshot = raw[7] != 0L,
             )
+            return unpackPcmReceipt(raw, nowEpochSec)
         }
 
         override fun sessionReportPlaybackProgress(
@@ -521,10 +509,8 @@ class RustSnapshotContractTest {
                 isPlaying,
                 lastProjectedNowSec,
                 nowEpochSec,
-            ) ?: return PlaybackProgressReceipt(0L, 0L, 0L, nowEpochSec, false, false, true)
-            return PlaybackProgressReceipt(
-                raw[0], raw[1], raw[2], raw[3], raw[4] != 0L, raw[5] != 0L, raw[6] != 0L,
             )
+            return unpackPlaybackReceipt(raw, nowEpochSec)
         }
 
         override fun sessionDrainBleTx(handle: Long): ByteArray? = KoeNativeBridge.nativeSessionDrainBleTx(handle)

@@ -1,8 +1,44 @@
 use super::CaptureHub;
 use crate::command::{AudioInputDescriptor, AudioInputTransport};
-use serde_json::{json, Value};
+use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::Path;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioInputDto<'a> {
+    id: &'a str,
+    source_key: String,
+    name: &'a str,
+    transport: AudioInputTransport,
+    badge: String,
+    is_default: bool,
+    is_dji: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioStorageDto {
+    path: String,
+    total_bytes: u64,
+    file_count: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CaptureStudioDto<'a> {
+    selected_source: String,
+    selected_input_id: String,
+    selected_label: String,
+    selected_badge: String,
+    selection_mode: &'static str,
+    active_source: Option<String>,
+    can_start: bool,
+    include_system_audio: bool,
+    can_include_system_audio: bool,
+    inputs: Vec<AudioInputDto<'a>>,
+    audio_storage: AudioStorageDto,
+}
 
 fn transport_badge(
     transport: AudioInputTransport,
@@ -512,48 +548,48 @@ impl CaptureHub {
         }
     }
 
-    pub(crate) fn studio_json(
+    pub(crate) fn studio_dto(
         &self,
-        selection: &CaptureSelection,
+        selection: CaptureSelection,
         platform: &crate::host::platform::HostPlatformProfile,
         root: &Path,
-    ) -> Value {
-        let inputs_json: Vec<Value> = self
+    ) -> CaptureStudioDto<'_> {
+        let inputs = self
             .studio
             .inputs
             .iter()
-            .map(|input| {
-                json!({
-                    "id": input.id,
-                    "sourceKey": format!("input:{}", input.id),
-                    "name": input.name,
-                    "transport": input.transport,
-                    "badge": transport_badge(input.transport, platform),
-                    "isDefault": input.is_default,
-                    "isDji": is_dji_mic_input(input),
-                })
+            .map(|input| AudioInputDto {
+                id: &input.id,
+                source_key: format!("input:{}", input.id),
+                name: &input.name,
+                transport: input.transport,
+                badge: transport_badge(input.transport, platform),
+                is_default: input.is_default,
+                is_dji: is_dji_mic_input(input),
             })
             .collect();
 
         let audio_dir = root.join("audio");
         let audio_storage = self.studio.audio_storage;
+        let can_include_system_audio =
+            platform.supports_system_audio && selection.source != "bean";
 
-        json!({
-            "selectedSource": selection.source,
-            "selectedInputId": selection.input_id,
-            "selectedLabel": selection.label,
-            "selectedBadge": selection.badge,
-            "selectionMode": selection.mode,
-            "activeSource": selection.active_source,
-            "canStart": selection.can_start,
-            "includeSystemAudio": platform.supports_system_audio && self.studio.include_system_audio,
-            "canIncludeSystemAudio": platform.supports_system_audio && selection.source != "bean",
-            "inputs": inputs_json,
-            "audioStorage": {
-                "path": audio_dir.to_string_lossy(),
-                "totalBytes": audio_storage.total_bytes,
-                "fileCount": audio_storage.file_count,
+        CaptureStudioDto {
+            selected_source: selection.source,
+            selected_input_id: selection.input_id,
+            selected_label: selection.label,
+            selected_badge: selection.badge,
+            selection_mode: selection.mode,
+            active_source: selection.active_source,
+            can_start: selection.can_start,
+            include_system_audio: platform.supports_system_audio && self.studio.include_system_audio,
+            can_include_system_audio,
+            inputs,
+            audio_storage: AudioStorageDto {
+                path: audio_dir.to_string_lossy().into_owned(),
+                total_bytes: audio_storage.total_bytes,
+                file_count: audio_storage.file_count,
             },
-        })
+        }
     }
 }

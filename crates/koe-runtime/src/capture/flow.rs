@@ -11,17 +11,16 @@ use koe_client_services::product_store::ProductStore;
 use koe_engine::frame::DecodedPacket;
 use koe_engine::session::TransferPhaseTag;
 use serde::Serialize;
-use serde_json::{json, Value};
 use std::path::Path;
 
 const MAX_DEFERRED_BEAN_FRAMES: usize = 2_048;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ActiveCapture<'a> {
+pub(crate) struct ActiveCapture<'a> {
     mode: CaptureMode,
-    phase: &'a str,
-    source_label: &'a str,
+    phase: &'static str,
+    source_label: String,
     duration_ms: u64,
     actions: Vec<CaptureAction>,
     error: Option<&'a str>,
@@ -393,15 +392,15 @@ impl CaptureHub {
         self.captures.bean_backpressured = false;
     }
 
-    pub(crate) fn active_capture_json(
-        &self,
-        microphone: Option<&MicrophoneStatus>,
+    pub(crate) fn active_capture_dto<'a>(
+        &'a self,
+        microphone: Option<&MicrophoneStatus<'a>>,
         live_duration_ms: u64,
-        dev: &DeviceView<'_>,
+        dev: &DeviceView<'a>,
         platform: &HostPlatformProfile,
         can_control: bool,
-        drain_error: Option<&str>,
-    ) -> Value {
+        drain_error: Option<&'a str>,
+    ) -> Option<ActiveCapture<'a>> {
         let run = self.active.all_day_run();
         if let Some((mic, status)) = self.active.microphone().zip(microphone) {
             let mut actions = Vec::new();
@@ -432,10 +431,10 @@ impl CaptureHub {
                     }
                 }
             }
-            return json!(ActiveCapture {
+            return Some(ActiveCapture {
                 mode,
                 phase: status.phase,
-                source_label: &status.input_label,
+                source_label: status.input_label.clone(),
                 duration_ms: status.duration_ms,
                 actions,
                 error: mic.save_error().or(status.interruption),
@@ -457,14 +456,12 @@ impl CaptureHub {
                 }
                 actions.push(CaptureAction::End);
             }
-            let mic_fallback_label;
             let source_label = if self.active.all_day_is_microphone() {
-                mic_fallback_label = platform.mic_label();
-                mic_fallback_label.as_str()
+                platform.mic_label()
             } else {
-                dev.ble_device_name.unwrap_or("Soundcore Work")
+                dev.ble_device_name.unwrap_or("Soundcore Work").to_owned()
             };
-            return json!(ActiveCapture {
+            return Some(ActiveCapture {
                 mode,
                 phase: if dev.ble_awaiting_stop
                     || dev.ble_quiet_draining
@@ -486,6 +483,6 @@ impl CaptureHub {
                 level: None,
             });
         }
-        Value::Null
+        None
     }
 }

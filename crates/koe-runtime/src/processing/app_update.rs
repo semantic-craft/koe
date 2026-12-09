@@ -9,12 +9,30 @@ use koe_engine::{
     validate_build_number, SemanticVersion, KOE_APP_BUILD, KOE_GITHUB_LATEST_RELEASE_API_URL,
     KOE_GITHUB_RELEASES_URL,
 };
-use serde_json::{json, Value};
+use serde::Serialize;
 
 use super::ProcessingHub;
 use crate::{KoeRuntime, SpeechEngine};
 
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AppUpdateDto<'a> {
+    current_version: String,
+    current_build: &'a str,
+    phase: &'static str,
+    checked_at_epoch_sec: Option<u64>,
+    latest_version: Option<String>,
+    release_title: Option<&'a str>,
+    published_at: Option<&'a str>,
+    release_notes: Option<&'a str>,
+    release_url: &'a str,
+    download_url: Option<&'a str>,
+    asset_name: Option<&'a str>,
+    asset_size_bytes: Option<u64>,
+    message: Option<&'a str>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum AppUpdateOutcome {
@@ -321,117 +339,82 @@ impl ProcessingHub {
         true
     }
 
-    pub(crate) fn app_update_json(&self) -> Value {
-        let current_version = self.app_update.current_version.to_string();
-        let current_build = &self.app_update.current_build;
+    pub(crate) fn app_update_dto(&self) -> AppUpdateDto<'_> {
+        let base = AppUpdateDto {
+            current_version: self.app_update.current_version.to_string(),
+            current_build: &self.app_update.current_build,
+            phase: "idle",
+            checked_at_epoch_sec: None,
+            latest_version: None,
+            release_title: None,
+            published_at: None,
+            release_notes: None,
+            release_url: KOE_GITHUB_RELEASES_URL,
+            download_url: None,
+            asset_name: None,
+            asset_size_bytes: None,
+            message: None,
+        };
         match &self.app_update.outcome {
-            AppUpdateOutcome::Idle => json!({
-                "currentVersion": current_version,
-                "currentBuild": current_build,
-                "phase": "idle",
-                "checkedAtEpochSec": null,
-                "latestVersion": null,
-                "releaseTitle": null,
-                "publishedAt": null,
-                "releaseNotes": null,
-                "releaseUrl": KOE_GITHUB_RELEASES_URL,
-                "downloadUrl": null,
-                "assetName": null,
-                "assetSizeBytes": null,
-                "message": null,
-            }),
-            AppUpdateOutcome::Checking => json!({
-                "currentVersion": current_version,
-                "currentBuild": current_build,
-                "phase": "checking",
-                "checkedAtEpochSec": null,
-                "latestVersion": null,
-                "releaseTitle": null,
-                "publishedAt": null,
-                "releaseNotes": null,
-                "releaseUrl": KOE_GITHUB_RELEASES_URL,
-                "downloadUrl": null,
-                "assetName": null,
-                "assetSizeBytes": null,
-                "message": "正在连接 GitHub Releases 检查更新…",
-            }),
+            AppUpdateOutcome::Idle => base,
+            AppUpdateOutcome::Checking => AppUpdateDto {
+                phase: "checking",
+                message: Some("正在连接 GitHub Releases 检查更新…"),
+                ..base
+            },
             AppUpdateOutcome::UpToDate {
                 latest_version,
                 release_url,
                 checked_at_epoch_sec,
                 message,
-            } => json!({
-                "currentVersion": current_version,
-                "currentBuild": current_build,
-                "phase": "up_to_date",
-                "checkedAtEpochSec": checked_at_epoch_sec,
-                "latestVersion": latest_version,
-                "releaseTitle": null,
-                "publishedAt": null,
-                "releaseNotes": null,
-                "releaseUrl": release_url,
-                "downloadUrl": null,
-                "assetName": null,
-                "assetSizeBytes": null,
-                "message": message,
-            }),
+            } => AppUpdateDto {
+                phase: "up_to_date",
+                checked_at_epoch_sec: *checked_at_epoch_sec,
+                latest_version: Some(latest_version.clone()),
+                release_url,
+                message: Some(message),
+                ..base
+            },
             AppUpdateOutcome::Available {
                 release,
                 checked_at_epoch_sec,
                 message,
-            } => json!({
-                "currentVersion": current_version,
-                "currentBuild": current_build,
-                "phase": "available",
-                "checkedAtEpochSec": checked_at_epoch_sec,
-                "latestVersion": release.version.to_string(),
-                "releaseTitle": release.title,
-                "publishedAt": release.published_at,
-                "releaseNotes": (!release.notes.is_empty()).then_some(&release.notes),
-                "releaseUrl": release.release_url,
-                "downloadUrl": release.asset.as_ref().map(|a| &a.download_url),
-                "assetName": release.asset.as_ref().map(|a| &a.name),
-                "assetSizeBytes": release.asset.as_ref().map(|a| a.size_bytes),
-                "message": message,
-            }),
+            } => AppUpdateDto {
+                phase: "available",
+                checked_at_epoch_sec: *checked_at_epoch_sec,
+                latest_version: Some(release.version.to_string()),
+                release_title: Some(&release.title),
+                published_at: release.published_at.as_deref(),
+                release_notes: (!release.notes.is_empty()).then_some(release.notes.as_str()),
+                release_url: &release.release_url,
+                download_url: release.asset.as_ref().map(|a| a.download_url.as_str()),
+                asset_name: release.asset.as_ref().map(|a| a.name.as_str()),
+                asset_size_bytes: release.asset.as_ref().map(|a| a.size_bytes),
+                message: Some(message),
+                ..base
+            },
             AppUpdateOutcome::Unavailable {
                 message,
                 release_url,
                 checked_at_epoch_sec,
-            } => json!({
-                "currentVersion": current_version,
-                "currentBuild": current_build,
-                "phase": "unavailable",
-                "checkedAtEpochSec": checked_at_epoch_sec,
-                "latestVersion": null,
-                "releaseTitle": null,
-                "publishedAt": null,
-                "releaseNotes": null,
-                "releaseUrl": release_url,
-                "downloadUrl": null,
-                "assetName": null,
-                "assetSizeBytes": null,
-                "message": message,
-            }),
+            } => AppUpdateDto {
+                phase: "unavailable",
+                checked_at_epoch_sec: *checked_at_epoch_sec,
+                release_url,
+                message: Some(message),
+                ..base
+            },
             AppUpdateOutcome::Failed {
                 message,
                 release_url,
                 checked_at_epoch_sec,
-            } => json!({
-                "currentVersion": current_version,
-                "currentBuild": current_build,
-                "phase": "failed",
-                "checkedAtEpochSec": checked_at_epoch_sec,
-                "latestVersion": null,
-                "releaseTitle": null,
-                "publishedAt": null,
-                "releaseNotes": null,
-                "releaseUrl": release_url,
-                "downloadUrl": null,
-                "assetName": null,
-                "assetSizeBytes": null,
-                "message": message,
-            }),
+            } => AppUpdateDto {
+                phase: "failed",
+                checked_at_epoch_sec: *checked_at_epoch_sec,
+                release_url,
+                message: Some(message),
+                ..base
+            },
         }
     }
 }
@@ -487,7 +470,7 @@ impl KoeRuntime {
         self.processing.cancel_app_update_check(&mut self.notice);
     }
 
-    pub(crate) fn app_update_json(&self) -> Value {
-        self.processing.app_update_json()
+    pub(crate) fn app_update_dto(&self) -> AppUpdateDto<'_> {
+        self.processing.app_update_dto()
     }
 }

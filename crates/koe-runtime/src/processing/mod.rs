@@ -3,6 +3,7 @@ mod audio_policy;
 pub mod credentials;
 mod provider_settings;
 
+pub(crate) use app_update::AppUpdateDto;
 pub(crate) use provider_settings::ConfigureProviderParams;
 
 use crate::command::{JobSequence, TrackTranscriptionSpec};
