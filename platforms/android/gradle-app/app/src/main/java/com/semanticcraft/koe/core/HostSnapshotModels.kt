@@ -211,6 +211,39 @@ data class RecordSnapshot(
 }
 
 @Serializable
+data class RecordWindowSnapshot(
+    val windowDays: Int? = null,
+    val loadedCount: Int = 0,
+    val totalLiveCount: Int = 0,
+    val hasMore: Boolean = false,
+    val oldestLoadedEpochSec: Long? = null,
+    val distinctProjects: List<String> = emptyList(),
+) {
+    companion object {
+        val empty = RecordWindowSnapshot()
+    }
+}
+
+@Serializable
+data class RecordSearchHitSnapshot(
+    val record: RecordSnapshot,
+    val matchedSegmentId: String? = null,
+    val snippet: String = "",
+    val startMs: Long? = null,
+)
+
+@Serializable
+data class RecordSearchSnapshot(
+    val query: String = "",
+    val totalHits: Int = 0,
+    val hits: List<RecordSearchHitSnapshot> = emptyList(),
+) {
+    companion object {
+        val empty = RecordSearchSnapshot()
+    }
+}
+
+@Serializable
 data class SummarySnapshot(
     val title: String,
     val text: String,
@@ -338,6 +371,8 @@ data class HostSnapshot(
     val focusSegmentId: String? = null,
     val platform: HostPlatformSnapshot = HostPlatformSnapshot.androidDefault,
     val records: List<RecordSnapshot> = emptyList(),
+    val recordWindow: RecordWindowSnapshot? = null,
+    val recordSearch: RecordSearchSnapshot = RecordSearchSnapshot.empty,
     val trashRecords: List<TrashRecordSnapshot> = emptyList(),
     val undoTrash: UndoTrashSnapshot? = null,
     val detail: RecordDetailSnapshot? = null,
@@ -360,6 +395,16 @@ data class HostSnapshot(
     val error: String? = null,
     val notice: String? = null,
 ) {
+    val resolvedRecordWindow: RecordWindowSnapshot
+        get() = recordWindow ?: RecordWindowSnapshot(
+            windowDays = null,
+            loadedCount = records.size,
+            totalLiveCount = records.size,
+            hasMore = false,
+            oldestLoadedEpochSec = records.minOfOrNull { it.createdAtEpochSec },
+            distinctProjects = records.mapNotNull { it.project?.takeIf(String::isNotBlank) }.distinct().sorted(),
+        )
+
     fun updatingPlayback(generation: Long, positionMs: Long, isPlaying: Boolean): HostSnapshot =
         copy(
             generation = generation,

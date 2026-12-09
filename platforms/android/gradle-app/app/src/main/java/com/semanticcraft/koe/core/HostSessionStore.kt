@@ -26,7 +26,7 @@ class HostSessionStore(
     private var requestGate = ViewRequestGeneration()
     private var resumeLiveOnCommand = false
     private val traceBuffer = HostTraceRingBuffer(if (verificationTrace) 2048 else HostTraceRingBuffer.DEFAULT_CAPACITY)
-    private val slices = HostSessionSliceFlows()
+    internal val slices = HostSessionSliceFlows()
 
     var handle: Long = 0L
         private set

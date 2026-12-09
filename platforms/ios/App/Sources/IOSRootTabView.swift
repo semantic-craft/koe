@@ -67,6 +67,9 @@ struct IOSRootTabView: View {
                     store: store,
                     onSelectRecord: { recordId in
                         openRecordInCurrentTab(recordId)
+                    },
+                    onOpenSource: { recordId, segmentId in
+                        openSource(recordId: recordId, segmentId: segmentId)
                     }
                 )
             }
@@ -268,12 +271,16 @@ struct IOSRootTabView: View {
     }
 
     private func openSource(_ source: SourceSnapshot) {
-        store.send(.openSource(recordId: source.recordId, segmentId: source.segmentId))
+        openSource(recordId: source.recordId, segmentId: source.segmentId)
+    }
+
+    private func openSource(recordId: String, segmentId: String) {
+        store.send(.openSource(recordId: recordId, segmentId: segmentId))
         switch selectedTab {
-        case .today: todayPath.append(IOSDetailRoute.record(source.recordId))
-        case .records: recordsPath.append(IOSDetailRoute.record(source.recordId))
-        case .actions: actionsPath.append(IOSDetailRoute.record(source.recordId))
-        case .ask: askPath.append(IOSDetailRoute.record(source.recordId))
+        case .today: todayPath.append(IOSDetailRoute.record(recordId))
+        case .records: recordsPath.append(IOSDetailRoute.record(recordId))
+        case .actions: actionsPath.append(IOSDetailRoute.record(recordId))
+        case .ask: askPath.append(IOSDetailRoute.record(recordId))
         }
     }
 }

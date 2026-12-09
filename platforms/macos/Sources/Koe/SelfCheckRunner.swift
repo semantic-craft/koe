@@ -99,7 +99,7 @@ public enum KoeSelfCheckRunner {
         store.send(.createTask(recordId: first.id, segmentId: segment.id))
         guard let task = store.snapshot.tasks.first else { return fail("create task") }
         store.send(.reviewItem(itemId: task.id, decision: .accept))
-        store.send(.createNote(title: "Independent discussion", text: "The blue notebook is on the shelf."))
+        store.send(.createNote(title: "Independent discussion", text: "The blue notebook is on the shelf. 讨论季度预算安排。"))
         guard let second = store.snapshot.detail, store.snapshot.records.count == 2 else { return fail("record isolation") }
         store.send(.selectRecord(recordId: first.id))
         guard store.snapshot.detail?.segments == first.segments else { return fail("select record") }
@@ -132,6 +132,22 @@ public enum KoeSelfCheckRunner {
         guard store.snapshot.selectedRecordId == first.id, store.snapshot.focusSegmentId == segment.id else {
             return fail("source navigation")
         }
+        store.searchRecords("预算")
+        guard store.recordSearch.query == "预算",
+              let searchHit = store.recordSearch.hits.first(where: { $0.record.id == second.id }),
+              searchHit.matchedSegmentId != nil,
+              !searchHit.snippet.isEmpty else {
+            return fail("search records fts5")
+        }
+        store.searchRecords("")
+        guard store.recordSearch.query.isEmpty,
+              store.recordSearch.hits.isEmpty else {
+            return fail("clear search records")
+        }
+        store.setRecordWindow(30)
+        guard store.recordWindow.windowDays == 30 else { return fail("set record window 30") }
+        store.setRecordWindow(nil)
+        guard store.recordWindow.windowDays == nil else { return fail("set record window all") }
         store.send(.setRecordArchived(recordId: second.id, archived: true), nowEpochSec: 1_800_000_000)
         guard store.snapshot.records.first(where: { $0.id == second.id })?.archived == true else {
             return fail("archive lock")

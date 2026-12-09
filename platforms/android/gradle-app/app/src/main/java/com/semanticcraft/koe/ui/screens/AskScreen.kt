@@ -67,6 +67,8 @@ import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.SourceSnapshot
 import com.semanticcraft.koe.core.TimeLabel
+import com.semanticcraft.koe.core.loadOlderRecords
+import com.semanticcraft.koe.core.recordWindow
 import com.semanticcraft.koe.ui.components.KoeBadge
 import com.semanticcraft.koe.ui.components.KoeCard
 import com.semanticcraft.koe.ui.components.KoeEmptyState
@@ -87,6 +89,7 @@ fun AskScreen(
 ) {
     val ask by store.ask.collectAsStateWithLifecycle()
     val records by store.records.collectAsStateWithLifecycle()
+    val recordWindow by store.recordWindow.collectAsStateWithLifecycle()
     val navigation by store.navigation.collectAsStateWithLifecycle()
     val settings by store.settings.collectAsStateWithLifecycle()
     val colors = KoeTheme.colors
@@ -126,6 +129,14 @@ fun AskScreen(
                             if (store.sendReturningErrorAsync(HostCommand.SetAskScope("record", record.id)) == null) picking = false
                         }
                     }, modifier = Modifier.fillMaxWidth().testTag("ask-scope-" + record.id)) { Text(record.title) }
+                }
+                if (recordWindow.hasMore) {
+                    item(key = "ask-load-older") {
+                        TextButton(
+                            onClick = { store.loadOlderRecords() },
+                            modifier = Modifier.fillMaxWidth().testTag("ask-scope-load-older"),
+                        ) { Text("加载更早记录") }
+                    }
                 }
             }
         },

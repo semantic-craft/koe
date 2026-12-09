@@ -55,7 +55,7 @@ public final class HostSessionStore {
     public internal(set) var liveMinutesWorkspace: LiveMinutesWorkspaceSnapshot = .empty
     public internal(set) var liveMinutesCoverage: MeetingCoverageSnapshot?
     public internal(set) var recordDetail: RecordDetailSlice = .empty
-    public internal(set) var records: [RecordSnapshot] = []
+    public internal(set) var recordsSlice: RecordsSlice = .empty
     public internal(set) var tasks: [TaskSnapshot] = []
     public internal(set) var memories: [MemorySnapshot] = []
     public internal(set) var trashRecords: [TrashRecordSnapshot] = []

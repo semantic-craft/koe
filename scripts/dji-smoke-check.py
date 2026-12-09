@@ -8,9 +8,11 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import sqlite3
 import stat
 import struct
 import subprocess
+import urllib.parse
 from xml.parsers.expat import ExpatError
 
 APP = Path('/Applications/Koe.app')
@@ -18,7 +20,7 @@ WORKSPACE = Path.home() / ('Library/Containers/com.anker.ankerRecorder/Data/'
                            'Library/Application Support/KoeWorkspace')
 MARK = {'green': '[✅]', 'yellow': '[🟡 等待物理动作]', 'red': '[❌]'}
 ERRORS = (AttributeError, OSError, ValueError, TypeError, KeyError, plistlib.InvalidFileException,
-          struct.error, ExpatError, subprocess.TimeoutExpired)
+          sqlite3.Error, struct.error, ExpatError, subprocess.TimeoutExpired)
 
 
 def row(key, title, status, detail, cue='', **evidence):
@@ -225,10 +227,65 @@ def has_audio(root, asset):
     return stat.S_ISREG(info.st_mode) and info.st_size > 0
 
 
+def sqlite_records(db_path):
+    info = db_path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('文件类型不符')
+    for suffix in ('-wal', '-shm', '-journal'):
+        side = Path(f'{db_path}{suffix}')
+        try:
+            if stat.S_ISLNK(side.lstat().st_mode):
+                raise ValueError('文件类型不符')
+        except FileNotFoundError:
+            pass
+    uri = f'file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro'
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        meta_row = conn.execute(
+            'SELECT schema_version, migration_state FROM workspace_meta WHERE id = 1'
+        ).fetchone()
+        if not meta_row or meta_row[0] != 1 or meta_row[1] != 'complete':
+            raise ValueError('无法识别工作区版本')
+        speakers_by_record = {}
+        for rec_id, speaker in conn.execute(
+            "SELECT DISTINCT record_id, speaker FROM record_segments WHERE speaker != ''"
+        ):
+            speakers_by_record.setdefault(rec_id, []).append(speaker)
+        records = []
+        rows = conn.execute(
+            'SELECT id, created_at, origin, mode, all_day_run_id, trashed_at_ms, metadata_json '
+            'FROM records'
+        )
+        for rec_id, created_at, origin, mode, run_id, trashed_at_ms, meta_raw in rows:
+            meta = json.loads(meta_raw) if meta_raw else {}
+            if not isinstance(meta, dict):
+                raise ValueError('工作区格式无效')
+            lanes = meta.get('capture_lanes', [])
+            if not isinstance(lanes, list):
+                raise ValueError('工作区格式无效')
+            records.append(dict(
+                id=rec_id,
+                created_at=created_at,
+                origin=origin,
+                mode=mode,
+                all_day_run_id=run_id,
+                trashed_at_ms=trashed_at_ms,
+                capture_lanes=lanes,
+                segments=[{'speaker': sp} for sp in speakers_by_record.get(rec_id, ())],
+            ))
+        return records
+    finally:
+        conn.close()
+
+
 def workspace_data(root):
-    store = read_object(root / 'product-workspace.json')
-    if store.get('version') != 1 or not isinstance(store.get('records'), list):
-        raise ValueError('无法识别工作区版本')
+    try:
+        records = sqlite_records(root / 'workspace.db')
+    except FileNotFoundError:
+        store = read_object(root / 'product-workspace.json')
+        if store.get('version') != 1 or not isinstance(store.get('records'), list):
+            raise ValueError('无法识别工作区版本') from None
+        records = store['records']
     try:
         prefs = read_object(root / 'dji-preferences.json')
     except FileNotFoundError:
@@ -239,7 +296,7 @@ def workspace_data(root):
                       and isinstance(v, str) and re.fullmatch(r'[a-f0-9]{64}', v)}
     recent, speakers, assets = [], set(), set()
     backup = tail = pairs = labelled = missing = 0
-    for record in store['records']:
+    for record in records:
         if record.get('trashed_at_ms') is not None:
             continue
         key = record['id']

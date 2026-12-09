@@ -41,6 +41,8 @@ sealed interface HostCommand {
             is SelectQuickNoteRecord -> "select_quick_note_record"
             is SelectAllDayDate -> "select_all_day_date"
             is SelectLiveMinutesRecord -> "select_live_minutes_record"
+            is SetRecordWindow -> "set_record_window"
+            is SearchRecords -> "search_records"
             is SetRecordArchived -> "set_record_archived"
             is BatchSetRecordArchived -> "batch_set_record_archived"
             is BatchSetRecordProject -> "batch_set_record_project"
@@ -145,6 +147,10 @@ sealed interface HostCommand {
     @Serializable @SerialName("select_all_day_date") data class SelectAllDayDate(val date: String) : HostCommand
     @Serializable @SerialName("select_live_minutes_record")
     data class SelectLiveMinutesRecord(val recordId: String? = null) : HostCommand
+    @Serializable @SerialName("set_record_window")
+    data class SetRecordWindow(val windowDays: Int? = null) : HostCommand
+    @Serializable @SerialName("search_records")
+    data class SearchRecords(val query: String, val limit: Int? = null) : HostCommand
     @Serializable @SerialName("set_record_archived")
     data class SetRecordArchived(val recordId: String, val archived: Boolean) : HostCommand
     @Serializable @SerialName("batch_set_record_archived")

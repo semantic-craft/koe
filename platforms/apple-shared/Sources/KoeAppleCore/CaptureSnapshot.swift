@@ -343,6 +343,8 @@ extension HostSnapshot {
             activeCapture: nextActiveCapture,
             workspaces: nextWorkspaces,
             reviewCounts: reviewCounts,
+            recordWindow: recordWindow,
+            recordSearch: recordSearch,
             version: version,
             generation: generation,
             section: section,
