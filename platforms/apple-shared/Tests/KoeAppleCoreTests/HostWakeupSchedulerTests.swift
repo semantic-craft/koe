@@ -201,6 +201,28 @@ struct HostWakeupSchedulerTests {
         #expect(!scheduler.isTimerArmed)
     }
 
+    @Test("repeated streaming reschedules preserve earlier deadline instead of starving the 250ms tick")
+    func repeatedReschedulesDoNotStarveStreamingTimer() async throws {
+        let (store, dir) = try makeStore()
+        let scheduler = HostWakeupScheduler()
+        defer {
+            scheduler.detach(handle: store.handle)
+            store.shutdown()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        var wakeCount = 0
+        scheduler.attach(handle: store.handle) {
+            wakeCount += 1
+        }
+        scheduler.reschedule(handle: store.handle, streamingActive: true)
+        for _ in 0..<6 {
+            try await Task.sleep(for: .milliseconds(80))
+            scheduler.reschedule(handle: store.handle, streamingActive: true)
+        }
+        #expect(wakeCount >= 1)
+    }
+
     private func drainMainQueue() async {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async {

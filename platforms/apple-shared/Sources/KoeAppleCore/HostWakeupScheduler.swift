@@ -68,6 +68,7 @@ public final class HostWakeupScheduler {
 
     private let attachment = OSAllocatedUnfairLock<Attachment>(initialState: Attachment())
     private var timerGeneration: UInt64 = 0
+    private var armedDeadlineNs: UInt64?
 
     public private(set) var isTimerArmed = false
     public private(set) var armedDelayMs: UInt64?
@@ -144,10 +145,21 @@ public final class HostWakeupScheduler {
     }
 
     private func armOneShotTimer(delayMs: UInt64) {
+        let clampedMs = min(delayMs, Self.maxTimerDelayMs)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let (deltaNs, mulOverflow) = clampedMs.multipliedReportingOverflow(by: 1_000_000)
+        let (sumNs, addOverflow) = nowNs.addingReportingOverflow(mulOverflow ? .max : deltaNs)
+        let newDeadlineNs = (mulOverflow || addOverflow) ? UInt64.max : sumNs
+        if isTimerArmed,
+           let existingDeadlineNs = armedDeadlineNs,
+           let existingDelayMs = armedDelayMs,
+           delayMs <= existingDelayMs,
+           newDeadlineNs >= existingDeadlineNs {
+            return
+        }
         cancelTimer()
         timerGeneration &+= 1
         let expectedGeneration = timerGeneration
-        let clampedMs = min(delayMs, Self.maxTimerDelayMs)
         let leeway: DispatchTimeInterval = delayMs >= 1_000 ? .milliseconds(50) : .milliseconds(5)
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(
@@ -163,6 +175,7 @@ public final class HostWakeupScheduler {
         attachment.withLock { $0.timer = timer }
         isTimerArmed = true
         armedDelayMs = delayMs
+        armedDeadlineNs = newDeadlineNs
         timer.resume()
     }
 
@@ -182,6 +195,7 @@ public final class HostWakeupScheduler {
         existing?.cancel()
         isTimerArmed = false
         armedDelayMs = nil
+        armedDeadlineNs = nil
     }
 
     nonisolated private static func releaseAttachment(
