@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct IOSRecordsView: View {
     let store: HostSessionStore
     let onSelectRecord: (String) -> Void
+    let onOpenSource: ((String, String) -> Void)?
     @Environment(IOSFileActions.self) private var files
 
     @State private var query = IOSRecordListQuery()
@@ -17,12 +18,40 @@ struct IOSRecordsView: View {
     @State private var selectedRecordIDs: [String] = []
     @State private var selectedRecords: [RecordSnapshot] = []
 
-    init(store: HostSessionStore, onSelectRecord: @escaping (String) -> Void) {
+    init(
+        store: HostSessionStore,
+        onSelectRecord: @escaping (String) -> Void,
+        onOpenSource: ((String, String) -> Void)? = nil
+    ) {
         self.store = store
         self.onSelectRecord = onSelectRecord
-        let initialQuery = IOSRecordListQuery()
+        self.onOpenSource = onOpenSource
+        var initialQuery = IOSRecordListQuery()
+        initialQuery.text = store.recordSearch.query
+        _query = State(initialValue: initialQuery)
         _filteredRecords = State(initialValue: initialQuery.results(in: store.records))
-        _projects = State(initialValue: RecordListFormatting.distinctProjects(from: store.records))
+        _projects = State(initialValue: RecordListFormatting.mergedDistinctProjects(
+            windowProjects: store.recordWindow.distinctProjects,
+            records: store.records
+        ))
+    }
+
+    private var trimmedSearchQuery: String {
+        RecordListFormatting.normalizedSearchQuery(query.text)
+    }
+
+    private var isSearching: Bool {
+        !trimmedSearchQuery.isEmpty
+    }
+
+    private var isSearchPending: Bool {
+        isSearching && store.recordSearch.query != trimmedSearchQuery
+    }
+
+    private var filteredSearchHits: [RecordSearchHitSnapshot] {
+        store.recordSearch.hits.filter {
+            $0.record.matches(filter: query.category, projectFilter: query.project, query: "")
+        }
     }
 
     var body: some View {
@@ -34,15 +63,22 @@ struct IOSRecordsView: View {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(IOSColors.textMuted)
-                    TextField("搜索记录标题或内容…", text: $query.text)
+                    TextField("搜索全部历史标题或内容…", text: $query.text)
                         .font(.system(size: AppFontSizes.sm))
                         .foregroundStyle(IOSColors.textPrimary)
                         .submitLabel(.search)
                         .accessibilityIdentifier("records-search-input")
-                        .onSubmit {}
+                        .onSubmit {
+                            if trimmedSearchQuery != store.recordSearch.query {
+                                store.searchRecords(trimmedSearchQuery)
+                            }
+                        }
                     if !query.text.isEmpty {
                         Button {
                             query.text = ""
+                            if !store.recordSearch.query.isEmpty {
+                                store.searchRecords("")
+                            }
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: AppFontSizes.sm))
@@ -101,13 +137,34 @@ struct IOSRecordsView: View {
             .padding(.vertical, 12)
             .background(IOSColors.bgPanel)
 
-            if filteredRecords.isEmpty {
+            if isSearching {
+                IOSRecordSearchResultsList(
+                    hits: filteredSearchHits,
+                    isSearchPending: isSearchPending,
+                    onSelectRecord: onSelectRecord,
+                    onOpenSource: { recordId, segmentId in
+                        if let onOpenSource {
+                            onOpenSource(recordId, segmentId)
+                        } else {
+                            store.send(.openSource(recordId: recordId, segmentId: segmentId))
+                        }
+                    }
+                )
+            } else if filteredRecords.isEmpty {
                 ScrollView {
-                    IOSEmptyState(
-                        icon: "tray",
-                        title: "暂无匹配记录",
-                        detail: "切换筛选条件，或在今天页保存文字闪记与录音。"
-                    )
+                    VStack(spacing: 12) {
+                        IOSEmptyState(
+                            icon: "tray",
+                            title: "暂无匹配记录",
+                            detail: "切换筛选条件，或在今天页保存文字闪记与录音。"
+                        )
+                        if store.recordWindow.hasMore {
+                            IOSRecordWindowFooter(window: store.recordWindow) {
+                                store.loadOlderRecords()
+                            }
+                            .padding(.horizontal, 16)
+                        }
+                    }
                 }
                 .background(IOSColors.bgPanel)
             } else {
@@ -115,14 +172,14 @@ struct IOSRecordsView: View {
                     ForEach(filteredRecords) { record in
                         Group {
                             if selecting {
-                                recordRow(record)
+                                IOSRecordCardRow(record: record)
                                     .contentShape(Rectangle())
                                     .tag(record.id)
                             } else {
                                 Button {
                                     onSelectRecord(record.id)
                                 } label: {
-                                    recordRow(record)
+                                    IOSRecordCardRow(record: record)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
@@ -148,6 +205,14 @@ struct IOSRecordsView: View {
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
                     }
+                    if store.recordWindow.hasMore {
+                        IOSRecordWindowFooter(window: store.recordWindow) {
+                            store.loadOlderRecords()
+                        }
+                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 14, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                    }
                 }
                 .environment(\.editMode, .constant(selecting ? .active : .inactive))
                 .listStyle(.plain)
@@ -155,9 +220,30 @@ struct IOSRecordsView: View {
                 .background(IOSColors.bgPanel)
             }
         }
+        .task(id: trimmedSearchQuery) {
+            if trimmedSearchQuery.isEmpty {
+                if !store.recordSearch.query.isEmpty {
+                    store.searchRecords("")
+                }
+                return
+            }
+            guard trimmedSearchQuery != store.recordSearch.query else { return }
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled else { return }
+            if trimmedSearchQuery != store.recordSearch.query {
+                store.searchRecords(trimmedSearchQuery)
+            }
+        }
         .onAppear { refreshDerivedRecords() }
-        .onChange(of: store.records) { _, _ in refreshDerivedRecords() }
+        .onChange(of: store.recordsSlice) { _, _ in refreshDerivedRecords() }
         .onChange(of: query) { _, _ in refreshDerivedRecords() }
+        .onChange(of: isSearching) { _, active in
+            if active && (selecting || !selectedIDs.isEmpty) {
+                selecting = false
+                selectedIDs.removeAll()
+                refreshSelectedRecords(filtered: filteredRecords, ids: [])
+            }
+        }
         .onChange(of: selectedIDs) { _, ids in refreshSelectedRecords(filtered: filteredRecords, ids: ids) }
         .navigationTitle(selecting ? "已选 \(selectedRecordIDs.count)" : "记录")
         .navigationBarTitleDisplayMode(.inline)
@@ -187,7 +273,7 @@ struct IOSRecordsView: View {
                     .accessibilityIdentifier("records-import-button")
                     Menu {
                         Button("选择记录", systemImage: "checkmark.circle") { selecting = true }
-                            .disabled(store.records.isEmpty)
+                            .disabled(store.records.isEmpty || isSearching)
                             .accessibilityIdentifier("records-select-button")
                         Button(trashCount > 0 ? "回收站 (\(trashCount))" : "回收站", systemImage: "trash") {
                             showingTrashSheet = true
@@ -216,9 +302,17 @@ struct IOSRecordsView: View {
     }
 
     private func refreshDerivedRecords() {
-        let nextFiltered = query.results(in: store.records)
+        var windowQuery = query
+        windowQuery.text = ""
+        let nextFiltered = windowQuery.results(in: store.records)
         filteredRecords = nextFiltered
-        projects = RecordListFormatting.distinctProjects(from: store.records)
+        projects = RecordListFormatting.mergedDistinctProjects(
+            windowProjects: store.recordWindow.distinctProjects,
+            records: store.records
+        )
+        if case let .project(name) = query.project, !projects.contains(name) {
+            query.project = .all
+        }
         let visible = Set(nextFiltered.map(\.id))
         let pruned = selectedIDs.intersection(visible)
         if pruned != selectedIDs { selectedIDs = pruned }
@@ -229,43 +323,6 @@ struct IOSRecordsView: View {
         let items = filtered.filter { ids.contains($0.id) }
         selectedRecords = items
         selectedRecordIDs = items.map(\.id)
-    }
-
-    private func recordRow(_ record: RecordSnapshot) -> some View {
-        IOSCard {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(alignment: .center, spacing: 8) {
-                    Text(record.title)
-                        .font(.system(size: AppFontSizes.md, weight: .semibold))
-                        .foregroundStyle(IOSColors.textPrimary)
-                        .lineLimit(1)
-                    Spacer()
-                    IOSBadge(record.modeLabel, tint: IOSColors.textSecondary)
-                }
-
-                if !record.preview.isEmpty {
-                    Text(record.preview)
-                        .font(.system(size: AppFontSizes.xs))
-                        .foregroundStyle(IOSColors.textSecondary)
-                        .lineLimit(2)
-                }
-
-                HStack(spacing: 8) {
-                    Text(TimeLabel.date(record.createdAtEpochSec))
-                    Text("|")
-                    Text(record.durationMs > 0 ? TimeLabel.duration(record.durationMs) : "\(record.segmentCount) 段")
-                        .monospacedDigit()
-                    Text("|")
-                    Text(record.status)
-                    Spacer()
-                    if record.archived {
-                        IOSBadge("已归档", tint: IOSColors.textMuted)
-                    }
-                }
-                .font(.system(size: AppFontSizes.xs))
-                .foregroundStyle(IOSColors.textMuted)
-            }
-        }
     }
 }
 

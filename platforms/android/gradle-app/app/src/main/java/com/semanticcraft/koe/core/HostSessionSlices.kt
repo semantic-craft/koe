@@ -23,6 +23,12 @@ internal class HostSessionSliceFlows {
     val recordDetail: StateFlow<RecordDetailSlice> = _recordDetail.asStateFlow()
     private val _records = MutableStateFlow<List<RecordSnapshot>>(emptyList())
     val records: StateFlow<List<RecordSnapshot>> = _records.asStateFlow()
+    private val _recordsSlice = MutableStateFlow(RecordsSlice.empty)
+    val recordsSlice: StateFlow<RecordsSlice> = _recordsSlice.asStateFlow()
+    private val _recordWindow = MutableStateFlow(RecordWindowSnapshot.empty)
+    val recordWindow: StateFlow<RecordWindowSnapshot> = _recordWindow.asStateFlow()
+    private val _recordSearch = MutableStateFlow(RecordSearchSnapshot.empty)
+    val recordSearch: StateFlow<RecordSearchSnapshot> = _recordSearch.asStateFlow()
     private val _tasks = MutableStateFlow<List<TaskSnapshot>>(emptyList())
     val tasks: StateFlow<List<TaskSnapshot>> = _tasks.asStateFlow()
     private val _memories = MutableStateFlow<List<MemorySnapshot>>(emptyList())
@@ -72,7 +78,11 @@ internal class HostSessionSliceFlows {
         _liveMinutesWorkspace.value = resolvedLive.withoutCoverage()
         _liveMinutesCoverage.value = resolvedLive.coverage
         _recordDetail.value = RecordDetailSlice.from(snap)
+        val nextRecords = RecordsSlice.from(snap)
         _records.value = snap.records
+        _recordsSlice.value = nextRecords
+        _recordWindow.value = nextRecords.recordWindow
+        _recordSearch.value = nextRecords.recordSearch
         _tasks.value = snap.tasks
         _memories.value = snap.memories
         _trashRecords.value = snap.trashRecords
@@ -256,7 +266,7 @@ data class TodaySlice(
             return TodaySlice(
                 picker = picker,
                 beanControlState = resolvedBeanControl,
-                recordCount = snapshot.records.size,
+                recordCount = snapshot.recordWindow?.totalLiveCount ?: snapshot.records.size,
                 proposedActionCount = proposedActionCount,
                 deviceConnected = snapshot.device.connected,
                 deviceState = snapshot.device.state,
@@ -332,4 +342,57 @@ data class SettingsSlice(
                 appUpdate = snapshot.appUpdate,
             )
     }
+}
+
+data class RecordsSlice(
+    val records: List<RecordSnapshot>,
+    val recordWindow: RecordWindowSnapshot,
+    val recordSearch: RecordSearchSnapshot,
+) {
+    companion object {
+        val empty = from(HostSnapshot.empty)
+
+        fun from(snapshot: HostSnapshot): RecordsSlice =
+            RecordsSlice(
+                records = snapshot.records,
+                recordWindow = snapshot.resolvedRecordWindow,
+                recordSearch = snapshot.recordSearch,
+            )
+    }
+}
+
+val HostSessionStore.recordsSlice: StateFlow<RecordsSlice>
+    get() = slices.recordsSlice
+
+val HostSessionStore.recordWindow: StateFlow<RecordWindowSnapshot>
+    get() = slices.recordWindow
+
+val HostSessionStore.recordSearch: StateFlow<RecordSearchSnapshot>
+    get() = slices.recordSearch
+
+internal fun nextRecordWindowDays(currentDays: Int?): Int? = when {
+    currentDays == null -> null
+    currentDays < 30 -> 30
+    currentDays < 90 -> 90
+    else -> null
+}
+
+fun HostSessionStore.setRecordWindow(windowDays: Int?, nowEpochSec: Long = 0L) {
+    send(HostCommand.SetRecordWindow(windowDays = windowDays), nowEpochSec = nowEpochSec)
+}
+
+fun HostSessionStore.loadOlderRecords(nowEpochSec: Long = 0L) {
+    val nextDays = nextRecordWindowDays(recordsSlice.value.recordWindow.windowDays)
+    setRecordWindow(windowDays = nextDays, nowEpochSec = nowEpochSec)
+}
+
+fun HostSessionStore.searchRecords(query: String, limit: Int? = 40, nowEpochSec: Long = 0L) {
+    val trimmed = query.trim()
+    send(
+        HostCommand.SearchRecords(
+            query = trimmed,
+            limit = if (trimmed.isEmpty()) null else limit,
+        ),
+        nowEpochSec = nowEpochSec,
+    )
 }

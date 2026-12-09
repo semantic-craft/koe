@@ -137,7 +137,7 @@ impl KoeRuntime {
         let active_mode = self.active_capture_mode_tag();
         let quick_note = self.quick_note_workspace_dto(active_mode, context);
         let (all_day, selected_date) = self.all_day_workspace_dto(now, context);
-        let live_minutes = self.live_minutes_workspace_dto(context);
+        let (live_minutes, past_meeting_count) = self.live_minutes_workspace_dto(context);
         let today = self.local_date(now);
         let (today_events, today_ms) = if selected_date.is_some() && selected_date == today {
             (all_day.event_count, all_day.total_recorded_ms)
@@ -163,7 +163,7 @@ impl KoeRuntime {
             ModePickerCounts {
                 inbox_count: quick_note.inbox_count,
                 quick_note_total: quick_note.total_count,
-                past_meeting_count: live_minutes.past_meetings.len(),
+                past_meeting_count,
             },
             today_events,
             today_ms,
@@ -483,6 +483,7 @@ impl KoeRuntime {
     ) -> QuickNoteDto<'a> {
         let WorkspaceProjection {
             records,
+            window,
             items,
             live_record_id,
             live_duration_ms,
@@ -557,7 +558,8 @@ impl KoeRuntime {
         }
 
         let configured = self.text_provider_configured();
-        let cards: Vec<_> = quick_records
+        let visible_quick_records = window.filter_records(&quick_records, Some(&inspectable_ids));
+        let cards: Vec<_> = visible_quick_records
             .iter()
             .map(|record| {
                 let rec_id = record.id();

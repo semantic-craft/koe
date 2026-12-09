@@ -87,6 +87,14 @@ extension RecordSnapshot {
 }
 
 public enum RecordListFormatting {
+    public static let maxSearchQueryScalars = 256
+
+    public static func normalizedSearchQuery(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return String(trimmed.unicodeScalars.prefix(maxSearchQueryScalars))
+    }
+
     public static func totalDurationLabel(ms: UInt64) -> String? {
         guard ms > 0 else { return nil }
         let totalSec = ms / 1000
@@ -112,5 +120,25 @@ public enum RecordListFormatting {
             if lc != rc { return lc > rc }
             return lhs.localizedStandardCompare(rhs) == .orderedAscending
         }
+    }
+
+    public static func mergedDistinctProjects(
+        windowProjects: [String],
+        records: [RecordSnapshot]
+    ) -> [String] {
+        let normalized = windowProjects
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !normalized.isEmpty {
+            return normalized
+        }
+        return distinctProjects(from: records)
+    }
+
+    public static func windowFooterSummary(_ window: RecordWindowSnapshot) -> String {
+        if let days = window.windowDays {
+            return "已显示最近 \(days) 天，共 \(window.totalLiveCount) 条"
+        }
+        return "已加载 \(window.loadedCount) / \(window.totalLiveCount) 条"
     }
 }

@@ -2,7 +2,13 @@ use std::collections::BTreeSet;
 
 use crate::command::{Location, Page, Playback};
 
-#[derive(Default)]
+pub(crate) const DEFAULT_RECORD_WINDOW_DAYS: u32 = 7;
+pub(crate) const MAX_RECORD_WINDOW_DAYS: u32 = 3650;
+pub(crate) const MIN_RECORD_WINDOW_FLOOR: usize = 20;
+pub(crate) const DEFAULT_RECORD_SEARCH_LIMIT: usize = 40;
+pub(crate) const MAX_RECORD_SEARCH_LIMIT: usize = 100;
+pub(crate) const MAX_RECORD_SEARCH_QUERY_CHARS: usize = 256;
+
 pub(crate) struct WorkspaceSelection {
     pub location: Location,
     pub back: Vec<Location>,
@@ -10,9 +16,61 @@ pub(crate) struct WorkspaceSelection {
     pub selected_quick_note_record: Option<String>,
     pub selected_all_day_date: Option<String>,
     pub selected_live_minutes_record: Option<String>,
+    record_window_days: Option<u32>,
+    record_search_query: String,
+    record_search_limit: usize,
+}
+
+impl Default for WorkspaceSelection {
+    fn default() -> Self {
+        Self {
+            location: Location::default(),
+            back: Vec::new(),
+            playback: Playback::default(),
+            selected_quick_note_record: None,
+            selected_all_day_date: None,
+            selected_live_minutes_record: None,
+            record_window_days: Some(DEFAULT_RECORD_WINDOW_DAYS),
+            record_search_query: String::new(),
+            record_search_limit: DEFAULT_RECORD_SEARCH_LIMIT,
+        }
+    }
 }
 
 impl WorkspaceSelection {
+    pub(crate) const fn record_window_days(&self) -> Option<u32> {
+        self.record_window_days
+    }
+
+    pub(crate) fn record_search_query(&self) -> &str {
+        &self.record_search_query
+    }
+
+    pub(crate) const fn record_search_limit(&self) -> usize {
+        self.record_search_limit
+    }
+
+    pub(crate) fn set_record_window(&mut self, window_days: Option<u32>) -> Result<(), String> {
+        if let Some(days) = window_days {
+            if days == 0 || days > MAX_RECORD_WINDOW_DAYS {
+                return Err("日期窗口范围无效".into());
+            }
+        }
+        self.record_window_days = window_days;
+        Ok(())
+    }
+
+    pub(crate) fn set_record_search(&mut self, query: &str, limit: Option<u32>) {
+        let trimmed = query.trim();
+        self.record_search_limit = limit.map_or(DEFAULT_RECORD_SEARCH_LIMIT, |value| {
+            (value as usize).clamp(1, MAX_RECORD_SEARCH_LIMIT)
+        });
+        if trimmed.is_empty() {
+            self.record_search_query.clear();
+        } else {
+            self.record_search_query = trimmed.chars().take(MAX_RECORD_SEARCH_QUERY_CHARS).collect();
+        }
+    }
     pub(crate) fn go(&mut self, location: Location) {
         self.back.push(self.location.clone());
         if self.back.len() > 32 {

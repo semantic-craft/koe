@@ -1,0 +1,286 @@
+import SwiftUI
+
+struct RecordSearchHitRow: View {
+    let hit: RecordSearchHitSnapshot
+    let store: HostSessionStore
+    let isManaging: Bool
+    let isSelected: Bool
+    let onToggleSelect: () -> Void
+
+    @State private var isHovered = false
+
+    private var record: RecordSnapshot { hit.record }
+
+    private var metadataLine: String {
+        var parts = [TimeLabel.date(record.createdAtEpochSec), record.source]
+        if record.durationMs > 0 {
+            parts.append(TimeLabel.duration(record.durationMs))
+        }
+        return parts.joined(separator: "  ")
+    }
+
+    var body: some View {
+        HStack(spacing: 14) {
+            if isManaging {
+                Button {
+                    onToggleSelect()
+                } label: {
+                    Image(systemName: isSelected ? "checkmark.square.fill" : "square")
+                        .font(.system(size: AppFontSizes.md))
+                        .foregroundStyle(isSelected ? AppColors.accent : AppColors.textMuted)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isSelected ? "取消选择 \(record.title)" : "选择 \(record.title)")
+            }
+
+            Button {
+                if isManaging {
+                    onToggleSelect()
+                } else if let segmentId = hit.matchedSegmentId {
+                    store.send(.openSource(recordId: record.id, segmentId: segmentId))
+                } else {
+                    store.send(.selectRecord(recordId: record.id))
+                }
+            } label: {
+                HStack(alignment: .top, spacing: 14) {
+                    Image(systemName: record.durationMs > 0 ? "waveform" : "doc.text")
+                        .foregroundStyle(AppColors.accent)
+                        .frame(width: 38, height: 38)
+                        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: 7))
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(record.title)
+                            .font(.system(size: AppFontSizes.sm, weight: .medium))
+                            .foregroundStyle(AppColors.textPrimary)
+                            .lineLimit(1)
+
+                        if !hit.snippet.isEmpty {
+                            HStack(alignment: .top, spacing: 8) {
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .fill(AppColors.accent.opacity(0.45))
+                                    .frame(width: 3)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(hit.snippet)
+                                        .font(.system(size: AppFontSizes.xs))
+                                        .foregroundStyle(AppColors.textSecondary)
+                                        .lineLimit(2)
+                                    if let startMs = hit.startMs {
+                                        Text("定位原文  \(TimeLabel.duration(startMs))")
+                                            .font(.system(size: AppFontSizes.xs))
+                                            .foregroundStyle(AppColors.textMuted)
+                                            .monospacedDigit()
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
+                        }
+
+                        Text(metadataLine)
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.textMuted)
+                            .monospacedDigit()
+                    }
+                    Spacer(minLength: 10)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            HStack(spacing: 8) {
+                KoeBadge(record.effectiveMode == "meeting" ? "会议纪要" : record.modeLabel, tint: AppColors.accent)
+                if let project = record.project, !project.isEmpty {
+                    KoeBadge(project, tint: AppColors.textSecondary)
+                }
+                if record.archived {
+                    KoeBadge("已归档", tint: AppColors.textSecondary)
+                }
+                KoeBadge(record.status)
+                if !isManaging {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textMuted)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(rowBackground, in: RoundedRectangle(cornerRadius: AppRadii.control))
+        .overlay(alignment: .bottom) { Rectangle().fill(AppColors.border).frame(height: 1) }
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+
+    private var rowBackground: Color {
+        if isManaging && isSelected {
+            return AppColors.accentSoft
+        }
+        if isHovered {
+            return AppColors.bgPanel
+        }
+        return Color.clear
+    }
+}
+
+struct RecordWindowFooter: View {
+    let window: RecordWindowSnapshot
+    let onLoadOlder: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(RecordListFormatting.windowFooterSummary(window))
+                .font(.system(size: AppFontSizes.xs))
+                .foregroundStyle(AppColors.textSecondary)
+                .monospacedDigit()
+            Spacer(minLength: 8)
+            KoeActionButton("加载更早记录", systemImage: "clock.arrow.circlepath", action: onLoadOlder)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+    }
+}
+
+struct RecordProjectFilterMenu: View {
+    let distinctProjects: [String]
+    @Binding var selectedProjectFilter: RecordProjectFilter
+
+    var body: some View {
+        Menu {
+            Button("全部项目") { selectedProjectFilter = .all }
+            Button("未归类") { selectedProjectFilter = .unassigned }
+            if !distinctProjects.isEmpty {
+                Divider()
+                ForEach(distinctProjects, id: \.self) { name in
+                    Button(name) { selectedProjectFilter = .project(name) }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "folder")
+                Text(selectedProjectFilter.title)
+                    .lineLimit(1)
+            }
+            .font(.system(size: AppFontSizes.xs, weight: .medium))
+            .foregroundStyle(AppColors.textPrimary)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 32)
+            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+}
+
+struct RecordSortOrderMenu: View {
+    @Binding var sortOrder: RecordSortOrder
+
+    var body: some View {
+        Menu {
+            ForEach(RecordSortOrder.allCases) { order in
+                Button {
+                    sortOrder = order
+                } label: {
+                    if sortOrder == order {
+                        Label(order.title, systemImage: "checkmark")
+                    } else {
+                        Text(order.title)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.up.arrow.down")
+                Text(sortOrder.title)
+            }
+            .font(.system(size: AppFontSizes.xs, weight: .medium))
+            .foregroundStyle(AppColors.textPrimary)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 32)
+            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+}
+
+struct RecordSelectionControlStrip: View {
+    let visibleCount: Int
+    let selectedCount: Int
+    let allVisibleSelected: Bool
+    let onToggleSelectAll: () -> Void
+    let onClearSelection: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            KoeActionButton(
+                allVisibleSelected ? "取消全选" : "全选当前列表 (\(visibleCount))",
+                systemImage: allVisibleSelected ? "checkmark.square.fill" : "square",
+                action: onToggleSelectAll
+            )
+            Text("已选 \(selectedCount) 条")
+                .font(.system(size: AppFontSizes.xs))
+                .foregroundStyle(AppColors.textSecondary)
+                .monospacedDigit()
+            Spacer()
+            if selectedCount > 0 {
+                Button(action: onClearSelection) {
+                    Text("清空选择")
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+    }
+}
+
+struct RecordFilterPill: View {
+    let title: String
+    let count: Int?
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text(title)
+                if let count {
+                    Text("\(count)").monospacedDigit()
+                }
+            }
+            .font(.system(size: AppFontSizes.xs, weight: isSelected ? .medium : .regular))
+            .foregroundStyle(isSelected ? AppColors.accent : AppColors.textMuted)
+            .padding(.horizontal, 11)
+            .frame(minHeight: 30)
+            .background(
+                isSelected ? AppColors.accentSoft : AppColors.bgSubtle,
+                in: RoundedRectangle(cornerRadius: AppRadii.control)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadii.control)
+                    .stroke(isSelected ? AppColors.accent.opacity(0.35) : AppColors.border)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}

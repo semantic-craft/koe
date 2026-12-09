@@ -603,6 +603,46 @@ impl ProductStore {
             .collect()
     }
 
+    /// Searches live recordings using the committed SQLite FTS5 index, returning at most one
+    /// highest-ranked segment per recording so multi-segment matches cannot crowd out other records.
+    pub fn search_records_grouped(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<Evidence>, ProductError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        if self.uncertain {
+            let workspace = self
+                .materialize_workspace()
+                .map_err(|_| ProductError::InvalidPersistedState)?;
+            let mut seen = BTreeSet::new();
+            let mut grouped = Vec::with_capacity(limit);
+            for item in workspace.search(&SearchScope::All, query, usize::MAX)? {
+                if seen.insert(item.source.record_id.clone()) {
+                    grouped.push(item);
+                    if grouped.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            return Ok(grouped);
+        }
+        let hits = self
+            .backend
+            .search_hits_grouped(query, limit)
+            .map_err(|_| ProductError::InvalidPersistedState)?;
+        hits.into_iter()
+            .map(|hit| {
+                self.resolve_live_source(&SourceRef {
+                    record_id: hit.record_id,
+                    segment_id: hit.segment_id,
+                })
+            })
+            .collect()
+    }
+
     /// Starts a durable Ask using the SQLite FTS5 index without hydrating the full corpus.
     /// Local retrieval is completed in the same transaction and returns no provider request.
     pub fn begin_ask(

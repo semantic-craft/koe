@@ -564,6 +564,23 @@ impl SqliteBackend {
         query: &str,
         limit: usize,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
+        self.search_hits_inner(query, limit, false)
+    }
+
+    pub(super) fn search_hits_grouped(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
+        self.search_hits_inner(query, limit, true)
+    }
+
+    fn search_hits_inner(
+        &self,
+        query: &str,
+        limit: usize,
+        grouped_by_record: bool,
+    ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -578,16 +595,21 @@ impl SqliteBackend {
         let mut best_per_record = HashMap::<String, (SegmentId, f64)>::new();
 
         {
-            let mut stmt = self
-                .conn
-                .prepare_cached(
-                    "SELECT record_id, segment_id, -rank \
-                     FROM record_search_fts \
-                     WHERE record_search_fts MATCH ?1 \
-                     ORDER BY rank, record_id ASC, segment_id ASC \
-                     LIMIT ?2",
-                )
-                .map_err(map_open_error)?;
+            let sql = if grouped_by_record {
+                "SELECT record_id, segment_id, -MIN(rank) \
+                 FROM record_search_fts \
+                 WHERE record_search_fts MATCH ?1 \
+                 GROUP BY record_id \
+                 ORDER BY MIN(rank), record_id ASC, segment_id ASC \
+                 LIMIT ?2"
+            } else {
+                "SELECT record_id, segment_id, -rank \
+                 FROM record_search_fts \
+                 WHERE record_search_fts MATCH ?1 \
+                 ORDER BY rank, record_id ASC, segment_id ASC \
+                 LIMIT ?2"
+            };
+            let mut stmt = self.conn.prepare_cached(sql).map_err(map_open_error)?;
             let rows = stmt
                 .query_map(params![&match_expr, fetch_limit], |row| {
                     Ok((

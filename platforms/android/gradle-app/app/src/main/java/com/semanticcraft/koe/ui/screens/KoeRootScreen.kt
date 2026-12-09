@@ -267,7 +267,11 @@ fun KoeRootScreen(
                                 onOpenCaptureSource = { activeSheet = AndroidRootSheet.CAPTURE_SOURCE },
                                 onOpenWorkspace = { route -> pushRoute(AndroidDetailRoute.Workspace(route)) },
                             )
-                            AndroidAppTab.RECORDS -> RecordsScreen(store = store, onSelectRecord = ::openRecord)
+                            AndroidAppTab.RECORDS -> RecordsScreen(
+                                store = store,
+                                onSelectRecord = ::openRecord,
+                                onOpenSource = ::openSource,
+                            )
                             AndroidAppTab.ACTIONS -> ActionsScreen(store = store, onOpenSource = ::openSource)
                             AndroidAppTab.ASK -> AskScreen(store, ::openSource, compact = compactLandscape)
                         }

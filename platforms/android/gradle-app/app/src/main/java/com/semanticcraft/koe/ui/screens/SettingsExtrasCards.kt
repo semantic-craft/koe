@@ -77,7 +77,7 @@ internal fun SettingsExtrasCards(store: HostSessionStore, update: AppUpdateSnaps
             // Only structural metadata and the bounded command/event trace cross the share boundary.
             val report = buildJsonObject {
                 put("generation", store.currentGeneration)
-                put("recordCount", store.records.value.size)
+                put("recordCount", store.today.value.recordCount)
                 put("trace", Json.parseToJsonElement(store.exportTraceJson()))
             }
             val share = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, report.toString())

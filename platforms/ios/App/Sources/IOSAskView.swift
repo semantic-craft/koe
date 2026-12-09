@@ -32,6 +32,10 @@ struct IOSAskView: View {
                             Button(record.title) { store.send(.setAskScope(scope: "record", recordId: record.id)) }
                             .accessibilityIdentifier("ask-scope-\(record.id)")
                         }
+                        if store.recordWindow.hasMore {
+                            Divider()
+                            Button("加载更早记录") { store.loadOlderRecords() }
+                        }
                     } label: {
                         Label(ask.scope == "record" ? (records.first { $0.id == ask.recordId }?.title ?? "选择记录") : "选择记录",
                               systemImage: "chevron.down").lineLimit(1)

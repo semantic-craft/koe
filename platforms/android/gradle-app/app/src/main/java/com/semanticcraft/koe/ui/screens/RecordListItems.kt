@@ -1,0 +1,209 @@
+package com.semanticcraft.koe.ui.screens
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.semanticcraft.koe.core.RecordSearchHitSnapshot
+import com.semanticcraft.koe.core.RecordSnapshot
+import com.semanticcraft.koe.core.TimeLabel
+import com.semanticcraft.koe.ui.components.KoeBadge
+import com.semanticcraft.koe.ui.components.KoeCard
+import com.semanticcraft.koe.ui.components.KoePrimaryButton
+import com.semanticcraft.koe.ui.theme.KoeFontSizes
+import com.semanticcraft.koe.ui.theme.KoeTheme
+
+@Composable
+internal fun RecordRowCard(
+    record: RecordSnapshot,
+    canTrash: Boolean,
+    selected: Boolean?,
+    onOpen: () -> Unit,
+    onTrash: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KoeTheme.colors
+    KoeCard(modifier = modifier.testTag("records-row-" + record.id).clickable(onClick = onOpen)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (selected != null) Checkbox(checked = selected, onCheckedChange = null)
+                Text(
+                    text = record.title,
+                    color = colors.textPrimary,
+                    fontSize = KoeFontSizes.md,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                KoeBadge(text = record.modeLabel, tint = colors.textSecondary)
+                IconButton(
+                    onClick = onTrash,
+                    enabled = canTrash,
+                    modifier = Modifier.size(32.dp).testTag("row-trash-" + record.id),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = "移入回收站",
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            if (record.preview.isNotEmpty()) {
+                Text(
+                    text = record.preview,
+                    color = colors.textSecondary,
+                    fontSize = KoeFontSizes.xs,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = recordMetadataLine(record),
+                    color = colors.textMuted,
+                    fontSize = KoeFontSizes.xs,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (record.archived) {
+                    KoeBadge(text = "已归档", tint = colors.textMuted)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RecordSearchHitCard(
+    hit: RecordSearchHitSnapshot,
+    onOpen: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KoeTheme.colors
+    val record = hit.record
+    KoeCard(modifier = modifier.testTag("records-search-hit-" + record.id).clickable(onClick = onOpen)) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = record.title,
+                    color = colors.textPrimary,
+                    fontSize = KoeFontSizes.md,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                KoeBadge(text = record.modeLabel, tint = colors.textSecondary)
+                hit.startMs?.let { startMs ->
+                    KoeBadge(text = TimeLabel.duration(startMs), tint = colors.accent)
+                }
+            }
+
+            val snippetText = hit.snippet.ifBlank { record.preview }
+            if (snippetText.isNotBlank()) {
+                Text(
+                    text = snippetText,
+                    color = colors.textSecondary,
+                    fontSize = KoeFontSizes.xs,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = recordMetadataLine(record),
+                    color = colors.textMuted,
+                    fontSize = KoeFontSizes.xs,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (record.archived) {
+                    KoeBadge(text = "已归档", tint = colors.textMuted)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun RecordWindowFooter(
+    windowDays: Int?,
+    loadedCount: Int,
+    totalLiveCount: Int,
+    onLoadOlder: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = KoeTheme.colors
+    val summaryText = if (windowDays != null) {
+        "已显示最近 $windowDays 天，共 $totalLiveCount 条"
+    } else {
+        "已显示 $loadedCount 条，共 $totalLiveCount 条"
+    }
+    KoeCard(modifier = modifier.testTag("records-window-footer")) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = summaryText,
+                color = colors.textMuted,
+                fontSize = KoeFontSizes.xs,
+                modifier = Modifier.weight(1f),
+            )
+            KoePrimaryButton(
+                title = "加载更早记录",
+                isPrimary = false,
+                onClick = onLoadOlder,
+                modifier = Modifier.testTag("records-load-older-button"),
+            )
+        }
+    }
+}
+
+private fun recordMetadataLine(record: RecordSnapshot): String {
+    val durationLabel = if (record.durationMs > 0L) {
+        TimeLabel.duration(record.durationMs)
+    } else {
+        "${record.segmentCount} 段"
+    }
+    return "${TimeLabel.date(record.createdAtEpochSec)}  |  $durationLabel  |  ${record.status}"
+}

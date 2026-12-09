@@ -384,6 +384,8 @@ public struct HostSnapshot: Codable, Equatable, Sendable {
     public var activeCapture: ActiveCaptureSnapshot?
     public var workspaces: ModeWorkspacesSnapshot?
     public var reviewCounts: ReviewCountsSnapshot?
+    public var recordWindow: RecordWindowSnapshot?
+    public var recordSearch: RecordSearchSnapshot = .empty
     public let version: UInt32
     public let generation: UInt64
     public let section: String
@@ -405,7 +407,7 @@ public struct HostSnapshot: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case platform, liveCaption, speech, appUpdate
-        case activeCapture, workspaces, reviewCounts, dji
+        case activeCapture, workspaces, reviewCounts, recordWindow, recordSearch, dji
         case microphone, capture, lifecycle, version, generation, section, canGoBack
         case selectedRecordId, focusSegmentId, records
         case trashRecords, undoTrash, detail, tasks, memories, ask
@@ -444,7 +446,11 @@ extension HostSnapshot {
         canGoBack = try c.decode(Bool.self, forKey: .canGoBack)
         selectedRecordId = try c.decodeIfPresent(String.self, forKey: .selectedRecordId)
         focusSegmentId = try c.decodeIfPresent(String.self, forKey: .focusSegmentId)
-        records = try c.decode([RecordSnapshot].self, forKey: .records)
+        let decodedRecords = try c.decode([RecordSnapshot].self, forKey: .records)
+        records = decodedRecords
+        recordWindow = try c.decodeIfPresent(RecordWindowSnapshot.self, forKey: .recordWindow)
+            ?? RecordWindowSnapshot.fallback(for: decodedRecords)
+        recordSearch = try c.decodeIfPresent(RecordSearchSnapshot.self, forKey: .recordSearch) ?? .empty
         trashRecords = try c.decodeIfPresent([TrashRecordSnapshot].self, forKey: .trashRecords) ?? []
         undoTrash = try c.decodeIfPresent(UndoTrashSnapshot.self, forKey: .undoTrash)
         detail = try c.decodeIfPresent(RecordDetailSnapshot.self, forKey: .detail)

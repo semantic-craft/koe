@@ -371,6 +371,12 @@ impl KoeRuntime {
             HostIntent::SelectLiveMinutesRecord { record_id } => {
                 self.select_live_minutes_record(record_id)?
             }
+            HostIntent::SetRecordWindow { window_days } => {
+                self.selection.set_record_window(window_days)?
+            }
+            HostIntent::SearchRecords { query, limit } => {
+                self.selection.set_record_search(&query, limit);
+            }
             HostIntent::SetRecordArchived {
                 record_id,
                 archived,

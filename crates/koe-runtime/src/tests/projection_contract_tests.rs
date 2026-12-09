@@ -684,3 +684,460 @@ fn projection_cache_invalidates_when_dji_verified_local_sha256_updates() {
         json!("DJI Mic Mini 2S")
     );
 }
+
+#[test]
+fn record_window_defaults_to_seven_days_with_global_totals_and_projects() {
+    use koe_engine::product::{AllDaySegment, RecordMode};
+
+    const NOW: u64 = 1_800_000_000;
+    const DAY: u64 = 86_400;
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            for i in 0..100u64 {
+                let id = format!("rec-{i:03}");
+                let days_ago = (i * 30) / 100;
+                let created = NOW - days_ago * DAY - (i % 10);
+                w.insert_record(
+                    id.clone(),
+                    format!("Record {i}"),
+                    RecordOrigin::Note,
+                    0,
+                    created,
+                    15_000,
+                )?;
+                let mode = match i % 3 {
+                    0 => RecordMode::QuickNote,
+                    1 => RecordMode::Meeting,
+                    _ => RecordMode::AllDay,
+                };
+                w.set_record_mode(&id, mode)?;
+                if mode == RecordMode::AllDay {
+                    w.group_all_day(
+                        &id,
+                        AllDaySegment {
+                            run_id: format!("run-{days_ago}"),
+                            ordinal: i + 1,
+                        },
+                    )?;
+                }
+                if i == 5 {
+                    w.set_record_project(&id, Some("近期项目"))?;
+                }
+                if i == 90 {
+                    w.set_record_project(&id, Some("旧项目"))?;
+                }
+                w.append_transcript(&id, &format!("内容 {i}"), 0, 5_000, "manual")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let snap = runtime.snapshot(NOW);
+    let rows = snap["records"].as_array().unwrap();
+    let window = &snap["recordWindow"];
+    assert_eq!(window["windowDays"], json!(7));
+    assert_eq!(window["totalLiveCount"], json!(100));
+    assert_eq!(window["hasMore"], json!(true));
+    assert_eq!(window["loadedCount"], json!(rows.len()));
+    assert!(rows.len() >= 20 && rows.len() < 100);
+    let expected_oldest = rows
+        .iter()
+        .map(|row| row["createdAtEpochSec"].as_u64().unwrap())
+        .min()
+        .unwrap();
+    assert_eq!(window["oldestLoadedEpochSec"], json!(expected_oldest));
+    assert_eq!(
+        window["distinctProjects"],
+        json!(["旧项目", "近期项目"])
+    );
+
+    let quick_note = &snap["workspaces"]["quickNote"];
+    assert_eq!(quick_note["totalCount"], json!(34));
+    assert!(quick_note["cards"].as_array().unwrap().len() < 34);
+    assert!(quick_note["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|card| card["id"] == "rec-090"));
+
+    let live_minutes = &snap["workspaces"]["liveMinutes"];
+    assert!(live_minutes["pastMeetings"].as_array().unwrap().len() < 33);
+    assert_eq!(
+        snap["workspaces"]["picker"]["cards"][2]["metricText"],
+        json!("往期会议 33 场")
+    );
+    assert!(
+        snap["workspaces"]["allDay"]["availableDates"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 20
+    );
+}
+
+#[test]
+fn record_window_pins_selected_playback_and_ask_scoped_old_records() {
+    use koe_engine::product::RecordMode;
+
+    const NOW: u64 = 1_800_000_000;
+    const DAY: u64 = 86_400;
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            for i in 0..25u64 {
+                let id = format!("recent-{i:02}");
+                w.insert_record(
+                    id.clone(),
+                    format!("Recent {i}"),
+                    RecordOrigin::Note,
+                    0,
+                    NOW - i * 60,
+                    5_000,
+                )?;
+                w.append_transcript(&id, "recent", 0, 1_000, "manual")?;
+            }
+            for (id, mode) in [
+                ("old-selected", RecordMode::QuickNote),
+                ("old-playback", RecordMode::QuickNote),
+                ("old-ask", RecordMode::Meeting),
+                ("old-unpinned", RecordMode::QuickNote),
+            ] {
+                w.insert_record(
+                    id.into(),
+                    id.into(),
+                    RecordOrigin::Note,
+                    0,
+                    NOW - 60 * DAY,
+                    5_000,
+                )?;
+                w.set_record_mode(id, mode)?;
+                w.append_transcript(id, "old content", 0, 1_000, "manual")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let has_record = |snap: &Value, id: &str| {
+        snap["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"].as_str() == Some(id))
+    };
+
+    let initial = runtime.snapshot(NOW);
+    assert_eq!(initial["recordWindow"]["totalLiveCount"], json!(29));
+    assert_eq!(initial["recordWindow"]["loadedCount"], json!(25));
+    assert!(!has_record(&initial, "old-selected"));
+    assert!(!has_record(&initial, "old-playback"));
+    assert!(!has_record(&initial, "old-ask"));
+
+    let selected = dispatch(
+        &mut runtime,
+        json!({"type": "select_record", "recordId": "old-selected"}),
+    );
+    assert!(has_record(&selected, "old-selected"));
+    assert_eq!(selected["detail"]["id"], json!("old-selected"));
+    assert!(!has_record(&selected, "old-unpinned"));
+
+    let scoped = dispatch(
+        &mut runtime,
+        json!({"type": "set_ask_scope", "scope": "record", "recordId": "old-ask"}),
+    );
+    assert!(has_record(&scoped, "old-selected"));
+    assert!(has_record(&scoped, "old-ask"));
+    assert!(!has_record(&scoped, "old-unpinned"));
+
+    runtime.selection.playback.record = Some("old-playback".into());
+    let with_playback = runtime.snapshot(NOW);
+    assert!(has_record(&with_playback, "old-playback"));
+    assert!(has_record(&with_playback, "old-selected"));
+    assert!(has_record(&with_playback, "old-ask"));
+    assert!(!has_record(&with_playback, "old-unpinned"));
+}
+
+#[test]
+fn set_record_window_steps_ranges_and_rejects_out_of_bounds_values() {
+    const NOW: u64 = 1_800_000_000;
+    const DAY: u64 = 86_400;
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            for i in 0..50u64 {
+                let id = format!("win-{i:02}");
+                w.insert_record(
+                    id.clone(),
+                    format!("Window {i}"),
+                    RecordOrigin::Note,
+                    0,
+                    NOW - i * 2 * DAY,
+                    5_000,
+                )?;
+                w.append_transcript(&id, "window item", 0, 1_000, "manual")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let seven = runtime.snapshot(NOW);
+    assert_eq!(seven["recordWindow"]["windowDays"], json!(7));
+    assert_eq!(seven["recordWindow"]["loadedCount"], json!(20));
+    assert_eq!(seven["recordWindow"]["totalLiveCount"], json!(50));
+    assert_eq!(seven["recordWindow"]["hasMore"], json!(true));
+
+    let thirty = dispatch(
+        &mut runtime,
+        json!({"type": "set_record_window", "windowDays": 30}),
+    );
+    assert!(thirty["error"].is_null());
+    assert_eq!(thirty["recordWindow"]["windowDays"], json!(30));
+    assert_eq!(thirty["recordWindow"]["loadedCount"], json!(20));
+    assert_eq!(thirty["recordWindow"]["hasMore"], json!(true));
+
+    let sixty = dispatch(
+        &mut runtime,
+        json!({"type": "set_record_window", "windowDays": 60}),
+    );
+    assert!(sixty["error"].is_null());
+    assert_eq!(sixty["recordWindow"]["windowDays"], json!(60));
+    assert_eq!(sixty["recordWindow"]["loadedCount"], json!(31));
+    assert_eq!(sixty["recordWindow"]["hasMore"], json!(true));
+
+    let all = dispatch(
+        &mut runtime,
+        json!({"type": "set_record_window", "windowDays": null}),
+    );
+    assert!(all["error"].is_null());
+    assert!(all["recordWindow"]["windowDays"].is_null());
+    assert_eq!(all["recordWindow"]["loadedCount"], json!(50));
+    assert_eq!(all["recordWindow"]["hasMore"], json!(false));
+
+    let zero_err = dispatch(
+        &mut runtime,
+        json!({"type": "set_record_window", "windowDays": 0}),
+    );
+    assert_eq!(zero_err["error"], json!("日期窗口范围无效"));
+    assert!(zero_err["recordWindow"]["windowDays"].is_null());
+
+    let huge_err = dispatch(
+        &mut runtime,
+        json!({"type": "set_record_window", "windowDays": 9999}),
+    );
+    assert_eq!(huge_err["error"], json!("日期窗口范围无效"));
+    assert!(huge_err["recordWindow"]["windowDays"].is_null());
+}
+
+#[test]
+fn search_records_finds_six_month_old_cjk_english_and_title_only_records_and_clears() {
+    const NOW: u64 = 1_800_000_000;
+    const DAY: u64 = 86_400;
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            for i in 0..25u64 {
+                let id = format!("new-{i:02}");
+                w.insert_record(
+                    id.clone(),
+                    format!("Recent Note {i}"),
+                    RecordOrigin::Note,
+                    0,
+                    NOW - i * 300,
+                    5_000,
+                )?;
+                w.append_transcript(&id, "日常记录常规内容", 0, 2_000, "manual")?;
+            }
+            let old_epoch = NOW - 180 * DAY;
+            w.insert_record(
+                "old-budget".into(),
+                "季度复盘".into(),
+                RecordOrigin::Note,
+                0,
+                old_epoch,
+                30_000,
+            )?;
+            w.append_transcript(
+                "old-budget",
+                "今天详细讨论了明年季度预算分配方案与交付节奏",
+                12_000,
+                18_000,
+                "manual",
+            )?;
+
+            w.insert_record(
+                "old-book".into(),
+                "周末阅读".into(),
+                RecordOrigin::Note,
+                0,
+                old_epoch - 10,
+                20_000,
+            )?;
+            w.append_transcript(
+                "old-book",
+                "刚读完一本关于软件架构的书很有启发",
+                5_000,
+                9_000,
+                "manual",
+            )?;
+
+            w.insert_record(
+                "old-english".into(),
+                "Architecture Sync".into(),
+                RecordOrigin::Note,
+                0,
+                old_epoch - 20,
+                20_000,
+            )?;
+            w.append_transcript(
+                "old-english",
+                "We planned the storage rollout carefully",
+                3_000,
+                7_000,
+                "manual",
+            )?;
+
+            w.insert_record(
+                "old-title-only".into(),
+                "未转写专属标题XYZ".into(),
+                RecordOrigin::Microphone,
+                0,
+                old_epoch - 30,
+                10_000,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let initial = runtime.snapshot(NOW);
+    assert_eq!(initial["recordWindow"]["loadedCount"], json!(25));
+    assert_eq!(initial["recordWindow"]["totalLiveCount"], json!(29));
+    assert_eq!(initial["recordSearch"]["totalHits"], json!(0));
+
+    let cjk2 = dispatch(
+        &mut runtime,
+        json!({"type": "search_records", "query": "预算", "limit": 40}),
+    );
+    assert!(cjk2["error"].is_null());
+    assert_eq!(cjk2["recordSearch"]["query"], json!("预算"));
+    assert_eq!(cjk2["recordSearch"]["totalHits"], json!(1));
+    let hit = &cjk2["recordSearch"]["hits"][0];
+    assert_eq!(hit["record"]["id"], json!("old-budget"));
+    assert_eq!(hit["matchedSegmentId"], json!("S1"));
+    assert_eq!(hit["startMs"], json!(12_000));
+    assert!(hit["snippet"].as_str().unwrap().contains("预算"));
+    assert!(hit["snippet"].as_str().unwrap().chars().count() <= 160);
+
+    let opened = dispatch(
+        &mut runtime,
+        json!({
+            "type": "open_source",
+            "recordId": hit["record"]["id"],
+            "segmentId": hit["matchedSegmentId"]
+        }),
+    );
+    assert!(opened["error"].is_null());
+    assert_eq!(opened["detail"]["id"], json!("old-budget"));
+
+    let cjk1 = dispatch(&mut runtime, json!({"type": "search_records", "query": "书"}));
+    assert_eq!(cjk1["recordSearch"]["totalHits"], json!(1));
+    assert_eq!(cjk1["recordSearch"]["hits"][0]["record"]["id"], json!("old-book"));
+    assert_eq!(cjk1["recordSearch"]["hits"][0]["matchedSegmentId"], json!("S1"));
+    assert_eq!(cjk1["recordSearch"]["hits"][0]["startMs"], json!(5_000));
+
+    let eng = dispatch(
+        &mut runtime,
+        json!({"type": "search_records", "query": "planning"}),
+    );
+    assert_eq!(eng["recordSearch"]["totalHits"], json!(1));
+    assert_eq!(eng["recordSearch"]["hits"][0]["record"]["id"], json!("old-english"));
+    assert_eq!(eng["recordSearch"]["hits"][0]["matchedSegmentId"], json!("S1"));
+    assert_eq!(eng["recordSearch"]["hits"][0]["startMs"], json!(3_000));
+
+    let title_only = dispatch(
+        &mut runtime,
+        json!({"type": "search_records", "query": "专属标题xyz"}),
+    );
+    assert_eq!(title_only["recordSearch"]["totalHits"], json!(1));
+    let title_hit = &title_only["recordSearch"]["hits"][0];
+    assert_eq!(title_hit["record"]["id"], json!("old-title-only"));
+    assert!(title_hit["matchedSegmentId"].is_null());
+    assert!(title_hit["startMs"].is_null());
+    assert_eq!(title_hit["snippet"], json!("未转写专属标题XYZ"));
+
+    let cleared = dispatch(
+        &mut runtime,
+        json!({"type": "search_records", "query": "   "}),
+    );
+    assert_eq!(cleared["recordSearch"]["query"], json!(""));
+    assert_eq!(cleared["recordSearch"]["totalHits"], json!(0));
+    assert_eq!(cleared["recordSearch"]["hits"], json!([]));
+}
+
+#[test]
+fn search_records_grouped_prevents_multi_segment_crowding() {
+    const NOW: u64 = 1_800_000_000;
+    const DAY: u64 = 86_400;
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                "rec-a-dense".into(),
+                "Dense Session".into(),
+                RecordOrigin::Note,
+                0,
+                NOW - 60,
+                150 * 2_000,
+            )?;
+            for i in 0..150u64 {
+                w.append_transcript(
+                    "rec-a-dense",
+                    &format!("季度预算复盘第{i}段讨论季度预算细节"),
+                    i * 2_000,
+                    (i + 1) * 2_000,
+                    "manual",
+                )?;
+            }
+
+            w.insert_record(
+                "rec-b-older".into(),
+                "Older Note".into(),
+                RecordOrigin::Note,
+                0,
+                NOW - 180 * DAY,
+                10_000,
+            )?;
+            w.append_transcript(
+                "rec-b-older",
+                "半年前会议只提过一次季度预算以及长篇其他背景说明内容",
+                4_000,
+                8_000,
+                "manual",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let searched = dispatch(
+        &mut runtime,
+        json!({"type": "search_records", "query": "季度预算", "limit": 10}),
+    );
+    assert!(searched["error"].is_null(), "{searched}");
+    let hits = searched["recordSearch"]["hits"].as_array().unwrap();
+    let hit_ids: Vec<&str> = hits
+        .iter()
+        .map(|h| h["record"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(hit_ids.len(), 2, "expected both records without crowding: {hit_ids:?}");
+    assert!(hit_ids.contains(&"rec-a-dense"), "{hit_ids:?}");
+    assert!(hit_ids.contains(&"rec-b-older"), "{hit_ids:?}");
+}

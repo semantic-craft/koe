@@ -1,6 +1,7 @@
 pub(crate) mod all_day;
 pub(crate) mod live_minutes;
 pub(crate) mod mode_workspaces;
+mod records;
 
 use std::{
     cell::RefCell,
@@ -12,6 +13,7 @@ use crate::capture::{CaptureSelection, MicrophoneStatus};
 use crate::command::Page;
 use crate::device;
 use crate::projection::live_minutes::{SourceView, SummarySection, TranscriptLine};
+use crate::projection::records::RecordWindowFilter;
 use crate::{KoeRuntime, RecordHeader, RecordQuery, KOE_HOST_SNAPSHOT_VERSION};
 use koe_client_services::recording_assets;
 use koe_engine::context::{AskRole, AskStatus};
@@ -48,7 +50,7 @@ impl<T: Serialize> Serialize for Shared<T> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct LiveRecordRowDto<'a> {
+pub(super) struct LiveRecordRowDto<'a> {
     id: &'a str,
     title: &'a str,
     created_at_epoch_sec: u64,
@@ -64,6 +66,12 @@ struct LiveRecordRowDto<'a> {
     archived: bool,
     can_trash: bool,
     is_transcribing: bool,
+}
+
+impl LiveRecordRowDto<'_> {
+    pub(super) fn preview_text(&self) -> &str {
+        &self.preview
+    }
 }
 
 #[derive(Serialize)]
@@ -202,6 +210,7 @@ impl<'a> SourcedItems<'a> {
 
 struct WorkspaceProjection<'a, 'p> {
     records: &'p [&'a RecordHeader],
+    window: &'p RecordWindowFilter<'a>,
     items: &'p SourcedItems<'a>,
     live_record_id: Option<&'a str>,
     live_duration_ms: u64,
@@ -396,6 +405,8 @@ pub(crate) struct SnapshotDto<'a> {
 #[serde(rename_all = "camelCase")]
 struct ProjectionFragments {
     records: Box<RawValue>,
+    record_window: Box<RawValue>,
+    record_search: Box<RawValue>,
     trash_records: Box<RawValue>,
     tasks: Box<RawValue>,
     memories: Box<RawValue>,
@@ -429,7 +440,7 @@ impl KoeRuntime {
         records
     }
 
-    fn live_record_row_dto<'a>(
+    pub(super) fn live_record_row_dto<'a>(
         &self,
         record: &'a RecordHeader,
         live_record_id: Option<&str>,
@@ -686,6 +697,8 @@ impl KoeRuntime {
         let device_in_flight = self.device.projection_in_flight_key();
         let dji_verified_local_count = self.device.dji_verified_local_count();
         let processing_busy = self.processing.projection_busy_key();
+        let pinned_ids: Vec<&str> = self.pinned_record_ids(live.0, mic).into_iter().collect();
+        let in_window_count = self.window_in_range_count(now);
         let state = serde_json::json!([
             [
                 store_state.revision,
@@ -694,6 +707,13 @@ impl KoeRuntime {
                 self.env.effective_tz_offset_secs(),
                 self.local_date(now).map(|d| d.to_string()),
             ],
+            [
+                self.selection.record_window_days(),
+                in_window_count,
+                self.selection.record_search_query(),
+                self.selection.record_search_limit(),
+            ],
+            pinned_ids,
             live, self.selection.selected_quick_note_record,
             self.selection.selected_all_day_date, self.selection.selected_live_minutes_record,
             [self.is_quitting(), self.store.requires_reopen(), self.text_provider_configured()],
@@ -724,13 +744,14 @@ impl KoeRuntime {
                 return Ok(cached.clone());
             }
         }
-        let records = self.sorted_records();
-        let rows: Vec<_> = records
-            .iter()
-            .copied()
+        let all_live: Vec<&RecordHeader> = self
+            .sorted_records()
+            .into_iter()
             .filter(|r| r.is_live())
-            .map(|record| self.live_record_row_dto(record, live_record_id, live_duration_ms))
             .collect();
+        let window = self.build_record_window_filter(now, live_record_id, microphone);
+        let (rows, record_window, record_search) =
+            self.project_records_and_search(&all_live, &window, live_record_id, live_duration_ms);
         let mut trashed_records = self.store.query_headers(RecordQuery::Trashed);
         trashed_records.sort_by(|a, b| {
             b.retention()
@@ -789,7 +810,8 @@ impl KoeRuntime {
         let workspaces = self.mode_workspaces_dto(
             now,
             &WorkspaceProjection {
-                records: &records,
+                records: &all_live,
+                window: &window,
                 items: &items,
                 live_record_id,
                 live_duration_ms,
@@ -799,6 +821,8 @@ impl KoeRuntime {
         );
         let fragments = Shared::new(ProjectionFragments {
             records: to_raw_value(&rows)?,
+            record_window: to_raw_value(&record_window)?,
+            record_search: to_raw_value(&record_search)?,
             trash_records: to_raw_value(&trash_rows)?,
             tasks: to_raw_value(&items.tasks)?,
             memories: to_raw_value(&items.memories)?,

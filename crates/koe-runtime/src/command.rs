@@ -270,6 +270,15 @@ pub(crate) enum HostIntent {
         #[serde(default)]
         record_id: Option<String>,
     },
+    SetRecordWindow {
+        #[serde(default)]
+        window_days: Option<u32>,
+    },
+    SearchRecords {
+        query: String,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     SetRecordArchived {
         record_id: String,
         archived: bool,
@@ -448,6 +457,8 @@ impl HostIntent {
                 | Self::SelectQuickNoteRecord { .. }
                 | Self::SelectAllDayDate { .. }
                 | Self::SelectLiveMinutesRecord { .. }
+                | Self::SetRecordWindow { .. }
+                | Self::SearchRecords { .. }
                 | Self::OpenSource { .. }
                 | Self::RetryMicrophoneSave
         )

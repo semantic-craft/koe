@@ -80,6 +80,8 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case selectQuickNoteRecord(recordId: String?)
     case selectAllDayDate(date: String)
     case selectLiveMinutesRecord(recordId: String?)
+    case setRecordWindow(windowDays: UInt32?)
+    case searchRecords(query: String, limit: UInt32? = nil)
     case setRecordArchived(recordId: String, archived: Bool)
     case batchSetRecordArchived(recordIds: [String], archived: Bool)
     case batchSetRecordProject(recordIds: [String], project: String? = nil)
@@ -163,6 +165,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case volumeId, expectedCount, confirmToken, slot, active
         case type, section, recordId, recordIds, segmentId, path, directory, title, text, stayOnPage
         case project, date, archived, includeAnalysis, includeSources
+        case windowDays, query, limit
         case itemId, decision, completed, due, speaker, fromSpeaker, toSpeaker
         case question, scope, positionMs, isPlaying, lane
         case enabled, mode, action, clockNs, source, fileId
@@ -189,6 +192,8 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .selectQuickNoteRecord: "select_quick_note_record"
         case .selectAllDayDate: "select_all_day_date"
         case .selectLiveMinutesRecord: "select_live_minutes_record"
+        case .setRecordWindow: "set_record_window"
+        case .searchRecords: "search_records"
         case .setRecordArchived: "set_record_archived"
         case .batchSetRecordArchived: "batch_set_record_archived"
         case .batchSetRecordProject: "batch_set_record_project"
@@ -301,6 +306,11 @@ public enum HostCommand: Encodable, Equatable, Sendable {
             try c.encodeIfPresent(recordId, forKey: .recordId)
         case let .selectAllDayDate(date):
             try c.encode(date, forKey: .date)
+        case let .setRecordWindow(windowDays):
+            try c.encodeIfPresent(windowDays, forKey: .windowDays)
+        case let .searchRecords(query, limit):
+            try c.encode(query, forKey: .query)
+            try c.encodeIfPresent(limit, forKey: .limit)
         case let .setRecordArchived(recordId, archived):
             try c.encode(recordId, forKey: .recordId)
             try c.encode(archived, forKey: .archived)

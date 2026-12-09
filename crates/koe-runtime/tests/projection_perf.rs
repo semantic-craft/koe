@@ -513,6 +513,32 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         .iter()
         .any(|row| row["text"] == "记得核对" && row["state"] == "dismissed"));
     assert_eq!(state["ask"]["messages"][1]["text"], "已核对交付时间 [S1]");
+    assert_eq!(
+        state["recordWindow"],
+        json!({
+            "windowDays": 7,
+            "loadedCount": 5,
+            "totalLiveCount": 5,
+            "hasMore": false,
+            "oldestLoadedEpochSec": NOW - 86_400,
+            "distinctProjects": ["交付"],
+        })
+    );
+    assert_eq!(
+        state["recordSearch"],
+        json!({
+            "query": "",
+            "totalHits": 0,
+            "hits": [],
+        })
+    );
+    let mut legacy_initial = state.clone();
+    legacy_initial.as_object_mut().unwrap().remove("recordWindow");
+    legacy_initial.as_object_mut().unwrap().remove("recordSearch");
+    assert_eq!(
+        snapshot_digest(legacy_initial),
+        "66d6c268cdafaff98a75a166769f416c6e90478438f8e1792d4adcf6c41e8c35"
+    );
     let digest_initial = snapshot_digest(state);
 
     let yesterday = chrono::DateTime::from_timestamp(NOW as i64 - 86_400, 0)
@@ -544,6 +570,13 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         json!({"type":"create_note","title":"通知","text":"已保存"}),
     );
     assert_eq!(notice["notice"], "记录已保存");
+    let mut legacy_after_trash = state.clone();
+    legacy_after_trash.as_object_mut().unwrap().remove("recordWindow");
+    legacy_after_trash.as_object_mut().unwrap().remove("recordSearch");
+    assert_eq!(
+        snapshot_digest(legacy_after_trash),
+        "36df42e0819bc75e395297318ea2a386ceb03bbee169cafb8ecdf761393a9208"
+    );
     let digest_after_trash = snapshot_digest(state);
     let _ = dispatch(
         &mut rt,
@@ -552,23 +585,30 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
     );
     let error_state = snapshot(&rt);
     assert!(error_state["error"].is_string());
+    let mut legacy_error = error_state.clone();
+    legacy_error.as_object_mut().unwrap().remove("recordWindow");
+    legacy_error.as_object_mut().unwrap().remove("recordSearch");
+    assert_eq!(
+        snapshot_digest(legacy_error),
+        "4b57bd4dba26d41572e5c83b603c381100377c0c19f44c4493c9fe6fd588c8fa"
+    );
     let digest_error = snapshot_digest(error_state);
 
     let digest_mismatches: Vec<String> = [
         (
             "initial",
             digest_initial.as_str(),
-            "66d6c268cdafaff98a75a166769f416c6e90478438f8e1792d4adcf6c41e8c35",
+            "af04f3e81e215529ff6b0fc9a61806c429723d30f806f360c5b481d0460243c3",
         ),
         (
             "after_trash",
             digest_after_trash.as_str(),
-            "36df42e0819bc75e395297318ea2a386ceb03bbee169cafb8ecdf761393a9208",
+            "6d48445fd23c5034e6ba9d96ba5194cef3a9d68f8c484293966cc54be3ef57fd",
         ),
         (
             "error_state",
             digest_error.as_str(),
-            "4b57bd4dba26d41572e5c83b603c381100377c0c19f44c4493c9fe6fd588c8fa",
+            "01dd59c0751149341d1e2b5cadc45614b112a5d8da7f46062b4a2b29c0875da1",
         ),
     ]
     .into_iter()
@@ -819,7 +859,7 @@ fn snapshot_json_benchmark() {
                     format!("Fixture {index}"),
                     RecordOrigin::Bean,
                     index % 100 + 1,
-                    NOW + u64::from(index),
+                    NOW.saturating_sub(u64::from(2_499 - index).saturating_mul(3_600)),
                     60_000,
                 )?;
                 w.set_record_mode(&id, mode)?;
@@ -833,9 +873,14 @@ fn snapshot_json_benchmark() {
                     )?;
                 }
                 for segment in 0..40 {
-                    let text = format!(
-                        "Fixture {index} segment {segment} records a decision and the next step."
-                    );
+                    let text = if index == 0 && segment == 0 {
+                        "Fixture 0 segment 0 季度预算复盘与架构规划 records a decision and the next step."
+                            .to_owned()
+                    } else {
+                        format!(
+                            "Fixture {index} segment {segment} records a decision and the next step."
+                        )
+                    };
                     let segment_id = w.append_transcript(
                         &id,
                         &text,
@@ -867,7 +912,16 @@ fn snapshot_json_benchmark() {
     catalog(&mut rt, (1..101).map(|id| (id, 0)));
     let state = snapshot(&rt);
     assert_eq!(state["device"]["files"].as_array().unwrap().len(), 100);
-    assert_eq!(state["records"].as_array().unwrap().len(), 2_500);
+    assert_eq!(state["recordWindow"]["windowDays"], 7);
+    assert_eq!(state["recordWindow"]["totalLiveCount"], 2_500);
+    assert_eq!(state["recordWindow"]["hasMore"], true);
+    let windowed_loaded = state["records"].as_array().unwrap().len();
+    assert_eq!(state["recordWindow"]["loadedCount"], windowed_loaded);
+    assert!(
+        (20..2_500).contains(&windowed_loaded),
+        "expected default 7-day window to shrink payload, got {windowed_loaded}"
+    );
+    let windowed_bytes = rt.snapshot_json(NOW).len();
     assert_eq!(rt.store_state().items.len(), 1_000);
     assert_eq!(
         rt.query_records(RecordQuery::All).into_iter()
@@ -920,7 +974,7 @@ fn snapshot_json_benchmark() {
         ] {
             samples.sort_by(f64::total_cmp);
             println!(
-                "{label} audio={directory} records=2500 segments=100000 items=1000 iterations=50 median_ms={:.3} p95_ms={:.3} min_ms={:.3} max_ms={:.3} bytes={}..{}",
+                "{label} audio={directory} window_days=7 loaded={windowed_loaded} total=2500 segments=100000 items=1000 iterations=50 median_ms={:.3} p95_ms={:.3} min_ms={:.3} max_ms={:.3} bytes={}..{}",
                 (samples[24] + samples[25]) / 2.0,
                 samples[47],
                 samples[0],
@@ -930,6 +984,50 @@ fn snapshot_json_benchmark() {
             );
         }
     }
+
+    let search_cmd = json!({"type":"search_records","query":"预算复盘","limit":40}).to_string();
+    let clear_cmd = json!({"type":"search_records","query":""}).to_string();
+    let mut search_samples = Vec::new();
+    for round in 0..25 {
+        let _ = rt.dispatch_json(&clear_cmd, NOW);
+        let start = Instant::now();
+        let search_raw = black_box(rt.dispatch_json(&search_cmd, NOW));
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let search_state: Value = serde_json::from_str(&search_raw).unwrap();
+        assert!(search_state["error"].is_null());
+        assert_eq!(search_state["recordSearch"]["totalHits"], 1);
+        assert_eq!(search_state["recordSearch"]["hits"][0]["record"]["id"], "bench-000");
+        assert_eq!(search_state["recordSearch"]["hits"][0]["matchedSegmentId"], "S1");
+        if round >= 5 {
+            search_samples.push(elapsed_ms);
+        }
+    }
+    search_samples.sort_by(f64::total_cmp);
+    let search_median_ms = (search_samples[9] + search_samples[10]) / 2.0;
+    let search_p95_ms = search_samples[18];
+    println!(
+        "search_records_old_hit total=2500 segments=100000 iterations=20 median_ms={search_median_ms:.3} p95_ms={search_p95_ms:.3} min_ms={:.3} max_ms={:.3}",
+        search_samples[0],
+        search_samples[19]
+    );
+    assert!(
+        search_median_ms < 5.0,
+        "expected FTS5 SearchRecords median < 5 ms, got {search_median_ms:.3} ms"
+    );
+    let _ = rt.dispatch_json(&clear_cmd, NOW);
+
+    let expanded = send(&mut rt, json!({"type":"set_record_window","windowDays":null}));
+    assert!(expanded["recordWindow"]["windowDays"].is_null());
+    assert_eq!(expanded["recordWindow"]["loadedCount"], 2_500);
+    assert_eq!(expanded["recordWindow"]["totalLiveCount"], 2_500);
+    assert_eq!(expanded["recordWindow"]["hasMore"], false);
+    assert_eq!(expanded["records"].as_array().unwrap().len(), 2_500);
+    let expanded_bytes = rt.snapshot_json(NOW).len();
+    println!(
+        "record_window_payload windowed_loaded={windowed_loaded} windowed_bytes={windowed_bytes} expanded_loaded=2500 expanded_bytes={expanded_bytes} ratio={:.2}x",
+        expanded_bytes as f64 / windowed_bytes as f64
+    );
+    assert!(expanded_bytes > windowed_bytes);
 }
 
 #[test]

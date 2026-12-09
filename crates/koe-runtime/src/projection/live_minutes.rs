@@ -9,6 +9,7 @@ use koe_engine::product::{
     compute_meeting_coverage, ConsolidationStage, ProductRecord, RecordMode, RecordOrigin, SourceRef,
 };
 use serde::Serialize;
+use std::collections::HashSet;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,9 +109,10 @@ impl KoeRuntime {
     pub(super) fn live_minutes_workspace_dto<'a>(
         &'a self,
         context: &WorkspaceProjection<'a, '_>,
-    ) -> LiveMinutesWorkspaceDto<'a> {
+    ) -> (LiveMinutesWorkspaceDto<'a>, usize) {
         let WorkspaceProjection {
             records,
+            window,
             items,
             live_record_id,
             live_duration_ms,
@@ -142,9 +144,31 @@ impl KoeRuntime {
             .filter(|r| r.is_live() && r.mode() == RecordMode::Meeting)
             .collect();
 
-        let past_meetings: Vec<_> = meeting_records
+        let selected_record_id = if is_active {
+            active_record_id
+        } else {
+            self.selection
+                .selected_live_minutes_record
+                .as_deref()
+                .filter(|id| {
+                    self.store
+                        .record_header(id)
+                        .is_some_and(|r| r.is_live() && r.mode() == RecordMode::Meeting)
+                })
+                .or_else(|| meeting_records.first().map(|r| r.id()))
+        };
+
+        let all_past_meetings: Vec<&RecordHeader> = meeting_records
             .iter()
+            .copied()
             .filter(|r| Some(r.id()) != active_record_id)
+            .collect();
+        let total_past_meeting_count = all_past_meetings.len();
+        let extra_pinned: HashSet<&str> = selected_record_id.into_iter().collect();
+        let visible_past_meetings = window.filter_records(&all_past_meetings, Some(&extra_pinned));
+
+        let past_meetings: Vec<_> = visible_past_meetings
+            .iter()
             .map(|r| {
                 let rec_id = r.id();
                 let duration_ms = if Some(rec_id) == live_record_id {
@@ -171,20 +195,6 @@ impl KoeRuntime {
                 }
             })
             .collect();
-
-        let selected_record_id = if is_active {
-            active_record_id
-        } else {
-            self.selection
-                .selected_live_minutes_record
-                .as_deref()
-                .filter(|id| {
-                    self.store
-                        .record_header(id)
-                        .is_some_and(|r| r.is_live() && r.mode() == RecordMode::Meeting)
-                })
-                .or_else(|| meeting_records.first().map(|r| r.id()))
-        };
 
         let selected_header = selected_record_id
             .and_then(|id| self.store.record_header(id))
@@ -301,26 +311,29 @@ impl KoeRuntime {
             .is_some_and(|r| r.segment_count() > 0 && configured && !r.is_analysis_pending());
         let can_start = capture_selection.can_start && cap.is_idle;
 
-        LiveMinutesWorkspaceDto {
-            is_active,
-            can_start,
-            phase,
-            configured,
-            source_label,
-            active_record_id,
-            selected_record_id,
-            selected_title: selected_header.map(RecordHeader::title),
-            minutes_stale: selected_header.is_some_and(RecordHeader::is_minutes_stale),
-            can_summarize,
-            error,
-            coverage,
-            segments,
-            drafts,
-            live_sections,
-            final_sections,
-            action_items,
-            past_meetings,
-        }
+        (
+            LiveMinutesWorkspaceDto {
+                is_active,
+                can_start,
+                phase,
+                configured,
+                source_label,
+                active_record_id,
+                selected_record_id,
+                selected_title: selected_header.map(RecordHeader::title),
+                minutes_stale: selected_header.is_some_and(RecordHeader::is_minutes_stale),
+                can_summarize,
+                error,
+                coverage,
+                segments,
+                drafts,
+                live_sections,
+                final_sections,
+                action_items,
+                past_meetings,
+            },
+            total_past_meeting_count,
+        )
     }
 }
 

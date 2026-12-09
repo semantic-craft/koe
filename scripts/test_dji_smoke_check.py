@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 import plistlib
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -96,6 +97,100 @@ class SmokeTest(unittest.TestCase):
         (audio / (second + '.wav')).unlink()
         result = probe.workspace_data(self.root)
         self.assertEqual((result['linked_hashes'], result['pairs']), (0, 0))
+
+    def test_workspace_reads_sqlite_workspace_db_when_present(self):
+        first, second = ('import-' + c * 64 for c in 'cd')
+        audio = self.root / 'audio'
+        audio.mkdir()
+        for key in (first, second):
+            (audio / (key + '.wav')).write_bytes(wav(1, 16))
+        db_path = self.root / 'workspace.db'
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(
+                '''
+                CREATE TABLE workspace_meta (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    schema_version INTEGER NOT NULL,
+                    migration_state TEXT NOT NULL
+                );
+                CREATE TABLE records (
+                    id TEXT PRIMARY KEY,
+                    created_at INTEGER NOT NULL,
+                    origin TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    all_day_run_id TEXT,
+                    trashed_at_ms INTEGER,
+                    metadata_json TEXT NOT NULL
+                );
+                CREATE TABLE record_segments (
+                    record_id TEXT NOT NULL,
+                    segment_id INTEGER NOT NULL,
+                    speaker TEXT NOT NULL
+                );
+                '''
+            )
+            conn.execute(
+                "INSERT INTO workspace_meta (id, schema_version, migration_state) VALUES (1, 1, 'complete')"
+            )
+            conn.execute(
+                'INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (
+                    first,
+                    200,
+                    'audio',
+                    'all_day',
+                    'run-1',
+                    None,
+                    json.dumps({
+                        'capture_lanes': [
+                            {'lane': 'dji_tx1', 'asset_id': first},
+                            {'lane': 'dji_tx2', 'asset_id': second},
+                        ]
+                    }),
+                ),
+            )
+            conn.execute(
+                'INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (
+                    'live',
+                    180,
+                    'microphone',
+                    'quick_note',
+                    None,
+                    None,
+                    json.dumps({
+                        'capture_lanes': [
+                            {'lane': 'dji_backup_tx2', 'asset_id': first},
+                            {
+                                'lane': 'dji_backup',
+                                'asset_id': second,
+                                'interruption': '已补全离桌断连尾段（+4 秒）',
+                            },
+                        ]
+                    }),
+                ),
+            )
+            conn.execute(
+                'INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?)',
+                (second, 120, 'audio', 'quick_note', None, 10, json.dumps({'capture_lanes': []})),
+            )
+            conn.executemany(
+                'INSERT INTO record_segments VALUES (?, ?, ?)',
+                [(first, 1, '我'), (first, 2, ''), (first, 3, '同事'), (first, 4, '我')],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        (self.root / 'dji-preferences.json').write_text(json.dumps(dict(
+            importedTxMeta={first: {'slot': 1}}, verifiedLocalSha256={second: 'e' * 64})))
+        result = probe.workspace_data(self.root)
+        self.assertEqual(result['recent'], [{'created_at': 200, 'mode': 'all_day'}])
+        self.assertEqual((result['backup'], result['tail'], result['pairs']), (2, 1, 1))
+        self.assertEqual(result['speakers'], ['同事', '我'])
+        self.assertEqual(result['labelled'], 1)
+        self.assertEqual(result['linked_hashes'], 1)
+        self.assertEqual(result['missing'], 0)
 
     def test_coexistence_scopes_clients_to_interface_zero(self):
         def device(owner):

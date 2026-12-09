@@ -1,0 +1,286 @@
+use std::collections::{BTreeSet, HashSet};
+
+use crate::capture::MicrophoneStatus;
+use crate::host::selection::MIN_RECORD_WINDOW_FLOOR;
+use crate::projection::LiveRecordRowDto;
+use crate::{KoeRuntime, RecordHeader, RecordQuery};
+use koe_engine::product::SearchScope;
+use serde::Serialize;
+
+const SECONDS_PER_DAY: u64 = 86_400;
+const MAX_SEARCH_SNIPPET_CHARS: usize = 160;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RecordWindowDto<'a> {
+    window_days: Option<u32>,
+    loaded_count: usize,
+    total_live_count: usize,
+    has_more: bool,
+    oldest_loaded_epoch_sec: Option<u64>,
+    distinct_projects: Vec<&'a str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RecordSearchDto<'a> {
+    query: &'a str,
+    total_hits: usize,
+    hits: Vec<RecordSearchHitDto<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RecordSearchHitDto<'a> {
+    record: LiveRecordRowDto<'a>,
+    matched_segment_id: Option<String>,
+    snippet: String,
+    start_ms: Option<u64>,
+}
+
+pub(super) struct RecordWindowFilter<'a> {
+    window_days: Option<u32>,
+    cutoff_epoch_sec: Option<u64>,
+    pinned_ids: BTreeSet<&'a str>,
+}
+
+impl<'a> RecordWindowFilter<'a> {
+    pub(super) fn filter_records<'r>(
+        &self,
+        sorted_live: &[&'r RecordHeader],
+        extra_pinned: Option<&HashSet<&str>>,
+    ) -> Vec<&'r RecordHeader> {
+        let Some(cutoff) = self.cutoff_epoch_sec else {
+            return sorted_live.to_vec();
+        };
+        if sorted_live.len() <= MIN_RECORD_WINDOW_FLOOR {
+            return sorted_live.to_vec();
+        }
+        sorted_live
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(index, record)| {
+                *index < MIN_RECORD_WINDOW_FLOOR
+                    || record.created_at_epoch_sec() >= cutoff
+                    || self.pinned_ids.contains(record.id())
+                    || extra_pinned.is_some_and(|extra| extra.contains(record.id()))
+            })
+            .map(|(_, record)| record)
+            .collect()
+    }
+}
+
+fn truncate_snippet(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut out: String = head.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    } else {
+        head
+    }
+}
+
+impl KoeRuntime {
+    pub(super) fn window_cutoff_epoch_sec(&self, now: u64) -> Option<u64> {
+        let days = self.selection.record_window_days()?;
+        (now > 0).then(|| now.saturating_sub(u64::from(days).saturating_mul(SECONDS_PER_DAY)))
+    }
+
+    pub(super) fn window_in_range_count(&self, now: u64) -> Option<usize> {
+        let cutoff = self.window_cutoff_epoch_sec(now)?;
+        Some(
+            self.store
+                .query_headers(RecordQuery::Live)
+                .into_iter()
+                .filter(|record| record.created_at_epoch_sec() >= cutoff)
+                .count(),
+        )
+    }
+
+    pub(super) fn pinned_record_ids<'a>(
+        &'a self,
+        live_record_id: Option<&'a str>,
+        microphone: Option<&'a MicrophoneStatus<'a>>,
+    ) -> BTreeSet<&'a str> {
+        let mut pinned = BTreeSet::new();
+        for id in [
+            self.selection.location.record.as_deref(),
+            self.selection.playback.record.as_deref(),
+            self.selection.selected_quick_note_record.as_deref(),
+            self.selection.selected_live_minutes_record.as_deref(),
+            live_record_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            pinned.insert(id);
+        }
+        if let SearchScope::Record(id) = self.store.state().ask_scope {
+            pinned.insert(id.as_str());
+        }
+        let cap = self.capture.view();
+        for id in [
+            cap.active_mic_record_id,
+            cap.dji_quicknote_record_id,
+            cap.first_active_bean_record_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            pinned.insert(id);
+        }
+        for (_, id) in self
+            .capture
+            .projection_key_fragments(microphone)
+            .active_captures
+        {
+            pinned.insert(id.as_str());
+        }
+        for summary in self.speech.session_summaries() {
+            pinned.insert(summary.id);
+        }
+        pinned
+    }
+
+    pub(super) fn build_record_window_filter<'a>(
+        &'a self,
+        now: u64,
+        live_record_id: Option<&'a str>,
+        microphone: Option<&'a MicrophoneStatus<'a>>,
+    ) -> RecordWindowFilter<'a> {
+        RecordWindowFilter {
+            window_days: self.selection.record_window_days(),
+            cutoff_epoch_sec: self.window_cutoff_epoch_sec(now),
+            pinned_ids: self.pinned_record_ids(live_record_id, microphone),
+        }
+    }
+
+    pub(super) fn project_records_and_search<'a>(
+        &'a self,
+        all_live: &[&'a RecordHeader],
+        window: &RecordWindowFilter<'a>,
+        live_record_id: Option<&str>,
+        live_duration_ms: u64,
+    ) -> (
+        Vec<LiveRecordRowDto<'a>>,
+        RecordWindowDto<'a>,
+        RecordSearchDto<'a>,
+    ) {
+        let total_live_count = all_live.len();
+        let distinct_projects: Vec<&'a str> = all_live
+            .iter()
+            .filter_map(|record| record.project().filter(|name| !name.is_empty()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let projected = window.filter_records(all_live, None);
+        let oldest_loaded_epoch_sec = projected
+            .iter()
+            .map(|record| record.created_at_epoch_sec())
+            .min();
+        let rows: Vec<LiveRecordRowDto<'a>> = projected
+            .iter()
+            .map(|record| self.live_record_row_dto(record, live_record_id, live_duration_ms))
+            .collect();
+        let loaded_count = rows.len();
+        let record_window = RecordWindowDto {
+            window_days: window.window_days,
+            loaded_count,
+            total_live_count,
+            has_more: loaded_count < total_live_count,
+            oldest_loaded_epoch_sec,
+            distinct_projects,
+        };
+        let record_search =
+            self.project_record_search(all_live, live_record_id, live_duration_ms);
+        (rows, record_window, record_search)
+    }
+
+    fn project_record_search<'a>(
+        &'a self,
+        all_live: &[&'a RecordHeader],
+        live_record_id: Option<&str>,
+        live_duration_ms: u64,
+    ) -> RecordSearchDto<'a> {
+        let query = self.selection.record_search_query();
+        if query.is_empty() {
+            return RecordSearchDto {
+                query,
+                total_hits: 0,
+                hits: Vec::new(),
+            };
+        }
+        let limit = self.selection.record_search_limit();
+        let evidence = self
+            .store
+            .search_records_grouped(query, limit)
+            .unwrap_or_default();
+
+        let mut seen: HashSet<&'a str> = HashSet::with_capacity(limit);
+        let mut hits: Vec<RecordSearchHitDto<'a>> = Vec::with_capacity(limit);
+        let mut total_hits = 0usize;
+
+        for item in evidence {
+            let Some(header) = self
+                .store
+                .record_header(&item.source.record_id)
+                .filter(|record| record.is_live())
+            else {
+                continue;
+            };
+            if !seen.insert(header.id()) {
+                continue;
+            }
+            total_hits += 1;
+            if hits.len() < limit {
+                hits.push(RecordSearchHitDto {
+                    record: self.live_record_row_dto(header, live_record_id, live_duration_ms),
+                    matched_segment_id: Some(item.source.segment_id.to_string()),
+                    snippet: truncate_snippet(&item.quote, MAX_SEARCH_SNIPPET_CHARS),
+                    start_ms: Some(item.start_ms),
+                });
+            }
+        }
+
+        let query_lower = query.to_lowercase();
+        for &header in all_live {
+            if seen.contains(header.id()) {
+                continue;
+            }
+            let title_match = header.title().to_lowercase().contains(&query_lower);
+            let project_match = header
+                .project()
+                .is_some_and(|project| project.to_lowercase().contains(&query_lower));
+            if !title_match && !project_match {
+                continue;
+            }
+            seen.insert(header.id());
+            total_hits += 1;
+            if hits.len() < limit {
+                let row = self.live_record_row_dto(header, live_record_id, live_duration_ms);
+                let snippet = if row.preview_text().is_empty() {
+                    truncate_snippet(header.title(), MAX_SEARCH_SNIPPET_CHARS)
+                } else {
+                    truncate_snippet(row.preview_text(), MAX_SEARCH_SNIPPET_CHARS)
+                };
+                hits.push(RecordSearchHitDto {
+                    record: row,
+                    matched_segment_id: None,
+                    snippet,
+                    start_ms: None,
+                });
+            }
+        }
+
+        RecordSearchDto {
+            query,
+            total_hits,
+            hits,
+        }
+    }
+}

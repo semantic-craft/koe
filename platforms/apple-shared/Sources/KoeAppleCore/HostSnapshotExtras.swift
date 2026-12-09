@@ -72,3 +72,131 @@ public struct CaptureLaneDetailSnapshot: Codable, Equatable, Identifiable, Senda
         timeline = try c.decodeIfPresent([CaptureSpanSnapshot].self, forKey: .timeline) ?? []
     }
 }
+
+public struct RecordWindowSnapshot: Codable, Equatable, Sendable {
+    public let windowDays: UInt32?
+    public let loadedCount: Int
+    public let totalLiveCount: Int
+    public let hasMore: Bool
+    public let oldestLoadedEpochSec: UInt64?
+    public let distinctProjects: [String]
+
+    public static let empty = RecordWindowSnapshot(
+        windowDays: 7,
+        loadedCount: 0,
+        totalLiveCount: 0,
+        hasMore: false,
+        oldestLoadedEpochSec: nil,
+        distinctProjects: []
+    )
+
+    private enum CodingKeys: String, CodingKey {
+        case windowDays, loadedCount, totalLiveCount, hasMore, oldestLoadedEpochSec, distinctProjects
+    }
+
+    public init(
+        windowDays: UInt32? = nil,
+        loadedCount: Int = 0,
+        totalLiveCount: Int = 0,
+        hasMore: Bool = false,
+        oldestLoadedEpochSec: UInt64? = nil,
+        distinctProjects: [String] = []
+    ) {
+        self.windowDays = windowDays
+        self.loadedCount = loadedCount
+        self.totalLiveCount = totalLiveCount
+        self.hasMore = hasMore
+        self.oldestLoadedEpochSec = oldestLoadedEpochSec
+        self.distinctProjects = distinctProjects
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        windowDays = try c.decodeIfPresent(UInt32.self, forKey: .windowDays)
+        loadedCount = try c.decodeIfPresent(Int.self, forKey: .loadedCount) ?? 0
+        totalLiveCount = try c.decodeIfPresent(Int.self, forKey: .totalLiveCount) ?? loadedCount
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? (loadedCount < totalLiveCount)
+        oldestLoadedEpochSec = try c.decodeIfPresent(UInt64.self, forKey: .oldestLoadedEpochSec)
+        distinctProjects = try c.decodeIfPresent([String].self, forKey: .distinctProjects) ?? []
+    }
+
+    public static func fallback(for records: [RecordSnapshot]) -> RecordWindowSnapshot {
+        RecordWindowSnapshot(
+            windowDays: nil,
+            loadedCount: records.count,
+            totalLiveCount: records.count,
+            hasMore: false,
+            oldestLoadedEpochSec: records.map(\.createdAtEpochSec).min(),
+            distinctProjects: []
+        )
+    }
+
+    public static func nextWindowDays(after currentDays: UInt32?) -> UInt32? {
+        guard let currentDays else { return nil }
+        if currentDays < 30 { return 30 }
+        if currentDays < 90 { return 90 }
+        return nil
+    }
+}
+
+public struct RecordSearchHitSnapshot: Codable, Equatable, Identifiable, Sendable {
+    public var id: String {
+        if let matchedSegmentId {
+            return "\(record.id):\(matchedSegmentId)"
+        }
+        return record.id
+    }
+    public let record: RecordSnapshot
+    public let matchedSegmentId: String?
+    public let snippet: String
+    public let startMs: UInt64?
+
+    private enum CodingKeys: String, CodingKey {
+        case record, matchedSegmentId, snippet, startMs
+    }
+
+    public init(
+        record: RecordSnapshot,
+        matchedSegmentId: String? = nil,
+        snippet: String,
+        startMs: UInt64? = nil
+    ) {
+        self.record = record
+        self.matchedSegmentId = matchedSegmentId
+        self.snippet = snippet
+        self.startMs = startMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        record = try c.decode(RecordSnapshot.self, forKey: .record)
+        matchedSegmentId = try c.decodeIfPresent(String.self, forKey: .matchedSegmentId)
+        snippet = try c.decodeIfPresent(String.self, forKey: .snippet) ?? ""
+        startMs = try c.decodeIfPresent(UInt64.self, forKey: .startMs)
+    }
+}
+
+public struct RecordSearchSnapshot: Codable, Equatable, Sendable {
+    public let query: String
+    public let totalHits: Int
+    public let hits: [RecordSearchHitSnapshot]
+
+    public static let empty = RecordSearchSnapshot(query: "", totalHits: 0, hits: [])
+
+    private enum CodingKeys: String, CodingKey {
+        case query, totalHits, hits
+    }
+
+    public init(query: String = "", totalHits: Int = 0, hits: [RecordSearchHitSnapshot] = []) {
+        self.query = query
+        self.totalHits = totalHits
+        self.hits = hits
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        query = try c.decodeIfPresent(String.self, forKey: .query) ?? ""
+        hits = try c.decodeIfPresent([RecordSearchHitSnapshot].self, forKey: .hits) ?? []
+        totalHits = try c.decodeIfPresent(Int.self, forKey: .totalHits) ?? hits.count
+    }
+}

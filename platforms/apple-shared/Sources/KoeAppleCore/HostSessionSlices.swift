@@ -96,7 +96,7 @@ public struct SidebarSlice: Equatable, Sendable {
 
     public init(snapshot: HostSnapshot) {
         section = snapshot.section
-        recordCount = snapshot.records.count
+        recordCount = snapshot.recordWindow?.totalLiveCount ?? snapshot.records.count
         proposedTaskCount = snapshot.reviewCounts?.proposedTaskCount
             ?? snapshot.tasks.reduce(0) { $0 + ($1.state == "proposed" ? 1 : 0) }
         memoryCount = snapshot.reviewCounts?.activeMemoryCount
@@ -145,7 +145,7 @@ public struct TodaySlice: Equatable, Sendable {
         let owner = snapshot.workspaces?.picker.beanControlOwner ?? "mac"
         beanControlState = snapshot.workspaces?.picker.beanControlState
             ?? (owner == "phone" ? "released" : "this_device")
-        recordCount = snapshot.records.count
+        recordCount = snapshot.recordWindow?.totalLiveCount ?? snapshot.records.count
         proposedActionCount = snapshot.reviewCounts?.proposedActionCount
             ?? (snapshot.tasks.reduce(0) { $0 + ($1.state == "proposed" ? 1 : 0) }
                 + snapshot.memories.reduce(0) { $0 + ($1.state == "proposed" ? 1 : 0) })
@@ -154,6 +154,26 @@ public struct TodaySlice: Equatable, Sendable {
         captureSelectedSource = snapshot.capture.selectedSource
         captureSelectedBadge = snapshot.capture.selectedBadge
         captureSelectedLabel = snapshot.capture.selectedLabel
+    }
+}
+
+public struct RecordsSlice: Equatable, Sendable {
+    public let records: [RecordSnapshot]
+    public let window: RecordWindowSnapshot
+    public let search: RecordSearchSnapshot
+
+    public static let empty = RecordsSlice(snapshot: .empty)
+
+    public init(records: [RecordSnapshot], window: RecordWindowSnapshot, search: RecordSearchSnapshot) {
+        self.records = records
+        self.window = window
+        self.search = search
+    }
+
+    public init(snapshot: HostSnapshot) {
+        records = snapshot.records
+        window = snapshot.recordWindow ?? RecordWindowSnapshot.fallback(for: snapshot.records)
+        search = snapshot.recordSearch
     }
 }
 
@@ -289,7 +309,8 @@ extension HostSessionStore {
         if liveMinutesCoverage != resolvedLive.coverage { liveMinutesCoverage = resolvedLive.coverage }
         let nextDetail = RecordDetailSlice(snapshot: snapshot)
         if recordDetail != nextDetail { recordDetail = nextDetail }
-        if records != snapshot.records { records = snapshot.records }
+        let nextRecords = RecordsSlice(snapshot: snapshot)
+        if recordsSlice != nextRecords { recordsSlice = nextRecords }
         if tasks != snapshot.tasks { tasks = snapshot.tasks }
         if memories != snapshot.memories { memories = snapshot.memories }
         if trashRecords != snapshot.trashRecords { trashRecords = snapshot.trashRecords }
@@ -311,6 +332,34 @@ extension HostSessionStore {
 }
 
 extension HostSessionStore {
+    public internal(set) var records: [RecordSnapshot] {
+        get { recordsSlice.records }
+        set {
+            recordsSlice = RecordsSlice(
+                records: newValue,
+                window: recordsSlice.window,
+                search: recordsSlice.search
+            )
+        }
+    }
+
+    public var recordWindow: RecordWindowSnapshot { recordsSlice.window }
+    public var recordSearch: RecordSearchSnapshot { recordsSlice.search }
+
+    public func setRecordWindow(_ windowDays: UInt32?, nowEpochSec: UInt64 = 0) {
+        send(.setRecordWindow(windowDays: windowDays), nowEpochSec: nowEpochSec)
+    }
+
+    public func loadOlderRecords(nowEpochSec: UInt64 = 0) {
+        let currentWindow = snapshot.recordWindow
+        guard currentWindow?.windowDays != nil || currentWindow?.hasMore == true else { return }
+        setRecordWindow(RecordWindowSnapshot.nextWindowDays(after: currentWindow?.windowDays), nowEpochSec: nowEpochSec)
+    }
+
+    public func searchRecords(_ query: String, limit: UInt32? = 40, nowEpochSec: UInt64 = 0) {
+        send(.searchRecords(query: query, limit: limit), nowEpochSec: nowEpochSec)
+    }
+
     public func configureDji(_ patch: DjiConfigPatch) {
         send(.configureDji(patch))
     }
