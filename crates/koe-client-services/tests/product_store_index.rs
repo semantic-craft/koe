@@ -1,18 +1,22 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use koe_client_base::fault_injection::{arm_fs_fault, check, FsFaultPoint};
-use koe_client_services::product_store::{ProductStore, StoreError, PRODUCT_WORKSPACE_FILE};
-use koe_engine::domain::SegmentId;
-use koe_engine::product::{
-    ProductError, ProductRecord, ProductWorkspace, RecordOrigin, SearchScope, SourceRef,
+use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
+use koe_client_services::product_store::{
+    ProductStore, StoreError, LEGACY_WORKSPACE_BACKUP_FILE, PRODUCT_WORKSPACE_FILE,
+    WORKSPACE_DB_FILE,
 };
-
-const CACHE: &str = "search-index.cache";
+use koe_engine::domain::SegmentId;
+use koe_engine::hash::sha256;
+use koe_engine::product::{
+    AnalysisStage, AnalysisState, ProductError, ProductRecord, ProductWorkspace, RecordOrigin,
+    SearchScope, SourceRef, TranscriptFinal,
+};
 
 struct Directory(PathBuf);
 
@@ -37,6 +41,18 @@ impl Drop for Directory {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn reset_to_legacy_json(dir: &Path, json: &str) {
+    for name in [
+        WORKSPACE_DB_FILE,
+        "workspace.db-wal",
+        "workspace.db-shm",
+        LEGACY_WORKSPACE_BACKUP_FILE,
+    ] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    fs::write(dir.join(PRODUCT_WORKSPACE_FILE), json).unwrap();
 }
 
 fn insert(workspace: &mut ProductWorkspace, id: &str) -> Result<(), ProductError> {
@@ -70,64 +86,9 @@ fn seed(dir: &Directory) -> ProductStore {
     store
 }
 
-#[test]
-fn damaged_cache_rebuilds_without_touching_workspace() {
-    let dir = Directory::new();
-    let mut store = seed(&dir);
-    let cache_path = dir.0.join(CACHE);
-    let old = fs::read(&cache_path).expect("a committed store must persist its derived index");
-    replace(&mut store, "bravo").unwrap();
-    drop(store);
-    let current = fs::read(&cache_path).unwrap();
-    let primary_path = dir.0.join(PRODUCT_WORKSPACE_FILE);
-    let primary = fs::read(&primary_path).unwrap();
-    let mut bad_magic = current.clone();
-    bad_magic[0] ^= 1;
-    let mut bad_version = current.clone();
-    bad_version[8] ^= 1;
-    let mut bad_body = current.clone();
-    let middle = bad_body.len() * 3 / 4;
-    bad_body[middle] ^= 1;
-    for damaged in [
-        &old[..],
-        &current[..current.len() - 1],
-        &bad_magic,
-        &bad_version,
-        &bad_body,
-    ] {
-        fs::write(&cache_path, damaged).unwrap();
-        let reopened = dir.open();
-        assert_eq!(fs::read(&cache_path).unwrap(), current);
-        assert_eq!(fs::read(&primary_path).unwrap(), primary);
-        assert_text(&reopened, "bravo", "alpha");
-    }
-
-    let guard = arm_fs_fault(
-        FsFaultPoint::SearchIndexCacheWrite,
-        0,
-        "valid cache must be reused",
-    );
-    let reopened = dir.open();
-    assert_text(&reopened, "bravo", "alpha");
-    assert!(check(FsFaultPoint::SearchIndexCacheWrite).is_err());
-    drop(guard);
-    drop(reopened);
-
-    // The revision alone cannot identify the live corpus of a restored snapshot.
-    let mut saved: serde_json::Value = serde_json::from_slice(&primary).unwrap();
-    saved["records"][0]["segments"][0]["text"] = "charlie".into();
-    let restored = serde_json::to_vec(&saved).unwrap();
-    fs::write(&primary_path, &restored).unwrap();
-    let reopened = dir.open();
-    assert_text(&reopened, "charlie", "bravo");
-    let updated = fs::read(&cache_path).unwrap();
-    assert_ne!(updated, current);
-    assert_eq!(fs::read(&primary_path).unwrap(), restored);
-}
-
 fn assert_text(store: &ProductStore, present: &str, absent: &str) {
     let hits = store.search(&SearchScope::All, present, 10).unwrap();
-    assert_eq!(hits.len(), 1);
+    assert_eq!(hits.len(), 1, "expected 1 hit for {present:?}, got {hits:?}");
     assert_eq!(hits[0].quote, present);
     assert!(store
         .search(&SearchScope::All, absent, 10)
@@ -136,15 +97,43 @@ fn assert_text(store: &ProductStore, present: &str, absent: &str) {
 }
 
 #[test]
-fn primary_and_derived_faults_preserve_commit_boundaries() {
+fn damaged_sqlite_db_fails_closed_without_overwriting() {
     let dir = Directory::new();
     let mut store = seed(&dir);
-    let cache = dir.0.join(CACHE);
-    let primary = dir.0.join(PRODUCT_WORKSPACE_FILE);
-    let initial_cache = fs::read(&cache).unwrap();
-    let initial_primary = fs::read(&primary).unwrap();
+    replace(&mut store, "bravo").unwrap();
+    drop(store);
+
+    let db_path = dir.0.join(WORKSPACE_DB_FILE);
+    assert!(db_path.exists());
+    assert!(!dir.0.join("search-index.cache").exists());
+
+    for damaged in [
+        b"".as_slice(),
+        b"corrupt sqlite header bytes",
+        b"SQLite format 3\0truncated",
+    ] {
+        let _ = fs::remove_file(dir.0.join("workspace.db-wal"));
+        let _ = fs::remove_file(dir.0.join("workspace.db-shm"));
+        fs::write(&db_path, damaged).unwrap();
+        assert!(
+            matches!(ProductStore::open(&dir.0), Err(StoreError::InvalidData(_))),
+            "damaged db must return InvalidData"
+        );
+        assert_eq!(
+            fs::read(&db_path).unwrap(),
+            damaged,
+            "corrupt db must never be silently overwritten"
+        );
+    }
+}
+
+#[test]
+fn primary_faults_and_dir_sync_preserve_commit_boundaries() {
+    let dir = Directory::new();
+    let mut store = seed(&dir);
     let initial_ptr = store.record("a").unwrap() as *const ProductRecord as usize;
     let initial_revision = store.state().revision;
+
     let rejected = store.transact(|workspace| {
         workspace.edit_segment_text(&source("a"), "rejected")?;
         Err::<(), _>(ProductError::UnknownRecord)
@@ -155,38 +144,34 @@ fn primary_and_derived_faults_preserve_commit_boundaries() {
         initial_ptr
     );
     assert_eq!(store.state().revision, initial_revision);
-    assert_eq!(fs::read(&cache).unwrap(), initial_cache);
-    assert_eq!(fs::read(&primary).unwrap(), initial_primary);
     assert_text(&store, "alpha", "rejected");
 
-    let fault = arm_fs_fault(FsFaultPoint::AtomicRename, 0, "primary rename");
-    assert!(matches!(
-        replace(&mut store, "bravo"),
-        Err(StoreError::Io(_))
-    ));
-    drop(fault);
-    assert!(!store.requires_reopen());
-    assert_eq!(
-        store.record("a").unwrap() as *const ProductRecord as usize,
-        initial_ptr
-    );
-    assert_eq!(store.state().revision, initial_revision);
-    assert_eq!(fs::read(&cache).unwrap(), initial_cache);
-    assert_eq!(fs::read(&primary).unwrap(), initial_primary);
-    assert_text(&store, "alpha", "bravo");
+    for point in [
+        FsFaultPoint::AtomicWrite,
+        FsFaultPoint::AtomicSync,
+        FsFaultPoint::AtomicRename,
+    ] {
+        let fault = arm_fs_fault(point, 0, "pre-commit io fault");
+        assert!(matches!(
+            replace(&mut store, "bravo"),
+            Err(StoreError::Io(_))
+        ));
+        drop(fault);
+        assert!(!store.requires_reopen());
+        assert_eq!(
+            store.record("a").unwrap() as *const ProductRecord as usize,
+            initial_ptr
+        );
+        assert_eq!(store.state().revision, initial_revision);
+        assert_text(&store, "alpha", "bravo");
+    }
 
-    let fault = arm_fs_fault(FsFaultPoint::SearchIndexCacheWrite, 0, "derived write");
     replace(&mut store, "charlie").unwrap();
-    drop(fault);
     assert!(!store.requires_reopen());
-    assert!(!cache.exists());
-    assert_ne!(fs::read(&primary).unwrap(), initial_primary);
     assert_text(&store, "charlie", "bravo");
     drop(store);
     let mut store = dir.open();
     assert_text(&store, "charlie", "alpha");
-    let repaired_cache = fs::read(&cache).unwrap();
-    assert_ne!(repaired_cache, initial_cache);
 
     let fault = arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "primary directory sync");
     assert!(matches!(
@@ -196,19 +181,19 @@ fn primary_and_derived_faults_preserve_commit_boundaries() {
     drop(fault);
     assert!(store.requires_reopen());
     assert_text(&store, "charlie", "delta");
-    assert_eq!(fs::read(&cache).unwrap(), repaired_cache);
     assert!(matches!(
         replace(&mut store, "echo"),
         Err(StoreError::Unavailable)
     ));
     drop(store);
+
     let store = dir.open();
+    assert!(!store.requires_reopen());
     assert_text(&store, "delta", "charlie");
-    assert_ne!(fs::read(&cache).unwrap(), repaired_cache);
 }
 
 #[test]
-fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
+fn incremental_fts5_matches_fresh_rebuild_and_oracle_sets_after_seeded_mutations() {
     let dir = Directory::new();
     let mut store = dir.open();
     let mut oracle = ProductWorkspace::new();
@@ -264,6 +249,12 @@ fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
             drop(store);
             store = dir.open();
         }
+        let fresh_dir = (step % 25 == 0).then(Directory::new);
+        let fresh_store = fresh_dir.as_ref().map(|d| {
+            let json = store.export_json().unwrap();
+            fs::write(d.0.join(PRODUCT_WORKSPACE_FILE), json).unwrap();
+            d.open()
+        });
         for scope in [SearchScope::All, SearchScope::Record(id.into())] {
             for query in [
                 "计划 alpha",
@@ -275,12 +266,27 @@ fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
                 "我们",
                 "",
             ] {
-                for limit in [0, 1, 8] {
-                    assert_eq!(
-                        store.search(&scope, query, limit),
-                        oracle.search(&scope, query, limit),
-                        "step={step} scope={scope:?} query={query} limit={limit}"
-                    );
+                let actual = store.search(&scope, query, 100);
+                let expected = oracle.search(&scope, query, 100);
+                match (&actual, &expected) {
+                    (Ok(a), Ok(e)) => {
+                        let a_set: BTreeSet<_> = a.iter().map(|ev| ev.source.clone()).collect();
+                        let e_set: BTreeSet<_> = e.iter().map(|ev| ev.source.clone()).collect();
+                        assert_eq!(
+                            a_set, e_set,
+                            "step={step} scope={scope:?} query={query} FTS5 hit set must match oracle"
+                        );
+                    }
+                    _ => assert_eq!(actual, expected, "step={step} scope={scope:?} query={query}"),
+                }
+                if let Some(fresh) = &fresh_store {
+                    for limit in [0, 1, 8] {
+                        assert_eq!(
+                            store.search(&scope, query, limit),
+                            fresh.search(&scope, query, limit),
+                            "step={step} scope={scope:?} query={query} limit={limit} incremental must match fresh DB"
+                        );
+                    }
                 }
             }
         }
@@ -288,10 +294,9 @@ fn incremental_store_search_matches_full_rebuild_after_seeded_mutations() {
 }
 
 #[test]
-fn one_record_reencoded_in_ten_thousand_segment_workspace() {
+fn one_record_written_in_ten_thousand_segment_workspace() {
     let dir = Directory::new();
     let mut store = dir.open();
-    let mut oracle = ProductWorkspace::new();
     let seed_records = |workspace: &mut ProductWorkspace| -> Result<(), ProductError> {
         for n in 0..200 {
             let id = format!("record-{n:03}");
@@ -311,8 +316,8 @@ fn one_record_reencoded_in_ten_thousand_segment_workspace() {
     let start = Instant::now();
     store.transact(seed_records).unwrap();
     let seed_time = start.elapsed();
-    seed_records(&mut oracle).unwrap();
-    assert_eq!(store.last_record_encode_misses(), 200);
+    assert_eq!(store.last_record_write_count(), 200);
+
     let start = Instant::now();
     store
         .transact(|workspace| {
@@ -321,48 +326,37 @@ fn one_record_reencoded_in_ten_thousand_segment_workspace() {
         })
         .unwrap();
     let update_time = start.elapsed();
-    oracle
-        .edit_segment_text(&source("record-017"), "needle 稀有词")
-        .unwrap();
-    assert_eq!(store.last_record_encode_misses(), 1);
+    assert_eq!(store.last_record_write_count(), 1);
+
     let start = Instant::now();
     let hits = store.search(&SearchScope::All, "needle", 10).unwrap();
     let search_time = start.elapsed();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].source, source("record-017"));
-    let start = Instant::now();
-    assert_eq!(
-        oracle.search(&SearchScope::All, "needle", 10).unwrap(),
-        hits
-    );
-    let full_search_time = start.elapsed();
-    assert_eq!(
-        store.search(&SearchScope::All, "会议 budget", 10),
-        oracle.search(&SearchScope::All, "会议 budget", 10)
-    );
+
+    let cn_hits = store.search(&SearchScope::All, "稀有词", 10).unwrap();
+    assert_eq!(cn_hits.len(), 1);
+    assert_eq!(cn_hits[0].source, source("record-017"));
+
     eprintln!(
-        "200 records / 10,000 segments; 199 JSON cache hits, 1 miss; seed={seed_time:?}, update={update_time:?}, selective search={search_time:?}, full rebuild and search={full_search_time:?}"
+        "200 records / 10,000 segments; seed={seed_time:?}, update={update_time:?}, fts5 search={search_time:?}"
     );
-    #[cfg(unix)]
-    let identity = cache_identity(&dir);
+
     store
         .transact(|workspace| {
             workspace.set_ble_auto_connect(!workspace.ble_auto_connect());
             Ok(())
         })
         .unwrap();
-    assert_eq!(store.last_record_encode_misses(), 0);
-    #[cfg(unix)]
-    assert_eq!(cache_identity(&dir), identity);
+    assert_eq!(store.last_record_write_count(), 0);
+
     drop(store);
     let reopened = dir.open();
-    #[cfg(unix)]
-    assert_eq!(cache_identity(&dir), identity);
     assert_text(&reopened, "needle 稀有词", "unmatched");
 }
 
 #[test]
-fn replacing_workspace_with_a_same_revision_branch_invalidates_both_caches() {
+fn replacing_workspace_with_a_same_revision_branch_updates_sqlite_and_fts5() {
     let dir = Directory::new();
     let mut store = seed(&dir);
     let mut branch = ProductWorkspace::new();
@@ -373,17 +367,6 @@ fn replacing_workspace_with_a_same_revision_branch_invalidates_both_caches() {
     branch.edit_segment_text(&source("a"), "charlie").unwrap();
     replace(&mut store, "bravo").unwrap();
     assert_eq!(branch.revision(), store.state().revision);
-    assert_ne!(
-        branch.record("a").unwrap().aggregate.spine.first().unwrap().text,
-        store
-            .record("a")
-            .unwrap()
-            .aggregate
-            .spine
-            .first()
-            .unwrap()
-            .text
-    );
 
     store
         .transact(|workspace| {
@@ -391,7 +374,7 @@ fn replacing_workspace_with_a_same_revision_branch_invalidates_both_caches() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(store.last_record_encode_misses(), 1);
+    assert_eq!(store.last_record_write_count(), 1);
     assert_text(&store, "charlie", "bravo");
     drop(store);
     assert_text(&dir.open(), "charlie", "bravo");
@@ -399,125 +382,110 @@ fn replacing_workspace_with_a_same_revision_branch_invalidates_both_caches() {
 
 #[cfg(unix)]
 #[test]
-fn cache_starts_private_and_repairs_broad_permissions() {
+fn workspace_db_starts_private_and_repairs_broad_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
+    let seed_dir = Directory::new();
+    let legacy_json = {
+        let store = seed(&seed_dir);
+        store.export_json().unwrap()
+    };
+
     let dir = Directory::new();
-    let store = seed(&dir);
+    fs::write(dir.0.join(PRODUCT_WORKSPACE_FILE), &legacy_json).unwrap();
+    let mut store = dir.open();
+    let db_path = dir.0.join(WORKSPACE_DB_FILE);
+    let wal_path = dir.0.join("workspace.db-wal");
+    let bak_path = dir.0.join(LEGACY_WORKSPACE_BACKUP_FILE);
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&db_path), 0o600);
+    assert_eq!(mode(&bak_path), 0o600);
+
+    replace(&mut store, "bravo").unwrap();
+    assert!(wal_path.exists());
+    assert_eq!(mode(&wal_path), 0o600);
+
+    let ro = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let _: i64 = ro
+        .query_row("SELECT revision FROM workspace_meta WHERE id = 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
     drop(store);
-    let path = dir.0.join(CACHE);
-    let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-    let created_mode = mode();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    drop(ro);
+    assert!(wal_path.exists());
+
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(&bak_path, fs::Permissions::from_mode(0o644)).unwrap();
+
     let reopened = dir.open();
-    assert_text(&reopened, "alpha", "unmatched");
-    assert_eq!((created_mode, mode()), (0o600, 0o600));
+    assert_text(&reopened, "bravo", "alpha");
+    assert_eq!(mode(&db_path), 0o600);
+    assert_eq!(mode(&bak_path), 0o600);
+    if wal_path.exists() {
+        assert_eq!(mode(&wal_path), 0o600);
+    }
+    let shm_path = dir.0.join("workspace.db-shm");
+    if shm_path.exists() {
+        assert_eq!(mode(&shm_path), 0o600);
+    }
 }
 
 #[test]
-fn failed_refresh_removes_cached_terms_after_trash_and_purge() {
+fn trash_restore_and_purge_maintain_exact_fts5_visibility() {
     let dir = Directory::new();
     let mut store = seed(&dir);
-    let path = dir.0.join(CACHE);
-    assert!(fs::read(&path)
-        .unwrap()
-        .windows(5)
-        .any(|word| word == b"alpha"));
-    let fault = arm_fs_fault(FsFaultPoint::SearchIndexCacheWrite, 0, "trash refresh");
+    assert_text(&store, "alpha", "unmatched");
+
     store
         .transact(|workspace| workspace.trash_record("a", 100))
         .unwrap();
-    drop(fault);
-    assert!(!path.exists(), "the old on-disk terms must be unlinked");
     assert!(store
         .search(&SearchScope::All, "alpha", 10)
         .unwrap()
         .is_empty());
-    let fault = arm_fs_fault(FsFaultPoint::SearchIndexCacheWrite, 0, "purge refresh");
-    store
-        .transact(|workspace| workspace.purge_record("a"))
-        .unwrap();
-    drop(fault);
-    assert!(!path.exists());
     drop(store);
-    let reopened = dir.open();
+
+    let mut reopened = dir.open();
+    assert!(reopened
+        .search(&SearchScope::All, "alpha", 10)
+        .unwrap()
+        .is_empty());
+
+    reopened
+        .transact(|workspace| workspace.restore_record("a"))
+        .unwrap();
+    assert_text(&reopened, "alpha", "unmatched");
+
+    reopened
+        .transact(|workspace| {
+            workspace.trash_record("a", 200)?;
+            workspace.purge_record("a")?;
+            Ok(())
+        })
+        .unwrap();
     assert!(reopened.record("a").is_none());
     assert!(reopened
         .search(&SearchScope::All, "alpha", 10)
         .unwrap()
         .is_empty());
+    drop(reopened);
+
+    let after_purge = dir.open();
+    assert!(after_purge.record("a").is_none());
+    assert!(after_purge
+        .search(&SearchScope::All, "alpha", 10)
+        .unwrap()
+        .is_empty());
 }
 
-#[cfg(unix)]
-fn cache_identity(dir: &Directory) -> (u64, std::time::SystemTime) {
-    use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(dir.0.join(CACHE)).unwrap();
-    (meta.ino(), meta.modified().unwrap())
-}
-
-#[cfg(unix)]
 #[test]
-fn ask_recovery_canonicalizes_legacy_records_without_refreshing_search_cache() {
-    let dir = Directory::new();
-    let mut store = seed(&dir);
-    let seed_ask = |workspace: &mut ProductWorkspace| -> Result<(), ProductError> {
-        insert(workspace, "b")?;
-        workspace.append_transcript("b", "escapes: \\ \" { } [ ]", 0, 100, "manual")?;
-        assert!(workspace
-            .begin_ask(SearchScope::All, "alpha", 100)?
-            .is_some());
-        Ok(())
-    };
-    store.transact(seed_ask).unwrap();
-    let mut recovered = ProductWorkspace::new();
-    insert(&mut recovered, "a").unwrap();
-    recovered
-        .append_transcript("a", "alpha", 0, 100, "manual")
-        .unwrap();
-    seed_ask(&mut recovered).unwrap();
-    let version = recovered.record_version("a");
-    let other_version = recovered.record_version("b");
-    assert!(recovered.interrupt_pending());
-    assert_eq!(recovered.record_version("a"), version);
-    assert_eq!(recovered.record_version("b"), other_version);
-
-    let identity = cache_identity(&dir);
-    let primary_path = dir.0.join(PRODUCT_WORKSPACE_FILE);
-    let before: serde_json::Value =
-        serde_json::from_slice(&fs::read(&primary_path).unwrap()).unwrap();
-    drop(store);
-
-    let mut legacy = before.clone();
-    legacy["records"][0]["coarse_place"] = serde_json::json!("legacy location");
-    legacy["records"][0]["selected_format"] = serde_json::json!("legacy format");
-    fs::write(&primary_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-
-    let mut reopened = dir.open();
-    assert!(reopened.state().pending_ask.is_none());
-    assert_eq!(cache_identity(&dir), identity);
-    let after: serde_json::Value =
-        serde_json::from_slice(&fs::read(&primary_path).unwrap()).unwrap();
-    assert!(after["records"][0].get("coarse_place").is_none());
-    assert!(after["records"][0].get("selected_format").is_none());
-    assert_eq!(after["records"], before["records"]);
-    assert!(after["ask"]["pending"].is_null());
-
-    reopened
-        .transact(|workspace| {
-            workspace.set_ble_auto_connect(!workspace.ble_auto_connect());
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(reopened.last_record_encode_misses(), 0);
-    assert_eq!(cache_identity(&dir), identity);
-    assert_text(&reopened, "alpha", "unmatched");
-}
-
-#[cfg(unix)]
-#[test]
-fn analysis_recovery_fills_json_cache_without_refreshing_search_cache() {
-    use koe_engine::product::{AnalysisStage, AnalysisState};
-
+fn analysis_recovery_updates_only_interrupted_record_in_sqlite() {
     let dir = Directory::new();
     let mut store = seed(&dir);
     store
@@ -528,7 +496,6 @@ fn analysis_recovery_fills_json_cache_without_refreshing_search_cache() {
             Ok(())
         })
         .unwrap();
-    let identity = cache_identity(&dir);
     drop(store);
 
     let mut reopened = dir.open();
@@ -536,59 +503,21 @@ fn analysis_recovery_fills_json_cache_without_refreshing_search_cache() {
         reopened.record("a").unwrap().analysis,
         AnalysisState::Interrupted { .. }
     ));
-    assert_eq!(reopened.last_record_encode_misses(), 2);
+    assert_eq!(reopened.last_record_write_count(), 1);
     reopened
         .transact(|workspace| {
             workspace.set_ble_auto_connect(!workspace.ble_auto_connect());
             Ok(())
         })
         .unwrap();
-    assert_eq!(reopened.last_record_encode_misses(), 0);
-    assert_eq!(cache_identity(&dir), identity);
+    assert_eq!(reopened.last_record_write_count(), 0);
     assert_text(&reopened, "stable", "unmatched");
 }
 
 #[test]
-fn purge_retries_cache_cleanup_after_refresh_and_unlink_both_fail() {
+fn chinese_unigram_bigram_boundary_camelcase_stem_stop_pair_and_hostile_fts5_queries() {
     let dir = Directory::new();
     let mut store = seed(&dir);
-    let path = dir.0.join(CACHE);
-    let stale = fs::read(&path).unwrap();
-    assert!(stale.windows(b"alpha".len()).any(|word| word == b"alpha"));
-
-    let write_fault = arm_fs_fault(FsFaultPoint::SearchIndexCacheWrite, 0, "refresh failed");
-    let remove_fault = arm_fs_fault(FsFaultPoint::SearchIndexCacheRemove, 0, "unlink denied");
-    store
-        .transact(|workspace| workspace.trash_record("a", 100))
-        .unwrap();
-    assert!(
-        check(FsFaultPoint::SearchIndexCacheRemove).is_ok(),
-        "unlink fault must fire"
-    );
-    drop(remove_fault);
-    drop(write_fault);
-    assert_eq!(fs::read(&path).unwrap(), stale);
-    assert!(store
-        .search(&SearchScope::All, "alpha", 10)
-        .unwrap()
-        .is_empty());
-
-    store
-        .transact(|workspace| workspace.purge_record("a"))
-        .unwrap();
-    assert!(store.record("a").is_none());
-    assert!(!fs::read(&path)
-        .unwrap()
-        .windows(b"alpha".len())
-        .any(|word| word == b"alpha"));
-}
-
-#[test]
-fn title_search_survives_rename_and_v2_cache_rebuild_without_rewriting_workspace() {
-    let dir = Directory::new();
-    let mut store = seed(&dir);
-    let primary = dir.0.join(PRODUCT_WORKSPACE_FILE);
-    let cache = dir.0.join(CACHE);
     store
         .transact(|workspace| workspace.rename_record("a", "A股 OrionQueries"))
         .unwrap();
@@ -599,101 +528,67 @@ fn title_search_survives_rename_and_v2_cache_rebuild_without_rewriting_workspace
             .len(),
         1
     );
-    let before_rename = fs::read(&cache).unwrap();
     store
         .transact(|workspace| workspace.rename_record("a", "B站 预算税"))
         .unwrap();
     assert_text(&store, "alpha", "A股 query");
     assert_eq!(store.search(&SearchScope::All, "B站", 10).unwrap().len(), 1);
+    assert_eq!(
+        store.search(&SearchScope::All, "税", 10).unwrap()[0].quote,
+        "alpha"
+    );
+    assert!(store.search(&SearchScope::All, "我们", 10).unwrap().is_empty());
+    assert!(store
+        .search(&SearchScope::All, "AND OR NOT \"quoted\" (foo*) ^bar:baz", 10)
+        .unwrap()
+        .is_empty());
     drop(store);
 
-    let saved = fs::read(&primary).unwrap();
-    let version_three = fs::read(&cache).unwrap();
-    assert_ne!(before_rename, version_three);
-    // Give v2 framing a valid checksum so reopening must reject the version.
-    let mut v2 = version_three.clone();
-    v2[8..12].copy_from_slice(&2u32.to_le_bytes());
-    let body_end = v2.len() - 32;
-    let checksum = koe_engine::hash::sha256(&v2[..body_end]);
-    v2[body_end..].copy_from_slice(&checksum);
-    fs::write(&cache, v2).unwrap();
     let reopened = dir.open();
     assert_eq!(
         reopened.search(&SearchScope::All, "税", 10).unwrap()[0].quote,
         "alpha"
     );
-    assert_eq!(fs::read(&cache).unwrap(), version_three);
-    assert_eq!(fs::read(&primary).unwrap(), saved);
-    drop(reopened);
-
-    let guard = arm_fs_fault(
-        FsFaultPoint::SearchIndexCacheWrite,
-        0,
-        "valid v3 must be reused",
-    );
-    let reopened = dir.open();
-    assert_eq!(
-        reopened.search(&SearchScope::All, "B站", 10).unwrap().len(),
-        1
-    );
-    assert!(check(FsFaultPoint::SearchIndexCacheWrite).is_err());
-    drop(guard);
-    drop(reopened);
-
-    let mut snapshot: serde_json::Value = serde_json::from_slice(&saved).unwrap();
-    snapshot["records"][0]["title"] = "A股 预算税".into();
-    let restored = serde_json::to_vec(&snapshot).unwrap();
-    fs::write(&primary, &restored).unwrap();
-    let reopened = dir.open();
-    assert_eq!(
-        reopened.search(&SearchScope::All, "A股", 10).unwrap().len(),
-        1
-    );
-    assert!(reopened
-        .search(&SearchScope::All, "B站", 10)
-        .unwrap()
-        .is_empty());
-    assert_ne!(fs::read(&cache).unwrap(), version_three);
-    assert_eq!(fs::read(&primary).unwrap(), restored);
+    assert_eq!(reopened.search(&SearchScope::All, "B站", 10).unwrap().len(), 1);
 }
 
 #[test]
-fn existing_periodic_wage_ratio_minutes_reopen_byte_exactly() {
-    assert_existing_ratio_minutes_reopen_byte_exactly("按工资的 15% 这一比例逐月缴纳");
+fn existing_periodic_wage_ratio_minutes_migrate_and_reopen_cleanly() {
+    assert_existing_ratio_minutes_migrate_cleanly("按工资的 15% 这一比例逐月缴纳");
 }
 
 #[test]
-fn existing_ticket_reimbursement_minutes_reopen_byte_exactly() {
-    assert_existing_ratio_minutes_reopen_byte_exactly("按票价的80%计算机票报销金额，随工资发放。");
+fn existing_ticket_reimbursement_minutes_migrate_and_reopen_cleanly() {
+    assert_existing_ratio_minutes_migrate_cleanly("按票价的80%计算机票报销金额，随工资发放。");
 }
 
-fn assert_existing_ratio_minutes_reopen_byte_exactly(text: &str) {
+fn assert_existing_ratio_minutes_migrate_cleanly(text: &str) {
     use koe_engine::minutes::parse_meeting_minutes_json;
-    use koe_engine::product::AnalysisStage;
 
     let dir = Directory::new();
     let mut store = seed(&dir);
-    store.transact(|workspace| {
-        let key = workspace.begin_analysis("a", AnalysisStage::Summarizing)?;
-        let spine = &workspace.record("a").unwrap().aggregate.spine;
-        let minutes = parse_meeting_minutes_json(
-            r#"{"title":"核对","overview":"缴纳","topics":[{"text":"缴纳","sources":["S1"]}],"decisions":[],"actions":[],"questions":[]}"#,
-            spine,
-        ).unwrap();
-        workspace.complete_summary(&key, minutes)
-    }).unwrap();
+    store
+        .transact(|workspace| {
+            let key = workspace.begin_analysis("a", AnalysisStage::Summarizing)?;
+            let spine = &workspace.record("a").unwrap().aggregate.spine;
+            let minutes = parse_meeting_minutes_json(
+                r#"{"title":"核对","overview":"缴纳","topics":[{"text":"缴纳","sources":["S1"]}],"decisions":[],"actions":[],"questions":[]}"#,
+                spine,
+            )
+            .unwrap();
+            workspace.complete_summary(&key, minutes)
+        })
+        .unwrap();
+    let raw = store.export_json().unwrap();
     drop(store);
 
-    let path = dir.0.join(PRODUCT_WORKSPACE_FILE);
-    let mut snapshot: serde_json::Value =
-        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut snapshot: serde_json::Value = serde_json::from_str(&raw).unwrap();
     snapshot["records"][0]["segments"][0]["text"] = text.into();
     let mut minutes: serde_json::Value =
         serde_json::from_str(snapshot["records"][0]["minutes"].as_str().unwrap()).unwrap();
     minutes["topics"][0]["text"] = text.into();
     snapshot["records"][0]["minutes"] = minutes.to_string().into();
-    let bytes = serde_json::to_vec(&snapshot).unwrap();
-    fs::write(&path, &bytes).unwrap();
+    reset_to_legacy_json(&dir.0, &serde_json::to_string(&snapshot).unwrap());
 
     let reopened = dir.open();
     assert_eq!(
@@ -708,14 +603,15 @@ fn assert_existing_ratio_minutes_reopen_byte_exactly(text: &str) {
             .title,
         text
     );
-    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(dir.0.join(WORKSPACE_DB_FILE).exists());
+    assert!(dir.0.join(LEGACY_WORKSPACE_BACKUP_FILE).exists());
+    assert!(!dir.0.join(PRODUCT_WORKSPACE_FILE).exists());
 }
 
 #[test]
 fn title_only_match_does_not_fan_out_across_every_segment() {
     let dir = Directory::new();
     let mut store = dir.open();
-    let mut oracle = ProductWorkspace::new();
     let setup = |workspace: &mut ProductWorkspace| -> Result<(), ProductError> {
         let title = format!(
             "needle {}",
@@ -731,15 +627,9 @@ fn title_only_match_does_not_fan_out_across_every_segment() {
         Ok(())
     };
     store.transact(setup).unwrap();
-    setup(&mut oracle).unwrap();
     let hits = store.search(&SearchScope::All, "needle", 10).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].source.segment_id, SegmentId::new(1).unwrap());
-    assert_eq!(
-        oracle.search(&SearchScope::All, "needle", 10).unwrap(),
-        hits
-    );
-    assert!(fs::metadata(dir.0.join(CACHE)).unwrap().len() < 100_000);
     drop(store);
     assert_eq!(
         dir.open().search(&SearchScope::All, "needle", 10).unwrap(),
@@ -748,9 +638,7 @@ fn title_only_match_does_not_fan_out_across_every_segment() {
 }
 
 #[test]
-fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
-    use koe_engine::product::{AnalysisStage, TranscriptFinal};
-
+fn streaming_finals_append_and_correct_fts5_without_duplicates() {
     let dir = Directory::new();
     let mut store = dir.open();
     let mut oracle = ProductWorkspace::new();
@@ -804,11 +692,7 @@ fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
             _ => 3,
         };
         assert_eq!(id, SegmentId::new(count).unwrap());
-        let spine = &store
-            .record("a")
-            .unwrap()
-            .aggregate
-            .spine;
+        let spine = &store.record("a").unwrap().aggregate.spine;
         assert_eq!(spine.len(), count as usize);
         for query in [
             "alpha",
@@ -828,11 +712,19 @@ fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
             "renamedtitle",
         ] {
             for scope in [SearchScope::All, SearchScope::Record("a".into())] {
-                assert_eq!(
-                    store.search(&scope, query, 10).unwrap(),
-                    oracle.search(&scope, query, 10).unwrap(),
-                    "{final_id} {speaker} {scope:?} {query}"
-                );
+                let actual: BTreeSet<_> = store
+                    .search(&scope, query, 10)
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| e.source)
+                    .collect();
+                let expected: BTreeSet<_> = oracle
+                    .search(&scope, query, 10)
+                    .unwrap()
+                    .into_iter()
+                    .map(|e| e.source)
+                    .collect();
+                assert_eq!(actual, expected, "{final_id} {speaker} {scope:?} {query}");
             }
         }
         for query in [text, speaker] {
@@ -840,19 +732,12 @@ fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
             assert_eq!(hits.len(), 1, "{query}");
             assert_eq!(hits[0].source.segment_id, id);
         }
-        let cache = fs::read(dir.0.join(CACHE)).unwrap();
-        let digest: [u8; 32] = cache[12..44].try_into().unwrap();
-        let mut rebuilt = koe_engine::context::WorkspaceSearchIndex::default();
-        rebuilt.upsert_spine("a", title, spine);
-        assert_eq!(rebuilt.try_to_bytes(&digest).unwrap(), cache);
     }
     store
         .transact(|workspace| workspace.finish_transcription(&key))
         .unwrap();
-    let cache = fs::read(dir.0.join(CACHE)).unwrap();
     drop(store);
     let store = dir.open();
-    assert_eq!(fs::read(dir.0.join(CACHE)).unwrap(), cache);
     for old in [
         "bravo",
         "上海会议",
@@ -879,6 +764,433 @@ fn streaming_finals_append_and_correct_the_search_index_without_duplicates() {
             store.search(&SearchScope::All, query, 10).unwrap().len(),
             1,
             "{query}"
+        );
+    }
+}
+
+#[test]
+fn legacy_migration_survives_crash_at_every_step_and_is_idempotent() {
+    let seed_dir = Directory::new();
+    let legacy_json = {
+        let mut store = seed_dir.open();
+        store
+            .transact(|w| {
+                insert(w, "live-1")?;
+                w.rename_record("live-1", "季度复盘 A股")?;
+                w.append_transcript("live-1", "北京计划 量子加密网关", 0, 1_000, "qwen")?;
+                insert(w, "trashed-1")?;
+                w.append_transcript("trashed-1", "隐藏内容", 0, 500, "manual")?;
+                w.trash_record("trashed-1", 1_700_000_000_000)?;
+                Ok(())
+            })
+            .unwrap();
+        store.export_json().unwrap()
+    };
+    let legacy_sha = sha256(legacy_json.as_bytes());
+
+    {
+        let dir = Directory::new();
+        fs::write(dir.0.join(PRODUCT_WORKSPACE_FILE), &legacy_json).unwrap();
+        fs::write(dir.0.join("search-index.cache"), b"legacy-cache").unwrap();
+        let fault = arm_fs_fault(FsFaultPoint::AtomicWrite, 0, "crash during step 1 backup");
+        assert!(matches!(ProductStore::open(&dir.0), Err(StoreError::Io(_))));
+        drop(fault);
+        assert!(dir.0.join(PRODUCT_WORKSPACE_FILE).exists());
+        assert!(!dir.0.join(WORKSPACE_DB_FILE).exists());
+        assert!(!dir.0.join(LEGACY_WORKSPACE_BACKUP_FILE).exists());
+
+        let store = dir.open();
+        assert_eq!(store.export_json().unwrap(), legacy_json);
+        assert!(dir.0.join(WORKSPACE_DB_FILE).exists());
+        assert!(!dir.0.join(PRODUCT_WORKSPACE_FILE).exists());
+        assert!(!dir.0.join("search-index.cache").exists());
+        assert_eq!(
+            sha256(&fs::read(dir.0.join(LEGACY_WORKSPACE_BACKUP_FILE)).unwrap()),
+            legacy_sha
+        );
+        assert_eq!(
+            store.search(&SearchScope::All, "量子加密", 10).unwrap().len(),
+            1
+        );
+        assert!(store
+            .search(&SearchScope::All, "隐藏内容", 10)
+            .unwrap()
+            .is_empty());
+        drop(store);
+
+        let reopened = dir.open();
+        assert_eq!(reopened.export_json().unwrap(), legacy_json);
+    }
+
+    {
+        let dir = Directory::new();
+        fs::write(dir.0.join(PRODUCT_WORKSPACE_FILE), &legacy_json).unwrap();
+        fs::write(dir.0.join(LEGACY_WORKSPACE_BACKUP_FILE), &legacy_json).unwrap();
+        fs::write(dir.0.join(".workspace.db.migrating"), b"partial staging db").unwrap();
+        fs::write(dir.0.join(".workspace.db.migrating-wal"), b"partial wal").unwrap();
+        fs::write(
+            dir.0.join(format!(".{LEGACY_WORKSPACE_BACKUP_FILE}.999.1.tmp")),
+            b"partial bak",
+        )
+        .unwrap();
+
+        let store = dir.open();
+        assert_eq!(store.export_json().unwrap(), legacy_json);
+        assert!(!dir.0.join(".workspace.db.migrating").exists());
+        assert!(!dir.0.join(".workspace.db.migrating-wal").exists());
+        assert!(!dir
+            .0
+            .join(format!(".{LEGACY_WORKSPACE_BACKUP_FILE}.999.1.tmp"))
+            .exists());
+        assert!(!dir.0.join(PRODUCT_WORKSPACE_FILE).exists());
+        assert!(dir.0.join(WORKSPACE_DB_FILE).exists());
+    }
+
+    {
+        let dir = Directory::new();
+        fs::write(dir.0.join(PRODUCT_WORKSPACE_FILE), &legacy_json).unwrap();
+        let fault = arm_fs_fault(FsFaultPoint::AtomicRename, 0, "crash before publish rename");
+        assert!(matches!(ProductStore::open(&dir.0), Err(StoreError::Io(_))));
+        drop(fault);
+        assert!(dir.0.join(PRODUCT_WORKSPACE_FILE).exists());
+        assert!(dir.0.join(LEGACY_WORKSPACE_BACKUP_FILE).exists());
+        assert!(!dir.0.join(WORKSPACE_DB_FILE).exists());
+        assert!(!dir.0.join(".workspace.db.migrating").exists());
+
+        let store = dir.open();
+        assert_eq!(store.export_json().unwrap(), legacy_json);
+        assert!(!dir.0.join(PRODUCT_WORKSPACE_FILE).exists());
+        assert!(dir.0.join(WORKSPACE_DB_FILE).exists());
+    }
+
+    {
+        let dir = Directory::new();
+        fs::write(dir.0.join(PRODUCT_WORKSPACE_FILE), &legacy_json).unwrap();
+        drop(dir.open());
+        fs::write(dir.0.join(PRODUCT_WORKSPACE_FILE), &legacy_json).unwrap();
+        fs::write(dir.0.join("search-index.cache"), b"leftover").unwrap();
+
+        let reopened = dir.open();
+        assert_eq!(reopened.export_json().unwrap(), legacy_json);
+        assert!(!dir.0.join(PRODUCT_WORKSPACE_FILE).exists());
+        assert!(!dir.0.join("search-index.cache").exists());
+        assert!(dir.0.join(LEGACY_WORKSPACE_BACKUP_FILE).exists());
+    }
+}
+
+#[test]
+fn product_store_begin_ask_supports_fts5_retrieval_and_followup_expansion() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+    store
+        .transact(|w| {
+            for (id, text) in [("a", "Orion 开工确认"), ("b", "下周例会照常")] {
+                insert(w, id)?;
+                w.append_transcript(id, text, 0, 100, "manual")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let first = store
+        .begin_ask(SearchScope::All, "Orion", 1_800_000_000, false)
+        .unwrap()
+        .expect("first ask must produce grounded request");
+    assert!(first.source_text.contains("Orion 开工确认"));
+    store
+        .transact(|w| w.complete_ask(first.operation, "已确认 [S1]。"))
+        .unwrap();
+
+    let followup = store
+        .begin_ask(SearchScope::All, "那下周呢？", 1_800_000_001, false)
+        .unwrap()
+        .expect("follow-up ask must expand prior topic");
+    assert!(followup.source_text.contains("Orion 开工确认"));
+    assert!(followup.source_text.contains("下周例会照常"));
+    store
+        .transact(|w| w.complete_ask(followup.operation, "都已安排 [S1]。"))
+        .unwrap();
+
+    assert!(store
+        .begin_ask(SearchScope::All, "Orion", 1_800_000_002, true)
+        .unwrap()
+        .is_none());
+    let last_msg = store.state().ask_session.messages.last().unwrap();
+    assert!(last_msg.text.contains("Orion 开工确认"));
+}
+
+#[test]
+fn fresh_workspace_open_recovers_from_staging_faults_and_cleans_orphan_wal() {
+    for point in [FsFaultPoint::AtomicWrite, FsFaultPoint::AtomicRename] {
+        let dir = Directory::new();
+        let fault = arm_fs_fault(point, 0, "fresh workspace staging fault");
+        assert!(
+            matches!(ProductStore::open(&dir.0), Err(StoreError::Io(_))),
+            "fault at {point:?} must fail fresh open cleanly"
+        );
+        drop(fault);
+        assert!(
+            !dir.0.join(WORKSPACE_DB_FILE).exists(),
+            "aborted fresh open at {point:?} must not leave workspace.db"
+        );
+        assert!(!dir.0.join(".workspace.db.migrating").exists());
+        assert!(!dir.0.join(".workspace.db.migrating-wal").exists());
+
+        let mut recovered = dir.open();
+        recovered
+            .transact(|w| {
+                insert(w, "a")?;
+                w.append_transcript("a", "recovered alpha", 0, 100, "manual")?;
+                Ok(())
+            })
+            .unwrap();
+        assert_text(&recovered, "recovered alpha", "missing");
+    }
+
+    let orphan_dir = Directory::new();
+    fs::write(orphan_dir.0.join("workspace.db-wal"), b"corrupt orphan wal").unwrap();
+    fs::write(orphan_dir.0.join("workspace.db-shm"), b"corrupt orphan shm").unwrap();
+    let mut store = orphan_dir.open();
+    store
+        .transact(|w| {
+            insert(w, "a")?;
+            w.append_transcript("a", "clean start", 0, 100, "manual")?;
+            Ok(())
+        })
+        .unwrap();
+    assert_text(&store, "clean start", "corrupt");
+    let exported = store.export_json().unwrap();
+    drop(store);
+
+    let legacy_orphan_dir = Directory::new();
+    fs::write(legacy_orphan_dir.0.join(PRODUCT_WORKSPACE_FILE), &exported).unwrap();
+    fs::write(
+        legacy_orphan_dir.0.join("workspace.db-wal"),
+        b"corrupt orphan wal",
+    )
+    .unwrap();
+    fs::write(
+        legacy_orphan_dir.0.join("workspace.db-shm"),
+        b"corrupt orphan shm",
+    )
+    .unwrap();
+    let migrated = legacy_orphan_dir.open();
+    assert_eq!(migrated.export_json().unwrap(), exported);
+}
+
+#[test]
+fn title_boost_attaches_to_best_matching_body_segment_beyond_fetch_limit() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+    store
+        .transact(|w| {
+            for i in 0..270 {
+                let id = format!("r-{i:03}");
+                w.insert_record(id.clone(), format!("filler {i}"), RecordOrigin::Note, 0, 100, 0)?;
+                w.append_transcript(&id, "cobalt", 0, 100, "manual")?;
+            }
+            w.insert_record(
+                "zzz-target".into(),
+                "quarterly cobalt review".into(),
+                RecordOrigin::Note,
+                0,
+                200,
+                0,
+            )?;
+            w.append_transcript(
+                "zzz-target",
+                "unrelated opening remarks about weather and lunch schedule",
+                0,
+                100,
+                "manual",
+            )?;
+            let long_padding = (0..60)
+                .map(|n| format!("padding{n}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            w.append_transcript(
+                "zzz-target",
+                &format!("detailed cobalt analysis {long_padding}"),
+                100,
+                200,
+                "manual",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let hits = store
+        .search(&SearchScope::All, "quarterly cobalt", 10)
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].source.record_id, "zzz-target");
+    assert_eq!(
+        hits[0].source.segment_id,
+        SegmentId::new(2).unwrap(),
+        "title-boosted record must cite matching body segment S2, not unrelated S1"
+    );
+
+    let scoped = store
+        .search(&SearchScope::Record("zzz-target".into()), "cobalt", 10)
+        .unwrap();
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].source.segment_id, SegmentId::new(2).unwrap());
+
+    store
+        .transact(|w| w.trash_record("zzz-target", 500))
+        .unwrap();
+    assert!(matches!(
+        store.search(&SearchScope::Record("zzz-target".into()), "cobalt", 10),
+        Err(ProductError::RecordTrashed)
+    ));
+    assert!(matches!(
+        store.begin_ask(
+            SearchScope::Record("zzz-target".into()),
+            "cobalt",
+            600,
+            false
+        ),
+        Err(StoreError::Domain(ProductError::RecordTrashed))
+    ));
+}
+
+#[test]
+fn contentless_fts5_supports_bm25_delete_vacuum_integrity_and_counts() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+    store
+        .transact(|w| {
+            w.insert_record(
+                "rec-a".into(),
+                "量子架构评审 Orion".into(),
+                RecordOrigin::Note,
+                0,
+                100,
+                0,
+            )?;
+            w.append_transcript("rec-a", "量子加密网关测试通过", 0, 100, "manual")?;
+            w.insert_record(
+                "rec-b".into(),
+                "临时草稿".into(),
+                RecordOrigin::Note,
+                0,
+                100,
+                0,
+            )?;
+            w.append_transcript("rec-b", "我们", 0, 100, "manual")?;
+            w.insert_record("rec-empty".into(), "空记录".into(), RecordOrigin::Note, 0, 100, 0)?;
+            Ok(())
+        })
+        .unwrap();
+
+    store
+        .transact(|w| {
+            w.trash_record("rec-empty", 100)?;
+            w.purge_record("rec-empty")?;
+            w.trash_record("rec-b", 100)?;
+            w.purge_record("rec-b")?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    let db_path = dir.0.join(WORKSPACE_DB_FILE);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    for table in ["record_search_fts", "record_title_fts"] {
+        let ddl: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(ddl.contains("content=''"), "{table} ddl missing content=''");
+        assert!(
+            ddl.contains("contentless_delete=1"),
+            "{table} ddl missing contentless_delete=1"
+        );
+        assert!(
+            ddl.contains("contentless_unindexed=1"),
+            "{table} ddl missing contentless_unindexed=1"
+        );
+        assert!(!ddl.contains("detail=column"));
+        assert!(!ddl.contains("detail=none"));
+    }
+
+    let (body_bm25, body_neg_rank): (f64, f64) = conn
+        .query_row(
+            "SELECT bm25(record_search_fts), -rank \
+             FROM record_search_fts WHERE record_search_fts MATCH '\"量子\"'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(body_bm25 < 0.0, "bm25 must be negative, got {body_bm25}");
+    assert!(body_neg_rank > 0.0, "-rank must be positive, got {body_neg_rank}");
+
+    let (title_bm25, title_neg_rank): (f64, f64) = conn
+        .query_row(
+            "SELECT bm25(record_title_fts), -rank \
+             FROM record_title_fts WHERE record_title_fts MATCH '\"orion\"'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(title_bm25 < 0.0, "title bm25 must be negative, got {title_bm25}");
+    assert!(title_neg_rank > 0.0, "title -rank must be positive, got {title_neg_rank}");
+
+    let seg_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM record_search_fts", [], |r| r.get(0))
+        .unwrap();
+    let seg_docsize: i64 = conn
+        .query_row("SELECT COUNT(*) FROM record_search_fts_docsize", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let title_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM record_title_fts", [], |r| r.get(0))
+        .unwrap();
+    let title_docsize: i64 = conn
+        .query_row("SELECT COUNT(*) FROM record_title_fts_docsize", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!((seg_count, seg_docsize, title_count, title_docsize), (1, 1, 1, 1));
+
+    conn.execute_batch("VACUUM;").unwrap();
+    let integrity: Vec<String> = conn
+        .prepare("PRAGMA integrity_check")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(integrity, vec!["ok"]);
+    drop(conn);
+
+    let reopened = dir.open();
+    assert_eq!(
+        reopened
+            .search(&SearchScope::All, "量子加密", 10)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn workspace_open_rejects_symlinks_in_db_family() {
+    use std::os::unix::fs::symlink;
+
+    for target_name in [WORKSPACE_DB_FILE, "workspace.db-wal", "workspace.db-shm"] {
+        let dir = Directory::new();
+        let decoy = dir.0.join("decoy.bin");
+        fs::write(&decoy, b"decoy").unwrap();
+        symlink(&decoy, dir.0.join(target_name)).unwrap();
+        assert!(
+            matches!(ProductStore::open(&dir.0), Err(StoreError::Io(_))),
+            "symlink at {target_name} must be rejected"
         );
     }
 }

@@ -65,6 +65,108 @@ fn is_cjk_ideograph(c: char) -> bool {
     ('\u{4E00}'..='\u{9FFF}').contains(&c)
 }
 
+#[inline]
+fn is_valid_token_char(ch: char) -> bool {
+    ch.is_ascii_lowercase() || ch.is_ascii_digit() || is_cjk_ideograph(ch)
+}
+
+const MAX_QUERY_TERMS: usize = 64;
+const RESERVED_CJK_QUERY_TERMS: usize = 48;
+
+fn format_cjk_key(key: u32, buf: &mut String) {
+    if let Some(left) = char::from_u32(key >> 16) {
+        if is_valid_token_char(left) {
+            buf.push(left);
+        }
+    }
+    if let Some(right) = char::from_u32(key & 0xffff) {
+        if right != '\0' && is_valid_token_char(right) {
+            buf.push(right);
+        }
+    }
+}
+
+/// Tokenizes document text into space-separated lowercase FTS5 tokens matching
+/// [`WorkspaceSearchIndex`] rules (CJK unigrams, non-stop CJK bigrams, isolated
+/// ASCII-CJK boundary bigrams, Latin tokens, camelCase sub-parts, and Latin stems).
+///
+/// Every emitted token contains only `[a-z0-9\u{4E00}-\u{9FFF}]`.
+#[must_use]
+pub fn tokenize_for_index(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().saturating_mul(2));
+    let mut cjk_buf = String::with_capacity(8);
+    let _ = for_each_cjk_term(text, true, |key| {
+        cjk_buf.clear();
+        format_cjk_key(key, &mut cjk_buf);
+        if !cjk_buf.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&cjk_buf);
+        }
+    });
+    let mut scratch = String::new();
+    for_each_latin_term_with_scratch(text, &mut scratch, |term| {
+        if !term.is_empty() && term.chars().all(is_valid_token_char) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(term);
+        }
+    });
+    out
+}
+
+/// Tokenizes a user search query into deduplicated lowercase FTS5 terms capped at 64.
+///
+/// Single CJK character queries emit that unigram; multi-character CJK queries emit
+/// only non-stop bigrams, plus ASCII-CJK boundary bigrams, camelCase sub-parts, and
+/// stemmed Latin tokens. Up to 48 CJK terms and 16 Latin terms are reserved so verbose
+/// Chinese queries cannot starve English tokens; unused quota on either side rolls over
+/// to the other up to 64 total. Every emitted token contains only `[a-z0-9\u{4E00}-\u{9FFF}]`.
+#[must_use]
+pub fn tokenize_for_query(query: &str) -> Vec<String> {
+    let trimmed = query.trim_matches(|ch: char| !ch.is_alphanumeric());
+    let single_han =
+        trimmed.chars().count() == 1 && trimmed.chars().next().is_some_and(is_cjk_ideograph);
+    let mut seen_cjk = BTreeSet::new();
+    let mut cjk_terms = Vec::new();
+    let mut cjk_buf = String::with_capacity(8);
+    let _ = for_each_cjk_term(query, single_han, |key| {
+        if cjk_terms.len() >= MAX_QUERY_TERMS {
+            return;
+        }
+        cjk_buf.clear();
+        format_cjk_key(key, &mut cjk_buf);
+        if !cjk_buf.is_empty() && seen_cjk.insert(cjk_buf.clone()) {
+            cjk_terms.push(cjk_buf.clone());
+        }
+    });
+    let mut seen_latin = BTreeSet::new();
+    let mut latin_terms = Vec::new();
+    let mut scratch = String::new();
+    for_each_latin_term_with_scratch(query, &mut scratch, |term| {
+        if latin_terms.len() >= MAX_QUERY_TERMS
+            || term.is_empty()
+            || !term.chars().all(is_valid_token_char)
+        {
+            return;
+        }
+        if !seen_latin.contains(term) {
+            let owned = term.to_owned();
+            seen_latin.insert(owned.clone());
+            latin_terms.push(owned);
+        }
+    });
+    let cjk_quota =
+        RESERVED_CJK_QUERY_TERMS.max(MAX_QUERY_TERMS.saturating_sub(latin_terms.len()));
+    let cjk_take = cjk_terms.len().min(cjk_quota);
+    let latin_take = latin_terms.len().min(MAX_QUERY_TERMS.saturating_sub(cjk_take));
+    cjk_terms.truncate(cjk_take);
+    cjk_terms.extend(latin_terms.into_iter().take(latin_take));
+    cjk_terms
+}
+
 fn stem_latin_token(token: &str) -> Cow<'_, str> {
     if token.len() < 4 || !token.bytes().all(|b| b.is_ascii_lowercase()) {
         return Cow::Borrowed(token);
@@ -1370,5 +1472,80 @@ mod cache_limit_tests {
             assert!(index.encode_cache(&digest, smaller).is_none());
             assert!(WorkspaceSearchIndex::decode_cache(&serialized, &digest, smaller).is_err());
         }
+    }
+
+    #[test]
+    fn tokenize_for_index_and_query_match_cjk_latin_and_fts5_safety_invariants() {
+        let indexed = tokenize_for_index("A股 OrionQueries 我们的北京计划 running");
+        let tokens: Vec<&str> = indexed.split(' ').collect();
+        assert!(tokens.contains(&"a股"));
+        assert!(tokens.contains(&"股"));
+        assert!(tokens.contains(&"北"));
+        assert!(tokens.contains(&"京"));
+        assert!(tokens.contains(&"北京"));
+        assert!(tokens.contains(&"计划"));
+        assert!(!tokens.contains(&"我们"));
+        assert!(tokens.contains(&"orionqueries"));
+        assert!(tokens.contains(&"orion"));
+        assert!(tokens.contains(&"queries"));
+        assert!(tokens.contains(&"query"));
+        assert!(tokens.contains(&"running"));
+        assert!(tokens.contains(&"runn"));
+
+        assert_eq!(tokenize_for_query("税"), vec!["税"]);
+        assert!(tokenize_for_query("我们").is_empty());
+        assert_eq!(tokenize_for_query("北京计划"), vec!["北京", "京计", "计划"]);
+        assert_eq!(
+            tokenize_for_query("A股 OrionQueries"),
+            vec!["a股", "orionqueries", "orionquery", "orion", "queries", "query"]
+        );
+
+        let hostile = tokenize_for_query("AND OR NOT \"quoted\" (foo*) ^bar:baz -1 +2 ！？@#");
+        assert!(hostile
+            .iter()
+            .all(|t| !t.is_empty() && t.chars().all(is_valid_token_char)));
+        assert!(tokenize_for_index("AND OR \"***\" () ！？\u{0000}\n\t")
+            .split_whitespace()
+            .all(|t| t.chars().all(is_valid_token_char)));
+
+        let many = (0..100)
+            .map(|i| format!("token{i:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(tokenize_for_query(&many).len(), MAX_QUERY_TERMS);
+    }
+
+    #[test]
+    fn tokenize_for_query_reserves_latin_budget_when_cjk_exceeds_limit() {
+        let han: String = ('\u{4E00}'..='\u{9FFF}').take(80).collect();
+        let query = format!("{han} Orion");
+        let terms = tokenize_for_query(&query);
+        assert_eq!(terms.len(), MAX_QUERY_TERMS);
+        assert!(
+            terms.iter().any(|term| term == "orion"),
+            "verbose CJK query must not starve Latin token: {terms:?}"
+        );
+
+        let latin_20 = (0..20)
+            .map(|i| format!("alpha{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mixed = tokenize_for_query(&format!("{han} {latin_20}"));
+        assert_eq!(mixed.len(), MAX_QUERY_TERMS);
+        let latin_count = mixed
+            .iter()
+            .filter(|term| term.chars().all(|c| c.is_ascii_alphanumeric()))
+            .count();
+        assert_eq!(latin_count, 16);
+        assert_eq!(mixed.len() - latin_count, 48);
+
+        let latin_80 = (0..80)
+            .map(|i| format!("beta{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let short_cjk_long_latin = tokenize_for_query(&format!("北京计划上海 {latin_80}"));
+        assert_eq!(short_cjk_long_latin.len(), MAX_QUERY_TERMS);
+        assert!(short_cjk_long_latin.iter().any(|term| term == "北京"));
+        assert!(short_cjk_long_latin.iter().any(|term| term == "beta50"));
     }
 }

@@ -1365,12 +1365,26 @@ fn c_abi_non_isolated_credentials_persist_across_destroy_and_reopen() {
     assert_eq!(snap1["provider"]["deepseekCredentialState"], "ready");
     assert_eq!(ctx.entries.lock().unwrap().len(), 2);
 
-    let disk_json = std::fs::read_to_string(ws.0.join("product-workspace.json")).unwrap();
-    assert!(!disk_json.contains(qwen_secret));
-    assert!(!disk_json.contains(deepseek_secret));
-    let disk_val: Value = serde_json::from_str(&disk_json).unwrap();
-    assert_eq!(disk_val["provider"]["credential"]["state"], "saved");
-    assert_eq!(disk_val["provider"]["deepseek_credential"]["state"], "saved");
+    let mut disk_bytes = std::fs::read(ws.0.join("workspace.db")).unwrap();
+    if let Ok(wal) = std::fs::read(ws.0.join("workspace.db-wal")) {
+        disk_bytes.extend_from_slice(&wal);
+    }
+    assert!(
+        !disk_bytes
+            .windows(qwen_secret.len())
+            .any(|w| w == qwen_secret.as_bytes())
+    );
+    assert!(
+        !disk_bytes
+            .windows(deepseek_secret.len())
+            .any(|w| w == deepseek_secret.as_bytes())
+    );
+    let saved_marker = b"\"state\":\"saved\"";
+    assert!(
+        disk_bytes
+            .windows(saved_marker.len())
+            .any(|w| w == saved_marker)
+    );
 
     assert!(session1.destroy());
 

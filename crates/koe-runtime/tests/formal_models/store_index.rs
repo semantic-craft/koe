@@ -2,14 +2,13 @@ use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
-use koe_client_services::product_store::{ProductStore, StoreError, PRODUCT_WORKSPACE_FILE};
+use koe_client_services::product_store::{ProductStore, StoreError};
 use koe_engine::domain::SegmentId;
 use koe_engine::product::{ProductError, ProductWorkspace, RecordOrigin, SearchScope, SourceRef};
 
 use crate::checker::{check_liveness, explore_bfs, LivenessOutcome, ModelOutcome, ProtocolModel};
 
-const CACHE: &str = "search-index.cache";
-const REVISION_BOUND: u8 = 7;
+const REVISION_BOUND: u8 = 9;
 const MAX_STATES: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,7 +53,6 @@ impl Record {
 struct Workspace {
     revision: u8,
     record: Record,
-    record_version: u8,
 }
 
 impl Workspace {
@@ -68,55 +66,21 @@ impl Workspace {
             (Change::Preference, record) => record,
             _ => panic!("illegal modeled change {change:?} for {:?}", self.record),
         };
-        let revision = self.revision + 1;
-        let record_version = if change == Change::Preference {
-            self.record_version
-        } else {
-            revision
-        };
         Self {
-            revision,
+            revision: self.revision + 1,
             record,
-            record_version,
         }
     }
-
-    fn fragment(self) -> Option<(u8, Record)> {
-        (self.record != Record::Absent).then_some((self.record_version, self.record))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum CacheFile {
-    Missing,
-    Corrupt,
-    Snapshot {
-        digest: Option<Text>,
-        postings: Option<Text>,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct State {
     published: Workspace,
     disk: Workspace,
+    disk_fts: Option<Text>,
+    published_search: Option<Text>,
     uncertain: bool,
-    record_json: Option<(u8, Record)>,
-    anchor_json_cached: bool,
-    encode_misses: u8,
-    index: Option<Text>,
-    cache: CacheFile,
-    cache_dirty: bool,
-}
-
-impl State {
-    fn expected_cache(self) -> CacheFile {
-        let corpus = self.disk.record.indexed();
-        CacheFile::Snapshot {
-            digest: corpus,
-            postings: corpus,
-        }
-    }
+    last_record_writes: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,37 +93,41 @@ enum Change {
     Preference,
 }
 
+impl Change {
+    fn expected_record_writes(self) -> u8 {
+        match self {
+            Self::Preference => 0,
+            Self::Insert | Self::Edit | Self::Trash | Self::Restore | Self::Purge => 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Commit {
     Success,
     Reject,
-    PrimaryIo,
+    PreCommitIo,
     Uncertain,
-    CacheIo,
-    CacheBlocked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Action {
     Transact(Change, Commit),
-    Corrupt,
-    OmitPostings,
-    RemoveCache,
-    Reopen { can_write_cache: bool },
+    Reopen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mutant {
     Clean,
-    KeepTrashedPostings,
-    AcceptMissingPostings,
-    KeepStaleCacheAfterWriteFailure,
-    ForgetBlockedCache,
+    KeepTrashedInFts,
+    LeakUncertainSearch,
+    PublishAfterPreCommitIo,
+    SkipUncertainLatch,
 }
 
-struct StoreIndexModel(Mutant);
+struct SqliteStoreModel(Mutant);
 
-impl ProtocolModel for StoreIndexModel {
+impl ProtocolModel for SqliteStoreModel {
     type State = State;
     type Action = Action;
 
@@ -167,39 +135,19 @@ impl ProtocolModel for StoreIndexModel {
         let workspace = Workspace {
             revision: 0,
             record: Record::Live(Text::Alpha),
-            record_version: 0,
-        };
-        let state = State {
-            published: workspace,
-            disk: workspace,
-            uncertain: false,
-            record_json: workspace.fragment(),
-            anchor_json_cached: true,
-            encode_misses: 2,
-            index: Some(Text::Alpha),
-            cache: CacheFile::Missing,
-            cache_dirty: false,
         };
         vec![State {
-            cache: state.expected_cache(),
-            ..state
+            published: workspace,
+            disk: workspace,
+            disk_fts: Some(Text::Alpha),
+            published_search: Some(Text::Alpha),
+            uncertain: false,
+            last_record_writes: 2,
         }]
     }
 
     fn actions(&self, state: &State) -> Vec<Action> {
-        let mut actions = vec![
-            Action::Corrupt,
-            Action::RemoveCache,
-            Action::Reopen {
-                can_write_cache: false,
-            },
-            Action::Reopen {
-                can_write_cache: true,
-            },
-        ];
-        if state.cache == state.expected_cache() && state.disk.record.indexed().is_some() {
-            actions.push(Action::OmitPostings);
-        }
+        let mut actions = vec![Action::Reopen];
         if !state.uncertain && state.disk.revision < REVISION_BOUND {
             let changes: &[_] = match state.published.record {
                 Record::Absent => &[Change::Insert, Change::Preference],
@@ -210,10 +158,8 @@ impl ProtocolModel for StoreIndexModel {
                 for commit in [
                     Commit::Success,
                     Commit::Reject,
-                    Commit::PrimaryIo,
+                    Commit::PreCommitIo,
                     Commit::Uncertain,
-                    Commit::CacheIo,
-                    Commit::CacheBlocked,
                 ] {
                     actions.push(Action::Transact(change, commit));
                 }
@@ -225,86 +171,48 @@ impl ProtocolModel for StoreIndexModel {
     fn step(&self, state: &State, action: &Action) -> Vec<State> {
         let mut next = *state;
         match *action {
-            Action::Transact(_, Commit::Reject | Commit::PrimaryIo) => {}
-            Action::Transact(change, Commit::Uncertain) => {
-                next.uncertain = true;
-                next.disk = state.published.next(change);
-                return vec![
-                    next,
-                    State {
-                        disk: state.disk,
-                        ..next
-                    },
-                ];
+            Action::Transact(_, Commit::Reject) => {}
+            Action::Transact(change, Commit::PreCommitIo) => {
+                if self.0 == Mutant::PublishAfterPreCommitIo {
+                    next.published = state.published.next(change);
+                    next.published_search = next.published.record.indexed();
+                }
             }
-            Action::Transact(change, commit) => {
+            Action::Transact(change, Commit::Uncertain) => {
                 let candidate = state.published.next(change);
-                let fragment = candidate.fragment();
-                next.encode_misses = u8::from(!state.anchor_json_cached)
-                    + u8::from(fragment.is_some() && fragment != state.record_json);
-                next.anchor_json_cached = true;
-                next.record_json = fragment;
+                next.uncertain = self.0 != Mutant::SkipUncertainLatch;
+                let persisted = State {
+                    disk: candidate,
+                    disk_fts: candidate.record.indexed(),
+                    published_search: if self.0 == Mutant::LeakUncertainSearch {
+                        candidate.record.indexed()
+                    } else {
+                        state.published_search
+                    },
+                    ..next
+                };
+                let rolled_back = State {
+                    disk: state.disk,
+                    disk_fts: state.disk_fts,
+                    ..next
+                };
+                return vec![persisted, rolled_back];
+            }
+            Action::Transact(change, Commit::Success) => {
+                let candidate = state.published.next(change);
                 next.disk = candidate;
                 next.published = candidate;
-                if self.0 != Mutant::KeepTrashedPostings || change != Change::Trash {
-                    next.index = candidate.record.indexed();
+                next.last_record_writes = change.expected_record_writes();
+                if self.0 != Mutant::KeepTrashedInFts || change != Change::Trash {
+                    next.disk_fts = candidate.record.indexed();
                 }
-                if candidate.record.indexed() != state.published.record.indexed()
-                    || state.cache_dirty
-                {
-                    match commit {
-                        Commit::Success => {
-                            next.cache = CacheFile::Snapshot {
-                                digest: candidate.record.indexed(),
-                                postings: next.index,
-                            };
-                            next.cache_dirty = false;
-                        }
-                        Commit::CacheIo => {
-                            if self.0 != Mutant::KeepStaleCacheAfterWriteFailure {
-                                next.cache = CacheFile::Missing;
-                            }
-                            next.cache_dirty = false;
-                        }
-                        Commit::CacheBlocked => {
-                            next.cache_dirty = self.0 != Mutant::ForgetBlockedCache;
-                        }
-                        _ => unreachable!(),
-                    }
-                }
+                next.published_search = next.disk_fts;
             }
-            Action::Corrupt => next.cache = CacheFile::Corrupt,
-            Action::OmitPostings => {
-                next.cache = CacheFile::Snapshot {
-                    digest: state.disk.record.indexed(),
-                    postings: None,
-                };
-            }
-            Action::RemoveCache => next.cache = CacheFile::Missing,
-            Action::Reopen { can_write_cache } => {
+            Action::Reopen => {
                 next.uncertain = false;
                 next.published = state.disk;
-                next.record_json = None;
-                next.anchor_json_cached = false;
-                next.encode_misses = 0;
-                next.cache_dirty = false;
-                let corpus = state.disk.record.indexed();
-                match state.cache {
-                    CacheFile::Snapshot { digest, postings }
-                        if digest == corpus
-                            && (postings == corpus || self.0 == Mutant::AcceptMissingPostings) =>
-                    {
-                        next.index = postings;
-                    }
-                    _ => {
-                        next.index = corpus;
-                        next.cache = if can_write_cache {
-                            next.expected_cache()
-                        } else {
-                            CacheFile::Missing
-                        };
-                    }
-                }
+                next.published_search = state.disk_fts;
+                next.last_record_writes = 0;
             }
         }
         vec![next]
@@ -316,21 +224,17 @@ impl ProtocolModel for StoreIndexModel {
         action: Option<&Action>,
         next: &State,
     ) -> Result<(), String> {
-        if next.index != next.published.record.indexed() {
-            return Err("search index disagrees with published live corpus".into());
+        if next.disk_fts != next.disk.record.indexed() {
+            return Err("SQLite FTS5 index disagrees with committed live corpus".into());
         }
-        let expected_fragment = next
-            .anchor_json_cached
-            .then(|| next.published.fragment())
-            .flatten();
-        if next.record_json != expected_fragment {
-            return Err("JSON cache disagrees with published record versions".into());
+        if next.published_search != next.published.record.indexed() {
+            return Err("visible search disagrees with published live corpus".into());
         }
         if !next.uncertain && next.published != next.disk {
-            return Err("published workspace disagrees with primary snapshot".into());
+            return Err("published workspace disagrees with SQLite disk state".into());
         }
         match (previous, action) {
-            (Some(previous), Some(Action::Transact(_, Commit::Reject | Commit::PrimaryIo)))
+            (Some(previous), Some(Action::Transact(_, Commit::Reject | Commit::PreCommitIo)))
                 if previous != next =>
             {
                 Err("failed transaction changed committed state".into())
@@ -338,89 +242,55 @@ impl ProtocolModel for StoreIndexModel {
             (Some(previous), Some(Action::Transact(_, Commit::Uncertain)))
                 if !next.uncertain
                     || next.published != previous.published
-                    || next.cache != previous.cache
-                    || next.cache_dirty != previous.cache_dirty
-                    || next.record_json != previous.record_json
-                    || next.encode_misses != previous.encode_misses
-                    || next.anchor_json_cached != previous.anchor_json_cached =>
+                    || next.published_search != previous.published_search
+                    || next.last_record_writes != previous.last_record_writes =>
             {
-                Err("uncertain commit published derived state".into())
+                Err("uncertain commit leaked or failed to latch".into())
             }
-            (
-                Some(previous),
-                Some(Action::Transact(
-                    change,
-                    commit @ (Commit::Success | Commit::CacheIo | Commit::CacheBlocked),
-                )),
-            ) => {
-                if next.uncertain || next.published != previous.published.next(*change) {
-                    return Err("derived I/O affected a confirmed primary commit".into());
-                }
-                let expected = if next.published.record.indexed()
-                    == previous.published.record.indexed()
-                    && !previous.cache_dirty
-                {
-                    (previous.cache, false)
-                } else {
-                    match commit {
-                        Commit::Success => (next.expected_cache(), false),
-                        Commit::CacheIo => (CacheFile::Missing, false),
-                        Commit::CacheBlocked => (previous.cache, true),
-                        _ => unreachable!(),
-                    }
-                };
-                if (next.cache, next.cache_dirty) == expected {
-                    Ok(())
-                } else {
-                    Err("incorrect cache retention after transaction".into())
-                }
-            }
-            (
-                _,
-                Some(Action::Reopen {
-                    can_write_cache: true,
-                }),
-            ) if next.cache != next.expected_cache() => {
-                Err("reopen did not heal the rejected cache".into())
+            (Some(previous), Some(Action::Transact(change, Commit::Success)))
+                if next.uncertain
+                    || next.published != previous.published.next(*change)
+                    || next.last_record_writes != change.expected_record_writes() =>
+            {
+                Err("confirmed commit violated atomicity or row-write count".into())
             }
             _ => Ok(()),
         }
     }
 
     fn is_live_goal(&self, state: &State) -> bool {
-        !state.uncertain && !state.cache_dirty && state.cache == state.expected_cache()
+        !state.uncertain
+            && state.published == state.disk
+            && state.disk_fts == state.disk.record.indexed()
+            && state.published_search == state.published.record.indexed()
     }
 
     fn is_fair_edge(&self, _: &State, action: &Action, _: &State) -> bool {
-        // Faults may recur, but liveness assumes a restart with working cache I/O is possible.
         matches!(
             action,
-            Action::Transact(_, Commit::Success | Commit::Reject)
-                | Action::Reopen {
-                    can_write_cache: true
-                }
+            Action::Transact(_, Commit::Success | Commit::Reject) | Action::Reopen
         )
     }
 }
 
 #[test]
 fn store_index_safety_liveness_and_mutants() {
-    let clean = StoreIndexModel(Mutant::Clean);
+    let clean = SqliteStoreModel(Mutant::Clean);
     let safety = explore_bfs(&clean, MAX_STATES);
     let liveness = check_liveness(&clean, MAX_STATES);
-    eprintln!("store_index safety: {safety:?}; liveness: {liveness:?}");
+    eprintln!("sqlite_store safety: {safety:?}; liveness: {liveness:?}");
     assert!(matches!(safety, ModelOutcome::Pass { .. }), "{safety:?}");
     assert!(
         matches!(liveness, LivenessOutcome::Pass { .. }),
         "{liveness:?}"
     );
     for (mutant, expected) in [
-        (Mutant::KeepTrashedPostings, "live corpus"),
-        (Mutant::AcceptMissingPostings, "live corpus"),
-        (Mutant::KeepStaleCacheAfterWriteFailure, "cache retention"),
-        (Mutant::ForgetBlockedCache, "cache retention"),
+        (Mutant::KeepTrashedInFts, "FTS5 index disagrees"),
+        (Mutant::LeakUncertainSearch, "visible search disagrees"),
+        (Mutant::PublishAfterPreCommitIo, "published workspace disagrees"),
+        (Mutant::SkipUncertainLatch, "published workspace disagrees"),
     ] {
-        let outcome = explore_bfs(&StoreIndexModel(mutant), MAX_STATES);
+        let outcome = explore_bfs(&SqliteStoreModel(mutant), MAX_STATES);
         let ModelOutcome::InvariantViolation {
             violation, trace, ..
         } = outcome
@@ -429,7 +299,7 @@ fn store_index_safety_liveness_and_mutants() {
         };
         assert!(violation.contains(expected), "{mutant:?}: {violation}");
         eprintln!(
-            "store_index mutant {mutant:?}: {violation}, {} steps",
+            "sqlite_store mutant {mutant:?}: {violation}, {} steps",
             trace.len() - 1
         );
     }
@@ -472,7 +342,7 @@ fn product_store_refines_index_model_through_failures_and_restart() {
         .unwrap()
         .as_nanos();
     let path =
-        std::env::temp_dir().join(format!("koe-index-refine-{}-{nanos}", std::process::id()));
+        std::env::temp_dir().join(format!("koe-sqlite-refine-{}-{nanos}", std::process::id()));
     struct Cleanup(std::path::PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -488,51 +358,33 @@ fn product_store_refines_index_model_through_failures_and_restart() {
         })
         .unwrap();
 
-    let model = StoreIndexModel(Mutant::Clean);
+    let model = SqliteStoreModel(Mutant::Clean);
     let mut state = model.init()[0];
-    let cache_path = path.join(CACHE);
     for action in [
         Action::Transact(Change::Edit, Commit::Reject),
-        Action::Transact(Change::Edit, Commit::PrimaryIo),
-        Action::Transact(Change::Edit, Commit::CacheIo),
-        Action::Reopen {
-            can_write_cache: false,
-        },
+        Action::Transact(Change::Edit, Commit::PreCommitIo),
+        Action::Transact(Change::Edit, Commit::Success),
+        Action::Reopen,
         Action::Transact(Change::Trash, Commit::Success),
-        Action::Corrupt,
-        Action::Reopen {
-            can_write_cache: true,
-        },
+        Action::Reopen,
         Action::Transact(Change::Restore, Commit::Uncertain),
-        Action::Reopen {
-            can_write_cache: true,
-        },
-        Action::Transact(Change::Trash, Commit::CacheBlocked),
+        Action::Reopen,
+        Action::Transact(Change::Trash, Commit::Success),
         Action::Transact(Change::Purge, Commit::Success),
         Action::Transact(Change::Insert, Commit::Success),
-        Action::Corrupt,
-        Action::Reopen {
-            can_write_cache: true,
-        },
-        Action::RemoveCache,
-        Action::Reopen {
-            can_write_cache: true,
-        },
+        Action::Reopen,
         Action::Transact(Change::Preference, Commit::Success),
+        Action::Transact(Change::Edit, Commit::Uncertain),
+        Action::Reopen,
     ] {
         assert!(model.actions(&state).contains(&action), "{action:?}");
-        let cache_before = fs::read(&cache_path).ok();
-        let disk_before = fs::read(path.join(PRODUCT_WORKSPACE_FILE)).unwrap();
         if let Action::Transact(change, commit) = action {
             let fault = match commit {
-                Commit::PrimaryIo => Some(FsFaultPoint::AtomicRename),
+                Commit::PreCommitIo => Some(FsFaultPoint::AtomicRename),
                 Commit::Uncertain => Some(FsFaultPoint::StoreDirSync),
-                Commit::CacheIo | Commit::CacheBlocked => Some(FsFaultPoint::SearchIndexCacheWrite),
-                _ => None,
+                Commit::Success | Commit::Reject => None,
             };
             let _guard = fault.map(|point| arm_fs_fault(point, 0, "modeled transaction"));
-            let _unlink = (commit == Commit::CacheBlocked)
-                .then(|| arm_fs_fault(FsFaultPoint::SearchIndexCacheRemove, 0, "modeled unlink"));
             let result = store.transact(|workspace| {
                 apply_change(workspace, change, state.published.next(change).record)?;
                 if commit == Commit::Reject {
@@ -541,39 +393,33 @@ fn product_store_refines_index_model_through_failures_and_restart() {
                 Ok(())
             });
             match commit {
-                Commit::Success | Commit::CacheIo | Commit::CacheBlocked => result.unwrap(),
+                Commit::Success => result.unwrap(),
                 Commit::Reject => assert!(matches!(result, Err(StoreError::Domain(_)))),
-                Commit::PrimaryIo => assert!(matches!(result, Err(StoreError::Io(_)))),
-                Commit::Uncertain => assert!(matches!(result, Err(StoreError::CommitUncertain(_)))),
-            }
-            assert_eq!(
-                disk_before == fs::read(path.join(PRODUCT_WORKSPACE_FILE)).unwrap(),
-                matches!(commit, Commit::Reject | Commit::PrimaryIo)
-            );
-        } else {
-            match action {
-                Action::Reopen { can_write_cache } => {
-                    drop(store);
-                    let _guard = (!can_write_cache).then(|| {
-                        arm_fs_fault(FsFaultPoint::SearchIndexCacheWrite, 0, "modeled repair")
-                    });
-                    store = ProductStore::open(&path).unwrap();
+                Commit::PreCommitIo => assert!(matches!(result, Err(StoreError::Io(_)))),
+                Commit::Uncertain => {
+                    assert!(matches!(result, Err(StoreError::CommitUncertain(_))));
+                    assert!(matches!(
+                        store.transact(|w| {
+                            w.set_ble_auto_connect(!w.ble_auto_connect());
+                            Ok(())
+                        }),
+                        Err(StoreError::Unavailable)
+                    ));
                 }
-                Action::Corrupt => fs::write(&cache_path, b"corrupt").unwrap(),
-                Action::RemoveCache => fs::remove_file(&cache_path).unwrap(),
-                Action::Transact(..) | Action::OmitPostings => unreachable!(),
             }
+        } else {
+            drop(store);
+            store = ProductStore::open(&path).unwrap();
         }
 
-        // The injected sync error happens after rename, so this process observes the new file.
         let next = model.step(&state, &action)[0];
         model
             .check_invariants(Some(&state), Some(&action), &next)
             .unwrap();
         assert_eq!(store.requires_reopen(), next.uncertain, "{action:?}");
         assert_eq!(
-            store.last_record_encode_misses(),
-            usize::from(next.encode_misses),
+            store.last_record_write_count(),
+            usize::from(next.last_record_writes),
             "{action:?}"
         );
         assert_eq!(
@@ -599,26 +445,16 @@ fn product_store_refines_index_model_through_failures_and_restart() {
         );
         for text in [Text::Alpha, Text::Bravo] {
             let hits = store.search(&SearchScope::All, text.word(), 10).unwrap();
-            assert_eq!(!hits.is_empty(), next.index == Some(text), "{action:?}");
+            assert_eq!(
+                !hits.is_empty(),
+                next.published_search == Some(text),
+                "{action:?}"
+            );
         }
         assert_eq!(
             store.search(&SearchScope::All, "anchor", 10).unwrap().len(),
             1
         );
-        let cache_after = fs::read(&cache_path).ok();
-        match next.cache {
-            CacheFile::Missing => assert!(cache_after.is_none()),
-            CacheFile::Corrupt => assert_eq!(cache_after.as_deref(), Some(b"corrupt".as_slice())),
-            CacheFile::Snapshot { .. } => {
-                let bytes = cache_after.as_ref().unwrap();
-                assert!(!bytes.is_empty());
-                if next.cache == state.cache {
-                    assert_eq!(cache_after, cache_before, "{action:?}");
-                } else {
-                    assert_ne!(cache_after, cache_before, "{action:?}");
-                }
-            }
-        }
         state = next;
     }
 }

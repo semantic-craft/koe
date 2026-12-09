@@ -140,7 +140,8 @@ fn run() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let model = args.next().unwrap_or_else(|| "sensevoice-small".into());
     let all_day = args.next().as_deref() == Some("--all-day");
-    if workspace.join("product-workspace.json").exists() {
+    if workspace.join("product-workspace.json").exists() || workspace.join("workspace.db").exists()
+    {
         return Err(
             "use a fresh verification workspace; existing user data is not a test target".into(),
         );

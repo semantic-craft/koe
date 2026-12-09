@@ -1762,16 +1762,24 @@ fn reopen_handles_legacy_interrupted_json_without_stage_safely() {
             .unwrap();
     }
 
-    drop(ProductStore::open(&dir.0).unwrap());
-
-    let ws_path = dir.0.join(PRODUCT_WORKSPACE_FILE);
-    let mut raw: Value = serde_json::from_slice(&fs::read(&ws_path).unwrap()).unwrap();
+    let mut raw: Value = {
+        let store = ProductStore::open(&dir.0).unwrap();
+        serde_json::from_str(&store.export_json().unwrap()).unwrap()
+    };
     for rec in raw["records"].as_array_mut().unwrap() {
         let analysis = rec["analysis"].as_object_mut().unwrap();
         assert_eq!(analysis.get("state").and_then(Value::as_str), Some("interrupted"));
         analysis.remove("stage");
     }
-    fs::write(&ws_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    for name in [
+        "workspace.db",
+        "workspace.db-wal",
+        "workspace.db-shm",
+        "product-workspace.json.bak",
+    ] {
+        let _ = fs::remove_file(dir.0.join(name));
+    }
+    fs::write(dir.0.join(PRODUCT_WORKSPACE_FILE), serde_json::to_vec(&raw).unwrap()).unwrap();
 
     {
         let reopened = KoeRuntime::open(&dir.0).unwrap();
@@ -1803,7 +1811,15 @@ fn reopen_handles_legacy_interrupted_json_without_stage_safely() {
     }
 
     raw["provider"]["speech_engine"] = Value::String("cloud".into());
-    fs::write(&ws_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    for name in [
+        "workspace.db",
+        "workspace.db-wal",
+        "workspace.db-shm",
+        "product-workspace.json.bak",
+    ] {
+        let _ = fs::remove_file(dir.0.join(name));
+    }
+    fs::write(dir.0.join(PRODUCT_WORKSPACE_FILE), serde_json::to_vec(&raw).unwrap()).unwrap();
 
     let reopened_cloud = KoeRuntime::open(&dir.0).unwrap();
     let expected_cloud: std::collections::BTreeSet<String> =

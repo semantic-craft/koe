@@ -6,7 +6,7 @@ use std::sync::{
     Arc, Mutex,
 };
 
-use koe_client_services::product_store::{ProductStore, StoreError, PRODUCT_WORKSPACE_FILE};
+use koe_client_services::product_store::{ProductStore, StoreError, WORKSPACE_DB_FILE};
 use koe_engine::product::CredentialBinding;
 use koe_runtime::credentials::{CredentialError, CredentialStore};
 use koe_runtime::KoeRuntime;
@@ -493,14 +493,19 @@ impl CredentialStore for MockKeystore {
     fn create(&mut self, reference: &str, secret: &str) -> Result<(), CredentialError> {
         let mut g = self.0.lock().unwrap();
         if let Some(path) = &g.workspace_path {
-            if let Ok(raw) = fs::read_to_string(path) {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(arr) = v["provider"]["pending_credentials"].as_array() {
-                        if arr.iter().any(|x| x.as_str() == Some(reference)) {
-                            g.pending_observed_before_create.push(reference.to_owned());
-                        }
-                    }
-                }
+            let needle = format!("\"pending_credentials\":[\"{reference}\"]");
+            let found_in = |p: &std::path::Path| {
+                fs::read(p)
+                    .map(|bytes| {
+                        bytes
+                            .windows(needle.len())
+                            .any(|window| window == needle.as_bytes())
+                    })
+                    .unwrap_or(false)
+            };
+            let wal = path.with_file_name(format!("{WORKSPACE_DB_FILE}-wal"));
+            if found_in(path) || found_in(&wal) {
+                g.pending_observed_before_create.push(reference.to_owned());
             }
         }
         g.items.insert(reference.to_owned(), secret.to_owned());
@@ -707,7 +712,7 @@ fn credentials_real_code_trace_replay() {
     let dir = Sandbox::new("replay");
     let shared = Arc::new(Mutex::new(SharedKeystore {
         legacy_json: Some(json!({"qwen": "legacy-secret-0"}).to_string()),
-        workspace_path: Some(dir.0.join(PRODUCT_WORKSPACE_FILE)),
+        workspace_path: Some(dir.0.join(WORKSPACE_DB_FILE)),
         ..SharedKeystore::default()
     }));
 

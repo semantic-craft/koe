@@ -126,10 +126,10 @@ fn changed_ask_failure_waits_for_local_storage_then_unlocks_without_a_new_respon
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
     let operation = enqueue_answer_after_source_changed(&mut runtime);
-    let state = dir.0.join("product-workspace.json");
-    let backup = dir.0.join("ask-recovery-backup.json");
-    fs::rename(&state, &backup).unwrap();
-    fs::create_dir(&state).unwrap();
+    let block = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked storage",
+    );
     runtime.poll_provider();
     assert_eq!(
         runtime.store_state().pending_ask.unwrap().operation,
@@ -142,8 +142,7 @@ fn changed_ask_failure_waits_for_local_storage_then_unlocks_without_a_new_respon
         "the received answer was discarded before its failure status could be saved"
     );
 
-    fs::remove_dir(&state).unwrap();
-    fs::rename(&backup, &state).unwrap();
+    drop(block);
     runtime.poll_provider();
     assert_failed_and_unlocked(&runtime);
     assert!(runtime.processing.test_completed_is_empty());

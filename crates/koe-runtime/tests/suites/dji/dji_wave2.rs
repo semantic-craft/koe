@@ -585,9 +585,22 @@ fn legacy_slotless_tx2_accepts_a_later_tx1_backup() {
     drop(rt);
 
     // Pre-upgrade stores named even a TX2 backup dji_backup and had no slot metadata.
-    let store = tmp.0.join("product-workspace.json");
-    let json = fs::read_to_string(&store).unwrap().replace("dji_backup_tx2", "dji_backup");
-    fs::write(store, json).unwrap();
+    let json = {
+        let store = koe_client_services::product_store::ProductStore::open(&tmp.0).unwrap();
+        store
+            .export_json()
+            .unwrap()
+            .replace("dji_backup_tx2", "dji_backup")
+    };
+    for name in [
+        "workspace.db",
+        "workspace.db-wal",
+        "workspace.db-shm",
+        "product-workspace.json.bak",
+    ] {
+        let _ = fs::remove_file(tmp.0.join(name));
+    }
+    fs::write(tmp.0.join("product-workspace.json"), json).unwrap();
     let prefs = tmp.0.join("dji-preferences.json");
     let mut saved: Value = serde_json::from_slice(&fs::read(&prefs).unwrap()).unwrap();
     saved["importedTxMeta"] = json!({});

@@ -78,9 +78,10 @@ struct CredentialsTests {
         #expect(reopened.snapshot.provider.deepseekConfigured)
         #expect(reopened.snapshot.provider.configured)
         #expect(reopened.snapshot.provider.model == "deepseek-flash")
-        let data = try Data(contentsOf: root.appendingPathComponent("product-workspace.json"))
-        #expect(!String(decoding: data, as: UTF8.self).contains("fixture-only-secret"))
-        #expect(!String(decoding: data, as: UTF8.self).contains("fixture-ds-secret"))
+        let dbBytes = try workspaceDbFamilyBytes(root)
+        #expect(!dbBytes.isEmpty)
+        #expect(dbBytes.range(of: Data("fixture-only-secret".utf8)) == nil)
+        #expect(dbBytes.range(of: Data("fixture-ds-secret".utf8)) == nil)
         let snapshot = try JSONEncoder().encode(reopened.snapshot)
         #expect(!String(decoding: snapshot, as: UTF8.self).contains("fixture-only-secret"))
         #expect(!String(decoding: snapshot, as: UTF8.self).contains("fixture-ds-secret"))
@@ -117,17 +118,29 @@ struct CredentialsTests {
         neighbour.send(.configureProvider(apiKey: "other-fixture-secret", model: "other-model"))
         #expect(neighbour.snapshot.provider.qwenConfigured)
         neighbour.shutdown()
-        let file = root.appendingPathComponent("product-workspace.json")
-        let crashed = OSAllocatedUnfairLock<Data?>(initialState: nil)
-        vault.afterCreate = { crashed.withLock { $0 = try? Data(contentsOf: file) } }
+        let dbNames = ["workspace.db", "workspace.db-wal", "workspace.db-shm"]
+        let crashed = OSAllocatedUnfairLock<[String: Data]>(initialState: [:])
+        vault.afterCreate = {
+            var snap: [String: Data] = [:]
+            for name in dbNames {
+                if let bytes = try? Data(contentsOf: root.appendingPathComponent(name)) {
+                    snap[name] = bytes
+                }
+            }
+            let snapshot = snap
+            crashed.withLock { $0 = snapshot }
+        }
         let first = HostSessionStore(workspacePath: root.path, credentials: vault)
         first.send(.configureProvider(apiKey: "orphan-fixture-secret", model: "fixture-model"))
         #expect(first.snapshot.provider.qwenConfigured)
         first.shutdown()
         vault.afterCreate = nil
-        // Replay the disk state captured at the moment the item was created.
-        try? FileManager.default.removeItem(at: file)
-        if let crashedData = crashed.withLock({ $0 }) { try crashedData.write(to: file) }
+        for name in dbNames {
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(name))
+        }
+        for (name, bytes) in crashed.withLock({ $0 }) {
+            try bytes.write(to: root.appendingPathComponent(name))
+        }
         #expect(vault.items.values.contains("orphan-fixture-secret"))
         let reopened = HostSessionStore(workspacePath: root.path, credentials: vault)
         defer { reopened.shutdown() }
@@ -195,9 +208,10 @@ struct CredentialsTests {
         defer { reopened.shutdown() }
         #expect(reopened.snapshot.provider.qwenConfigured)
         #expect(reopened.snapshot.provider.configured)
-        let workspace = try String(contentsOf: root.appendingPathComponent("product-workspace.json"), encoding: .utf8)
-        #expect(!workspace.contains("environment-fixture-secret"))
-        #expect(!workspace.contains("environment-deepseek-secret"))
+        let dbBytes = try workspaceDbFamilyBytes(root)
+        #expect(!dbBytes.isEmpty)
+        #expect(dbBytes.range(of: Data("environment-fixture-secret".utf8)) == nil)
+        #expect(dbBytes.range(of: Data("environment-deepseek-secret".utf8)) == nil)
         let snapshot = try JSONEncoder().encode(reopened.snapshot)
         #expect(!String(decoding: snapshot, as: UTF8.self).contains("environment-fixture-secret"))
         #expect(!String(decoding: snapshot, as: UTF8.self).contains("environment-deepseek-secret"))
@@ -418,5 +432,16 @@ struct CredentialsTests {
         }
         #expect(backend.accessibilities.allSatisfy { $0 == .platformDefault })
         #expect(backend.interactiveFlags.contains(true))
+    }
+
+    private func workspaceDbFamilyBytes(_ root: URL) throws -> Data {
+        var combined = Data()
+        for name in ["workspace.db", "workspace.db-wal", "workspace.db-shm"] {
+            let url = root.appendingPathComponent(name)
+            if FileManager.default.fileExists(atPath: url.path) {
+                combined.append(try Data(contentsOf: url))
+            }
+        }
+        return combined
     }
 }

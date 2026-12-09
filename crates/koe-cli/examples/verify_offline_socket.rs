@@ -245,8 +245,8 @@ fn run() -> Result<(), String> {
         Some("--all-day") if args.next().is_none() => true,
         Some(_) => return Err(usage.into()),
     };
-    if ws.join("product-workspace.json").exists() {
-        return Err("refusing existing product-workspace.json".into());
+    if ws.join("product-workspace.json").exists() || ws.join("workspace.db").exists() {
+        return Err("refusing existing workspace state".into());
     }
     fs::create_dir_all(&ws).map_err(|e| e.to_string())?;
     let sock_path = resolve_bridge_socket_path(&ws).ok_or("invalid socket path")?;

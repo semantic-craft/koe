@@ -175,6 +175,26 @@ struct MigrationDto {
     summaries: Vec<ImportedSummaryDto>,
 }
 
+impl From<MigrationDto> for MigrationReceipt {
+    fn from(m: MigrationDto) -> Self {
+        Self {
+            fingerprint: m.fingerprint,
+            archive: m.archive,
+            record_ids: m.record_ids,
+            pending: m.pending,
+            summaries: m
+                .summaries
+                .into_iter()
+                .map(|s| ImportedSummary {
+                    record_id: s.record_id,
+                    slot: s.slot,
+                    text: s.text,
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImportedSummaryDto {
@@ -226,6 +246,38 @@ struct RecordDto {
     live_summary: Option<AnalysisDto>,
     final_keys: BTreeMap<String, u32>,
     completed_request: Option<KeyDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordMetadataDto {
+    #[serde(default)]
+    speech_engine: Option<String>,
+    #[serde(default)]
+    speech_model_id: Option<String>,
+    #[serde(default)]
+    capture_lanes: Vec<CaptureLaneDto>,
+    bookmarks: Vec<u64>,
+    highlighted_segments: Vec<u32>,
+    analysis: AnalysisDto,
+    #[serde(default)]
+    live_summary: Option<AnalysisDto>,
+    final_keys: BTreeMap<String, u32>,
+    completed_request: Option<KeyDto>,
+}
+
+#[derive(Serialize)]
+struct RecordMetadataRef<'a> {
+    speech_engine: Option<&'static str>,
+    speech_model_id: Option<&'a str>,
+    capture_lanes: CaptureLanesSeq<'a>,
+    bookmarks: &'a [u64],
+    highlighted_segments: HighlightedSegmentsSeq<'a>,
+    analysis: AnalysisRef<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live_summary: Option<AnalysisRef<'a>>,
+    final_keys: FinalKeysMap<'a>,
+    completed_request: Option<KeyRef<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -351,6 +403,25 @@ struct AskDto {
     scope: Option<String>,
     pending: Option<RequestDto>,
     last_operation: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskSessionOnlyDto {
+    id: String,
+    created_at: u64,
+    messages: Vec<MessageDto>,
+    draft: String,
+    in_flight: bool,
+}
+
+#[derive(Serialize)]
+struct AskSessionOnlyRef<'a> {
+    id: &'a str,
+    created_at: u64,
+    messages: MessagesSeq<'a>,
+    draft: &'a str,
+    in_flight: bool,
 }
 
 #[derive(Deserialize)]
@@ -1015,12 +1086,7 @@ struct EvidenceRef<'a> {
     start_ms: u64,
 }
 
-pub(super) type RecordJsonCache = BTreeMap<RecordId, (u64, Box<[u8]>)>;
-
-pub(super) fn encode(
-    workspace: &ProductWorkspace,
-    cache: &RecordJsonCache,
-) -> Result<(Vec<u8>, RecordJsonCache), StoreError> {
+pub(super) fn encode_canonical(workspace: &ProductWorkspace) -> Result<Vec<u8>, StoreError> {
     let mut bytes = serde_json::to_vec(&WorkspaceHeadRef {
         provider: Some(ProviderRef::from_config(workspace.provider_configuration())),
         ble_auto_connect: workspace.ble_auto_connect(),
@@ -1031,26 +1097,15 @@ pub(super) fn encode(
         next_operation: workspace.next_operation(),
     })
     .map_err(|e| invalid(e.to_string()))?;
-    // Splice compact objects so unchanged records keep their exact serialized bytes.
     bytes.pop();
     bytes.extend_from_slice(b",\"records\":[");
-
-    let mut updates = RecordJsonCache::new();
-    for (i, (id, record)) in workspace.records().iter().enumerate() {
+    for (i, (_, record)) in workspace.records().iter().enumerate() {
         if i != 0 {
             bytes.push(b',');
         }
-        let version = workspace
-            .record_version(id)
-            .ok_or_else(|| invalid("录音缺少内存版本"))?;
-        if let Some((_, raw)) = cache.get(id).filter(|(cached, _)| *cached == version) {
-            bytes.extend_from_slice(raw);
-        } else {
-            let raw = serde_json::to_vec(&RecordRef::from_record(record))
-                .map_err(|e| invalid(e.to_string()))?;
-            bytes.extend_from_slice(&raw);
-            updates.insert(id.clone(), (version, raw.into_boxed_slice()));
-        }
+        let raw = serde_json::to_vec(&RecordRef::from_record(record))
+            .map_err(|e| invalid(e.to_string()))?;
+        bytes.extend_from_slice(&raw);
     }
     bytes.extend_from_slice(b"],");
 
@@ -1070,7 +1125,7 @@ pub(super) fn encode(
     })
     .map_err(|e| invalid(e.to_string()))?;
     bytes.extend_from_slice(&tail[1..]);
-    Ok((bytes, updates))
+    Ok(bytes)
 }
 
 pub(super) fn decode(raw: &str) -> Result<ProductWorkspace, StoreError> {
@@ -1089,25 +1144,7 @@ pub(super) fn decode(raw: &str) -> Result<ProductWorkspace, StoreError> {
     let state = PersistedWorkspaceState {
         provider_configuration: dto.provider.map(Into::into).unwrap_or_default(),
         ble_auto_connect: dto.ble_auto_connect,
-        migrations: dto
-            .migrations
-            .into_iter()
-            .map(|m| MigrationReceipt {
-                fingerprint: m.fingerprint,
-                archive: m.archive,
-                record_ids: m.record_ids,
-                pending: m.pending,
-                summaries: m
-                    .summaries
-                    .into_iter()
-                    .map(|s| ImportedSummary {
-                        record_id: s.record_id,
-                        slot: s.slot,
-                        text: s.text,
-                    })
-                    .collect(),
-            })
-            .collect(),
+        migrations: dto.migrations.into_iter().map(Into::into).collect(),
         purged_bean_file_ids,
         revision: dto.revision,
         next_operation: dto.next_operation,
@@ -1138,6 +1175,179 @@ pub(super) fn decode(raw: &str) -> Result<ProductWorkspace, StoreError> {
         last_ask_operation: dto.ask.last_operation,
     };
     ProductWorkspace::restore_persisted(state).map_err(|e| invalid(e.to_string()))
+}
+
+pub(super) type EncodedMetaBlobs = (String, String, String, Option<String>, String, String);
+
+pub(super) fn encode_meta_blobs(
+    workspace: &ProductWorkspace,
+) -> Result<EncodedMetaBlobs, StoreError> {
+    let provider = serde_json::to_string(&ProviderRef::from_config(
+        workspace.provider_configuration(),
+    ))
+    .map_err(|e| invalid(e.to_string()))?;
+    let ask_scope = serde_json::to_string(&encode_scope_ref(workspace.ask_scope()))
+        .map_err(|e| invalid(e.to_string()))?;
+    let session = workspace.ask_session();
+    let ask_session = serde_json::to_string(&AskSessionOnlyRef {
+        id: session.id.as_str(),
+        created_at: session.created_at_epoch_sec,
+        messages: MessagesSeq(session.messages.as_slice()),
+        draft: session.draft.as_str(),
+        in_flight: session.in_flight,
+    })
+    .map_err(|e| invalid(e.to_string()))?;
+    let pending_ask = workspace
+        .pending_ask()
+        .map(|req| serde_json::to_string(&RequestRef::from_request(req)))
+        .transpose()
+        .map_err(|e| invalid(e.to_string()))?;
+    let purged = serde_json::to_string(workspace.purged_bean_file_ids())
+        .map_err(|e| invalid(e.to_string()))?;
+    let migrations = serde_json::to_string(&MigrationsSeq(workspace.migrations()))
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok((
+        provider,
+        ask_scope,
+        ask_session,
+        pending_ask,
+        purged,
+        migrations,
+    ))
+}
+
+pub(super) fn decode_meta_blobs(
+    blobs: (&str, &str, &str, Option<&str>, &str, &str),
+    scalars: (u64, u64, bool, Option<u64>),
+    records: Vec<PersistedProductRecord>,
+    items: Vec<SourcedItem>,
+) -> Result<ProductWorkspace, StoreError> {
+    let (provider_json, ask_scope_json, ask_session_json, pending_ask_json, purged_json, mig_json) =
+        blobs;
+    let (revision, next_operation, ble_auto_connect, last_ask_operation) = scalars;
+    let provider: ProviderDto =
+        serde_json::from_str(provider_json).map_err(|e| invalid(e.to_string()))?;
+    let scope_raw: Option<String> =
+        serde_json::from_str(ask_scope_json).map_err(|e| invalid(e.to_string()))?;
+    let session_dto: AskSessionOnlyDto =
+        serde_json::from_str(ask_session_json).map_err(|e| invalid(e.to_string()))?;
+    let pending_ask = pending_ask_json
+        .map(|raw| {
+            serde_json::from_str::<RequestDto>(raw)
+                .map_err(|e| invalid(e.to_string()))
+                .and_then(RequestDto::into_request)
+        })
+        .transpose()?;
+    let purged_vec: Vec<u32> =
+        serde_json::from_str(purged_json).map_err(|e| invalid(e.to_string()))?;
+    let migrations_dto: Vec<MigrationDto> =
+        serde_json::from_str(mig_json).map_err(|e| invalid(e.to_string()))?;
+    let state = PersistedWorkspaceState {
+        provider_configuration: provider.into(),
+        ble_auto_connect,
+        migrations: migrations_dto.into_iter().map(Into::into).collect(),
+        purged_bean_file_ids: purged_vec.into_iter().collect(),
+        revision,
+        next_operation,
+        records,
+        items,
+        ask_session: AskSession {
+            id: session_dto.id,
+            created_at_epoch_sec: session_dto.created_at,
+            draft: session_dto.draft,
+            in_flight: session_dto.in_flight,
+            messages: session_dto
+                .messages
+                .into_iter()
+                .map(MessageDto::into_message)
+                .collect::<Result<_, _>>()?,
+        },
+        ask_scope: decode_scope(scope_raw),
+        pending_ask,
+        last_ask_operation,
+    };
+    ProductWorkspace::restore_persisted(state).map_err(|e| invalid(e.to_string()))
+}
+
+pub(super) fn encode_record_metadata(record: &ProductRecord) -> Result<String, StoreError> {
+    serde_json::to_string(&RecordMetadataRef {
+        speech_engine: record.speech_engine.as_ref().map(SpeechEngine::as_str),
+        speech_model_id: match &record.speech_engine {
+            Some(SpeechEngine::Downloaded(id)) => Some(id.as_str()),
+            _ => None,
+        },
+        capture_lanes: CaptureLanesSeq(record.capture_lanes.as_slice()),
+        bookmarks: record.aggregate.bookmarks.as_slice(),
+        highlighted_segments: HighlightedSegmentsSeq(&record.highlighted_segments),
+        analysis: AnalysisRef::from_analysis(&record.analysis),
+        live_summary: (record.live_summary != AnalysisState::Idle)
+            .then(|| AnalysisRef::from_analysis(&record.live_summary)),
+        final_keys: FinalKeysMap(record.final_keys()),
+        completed_request: record.completed_request().map(KeyRef::from_key),
+    })
+    .map_err(|e| invalid(e.to_string()))
+}
+
+pub(super) fn apply_record_metadata(
+    raw: &str,
+    expected_analysis_kind: &str,
+    out: &mut PersistedProductRecord,
+) -> Result<(), StoreError> {
+    let dto: RecordMetadataDto = serde_json::from_str(raw).map_err(|e| invalid(e.to_string()))?;
+    for timestamp in dto.bookmarks {
+        out.aggregate.add_bookmark(timestamp);
+    }
+    let analysis = dto.analysis.into_analysis()?;
+    let actual_kind = match &analysis {
+        AnalysisState::Idle => "idle",
+        AnalysisState::Pending { .. } => "pending",
+        AnalysisState::Ready { .. } => "ready",
+        AnalysisState::Failed { .. } => "failed",
+        AnalysisState::Interrupted { .. } => "interrupted",
+    };
+    if actual_kind != expected_analysis_kind {
+        return Err(invalid("record analysis_kind does not match metadata_json"));
+    }
+    out.analysis = analysis;
+    out.live_summary = dto
+        .live_summary
+        .map(AnalysisDto::into_analysis)
+        .transpose()?
+        .unwrap_or_default();
+    out.highlighted_segments = dto
+        .highlighted_segments
+        .into_iter()
+        .map(|id| SegmentId::new(id).ok_or_else(|| invalid("invalid highlight segment id")))
+        .collect::<Result<_, _>>()?;
+    out.capture_lanes = dto.capture_lanes.into_iter().map(Into::into).collect();
+    out.speech_engine = parse_speech_engine(dto.speech_engine.as_deref(), dto.speech_model_id)?;
+    out.final_keys = dto
+        .final_keys
+        .into_iter()
+        .map(|(key, id)| {
+            Ok((
+                key,
+                SegmentId::new(id).ok_or_else(|| invalid("invalid final segment id"))?,
+            ))
+        })
+        .collect::<Result<_, StoreError>>()?;
+    out.completed_request = dto.completed_request.map(KeyDto::into_key);
+    Ok(())
+}
+
+fn parse_speech_engine(
+    engine: Option<&str>,
+    model_id: Option<String>,
+) -> Result<Option<SpeechEngine>, StoreError> {
+    match engine {
+        Some("apple_speech") => Ok(Some(SpeechEngine::AppleSpeech)),
+        Some("cloud") => Ok(Some(SpeechEngine::Cloud)),
+        Some("downloaded") => Ok(Some(SpeechEngine::Downloaded(
+            model_id.ok_or_else(|| invalid("missing speech model"))?,
+        ))),
+        None => Ok(None),
+        _ => Err(invalid("invalid speech engine")),
+    }
 }
 
 impl RecordDto {
@@ -1220,16 +1430,8 @@ impl RecordDto {
             .transpose()?
             .unwrap_or_default();
         let capture_lanes = self.capture_lanes.into_iter().map(Into::into).collect();
-        let speech_engine = match self.speech_engine.as_deref() {
-            Some("apple_speech") => Some(SpeechEngine::AppleSpeech),
-            Some("cloud") => Some(SpeechEngine::Cloud),
-            Some("downloaded") => Some(SpeechEngine::Downloaded(
-                self.speech_model_id
-                    .ok_or_else(|| invalid("missing speech model"))?,
-            )),
-            None => None,
-            _ => return Err(invalid("invalid speech engine")),
-        };
+        let speech_engine =
+            parse_speech_engine(self.speech_engine.as_deref(), self.speech_model_id)?;
         let parsed_mode = match self.mode.as_deref().map(str::trim) {
             Some("dictation") => Some(RecordMode::QuickNote),
             Some(raw_mode) => {

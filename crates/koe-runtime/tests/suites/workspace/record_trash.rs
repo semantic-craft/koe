@@ -629,10 +629,10 @@ fn active_microphone_ble_and_cloud_guards_block_trash_and_preserve_staging_asset
     );
     assert!(mic_staging.exists() && sys_staging.exists());
 
-    let ws_json = dir.0.join("product-workspace.json");
-    let backup_json = dir.0.join("backup-workspace.json");
-    fs::rename(&ws_json, &backup_json).unwrap();
-    fs::create_dir(&ws_json).unwrap();
+    let block = koe_client_base::fault_injection::arm_persistent_fs_fault(
+        koe_client_base::fault_injection::FsFaultPoint::AtomicRename,
+        "simulated blocked storage",
+    );
 
     dispatch_ok(
         &mut runtime,
@@ -671,8 +671,7 @@ fn active_microphone_ble_and_cloud_guards_block_trash_and_preserve_staging_asset
     );
     assert!(reject_save_err_mic["error"].is_string());
 
-    fs::remove_dir(&ws_json).unwrap();
-    fs::rename(&backup_json, &ws_json).unwrap();
+    drop(block);
     dispatch_ok(&mut runtime, json!({"type": "retry_microphone_save"}), NOW);
     assert!(runtime.snapshot(NOW)["microphone"].is_null());
 

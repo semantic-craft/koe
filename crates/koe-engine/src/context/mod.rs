@@ -19,6 +19,6 @@ pub use citations::{
     cited_labels, relabel_citations, render_source_lines, SourceLine, SourcePointer,
 };
 pub use index::{
-    rank_texts, ContextSearchIndex, ScoringMode, SearchHit, WorkspaceSearchHit,
-    WorkspaceSearchIndex,
+    rank_texts, tokenize_for_index, tokenize_for_query, ContextSearchIndex, ScoringMode, SearchHit,
+    WorkspaceSearchHit, WorkspaceSearchIndex,
 };

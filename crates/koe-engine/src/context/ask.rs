@@ -439,25 +439,15 @@ impl AskSession {
         selected
     }
 
-    fn plan_answer_for_last_question(
-        &mut self,
-        now_epoch_sec: u64,
-        scope: AskScope,
-        history_scope: (Option<&str>, impl Fn(&SourceLine) -> bool),
-        retrieve: impl FnOnce(&str, Option<&str>) -> Vec<SourceLine>,
-    ) -> AskStepOutcome {
-        let Some(last_user) = self.messages.last() else {
-            return AskStepOutcome::Ignored;
-        };
-        let question = last_user.text.clone();
-        let (record_scope, is_live) = history_scope;
-        let earlier = &self.messages[..self.messages.len() - 1];
-        let history: Vec<_> = earlier
+    fn eligible_history<'a>(
+        earlier: &'a [AskMessage],
+        record_scope: Option<&str>,
+    ) -> Vec<&'a AskMessage> {
+        earlier
             .iter()
             .enumerate()
             .filter_map(|(index, message)| {
                 if let Some(record_id) = record_scope {
-                    // User turns have no sources. Attribute them via the answer that followed.
                     let answer = match message.role {
                         AskRole::User => earlier.get(index + 1)?,
                         AskRole::Koe => message,
@@ -475,18 +465,54 @@ impl AskSession {
                 }
                 Some(message)
             })
-            .collect();
-        let previous = is_followup_question(&question).then(|| {
-            history
-                .iter()
-                .rev()
-                .filter(|m| m.role == AskRole::User)
-                .take(2)
-                .map(|m| m.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        });
-        let previous = previous.as_deref().filter(|text| !text.is_empty());
+            .collect()
+    }
+
+    fn followup_previous(history: &[&AskMessage], question: &str) -> Option<String> {
+        is_followup_question(question)
+            .then(|| {
+                history
+                    .iter()
+                    .rev()
+                    .filter(|m| m.role == AskRole::User)
+                    .take(2)
+                    .map(|m| m.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|text| !text.is_empty())
+    }
+
+    #[must_use]
+    pub(crate) fn followup_expanded_query(
+        &self,
+        record_scope: Option<&str>,
+        question: &str,
+    ) -> Option<String> {
+        let trimmed = question.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let history = Self::eligible_history(&self.messages, record_scope);
+        Self::followup_previous(&history, trimmed).map(|prev| format!("{trimmed} {prev}"))
+    }
+
+    fn plan_answer_for_last_question(
+        &mut self,
+        now_epoch_sec: u64,
+        scope: AskScope,
+        history_scope: (Option<&str>, impl Fn(&SourceLine) -> bool),
+        retrieve: impl FnOnce(&str, Option<&str>) -> Vec<SourceLine>,
+    ) -> AskStepOutcome {
+        let Some(last_user) = self.messages.last() else {
+            return AskStepOutcome::Ignored;
+        };
+        let question = last_user.text.clone();
+        let (record_scope, is_live) = history_scope;
+        let earlier = &self.messages[..self.messages.len() - 1];
+        let history = Self::eligible_history(earlier, record_scope);
+        let previous = Self::followup_previous(&history, &question);
+        let previous = previous.as_deref();
         let candidate_sources = retrieve(&question, previous);
 
         let gaps = scope.gap_notices();
