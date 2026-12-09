@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use koe_client_providers::{OfflineSpeechEvent, OfflineSpeechWorker};
+use koe_client_providers::{OfflineSpeechEvent, OfflineSpeechWorker, WakeupSignal};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().collect();
@@ -20,7 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let samples = wav.samples::<i16>().collect::<Result<Vec<_>, _>>()?;
     println!("audio_samples={} sample_rate=16000", samples.len());
-    let worker = OfflineSpeechWorker::new(PathBuf::from(&args[1]))?;
+    let worker = OfflineSpeechWorker::new(PathBuf::from(&args[1]), WakeupSignal::new())?;
     worker.prepare(&args[2])?;
     let deadline = Instant::now() + Duration::from_secs(20 * 60);
     let mut submitted = false;

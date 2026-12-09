@@ -8,16 +8,39 @@ use crate::{
     koe_host_session_ingest_dji_usb, koe_host_session_ingest_pcm, koe_host_session_poll_timers,
     koe_host_session_report_playback_progress, koe_host_session_snapshot_json,
 };
-use koe_runtime::KoeRuntime;
+use koe_runtime::{KoeRuntime, WakeupSignal};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     ffi::{CStr, CString, c_char},
     path::Path,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
+thread_local! {
+    static IN_WAKEUP_CALLBACK: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) struct WakeupReentrancyGuard;
+
+impl WakeupReentrancyGuard {
+    pub(crate) fn enter() -> Option<Self> {
+        IN_WAKEUP_CALLBACK.with(|active| (!active.replace(true)).then_some(Self))
+    }
+}
+
+impl Drop for WakeupReentrancyGuard {
+    fn drop(&mut self) {
+        IN_WAKEUP_CALLBACK.with(|active| active.set(false));
+    }
+}
+
+pub(crate) fn in_host_callback() -> bool {
+    crate::credentials::in_credential_callback() || IN_WAKEUP_CALLBACK.with(Cell::get)
+}
+
 pub(crate) fn guarded<T: Default>(operation: impl FnOnce() -> T) -> T {
-    if crate::credentials::in_credential_callback() {
+    if in_host_callback() {
         return T::default();
     }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)).unwrap_or_default()
@@ -40,10 +63,15 @@ pub(crate) unsafe fn read_string(pointer: *const c_char) -> Option<String> {
     }
 }
 
+struct SessionEntry {
+    runtime: Arc<Mutex<Option<KoeRuntime>>>,
+    wakeup: WakeupSignal,
+}
+
 #[derive(Default)]
 struct Sessions {
     next: u64,
-    entries: BTreeMap<u64, Arc<Mutex<Option<KoeRuntime>>>>,
+    entries: BTreeMap<u64, SessionEntry>,
     #[cfg(feature = "local-bridge")]
     bridges: BTreeMap<u64, local_bridge::BridgeServer>,
 }
@@ -61,14 +89,22 @@ pub(crate) fn with_session<R>(
     handle: u64,
     op: impl FnOnce(&mut KoeRuntime) -> R,
 ) -> Option<R> {
-    if crate::credentials::in_credential_callback() {
+    if in_host_callback() {
         return None;
     }
-    let entry = {
+    let runtime = {
         let table = lock_sessions();
-        Arc::clone(table.entries.get(&handle)?)
+        Arc::clone(&table.entries.get(&handle)?.runtime)
     };
-    crate::with_runtime(&entry, op)
+    crate::with_runtime(&runtime, op)
+}
+
+pub(crate) fn session_wakeup(handle: u64) -> Option<WakeupSignal> {
+    if in_host_callback() {
+        return None;
+    }
+    let table = lock_sessions();
+    Some(table.entries.get(&handle)?.wakeup.clone())
 }
 
 #[allow(unsafe_code)]
@@ -94,16 +130,23 @@ pub(crate) unsafe fn ingest_bounded_bytes(
 }
 
 pub(crate) fn register_session(workspace: &Path, runtime: KoeRuntime) -> u64 {
-    let entry = Arc::new(Mutex::new(Some(runtime)));
+    let wakeup = runtime.wakeup_signal();
+    let runtime = Arc::new(Mutex::new(Some(runtime)));
     let handle = {
         let mut table = lock_sessions();
         table.next = table.next.saturating_add(1);
         let id = table.next;
-        table.entries.insert(id, Arc::clone(&entry));
+        table.entries.insert(
+            id,
+            SessionEntry {
+                runtime: Arc::clone(&runtime),
+                wakeup: wakeup.clone(),
+            },
+        );
         id
     };
     #[cfg(feature = "local-bridge")]
-    if let Some(bridge) = local_bridge::BridgeServer::start(entry, workspace) {
+    if let Some(bridge) = local_bridge::BridgeServer::start(runtime, wakeup, workspace) {
         let mut table = lock_sessions();
         if table.entries.contains_key(&handle) {
             table.bridges.insert(handle, bridge);
@@ -113,12 +156,12 @@ pub(crate) fn register_session(workspace: &Path, runtime: KoeRuntime) -> u64 {
         }
     }
     #[cfg(not(feature = "local-bridge"))]
-    let _ = workspace;
+    let _ = (workspace, runtime, wakeup);
     handle
 }
 
 pub(crate) fn remove_session(handle: u64) -> bool {
-    if crate::credentials::in_credential_callback() {
+    if in_host_callback() {
         return false;
     }
     #[cfg(feature = "local-bridge")]
@@ -130,14 +173,21 @@ pub(crate) fn remove_session(handle: u64) -> bool {
         }
         (table.entries.remove(&handle), bridge)
     };
-    #[cfg(feature = "local-bridge")]
-    drop(removed_bridge);
     #[cfg(not(feature = "local-bridge"))]
     let removed_entry = lock_sessions().entries.remove(&handle);
     let Some(entry) = removed_entry else {
+        #[cfg(feature = "local-bridge")]
+        drop(removed_bridge);
         return false;
     };
-    let runtime = entry.lock().unwrap_or_else(PoisonError::into_inner).take();
+    entry.wakeup.close();
+    #[cfg(feature = "local-bridge")]
+    drop(removed_bridge);
+    let runtime = entry
+        .runtime
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
     drop(runtime);
     true
 }
@@ -329,6 +379,12 @@ impl HostSessionGuard {
     #[must_use]
     pub fn poll_timers(&self, elapsed_ms: u64, now: u64) -> u64 {
         koe_host_session_poll_timers(self.0, elapsed_ms, now)
+    }
+
+    /// Returns milliseconds until the next active deadline, or `None` when completely idle.
+    #[must_use]
+    pub fn next_timer_delay_ms(&self, now: u64) -> Option<u64> {
+        guarded(|| with_session(self.0, |rt| rt.next_timer_delay_ms(crate::now(now))).flatten())
     }
 
     /// Drains queued outbound BLE frames through the binary C ABI.

@@ -12,7 +12,7 @@ use crate::speech::{merge_segments, SpeakerEnergy};
 use crate::{KoeRuntime, RuntimeError};
 use koe_client_providers::{
     AsrTransportMode, ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput, ProviderPool,
-    ProviderRequest, ProviderTask, ThinkingMode,
+    ProviderRequest, ProviderTask, ThinkingMode, WakeupSignal,
 };
 use koe_client_services::capture_asset::CaptureAsset;
 use koe_client_services::product_store::{ProductStore, RecordHeader, RecordQuery, StoreError};
@@ -189,9 +189,12 @@ struct ProviderJobSpec<'a> {
 }
 
 impl ProcessingHub {
-    pub(crate) fn open(credentials: Box<dyn credentials::CredentialStore>) -> Result<Self, String> {
+    pub(crate) fn open(
+        credentials: Box<dyn credentials::CredentialStore>,
+        wakeup: WakeupSignal,
+    ) -> Result<Self, String> {
         Ok(Self {
-            provider: ProviderPool::new()?,
+            provider: ProviderPool::with_wakeup(wakeup)?,
             app_update: Default::default(),
             settings: Default::default(),
             credentials,
@@ -202,6 +205,60 @@ impl ProcessingHub {
             auto_summarize: BTreeSet::new(),
             summary_validation_retried: BTreeSet::new(),
             audio_policy_error: None,
+        })
+    }
+
+    pub(crate) fn has_ready_work(
+        &self,
+        store: &ProductStore,
+        device: &DeviceHub,
+        speech: &crate::speech::SpeechState,
+        quitting: bool,
+        replay_mode: bool,
+        cloud_upload_err: bool,
+    ) -> bool {
+        if self.provider.has_pending_events() || !self.completed.is_empty() {
+            return true;
+        }
+        if quitting || replay_mode {
+            return false;
+        }
+        if !self.auto_summarize.is_empty()
+            && self.text_provider_configured_for(store)
+            && (!self.has_pending_in_lane(ProviderLane::Summary)
+                || self
+                    .pending
+                    .values()
+                    .any(|work| self.is_stale_summary(store, work)))
+        {
+            return true;
+        }
+        if self.auto_transcribe.is_empty() {
+            return false;
+        }
+        let audio_busy = self.audio_lane_busy();
+        let active_asr_key_empty = self.active_asr_key_for(store).is_empty();
+        let cloud_asr_configured = self.cloud_asr_configured_for(store);
+        let dji_importing = device.view().dji_case_importing;
+        let configured = &store.state().provider.speech_engine;
+        self.auto_transcribe.iter().any(|id| {
+            let engine = store.record_header(id).map_or(configured, |record| {
+                crate::speech::record_effective_speech_engine(record, configured)
+            });
+            let blocked_cloud_import = *engine == SpeechEngine::Cloud
+                && device.dji_recording_source(id).is_some_and(|source| {
+                    source == DjiRecordingSource::LocalImport
+                        || (source == DjiRecordingSource::CaseImport
+                            && (active_asr_key_empty || cloud_upload_err))
+                });
+            if blocked_cloud_import || (dji_importing && device.dji_recording_source(id).is_some()) {
+                return false;
+            }
+            if *engine == SpeechEngine::Cloud {
+                !audio_busy && cloud_asr_configured && !cloud_upload_err
+            } else {
+                speech.speech_ready(engine, cloud_asr_configured, true)
+            }
         })
     }
 
@@ -413,7 +470,12 @@ impl ProcessingHub {
         )
     }
 
-    fn commit_auto_item_result(&mut self, id: &str, summary: bool, result: &Result<(), StartError>) {
+    fn commit_auto_item_result(
+        &mut self,
+        id: &str,
+        summary: bool,
+        result: &Result<(), StartError>,
+    ) -> bool {
         let started = self.pending.values().any(|work| match work {
             PendingWork::Transcription(key)
             | PendingWork::Summary(key)
@@ -422,10 +484,12 @@ impl ProcessingHub {
         });
         if result.is_ok() || result.as_ref().is_err_and(|e| !e.retryable()) || started {
             if summary {
-                self.auto_summarize.remove(id);
+                self.auto_summarize.remove(id) || started
             } else {
-                self.auto_transcribe.remove(id);
+                self.auto_transcribe.remove(id) || started
             }
+        } else {
+            false
         }
     }
 
@@ -1387,13 +1451,14 @@ impl KoeRuntime {
         })
     }
 
-    pub(crate) fn drive_analysis_queue(&mut self) {
+    pub(crate) fn drive_analysis_queue(&mut self) -> bool {
         if self.is_quitting() || self.env.is_replay_mode() {
-            return;
+            return false;
         }
+        let mut progressed = false;
         let _ = self.reclaim_stale_summaries();
         if let Some(id) = self.processing.next_auto_summarize_id(&self.store) {
-            self.drive_next_auto_item(&id, true);
+            progressed |= self.drive_next_auto_item(&id, true);
         }
         let active_asr_key_empty = self.active_asr_key().is_empty();
         let cloud_upload_err = self.ensure_meeting_audio_upload().is_err();
@@ -1429,12 +1494,13 @@ impl KoeRuntime {
                 }
             });
             if let Some(id) = next_id {
-                self.drive_next_auto_item(&id, false);
+                progressed |= self.drive_next_auto_item(&id, false);
             }
         }
+        progressed
     }
 
-    fn drive_next_auto_item(&mut self, id: &str, summary: bool) {
+    fn drive_next_auto_item(&mut self, id: &str, summary: bool) -> bool {
         let needed = self.store.record_header(id).is_some_and(|record| {
             record.is_live()
                 && if summary {
@@ -1451,10 +1517,11 @@ impl KoeRuntime {
         } else {
             self.try_start_transcription(id)
         };
-        self.processing.commit_auto_item_result(id, summary, &result);
+        let progressed = self.processing.commit_auto_item_result(id, summary, &result);
         if let Err(error) = result {
             self.set_error(error.message());
         }
+        progressed
     }
 
     pub(crate) fn drive_live_minutes(&mut self, elapsed_ms: u64) {
@@ -1590,296 +1657,4 @@ fn should_recover_local_transcription(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(1);
-            let path = std::env::temp_dir().join(format!(
-                "koe-processing-{label}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn seed_cloud_audio_record(runtime: &mut KoeRuntime, root: &Path, id: &str, with_spine: bool) {
-        let mut wav = koe_engine::wav::OpusWave::wav_header_with_rate(640, 16_000).to_vec();
-        wav.extend(vec![0u8; 640]);
-        recording_assets::save_audio(root, id, &wav).unwrap();
-        runtime
-            .commit(|w| {
-                w.insert_record(
-                    id.into(),
-                    id.into(),
-                    RecordOrigin::ImportedAudio,
-                    0,
-                    1_800_000_000,
-                    20,
-                )?;
-                w.bind_speech_engine(id, SpeechEngine::Cloud)?;
-                if with_spine {
-                    let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
-                    w.accept_transcript(&key, "partial-1", "existing text", 0, 20, "dashscope")?;
-                    w.interrupt_pending();
-                }
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn cloud_transcription_transient_store_error_is_retryable_and_stays_queued() {
-        for (label, with_spine, skip_atomic_renames) in [
-            ("submit-cloud", false, 0usize),
-            ("retry-copy", true, 1usize),
-        ] {
-            let dir = TempDir::new(label);
-            let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-            let configured: Value = serde_json::from_str(&runtime.dispatch_json(
-                &json!({
-                    "type": "configure_provider",
-                    "apiKey": "transient-store-test-key",
-                    "model": "deepseek-chat",
-                    "asrEndpoint": "https://dashscope.aliyuncs.com/api-ws/v1/inference"
-                })
-                .to_string(),
-                1_800_000_000,
-            ))
-            .unwrap();
-            assert!(configured["error"].is_null(), "{configured}");
-            runtime.configure_speech("cloud", None).unwrap();
-            runtime.set_meeting_audio_policy("cloud_allowed").unwrap();
-
-            let id = format!("rec-{label}");
-            seed_cloud_audio_record(&mut runtime, &dir.0, &id, with_spine);
-            runtime.processing.enqueue_auto_transcribe([id.clone()]);
-
-            {
-                let _fault = arm_fs_fault(
-                    FsFaultPoint::AtomicRename,
-                    skip_atomic_renames,
-                    "transient store rename fault",
-                );
-                let err = runtime.try_start_transcription(&id).unwrap_err();
-                assert!(
-                    matches!(err, StartError::Storage(StoreError::Io(_))),
-                    "{label}: expected StartError::Storage(StoreError::Io), got {}",
-                    err.message()
-                );
-                assert!(err.retryable(), "{label}: expected retryable StartError");
-            }
-
-            {
-                let _fault = arm_fs_fault(
-                    FsFaultPoint::AtomicRename,
-                    skip_atomic_renames,
-                    "transient store rename fault",
-                );
-                runtime.drive_analysis_queue();
-            }
-            assert!(
-                runtime.processing.is_auto_transcribe_queued(&id),
-                "{label}: transient StoreError must keep record in auto_transcribe"
-            );
-        }
-    }
-
-    #[test]
-    fn summary_completion_retains_cloud_result_on_transient_record_read_error() {
-        let dir = TempDir::new("summary-read-err");
-        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-        let target_id = "sum-target";
-        let summary_key = runtime
-            .commit(|w| {
-                w.insert_record(
-                    target_id.into(),
-                    "Target Summary".into(),
-                    RecordOrigin::Note,
-                    0,
-                    1_800_000_000,
-                    1_000,
-                )?;
-                w.append_transcript(target_id, "Confirm launch timeline", 0, 1_000, "manual")?;
-                let key = w.begin_analysis(target_id, AnalysisStage::Summarizing)?;
-                for i in 0..64usize {
-                    let pad = format!("pad-{i:02}");
-                    w.insert_record(
-                        pad.clone(),
-                        pad.clone(),
-                        RecordOrigin::Note,
-                        0,
-                        1_800_000_001 + i as u64,
-                        1_000,
-                    )?;
-                    w.append_transcript(&pad, "padding", 0, 1_000, "manual")?;
-                }
-                Ok(key)
-            })
-            .unwrap();
-        for i in 0..64usize {
-            let _ = runtime.store.record(&format!("pad-{i:02}"));
-        }
-
-        let summary_json = json!({
-            "schemaVersion": 2,
-            "title": "Target Summary",
-            "overview": "Confirm launch timeline",
-            "topics": [{"text": "Launch", "summary": "Confirm launch timeline", "sources": ["S1"]}],
-            "decisions": [{"text": "Confirm launch timeline", "sources": ["S1"]}],
-            "actions": [],
-            "questions": [],
-            "terms": [],
-            "reviewItems": []
-        })
-        .to_string();
-        let op_id = 42u64;
-        runtime
-            .processing
-            .pending
-            .insert(op_id, PendingWork::Summary(summary_key));
-        runtime.processing.completed.push_back(ProviderEvent {
-            operation_id: op_id,
-            record_id: target_id.to_owned(),
-            result: Ok(ProviderOutput::Chat { text: summary_json }),
-        });
-
-        {
-            let _fault = arm_fs_fault(
-                FsFaultPoint::StoreRecordRead,
-                0,
-                "transient sqlite read error",
-            );
-            runtime.poll_timers(5, 1_800_000_100);
-        }
-        assert!(
-            runtime
-                .drain_error
-                .as_deref()
-                .is_some_and(|msg| msg.contains("结果等待保存")),
-            "transient read failure must retain cloud summary with drain_error, got drain_error={:?} notice={:?}",
-            runtime.drain_error,
-            runtime.notice
-        );
-        assert!(
-            !runtime.processing.test_pending_is_empty(),
-            "pending summary must not be dropped as UnknownRecord"
-        );
-        assert!(
-            !runtime.processing.test_completed_is_empty(),
-            "completed cloud summary output must be preserved for retry"
-        );
-
-        runtime.poll_timers(5, 1_800_000_101);
-        assert!(runtime.drain_error.is_none());
-        assert!(runtime.processing.test_pending_is_empty());
-        assert!(runtime.processing.test_completed_is_empty());
-        assert!(runtime.store.record_header(target_id).unwrap().has_minutes());
-    }
-
-    #[test]
-    fn file_speech_resume_and_markdown_export_surface_record_read_error() {
-        let dir = TempDir::new("read-err-surfaces");
-        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-        runtime.configure_speech("apple_speech", None).unwrap();
-        runtime
-            .local_asr_readiness(crate::command::Readiness::Ready, "ready".into())
-            .unwrap();
-        runtime
-            .commit(|w| {
-                w.insert_record(
-                    "allday-1".into(),
-                    "All Day One".into(),
-                    RecordOrigin::Note,
-                    0,
-                    1_800_000_000,
-                    2_000,
-                )?;
-                w.set_record_mode("allday-1", koe_engine::product::RecordMode::AllDay)?;
-                w.append_transcript("allday-1", "already transcribed", 0, 1_500, "manual")?;
-                for i in 0..64usize {
-                    let pad = format!("pad-{i:02}");
-                    w.insert_record(
-                        pad.clone(),
-                        pad.clone(),
-                        RecordOrigin::Note,
-                        0,
-                        1_800_000_001 + i as u64,
-                        1_000,
-                    )?;
-                }
-                Ok(())
-            })
-            .unwrap();
-        let evict_target = |rt: &KoeRuntime| {
-            for i in 0..64usize {
-                let _ = rt.store.record(&format!("pad-{i:02}"));
-            }
-        };
-
-        evict_target(&runtime);
-        {
-            let _fault = arm_fs_fault(FsFaultPoint::StoreRecordRead, 0, "speech read error");
-            let err = runtime
-                .start_file_speech("allday-1", vec![0u8; 64_000])
-                .unwrap_err();
-            assert!(
-                err.contains("speech read error"),
-                "start_file_speech must surface storage error instead of resetting offset to 0, got: {err}"
-            );
-        }
-
-        evict_target(&runtime);
-        let single_out = dir.0.join("single.md");
-        {
-            let _fault = arm_fs_fault(FsFaultPoint::StoreRecordRead, 0, "single export read error");
-            let err = runtime
-                .export_workspace_markdown(Some("allday-1"), None, &single_out, true, true)
-                .unwrap_err();
-            assert!(
-                err.contains("single export read error"),
-                "single-record export must surface storage error instead of 记录不存在, got: {err}"
-            );
-        }
-
-        evict_target(&runtime);
-        let day_out = dir.0.join("day.md");
-        let day_str = runtime.local_date(1_800_000_000).unwrap().to_string();
-        {
-            let _fault = arm_fs_fault(FsFaultPoint::StoreRecordRead, 0, "day export read error");
-            let err = runtime
-                .export_workspace_markdown(None, Some(&day_str), &day_out, true, true)
-                .unwrap_err();
-            assert!(
-                err.contains("day export read error"),
-                "day export must surface storage error instead of dropping record, got: {err}"
-            );
-        }
-
-        evict_target(&runtime);
-        let batch_dir = dir.0.join("batch");
-        std::fs::create_dir_all(&batch_dir).unwrap();
-        {
-            let _fault = arm_fs_fault(FsFaultPoint::StoreRecordRead, 0, "batch export read error");
-            let err = runtime
-                .export_records_markdown(&["allday-1".to_owned()], &batch_dir, true, true)
-                .unwrap_err();
-            assert!(
-                err.contains("batch export read error"),
-                "batch export must surface storage error instead of 记录不存在, got: {err}"
-            );
-        }
-    }
-}
+mod tests;

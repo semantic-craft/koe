@@ -40,6 +40,19 @@ impl LiveMinutesSchedule {
         self.ready(revision, segments)
     }
 
+    fn next_delay_ms(&self, revision: u64, segments: usize) -> Option<u64> {
+        if revision <= self.requested_revision || segments == 0 {
+            return None;
+        }
+        match self.last_request_at {
+            Some(last) => Some(45_000u64.saturating_sub(self.elapsed_ms.saturating_sub(last))),
+            None if segments >= 3 => Some(0),
+            None => self
+                .first_final_at
+                .map(|first| 20_000u64.saturating_sub(self.elapsed_ms.saturating_sub(first))),
+        }
+    }
+
     fn record_summary_dispatched(&mut self, key: &RequestKey) {
         self.last_request_at = Some(self.elapsed_ms);
         if key.input_revision > self.requested_revision {
@@ -116,5 +129,52 @@ impl CaptureHub {
             }
         }
         candidate
+    }
+
+    pub(crate) fn next_timer_delay_ms(
+        &self,
+        store: &ProductStore,
+        speech: &SpeechState,
+        can_dispatch_live_minutes: bool,
+    ) -> Option<u64> {
+        if !self.captures.bean_frames.is_empty() {
+            return Some(0);
+        }
+        if !can_dispatch_live_minutes {
+            return None;
+        }
+        let active_all_day_run = self.active.all_day_run().map(|run| run.id.as_str());
+        let default_schedule = LiveMinutesSchedule::default();
+        let mut best: Option<u64> = None;
+        for summary in speech.session_summaries() {
+            if summary.is_terminal
+                || !matches!(
+                    summary.source,
+                    Some(CaptureOrigin::Microphone | CaptureOrigin::Bean)
+                )
+            {
+                continue;
+            }
+            let Some(record) = store.record_header(summary.id) else {
+                continue;
+            };
+            let included = record.is_live()
+                && (record.mode() == RecordMode::Meeting
+                    || (active_all_day_run.is_some()
+                        && record.all_day_run_id() == active_all_day_run));
+            if !included {
+                continue;
+            }
+            let schedule = self
+                .minutes_schedules
+                .get(summary.id)
+                .unwrap_or(&default_schedule);
+            if let Some(delay) =
+                schedule.next_delay_ms(record.content_revision(), record.segment_count())
+            {
+                best = Some(best.map_or(delay, |cur| cur.min(delay)));
+            }
+        }
+        best
     }
 }

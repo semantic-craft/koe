@@ -11,7 +11,7 @@ pub(crate) use live::LiveCaptionDto;
 pub(crate) use models::SpeechSnapshotDto;
 use crate::command::{CaptureOrigin, JobSequence, Readiness};
 use koe_client_providers::{
-    LiveEvent, LiveTranscription, OfflineSpeechWorker, ProviderConfig,
+    LiveEvent, LiveTranscription, OfflineSpeechWorker, ProviderConfig, WakeupSignal,
 };
 use koe_client_services::product_store::{ProductStore, RecordHeader};
 use koe_engine::product::{AnalysisStage, RequestKey, SpeechEngine, DEFAULT_ASR_MODEL};
@@ -345,6 +345,7 @@ pub(crate) struct SpeechSessionSummary<'a> {
 }
 
 pub(crate) struct SpeechState {
+    wakeup: WakeupSignal,
     worker: Option<OfflineSpeechWorker>,
     worker_error: Option<String>,
     loaded_model_id: Option<String>,
@@ -359,12 +360,14 @@ pub(crate) struct SpeechState {
 }
 
 impl SpeechState {
-    pub fn new(root: &Path) -> Self {
-        let (worker, worker_error) = match OfflineSpeechWorker::new(root.join("speech-models")) {
-            Ok(worker) => (Some(worker), None),
-            Err(error) => (None, Some(error)),
-        };
+    pub fn new(root: &Path, wakeup: WakeupSignal) -> Self {
+        let (worker, worker_error) =
+            match OfflineSpeechWorker::new(root.join("speech-models"), wakeup.clone()) {
+                Ok(worker) => (Some(worker), None),
+                Err(error) => (None, Some(error)),
+            };
         Self {
+            wakeup,
             worker,
             worker_error,
             loaded_model_id: None,
@@ -377,6 +380,85 @@ impl SpeechState {
             local_asr_message: "当前宿主未提供本机语音识别".into(),
             caption_revision: 0,
         }
+    }
+
+    pub(crate) fn next_timer_delay_ms(&self) -> Option<u64> {
+        #[cfg(feature = "offline-speech")]
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(OfflineSpeechWorker::has_pending_events)
+        {
+            return Some(0);
+        }
+        let worker_missing = self.worker.is_none();
+        #[cfg(feature = "offline-speech")]
+        let worker_missing = worker_missing
+            || self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| !worker.is_alive());
+        let needs_reap = worker_missing
+            && (self.worker.is_some()
+                || self.preparation.is_some()
+                || self
+                    .sessions
+                    .values()
+                    .any(|s| s.is_downloaded() && !s.is_terminal()));
+        if needs_reap {
+            return Some(0);
+        }
+        let downloaded_slots_free = self.active_downloaded_operation_count() < MAX_PENDING_WINDOWS;
+        let mut best: Option<u64> = None;
+        for s in self.sessions.values() {
+            if !s.results.is_empty()
+                || (s.saved && s.phase.is_terminal() && s.results.is_empty())
+            {
+                return Some(0);
+            }
+            if !s.is_terminal()
+                && s.file_audio.is_some()
+                && s.local_operations().map_or(0, BTreeMap::len) < MAX_PENDING_WINDOWS
+                && !(s.is_apple() && self.apple_owner.is_some())
+                && !(s.is_downloaded() && (self.preparation.is_some() || !downloaded_slots_free))
+            {
+                return Some(0);
+            }
+            match &s.backend {
+                SpeechBackend::CloudLive {
+                    stream: Some(stream),
+                    ..
+                } => {
+                    if stream.has_pending_events() {
+                        return Some(0);
+                    }
+                }
+                SpeechBackend::AppleLocal {
+                    operations, pcm, ..
+                } => {
+                    if !s.is_terminal() && self.apple_owner.is_none() && !pcm.is_empty() {
+                        return Some(0);
+                    }
+                    for op in operations.values() {
+                        let rem = LOCAL_SESSION_TIMEOUT_MS.saturating_sub(op.elapsed_ms);
+                        best = Some(best.map_or(rem, |cur| cur.min(rem)));
+                    }
+                }
+                SpeechBackend::DownloadedLocal { pcm, .. } => {
+                    if !s.is_terminal()
+                        && downloaded_slots_free
+                        && (pcm.len() >= WINDOW_SAMPLES
+                            || (s.phase == SpeechPhase::Draining && !pcm.is_empty()))
+                        && !s.results.iter().any(|e| matches!(e, LiveEvent::Failed(_)))
+                    {
+                        return Some(0);
+                    }
+                }
+                SpeechBackend::CloudLive { stream: None, .. }
+                | SpeechBackend::CloudDeferredBatch => {}
+            }
+        }
+        best
     }
 
     pub(crate) fn view(&self) -> SpeechView {
@@ -822,11 +904,14 @@ impl SpeechState {
                     } else {
                         cfg.asr_model.clone()
                     };
-                    match LiveTranscription::start(ProviderConfig::new(
-                        cfg.asr_endpoint.clone(),
-                        asr_model,
-                        host.asr_key.to_owned(),
-                    )) {
+                    match LiveTranscription::start_with_wakeup(
+                        ProviderConfig::new(
+                            cfg.asr_endpoint.clone(),
+                            asr_model,
+                            host.asr_key.to_owned(),
+                        ),
+                        self.wakeup.clone(),
+                    ) {
                         Ok(live) => stream = Some(live),
                         Err(e) => results.push_back(LiveEvent::Failed(e)),
                     }

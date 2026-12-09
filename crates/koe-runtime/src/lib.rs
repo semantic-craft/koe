@@ -37,6 +37,7 @@ pub use speech::LocalSpeechJobView;
 
 use capture::CaptureSelection;
 use device::{BleCommand, DeviceHub, SaveRecordingContext};
+pub use koe_client_providers::WakeupSignal;
 use koe_client_services::{product_store::ProductStore, recording_assets};
 pub use koe_client_services::product_store::{RecordHeader, RecordQuery, StoreState};
 use koe_engine::{product::*, session::TransferPhaseTag};
@@ -50,6 +51,8 @@ use std::path::{Path, PathBuf};
 pub const KOE_HOST_SNAPSHOT_VERSION: u32 = 2;
 /// Maximum accepted byte length of a native JSON command payload.
 pub const MAX_COMMAND_JSON_BYTES: usize = 2 * 1024 * 1024;
+const POLL_RETRY_INITIAL_MS: u64 = 500;
+const POLL_RETRY_MAX_MS: u64 = 30_000;
 
 
 /// Borrowed native microphone or system audio PCM16 chunk ingested into [`KoeRuntime`].
@@ -171,10 +174,13 @@ pub struct KoeRuntime {
     notice: Option<String>,
     quit: observability::lifecycle::QuitState,
     drain_error: Option<String>,
+    poll_retry_remaining_ms: u64,
+    poll_retry_backoff_ms: u64,
     undo_trash: Option<workspace::trash::UndoTrashBanner>,
     last_now_sec: u64,
     env: observability::env::RuntimeEnv,
     flight_recorder: observability::flight_recorder::FlightRecorder,
+    wakeup: WakeupSignal,
 }
 
 impl KoeRuntime {
@@ -198,13 +204,15 @@ impl KoeRuntime {
         env: RuntimeEnv,
     ) -> Result<Self, String> {
         let root = path.as_ref().to_path_buf();
+        let wakeup = WakeupSignal::new();
         let store = ProductStore::open(&root).map_err(|e| e.to_string())?;
-        let device = DeviceHub::open(&root)?;
-        let processing = ProcessingHub::open(credentials)?;
+        let device = DeviceHub::open(&root, wakeup.clone())?;
+        let processing = ProcessingHub::open(credentials, wakeup.clone())?;
+        let speech = speech::SpeechState::new(&root, wakeup.clone());
         let mut runtime = Self {
             device,
             store,
-            speech: speech::SpeechState::new(&root),
+            speech,
             root,
             generation: 1,
             projection_cache: Default::default(),
@@ -217,10 +225,13 @@ impl KoeRuntime {
             notice: None,
             quit: Default::default(),
             drain_error: None,
+            poll_retry_remaining_ms: 0,
+            poll_retry_backoff_ms: 0,
             undo_trash: None,
             last_now_sec: 0,
             env,
             flight_recorder: observability::flight_recorder::FlightRecorder::default(),
+            wakeup,
         };
         runtime.recover_local_captures()?;
         runtime.reconcile_orphan_audio();
@@ -239,6 +250,91 @@ impl KoeRuntime {
             let _ = runtime.prepare_speech_model(&id);
         }
         Ok(runtime)
+    }
+
+    /// Returns a clone of the wakeup signal triggered by background async producers.
+    #[must_use]
+    pub fn wakeup_signal(&self) -> WakeupSignal {
+        self.wakeup.clone()
+    }
+
+    /// Returns milliseconds until the next active deadline, `Some(0)` if queued async work is
+    /// ready to drain immediately, or `None` when the runtime is completely idle.
+    #[must_use]
+    pub fn next_timer_delay_ms(&self, now_epoch_sec: u64) -> Option<u64> {
+        self.compute_timer_delay_ms(now_epoch_sec, self.poll_retry_remaining_ms)
+    }
+
+    fn has_immediate_work(&self, now_epoch_sec: u64) -> bool {
+        self.compute_timer_delay_ms(now_epoch_sec, 0) == Some(0)
+    }
+
+    fn reset_poll_retry_backoff(&mut self) {
+        self.poll_retry_remaining_ms = 0;
+        self.poll_retry_backoff_ms = 0;
+    }
+
+    fn compute_timer_delay_ms(&self, now_epoch_sec: u64, immediate_delay_ms: u64) -> Option<u64> {
+        fn min_delay(best: &mut Option<u64>, delay: Option<u64>, immediate_delay_ms: u64) {
+            if let Some(d) = delay {
+                let effective = if d == 0 { immediate_delay_ms } else { d };
+                *best = Some(best.map_or(effective, |cur| cur.min(effective)));
+            }
+        }
+
+        let mut best: Option<u64> = None;
+        let cloud_upload_err = self.ensure_meeting_audio_upload().is_err();
+        if self.processing.has_ready_work(
+            &self.store,
+            &self.device,
+            &self.speech,
+            self.is_quitting(),
+            self.env.is_replay_mode(),
+            cloud_upload_err,
+        ) {
+            min_delay(&mut best, Some(0), immediate_delay_ms);
+            if best == Some(0) {
+                return Some(0);
+            }
+        }
+
+        let dji_recording_active = self.capture.view().mic_recording_for_dji;
+        min_delay(
+            &mut best,
+            self.device.next_timer_delay_ms(dji_recording_active),
+            immediate_delay_ms,
+        );
+        if best == Some(0) {
+            return Some(0);
+        }
+
+        min_delay(&mut best, self.speech.next_timer_delay_ms(), immediate_delay_ms);
+        if best == Some(0) {
+            return Some(0);
+        }
+
+        let proc_view = self.processing.view(&self.store);
+        let can_dispatch_live_minutes =
+            !self.is_quitting() && proc_view.text_provider_configured && !proc_view.summary_busy;
+        min_delay(
+            &mut best,
+            self.capture.next_timer_delay_ms(
+                &self.store,
+                &self.speech,
+                can_dispatch_live_minutes,
+            ),
+            immediate_delay_ms,
+        );
+        if best == Some(0) {
+            return Some(0);
+        }
+
+        min_delay(
+            &mut best,
+            self.next_trash_timer_delay_ms(now_epoch_sec),
+            immediate_delay_ms,
+        );
+        best
     }
 
     pub(crate) fn is_quitting(&self) -> bool {
@@ -782,8 +878,9 @@ impl KoeRuntime {
                 self.dispatch_message(message, now)
             })
         };
-        if let Err(error) = result {
-            self.set_error(error);
+        match result {
+            Ok(()) => self.reset_poll_retry_backoff(),
+            Err(error) => self.set_error(error),
         }
         self.generation = self.generation.saturating_add(1);
         self.flight_recorder.record(recorded_input, self.generation);
@@ -837,9 +934,11 @@ impl KoeRuntime {
             capture_timing,
         );
         let session_reconciled = match result {
-            Ok(()) => self
-                .capture
-                .reconcile_session(&self.root, &self.store, &self.device, &self.speech),
+            Ok(()) => {
+                self.reset_poll_retry_backoff();
+                self.capture
+                    .reconcile_session(&self.root, &self.store, &self.device, &self.speech)
+            }
             Err(ref error) => {
                 self.set_ingest_error(error.clone());
                 false
@@ -1009,7 +1108,7 @@ impl KoeRuntime {
         &mut self,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, String> {
-        self.store.transact(change).map_err(|e| {
+        let result = self.store.transact(change).map_err(|e| {
             if matches!(
                 e,
                 koe_client_services::product_store::StoreError::CommitUncertain(_)
@@ -1018,7 +1117,11 @@ impl KoeRuntime {
                 self.processing.mark_reopen_required();
             }
             e.to_string()
-        })
+        });
+        if result.is_ok() {
+            self.reset_poll_retry_backoff();
+        }
+        result
     }
 
     fn commit_record<T>(
@@ -1026,7 +1129,7 @@ impl KoeRuntime {
         record_id: &str,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, String> {
-        self.store.transact_record(record_id, change).map_err(|e| {
+        let result = self.store.transact_record(record_id, change).map_err(|e| {
             if matches!(
                 e,
                 koe_client_services::product_store::StoreError::CommitUncertain(_)
@@ -1035,7 +1138,11 @@ impl KoeRuntime {
                 self.processing.mark_reopen_required();
             }
             e.to_string()
-        })
+        });
+        if result.is_ok() {
+            self.reset_poll_retry_backoff();
+        }
+        result
     }
 
 
@@ -1182,21 +1289,30 @@ impl KoeRuntime {
         entry: RuntimeStepEntry,
         extra_changed: bool,
     ) -> bool {
+        self.finish_runtime_step_outcome(entry, extra_changed).0
+    }
+
+    fn finish_runtime_step_outcome(
+        &mut self,
+        entry: RuntimeStepEntry,
+        extra_changed: bool,
+    ) -> (bool, bool) {
         let session_reconciled = self.capture.reconcile_session(&self.root, &self.store, &self.device, &self.speech);
         let cap = self.capture.view();
-        let changed = extra_changed
+        let non_error_progress = extra_changed
             || entry.day_changed
-            || entry.trash_reconciled
             || session_reconciled
             || entry.capture_state != cap.state_fingerprint
             || entry.revision != self.store.state().revision
-            || entry.caption_revision != self.speech.view().caption_revision
+            || entry.caption_revision != self.speech.view().caption_revision;
+        let changed = non_error_progress
+            || entry.trash_reconciled
             || entry.error != self.error
             || entry.lifecycle != self.lifecycle_state();
         if changed {
             self.generation = self.generation.saturating_add(1);
         }
-        changed
+        (changed, non_error_progress)
     }
 
     /// Feeds real platform notifications into the existing protocol engine.
@@ -1227,6 +1343,9 @@ impl KoeRuntime {
         );
         let auto_pull_started = self.maybe_start_auto_offline_pull();
         let throttle_ble_progress = self.device.view().ble_throttle_progress;
+        if changed || auto_pull_started {
+            self.reset_poll_retry_backoff();
+        }
         self.finish_runtime_step(
             entry,
             progress_changed
@@ -1244,12 +1363,19 @@ impl KoeRuntime {
 
     /// Ingests a raw DJI USB Bulk DUML packet without JSON dispatch or snapshot projection.
     pub fn ingest_dji_usb_packet(&mut self, bytes: &[u8], now: u64) -> u64 {
+        let gen_before = self.generation;
         let _ = self.ingest_dji_usb_bytes_inner(bytes, now);
+        if self.generation != gen_before {
+            self.reset_poll_retry_backoff();
+        }
         self.generation
     }
     /// Advances protocol deadlines and consumes completed provider work.
     pub fn poll_timers(&mut self, elapsed_ms: u64, now: u64) {
         self.env.note_now_sec(now);
+        self.poll_retry_remaining_ms = self.poll_retry_remaining_ms.saturating_sub(elapsed_ms);
+        let had_immediate_before = self.has_immediate_work(now);
+        let rev_before = self.store.state().revision;
         let gen_before = self.generation;
         let transfer_before = self.device.view().ble_transfer;
         let entry = self.enter_runtime_step(now);
@@ -1277,17 +1403,35 @@ impl KoeRuntime {
         let mut completed = self.poll_speech_timers(elapsed_ms)
             | self.poll_provider()
             | self.poll_captures();
-        self.drive_analysis_queue();
+        let analysis_progressed = self.drive_analysis_queue();
         self.drive_live_minutes(elapsed_ms);
         completed |= self.maybe_start_auto_offline_pull();
         let dev = self.device.view();
-        self.finish_runtime_step(
+        let (_, non_error_progress) = self.finish_runtime_step_outcome(
             entry,
             changed
                 || completed
                 || undo_expired
                 || (dev.ble_throttle_progress && transfer_before != dev.ble_transfer),
         );
+        let stalled_immediate = self.drain_error.is_some()
+            || (had_immediate_before
+                && self.has_immediate_work(now)
+                && self.store.state().revision == rev_before
+                && !analysis_progressed
+                && (self.generation == gen_before || !non_error_progress));
+        if stalled_immediate {
+            self.poll_retry_backoff_ms = if self.poll_retry_backoff_ms == 0 {
+                POLL_RETRY_INITIAL_MS
+            } else {
+                self.poll_retry_backoff_ms
+                    .saturating_mul(2)
+                    .min(POLL_RETRY_MAX_MS)
+            };
+            self.poll_retry_remaining_ms = self.poll_retry_backoff_ms;
+        } else {
+            self.reset_poll_retry_backoff();
+        }
         self.flight_recorder.record_poll_step(
             self.generation != gen_before,
             elapsed_ms,
@@ -1422,6 +1566,7 @@ impl KoeRuntime {
             self.set_error(err.clone());
             return Err(err);
         }
+        self.reset_poll_retry_backoff();
         self.store
             .state()
             .ask_session
@@ -1450,8 +1595,9 @@ impl KoeRuntime {
         self.clear_error();
         self.notice = None;
         let result = self.dispatch_message(message, now);
-        if let Err(error) = &result {
-            self.set_error(error.clone());
+        match &result {
+            Ok(()) => self.reset_poll_retry_backoff(),
+            Err(error) => self.set_error(error.clone()),
         }
         self.generation = self.generation.saturating_add(1);
         result.map(|()| self.generation)
@@ -1466,7 +1612,10 @@ impl KoeRuntime {
         let result = op(self);
         self.generation = self.generation.saturating_add(1);
         match result {
-            Ok(value) => Ok((value, self.generation)),
+            Ok(value) => {
+                self.reset_poll_retry_backoff();
+                Ok((value, self.generation))
+            }
             Err(error) => {
                 self.set_error(error.clone());
                 Err(error)

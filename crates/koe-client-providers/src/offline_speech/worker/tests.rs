@@ -27,7 +27,7 @@ fn terminal(worker: &OfflineSpeechWorker) -> Vec<OfflineSpeechEvent> {
 #[test]
 fn transcription_without_preparation_reports_the_original_operation() {
     let root = root();
-    let worker = OfflineSpeechWorker::new(root.clone()).unwrap();
+    let worker = OfflineSpeechWorker::new(root.clone(), WakeupSignal::new()).unwrap();
     worker.transcribe(42, vec![123; 16_000]).unwrap();
     assert!(
         matches!(&terminal(&worker)[..], [OfflineSpeechEvent::TranscriptionFailed { operation_id: 42, error }] if error.contains("not ready"))
@@ -39,7 +39,7 @@ fn transcription_without_preparation_reports_the_original_operation() {
 #[test]
 fn invalid_requests_fail_without_claiming_readiness() {
     let root = root();
-    let worker = OfflineSpeechWorker::new(root.clone()).unwrap();
+    let worker = OfflineSpeechWorker::new(root.clone(), WakeupSignal::new()).unwrap();
     assert!(worker.prepare("missing-model").is_err());
     assert!(worker.transcribe(5, Vec::new()).is_err());
     assert!(worker.poll().is_empty());
@@ -50,7 +50,7 @@ fn invalid_requests_fail_without_claiming_readiness() {
 #[test]
 fn unpolled_completions_apply_backpressure() {
     let root = root();
-    let worker = OfflineSpeechWorker::new(root.clone()).unwrap();
+    let worker = OfflineSpeechWorker::new(root.clone(), WakeupSignal::new()).unwrap();
     assert_eq!(worker.outstanding(), 0);
     for id in 0..4 {
         worker.transcribe(id, vec![0; 100]).unwrap();
@@ -71,7 +71,7 @@ fn unpolled_completions_apply_backpressure() {
 fn model_directory_creation_failure_is_reported() {
     let root = root();
     std::fs::write(&root, b"not a directory").unwrap();
-    assert!(OfflineSpeechWorker::new(root.clone()).is_err());
+    assert!(OfflineSpeechWorker::new(root.clone(), WakeupSignal::new()).is_err());
     std::fs::remove_file(root).unwrap();
 }
 
@@ -103,7 +103,7 @@ fn cancelled_queued_prepare_preserves_previously_loaded_session() {
     );
 
     let root = root();
-    let worker = OfflineSpeechWorker::new(root.clone()).unwrap();
+    let worker = OfflineSpeechWorker::new(root.clone(), WakeupSignal::new()).unwrap();
     let stale_epoch = *worker.control.epoch.borrow();
     worker.cancel();
     {
@@ -173,4 +173,38 @@ fn failed_or_mid_download_cancelled_prepare_preserves_previously_loaded_session(
         Some("existing-session"),
         "mid-download cancellation must not unload an already-loaded session"
     );
+}
+
+#[test]
+fn exit_wakeup_observes_worker_not_alive_immediately() {
+    use std::sync::{mpsc, OnceLock};
+
+    let root = root();
+    let wakeup = WakeupSignal::new();
+    let worker_slot: Arc<OnceLock<OfflineSpeechWorker>> = Arc::new(OnceLock::new());
+    let observed_alive = Arc::new(AtomicBool::new(true));
+    let (tx, rx) = mpsc::channel();
+
+    let cb_worker = Arc::clone(&worker_slot);
+    let cb_alive = Arc::clone(&observed_alive);
+    assert!(wakeup.set(Arc::new(move || {
+        if let Some(worker) = cb_worker.get() {
+            cb_alive.store(worker.is_alive(), Ordering::SeqCst);
+            let _ = tx.send(());
+        }
+    })));
+
+    let worker = OfflineSpeechWorker::new(root.clone(), wakeup).unwrap();
+    assert!(worker.is_alive());
+    assert!(worker_slot.set(worker).is_ok());
+
+    worker_slot.get().unwrap().request_stop();
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("expected ExitWakeup callback on worker stop");
+    assert!(
+        !observed_alive.load(Ordering::SeqCst),
+        "worker.is_alive() must already be false when ExitWakeup fires"
+    );
+    drop(worker_slot);
+    std::fs::remove_dir(root).unwrap();
 }

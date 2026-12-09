@@ -15,6 +15,7 @@ mod update;
 
 use crate::http_client::is_loopback_host;
 pub use crate::http_client::validate_remote_http_url;
+use crate::wakeup::WakeupSignal;
 pub use live::{LiveEvent, LiveTranscription};
 pub use update::{
     parse_release_payload, validate_update_endpoint, ReleaseAsset, RemoteRelease,
@@ -241,13 +242,23 @@ pub struct ProviderPool {
 impl ProviderPool {
     /// Starts an isolated multi-lane async runtime on one background thread.
     pub fn new() -> Result<Self, String> {
+        Self::with_wakeup(WakeupSignal::new())
+    }
+
+    /// Starts an isolated multi-lane async runtime that fires `wakeup` on every completed event.
+    pub fn with_wakeup(wakeup: WakeupSignal) -> Result<Self, String> {
         Self::with_capacities(
             PROVIDER_CONTROL_CHANNEL_CAPACITY,
             PROVIDER_EVENT_CHANNEL_CAPACITY,
+            wakeup,
         )
     }
 
-    fn with_capacities(control_cap: usize, event_cap: usize) -> Result<Self, String> {
+    fn with_capacities(
+        control_cap: usize,
+        event_cap: usize,
+        wakeup: WakeupSignal,
+    ) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -282,6 +293,7 @@ impl ProviderPool {
                                 let config = request.config;
                                 let task = request.task;
                                 let tx = events_tx.clone();
+                                let task_wakeup = wakeup.clone();
                                 let handle = tokio::spawn(async move {
                                     let result =
                                         tokio::time::timeout(timeout, execute(config, task))
@@ -294,7 +306,7 @@ impl ProviderPool {
                                                     Err("云端请求超时，结果未知；未自动重试".into())
                                                 }
                                             });
-                                    let _ = tx
+                                    if tx
                                         .send((
                                             lane,
                                             ProviderEvent {
@@ -303,7 +315,11 @@ impl ProviderPool {
                                                 result,
                                             },
                                         ))
-                                        .await;
+                                        .await
+                                        .is_ok()
+                                    {
+                                        task_wakeup.notify();
+                                    }
                                 });
                                 slots[idx] = Some((op_id, handle));
                             }
@@ -404,6 +420,12 @@ impl ProviderPool {
             .map_err(|_| "云端工作线程不可用".to_string())?;
         rx.blocking_recv()
             .map_err(|_| "云端工作线程不可用".to_string())
+    }
+
+    /// Reports whether any completed event is queued for [`ProviderPool::poll`].
+    #[must_use]
+    pub fn has_pending_events(&self) -> bool {
+        !self.events.is_empty()
     }
 
     /// Drains completed non-cancelled events without blocking.
@@ -636,7 +658,7 @@ mod tests {
             ))
             .is_err());
 
-        let live_pool = ProviderPool::with_capacities(2, 2).unwrap();
+        let live_pool = ProviderPool::with_capacities(2, 2, WakeupSignal::new()).unwrap();
         drop(live_pool);
     }
 }

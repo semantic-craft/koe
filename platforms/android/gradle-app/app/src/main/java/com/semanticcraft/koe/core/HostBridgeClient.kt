@@ -56,6 +56,10 @@ interface HostBridgeClient {
 
     fun sessionPollTimers(handle: Long, elapsedMs: Long, nowEpochSec: Long): Long
 
+    fun sessionSetWakeupCallback(handle: Long, onWakeup: (() -> Unit)?): Boolean = false
+
+    fun sessionNextTimerDelayMs(handle: Long, nowEpochSec: Long): Long = -1L
+
     fun sessionExportDiagnosticsJson(handle: Long, nowEpochSec: Long): String? = null
 }
 
@@ -216,6 +220,17 @@ class JniHostBridgeClient : HostBridgeClient {
     override fun sessionPollTimers(handle: Long, elapsedMs: Long, nowEpochSec: Long): Long {
         ensureLibrariesLoaded()
         return KoeNativeBridge.nativeSessionPollTimers(handle, elapsedMs, nowEpochSec)
+    }
+
+    override fun sessionSetWakeupCallback(handle: Long, onWakeup: (() -> Unit)?): Boolean {
+        ensureLibrariesLoaded()
+        val bridge = onWakeup?.let { callback -> KoeNativeBridge.WakeupBridge { callback() } }
+        return KoeNativeBridge.nativeSessionSetWakeupCallback(handle, bridge)
+    }
+
+    override fun sessionNextTimerDelayMs(handle: Long, nowEpochSec: Long): Long {
+        ensureLibrariesLoaded()
+        return KoeNativeBridge.nativeSessionNextTimerDelayMs(handle, nowEpochSec)
     }
 
     override fun sessionExportDiagnosticsJson(handle: Long, nowEpochSec: Long): String? {

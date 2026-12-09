@@ -10,13 +10,17 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         didSet {
             sessionHolder.store = store
             oldValue?.onSnapshotChanged = nil
+            oldValue?.onRuntimeStateMutated = nil
+            oldValue?.onBeforeDestroySession = nil
             oldValue?.bridgeActions = HostBridgeActions()
             if let oldValue, oldValue !== store {
+                wakeupScheduler.detach(handle: oldValue.handle)
                 oldValue.shutdown()
             }
             lastSyncedInputs = nil
             lastSyncedAppMetadata = nil
             lastObservedHardwareGeneration = 0
+            lastTick = nil
             bluetoothBridge.store = store
             files.store = store
             playback.store = store
@@ -51,6 +55,9 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                 syncAudioInputsIfNeeded(force: true)
                 store.reconcileMenuSlicesIfNeeded()
                 applyLifecycle(device: store.device, lifecycle: store.lifecycle)
+                if isWakeupSchedulerActive {
+                    attachWakeupScheduler(to: store)
+                }
             } else {
                 KoeWindowPresenter.unbind(store: oldValue)
                 audioInputMonitor.stop()
@@ -60,11 +67,11 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     lazy var djiHardware = DjiHardwareHost(store: { [weak self] in self?.store })
     public let bluetoothBridge: BluetoothBridge
     let files: NativeFileActions
-    private let playback: NativePlayback
+    let playback: NativePlayback
     private let audioInputMonitor: CoreAudioInputMonitor
     private let defaultInputsProvider: () -> [MicrophoneInput]
-    private let capture: NativeCapture
-    private let localTranscription = NativeLocalTranscription()
+    let capture: NativeCapture
+    let localTranscription: NativeLocalTranscription
     private var lastLiveRecordId: String?
     private let makeDefaultStore: @MainActor () -> HostSessionStore
     private var lastSyncedInputs: [HostAudioInputDescriptor]?
@@ -72,6 +79,11 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private var lastObservedHardwareGeneration: UInt64 = 0
     private let workspaceNotificationCenter: NotificationCenter
     private let workspaceObserverBox = OSAllocatedUnfairLock<[NSObjectProtocol]>(uncheckedState: [])
+    let defaultNotificationCenter: NotificationCenter
+    let dayChangedObserverBox = OSAllocatedUnfairLock<[NSObjectProtocol]>(uncheckedState: [])
+    let wakeupScheduler = HostWakeupScheduler()
+    var isWakeupSchedulerActive = false
+    var isTicking = false
 
     public override convenience init() {
         self.init(playback: NativePlayback())
@@ -84,26 +96,32 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     init(
         playback: NativePlayback,
         capture: NativeCapture? = nil,
+        localTranscription: NativeLocalTranscription = NativeLocalTranscription(),
         bluetoothBridge: BluetoothBridge = BluetoothBridge(),
         files: NativeFileActions = NativeFileActions(),
         audioInputMonitor: CoreAudioInputMonitor = CoreAudioInputMonitor(),
         defaultInputsProvider: @escaping () -> [MicrophoneInput] = NativeAudioSource.inputs,
         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        defaultNotificationCenter: NotificationCenter = .default,
         makeDefaultStore: @escaping @MainActor () -> HostSessionStore = { KoeAppDelegate.createDefaultStore() }
     ) {
         self.bluetoothBridge = bluetoothBridge
         self.files = files
         self.playback = playback
         self.capture = capture ?? NativeCapture(source: NativeAudioSource(), systemSource: NativeSystemAudioSource())
+        self.localTranscription = localTranscription
         self.audioInputMonitor = audioInputMonitor
         self.defaultInputsProvider = defaultInputsProvider
         self.workspaceNotificationCenter = workspaceNotificationCenter
+        self.defaultNotificationCenter = defaultNotificationCenter
         self.makeDefaultStore = makeDefaultStore
         super.init()
         startObservingWorkspacePowerNotifications()
+        startObservingCalendarDayChanged()
     }
     deinit {
         Self.removeWorkspaceObservers(workspaceObserverBox, from: workspaceNotificationCenter)
+        Self.removeWorkspaceObservers(dayChangedObserverBox, from: defaultNotificationCenter)
     }
 
     private static func createDefaultStore() -> HostSessionStore {
@@ -130,8 +148,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     )
     private var quitPanel: NativeQuitPanel?
     private var statusItem: NSStatusItem?
-    private var timer: Timer?
-    private var lastTick = ProcessInfo.processInfo.systemUptime
+    var lastTick: TimeInterval?
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
         _ = ensureSessionStore()
@@ -146,23 +163,8 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         item.button?.title = "Koe"
         item.menu = buildStatusMenu()
         statusItem = item
-        lastTick = ProcessInfo.processInfo.systemUptime
-        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.tick() }
-        }
-        if let timer { RunLoop.main.add(timer, forMode: .common) }
+        startWakeupScheduler()
         KoeWindowPresenter.presentPrimaryWorkspaceWindow()
-    }
-
-    private func tick() {
-        let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = UInt64(max(0, now - lastTick) * 1000)
-        lastTick = now
-        store?.pollTimers(elapsedMs: elapsed)
-        bluetoothBridge.flushOutboundFrames()
-        playback.tick()
-        capture.apply()
-        localTranscription.apply()
     }
 
     public func syncAudioInputsIfNeeded(
@@ -329,6 +331,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         bluetoothBridge.flushOutboundFrames()
         playback.tick()
         capture.apply()
+        localTranscription.apply()
         lifecycle.apply(current)
         quitPanel?.update(current)
     }
@@ -346,9 +349,9 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         return result
     }
     public func applicationWillTerminate(_ notification: Notification) {
-        timer?.invalidate()
-        timer = nil
+        stopWakeupScheduler()
         Self.removeWorkspaceObservers(workspaceObserverBox, from: workspaceNotificationCenter)
+        Self.removeWorkspaceObservers(dayChangedObserverBox, from: defaultNotificationCenter)
         audioInputMonitor.stop()
         capture.shutdown()
         playback.stop()
@@ -380,7 +383,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         tokens.forEach(center.removeObserver)
     }
 
-    nonisolated private static func runOnMainActor(_ body: @MainActor @Sendable @escaping () -> Void) {
+    nonisolated static func runOnMainActor(_ body: @MainActor @Sendable @escaping () -> Void) {
         if Thread.isMainThread {
             MainActor.assumeIsolated(body)
         } else {

@@ -12,6 +12,7 @@ mod stub {
     use std::path::PathBuf;
 
     use super::OfflineSpeechEvent;
+    use crate::wakeup::WakeupSignal;
 
     const OFFLINE_SPEECH_UNAVAILABLE: &str = "当前平台构建未启用端侧离线语音模型";
 
@@ -22,7 +23,7 @@ mod stub {
 
     impl OfflineSpeechWorker {
         /// Reports that the embedded offline speech backend is unavailable in this build.
-        pub fn new(_root: PathBuf) -> Result<Self, String> {
+        pub fn new(_root: PathBuf, _wakeup: WakeupSignal) -> Result<Self, String> {
             Err(OFFLINE_SPEECH_UNAVAILABLE.to_string())
         }
 

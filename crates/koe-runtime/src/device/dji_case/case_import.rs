@@ -1,6 +1,7 @@
 use crate::command::DjiVolumeDescriptor;
 use chrono::{FixedOffset, Local, TimeZone};
 use koe_client_base::atomic_fs::reject_symlink_path;
+use koe_client_providers::WakeupSignal;
 use koe_client_services::recording_assets::{self, ImportedRecording};
 use koe_engine::dji::import;
 use std::{
@@ -9,7 +10,7 @@ use std::{
     io,
     path::{Component, Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, TryRecvError},
         Arc,
     },
@@ -164,13 +165,28 @@ impl ImportCache {
     }
 }
 
+struct ExitGuard {
+    finished: Arc<AtomicBool>,
+    wakeup: WakeupSignal,
+}
+
+impl Drop for ExitGuard {
+    fn drop(&mut self) {
+        self.finished.store(true, Ordering::Release);
+        self.wakeup.notify();
+    }
+}
+
 pub(super) struct ImportWorker {
     mounted: MountedCase,
     results: Option<Receiver<ImportResult>>,
+    pending: Arc<AtomicUsize>,
+    finished: Arc<AtomicBool>,
     thread: Option<JoinHandle<ImportCache>>,
 }
 
 impl ImportWorker {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
         root: PathBuf,
         descriptor: Arc<DjiVolumeDescriptor>,
@@ -179,15 +195,27 @@ impl ImportWorker {
         now: u64,
         offset: Option<i32>,
         mut cache: ImportCache,
+        wakeup: WakeupSignal,
     ) -> std::io::Result<Self> {
         if !mounted.is_current() {
             return Err(io::Error::other("DJI 充电仓已拔出或更换"));
         }
         let active_mount = mounted.clone();
         let (send, receive) = mpsc::sync_channel(8);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_pending = Arc::clone(&pending);
+        let worker_finished = Arc::clone(&finished);
         let thread = thread::Builder::new()
             .name("koe-dji-import".into())
             .spawn(move || {
+                // Declared before `send` so the sender drops first, making `Disconnected` visible
+                // before `finished` and `wakeup.notify()` fire on exit or panic.
+                let _exit_guard = ExitGuard {
+                    finished: worker_finished,
+                    wakeup: wakeup.clone(),
+                };
+                let send = send;
                 let mut paths: Vec<_> = descriptor.relative_wav_paths.iter()
                     .filter(|path| !named_only || koe_engine::dji::import::is_dji_recording_path(path))
                     .collect();
@@ -205,15 +233,23 @@ impl ImportWorker {
                                 .prepare(&root, &path, now, &active_mount)
                                 .map(|record| (record, path))
                         });
-                    if !active_mount.is_current() || send.send(result).is_err() {
+                    if !active_mount.is_current() {
                         break;
                     }
+                    worker_pending.fetch_add(1, Ordering::AcqRel);
+                    if send.send(result).is_err() {
+                        worker_pending.fetch_sub(1, Ordering::AcqRel);
+                        break;
+                    }
+                    wakeup.notify();
                 }
                 cache
             })?;
         Ok(Self {
             mounted,
             results: Some(receive),
+            pending,
+            finished,
             thread: Some(thread),
         })
     }
@@ -226,11 +262,20 @@ impl ImportWorker {
         self.mounted.is_current()
     }
 
+    pub(super) fn has_ready_events(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > 0 || self.finished.load(Ordering::Acquire)
+    }
+
     pub(super) fn try_recv(&self) -> Result<ImportResult, TryRecvError> {
-        self.results
+        let result = self
+            .results
             .as_ref()
             .ok_or(TryRecvError::Disconnected)?
-            .try_recv()
+            .try_recv();
+        if result.is_ok() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+        result
     }
 
     pub(super) fn finish(mut self) -> Result<ImportCache, String> {

@@ -5,6 +5,10 @@ public final class KoeNativeBridge {
     byte[] onCredential(int operation, byte[] reference, byte[] value);
   }
 
+  public interface WakeupBridge {
+    void onWakeup();
+  }
+
   private KoeNativeBridge() {}
 
   public static void loadLibrary(String name) {
@@ -64,4 +68,9 @@ public final class KoeNativeBridge {
 
   public static native long nativeSessionPollTimers(
       long handle, long elapsedMs, long nowEpochSec);
+
+  public static native boolean nativeSessionSetWakeupCallback(
+      long handle, WakeupBridge wakeupBridge);
+
+  public static native long nativeSessionNextTimerDelayMs(long handle, long nowEpochSec);
 }

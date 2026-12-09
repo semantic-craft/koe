@@ -1002,6 +1002,30 @@ impl DjiSession {
         true
     }
 
+    /// Returns remaining milliseconds until the next active debounce or outbound cooldown deadline,
+    /// or `None` when no session timer is armed.
+    #[must_use]
+    pub fn next_timer_delay_ms(
+        &self,
+        recording_active: bool,
+        can_release_outbound: bool,
+    ) -> Option<u64> {
+        let mut delay = (recording_active && !self.is_audio_ready() && !self.unavailable_reported)
+            .then(|| {
+                let elapsed = if self.recording_active {
+                    self.unavailable_ms
+                } else {
+                    0
+                };
+                ALL_TX_UNAVAILABLE_DEBOUNCE_MS.saturating_sub(elapsed)
+            });
+        if self.connected && can_release_outbound && !self.outbound.is_empty() {
+            let cooldown = self.cooldown_ms;
+            delay = Some(delay.map_or(cooldown, |cur| cur.min(cooldown)));
+        }
+        delay
+    }
+
     /// Advances the write cooldown by an elapsed interval and releases at most
     /// one packet. Excess time is not banked to permit subsequent burst writes.
     pub fn drain_ready_outbound(&mut self, elapsed_ms: u64) -> Option<Vec<u8>> {

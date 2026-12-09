@@ -7,6 +7,7 @@ use self::case_import::{
 use super::{transact_store_record, DeviceHub};
 use crate::command::{DjiVolumeBatch, DjiVolumeDescriptor, TrackTranscriptionSpec};
 use koe_client_base::atomic_fs::{reject_symlink_path, write_atomic_private};
+use koe_client_providers::WakeupSignal;
 use koe_client_services::{
     product_store::{ProductStore, RecordHeader},
     recording_assets::{self, ImportedRecording},
@@ -245,6 +246,7 @@ pub(super) struct DjiCase {
     import_cache: ImportCache,
     cleanup_deferred: bool,
     next_clean_token_nonce: u64,
+    wakeup: WakeupSignal,
 }
 fn volume_clean_confirm_token(volume: &Volume) -> Option<String> {
     if volume.running
@@ -261,7 +263,7 @@ fn volume_clean_confirm_token(volume: &Volume) -> Option<String> {
 }
 
 impl DjiCase {
-    pub(super) fn open(root: &Path) -> Result<Self, String> {
+    pub(super) fn open(root: &Path, wakeup: WakeupSignal) -> Result<Self, String> {
         let path = root.join("dji-preferences.json");
         reject_symlink_path(&path).map_err(|e| e.to_string())?;
         let preferences = match std::fs::read(&path) {
@@ -271,6 +273,7 @@ impl DjiCase {
         };
         Ok(Self {
             preferences,
+            wakeup,
             ..Self::default()
         })
     }
@@ -398,6 +401,13 @@ impl DjiCase {
         self.active_import.is_some() || self.volumes.values().any(|volume| volume.queued.is_some())
     }
 
+    pub(super) fn has_ready_work(&self) -> bool {
+        match &self.active_import {
+            Some(job) => job.worker.has_ready_events() || !self.holds_descriptor(&job.descriptor),
+            None => self.volumes.values().any(|volume| volume.queued.is_some()),
+        }
+    }
+
     pub(super) fn has_volumes(&self) -> bool {
         !self.volumes.is_empty()
     }
@@ -477,6 +487,7 @@ impl DjiCase {
             request.now,
             offset,
             std::mem::take(&mut self.import_cache),
+            self.wakeup.clone(),
         )
         .map_err(|e| format!("无法启动 DJI 导入：{e}"))?;
         volume.running = true;

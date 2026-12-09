@@ -65,5 +65,8 @@ extension KoeAppDelegate {
     func handleHostWake() {
         bluetoothBridge.handleHostWake()
         djiHardware.didWake()
+        if isWakeupSchedulerActive {
+            tick()
+        }
     }
 }

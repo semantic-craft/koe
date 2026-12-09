@@ -1,15 +1,88 @@
 #include "JniCallbacks.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <limits>
 #include <new>
+#include <pthread.h>
 
 namespace koe::android {
 
 namespace {
 
 std::atomic<JavaVM *> g_java_vm{nullptr};
+thread_local int g_host_callback_depth = 0;
+pthread_key_t g_jni_detach_key{};
+pthread_once_t g_jni_detach_once = PTHREAD_ONCE_INIT;
+bool g_jni_detach_key_ready = false;
+
+extern "C" {
+static void detach_jni_thread_on_exit(void *raw_vm) {
+  if (raw_vm == nullptr) {
+    return;
+  }
+  auto *vm = static_cast<JavaVM *>(raw_vm);
+  void *current = nullptr;
+  if (vm->GetEnv(&current, JNI_VERSION_1_6) == JNI_OK) {
+    vm->DetachCurrentThread();
+  }
+}
+
+static void init_jni_detach_key() {
+  g_jni_detach_key_ready =
+      (pthread_key_create(&g_jni_detach_key, detach_jni_thread_on_exit) == 0);
+}
+}  // extern "C"
+
+JNIEnv *attach_persistent_env(JavaVM *vm, const char *thread_name) noexcept {
+  if (vm == nullptr) {
+    return nullptr;
+  }
+  void *current = nullptr;
+  const jint status = vm->GetEnv(&current, JNI_VERSION_1_6);
+  if (status == JNI_OK) {
+    return static_cast<JNIEnv *>(current);
+  }
+  if (status != JNI_EDETACHED) {
+    return nullptr;
+  }
+  pthread_once(&g_jni_detach_once, init_jni_detach_key);
+  if (!g_jni_detach_key_ready) {
+    return nullptr;
+  }
+  char name_buf[32];
+  const char *src = thread_name != nullptr ? thread_name : "koe-jni";
+  const size_t copy_len = std::min(std::strlen(src), sizeof(name_buf) - 1);
+  std::memcpy(name_buf, src, copy_len);
+  name_buf[copy_len] = '\0';
+  JavaVMAttachArgs args{};
+  args.version = JNI_VERSION_1_6;
+  args.name = name_buf;
+  args.group = nullptr;
+#ifdef __ANDROID__
+  JNIEnv *attached = nullptr;
+#else
+  void *attached = nullptr;
+#endif
+  if (vm->AttachCurrentThreadAsDaemon(&attached, &args) != JNI_OK) {
+    return nullptr;
+  }
+  if (pthread_setspecific(g_jni_detach_key, vm) != 0) {
+    vm->DetachCurrentThread();
+    return nullptr;
+  }
+  return static_cast<JNIEnv *>(attached);
+}
+
+class HostCallbackScope {
+ public:
+  HostCallbackScope() noexcept { ++g_host_callback_depth; }
+  ~HostCallbackScope() noexcept { --g_host_callback_depth; }
+
+  HostCallbackScope(const HostCallbackScope &) = delete;
+  HostCallbackScope &operator=(const HostCallbackScope &) = delete;
+};
 
 struct CredentialBridgeContext {
   JavaVM *vm = nullptr;
@@ -17,9 +90,17 @@ struct CredentialBridgeContext {
   jmethodID on_credential = nullptr;
 };
 
+struct WakeupBridgeContext {
+  JavaVM *vm = nullptr;
+  jobject bridge = nullptr;
+  jmethodID on_wakeup = nullptr;
+};
+
 class ThreadEnv {
  public:
-  explicit ThreadEnv(JavaVM *vm) noexcept : vm_(vm) {
+  explicit ThreadEnv(JavaVM *vm,
+                     const char *thread_name = "koe-credentials") noexcept
+      : vm_(vm) {
     if (vm_ == nullptr) {
       return;
     }
@@ -32,10 +113,14 @@ class ThreadEnv {
     if (status != JNI_EDETACHED) {
       return;
     }
-    char thread_name[] = "koe-credentials";
+    char name_buf[32];
+    const char *src = thread_name != nullptr ? thread_name : "koe-jni";
+    const size_t copy_len = std::min(std::strlen(src), sizeof(name_buf) - 1);
+    std::memcpy(name_buf, src, copy_len);
+    name_buf[copy_len] = '\0';
     JavaVMAttachArgs args{};
     args.version = JNI_VERSION_1_6;
-    args.name = thread_name;
+    args.name = name_buf;
     args.group = nullptr;
 #ifdef __ANDROID__
     JNIEnv *attached = nullptr;
@@ -122,6 +207,8 @@ bool cstr_to_utf8_bytes(JNIEnv *env, const char *text,
 void remember_java_vm(JavaVM *vm) noexcept {
   g_java_vm.store(vm, std::memory_order_release);
 }
+
+bool is_in_host_callback() noexcept { return g_host_callback_depth > 0; }
 
 void *credential_bridge_create(JNIEnv *env, jobject bridge) noexcept {
   if (env == nullptr || bridge == nullptr || env->ExceptionCheck()) {
@@ -221,6 +308,7 @@ int32_t credential_callback(void *context, uint32_t operation,
     return -1;
   }
 
+  HostCallbackScope callback_scope;
   auto result = static_cast<jbyteArray>(
       env->CallObjectMethod(ctx->bridge, ctx->on_credential,
                             static_cast<jint>(operation), ref_bytes, val_bytes));
@@ -273,6 +361,108 @@ void credential_bridge_destroy(void *context) noexcept {
       ctx->vm != nullptr ? ctx->vm : g_java_vm.load(std::memory_order_acquire);
   if (ctx->bridge != nullptr && vm != nullptr) {
     ThreadEnv thread_env(vm);
+    if (JNIEnv *env = thread_env.get(); env != nullptr) {
+      env->DeleteGlobalRef(ctx->bridge);
+    }
+  }
+  delete ctx;
+}
+
+void *wakeup_bridge_create(JNIEnv *env, jobject bridge) noexcept {
+  if (env == nullptr || bridge == nullptr || env->ExceptionCheck()) {
+    return nullptr;
+  }
+
+  JavaVM *vm = g_java_vm.load(std::memory_order_acquire);
+  if (vm == nullptr) {
+    if (env->GetJavaVM(&vm) != JNI_OK || vm == nullptr) {
+      return nullptr;
+    }
+  }
+
+  LocalFrame frame(env, 8);
+  if (!frame.ok()) {
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+    }
+    return nullptr;
+  }
+
+  jclass bridge_class = env->GetObjectClass(bridge);
+  if (bridge_class == nullptr || env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return nullptr;
+  }
+
+  jmethodID on_wakeup = env->GetMethodID(bridge_class, "onWakeup", "()V");
+  if (on_wakeup == nullptr || env->ExceptionCheck()) {
+    env->ExceptionClear();
+    return nullptr;
+  }
+
+  jobject global_bridge = env->NewGlobalRef(bridge);
+  if (global_bridge == nullptr || env->ExceptionCheck()) {
+    env->ExceptionClear();
+    if (global_bridge != nullptr) {
+      env->DeleteGlobalRef(global_bridge);
+    }
+    return nullptr;
+  }
+
+  auto *ctx = new (std::nothrow) WakeupBridgeContext{vm, global_bridge, on_wakeup};
+  if (ctx == nullptr) {
+    env->DeleteGlobalRef(global_bridge);
+    return nullptr;
+  }
+  return ctx;
+}
+
+void wakeup_callback(void *context) noexcept {
+  if (context == nullptr) {
+    return;
+  }
+
+  auto *ctx = static_cast<WakeupBridgeContext *>(context);
+  JavaVM *vm =
+      ctx->vm != nullptr ? ctx->vm : g_java_vm.load(std::memory_order_acquire);
+  if (vm == nullptr || ctx->bridge == nullptr || ctx->on_wakeup == nullptr) {
+    return;
+  }
+
+  JNIEnv *env = attach_persistent_env(vm, "koe-wakeup");
+  if (env == nullptr) {
+    return;
+  }
+
+  // Preserve any exception already pending on the calling JVM thread.
+  if (env->ExceptionCheck()) {
+    return;
+  }
+
+  LocalFrame frame(env, 8);
+  if (!frame.ok()) {
+    if (env->ExceptionCheck()) {
+      env->ExceptionClear();
+    }
+    return;
+  }
+
+  HostCallbackScope callback_scope;
+  env->CallVoidMethod(ctx->bridge, ctx->on_wakeup);
+  if (env->ExceptionCheck()) {
+    env->ExceptionClear();
+  }
+}
+
+void wakeup_bridge_destroy(void *context) noexcept {
+  if (context == nullptr) {
+    return;
+  }
+  auto *ctx = static_cast<WakeupBridgeContext *>(context);
+  JavaVM *vm =
+      ctx->vm != nullptr ? ctx->vm : g_java_vm.load(std::memory_order_acquire);
+  if (ctx->bridge != nullptr && vm != nullptr) {
+    ThreadEnv thread_env(vm, "koe-wakeup");
     if (JNIEnv *env = thread_env.get(); env != nullptr) {
       env->DeleteGlobalRef(ctx->bridge);
     }
