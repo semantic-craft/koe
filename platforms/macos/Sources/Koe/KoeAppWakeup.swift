@@ -75,7 +75,7 @@ extension KoeAppDelegate {
             elapsed = 0
         }
         lastTick = now
-        store?.pollTimers(elapsedMs: elapsed)
+        store?.pollTimersAsync(elapsedMs: elapsed)
         bluetoothBridge.flushOutboundFrames()
         playback.tick()
         capture.apply()
@@ -99,7 +99,7 @@ extension KoeAppDelegate {
         if isWakeupSchedulerActive {
             tick()
         } else {
-            store?.pollTimers(elapsedMs: 0)
+            store?.pollTimersAsync(elapsedMs: 0)
         }
     }
 }

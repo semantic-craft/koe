@@ -176,7 +176,7 @@ final class IOSHostCoordinator {
             elapsed = 0
         }
         lastTick = now
-        store.pollTimers(elapsedMs: elapsed)
+        store.pollTimersAsync(elapsedMs: elapsed)
         capture.apply()
         localTranscription.apply()
         playback.tick()

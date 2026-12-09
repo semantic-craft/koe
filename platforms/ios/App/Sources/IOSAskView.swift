@@ -34,7 +34,11 @@ struct IOSAskView: View {
                         }
                         if store.recordWindow.hasMore {
                             Divider()
-                            Button("加载更早记录") { store.loadOlderRecords() }
+                            Button("加载更早记录") {
+                                store.sendAsync(
+                                    .setRecordWindow(windowDays: RecordWindowSnapshot.nextWindowDays(after: store.recordWindow.windowDays))
+                                )
+                            }
                         }
                     } label: {
                         Label(ask.scope == "record" ? (records.first { $0.id == ask.recordId }?.title ?? "选择记录") : "选择记录",

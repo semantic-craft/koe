@@ -175,7 +175,7 @@ struct RecordListView: View {
         .task(id: trimmedSearchQuery) {
             if trimmedSearchQuery.isEmpty {
                 if !store.recordSearch.query.isEmpty {
-                    store.searchRecords("")
+                    store.sendAsync(.searchRecords(query: "", limit: 40))
                 }
                 return
             }
@@ -183,7 +183,7 @@ struct RecordListView: View {
             try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled else { return }
             if trimmedSearchQuery != store.recordSearch.query {
-                store.searchRecords(trimmedSearchQuery)
+                store.sendAsync(.searchRecords(query: trimmedSearchQuery, limit: 40))
             }
         }
         .onChange(of: store.recordsSlice) { _, updated in
@@ -274,7 +274,9 @@ struct RecordListView: View {
         }
         if store.recordWindow.hasMore {
             RecordWindowFooter(window: store.recordWindow) {
-                store.loadOlderRecords()
+                store.sendAsync(
+                    .setRecordWindow(windowDays: RecordWindowSnapshot.nextWindowDays(after: store.recordWindow.windowDays))
+                )
             }
         }
     }
@@ -322,14 +324,14 @@ struct RecordListView: View {
                         .onSubmit {
                             isSearchFocused = false
                             if trimmedSearchQuery != store.recordSearch.query {
-                                store.searchRecords(trimmedSearchQuery)
+                                store.sendAsync(.searchRecords(query: trimmedSearchQuery, limit: 40))
                             }
                         }
                     if !searchQuery.isEmpty {
                         Button {
                             searchQuery = ""
                             if !store.recordSearch.query.isEmpty {
-                                store.searchRecords("")
+                                store.sendAsync(.searchRecords(query: "", limit: 40))
                             }
                         } label: {
                             Text("清除")

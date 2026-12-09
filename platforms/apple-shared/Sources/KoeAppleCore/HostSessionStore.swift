@@ -16,16 +16,17 @@ public struct ViewRequestGeneration {
 @MainActor
 @Observable
 public final class HostSessionStore {
-    private static let encoder = JSONEncoder()
+    static let encoder = JSONEncoder()
     private static let decoder = JSONDecoder()
 
     @ObservationIgnored public private(set) var snapshot: HostSnapshot = .empty
+    @ObservationIgnored var currentSnapshotGeneration: UInt64 { snapshot.generation }
     @ObservationIgnored var runtimeDevice: DeviceSnapshot { snapshot.device }
     @ObservationIgnored var playbackRequest: PlaybackSnapshot { snapshot.playback }
     @ObservationIgnored var microphone: MicrophoneSnapshot? { snapshot.microphone }
     @ObservationIgnored var runtimeError: String? { snapshot.error }
     @ObservationIgnored public var lifecycle: LifecycleSnapshot? { snapshot.lifecycle }
-    @ObservationIgnored public private(set) var nativeError: String? {
+    @ObservationIgnored public internal(set) var nativeError: String? {
         didSet {
             guard nativeError != oldValue else { return }
             syncNavigationErrorSlice()
@@ -47,6 +48,8 @@ public final class HostSessionStore {
     @ObservationIgnored private var traceBuffer: HostTraceRingBuffer
     @ObservationIgnored private let verificationTrace: Bool
     @ObservationIgnored private var resumeLiveOnCommand = false
+    @ObservationIgnored let decodeQueue = HostSnapshotDecodeQueue()
+    @ObservationIgnored var inFlightRefreshMinGeneration: UInt64 = 0
 
     public internal(set) var platform: HostPlatformSnapshot = .macosDefault
     public internal(set) var navigation: NavigationChromeSlice = .empty
@@ -87,10 +90,8 @@ public final class HostSessionStore {
         self.workspacePath = directory
         guard Self.apiVersion() == 2 else {
             diagnostics.error(
-                category: "session",
-                event: "abi_version_mismatch",
-                detail: "expected=2 actual=\(Self.apiVersion())",
-                errorCode: "abi_mismatch"
+                category: "session", event: "abi_version_mismatch",
+                detail: "expected=2 actual=\(Self.apiVersion())", errorCode: "abi_mismatch"
             )
             nativeError = "应用与数据引擎版本不一致，请重新构建应用。"
             return
@@ -105,10 +106,8 @@ public final class HostSessionStore {
         }
         guard handle != 0 else {
             diagnostics.error(
-                category: "session",
-                event: "session_create_failed",
-                detail: "isolated=\(credentials?.isolated == true)",
-                errorCode: "session_open_failed"
+                category: "session", event: "session_create_failed",
+                detail: "isolated=\(credentials?.isolated == true)", errorCode: "session_open_failed"
             )
             nativeError = "无法打开工作区，请检查文件夹的访问权限。"
             return
@@ -116,7 +115,7 @@ public final class HostSessionStore {
         refreshSnapshot()
     }
 
-    deinit { if handle != 0 { _ = koe_host_session_destroy(handle) } }
+    deinit { decodeQueue.cancelAll(); if handle != 0 { _ = koe_host_session_destroy(handle) } }
 
     public static func apiVersion() -> UInt32 { koe_host_api_version() }
 
@@ -127,6 +126,8 @@ public final class HostSessionStore {
     }
 
     public func shutdown() {
+        decodeQueue.cancelAll()
+        inFlightRefreshMinGeneration = 0
         guard handle != 0 else { return }
         onBeforeDestroySession?(handle)
         _ = koe_host_session_destroy(handle)
@@ -190,10 +191,7 @@ public final class HostSessionStore {
         }
     }
 
-    @discardableResult
-    private func dispatchEncodedJSON(_ data: Data, traceKind: String, commandType: String, nowEpochSec: UInt64) -> String? {
-        var traceErrorDetail: String?
-        defer { recordTrace(kind: traceKind, name: commandType, errorDetail: traceErrorDetail) }
+    func prepareDispatch(traceKind: String, commandType: String) {
         if resumeLiveOnCommand && traceKind == "command" {
             requestGate = ViewRequestGeneration()
             resumeLiveOnCommand = false
@@ -204,6 +202,13 @@ public final class HostSessionStore {
         if !preservesNativeError, nativeError != nil {
             nativeError = nil
         }
+    }
+
+    @discardableResult
+    private func dispatchEncodedJSON(_ data: Data, traceKind: String, commandType: String, nowEpochSec: UInt64) -> String? {
+        var traceErrorDetail: String?
+        defer { recordTrace(kind: traceKind, name: commandType, errorDetail: traceErrorDetail) }
+        prepareDispatch(traceKind: traceKind, commandType: commandType)
         func dispatchFailure(_ event: String, _ detail: String, _ errorCode: String) -> String? {
             traceErrorDetail = diagnostics.error(
                 category: "session", event: event, detail: "\(traceKind)=\(commandType) \(detail)", errorCode: errorCode
@@ -232,10 +237,8 @@ public final class HostSessionStore {
         let effectiveNow = nowEpochSec > 0 ? nowEpochSec : UInt64(Date().timeIntervalSince1970)
         guard let pointer = koe_host_session_snapshot_json(handle, effectiveNow) else {
             traceErrorDetail = diagnostics.error(
-                category: "session",
-                event: "snapshot_null_response",
-                detail: "bridge returned null snapshot",
-                errorCode: "ffi_snapshot_null"
+                category: "session", event: "snapshot_null_response",
+                detail: "bridge returned null snapshot", errorCode: "ffi_snapshot_null"
             ).detail
             nativeError = "无法读取工作区状态。"
             return
@@ -293,23 +296,13 @@ public final class HostSessionStore {
     }
 
     public func reportPlaybackProgress(
-        recordId: String,
-        requestId: UInt64,
-        positionMs: UInt64,
-        isPlaying: Bool,
-        nowEpochSec: UInt64 = 0
+        recordId: String, requestId: UInt64, positionMs: UInt64, isPlaying: Bool, nowEpochSec: UInt64 = 0
     ) {
         guard handle != 0 else { return }
         defer { onRuntimeStateMutated?() }
         let receipt = recordId.withCString { recordPtr in
             koe_host_session_report_playback_progress(
-                handle,
-                recordPtr,
-                requestId,
-                positionMs,
-                isPlaying,
-                lastProjectedNowSec,
-                nowEpochSec
+                handle, recordPtr, requestId, positionMs, isPlaying, lastProjectedNowSec, nowEpochSec
             )
         }
         if receipt.needs_full_snapshot {
@@ -358,13 +351,19 @@ public final class HostSessionStore {
         onRuntimeStateMutated?()
     }
 
+    func flushPendingDjiOutbound() {
+        if !snapshot.dji.pendingOutbound.isEmpty {
+            bridgeActions.flushDjiOutbound(snapshot.dji.pendingOutbound)
+        }
+    }
+
     public func pollTimers(elapsedMs: UInt64, nowEpochSec: UInt64 = 0) {
         guard handle != 0 else { return }
         let generation = koe_host_session_poll_timers(handle, elapsedMs, nowEpochSec)
         if generation > snapshot.generation {
             refreshSnapshot(nowEpochSec: nowEpochSec)
-        } else if !snapshot.dji.pendingOutbound.isEmpty {
-            bridgeActions.flushDjiOutbound(snapshot.dji.pendingOutbound)
+        } else {
+            flushPendingDjiOutbound()
         }
         onRuntimeStateMutated?()
     }
@@ -412,6 +411,8 @@ public final class HostSessionStore {
 #if DEBUG
     @discardableResult
     public func loadDebugSnapshotFixtureJSON(_ json: String, resumeLiveOnCommand: Bool = false) -> Bool {
+        decodeQueue.cancelAll()
+        inFlightRefreshMinGeneration = 0
         let outcome = decodeAndApplySnapshot(
             try Self.decoder.decode(HostSnapshot.self, from: Data(json.utf8)),
             isFixture: true, resumeLiveOnCommand: resumeLiveOnCommand
@@ -432,7 +433,7 @@ public final class HostSessionStore {
         return try decoder.decode(HostSnapshot.self, from: data)
     }
 
-    private func decodeAndApplySnapshot(
+    func decodeAndApplySnapshot(
         _ decode: @autoclosure () throws -> HostSnapshot,
         projectedNowSec: UInt64 = 0,
         isFixture: Bool = false,
@@ -442,10 +443,8 @@ public final class HostSessionStore {
             let decoded = try decode()
             guard decoded.version == 2 else {
                 let entry = diagnostics.error(
-                    category: "session",
-                    event: isFixture ? "fixture_version_mismatch" : "snapshot_version_mismatch",
-                    detail: "expected=2 actual=\(decoded.version)",
-                    errorCode: "snapshot_version_mismatch"
+                    category: "session", event: isFixture ? "fixture_version_mismatch" : "snapshot_version_mismatch",
+                    detail: "expected=2 actual=\(decoded.version)", errorCode: "snapshot_version_mismatch"
                 )
                 nativeError = "数据引擎返回了不兼容的版本。"
                 return (false, nativeError, entry.detail)
@@ -460,9 +459,11 @@ public final class HostSessionStore {
                 if projectedNowSec > 0 { lastProjectedNowSec = projectedNowSec }
             }
             if decoded != snapshot {
+                let previous = snapshot
                 snapshot = decoded
                 if isUISlicesActive { reconcileSlices() } else { hasDeferredSliceReconcile = true }
                 onSnapshotChanged?(decoded)
+                if previous.records.count >= 256 || (previous.detail?.segments.count ?? 0) >= 256 { decodeQueue.releaseOffMain(previous) }
             }
             if !isFixture, !decoded.dji.pendingOutbound.isEmpty {
                 bridgeActions.flushDjiOutbound(decoded.dji.pendingOutbound)
@@ -470,16 +471,14 @@ public final class HostSessionStore {
             return (true, decoded.error, nil)
         } catch {
             let entry = diagnostics.error(
-                category: "session",
-                event: isFixture ? "decode_fixture_failed" : "decode_snapshot_failed",
-                error: error
+                category: "session", event: isFixture ? "decode_fixture_failed" : "decode_snapshot_failed", error: error
             )
             nativeError = "无法读取数据引擎的回应，请重新打开应用。"
             return (false, nativeError, entry.detail)
         }
     }
 
-    private func recordTrace(kind: String, name: String, errorDetail: String? = nil) {
+    func recordTrace(kind: String, name: String, errorDetail: String? = nil) {
         if verificationTrace && kind == "snapshot" && nativeError == nil && snapshot.error == nil { return }
         let timestampEpochMs = UInt64(max(0, Date().timeIntervalSince1970 * 1000))
         traceBuffer.append(
