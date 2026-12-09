@@ -146,7 +146,7 @@ struct WakeupSchedulerHostTests {
     }
 
     @Test("NSCalendarDayChanged ticks idle macOS delegate and removes observer on terminate and deinit")
-    func calendarDayChangedTicksAndCleansUpObservers() throws {
+    func calendarDayChangedTicksAndCleansUpObservers() async throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("koe-mac-daychange-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -173,6 +173,10 @@ struct WakeupSchedulerHostTests {
         #expect(store.snapshot.trashRecords.map(\.id) == [expiredId])
 
         dayCenter.post(name: .NSCalendarDayChanged, object: nil)
+        let expireDeadline = ContinuousClock.now + .seconds(2)
+        while !store.snapshot.trashRecords.isEmpty, ContinuousClock.now < expireDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(store.snapshot.trashRecords.isEmpty)
         #expect(!delegate.wakeupScheduler.isTimerArmed)
 

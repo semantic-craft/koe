@@ -70,14 +70,14 @@ struct IOSRecordsView: View {
                         .accessibilityIdentifier("records-search-input")
                         .onSubmit {
                             if trimmedSearchQuery != store.recordSearch.query {
-                                store.searchRecords(trimmedSearchQuery)
+                                store.sendAsync(.searchRecords(query: trimmedSearchQuery, limit: 40))
                             }
                         }
                     if !query.text.isEmpty {
                         Button {
                             query.text = ""
                             if !store.recordSearch.query.isEmpty {
-                                store.searchRecords("")
+                                store.sendAsync(.searchRecords(query: "", limit: 40))
                             }
                         } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -160,7 +160,9 @@ struct IOSRecordsView: View {
                         )
                         if store.recordWindow.hasMore {
                             IOSRecordWindowFooter(window: store.recordWindow) {
-                                store.loadOlderRecords()
+                                store.sendAsync(
+                                    .setRecordWindow(windowDays: RecordWindowSnapshot.nextWindowDays(after: store.recordWindow.windowDays))
+                                )
                             }
                             .padding(.horizontal, 16)
                         }
@@ -207,7 +209,9 @@ struct IOSRecordsView: View {
                     }
                     if store.recordWindow.hasMore {
                         IOSRecordWindowFooter(window: store.recordWindow) {
-                            store.loadOlderRecords()
+                            store.sendAsync(
+                                .setRecordWindow(windowDays: RecordWindowSnapshot.nextWindowDays(after: store.recordWindow.windowDays))
+                            )
                         }
                         .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 14, trailing: 16))
                         .listRowSeparator(.hidden)
@@ -223,7 +227,7 @@ struct IOSRecordsView: View {
         .task(id: trimmedSearchQuery) {
             if trimmedSearchQuery.isEmpty {
                 if !store.recordSearch.query.isEmpty {
-                    store.searchRecords("")
+                    store.sendAsync(.searchRecords(query: "", limit: 40))
                 }
                 return
             }
@@ -231,7 +235,7 @@ struct IOSRecordsView: View {
             try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled else { return }
             if trimmedSearchQuery != store.recordSearch.query {
-                store.searchRecords(trimmedSearchQuery)
+                store.sendAsync(.searchRecords(query: trimmedSearchQuery, limit: 40))
             }
         }
         .onAppear { refreshDerivedRecords() }

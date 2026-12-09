@@ -18,10 +18,12 @@ class HostSessionStore(
     autoOpen: Boolean = true,
     private val verificationTrace: Boolean = false,
     private val commandExecutor: Executor? = null,
+    private val snapshotDecoder: (String) -> HostSnapshot = { HostJson.json.decodeFromString(HostSnapshot.serializer(), it) },
 ) {
     internal val stateLock = Any()
     private var currentSnapshot: HostSnapshot = HostSnapshot.empty
     private var publishSequence: Long = 0L
+    private var sessionEpoch: Long = 0L
     private var lastProjectedNowSec: Long = 0L
     private var requestGate = ViewRequestGeneration()
     private var resumeLiveOnCommand = false
@@ -87,6 +89,7 @@ class HostSessionStore(
                     false
                 } else {
                     handle = created
+                    sessionEpoch += 1L
                     registeredWakeupCallback?.let { bridge.sessionSetWakeupCallback(created, it) }
                     true
                 }
@@ -101,6 +104,7 @@ class HostSessionStore(
 
     fun shutdown() {
         synchronized(stateLock) {
+            sessionEpoch += 1L
             registeredWakeupCallback = null
             if (handle == 0L) return
             bridge.sessionSetWakeupCallback(handle, null)
@@ -155,21 +159,8 @@ class HostSessionStore(
         return result.await()
     }
 
-    fun sendReturningError(command: HostCommand, nowEpochSec: Long = 0L): String? {
-        val json = try {
-            command.toJsonString()
-        } catch (error: Exception) {
-            val detail = KoeLogger.e("KoeSession", "encode_command", "command=${command.commandType}", "encode_failed", error)
-            val message = "无法发送这次操作，请重试。"
-            synchronized(stateLock) {
-                setNativeErrorLocked(message)
-                recordTraceLocked(kind = "command", name = command.commandType, errorDetail = detail)
-            }
-            onTraceUpdated?.invoke()
-            return message
-        }
-        return dispatchEncodedJson(json, traceKind = "command", commandType = command.commandType, nowEpochSec = nowEpochSec)
-    }
+    fun sendReturningError(command: HostCommand, nowEpochSec: Long = 0L): String? =
+        encodeAndDispatch("command", command.commandType, nowEpochSec, command::toJsonString)
 
     fun send(event: HostAdapterEvent, nowEpochSec: Long = 0L, afterDispatch: (() -> Unit)? = null) {
         enqueueOrRun {
@@ -179,18 +170,23 @@ class HostSessionStore(
     }
 
     fun sendEventSync(event: HostAdapterEvent, nowEpochSec: Long = 0L) {
+        encodeAndDispatch("event", event.eventType, nowEpochSec, event::toJsonString)
+    }
+
+    private fun encodeAndDispatch(traceKind: String, name: String, nowEpochSec: Long, encode: () -> String): String? {
         val json = try {
-            event.toJsonString()
+            encode()
         } catch (error: Exception) {
-            val detail = KoeLogger.e("KoeSession", "encode_event", "event=${event.eventType}", "encode_failed", error)
+            val detail = KoeLogger.e("KoeSession", "encode_$traceKind", "$traceKind=$name", "encode_failed", error)
+            val message = "无法发送这次操作，请重试。"
             synchronized(stateLock) {
-                setNativeErrorLocked("无法发送这次操作，请重试。")
-                recordTraceLocked(kind = "event", name = event.eventType, errorDetail = detail)
+                setNativeErrorLocked(message)
+                recordTraceLocked(kind = traceKind, name = name, errorDetail = detail)
             }
             onTraceUpdated?.invoke()
-            return
+            return message
         }
-        dispatchEncodedJson(json, traceKind = "event", commandType = event.eventType, nowEpochSec = nowEpochSec)
+        return dispatchEncodedJson(json, traceKind = traceKind, commandType = name, nowEpochSec = nowEpochSec)
     }
 
     val canReleaseToPhone: Boolean get() = today.value.picker?.canReleaseToPhone ?: (device.value.transferPhase != "pulling_offline")
@@ -232,33 +228,31 @@ class HostSessionStore(
     }
 
     fun refreshSnapshot(nowEpochSec: Long = 0L) {
-        var traced = false
-        var applied: ApplySnapshotResult? = null
-        var pendingLog: KoeLogger.PendingError? = null
-        synchronized(stateLock) {
+        var nullFailure: ApplySnapshotResult? = null
+        val pending = synchronized(stateLock) {
             if (handle == 0L) return
-            var traceErrorDetail: String? = null
-            try {
-                val effectiveNow = resolveNowEpochSec(nowEpochSec)
-                val raw = bridge.sessionSnapshotJson(handle, effectiveNow)
-                if (raw == null) {
-                    val diag = KoeLogger.PendingError("KoeSession", "refresh_snapshot", "bridge returned null", "snapshot_null")
-                    pendingLog = diag
-                    traceErrorDetail = diag.detail
-                    setNativeErrorLocked("无法读取工作区状态。")
-                } else {
-                    applied = applySnapshotJsonLocked(raw, projectedNowSec = effectiveNow, resetGate = false)
-                    pendingLog = applied?.diagnostic
-                    traceErrorDetail = applied?.diagnostic?.detail
+            val effectiveNow = resolveNowEpochSec(nowEpochSec)
+            val raw = try {
+                bridge.sessionSnapshotJson(handle, effectiveNow)
+            } catch (error: Throwable) {
+                recordTraceLocked(kind = "snapshot", name = "snapshot", errorDetail = null)
+                throw error
+            }
+            if (raw == null) {
+                val diag = KoeLogger.PendingError("KoeSession", "refresh_snapshot", "bridge returned null", "snapshot_null")
+                nullFailure = snapshotFailureLocked("无法读取工作区状态。", diag).also {
+                    recordTraceLocked(kind = "snapshot", name = "snapshot", errorDetail = it.diagnostic?.detail)
                 }
-            } finally {
-                recordTraceLocked(kind = "snapshot", name = "snapshot", errorDetail = traceErrorDetail)
-                traced = true
+                null
+            } else {
+                PendingSnapshotDecode(json = raw, sessionEpoch = sessionEpoch, projectedNowSec = effectiveNow)
             }
         }
-        pendingLog?.emit()
-        applied?.let { notifySnapshotPublished(it.changed, it.publishSequence) }
-        if (traced) onTraceUpdated?.invoke()
+        if (pending == null) {
+            nullFailure?.let { finishApplyResult(it, notifyTrace = true) }
+            return
+        }
+        decodeAndCommitTraced(pending, traceKind = "snapshot", traceName = "snapshot", notifyMutated = false)
     }
 
     fun refreshSnapshotIfNeeded(minGeneration: Long, nowEpochSec: Long = 0L) {
@@ -377,59 +371,71 @@ class HostSessionStore(
 
     fun loadDebugSnapshotFixtureJson(json: String, resumeLiveOnCommand: Boolean = false): Boolean {
         if (!allowDebugFixture) return false
+        val outcome = decodeSnapshotJson(json, isFixture = true, decoder = snapshotDecoder)
         val result = synchronized(stateLock) {
-            var errorDetail: String? = null
-            try {
-                applySnapshotJsonLocked(json, projectedNowSec = 0L, resetGate = true).also {
-                    errorDetail = it.diagnostic?.detail
-                    this.resumeLiveOnCommand = it.accepted && resumeLiveOnCommand
-                }
-            } finally {
-                recordTraceLocked(kind = "fixture", name = "fixture", errorDetail = errorDetail)
+            sessionEpoch += 1L
+            commitDecodedSnapshotLocked(outcome, expectedSessionEpoch = null, projectedNowSec = 0L, resetGate = true).also {
+                this.resumeLiveOnCommand = it.accepted && resumeLiveOnCommand
+                recordTraceLocked(kind = "fixture", name = "fixture", errorDetail = it.diagnostic?.detail)
             }
         }
-        result.diagnostic?.emit()
-        notifySnapshotPublished(result.changed, result.publishSequence)
-        onTraceUpdated?.invoke()
-        return result.accepted
+        return finishApplyResult(result, notifyTrace = true).accepted
     }
 
     internal fun applySnapshotJson(json: String, projectedNowSec: Long = 0L): Boolean {
+        val capturedEpoch = synchronized(stateLock) { sessionEpoch }
+        val outcome = decodeSnapshotJson(json, isFixture = false, decoder = snapshotDecoder)
         val result = synchronized(stateLock) {
-            applySnapshotJsonLocked(json, projectedNowSec = projectedNowSec, resetGate = false)
+            commitDecodedSnapshotLocked(outcome, capturedEpoch, projectedNowSec, resetGate = false)
         }
-        result.diagnostic?.emit()
-        notifySnapshotPublished(result.changed, result.publishSequence)
-        return result.accepted
+        return finishApplyResult(result).accepted
     }
 
     private fun dispatchEncodedJson(json: String, traceKind: String, commandType: String, nowEpochSec: Long): String? {
-        val result = synchronized(stateLock) {
+        var nullFailure: ApplySnapshotResult? = null
+        val pending = synchronized(stateLock) {
             if (handle == 0L) return "工作区未打开。"
             if (resumeLiveOnCommand && traceKind == "command") {
                 requestGate.reset(0)
                 resumeLiveOnCommand = false
             }
-            val preservesNativeError = commandType == "sync_audio_inputs" ||
-                commandType == "sync_app_metadata" ||
-                commandType.startsWith("local_asr_")
-            if (!preservesNativeError) setNativeErrorLocked(null)
+            if (!preservesNativeErrorForCommand(commandType)) setNativeErrorLocked(null)
             val effectiveNow = resolveNowEpochSec(nowEpochSec)
             val response = bridge.sessionDispatchJson(handle, json, effectiveNow)
-            val applied = if (response == null) {
+            if (response == null) {
                 val diag = KoeLogger.PendingError("KoeSession", "dispatch_json", "$traceKind=$commandType returned null", "dispatch_null")
-                snapshotFailureLocked("操作未能完成，请重试。工作区数据仍然保留。", diag)
+                nullFailure = snapshotFailureLocked("操作未能完成，请重试。工作区数据仍然保留。", diag).also {
+                    recordTraceLocked(kind = traceKind, name = commandType, errorDetail = it.diagnostic?.detail)
+                }
+                null
             } else {
-                applySnapshotJsonLocked(response, projectedNowSec = effectiveNow, resetGate = false)
+                PendingSnapshotDecode(json = response, sessionEpoch = sessionEpoch, projectedNowSec = effectiveNow)
             }
-            recordTraceLocked(kind = traceKind, name = commandType, errorDetail = applied.diagnostic?.detail)
-            applied
         }
+        if (pending == null) return nullFailure?.let { finishApplyResult(it, notifyMutated = true, notifyTrace = true).error }
+        return decodeAndCommitTraced(pending, traceKind, commandType, notifyMutated = true)?.error
+    }
+
+    private fun decodeAndCommitTraced(
+        pending: PendingSnapshotDecode, traceKind: String, traceName: String, notifyMutated: Boolean,
+    ): ApplySnapshotResult? {
+        val outcome = decodeSnapshotJson(pending.json, isFixture = false, decoder = snapshotDecoder)
+        val applied = synchronized(stateLock) {
+            if (sessionEpoch != pending.sessionEpoch) null else commitDecodedSnapshotLocked(
+                outcome, pending.sessionEpoch, pending.projectedNowSec, resetGate = false,
+            ).also { recordTraceLocked(kind = traceKind, name = traceName, errorDetail = it.diagnostic?.detail) }
+        } ?: return null
+        return finishApplyResult(applied, notifyMutated = notifyMutated, notifyTrace = true)
+    }
+
+    private fun finishApplyResult(
+        result: ApplySnapshotResult, notifyMutated: Boolean = false, notifyTrace: Boolean = false,
+    ): ApplySnapshotResult {
         result.diagnostic?.emit()
         notifySnapshotPublished(result.changed, result.publishSequence)
-        onStateMutated?.invoke()
-        onTraceUpdated?.invoke()
-        return result.error
+        if (notifyMutated) onStateMutated?.invoke()
+        if (notifyTrace) onTraceUpdated?.invoke()
+        return result
     }
 
     private fun notifySnapshotPublished(snapshot: HostSnapshot?, sequence: Long) {
@@ -443,18 +449,13 @@ class HostSessionStore(
         return ApplySnapshotResult(false, error = message, diagnostic = diagnostic)
     }
 
-    private fun applySnapshotJsonLocked(json: String, projectedNowSec: Long, resetGate: Boolean): ApplySnapshotResult {
-        val decoded = try {
-            HostJson.json.decodeFromString(HostSnapshot.serializer(), json)
-        } catch (error: Exception) {
-            val op = if (resetGate) "decode_fixture" else "decode_snapshot"
-            val diag = KoeLogger.PendingError("KoeSession", op, "snapshot decode failed", error.javaClass.simpleName, error)
-            return snapshotFailureLocked("无法读取数据引擎的回应，请重新打开应用。", diag)
-        }
-        if (decoded.version != EXPECTED_ABI_VERSION) {
-            val op = if (resetGate) "fixture_version" else "snapshot_version"
-            val diag = KoeLogger.PendingError("KoeSession", op, "expected=$EXPECTED_ABI_VERSION actual=${decoded.version}", "snapshot_version_mismatch")
-            return snapshotFailureLocked("数据引擎返回了不兼容的版本。", diag)
+    private fun commitDecodedSnapshotLocked(
+        outcome: DecodedSnapshotOutcome, expectedSessionEpoch: Long?, projectedNowSec: Long, resetGate: Boolean,
+    ): ApplySnapshotResult {
+        if (!resetGate && expectedSessionEpoch != null && sessionEpoch != expectedSessionEpoch) return ApplySnapshotResult(false)
+        val decoded = when (outcome) {
+            is DecodedSnapshotOutcome.Failed -> return snapshotFailureLocked(outcome.message, outcome.diagnostic)
+            is DecodedSnapshotOutcome.Valid -> outcome.snapshot
         }
         if (resetGate) {
             nativeError = null
@@ -480,9 +481,7 @@ class HostSessionStore(
 
     private fun recordTraceLocked(kind: String, name: String, errorDetail: String? = null) {
         if (verificationTrace && kind == "snapshot" && nativeError == null && currentSnapshot.error == null) return
-        traceBuffer.append(
-            buildHostTraceEntry(kind, name, currentSnapshot, nativeError, clockEpochMs(), errorDetail),
-        )
+        traceBuffer.append(buildHostTraceEntry(kind, name, currentSnapshot, nativeError, clockEpochMs(), errorDetail))
     }
 
     internal fun resolveNowEpochSec(requested: Long): Long =
