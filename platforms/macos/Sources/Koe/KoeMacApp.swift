@@ -29,6 +29,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             lastLiveRecordId = nil
             store?.onSnapshotChanged = { [weak self] snapshot in
                 self?.applyLifecycle(device: snapshot.device, lifecycle: snapshot.lifecycle)
+                self?.syncStatusItemIcon(snapshot: snapshot)
             }
             store?.bridgeActions = HostBridgeActions(
                 requestBleScan: { [weak self] in self?.handleBleScanRequest() },
@@ -55,12 +56,14 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                 syncAudioInputsIfNeeded(force: true)
                 store.reconcileMenuSlicesIfNeeded()
                 applyLifecycle(device: store.device, lifecycle: store.lifecycle)
+                syncStatusItemIconFromStore()
                 if isWakeupSchedulerActive {
                     attachWakeupScheduler(to: store)
                 }
             } else {
                 KoeWindowPresenter.unbind(store: oldValue)
                 audioInputMonitor.stop()
+                syncStatusItemIcon(snapshot: nil)
             }
         }
     }
@@ -147,7 +150,8 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         }
     )
     private var quitPanel: NativeQuitPanel?
-    private var statusItem: NSStatusItem?
+    var statusItem: NSStatusItem?
+    var renderedStatusIconState: KoeMenuBarIconState?
     var lastTick: TimeInterval?
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
@@ -159,10 +163,10 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         bluetoothBridge.activateHost()
         djiHardware.start()
         NSApp?.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.title = "Koe"
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.menu = buildStatusMenu()
         statusItem = item
+        syncStatusItemIconFromStore()
         startWakeupScheduler()
         KoeWindowPresenter.presentPrimaryWorkspaceWindow()
     }
