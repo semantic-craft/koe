@@ -12,16 +12,36 @@ default:
     exit(2)
 }
 
+struct IconMasterSet {
+    let defaultMaster: URL
+    let darkMaster: URL
+    let tintedMaster: URL
+    let androidForeground: URL
+}
+
+func loadCGImage(from url: URL) -> CGImage {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        fatalError("Cannot read approved icon artwork: \(url.path)")
+    }
+    return cgImage
+}
+
 let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-let source = root.appendingPathComponent("assets/artwork/koe-schoolgirl-b-cheerful.png")
+let artworkDir = root.appendingPathComponent("assets/artwork", isDirectory: true)
+let masters = IconMasterSet(
+    defaultMaster: artworkDir.appendingPathComponent("koe-dayring-icon.png"),
+    darkMaster: artworkDir.appendingPathComponent("koe-dayring-icon-dark.png"),
+    tintedMaster: artworkDir.appendingPathComponent("koe-dayring-icon-tinted.png"),
+    androidForeground: artworkDir.appendingPathComponent("koe-dayring-foreground.png")
+)
 let macArtworkInsetRatio: CGFloat = 100.0 / 1024.0
 let androidAdaptiveForegroundMarginRatio: CGFloat = 1.0 / 18.0
-let monochromeOpaqueLuminance = 0.25
-let monochromeTransparentLuminance = 0.55
-guard let image = NSImage(contentsOf: source),
-      let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-    fatalError("Cannot read approved icon artwork: \(source.path)")
-}
+
+let defaultImage = loadCGImage(from: masters.defaultMaster)
+let darkImage = loadCGImage(from: masters.darkMaster)
+let tintedImage = loadCGImage(from: masters.tintedMaster)
+let androidForegroundImage = loadCGImage(from: masters.androidForeground)
 
 let srgb = CGColorSpace(name: CGColorSpace.sRGB)!
 
@@ -129,14 +149,14 @@ func renderMacIcon(pixels: Int) -> Data {
         )
     )
     context.clip()
-    context.draw(cgImage, in: bounds)
+    context.draw(defaultImage, in: bounds)
     return pngData(from: context)
 }
 
-func renderIOSIcon(pixels: Int) -> Data {
+func renderIOSIcon(from image: CGImage, pixels: Int) -> Data {
     let context = makeContext(pixels: pixels, alpha: .noneSkipLast)
     let side = CGFloat(pixels)
-    context.draw(cgImage, in: CGRect(x: 0, y: 0, width: side, height: side))
+    context.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
     return pngData(from: context)
 }
 
@@ -145,7 +165,7 @@ func renderAndroidAdaptiveIcons(pixels: Int) -> (foreground: Data, monochrome: D
     let side = CGFloat(pixels)
     let margin = side * androidAdaptiveForegroundMarginRatio
     let bounds = CGRect(x: 0, y: 0, width: side, height: side).insetBy(dx: margin, dy: margin)
-    context.draw(cgImage, in: bounds)
+    context.draw(androidForegroundImage, in: bounds)
     let foreground = pngData(from: context)
 
     let monoRep = NSBitmapImageRep(
@@ -164,19 +184,9 @@ func renderAndroidAdaptiveIcons(pixels: Int) -> (foreground: Data, monochrome: D
 
     let fgBytes = context.data!.assumingMemoryBound(to: UInt8.self)
     let monoBytes = monoRep.bitmapData!
-    let monochromeLuminanceRange = monochromeTransparentLuminance - monochromeOpaqueLuminance
     for idx in 0..<(pixels * pixels) {
         let off = idx * 4
-        guard fgBytes[off + 3] > 0 else {
-            monoBytes[off] = 0
-            monoBytes[off + 1] = 0
-            monoBytes[off + 2] = 0
-            monoBytes[off + 3] = 0
-            continue
-        }
-        let lum = (0.2126 * Double(fgBytes[off]) + 0.7152 * Double(fgBytes[off + 1]) + 0.0722 * Double(fgBytes[off + 2])) / 255.0
-        let t = max(0.0, min(1.0, (monochromeTransparentLuminance - lum) / monochromeLuminanceRange))
-        let alpha = UInt8((t * 255.0).rounded())
+        let alpha = fgBytes[off + 3]
         if alpha == 0 {
             monoBytes[off] = 0
             monoBytes[off + 1] = 0
@@ -214,9 +224,20 @@ for (filename, pixels) in macSpecs {
 
 var trackedMismatches: [String] = []
 
-let iosIconPath = root.appendingPathComponent("platforms/ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png")
-try syncTrackedIcon(renderIOSIcon(pixels: 1024), to: iosIconPath, mismatches: &trackedMismatches)
-print("ios: AppIcon.png (1024 px)")
+let iosIconsetDir = root.appendingPathComponent("platforms/ios/App/Assets.xcassets/AppIcon.appiconset", isDirectory: true)
+let iosSpecs: [(String, CGImage)] = [
+    ("AppIcon.png", defaultImage),
+    ("AppIcon-Dark.png", darkImage),
+    ("AppIcon-Tinted.png", tintedImage),
+]
+for (filename, image) in iosSpecs {
+    try syncTrackedIcon(
+        renderIOSIcon(from: image, pixels: 1024),
+        to: iosIconsetDir.appendingPathComponent(filename),
+        mismatches: &trackedMismatches
+    )
+    print("ios: \(filename) (1024 px)")
+}
 
 let androidResDir = root.appendingPathComponent("platforms/android/gradle-app/app/src/main/res", isDirectory: true)
 let androidSpecs: [(String, Int)] = [

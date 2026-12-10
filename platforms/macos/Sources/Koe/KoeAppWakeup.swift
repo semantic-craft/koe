@@ -96,6 +96,7 @@ extension KoeAppDelegate {
 
     func handleCalendarDayChanged() {
         guard store != nil else { return }
+        syncStatusItemIconFromStore()
         if isWakeupSchedulerActive {
             tick()
         } else {

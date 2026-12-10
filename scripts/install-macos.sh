@@ -44,6 +44,8 @@ write_info_plist() {
   <string>Koe</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
+  <key>CFBundleIconName</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>com.anker.ankerRecorder</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -252,6 +254,21 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   swift "$ROOT/scripts/generate-app-icons.swift" >/dev/null
   swift "$ROOT/scripts/verify-app-icon.swift" "$ROOT/build/macos/AppIcon.iconset" >/dev/null
   iconutil -c icns "$ROOT/build/macos/AppIcon.iconset" -o "$SOURCE/Contents/Resources/AppIcon.icns"
+  ACTOOL_OUT="$(mktemp -d "${TMPDIR:-/tmp}/koe-actool.XXXXXX")"
+  if ! xcrun actool "$ROOT/assets/artwork/AppIcon.icon" \
+    --compile "$ACTOOL_OUT" \
+    --app-icon AppIcon \
+    --enable-on-demand-resources NO \
+    --development-region zh_CN \
+    --target-device mac \
+    --minimum-deployment-target 14.0 \
+    --platform macosx \
+    --output-partial-info-plist "$ACTOOL_OUT/partial.plist" >/dev/null; then
+    rm -rf "$ACTOOL_OUT"
+    exit 1
+  fi
+  cp "$ACTOOL_OUT/Assets.car" "$SOURCE/Contents/Resources/Assets.car"
+  rm -rf "$ACTOOL_OUT"
   cp "$ROOT/assets/product/"*.webp "$ROOT/assets/product/"*.png "$SOURCE/Contents/Resources/product/"
   printf 'APPL????' > "$SOURCE/Contents/PkgInfo"
   write_info_plist "$SOURCE/Contents/Info.plist"

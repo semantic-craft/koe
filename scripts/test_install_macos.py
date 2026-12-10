@@ -109,6 +109,9 @@ if not (contents / "Info.plist").is_file():
 if not (contents / "Resources" / "AppIcon.icns").is_file():
     sys.stderr.write(f"missing AppIcon.icns next to {exe}\\n")
     raise SystemExit(1)
+if not (contents / "Resources" / "Assets.car").is_file():
+    sys.stderr.write(f"missing Assets.car next to {exe}\\n")
+    raise SystemExit(1)
 if (contents / "Resources" / "AppIcon.png").exists():
     sys.stderr.write("unexpected unpadded AppIcon.png in Contents/Resources\\n")
     raise SystemExit(1)
@@ -185,6 +188,7 @@ class InstallMacosScriptTest(unittest.TestCase):
         plist = {
             "CFBundleExecutable": "Koe",
             "CFBundleIconFile": "AppIcon",
+            "CFBundleIconName": "AppIcon",
             "CFBundleIdentifier": "com.anker.ankerRecorder",
             "CFBundleName": "Koe",
             "CFBundlePackageType": "APPL",
@@ -192,6 +196,7 @@ class InstallMacosScriptTest(unittest.TestCase):
         with open(app_path / "Contents" / "Info.plist", "wb") as fh:
             plistlib.dump(plist, fh)
         (app_path / "Contents" / "Resources" / "AppIcon.icns").write_bytes(b"icns-payload")
+        (app_path / "Contents" / "Resources" / "Assets.car").write_bytes(b"car-payload")
         self._write_executable(app_path / "Contents" / "MacOS" / "Koe", STUB_KOE_BINARY)
         return app_path
 
@@ -238,7 +243,7 @@ class InstallMacosScriptTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         plist = plistlib.loads(proc.stdout.encode("utf-8"))
         self.assertEqual(plist.get("CFBundleIconFile"), "AppIcon")
-        self.assertNotIn("CFBundleIconName", plist)
+        self.assertEqual(plist.get("CFBundleIconName"), "AppIcon")
         self.assertNotIn("CFBundleIcons", plist)
         for key in REQUIRED_USAGE_KEYS:
             self.assertTrue(isinstance(plist.get(key), str) and plist[key], f"missing {key}")
@@ -311,19 +316,109 @@ class InstallMacosScriptTest(unittest.TestCase):
         self.assertEqual(extract(android_models, r'DEFAULT_BUILD\s*=\s*"([^"]+)"'), expected_build)
         extract("platforms/ios/project.yml", r'(ASSETCATALOG_COMPILER_APPICON_NAME:\s*AppIcon\b)')
 
+        icon_composer_dir = REPO_ROOT / "assets" / "artwork" / "AppIcon.icon"
+        icon_composer_json = icon_composer_dir / "icon.json"
+        self.assertTrue(icon_composer_json.is_file(), f"missing Icon Composer package: {icon_composer_json}")
+        icon_composer_data = json.loads(icon_composer_json.read_text(encoding="utf-8"))
+        layer_images = [
+            layer["image-name"]
+            for group in icon_composer_data.get("groups", [])
+            for layer in group.get("layers", [])
+            if "image-name" in layer
+        ]
+        self.assertTrue(layer_images, "AppIcon.icon/icon.json must declare layer assets")
+        for image_name in layer_images:
+            self.assertTrue(
+                (icon_composer_dir / "Assets" / image_name).is_file(),
+                f"missing Icon Composer layer asset: {image_name}",
+            )
+
         ios_assets = REPO_ROOT / "platforms" / "ios" / "App" / "Assets.xcassets"
-        ios_app_icon = ios_assets / "AppIcon.appiconset" / "AppIcon.png"
+        ios_iconset = ios_assets / "AppIcon.appiconset"
         self.assertTrue((ios_assets / "Contents.json").is_file(), "missing Assets.xcassets/Contents.json")
-        self.assertTrue(
-            (ios_assets / "AppIcon.appiconset" / "Contents.json").is_file(),
-            "missing AppIcon.appiconset/Contents.json",
-        )
-        self.assertTrue(ios_app_icon.is_file(), f"missing iOS AppIcon asset: {ios_app_icon}")
-        self.assertGreater(ios_app_icon.stat().st_size, 0, "iOS AppIcon.png must be non-empty")
+        ios_contents_path = ios_iconset / "Contents.json"
+        self.assertTrue(ios_contents_path.is_file(), "missing AppIcon.appiconset/Contents.json")
+        ios_contents = json.loads(ios_contents_path.read_text(encoding="utf-8"))
+        entries_by_filename = {entry.get("filename"): entry for entry in ios_contents.get("images", [])}
+        for filename, expected_luminosity in (
+            ("AppIcon.png", None),
+            ("AppIcon-Dark.png", "dark"),
+            ("AppIcon-Tinted.png", "tinted"),
+        ):
+            png_path = ios_iconset / filename
+            self.assertTrue(png_path.is_file(), f"missing iOS AppIcon asset: {png_path}")
+            self.assertGreater(png_path.stat().st_size, 0, f"iOS {filename} must be non-empty")
+            entry = entries_by_filename.get(filename)
+            self.assertIsNotNone(entry, f"missing Contents.json entry for {filename}")
+            assert entry is not None
+            self.assertEqual(entry.get("idiom"), "universal")
+            self.assertEqual(entry.get("platform"), "ios")
+            self.assertEqual(entry.get("size"), "1024x1024")
+            if expected_luminosity is None:
+                self.assertNotIn("appearances", entry)
+            else:
+                self.assertEqual(
+                    entry.get("appearances"),
+                    [{"appearance": "luminosity", "value": expected_luminosity}],
+                )
 
     def test_android_official_adaptive_launcher_icon_contract(self) -> None:
         import struct
         import xml.etree.ElementTree as ET
+        import zlib
+
+        def decode_rgba8_png_alphas(data: bytes) -> tuple[int, int, bytearray]:
+            pos = 8
+            width = height = 0
+            idat_chunks: list[bytes] = []
+            while pos + 8 <= len(data):
+                chunk_len, chunk_type = struct.unpack(">I4s", data[pos : pos + 8])
+                chunk_data = data[pos + 8 : pos + 8 + chunk_len]
+                pos += 12 + chunk_len
+                if chunk_type == b"IHDR":
+                    width, height, bit_depth, color_type = struct.unpack(">IIBB", chunk_data[:10])
+                    self.assertEqual(bit_depth, 8)
+                    self.assertEqual(color_type, 6)
+                elif chunk_type == b"IDAT":
+                    idat_chunks.append(chunk_data)
+                elif chunk_type == b"IEND":
+                    break
+            raw = zlib.decompress(b"".join(idat_chunks))
+            stride = width * 4
+            prev = bytearray(stride)
+            alphas = bytearray(width * height)
+            offset = 0
+            for y in range(height):
+                filt = raw[offset]
+                offset += 1
+                row = bytearray(raw[offset : offset + stride])
+                offset += stride
+                if filt == 1:
+                    for i in range(4, stride):
+                        row[i] = (row[i] + row[i - 4]) & 0xFF
+                elif filt == 2:
+                    for i in range(stride):
+                        row[i] = (row[i] + prev[i]) & 0xFF
+                elif filt == 3:
+                    for i in range(stride):
+                        left = row[i - 4] if i >= 4 else 0
+                        row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+                elif filt == 4:
+                    for i in range(stride):
+                        a = row[i - 4] if i >= 4 else 0
+                        b = prev[i]
+                        c = prev[i - 4] if i >= 4 else 0
+                        p = a + b - c
+                        pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                        pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                        row[i] = (row[i] + pr) & 0xFF
+                elif filt != 0:
+                    self.fail(f"unsupported PNG filter type {filt}")
+                row_base = y * width
+                for x in range(width):
+                    alphas[row_base + x] = row[x * 4 + 3]
+                prev = row
+            return width, height, alphas
 
         android_res = REPO_ROOT / "platforms" / "android" / "gradle-app" / "app" / "src" / "main" / "res"
         android_ns = "{http://schemas.android.com/apk/res/android}"
@@ -338,7 +433,7 @@ class InstallMacosScriptTest(unittest.TestCase):
         self.assertTrue(colors_xml.is_file(), f"missing Android color resources: {colors_xml}")
         colors_root = ET.parse(colors_xml).getroot()
         colors = {el.attrib.get("name"): (el.text or "").strip().upper() for el in colors_root.findall("color")}
-        self.assertEqual(colors.get("ic_launcher_background"), "#FFD9BB")
+        self.assertEqual(colors.get("ic_launcher_background"), "#1A1B1F")
 
         for launcher_name in ("ic_launcher.xml", "ic_launcher_round.xml"):
             xml_path = android_res / "mipmap-anydpi" / launcher_name
@@ -368,12 +463,31 @@ class InstallMacosScriptTest(unittest.TestCase):
                 png_path = android_res / f"mipmap-{density}" / layer
                 with self.subTest(density=density, layer=layer):
                     self.assertTrue(png_path.is_file(), f"missing Android icon asset: {png_path}")
-                    header = png_path.read_bytes()[:26]
+                    raw_bytes = png_path.read_bytes()
+                    header = raw_bytes[:26]
                     self.assertEqual(header[:8], b"\x89PNG\r\n\x1a\n", f"invalid PNG signature: {png_path}")
                     width, height, bit_depth, color_type = struct.unpack(">IIBB", header[16:26])
                     self.assertEqual((width, height), (expected_px, expected_px))
                     self.assertEqual(bit_depth, 8)
                     self.assertEqual(color_type, 6, f"adaptive icon layer must be RGBA: {png_path}")
+                    _, _, alphas = decode_rgba8_png_alphas(raw_bytes)
+                    border_transparent = sum(
+                        1
+                        for y in range(height)
+                        for x in range(width)
+                        if (x == 0 or y == 0 or x == width - 1 or y == height - 1) and alphas[y * width + x] == 0
+                    )
+                    opaque_glyph = sum(1 for a in alphas if a == 255)
+                    self.assertGreater(
+                        border_transparent,
+                        0,
+                        f"adaptive icon layer must preserve transparent border pixels: {png_path}",
+                    )
+                    self.assertGreater(
+                        opaque_glyph,
+                        0,
+                        f"adaptive icon layer must contain opaque glyph pixels: {png_path}",
+                    )
 
     def test_skip_build_replaces_bundle_atomically_and_registers_launchservices(self) -> None:
         install_app = self.sandbox / "Install" / "Koe.app"
@@ -389,6 +503,7 @@ class InstallMacosScriptTest(unittest.TestCase):
         self.assertFalse(obsolete.exists(), "whole-bundle replacement must remove obsolete files")
         self.assertTrue((install_app / "Contents" / "Info.plist").is_file())
         self.assertTrue((install_app / "Contents" / "Resources" / "AppIcon.icns").is_file())
+        self.assertTrue((install_app / "Contents" / "Resources" / "Assets.car").is_file())
         leftover_stages = [
             p.name for p in install_app.parent.iterdir() if p.name.startswith(".Koe.stage.")
         ]
