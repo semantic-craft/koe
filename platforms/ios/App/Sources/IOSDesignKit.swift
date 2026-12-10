@@ -56,11 +56,18 @@ struct IOSBadge: View {
 struct IOSFilterChip: View {
     let title: String
     let selected: Bool
+    var horizontalPadding: CGFloat = 12
     let action: () -> Void
 
-    init(_ title: String, selected: Bool, action: @escaping () -> Void) {
+    init(
+        _ title: String,
+        selected: Bool,
+        horizontalPadding: CGFloat = 12,
+        action: @escaping () -> Void
+    ) {
         self.title = title
         self.selected = selected
+        self.horizontalPadding = horizontalPadding
         self.action = action
     }
 
@@ -70,7 +77,7 @@ struct IOSFilterChip: View {
                 .font(selected ? IOSFonts.footnoteSemibold : IOSFonts.footnoteMedium)
                 .foregroundStyle(selected ? IOSColors.onAccent : IOSColors.textSecondary)
                 .lineLimit(1)
-                .padding(.horizontal, 12)
+                .padding(.horizontal, horizontalPadding)
                 .frame(minHeight: 34)
                 .background(selected ? IOSColors.accent : IOSColors.surface1, in: Capsule())
                 .overlay(
@@ -173,6 +180,7 @@ struct IOSPrimaryButton: View {
     var systemImage: String?
     var isPrimary: Bool = true
     var trailingImage: Bool = false
+    var fillsWidth: Bool = false
     let action: () -> Void
     let minimumHeight: CGFloat
 
@@ -181,6 +189,7 @@ struct IOSPrimaryButton: View {
         systemImage: String? = nil,
         isPrimary: Bool = true,
         trailingImage: Bool = false,
+        fillsWidth: Bool = false,
         minimumHeight: CGFloat = 38,
         action: @escaping () -> Void
     ) {
@@ -188,6 +197,7 @@ struct IOSPrimaryButton: View {
         self.systemImage = systemImage
         self.isPrimary = isPrimary
         self.trailingImage = trailingImage
+        self.fillsWidth = fillsWidth
         self.minimumHeight = minimumHeight
         self.action = action
     }
@@ -221,8 +231,8 @@ struct IOSPrimaryButton: View {
             }
             .font(IOSFonts.footnoteSemibold)
             .foregroundStyle(foregroundColor)
-            .padding(.horizontal, 14)
-            .frame(minHeight: minimumHeight)
+            .padding(.horizontal, 12)
+            .frame(maxWidth: fillsWidth ? .infinity : nil, minHeight: minimumHeight)
             .background(
                 backgroundColor,
                 in: RoundedRectangle(cornerRadius: IOSRadii.control)
@@ -231,7 +241,7 @@ struct IOSPrimaryButton: View {
                 RoundedRectangle(cornerRadius: IOSRadii.control)
                     .stroke(borderColor, lineWidth: 1)
             )
-            .frame(minWidth: 44, minHeight: max(44, minimumHeight))
+            .frame(minWidth: 44, maxWidth: fillsWidth ? .infinity : nil, minHeight: max(44, minimumHeight))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

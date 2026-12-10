@@ -37,8 +37,8 @@ final class IOSDetailWorkflowTests: XCTestCase {
         let id = try XCTUnwrap(store.recordDetail.detail?.id)
         let view = IOSRecordDetailView(store: store, recordId: id)
         XCTAssertNoThrow(try view.inspect().find(button: "重新整理纪要"))
-        XCTAssertNoThrow(try view.inspect().find(button: "重命名"))
-        XCTAssertNoThrow(try view.inspect().find(button: "移入回收站"))
+        XCTAssertNoThrow(try view.inspect().vStack().toolbar().find(button: "重命名"))
+        XCTAssertNoThrow(try view.inspect().vStack().toolbar().find(button: "移入回收站"))
         XCTAssertNoThrow(try view.inspect().find(IOSSourceLink.self))
         XCTAssertNoThrow(try view.inspect().find(button: "采纳"))
         XCTAssertNoThrow(try view.inspect().find(text: store.memories[0].text))
@@ -49,7 +49,7 @@ final class IOSDetailWorkflowTests: XCTestCase {
         let note = try XCTUnwrap(store.recordDetail.detail)
         var opened = false
         let view = IOSRecordDetailView(store: store, recordId: note.id, onAsk: { opened = true })
-        try view.inspect().find(button: "问这条记录").tap()
+        try view.inspect().vStack().toolbar().find(button: "问这条记录").tap()
         XCTAssertTrue(opened)
         XCTAssertEqual(store.ask.recordId, note.id)
         XCTAssertEqual(store.ask.scope, "record")
@@ -141,9 +141,9 @@ final class IOSDetailWorkflowTests: XCTestCase {
         try view.inspect().find(IOSSourceLink.self).find(ViewType.Button.self).tap()
         XCTAssertEqual(view.focusTarget, segment.id)
         store.send(.setRecordArchived(recordId: detail.id, archived: true))
-        XCTAssertTrue(try view.inspect().find(button: "移入回收站").isDisabled())
+        XCTAssertTrue(try view.inspect().vStack().toolbar().find(button: "移入回收站").isDisabled())
         store.send(.setRecordArchived(recordId: detail.id, archived: false))
-        try view.inspect().find(button: "移入回收站").tap()
+        try view.inspect().vStack().toolbar().find(button: "移入回收站").tap()
         XCTAssertEqual(store.trashRecords.map(\.id), [detail.id])
     }
 

@@ -96,6 +96,13 @@ struct IOSRecordDetailView: View {
         }
         .navigationTitle(detail?.title ?? fallbackRecord?.title ?? "记录详情")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if let detail {
+                    detailMenu(detail)
+                }
+            }
+        }
         .onChange(of: [recordId, focus]) {
             if focus != nil { selectedTab = .transcript }
         }
@@ -116,29 +123,24 @@ struct IOSRecordDetailView: View {
 
     private func detailMenu(_ detail: RecordDetailSnapshot) -> some View {
         Menu {
-            Button("重命名", systemImage: "pencil") { edit = .title(detail) }
+            Button("重命名") { edit = .title(detail) }
                 .accessibilityIdentifier("detail-rename")
-            Button("问这条记录", systemImage: "bubble.left.and.text.bubble.right") {
+            Button("问这条记录") {
                 if store.sendReturningError(.setAskScope(scope: "record", recordId: detail.id)) == nil { onAsk() }
             }
             .accessibilityIdentifier("detail-ask")
             Divider()
-            Button("移入回收站", systemImage: "trash", role: .destructive) {
+            Button("移入回收站", role: .destructive) {
                 guard detail.canTrash, store.navigation.savingRecordId != detail.id else { return }
                 if store.sendReturningError(.trashRecord(recordId: detail.id)) == nil { dismiss() }
             }
             .disabled(!detail.canTrash || store.navigation.savingRecordId == detail.id)
             .accessibilityIdentifier("detail-trash")
         } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(IOSFonts.subheadlineMedium)
-                .foregroundStyle(IOSColors.textSecondary)
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
+            Label("记录操作", systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
         }
-        .padding(.trailing, -10)
-        .padding(.vertical, -10)
-        .accessibilityLabel("记录操作")
+        .tint(IOSColors.textPrimary)
         .accessibilityIdentifier("detail-menu")
     }
 
@@ -153,27 +155,28 @@ struct IOSRecordDetailView: View {
                         .font(IOSFonts.captionMedium)
                         .foregroundStyle(IOSColors.textMuted)
                         .monospacedDigit()
-                    detailMenu(detail)
                 }
                 Text("\(TimeLabel.date(detail.createdAtEpochSec))  ·  \(detail.source)  ·  \(detail.segments.count) 段原文")
                     .font(IOSFonts.caption)
                     .foregroundStyle(IOSColors.textMuted)
                     .monospacedDigit()
-                ScrollView(.horizontal, showsIndicators: false) {
+                VStack(spacing: 6) {
                     HStack(spacing: 8) {
-                        IOSPrimaryButton("整理纪要", systemImage: "doc.text", isPrimary: true) {
+                        IOSPrimaryButton("整理纪要", systemImage: "doc.text", isPrimary: true, fillsWidth: true) {
                             store.send(.summarize(recordId: detail.id))
                         }
                         if detail.canRetranscribe {
-                            IOSPrimaryButton("重新转写", systemImage: "waveform", isPrimary: false) {
+                            IOSPrimaryButton("重新转写", systemImage: "waveform", isPrimary: false, fillsWidth: true) {
                                 store.send(.transcribe(recordId: detail.id))
                             }
                         }
-                        IOSPrimaryButton(detail.archived ? "取消归档" : "归档", systemImage: "archivebox", isPrimary: false) {
+                    }
+                    HStack(spacing: 8) {
+                        IOSPrimaryButton(detail.archived ? "取消归档" : "归档", systemImage: "archivebox", isPrimary: false, fillsWidth: true) {
                             store.send(.setRecordArchived(recordId: detail.id, archived: !detail.archived))
                         }
                         .accessibilityIdentifier("detail-archive")
-                        IOSPrimaryButton("导出 Markdown", systemImage: "square.and.arrow.up", isPrimary: false) {
+                        IOSPrimaryButton("导出 Markdown", systemImage: "square.and.arrow.up", isPrimary: false, fillsWidth: true) {
                             files.exportRecord(detail.id)
                         }
                         .accessibilityIdentifier("record-export-markdown")

@@ -129,16 +129,16 @@ struct IOSRecordsView: View {
                 .padding(.horizontal, 16)
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         ForEach(RecordFilterCategory.allCases) { category in
-                            IOSFilterChip(category.title, selected: query.category == category) {
+                            IOSFilterChip(category.title, selected: query.category == category, horizontalPadding: 10) {
                                 query.category = category
                             }
                             .accessibilityIdentifier("records-filter-\(category.rawValue)")
                         }
                     }
-                    .padding(.horizontal, 16)
                 }
+                .contentMargins(.horizontal, 16, for: .scrollContent)
             }
             .padding(.top, 10)
             .padding(.bottom, 6)
