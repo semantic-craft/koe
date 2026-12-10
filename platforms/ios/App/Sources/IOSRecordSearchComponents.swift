@@ -11,7 +11,7 @@ struct IOSRecordSearchHitRow: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .center, spacing: 8) {
                     Text(record.title)
-                        .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .font(IOSFonts.headline)
                         .foregroundStyle(IOSColors.textPrimary)
                         .lineLimit(1)
                     Spacer()
@@ -21,12 +21,12 @@ struct IOSRecordSearchHitRow: View {
                 if !hit.snippet.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(hit.snippet)
-                            .font(.system(size: AppFontSizes.xs))
+                            .font(IOSFonts.footnote)
                             .foregroundStyle(IOSColors.textSecondary)
                             .lineLimit(3)
                         if let startMs = hit.startMs {
                             Text("定位原文  \(TimeLabel.duration(startMs))")
-                                .font(.system(size: AppFontSizes.xs))
+                                .font(IOSFonts.caption)
                                 .foregroundStyle(IOSColors.textMuted)
                                 .monospacedDigit()
                         }
@@ -39,17 +39,17 @@ struct IOSRecordSearchHitRow: View {
 
                 HStack(spacing: 8) {
                     Text(TimeLabel.date(record.createdAtEpochSec))
-                    Text("|")
+                    Text("·")
                     Text(record.durationMs > 0 ? TimeLabel.duration(record.durationMs) : "\(record.segmentCount) 段")
                         .monospacedDigit()
-                    Text("|")
+                    Text("·")
                     Text(record.status)
                     Spacer()
                     if record.archived {
                         IOSBadge("已归档", tint: IOSColors.textMuted)
                     }
                 }
-                .font(.system(size: AppFontSizes.xs))
+                .font(IOSFonts.caption)
                 .foregroundStyle(IOSColors.textMuted)
             }
         }
@@ -135,7 +135,7 @@ struct IOSRecordCardRow: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 8) {
                     Text(record.title)
-                        .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .font(IOSFonts.headline)
                         .foregroundStyle(IOSColors.textPrimary)
                         .lineLimit(1)
                     Spacer()
@@ -144,24 +144,24 @@ struct IOSRecordCardRow: View {
 
                 if !record.preview.isEmpty {
                     Text(record.preview)
-                        .font(.system(size: AppFontSizes.xs))
+                        .font(IOSFonts.footnote)
                         .foregroundStyle(IOSColors.textSecondary)
                         .lineLimit(2)
                 }
 
                 HStack(spacing: 8) {
                     Text(TimeLabel.date(record.createdAtEpochSec))
-                    Text("|")
+                    Text("·")
                     Text(record.durationMs > 0 ? TimeLabel.duration(record.durationMs) : "\(record.segmentCount) 段")
                         .monospacedDigit()
-                    Text("|")
+                    Text("·")
                     Text(record.status)
                     Spacer()
                     if record.archived {
                         IOSBadge("已归档", tint: IOSColors.textMuted)
                     }
                 }
-                .font(.system(size: AppFontSizes.xs))
+                .font(IOSFonts.caption)
                 .foregroundStyle(IOSColors.textMuted)
             }
         }

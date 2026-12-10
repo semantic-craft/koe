@@ -10,10 +10,11 @@ struct IOSAskComposer: View {
         HStack(spacing: 8) {
             TextField("问问你记下来的事…", text: $questionDraft, axis: .vertical)
                 .lineLimit(1...4)
-                .font(.system(size: AppFontSizes.sm))
+                .font(IOSFonts.subheadline)
                 .foregroundStyle(IOSColors.textPrimary)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
+                .frame(minHeight: 44)
                 .background(IOSColors.surface1, in: RoundedRectangle(cornerRadius: IOSRadii.control))
                 .overlay(
                     RoundedRectangle(cornerRadius: IOSRadii.control)
@@ -38,12 +39,12 @@ struct IOSAskComposer: View {
             .accessibilityIdentifier("ask-question-submit")
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
         .iosChromeSurface(IOSColors.surface0)
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(IOSColors.border)
-                .frame(height: 1)
+                .frame(height: 0.5)
         }
     }
 

@@ -7,32 +7,32 @@ struct IOSLiveCaptionBar: View {
 
     var body: some View {
         if let caption = store.liveCaption {
-            HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
                 Image(systemName: "waveform")
-                    .font(.system(size: AppFontSizes.sm))
-                    .foregroundStyle(IOSColors.accent)
+                    .font(IOSFonts.footnoteSemibold)
+                    .foregroundStyle(IOSColors.live)
                     .accessibilityHidden(true)
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 1) {
                     Text(caption.status)
-                        .font(.system(size: AppFontSizes.xs, weight: .medium))
+                        .font(IOSFonts.captionMedium)
                         .foregroundStyle(IOSColors.textMuted)
                     Text(caption.text.isEmpty ? "开始说话，字幕会显示在这里" : caption.text)
-                        .font(.system(size: AppFontSizes.sm))
+                        .font(IOSFonts.footnote)
                         .foregroundStyle(IOSColors.textPrimary)
-                        .lineLimit(2)
+                        .lineLimit(1)
                         .accessibilityIdentifier("live-caption-text")
                 }
 
                 Spacer(minLength: 4)
 
-                IOSPrimaryButton("查看", isPrimary: false) {
+                IOSPrimaryButton("查看", isPrimary: false, minimumHeight: 32) {
                     onOpenRecord(caption.recordId)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(IOSColors.accentSoft, in: RoundedRectangle(cornerRadius: IOSRadii.card))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .background(IOSColors.surface1, in: RoundedRectangle(cornerRadius: IOSRadii.card))
             .overlay(
                 RoundedRectangle(cornerRadius: IOSRadii.card)
                     .stroke(IOSColors.border, lineWidth: 1)

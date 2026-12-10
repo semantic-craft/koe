@@ -20,17 +20,17 @@ struct IOSPlayerBarView: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(nav.detailTitle ?? "录音回放")
-                            .font(.system(size: AppFontSizes.xs, weight: .semibold))
+                            .font(IOSFonts.footnoteSemibold)
                             .foregroundStyle(IOSColors.textPrimary)
                             .lineLimit(1)
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             Text(TimeLabel.duration(UInt64(scrubber.value.wrappedValue)))
                                 .monospacedDigit()
                             Text("/")
                             Text(TimeLabel.duration(nav.detailDurationMs))
                                 .monospacedDigit()
                         }
-                        .font(.system(size: AppFontSizes.xs))
+                        .font(IOSFonts.caption)
                         .foregroundStyle(IOSColors.textMuted)
                     }
 
@@ -58,17 +58,17 @@ struct IOSPlayerBarView: View {
                     in: 0...Double(max(nav.detailDurationMs, 1)),
                     onEditingChanged: scrubber.editingChanged
                 )
-                .tint(IOSColors.accent)
+                .tint(IOSColors.brand)
                 .accessibilityLabel("播放进度")
                 .accessibilityIdentifier("player-seek")
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 8)
             .iosChromeSurface(IOSColors.surface1)
             .overlay(alignment: .top) {
                 Rectangle()
                     .fill(IOSColors.border)
-                    .frame(height: 1)
+                    .frame(height: 0.5)
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("ios-player-bar")
@@ -105,10 +105,11 @@ private struct IOSPlaybackToggle: View {
             store.send(.playback(isPlaying: !playback.isPlaying))
         } label: {
             Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                .font(.system(size: AppFontSizes.md))
+                .font(IOSFonts.footnoteSemibold)
                 .foregroundStyle(IOSColors.onAccent)
-                .frame(width: 36, height: 36)
+                .frame(width: 34, height: 34)
                 .background(IOSColors.accent, in: Circle())
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -137,27 +138,37 @@ struct IOSMiniPlayerBar: View {
         let playback = store.playback
         let record = store.records.first { $0.id == recordId }
         let duration = max(record?.durationMs ?? 0, UInt64(max(0, playback.asset?.durationNs ?? 0) / 1_000_000))
-        return HStack(spacing: 10) {
+        return HStack(spacing: 6) {
             IOSPlaybackToggle(store: store)
             Button { openRecord(recordId) } label: {
-                HStack {
+                HStack(spacing: 8) {
                     Text(record?.title ?? "录音回放")
+                        .font(IOSFonts.footnoteMedium)
+                        .foregroundStyle(IOSColors.textPrimary)
                         .lineLimit(1)
                     Spacer()
                     Text("\(TimeLabel.duration(playback.positionMs)) / \(TimeLabel.duration(duration))")
+                        .font(IOSFonts.caption)
+                        .foregroundStyle(IOSColors.textMuted)
                         .monospacedDigit()
                     Image(systemName: "chevron.right")
+                        .font(IOSFonts.captionSemibold)
+                        .foregroundStyle(IOSColors.textMuted)
                 }
-                .font(.system(size: AppFontSizes.xs))
-                .frame(minHeight: 36)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("mini-player-open-record")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
+        .padding(.leading, 4)
+        .padding(.trailing, 12)
+        .padding(.vertical, 2)
         .background(IOSColors.surface1, in: RoundedRectangle(cornerRadius: IOSRadii.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: IOSRadii.card)
+                .stroke(IOSColors.border, lineWidth: 1)
+        )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("ios-mini-player")
     }
@@ -170,17 +181,30 @@ struct IOSSegmentPlaybackButton: View {
 
     var body: some View {
         let timed = segment.timed != false
-        Button(timed ? TimeLabel.duration(segment.startMs) : "无时码") {
+        let enabled = timed && store.navigation.detailId == recordID
+        Button {
             guard store.navigation.detailId == recordID,
                   store.sendReturningError(.seek(positionMs: segment.startMs)) == nil else { return }
             let playback = store.playback
             if playback.recordId == recordID, playback.asset != nil, !playback.isPlaying {
                 store.send(.playback(isPlaying: true))
             }
+        } label: {
+            Text(timed ? TimeLabel.duration(segment.startMs) : "无时码")
+                .font(IOSFonts.captionSemibold)
+                .monospacedDigit()
+                .foregroundStyle(enabled ? IOSColors.brand : IOSColors.textMuted)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    enabled ? IOSColors.brandSoft : IOSColors.bgSubtle,
+                    in: Capsule()
+                )
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
         }
-        .disabled(!timed || store.navigation.detailId != recordID)
+        .buttonStyle(.plain)
+        .disabled(!enabled)
         .accessibilityIdentifier("segment-time-\(segment.id)")
-        .font(.system(size: AppFontSizes.xs, weight: .medium))
-        .monospacedDigit()
     }
 }

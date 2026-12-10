@@ -26,7 +26,7 @@ struct IOSSettingsView: View {
 
         NavigationStack {
             Form {
-                Section {
+                Section("设备与能力") {
                     DisclosureGroup {
                         LabeledContent("平台标识", value: platform.id)
                         LabeledContent("本机语音引擎", value: platform.nativeSpeechLabel)
@@ -163,17 +163,33 @@ struct IOSSettingsView: View {
                     }
                 }
             }
-            .font(.system(size: AppFontSizes.sm))
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .scrollDismissesKeyboard(.interactively)
             .safeAreaInset(edge: .bottom) {
                 if let error = store.navigation.effectiveError {
-                    Text(error)
-                        .foregroundStyle(IOSColors.danger)
-                        .padding()
-                        .frame(maxWidth: .infinity)
-                        .background(.regularMaterial)
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(IOSFonts.footnote)
+                            .foregroundStyle(IOSColors.danger)
+                        Text(error)
+                            .font(IOSFonts.footnote)
+                            .foregroundStyle(IOSColors.danger)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                        IOSPrimaryButton("知道了", isPrimary: false, minimumHeight: 32) {
+                            store.clearError()
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.regularMaterial)
+                    .overlay(alignment: .top) {
+                        Rectangle()
+                            .fill(IOSColors.border)
+                            .frame(height: 0.5)
+                    }
                 }
             }
             .navigationTitle("设置")
@@ -189,6 +205,7 @@ struct IOSSettingsView: View {
                 }
             }
         }
+        .tint(IOSColors.brand)
         .fileExporter(isPresented: $exportingTrace, document: trace, contentType: .json, defaultFilename: "koe-trace") { result in
             trace = nil
             if case .failure(let error) = result { store.reportNativeError(error.localizedDescription) }

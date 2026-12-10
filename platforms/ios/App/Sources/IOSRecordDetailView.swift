@@ -71,6 +71,7 @@ struct IOSRecordDetailView: View {
                     }
                     .frame(maxWidth: 760)
                     .padding(16)
+                    .frame(maxWidth: .infinity)
                 }
                 .background(IOSColors.bgPanel)
                 .task(id: [recordId, selectedTab == .transcript ? focus : nil]) {
@@ -89,7 +90,10 @@ struct IOSRecordDetailView: View {
 
             IOSPlayerBarView(store: store, recordId: recordId)
         }
-        .sheet(item: $edit) { IOSRecordEditorSheet(store: store, edit: $0) }
+        .sheet(item: $edit) {
+            IOSRecordEditorSheet(store: store, edit: $0)
+                .tint(IOSColors.brand)
+        }
         .navigationTitle(detail?.title ?? fallbackRecord?.title ?? "记录详情")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: [recordId, focus]) {
@@ -110,62 +114,71 @@ struct IOSRecordDetailView: View {
         return id
     }
 
+    private func detailMenu(_ detail: RecordDetailSnapshot) -> some View {
+        Menu {
+            Button("重命名", systemImage: "pencil") { edit = .title(detail) }
+                .accessibilityIdentifier("detail-rename")
+            Button("问这条记录", systemImage: "bubble.left.and.text.bubble.right") {
+                if store.sendReturningError(.setAskScope(scope: "record", recordId: detail.id)) == nil { onAsk() }
+            }
+            .accessibilityIdentifier("detail-ask")
+            Divider()
+            Button("移入回收站", systemImage: "trash", role: .destructive) {
+                guard detail.canTrash, store.navigation.savingRecordId != detail.id else { return }
+                if store.sendReturningError(.trashRecord(recordId: detail.id)) == nil { dismiss() }
+            }
+            .disabled(!detail.canTrash || store.navigation.savingRecordId == detail.id)
+            .accessibilityIdentifier("detail-trash")
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(IOSFonts.subheadlineMedium)
+                .foregroundStyle(IOSColors.textSecondary)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .padding(.trailing, -10)
+        .padding(.vertical, -10)
+        .accessibilityLabel("记录操作")
+        .accessibilityIdentifier("detail-menu")
+    }
+
     private func headerCard(_ detail: RecordDetailSnapshot) -> some View {
         IOSCard {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     IOSBadge(detail.modeLabel, tint: IOSColors.accent)
                     IOSBadge(detail.status, tint: IOSColors.textSecondary)
                     Spacer()
                     Text(TimeLabel.duration(detail.durationMs))
-                        .font(.system(size: AppFontSizes.xs, weight: .medium))
+                        .font(IOSFonts.captionMedium)
                         .foregroundStyle(IOSColors.textMuted)
                         .monospacedDigit()
+                    detailMenu(detail)
                 }
-                HStack {
-                    Text(detail.title)
-                    Spacer()
-                    Menu {
-                        Button("重命名") { edit = .title(detail) }
-                        .accessibilityIdentifier("detail-rename")
-                        Button("问这条记录") {
-                            if store.sendReturningError(.setAskScope(scope: "record", recordId: detail.id)) == nil { onAsk() }
-                        }
-                        .accessibilityIdentifier("detail-ask")
-                        Button("移入回收站", role: .destructive) {
-                            guard detail.canTrash, store.navigation.savingRecordId != detail.id else { return }
-                            if store.sendReturningError(.trashRecord(recordId: detail.id)) == nil { dismiss() }
-                        }
-                        .disabled(!detail.canTrash || store.navigation.savingRecordId == detail.id)
-                        .accessibilityIdentifier("detail-trash")
-                    } label: {
-                        Label("记录操作", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
-                    }
-                    .accessibilityIdentifier("detail-menu")
-                }
-                    .font(.system(size: AppFontSizes.lg, weight: .semibold))
-                    .foregroundStyle(IOSColors.textPrimary)
-                Text("\(TimeLabel.date(detail.createdAtEpochSec))  |  \(detail.source)  |  \(detail.segments.count) 段原文")
-                    .font(.system(size: AppFontSizes.xs))
+                Text("\(TimeLabel.date(detail.createdAtEpochSec))  ·  \(detail.source)  ·  \(detail.segments.count) 段原文")
+                    .font(IOSFonts.caption)
                     .foregroundStyle(IOSColors.textMuted)
-                HStack(spacing: 8) {
-                    if detail.canRetranscribe {
-                        IOSPrimaryButton("重新转写", isPrimary: false) {
-                            store.send(.transcribe(recordId: detail.id))
+                    .monospacedDigit()
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        IOSPrimaryButton("整理纪要", systemImage: "doc.text", isPrimary: true) {
+                            store.send(.summarize(recordId: detail.id))
                         }
+                        if detail.canRetranscribe {
+                            IOSPrimaryButton("重新转写", systemImage: "waveform", isPrimary: false) {
+                                store.send(.transcribe(recordId: detail.id))
+                            }
+                        }
+                        IOSPrimaryButton(detail.archived ? "取消归档" : "归档", systemImage: "archivebox", isPrimary: false) {
+                            store.send(.setRecordArchived(recordId: detail.id, archived: !detail.archived))
+                        }
+                        .accessibilityIdentifier("detail-archive")
+                        IOSPrimaryButton("导出 Markdown", systemImage: "square.and.arrow.up", isPrimary: false) {
+                            files.exportRecord(detail.id)
+                        }
+                        .accessibilityIdentifier("record-export-markdown")
                     }
-                    IOSPrimaryButton("整理纪要", isPrimary: false) {
-                        store.send(.summarize(recordId: detail.id))
-                    }
-                    IOSPrimaryButton(detail.archived ? "取消归档" : "归档", isPrimary: false) {
-                        store.send(.setRecordArchived(recordId: detail.id, archived: !detail.archived))
-                    }
-                    .accessibilityIdentifier("detail-archive")
                 }
-                IOSPrimaryButton("导出 Markdown", systemImage: "square.and.arrow.up", isPrimary: false) {
-                    files.exportRecord(detail.id)
-                }
-                .accessibilityIdentifier("record-export-markdown")
             }
         }
     }
@@ -194,10 +207,10 @@ struct IOSRecordDetailView: View {
                 IOSCard {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(item.section.title).textSelection(.enabled)
-                            .font(.system(size: AppFontSizes.md, weight: .semibold))
+                            .font(IOSFonts.headline)
                             .foregroundStyle(IOSColors.textPrimary)
                         Text(item.section.text).textSelection(.enabled)
-                            .font(.system(size: AppFontSizes.sm))
+                            .font(IOSFonts.subheadline)
                             .foregroundStyle(IOSColors.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                         IOSWorkspaceSources(sources: item.section.sources, onOpenSource: openSource)
@@ -241,56 +254,58 @@ struct IOSRecordDetailView: View {
         } else {
             ForEach(detail.segments) { segment in
                 let isFocused = focusSegmentId == segment.id
-                IOSCard {
+                IOSCard(borderColor: isFocused ? IOSColors.brand : IOSColors.border) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             IOSSegmentPlaybackButton(store: store, recordID: detail.id, segment: segment)
                             Menu {
                                 Button("修改本段说话人") { edit = .speaker(detail.id, segment) }
-                                .accessibilityIdentifier("segment-speaker-edit-\(segment.id)")
+                                    .accessibilityIdentifier("segment-speaker-edit-\(segment.id)")
                                 if let speaker = segment.speaker, !speaker.isEmpty {
                                     Button("改名或合并说话人") { edit = .renameSpeaker(detail.id, speaker) }
-                                    .accessibilityIdentifier("segment-speaker-merge-\(segment.id)")
+                                        .accessibilityIdentifier("segment-speaker-merge-\(segment.id)")
                                 }
                             } label: {
                                 IOSBadge(segment.speaker ?? "说话人", tint: IOSColors.textSecondary)
-                            }.disabled(!detail.canEditTranscript)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .disabled(!detail.canEditTranscript)
                             .accessibilityIdentifier("segment-speaker-\(segment.id)")
                             if isFocused {
-                                IOSBadge("定位段落", tint: IOSColors.accent)
-                                .accessibilityIdentifier("segment-focused-\(segment.id)")
+                                IOSBadge("定位段落", tint: IOSColors.brand)
+                                    .accessibilityIdentifier("segment-focused-\(segment.id)")
                             }
                             Spacer()
+                            IOSInlineTextButton("编辑原文", systemImage: "pencil") {
+                                edit = .text(detail.id, segment)
+                            }
+                            .accessibilityIdentifier("segment-edit-\(segment.id)")
+                            .disabled(!detail.canEditTranscript)
                         }
                         Text(segment.text).textSelection(.enabled)
-                            .font(.system(size: AppFontSizes.sm))
+                            .font(IOSFonts.subheadline)
                             .foregroundStyle(IOSColors.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                         if segment.isEdited, let original = segment.originalText {
                             DisclosureGroup("对照改前原文") { Text(original).textSelection(.enabled) }
-                            .accessibilityIdentifier("segment-original-\(segment.id)")
+                                .font(IOSFonts.footnote)
+                                .accessibilityIdentifier("segment-original-\(segment.id)")
                         }
-                        Button("编辑原文") { edit = .text(detail.id, segment) }
-                        .accessibilityIdentifier("segment-edit-\(segment.id)")
-                            .disabled(!detail.canEditTranscript)
                         HStack(spacing: 8) {
-                            IOSPrimaryButton("标重点", isPrimary: false) {
+                            IOSPrimaryButton("标重点", isPrimary: false, minimumHeight: 34) {
                                 store.send(.addHighlight(recordId: detail.id, segmentId: segment.id))
                             }
                             .accessibilityIdentifier("segment-highlight-\(segment.id)")
-                            IOSPrimaryButton("建待办", isPrimary: false) {
+                            IOSPrimaryButton("建待办", isPrimary: false, minimumHeight: 34) {
                                 store.send(.createTask(recordId: detail.id, segmentId: segment.id))
                             }
-                            IOSPrimaryButton("存记忆", isPrimary: false) {
+                            IOSPrimaryButton("存记忆", isPrimary: false, minimumHeight: 34) {
                                 store.send(.saveMemory(recordId: detail.id, segmentId: segment.id))
                             }
                         }
                     }
                 }
-                .overlay(
-                    RoundedRectangle(cornerRadius: IOSRadii.card)
-                        .stroke(isFocused ? IOSColors.accent : Color.clear, lineWidth: 1.5)
-                )
                 .id(segment.id)
             }
         }

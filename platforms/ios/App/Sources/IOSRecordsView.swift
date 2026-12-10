@@ -58,13 +58,13 @@ struct IOSRecordsView: View {
         let trashCount = store.navigation.trashCount
 
         VStack(spacing: 0) {
-            VStack(spacing: 10) {
+            VStack(spacing: 6) {
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
-                        .font(.system(size: AppFontSizes.xs))
+                        .font(IOSFonts.footnote)
                         .foregroundStyle(IOSColors.textMuted)
                     TextField("搜索全部历史标题或内容…", text: $query.text)
-                        .font(.system(size: AppFontSizes.sm))
+                        .font(IOSFonts.subheadline)
                         .foregroundStyle(IOSColors.textPrimary)
                         .submitLabel(.search)
                         .accessibilityIdentifier("records-search-input")
@@ -81,8 +81,9 @@ struct IOSRecordsView: View {
                             }
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: AppFontSizes.sm))
+                                .font(IOSFonts.subheadline)
                                 .foregroundStyle(IOSColors.textMuted)
+                                .frame(minWidth: 36, minHeight: 36)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -90,51 +91,57 @@ struct IOSRecordsView: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+                .frame(minHeight: 40)
                 .background(IOSColors.surface1, in: RoundedRectangle(cornerRadius: IOSRadii.control))
                 .overlay(
                     RoundedRectangle(cornerRadius: IOSRadii.control)
                         .stroke(IOSColors.border, lineWidth: 1)
                 )
+                .padding(.horizontal, 16)
 
-                HStack {
+                HStack(spacing: 8) {
                     Picker("排序", selection: $query.order) {
                         ForEach(RecordSortOrder.allCases) { Text($0.title).tag($0) }
                     }
+                    .font(IOSFonts.footnoteMedium)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 34)
+                    .background(IOSColors.surface1, in: Capsule())
+                    .overlay(Capsule().stroke(IOSColors.border, lineWidth: 1))
+                    .frame(minHeight: 44)
+
                     Picker("项目", selection: $query.project) {
                         Text("全部项目").tag(RecordProjectFilter.all)
                         Text("未归类").tag(RecordProjectFilter.unassigned)
                         ForEach(projects, id: \.self) { Text($0).tag(RecordProjectFilter.project($0)) }
                     }
+                    .font(IOSFonts.footnoteMedium)
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 34)
+                    .background(IOSColors.surface1, in: Capsule())
+                    .overlay(Capsule().stroke(IOSColors.border, lineWidth: 1))
+                    .frame(minHeight: 44)
+
                     Spacer()
-                }.pickerStyle(.menu)
+                }
+                .pickerStyle(.menu)
+                .tint(IOSColors.textPrimary)
+                .padding(.horizontal, 16)
+
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(RecordFilterCategory.allCases) { category in
-                            let selected = query.category == category
-                            Button {
+                            IOSFilterChip(category.title, selected: query.category == category) {
                                 query.category = category
-                            } label: {
-                                Text(category.title)
-                                    .font(.system(size: AppFontSizes.xs, weight: selected ? .semibold : .medium))
-                                    .foregroundStyle(selected ? IOSColors.onAccent : IOSColors.textSecondary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(selected ? IOSColors.accent : IOSColors.surface1, in: Capsule())
-                                    .overlay(
-                                        Capsule()
-                                            .stroke(selected ? IOSColors.accent : IOSColors.border, lineWidth: 1)
-                                    )
-                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
                             .accessibilityIdentifier("records-filter-\(category.rawValue)")
                         }
                     }
+                    .padding(.horizontal, 16)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
             .background(IOSColors.bgPanel)
 
             if isSearching {
@@ -274,6 +281,7 @@ struct IOSRecordsView: View {
                         importing = true
                     }
                     .labelStyle(.iconOnly)
+                    .tint(IOSColors.textPrimary)
                     .accessibilityIdentifier("records-import-button")
                     Menu {
                         Button("选择记录", systemImage: "checkmark.circle") { selecting = true }
@@ -286,6 +294,7 @@ struct IOSRecordsView: View {
                     } label: {
                         Label("更多记录操作", systemImage: "ellipsis.circle")
                     }
+                    .tint(IOSColors.textPrimary)
                     .accessibilityIdentifier("records-menu")
                 }
             }
@@ -302,6 +311,7 @@ struct IOSRecordsView: View {
         }
         .sheet(isPresented: $showingTrashSheet) {
             IOSTrashView(store: store)
+                .tint(IOSColors.brand)
         }
     }
 

@@ -15,10 +15,10 @@ struct IOSDeviceSheetView: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
                     Image(systemName: "waveform.badge.mic")
-                        .font(.system(size: AppFontSizes.md))
-                        .foregroundStyle(IOSColors.accent)
+                        .font(IOSFonts.headline)
+                        .foregroundStyle(IOSColors.brand)
                     Text(device.deviceName)
-                        .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .font(IOSFonts.headline)
                         .foregroundStyle(IOSColors.textPrimary)
                         .lineLimit(1)
                     IOSBadge(
@@ -26,14 +26,14 @@ struct IOSDeviceSheetView: View {
                         tint: isReleased ? IOSColors.textMuted : (device.connected ? IOSColors.success : IOSColors.warning)
                     )
                     Spacer()
-                    IOSPrimaryButton("完成", isPrimary: false) {
+                    IOSPrimaryButton("完成", isPrimary: false, minimumHeight: 34) {
                         dismiss()
                     }
                     .accessibilityIdentifier("device-sheet-close")
                 }
 
                 Text(device.statusDetail)
-                    .font(.system(size: AppFontSizes.xs))
+                    .font(IOSFonts.footnote)
                     .foregroundStyle(IOSColors.textSecondary)
 
                 IOSHostErrorBar(store: store, identifier: "device-error")
@@ -42,8 +42,8 @@ struct IOSDeviceSheetView: View {
 
                 LazyVGrid(
                     columns: [
-                        GridItem(.flexible(), spacing: 10),
-                        GridItem(.flexible(), spacing: 10),
+                        GridItem(.flexible(), spacing: 10, alignment: .top),
+                        GridItem(.flexible(), spacing: 10, alignment: .top),
                     ],
                     spacing: 10
                 ) {
@@ -67,9 +67,9 @@ struct IOSDeviceSheetView: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     Text("蓝牙控制权")
-                        .font(.system(size: AppFontSizes.xs, weight: .semibold))
+                        .font(IOSFonts.captionSemibold)
                         .foregroundStyle(IOSColors.textPrimary)
-                    HStack(spacing: 6) {
+                    HStack(spacing: 4) {
                         controlButton(
                             title: "当前 \(store.platform.hostDisplayName) 连接",
                             active: !isReleased
@@ -108,7 +108,8 @@ struct IOSDeviceSheetView: View {
                         set: { store.send(.setBleAutoConnect(enabled: $0)) }
                     )
                 )
-                .font(.system(size: AppFontSizes.xs, weight: .medium))
+                .tint(IOSColors.brand)
+                .font(IOSFonts.subheadlineMedium)
                 .foregroundStyle(IOSColors.textPrimary)
 
                 if let guide = device.guide {
@@ -155,33 +156,34 @@ struct IOSDeviceSheetView: View {
 
                     if (device.busy && device.transferPhase == "pulling_offline") || device.files.contains(where: \.downloading) {
                         ProgressView(value: device.progress) {
-                            Text("下载进度").font(.caption)
+                            Text("下载进度").font(IOSFonts.caption)
                         } currentValueLabel: {
                             Text(device.progress, format: .percent.precision(.fractionLength(0)))
                         }
+                        .tint(IOSColors.brand)
                         .accessibilityIdentifier("transfer-progress")
                     }
                     if device.files.isEmpty {
                         Text("设备内暂无待取回的离线文件。")
-                            .font(.system(size: AppFontSizes.xs))
+                            .font(IOSFonts.caption)
                             .foregroundStyle(IOSColors.textMuted)
                     } else {
                         ForEach(device.files) { file in
                             HStack(spacing: 10) {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(file.title)
-                                        .font(.system(size: AppFontSizes.xs, weight: .medium))
+                                        .font(IOSFonts.footnoteMedium)
                                         .foregroundStyle(IOSColors.textPrimary)
                                         .lineLimit(1)
                                     Text(TimeLabel.duration(file.durationMs))
-                                        .font(.system(size: AppFontSizes.xs))
+                                        .font(IOSFonts.caption)
                                         .foregroundStyle(IOSColors.textMuted)
                                         .monospacedDigit()
                                 }
                                 Spacer()
                                 if file.synced {
                                     if let id = file.recordId, !id.isEmpty {
-                                        Button("查看记录") {
+                                        IOSInlineTextButton("查看记录") {
                                             dismiss()
                                             onOpenRecord(id)
                                         }
@@ -190,13 +192,14 @@ struct IOSDeviceSheetView: View {
                                         IOSBadge("已取回", tint: IOSColors.success)
                                     }
                                 } else {
-                                    IOSPrimaryButton(file.downloading ? "取回中" : "取回", isPrimary: false) {
+                                    IOSPrimaryButton(file.downloading ? "取回中" : "取回", isPrimary: false, minimumHeight: 34) {
                                         store.send(.deviceDownload(fileId: file.fileId))
                                     }
                                     .disabled(file.downloading || device.busy)
                                 }
                             }
-                            .padding(10)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
                             .background(IOSColors.bgSubtle, in: RoundedRectangle(cornerRadius: IOSRadii.control))
                         }
                     }
@@ -215,7 +218,9 @@ struct IOSDeviceSheetView: View {
                     .accessibilityIdentifier("device-guide-open")
                 }
             }
-            .padding(20)
+            .padding(.horizontal, 20)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
         }
     }
 
@@ -238,33 +243,40 @@ struct IOSDeviceSheetView: View {
     }
 
     private func telemetryTile(label: String, value: String, ratio: Double? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(label)
-                .font(.system(size: AppFontSizes.xs))
+                .font(IOSFonts.caption)
                 .foregroundStyle(IOSColors.textMuted)
             Text(value)
-                .font(.system(size: AppFontSizes.sm, weight: .semibold))
+                .font(IOSFonts.subheadlineSemibold)
                 .foregroundStyle(IOSColors.textPrimary)
                 .monospacedDigit()
                 .lineLimit(1)
-            if let ratio { ProgressView(value: ratio).accessibilityLabel("存储占用").accessibilityIdentifier("storage-progress") }
+            if let ratio {
+                ProgressView(value: ratio)
+                    .tint(IOSColors.brand)
+                    .accessibilityLabel("存储占用")
+                    .accessibilityIdentifier("storage-progress")
+            }
+            Spacer(minLength: 0)
         }
         .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(IOSColors.bgSubtle, in: RoundedRectangle(cornerRadius: IOSRadii.control))
     }
 
     private func controlButton(title: String, active: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: AppFontSizes.xs, weight: active ? .semibold : .medium))
+                .font(active ? IOSFonts.footnoteSemibold : IOSFonts.footnoteMedium)
                 .foregroundStyle(active ? IOSColors.onAccent : IOSColors.textSecondary)
                 .frame(maxWidth: .infinity)
-                .frame(minHeight: 34)
+                .frame(minHeight: 38)
                 .background(
                     active ? IOSColors.accent : Color.clear,
-                    in: RoundedRectangle(cornerRadius: IOSRadii.control - 2)
+                    in: RoundedRectangle(cornerRadius: IOSRadii.controlInner)
                 )
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

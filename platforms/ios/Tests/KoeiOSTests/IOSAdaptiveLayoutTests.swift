@@ -92,4 +92,37 @@ final class IOSAdaptiveLayoutTests: XCTestCase {
         XCTAssertGreaterThan(contrast(y: 60), 180, "未遮盖的条纹应清晰可见")
         XCTAssertLessThan(contrast(y: 20), 80, "底栏下方的条纹应被材质遮盖")
     }
+
+    func testDayringThemeContrastPassesWCAGInLightAndDark() {
+        func luminance(_ color: UIColor) -> Double {
+            var r: CGFloat = 0
+            var g: CGFloat = 0
+            var b: CGFloat = 0
+            var a: CGFloat = 0
+            color.getRed(&r, green: &g, blue: &b, alpha: &a)
+            func linear(_ c: CGFloat) -> Double {
+                let v = Double(c)
+                return v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        func ratio(_ a: Color, _ b: Color, style: UIUserInterfaceStyle) -> Double {
+            let traits = UITraitCollection(userInterfaceStyle: style)
+            let la = luminance(UIColor(a).resolvedColor(with: traits))
+            let lb = luminance(UIColor(b).resolvedColor(with: traits))
+            return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+        }
+
+        for style in [UIUserInterfaceStyle.light, .dark] {
+            XCTAssertGreaterThanOrEqual(ratio(IOSColors.textPrimary, IOSColors.surface1, style: style), 4.5)
+            XCTAssertGreaterThanOrEqual(ratio(IOSColors.textSecondary, IOSColors.surface1, style: style), 4.5)
+            XCTAssertGreaterThanOrEqual(ratio(IOSColors.textMuted, IOSColors.bgSubtle, style: style), 4.5)
+            XCTAssertGreaterThanOrEqual(ratio(IOSColors.brand, IOSColors.surface1, style: style), 4.5)
+            XCTAssertGreaterThanOrEqual(ratio(IOSColors.brand, IOSColors.bgSubtle, style: style), 4.5)
+        }
+        // Dark-mode Toggle thumb (white) must clearly contrast against Dayring brand ON track (regression vs white-on-white).
+        XCTAssertGreaterThanOrEqual(ratio(.white, IOSColors.brand, style: .dark), 3.0)
+        // Light canvas bgPanel and raised card surface1 must remain distinct surfaces.
+        XCTAssertGreaterThan(ratio(IOSColors.surface1, IOSColors.bgPanel, style: .light), 1.05)
+    }
 }

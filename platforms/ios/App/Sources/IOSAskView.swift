@@ -19,40 +19,45 @@ struct IOSAskView: View {
         let ask = store.ask
         let records = store.records
         let providerConfigured = store.settings.provider.configured
+        let selectedRecordTitle = records.first { $0.id == ask.recordId }?.title
 
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    scopeChip("全部记录", active: ask.scope == "all") {
-                        store.send(.setAskScope(scope: "all", recordId: nil))
-                    }
-                    .accessibilityIdentifier("ask-scope-all")
-                    Menu {
-                        ForEach(records) { record in
-                            Button(record.title) { store.send(.setAskScope(scope: "record", recordId: record.id)) }
+            HStack(spacing: 8) {
+                IOSFilterChip("全部记录", selected: ask.scope == "all") {
+                    store.send(.setAskScope(scope: "all", recordId: nil))
+                }
+                .accessibilityIdentifier("ask-scope-all")
+
+                Menu {
+                    ForEach(records) { record in
+                        Button(record.title) { store.send(.setAskScope(scope: "record", recordId: record.id)) }
                             .accessibilityIdentifier("ask-scope-\(record.id)")
-                        }
-                        if store.recordWindow.hasMore {
-                            Divider()
-                            Button("加载更早记录") {
-                                store.sendAsync(
-                                    .setRecordWindow(windowDays: RecordWindowSnapshot.nextWindowDays(after: store.recordWindow.windowDays))
-                                )
-                            }
-                        }
-                    } label: {
-                        Label(ask.scope == "record" ? (records.first { $0.id == ask.recordId }?.title ?? "选择记录") : "选择记录",
-                              systemImage: "chevron.down").lineLimit(1)
-                    }.disabled(records.isEmpty)
-                    .accessibilityIdentifier("ask-scope-picker")
-                    Spacer()
-                    if !providerConfigured {
-                        IOSBadge("本地检索", tint: IOSColors.textMuted)
                     }
+                    if store.recordWindow.hasMore {
+                        Divider()
+                        Button("加载更早记录") {
+                            store.sendAsync(
+                                .setRecordWindow(windowDays: RecordWindowSnapshot.nextWindowDays(after: store.recordWindow.windowDays))
+                            )
+                        }
+                    }
+                } label: {
+                    IOSMenuPillLabel(
+                        title: ask.scope == "record" ? (selectedRecordTitle ?? "选择记录") : "选择记录",
+                        active: ask.scope == "record"
+                    )
+                }
+                .disabled(records.isEmpty)
+                .accessibilityIdentifier("ask-scope-picker")
+
+                Spacer(minLength: 4)
+
+                if !providerConfigured {
+                    IOSBadge("本地检索", tint: IOSColors.textMuted)
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.vertical, 6)
             .background(IOSColors.bgPanel)
 
             ScrollViewReader { proxy in
@@ -60,7 +65,7 @@ struct IOSAskView: View {
                     LazyVStack(alignment: .leading, spacing: 12) {
                         if ask.messages.isEmpty {
                             IOSEmptyState(
-                                icon: "sparkles",
+                                icon: "bubble.left.and.text.bubble.right",
                                 title: "向已保存的记录提问",
                                 detail: "提问讨论结论、待办或决定，回答将附带可追溯的原文出处。"
                             )
@@ -74,7 +79,7 @@ struct IOSAskView: View {
                             HStack(spacing: 8) {
                                 ProgressView()
                                 Text("正在查阅相关记录…")
-                                    .font(.system(size: AppFontSizes.xs))
+                                    .font(IOSFonts.caption)
                                     .foregroundStyle(IOSColors.textMuted)
                             }
                             .padding(.horizontal, 8)
@@ -83,6 +88,7 @@ struct IOSAskView: View {
                     }
                     .frame(maxWidth: 760)
                     .padding(16)
+                    .frame(maxWidth: .infinity)
                 }
                 .background(IOSColors.bgPanel)
                 .onChange(of: ask.messages.last?.id, initial: true) { proxy.scrollTo("ask-bottom", anchor: .bottom) }
@@ -98,22 +104,8 @@ struct IOSAskView: View {
                 inspectedSource = nil
                 onOpenSource(source)
             }
+            .tint(IOSColors.brand)
         }
-    }
-
-    private func scopeChip(_ title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: AppFontSizes.xs, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? IOSColors.onAccent : IOSColors.textSecondary)
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(active ? IOSColors.accent : IOSColors.surface1, in: Capsule())
-                .overlay(Capsule().stroke(active ? IOSColors.accent : IOSColors.border, lineWidth: 1))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     private func messageCard(_ message: AskMessageSnapshot) -> some View {
@@ -124,26 +116,37 @@ struct IOSAskView: View {
         return IOSCard {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    Image(systemName: isUser ? "person.crop.circle" : "sparkles")
-                        .font(.system(size: AppFontSizes.xs))
-                        .foregroundStyle(IOSColors.textMuted)
+                    Image(systemName: isUser ? "person.crop.circle" : "waveform.circle")
+                        .font(IOSFonts.footnoteMedium)
+                        .foregroundStyle(isUser ? IOSColors.textMuted : IOSColors.brand)
                     Text(isUser ? "你" : "Koe")
-                        .font(.system(size: AppFontSizes.xs, weight: .semibold))
+                        .font(IOSFonts.captionSemibold)
                         .foregroundStyle(IOSColors.textMuted)
                     if !isUser && message.mode == "retrieval" {
                         IOSBadge("原文检索", tint: IOSColors.textMuted)
                     }
                     Spacer()
                     if !isUser {
-                        Button("复制", systemImage: "doc.on.doc") { UIPasteboard.general.string = message.text }
+                        Button {
+                            UIPasteboard.general.string = message.text
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(IOSFonts.footnoteMedium)
+                                .foregroundStyle(IOSColors.textSecondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, -10)
+                        .padding(.vertical, -10)
+                        .accessibilityLabel("复制")
                         .accessibilityIdentifier("copy-\(message.id)")
-                            .labelStyle(.iconOnly)
                     }
                 }
 
                 Text(message.text)
                     .textSelection(.enabled)
-                    .font(.system(size: AppFontSizes.sm))
+                    .font(IOSFonts.subheadline)
                     .foregroundStyle(IOSColors.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -155,12 +158,13 @@ struct IOSAskView: View {
                                     onOpenSource(item.source)
                                 } label: {
                                     Text("[S\(item.rank)]")
-                                        .font(.system(size: AppFontSizes.xs, weight: .semibold))
-                                        .foregroundStyle(IOSColors.accent)
+                                        .font(IOSFonts.captionSemibold)
+                                        .foregroundStyle(IOSColors.brand)
                                         .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                        .background(IOSColors.accentSoft, in: Capsule())
-                                        .overlay(Capsule().stroke(IOSColors.border, lineWidth: 1))
+                                        .frame(minHeight: 30)
+                                        .background(IOSColors.brandSoft, in: Capsule())
+                                        .overlay(Capsule().stroke(IOSColors.brand.opacity(0.28), lineWidth: 1))
+                                        .frame(minWidth: 44, minHeight: 44)
                                         .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
@@ -188,24 +192,24 @@ private struct IOSAskSourceEvidenceSheet: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("原文来源")
-                        .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .font(IOSFonts.headline)
                         .foregroundStyle(IOSColors.textPrimary)
                     Spacer()
-                    IOSPrimaryButton("关闭", isPrimary: false) {
+                    IOSPrimaryButton("关闭", isPrimary: false, minimumHeight: 34) {
                         dismiss()
                     }
                 }
 
                 HStack(spacing: 8) {
                     Text(source.title)
-                        .font(.system(size: AppFontSizes.sm, weight: .semibold))
+                        .font(IOSFonts.subheadlineSemibold)
                         .foregroundStyle(IOSColors.textPrimary)
                     Spacer()
                     IOSBadge(TimeLabel.duration(source.startMs), tint: IOSColors.textSecondary)
                 }
 
                 Text(source.quote)
-                    .font(.system(size: AppFontSizes.sm))
+                    .font(IOSFonts.subheadline)
                     .foregroundStyle(IOSColors.textSecondary)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
