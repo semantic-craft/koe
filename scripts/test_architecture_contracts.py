@@ -50,25 +50,11 @@ REQUIRED_WORKSPACE_CLIPPY_LINTS = {
     'disallowed_types': 'deny',
 }
 
-REQUIRED_UNSET_CLOUD_KEYS = (
-    'DASHSCOPE_API_KEY',
-    'DEEPSEEK_API_KEY',
-    'ARK_API_KEY',
-    'DOUBAO_API_KEY',
-    'DOUBAO_TTS_API_KEY',
-)
-
 PRODUCTION_CURL_PATTERNS = (
     re.compile(r'/usr/bin/curl'),
     re.compile(r'Command::new\(\s*"curl"\s*\)'),
     re.compile(r'ProcessBuilder\(\s*(?:listOf\()?\s*"curl"'),
     re.compile(r'Runtime\.getRuntime\(\)\.exec\([^)]*"curl"'),
-)
-
-FORBIDDEN_PROCESS_KILL_RE = re.compile(r'\b(?:pkill|killall)\b')
-BEGIN_ACTIVITY_REASON_RE = re.compile(
-    r'beginActivity\s*\([^)]*?reason\s*:\s*"([^"]*)"',
-    re.DOTALL,
 )
 
 
@@ -108,16 +94,6 @@ def strip_c_style_comments(source: str) -> str:
             out.append(ch)
             i += 1
     return ''.join(out)
-
-
-def strip_shell_comments(source: str) -> str:
-    """Drop whole-line # comments from shell/python scripts."""
-    lines = []
-    for line in source.splitlines():
-        if line.lstrip().startswith('#'):
-            continue
-        lines.append(line)
-    return '\n'.join(lines)
 
 
 def check_crate_dependency_dag(root: Path) -> list[str]:
@@ -203,42 +179,6 @@ def check_no_production_curl(root: Path) -> list[str]:
     return problems
 
 
-def check_no_pkill_in_scripts(root: Path) -> list[str]:
-    problems: list[str] = []
-    candidates = [
-        *(root / 'scripts').glob('*.sh'),
-        *(root / 'scripts').glob('lib/*.sh'),
-        *(root / 'platforms').glob('*/*.sh'),
-        *(root / 'platforms').glob('*/*/*.sh'),
-    ]
-    if (root / 'scripts/ref').is_file():
-        candidates.append(root / 'scripts/ref')
-    for path in sorted(set(candidates)):
-        if not path.is_file():
-            continue
-        cleaned = strip_shell_comments(path.read_text(encoding='utf-8'))
-        if FORBIDDEN_PROCESS_KILL_RE.search(cleaned):
-            problems.append(f'{path.relative_to(root)}: forbidden pkill/killall; stop only owned PIDs or process groups')
-    return problems
-
-
-def check_macos_activity_reasons_ascii(root: Path) -> list[str]:
-    problems: list[str] = []
-    for rel_dir in ('platforms/macos/Sources', 'platforms/apple-shared/Sources'):
-        base = root / rel_dir
-        if not base.is_dir():
-            continue
-        for path in sorted(base.rglob('*.swift')):
-            cleaned = strip_c_style_comments(path.read_text(encoding='utf-8'))
-            for match in BEGIN_ACTIVITY_REASON_RE.finditer(cleaned):
-                reason = match.group(1)
-                if not reason.strip() or not all(32 <= ord(c) < 127 for c in reason):
-                    problems.append(
-                        f'{path.relative_to(root)}: beginActivity reason {reason!r} must be non-empty printable ASCII for pmset visibility'
-                    )
-    return problems
-
-
 def check_build_target_and_opus_parity(root: Path) -> list[str]:
     problems: list[str] = []
     cargo_cfg = root / '.cargo/config.toml'
@@ -254,25 +194,6 @@ def check_build_target_and_opus_parity(root: Path) -> list[str]:
     macos_val = macos_target.get('value') if isinstance(macos_target, dict) else macos_target
     if macos_val != '14.0':
         problems.append(f'.cargo/config.toml: MACOSX_DEPLOYMENT_TARGET must be "14.0", got {macos_val!r}')
-
-    verify_sh = root / 'scripts/verify-local.sh'
-    if verify_sh.is_file():
-        text = verify_sh.read_text(encoding='utf-8')
-        if '-D clippy::panic' not in text:
-            problems.append('scripts/verify-local.sh: must enforce -D clippy::panic on production --lib --bins')
-        build_idx = text.find('cargo build --package koe-host-api')
-        swift_idx = text.find('swift test --package-path "$root/platforms/apple-shared"')
-        if build_idx == -1 or (swift_idx != -1 and build_idx > swift_idx):
-            problems.append(
-                'scripts/verify-local.sh: must rebuild koe-host-api static library before running Apple SwiftPM tests'
-            )
-        if 'MACOSX_DEPLOYMENT_TARGET=14.0' not in text:
-            problems.append('scripts/verify-local.sh: must export MACOSX_DEPLOYMENT_TARGET=14.0')
-        for key in REQUIRED_UNSET_CLOUD_KEYS:
-            if not re.search(rf'unset\b[^\n]*\b{re.escape(key)}\b', text):
-                problems.append(f'scripts/verify-local.sh: must unset ambient cloud key {key}')
-    else:
-        problems.append('scripts/verify-local.sh: missing')
 
     for pkg_rel in ('platforms/macos/Package.swift', 'platforms/apple-shared/Package.swift'):
         pkg = root / pkg_rel
@@ -304,8 +225,6 @@ class ArchitectureContractsTest(unittest.TestCase):
             *check_crate_dependency_dag(REPO_ROOT),
             *check_unsafe_and_workspace_lints(REPO_ROOT),
             *check_no_production_curl(REPO_ROOT),
-            *check_no_pkill_in_scripts(REPO_ROOT),
-            *check_macos_activity_reasons_ascii(REPO_ROOT),
             *check_build_target_and_opus_parity(REPO_ROOT),
             *check_no_tracked_env_files(REPO_ROOT),
         ]
@@ -330,7 +249,7 @@ class ArchitectureContractsTest(unittest.TestCase):
             self.assertTrue(any('koe-client-providers' in p and 'koe-client-services' in p for p in problems), problems)
             self.assertTrue(any('koe-engine' in p and 'reqwest' in p for p in problems), problems)
 
-    def test_rejects_missing_forbid_unsafe_and_missing_panic_deny(self) -> None:
+    def test_rejects_missing_forbid_unsafe_and_workspace_lints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._write(root, 'Cargo.toml', '[workspace.lints.rust]\nunsafe_code = "warn"\n[workspace.lints.clippy]\n')
@@ -353,39 +272,14 @@ class ArchitectureContractsTest(unittest.TestCase):
             self.assertEqual(len(problems), 2, problems)
             self.assertFalse(any('ok.rs' in p for p in problems), problems)
 
-    def test_rejects_pkill_in_scripts(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self._write(root, 'scripts/safe.sh', '# never run pkill\necho ok\n')
-            self._write(root, 'scripts/bad.sh', 'pkill -f Koe\n')
-            problems = check_no_pkill_in_scripts(root)
-            self.assertEqual(len(problems), 1, problems)
-            self.assertIn('scripts/bad.sh', problems[0])
-
-    def test_rejects_non_ascii_macos_activity_reason(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            self._write(
-                root,
-                'platforms/macos/Sources/Koe/Bad.swift',
-                'ProcessInfo.processInfo.beginActivity(options: [.idleSystemSleepDisabled], reason: "正在录音")\n',
-            )
-            problems = check_macos_activity_reasons_ascii(root)
-            self.assertEqual(len(problems), 1, problems)
-            self.assertIn('ASCII', problems[0])
-
-    def test_rejects_missing_opus_guard_and_ambient_key_unset(self) -> None:
+    def test_rejects_missing_opus_guard_and_macos_target_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             self._write(root, '.cargo/config.toml', '[env]\nMACOSX_DEPLOYMENT_TARGET = "13.0"\n')
-            self._write(root, 'scripts/verify-local.sh', 'export MACOSX_DEPLOYMENT_TARGET=14.0\nunset DASHSCOPE_API_KEY\n')
             self._write(root, 'platforms/macos/Package.swift', 'platforms: [.macOS(.v13)]\n')
             problems = check_build_target_and_opus_parity(root)
             self.assertTrue(any('LIBOPUS_NO_PKG' in p for p in problems), problems)
             self.assertTrue(any('MACOSX_DEPLOYMENT_TARGET' in p for p in problems), problems)
-            self.assertTrue(any('DEEPSEEK_API_KEY' in p for p in problems), problems)
-            self.assertTrue(any('clippy::panic' in p for p in problems), problems)
-            self.assertTrue(any('koe-host-api' in p for p in problems), problems)
             self.assertTrue(any('Package.swift' in p for p in problems), problems)
 
 

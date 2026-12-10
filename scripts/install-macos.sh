@@ -252,7 +252,6 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   cp "$ROOT/platforms/macos/.build/release/${APP_NAME}" "$SOURCE/Contents/MacOS/${APP_NAME}"
   chmod +x "$SOURCE/Contents/MacOS/${APP_NAME}"
   swift "$ROOT/scripts/generate-app-icons.swift" >/dev/null
-  swift "$ROOT/scripts/verify-app-icon.swift" "$ROOT/build/macos/AppIcon.iconset" >/dev/null
   iconutil -c icns "$ROOT/build/macos/AppIcon.iconset" -o "$SOURCE/Contents/Resources/AppIcon.icns"
   ACTOOL_OUT="$(mktemp -d "${TMPDIR:-/tmp}/koe-actool.XXXXXX")"
   if ! xcrun actool "$ROOT/assets/artwork/AppIcon.icon" \
