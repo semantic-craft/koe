@@ -179,10 +179,20 @@ fn snapshot(rt: &KoeRuntime) -> Value {
     json
 }
 
-// Hash the canonical 83a8f11 snapshot after replacing its temporary audio path.
+// Hash the canonical 83a8f11 snapshot after replacing its temporary audio path and verifying build metadata.
 fn snapshot_digest(mut state: Value) -> String {
     assert!(state["capture"]["audioStorage"]["path"].is_string());
     state["capture"]["audioStorage"]["path"] = json!("<workspace>/audio");
+    assert_eq!(
+        state["appUpdate"]["currentVersion"],
+        koe_engine::version::KOE_APP_VERSION
+    );
+    assert_eq!(
+        state["appUpdate"]["currentBuild"],
+        koe_engine::version::KOE_APP_BUILD
+    );
+    state["appUpdate"]["currentVersion"] = json!("2.7.1");
+    state["appUpdate"]["currentBuild"] = json!("17");
     let dji = state.as_object_mut().unwrap().remove("dji").unwrap();
     let transmitters = (0..4).map(|slot| json!({
         "slot":slot,"connected":false,"batteryLevel":null,"charging":false,
