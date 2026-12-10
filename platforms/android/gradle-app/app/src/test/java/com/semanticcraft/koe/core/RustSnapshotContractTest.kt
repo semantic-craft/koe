@@ -77,8 +77,8 @@ class RustSnapshotContractTest {
 
             store.send(
                 HostAdapterEvent.SyncAppMetadata(
-                    version = "2.8.0",
-                    build = "18",
+                    version = "2.8.1",
+                    build = "19",
                     updateEndpoint = "http://127.0.0.1:$port/repos/semantic-craft/koe/releases/latest",
                     platform = "android",
                     hostDisplayName = "Android",
@@ -136,8 +136,8 @@ class RustSnapshotContractTest {
 
             store.send(
                 HostAdapterEvent.SyncAppMetadata(
-                    version = "2.8.0",
-                    build = "18",
+                    version = "2.8.1",
+                    build = "19",
                     updateEndpoint = "http://127.0.0.1:$port/repos/semantic-craft/koe/releases/fail",
                     platform = "android",
                     hostDisplayName = "Android",
