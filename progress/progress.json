@@ -360,7 +360,7 @@
         "number": 877,
         "reason": null,
         "state": "open",
-        "updated_at": "2026-12-07T00:32:55Z"
+        "updated_at": "2026-12-07T07:27:08Z"
       },
       {
         "number": 879,
@@ -369,7 +369,7 @@
         "updated_at": "2026-12-07T01:50:23Z"
       }
     ],
-    "main": "f6d99abdd58ca22a52ac438d4a0bf29b579d097e",
+    "main": "28b02649f637232429e974ec58163873d1f94ed5",
     "open_pulls": [],
     "pulls": [
       {
@@ -1611,9 +1611,120 @@
         "merged": true,
         "number": 880,
         "state": "closed"
+      },
+      {
+        "base": "9203cdb506db4ab4817fcb022cc544372cb03e25",
+        "head": "be15f1a5c0379a4dab76ce39f2f734fa40395dd6",
+        "merge_commit": "4f7f76d75fc5342614c70577a1bfc60bb4f402ca",
+        "merged": true,
+        "number": 883,
+        "state": "closed"
+      },
+      {
+        "base": "4f7f76d75fc5342614c70577a1bfc60bb4f402ca",
+        "head": "a01e79d457afe2adc82bcaa8ac5fe67d28d9ca86",
+        "merge_commit": "98c6a12b934a13ac876694f17096531674b5675d",
+        "merged": true,
+        "number": 884,
+        "state": "closed"
+      },
+      {
+        "base": "98c6a12b934a13ac876694f17096531674b5675d",
+        "head": "573229673c9491657ce5dbf07b8a299cd4172510",
+        "merge_commit": "73a43eef235356efe5c079dd7a1c827556f2685c",
+        "merged": true,
+        "number": 885,
+        "state": "closed"
+      },
+      {
+        "base": "73a43eef235356efe5c079dd7a1c827556f2685c",
+        "head": "a825d2eeb6d224285bcb57ef79c74bc885bebe27",
+        "merge_commit": "93d575a88ec101d61acb49b8db8d7ba3e91c068e",
+        "merged": true,
+        "number": 886,
+        "state": "closed"
+      },
+      {
+        "base": "93d575a88ec101d61acb49b8db8d7ba3e91c068e",
+        "head": "15fbb0b8b0fde068a35400133d246da9696dc5c3",
+        "merge_commit": "6f3fac9d76a4c9b7030f1af28c78a42121df10c7",
+        "merged": true,
+        "number": 887,
+        "state": "closed"
+      },
+      {
+        "base": "6f3fac9d76a4c9b7030f1af28c78a42121df10c7",
+        "head": "137bec8467680616e420791b5cdae01682626b32",
+        "merge_commit": "996ba060961f958bbff99b1a2e814b5de42e3628",
+        "merged": true,
+        "number": 888,
+        "state": "closed"
+      },
+      {
+        "base": "996ba060961f958bbff99b1a2e814b5de42e3628",
+        "head": "3fefddadefbed76d45ecfeb1d07f633f62492d5b",
+        "merge_commit": "8fe3fa5fc4a877e2c19a0ed1296af71bdcad2a5f",
+        "merged": true,
+        "number": 889,
+        "state": "closed"
+      },
+      {
+        "base": "8fe3fa5fc4a877e2c19a0ed1296af71bdcad2a5f",
+        "head": "4621438056c12987aba8023a117adb2de98b9947",
+        "merge_commit": "34b56f3abfd389ba86d7bf1d5020fedb60fcc92f",
+        "merged": true,
+        "number": 890,
+        "state": "closed"
+      },
+      {
+        "base": "34b56f3abfd389ba86d7bf1d5020fedb60fcc92f",
+        "head": "dc95b33ee3f09f27e7b6716542f18df3bfa04bca",
+        "merge_commit": "d3a6a263202052e93aa1c2d12554900b03557cce",
+        "merged": true,
+        "number": 891,
+        "state": "closed"
+      },
+      {
+        "base": "d3a6a263202052e93aa1c2d12554900b03557cce",
+        "head": "7b7f2203a7aeb623128b0d8a9a6ee865bc3dfb60",
+        "merge_commit": "76787aee11732e47fd3fc53726507d0f173083cb",
+        "merged": true,
+        "number": 892,
+        "state": "closed"
+      },
+      {
+        "base": "76787aee11732e47fd3fc53726507d0f173083cb",
+        "head": "5ed5fc8e21472e65184e0fef4915029e2c1286be",
+        "merge_commit": "2f5c270b2c2cdeabfaacb8414fa98c7196b993ea",
+        "merged": true,
+        "number": 893,
+        "state": "closed"
+      },
+      {
+        "base": "2f5c270b2c2cdeabfaacb8414fa98c7196b993ea",
+        "head": "89d0aa0f737c66a8e46adf83e1afd21e71494279",
+        "merge_commit": "cef8be024e06cfb61f54a381522a938add0bc884",
+        "merged": true,
+        "number": 894,
+        "state": "closed"
+      },
+      {
+        "base": "cef8be024e06cfb61f54a381522a938add0bc884",
+        "head": "82f8832a649649481a810835f0601f25b9e38134",
+        "merge_commit": "28b02649f637232429e974ec58163873d1f94ed5",
+        "merged": true,
+        "number": 895,
+        "state": "closed"
       }
     ],
     "releases": [
+      {
+        "draft": false,
+        "id": 476032574,
+        "prerelease": false,
+        "published_at": "2026-12-10T01:08:19Z",
+        "tag": "v2.8.0"
+      },
       {
         "draft": false,
         "id": 454201837,
@@ -1680,7 +1791,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-07T02:25:16.427223Z",
+  "observed_at": "2026-12-10T01:12:32.846009Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -2720,6 +2831,90 @@
           "status": "done",
           "summary": "基于 Helios 真机实测与对标减法重构，合入 PR #873–#876 修复充电仓与录音豆并发排版、虚拟回环（BlackHole）自动回退规避、双 TX 备份分槽去重、6 dB 串音抑制与实机验收评分卡；随后合入 Wave A（#878，首次挂载含 DJI 命名卷 0 点击只读导入、本地与已授权云端自动转写分析、2TX 离仓自动立体声、硬件设置 14 减半至 7 项、DJI-First macOS 菜单栏与一键标记重点、录音豆静默退居备用）与 Wave B（#880，侧栏 10 变 4+1、「今天」活首页、统一记录筛选、行动与记忆合并及三栏统一设置）。",
           "title": "System 1 减法重构与真机打磨（Wave A + Wave B）"
+        },
+        {
+          "id": "architecture-perf-phases-1-4",
+          "title": "一至四期架构零债、SQLite 存储与事件驱动性能重构",
+          "status": "done",
+          "summary": "合入 PR #883–#894 完成四期深度工程重构：第一期（#884）落地 KoePcmReceipt 56 字节热路径回执、二进制 DJI USB FFI 与按需流式解码的分层音频冷库（Helios 100 条真实录音 audio/ 从 8,912.7 MiB 回收至 819.0 MiB，降幅 90.81%，SHA-256 逐位无损复原）；第二期（#885–#888）拆解 koe-runtime 9 处模块循环、收敛 15 条 DJI 指令为 ConfigureDji / DjiAction 并清空 .deslop-please.allow，三档特性配置通过 deslop-please 0 错误门禁；第三期（#889–#891）以单写者 SQLite WAL + 内容分离中文双字/英文词干 FTS5、两级 RecordHeader 懒加载（冷启动 0 条水合）与 64 条有界 LRU 替代整文件 JSON 读写（3,000 记录 / 120,000 句冷启动 327.26 ms -> 9.53 ms 提速 34.3x，单句落库 224.81 ms -> 0.105 ms p50 提速 2,141x，FTS5 检索 0.162 ms p50），落地 7 天日期分页（4.45x 瘦身）与三端全历史 FTS5 检索及 scripts/storage-accept-check.py；第四期（#892–#894）清零 SnapshotDto 全部 9 棵无类型 Value 子树并由 scripts/test_snapshot_and_jni_contracts.py 锁定 62 组跨端 DTO 与 JNI 索引，以 POSIX pipe() + libc::poll 阻塞桥接、目录缓存与 Ghostty 风格三端唤醒 C-ABI 替代空载轮询（实机空载唤醒 40.76/s -> 1.25–1.30/s，断蓝牙纯待机 0.000/s，park_timeout=0 custody_stat=0 pollTimers=0），新增 Apple HostSnapshotDecodeQueue 后台串行解码队列（3.13 MiB 快照 @MainActor 阻塞 20.515 ms -> 0.573 ms 降低 35.8x）并将 Android 快照解码移出 stateLock，配套 5 行真机验收脚本 scripts/phase4-accept-check.py。",
+          "evidence": [
+            {
+              "kind": "pull",
+              "ref": 883,
+              "note": "自动纪要 JSON 异常静默重试一次并去重双轨近距同句（4f7f76d）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 884,
+              "note": "第一期：KoePcmReceipt、二进制 DJI FFI 与分层音频冷库回收 -90.81%（98c6a12）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 885,
+              "note": "第二期 A：清零 koe-engine 与 store deslop-please 债务（73a43ee）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 886,
+              "note": "第二期 B：封装 DeviceHub、可观测性、MCP 投影与采集周期（93d575a）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 887,
+              "note": "第二期 C：拆解 koe-runtime 9 处模块循环并清空 .deslop-please.allow（6f3fac9）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 888,
+              "note": "第二期 D：收敛 15 条 DJI HostIntent 指令为 ConfigureDji 与 DjiAction（996ba06）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 889,
+              "note": "第三期 A：单写者 SQLite WAL + 内容分离 FTS5 与幂等迁移器（8fe3fa5）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 890,
+              "note": "第三期 B：两级 RecordHeader 索引、64 条有界 LRU 与 O(1) 投影键（34b56f3）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 891,
+              "note": "第三期 C：7 天日期窗口分页、三端全历史 FTS5 检索与 storage-accept-check.py（d3a6a26）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 892,
+              "note": "第四期 A：SnapshotDto 9 棵无类型 Value 清零、修复 5 处跨端漂移与静态契约门禁（76787ae）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 893,
+              "note": "第四期 B：阻塞桥接 libc::poll、目录缓存与三端 Ghostty 风格唤醒 C-ABI（2f5c270）。"
+            },
+            {
+              "kind": "pull",
+              "ref": 894,
+              "note": "第四期 C：Apple 后台解码队列（35.8x 降主线程阻塞）、Android 锁外解码与 phase4-accept-check.py（cef8be0）。"
+            },
+            {
+              "kind": "file",
+              "ref": "scripts/storage-accept-check.py",
+              "note": "第三期 SQLite 存储迁移、性能与一秒无损回滚验收脚本。"
+            },
+            {
+              "kind": "file",
+              "ref": "scripts/phase4-accept-check.py",
+              "note": "第四期 Mach 内核空载唤醒、/usr/bin/sample、事件唤醒、Swift 解码与静态契约 5 行真机验收脚本。"
+            },
+            {
+              "kind": "file",
+              "ref": "scripts/test_snapshot_and_jni_contracts.py",
+              "note": "静态校验 0 无类型 Value、62 组 Rust/Swift/Kotlin 快照 DTO 与 JNI 回执索引对齐。"
+            }
+          ],
+          "next": "全四期均已合入 main、通过 6/6 CI 并随 v2.8.0（构建 18）发布至 Helios 实机；后续硬件与移动端迭代切至 Karios 外置盘 /Volumes/Data/Projects/koe 推进。"
         }
       ],
       "title": "当前产品实现"
@@ -3577,7 +3772,7 @@
             }
           ],
           "id": "public-release-271",
-          "next": "本机 /Applications/Koe.app 已就地升级至公证版 2.7.1（构建 17）；Android 设备可通过应用内 GitHub Release 检查或 adb install -r Koe-2.7.1-android-arm64.apk 升级；iOS 可通过 TestFlight Internal Team 安装 Build 17；双端物理真机硬件验收继续保持 unverified 并按 #775 与 #777 推进。",
+          "next": "已被公开里程碑发行版 v2.8.0（构建 18，macOS 公证包已发布，Android/iOS 构建 18 待于 Karios 补传）接替；双端物理真机硬件验收继续保持 unverified 并按 #775 与 #777 推进。",
           "status": "done",
           "summary": "2026-11-22 已在公开仓库 semantic-craft/koe 发布补丁版 Koe v2.7.1（构建 17，https://github.com/semantic-craft/koe/releases/tag/v2.7.1，tag 指向 3e2d60c），附带 Koe-2.7.1-macos-arm64.zip（8167514 bytes，sha256 5be1ec59b15ddc7b1d693ad9fc288807ee6d0370bfdadf0faf70bb2aa53ed157）、Koe-2.7.1-android-arm64.apk（50471125 bytes，sha256 a5c441e8c1243efeda13971987dfe2337e39bfed80fbc2be9cb9543d139809eb）、Koe-2.7.1-release-receipt.json 与 SHA256SUMS.txt。PR #806（9c75e92）统一 Android 官方自适应与 Material You 单色启动图标、扩展 scripts/generate-app-icons.swift 为三端单一生成入口并在 scripts/test_install_macos.py 增加跨平台图标契约门禁；PR #807（3e2d60c）将三端版本与构建号锁步至 2.7.1（构建 17）并发布 docs/releases/v2.7.1.md。macOS 产物经 xw-notary 公证通过（submission_id b91ecf0b-f0d4-4784-b67a-c599b1f79a96，Accepted，CDHash 5fabe6569d1610eb2fb3c3726e91df4307de66d7，Timestamp Nov 22, 2026 at 10:15:55 AM），解压包通过 spctl --assess、xcrun stapler validate、otool -L（仅系统库）、--verify-self 与 --smoke-test，本机 /Applications/Koe.app 已就地升级至 2.7.1（17）并保留 Keychain 签名要求。Android github 渠道 APK 使用 RSA-4096 APK Signature Scheme v2 签名（cert_sha256 d5a040db0e163e5a8558e6a313e98e98bbba4746d6d0d2efd0060534d1cd86ff，apksigner verify PASS），全部 arm64-v8a .so 均为 ZIP_STORED 且 16 KB 对齐，aapt2 验证包名 com.semanticcraft.koe、versionCode=17、versionName=2.7.1 及自适应图标三层（#ffffd9bb 底色 + 5 密度前景与单色 PNG）；发布构建时 Pixel 11 Pro 未通过 USB 连接（可通过应用内 GitHub Release 检查或 adb install -r 升级）。iOS com.semanticcraft.koe.ios（App Store Connect App ID 6837671016）Build 17（2.7.1）已成功上传至 TestFlight（EXPORT SUCCEEDED，Internal Team 组 hasAccessToAllBuilds=true）。双端物理真机硬件验收仍保持 unverified 并继续追踪在 #775 与 #777。",
           "title": "Koe 2.7.1 公开三端补丁发行包（macOS 公证、Android 官方图标签名 APK、iOS TestFlight Build 17）"
@@ -3688,6 +3883,40 @@
           "status": "in_progress",
           "summary": "已在 Helios 安装基于 c2e975a 的签名版 /Applications/Koe.app（v2.7.1 build 17，koe-verify-self 与 koe-smoke-test 全绿），实机验证：USB IF4 Bulk 由 Koe 持有且 IF0 Consumer HID 由 Responsay 持有零冲突、19/19 项双向 DUML 写回读恢复、TX1 实体键触发桌面闪记并回仓无重复去重、实时双人立体声 L/R 分轨、12/12 充电仓 WAV SHA-256 指纹核验，以及新版 4+1「今天」实机桌面窗口无排版挤压；尚待人工体感的物理场景（离桌长录 >=3 分钟全天分流、断线尾段补全、离桌读书按内录回仓自动云端分析、双 TX 离仓自动立体声与真实系统音频会议）保留在 #871、#877、#879。",
           "title": "DJI Mic Mini 2S 签名版真机验收"
+        },
+        {
+          "id": "public-release-280",
+          "title": "Koe 2.8.0 公开里程碑发行包（macOS 公证包已发，Android/iOS 构建 18 源码锁步待 Karios 补传）",
+          "status": "in_progress",
+          "summary": "2026-12-10 已在公开仓库 semantic-craft/koe 发布里程碑版本 Koe v2.8.0（构建 18，https://github.com/semantic-craft/koe/releases/tag/v2.8.0，tag 指向 28b0264），附带 Koe-2.8.0-macos-arm64.zip（10789703 bytes，sha256 560bc499f008771fe09d1bd29e0334c5a5bcba3ed89d65641a05c8a6e3fd3fd9）、Koe-2.8.0-release-receipt.json 与 SHA256SUMS.txt。PR #895（28b0264）同步将 macOS、iOS 与 Android 三端版本号与构建号锁步至 2.8.0（构建 18）、刷新 Cargo.lock 与测试夹具、更新 CHANGELOG.md / README.md / README.en.md 并新增 docs/releases/v2.8.0.md，经全量 6/6 GitHub Actions CI（android 5m16s、ios 11m59s、test 23m30s、swiftlint 17s、lint-scripts 11s、changes 7s）通过后 squash 合并进 main。macOS 产物经 Developer ID Application: Xianwei Zhang (LQAVR62TK2) 与 xw-notary 公证通过（submission_id c554858c-7d29-4d3e-8c0d-895740ea5ef8，Accepted，CDHash ce5a72b5136fc3e6f3d2b6f75e9acabc125ef390，Timestamp Dec 10, 2026 at 9:05:06 AM），独立解压通过 stapler validate、spctl --assess（Notarized Developer ID）、otool -L（仅系统库）、--verify-self 与 --smoke-test，且已就地升级 Helios /Applications/Koe.app 并通过 scripts/phase4-accept-check.py --live 实机核验（1.25/s 空载唤醒、CPU 0.28%、park_timeout=0 custody_stat=0 pollTimers=0、实机库 100 条 / 1369 段 / rev 2013 integrity ok）。Android 签名 arm64-v8a APK（versionCode 18）与 iOS TestFlight Build 18 源码已完成锁步并通过 CI，待切至 Karios 签名环境后构建并补传至 v2.8.0 Release。",
+          "evidence": [
+            {
+              "kind": "release",
+              "ref": "v2.8.0",
+              "note": "公开 GitHub Release v2.8.0（构建 18，tag 指向 28b0264）已发布，附 Koe-2.8.0-macos-arm64.zip（10789703 bytes，sha256 560bc499f008771fe09d1bd29e0334c5a5bcba3ed89d65641a05c8a6e3fd3fd9）、Koe-2.8.0-release-receipt.json 与 SHA256SUMS.txt。"
+            },
+            {
+              "kind": "pull",
+              "ref": 895,
+              "note": "同步升级三端版本号与构建号至 2.8.0（构建 18）、归一化 projection_perf 版本摘要、新增 docs/releases/v2.8.0.md，6/6 CI 全绿后 squash 合并进 main（28b0264）。"
+            },
+            {
+              "kind": "file",
+              "ref": "docs/releases/v2.8.0.md",
+              "note": "2.8.0（构建 18）公开里程碑发行说明与平台分发边界。"
+            },
+            {
+              "kind": "issue",
+              "ref": 775,
+              "note": "开放真机验收单，追踪 iOS 物理真机验收与 TestFlight Build 18 补传后的安装实测。"
+            },
+            {
+              "kind": "issue",
+              "ref": 777,
+              "note": "开放真机验收单，追踪 Android 物理真机验收与签名 APK 补传后的覆盖安装。"
+            }
+          ],
+          "next": "切至 Karios（/Volumes/Data/Projects/koe）后补齐 Android 签名 arm64 APK 与 iOS TestFlight Build 18 并更新 v2.8.0 Release 资产与回执；物理真机硬件验收继续按 #775、#777 与 #668 追踪。"
         }
       ],
       "title": "验收与交付"
@@ -4571,7 +4800,20 @@
       875,
       876,
       878,
-      880
+      880,
+      883,
+      884,
+      885,
+      886,
+      887,
+      888,
+      889,
+      890,
+      891,
+      892,
+      893,
+      894,
+      895
     ]
   },
   "visibility": "PUBLIC"
