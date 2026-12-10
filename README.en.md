@@ -144,7 +144,7 @@ Koe combines ideas from open-source voice and wearable projects into an independ
 
 | Status | Scope |
 | --- | --- |
-| **Distributed (`v2.8.1` build `19`)** | Notarized macOS Apple Silicon bundle published; signed Android arm64 APK and iOS TestFlight build 19 follow from Karios (previous tri-platform build at `v2.7.1`). See the [release notes](docs/releases/v2.8.1.md). |
+| **Distributed (`v2.8.1` build `19`)** | Notarized macOS Apple Silicon bundle, signed Android `arm64-v8a` APK, and iOS TestFlight build `19` are published. See the [release notes](docs/releases/v2.8.1.md). |
 | **Mainline implementation and automation evidence** | Three native hosts, CLI/MCP, and redacted diagnostics. See [progress](progress/) for iOS simulator, Android emulator, and automated test evidence. |
 | **Physical device acceptance (`ready-for-human`)** | Tracked separately for iOS [#775](https://github.com/semantic-craft/koe/issues/775), Android [#777](https://github.com/semantic-craft/koe/issues/777), and Mac with a physical recorder [#668](https://github.com/semantic-craft/koe/issues/668). See the [roadmap](ROADMAP.md) for cross-device sync, screen capture, and dynamic segmentation. |
 

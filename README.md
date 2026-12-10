@@ -144,7 +144,7 @@ Koe 在独立实现的 Rust 与原生宿主 代码底座上吸收了多个开源
 
 | 状态 | 覆盖范围 |
 | --- | --- |
-| **已分发（`v2.8.1` 构建 `19`）** | macOS Apple Silicon 公证安装包现已发布；Android 签名 arm64 APK 与 iOS TestFlight 构建 19 将在 Karios 端补齐上传（上一版三端同发见 `v2.7.1`）。见[发行说明](docs/releases/v2.8.1.md)。 |
+| **已分发（`v2.8.1` 构建 `19`）** | macOS Apple Silicon 公证安装包、Android 正式签名 `arm64-v8a` APK 与 iOS TestFlight 构建 `19` 三端均已发布。见[发行说明](docs/releases/v2.8.1.md)。 |
 | **主线实现与自动化证据** | 三端原生工作区、CLI/MCP 和脱敏诊断。iOS 模拟器、Android 模拟器与自动化检查的实跑范围见[进度页](progress/)。 |
 | **物理设备验收（`ready-for-human`）** | iOS [#775](https://github.com/semantic-craft/koe/issues/775)、Android [#777](https://github.com/semantic-craft/koe/issues/777) 与 Mac 实体录音豆 [#668](https://github.com/semantic-craft/koe/issues/668) 分别跟踪。跨设备同步、屏幕采集和动态切段见[路线图](ROADMAP.md)。 |
 
