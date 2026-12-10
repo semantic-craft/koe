@@ -369,7 +369,7 @@
         "updated_at": "2026-12-07T01:50:23Z"
       }
     ],
-    "main": "358bc5c8d103e7226c53d4d7c857a05e727d3f7c",
+    "main": "dd01d996c6daabe79b0c6112be68905f8625e82c",
     "open_pulls": [],
     "pulls": [
       {
@@ -1747,6 +1747,22 @@
         "merged": true,
         "number": 899,
         "state": "closed"
+      },
+      {
+        "base": "358bc5c8d103e7226c53d4d7c857a05e727d3f7c",
+        "head": "5de9ee3731bfa835abbceb138ff2fe3dbfc9f301",
+        "merge_commit": "0a6e810252c4a095a003324888afd5b55868e706",
+        "merged": true,
+        "number": 900,
+        "state": "closed"
+      },
+      {
+        "base": "0a6e810252c4a095a003324888afd5b55868e706",
+        "head": "f1dd6edd8b87f1be3a629fb17a6aede6924444e6",
+        "merge_commit": "dd01d996c6daabe79b0c6112be68905f8625e82c",
+        "merged": true,
+        "number": 901,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -1823,7 +1839,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-10T04:21:51.594754Z",
+  "observed_at": "2026-12-10T09:18:18.180713Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -2949,28 +2965,28 @@
           "title": "一至四期架构零债、SQLite 存储与事件驱动性能重构"
         },
         {
-          "id": "dayring-app-and-menubar-icon",
-          "title": "昼环（Dayring）三端应用图标与 macOS 动态菜单栏图标",
-          "status": "done",
-          "summary": "PR #897（91b5582）以统一品牌视觉的昼环（Dayring）图标替代旧动漫头像与纯文字 \"Koe\" 菜单栏入口：入库 Apple Icon Composer 原生分层源 assets/artwork/AppIcon.icon 与 1024 px 确定性母版，macOS 随包通过 actool 编译原生 Liquid Glass Assets.car 并保留 AppIcon.icns 回退，iOS 补齐 Default / Dark / Tinted 三外观 AppIcon.appiconset，Android 升级为 #1A1B1F 底色与五密度自适应前景及保透明度单色层；macOS 侧新增 KoeMenuBarIcon.swift，由 Rust HostSnapshot 纯状态机驱动 18×18 pt CoreGraphics 五态昼环模板图标（idle、allDay 9 档进度、recording 暖橙采集珠、syncing、paused 35% 透明度）并缓存渲染状态避免空载额外唤醒。全量 6/6 CI 与 KoeMenuBarIconTests（4/4）通过后已 squash 合并入 main。",
           "evidence": [
             {
               "kind": "pull",
-              "ref": 897,
-              "note": "三端昼环 App Icon（含 macOS Assets.car、iOS 三态、Android 自适应与单色层）及 macOS 动态昼环菜单栏图标与单测，6/6 CI 全绿并经独立发货核验 PASS 后 squash 合并入 main（91b5582）。"
+              "note": "三端昼环 App Icon（含 macOS Assets.car、iOS 三态、Android 自适应与单色层）及 macOS 动态昼环菜单栏图标与单测，6/6 CI 全绿并经独立发货核验 PASS 后 squash 合并入 main（91b5582）。",
+              "ref": 897
             },
             {
               "kind": "file",
-              "ref": "assets/artwork/AppIcon.icon/icon.json",
-              "note": "原生 Apple Icon Composer 多层昼环图标源文件，供 macOS actool 编译 Liquid Glass Assets.car。"
+              "note": "原生 Apple Icon Composer 多层昼环图标源文件，供 macOS actool 编译 Liquid Glass Assets.car。",
+              "ref": "assets/artwork/AppIcon.icon/icon.json"
             },
             {
               "kind": "file",
-              "ref": "platforms/macos/Sources/Koe/KoeMenuBarIcon.swift",
-              "note": "18×18 pt CoreGraphics 动态昼环菜单栏图标状态机与矢量渲染器。"
+              "note": "18×18 pt CoreGraphics 动态昼环菜单栏图标状态机与矢量渲染器。",
+              "ref": "platforms/macos/Sources/Koe/KoeMenuBarIcon.swift"
             }
           ],
-          "next": "在日常使用签名版 /Applications/Koe.app 时结合真实浅/深壁纸与不同录音模式持续核对顶部菜单栏视觉观感。"
+          "id": "dayring-app-and-menubar-icon",
+          "next": "在日常使用签名版 /Applications/Koe.app 时结合真实浅/深壁纸与不同录音模式持续核对顶部菜单栏视觉观感。",
+          "status": "done",
+          "summary": "PR #897（91b5582）以统一品牌视觉的昼环（Dayring）图标替代旧动漫头像与纯文字 \"Koe\" 菜单栏入口：入库 Apple Icon Composer 原生分层源 assets/artwork/AppIcon.icon 与 1024 px 确定性母版，macOS 随包通过 actool 编译原生 Liquid Glass Assets.car 并保留 AppIcon.icns 回退，iOS 补齐 Default / Dark / Tinted 三外观 AppIcon.appiconset，Android 升级为 #1A1B1F 底色与五密度自适应前景及保透明度单色层；macOS 侧新增 KoeMenuBarIcon.swift，由 Rust HostSnapshot 纯状态机驱动 18×18 pt CoreGraphics 五态昼环模板图标（idle、allDay 9 档进度、recording 暖橙采集珠、syncing、paused 35% 透明度）并缓存渲染状态避免空载额外唤醒。全量 6/6 CI 与 KoeMenuBarIconTests（4/4）通过后已 squash 合并入 main。",
+          "title": "昼环（Dayring）三端应用图标与 macOS 动态菜单栏图标"
         }
       ],
       "title": "当前产品实现"
@@ -3828,7 +3844,7 @@
             }
           ],
           "id": "public-release-271",
-          "next": "已被公开里程碑发行版 v2.8.0（构建 18，macOS 公证包已发布，Android/iOS 构建 18 待于 Karios 补传）接替；双端物理真机硬件验收继续保持 unverified 并按 #775 与 #777 推进。",
+          "next": "已被公开三端补丁发行版 v2.8.1（构建 19，macOS 公证包、Android 昼环签名 APK 与 iOS TestFlight Build 19 均已发布）接替；双端物理真机硬件验收继续保持 unverified 并按 #775 与 #777 推进。",
           "status": "done",
           "summary": "2026-11-22 已在公开仓库 semantic-craft/koe 发布补丁版 Koe v2.7.1（构建 17，https://github.com/semantic-craft/koe/releases/tag/v2.7.1，tag 指向 3e2d60c），附带 Koe-2.7.1-macos-arm64.zip（8167514 bytes，sha256 5be1ec59b15ddc7b1d693ad9fc288807ee6d0370bfdadf0faf70bb2aa53ed157）、Koe-2.7.1-android-arm64.apk（50471125 bytes，sha256 a5c441e8c1243efeda13971987dfe2337e39bfed80fbc2be9cb9543d139809eb）、Koe-2.7.1-release-receipt.json 与 SHA256SUMS.txt。PR #806（9c75e92）统一 Android 官方自适应与 Material You 单色启动图标、扩展 scripts/generate-app-icons.swift 为三端单一生成入口并在 scripts/test_install_macos.py 增加跨平台图标契约门禁；PR #807（3e2d60c）将三端版本与构建号锁步至 2.7.1（构建 17）并发布 docs/releases/v2.7.1.md。macOS 产物经 xw-notary 公证通过（submission_id b91ecf0b-f0d4-4784-b67a-c599b1f79a96，Accepted，CDHash 5fabe6569d1610eb2fb3c3726e91df4307de66d7，Timestamp Nov 22, 2026 at 10:15:55 AM），解压包通过 spctl --assess、xcrun stapler validate、otool -L（仅系统库）、--verify-self 与 --smoke-test，本机 /Applications/Koe.app 已就地升级至 2.7.1（17）并保留 Keychain 签名要求。Android github 渠道 APK 使用 RSA-4096 APK Signature Scheme v2 签名（cert_sha256 d5a040db0e163e5a8558e6a313e98e98bbba4746d6d0d2efd0060534d1cd86ff，apksigner verify PASS），全部 arm64-v8a .so 均为 ZIP_STORED 且 16 KB 对齐，aapt2 验证包名 com.semanticcraft.koe、versionCode=17、versionName=2.7.1 及自适应图标三层（#ffffd9bb 底色 + 5 密度前景与单色 PNG）；发布构建时 Pixel 11 Pro 未通过 USB 连接（可通过应用内 GitHub Release 检查或 adb install -r 升级）。iOS com.semanticcraft.koe.ios（App Store Connect App ID 6837671016）Build 17（2.7.1）已成功上传至 TestFlight（EXPORT SUCCEEDED，Internal Team 组 hasAccessToAllBuilds=true）。双端物理真机硬件验收仍保持 unverified 并继续追踪在 #775 与 #777。",
           "title": "Koe 2.7.1 公开三端补丁发行包（macOS 公证、Android 官方图标签名 APK、iOS TestFlight Build 17）"
@@ -3969,49 +3985,54 @@
             }
           ],
           "id": "public-release-280",
-          "next": "切至 Karios（/Volumes/Data/Projects/koe）后补齐 Android 签名 arm64 APK 与 iOS TestFlight Build 18 并更新 v2.8.0 Release 资产与回执；物理真机硬件验收继续按 #775、#777 与 #668 追踪。",
-          "status": "in_progress",
+          "next": "已被公开三端补丁发行版 v2.8.1（构建 19，macOS 公证包、Android 签名 arm64 APK 与 iOS TestFlight Build 19 均已发布）接替；物理真机硬件验收继续按 #775、#777 与 #668 追踪。",
+          "status": "done",
           "summary": "2026-12-10 已在公开仓库 semantic-craft/koe 发布里程碑版本 Koe v2.8.0（构建 18，https://github.com/semantic-craft/koe/releases/tag/v2.8.0，tag 指向 28b0264），附带 Koe-2.8.0-macos-arm64.zip（10789703 bytes，sha256 560bc499f008771fe09d1bd29e0334c5a5bcba3ed89d65641a05c8a6e3fd3fd9）、Koe-2.8.0-release-receipt.json 与 SHA256SUMS.txt。PR #895（28b0264）同步将 macOS、iOS 与 Android 三端版本号与构建号锁步至 2.8.0（构建 18）、刷新 Cargo.lock 与测试夹具、更新 CHANGELOG.md / README.md / README.en.md 并新增 docs/releases/v2.8.0.md，经全量 6/6 GitHub Actions CI（android 5m16s、ios 11m59s、test 23m30s、swiftlint 17s、lint-scripts 11s、changes 7s）通过后 squash 合并进 main。macOS 产物经 Developer ID Application: Xianwei Zhang (LQAVR62TK2) 与 xw-notary 公证通过（submission_id c554858c-7d29-4d3e-8c0d-895740ea5ef8，Accepted，CDHash ce5a72b5136fc3e6f3d2b6f75e9acabc125ef390，Timestamp Dec 10, 2026 at 9:05:06 AM），独立解压通过 stapler validate、spctl --assess（Notarized Developer ID）、otool -L（仅系统库）、--verify-self 与 --smoke-test，且已就地升级 Helios /Applications/Koe.app 并通过 scripts/phase4-accept-check.py --live 实机核验（1.25/s 空载唤醒、CPU 0.28%、park_timeout=0 custody_stat=0 pollTimers=0、实机库 100 条 / 1369 段 / rev 2013 integrity ok）。Android 签名 arm64-v8a APK（versionCode 18）与 iOS TestFlight Build 18 源码已完成锁步并通过 CI，待切至 Karios 签名环境后构建并补传至 v2.8.0 Release。",
           "title": "Koe 2.8.0 公开里程碑发行包（macOS 公证包已发，Android/iOS 构建 18 源码锁步待 Karios 补传）"
         },
         {
-          "id": "public-release-281",
-          "title": "Koe 2.8.1 公开补丁发行包（macOS 公证包已发，Android/iOS 构建 19 源码锁步待 Karios 补传）",
-          "status": "in_progress",
-          "summary": "2026-12-10 已在公开仓库 semantic-craft/koe 发布补丁版本 Koe v2.8.1（构建 19，https://github.com/semantic-craft/koe/releases/tag/v2.8.1，tag 指向 358bc5c），附带 Koe-2.8.1-macos-arm64.zip（11031692 bytes，sha256 1b8ab29ca7ede7663da1ccb9ae50fdd0171e03aeb0ef5924e20827419b4a7f02）、Koe-2.8.1-release-receipt.json 与 SHA256SUMS.txt。PR #899（358bc5c）将三端版本号与构建号同步锁步至 2.8.1（构建 19）并新增 docs/releases/v2.8.1.md，经 6/6 GitHub Actions CI 与独立发货核验 PASS 后 squash 合并入 main。macOS 产物经 Developer ID Application: Xianwei Zhang (LQAVR62TK2) 与 xw-notary 公证通过（submission_id 5e7c671d-abe0-4a9e-9634-7f008466110f，Accepted，CDHash cfd90e389df2713de48e630e5a1e804b494f0017，Timestamp Dec 10, 2026 at 12:15:01 PM），包内含原生 Liquid Glass Assets.car（1.9 MB）与 AppIcon.icns（275 KB），独立解压与本机原子替换 /Applications/Koe.app 均通过 stapler validate、spctl --assess（Notarized Developer ID）、--verify-self、--smoke-test 及活体 koe-cli status（2.8.1 构建 19），并经 macOS LaunchServices 实机解析出原生 Liquid Glass 昼环图标且保留 Keychain 签名要求。Android 签名 arm64-v8a APK（versionCode 19）与 iOS TestFlight Build 19 源码已锁步并通过 CI，待切至 Karios 签名环境后构建并补传至 v2.8.1 Release。",
           "evidence": [
             {
               "kind": "release",
-              "ref": "v2.8.1",
-              "note": "公开 GitHub Release v2.8.1（构建 19，tag 指向 358bc5c）已发布，附 Koe-2.8.1-macos-arm64.zip（11031692 bytes，sha256 1b8ab29ca7ede7663da1ccb9ae50fdd0171e03aeb0ef5924e20827419b4a7f02）、Koe-2.8.1-release-receipt.json 与 SHA256SUMS.txt。"
+              "note": "公开 GitHub Release v2.8.1（构建 19，tag 指向 358bc5c）已补齐三端分发，附 Koe-2.8.1-macos-arm64.zip（11031692 B，sha256 1b8ab29ca7ede7663da1ccb9ae50fdd0171e03aeb0ef5924e20827419b4a7f02）、Koe-2.8.1-android-arm64.apk（54200627 B，sha256 5dae2b92e3c06ce495402cdff4eeff15b08cdbb6187aa633979d2c4969da61f7）、Koe-2.8.1-release-receipt.json 与 SHA256SUMS.txt，并已上传 iOS TestFlight Build 19（VALID）。",
+              "ref": "v2.8.1"
             },
             {
               "kind": "pull",
-              "ref": 897,
-              "note": "合入三端昼环 App Icon 与 macOS 动态昼环菜单栏图标（91b5582）。"
+              "note": "合入三端昼环 App Icon 与 macOS 动态昼环菜单栏图标（91b5582）。",
+              "ref": 897
             },
             {
               "kind": "pull",
-              "ref": 899,
-              "note": "同步升级三端版本号与构建号至 2.8.1（构建 19）并新增 docs/releases/v2.8.1.md，6/6 CI 全绿后 squash 合并入 main（358bc5c）。"
+              "note": "同步升级三端版本号与构建号至 2.8.1（构建 19）并新增 docs/releases/v2.8.1.md，6/6 CI 全绿后 squash 合并入 main（358bc5c）。",
+              "ref": 899
+            },
+            {
+              "kind": "pull",
+              "note": "同步更新 docs/releases/v2.8.1.md、CHANGELOG.md、README.md 与 README.en.md 为三端已发布状态（dd01d99）。",
+              "ref": 901
             },
             {
               "kind": "file",
-              "ref": "docs/releases/v2.8.1.md",
-              "note": "2.8.1（构建 19）公开补丁发行说明与平台分发边界。"
+              "note": "2.8.1（构建 19）公开三端补丁发行说明与验收边界。",
+              "ref": "docs/releases/v2.8.1.md"
             },
             {
               "kind": "issue",
-              "ref": 775,
-              "note": "开放真机验收单，追踪 iOS 物理真机验收与 TestFlight Build 19 补传后的安装实测。"
+              "note": "开放真机验收单，追踪 iOS 物理真机验收与 TestFlight Build 19 安装实测。",
+              "ref": 775
             },
             {
               "kind": "issue",
-              "ref": 777,
-              "note": "开放真机验收单，追踪 Android 物理真机验收与签名 APK 补传后的覆盖安装。"
+              "note": "开放真机验收单，追踪 Android 物理真机验收与 Koe-2.8.1-android-arm64.apk 覆盖安装实测。",
+              "ref": 777
             }
           ],
-          "next": "切至 Karios（/Volumes/Data/Projects/koe）后补齐 Android 签名 arm64 APK 与 iOS TestFlight Build 19 并更新 v2.8.1 Release 资产与回执；物理真机硬件验收继续按 #775、#777 与 #668 追踪。"
+          "id": "public-release-281",
+          "next": "三端 v2.8.1（构建 19）安装包与 TestFlight Build 19 均已发布；在 App Store Connect 确认 Build 19 出口合规即可向 Internal Team 开放安装；物理真机硬件验收继续保持 unverified 并按 #775、#777 与 #668 追踪。",
+          "status": "done",
+          "summary": "2026-12-10 已在公开仓库 semantic-craft/koe 完成补丁版本 Koe v2.8.1（构建 19，https://github.com/semantic-craft/koe/releases/tag/v2.8.1，tag 指向 358bc5c）三端分发，附带 Koe-2.8.1-macos-arm64.zip（11031692 bytes，sha256 1b8ab29ca7ede7663da1ccb9ae50fdd0171e03aeb0ef5924e20827419b4a7f02）、Koe-2.8.1-android-arm64.apk（54200627 bytes，sha256 5dae2b92e3c06ce495402cdff4eeff15b08cdbb6187aa633979d2c4969da61f7）、Koe-2.8.1-release-receipt.json 与 SHA256SUMS.txt。PR #897（91b5582）落地三端昼环 App Icon 与 macOS 动态菜单栏图标；PR #899（358bc5c）将三端版本号与构建号同步锁步至 2.8.1（构建 19）并经 6/6 CI 与独立发货核验 PASS 合并；PR #901（dd01d99）同步更新 docs/releases/v2.8.1.md、CHANGELOG.md、README.md 与 README.en.md。macOS 产物经 Developer ID Application: Xianwei Zhang (LQAVR62TK2) 与 xw-notary 公证通过（submission_id 5e7c671d-abe0-4a9e-9634-7f008466110f，Accepted，CDHash cfd90e389df2713de48e630e5a1e804b494f0017，Timestamp Dec 10, 2026 at 12:15:01 PM），内含原生 Liquid Glass Assets.car（1.9 MB）与 AppIcon.icns（275 KB），独立解压与本机原子替换 /Applications/Koe.app 均通过 stapler validate、spctl --assess（Notarized Developer ID）、--verify-self、--smoke-test 及活体 koe-cli status（2.8.1 构建 19）。Android github 渠道 APK 经 1Password Signing｜Koe｜Android Release Keystore（RSA-4096 APK Signature Scheme v2，cert_sha256 d5a040db0e163e5a8558e6a313e98e98bbba4746d6d0d2efd0060534d1cd86ff，与 v2.7.1 同一证书）正式签名，通过 apksigner verify、zipalign -c -P 16 4、全部 4 个 arm64-v8a .so 的 ZIP_STORED 16 KB 页对齐校验，以及 aapt2 验证包名 com.semanticcraft.koe、versionCode=19、versionName=2.8.1、targetSdkVersion=36 与昼环自适应图标三层（#ff1a1b1f 底色 + 五密度 108..432px 前景与单色 PNG）。iOS com.semanticcraft.koe.ios（App Store Connect App ID 6837671016）KoeiOSApp.xcarchive（Release arm64，2.8.1 构建 19，Assets.car 456504 B 含 phone/pad 8 项 Default/Dark/Tinted 昼环图标）已通过 Helios Apple Distribution 证书上传至 TestFlight（EXPORT SUCCEEDED，Build ID caadda9f-38d6-4d1f-84b3-46356e1a1d43，processingState=VALID，uploadedDate=2026-12-10T01:04:35-08:00，Internal Team 组 hasAccessToAllBuilds=true，出口合规待 App Store Connect 确认）。三端物理设备硬件验收仍保持 unverified 并继续追踪在 #775、#777 与 #668。",
+          "title": "Koe 2.8.1 公开三端补丁发行包（macOS 公证、Android 昼环签名 APK、iOS TestFlight Build 19）"
         }
       ],
       "title": "验收与交付"
@@ -4912,7 +4933,9 @@
       896,
       897,
       898,
-      899
+      899,
+      900,
+      901
     ]
   },
   "visibility": "PUBLIC"
