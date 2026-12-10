@@ -6,6 +6,7 @@ public struct AllDayWorkspaceView: View {
 
     @State private var includeAnalysis = true
     @State private var includeSources = true
+    @State private var showExportPopover = false
 
     public init(
         store: HostSessionStore,
@@ -24,42 +25,47 @@ public struct AllDayWorkspaceView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                headerAndControlStrip
-                dateAndExportStrip
+        GeometryReader { proxy in
+            let contentWidth = max(0, min(proxy.size.width - AppSpacing.page * 2, 1140))
+            ScrollView {
+                VStack(alignment: .leading, spacing: AppSpacing.xl) {
+                    headerAndControlStrip
+                    dateAndExportStrip
 
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 18) {
-                        timelineColumn.frame(minWidth: 440, maxWidth: .infinity)
-                        AllDayReviewColumn(allDay: allDay, store: store)
-                            .frame(minWidth: 360, maxWidth: 420)
-                    }
-                    VStack(alignment: .leading, spacing: 18) {
-                        timelineColumn
-                        AllDayReviewColumn(allDay: allDay, store: store)
+                    if contentWidth >= 800 {
+                        HStack(alignment: .top, spacing: AppSpacing.lg) {
+                            timelineColumn
+                                .frame(maxWidth: .infinity, alignment: .topLeading)
+                            AllDayReviewColumn(allDay: allDay, store: store)
+                                .frame(width: min(390, max(340, contentWidth * 0.38)), alignment: .topLeading)
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: AppSpacing.lg) {
+                            timelineColumn
+                            AllDayReviewColumn(allDay: allDay, store: store)
+                        }
                     }
                 }
+                .padding(AppSpacing.page)
+                .frame(maxWidth: 1140, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
-            .padding(30)
-            .frame(maxWidth: 1120, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .center)
         }
     }
 
     private var headerAndControlStrip: some View {
-        HStack(alignment: .top, spacing: 16) {
-            VStack(alignment: .leading, spacing: 10) {
+        HStack(alignment: .top, spacing: AppSpacing.lg) {
+            VStack(alignment: .leading, spacing: AppSpacing.sm) {
                 PageHeading(
                     title: "全天听记",
                     subtitle: "跨时段连续记录，按语义事件、暂停区间与未录音空档诚实回看全天脉络。"
                 )
-                HStack(spacing: 10) {
+                HStack(spacing: AppSpacing.sm) {
                     KoeBadge(allDay.sourceLabel, tint: AppColors.textSecondary)
                     if allDay.isPaused {
                         KoeBadge("已暂停", tint: AppColors.warning)
                     } else if allDay.isActive {
-                        KoeBadge("听记中", tint: AppColors.success)
+                        KoeBadge("听记中", tint: AppColors.brandAccent)
                     }
                     Text(metricsSummaryText)
                         .font(.system(size: AppFontSizes.xs))
@@ -67,8 +73,8 @@ public struct AllDayWorkspaceView: View {
                         .monospacedDigit()
                 }
             }
-            Spacer(minLength: 12)
-            HStack(spacing: 8) {
+            Spacer(minLength: AppSpacing.md)
+            HStack(spacing: AppSpacing.sm) {
                 if !allDay.isActive {
                     KoeActionButton("开启全天听记", systemImage: CaptureMode.allDay.icon, isPrimary: true) {
                         store.startCapture(.allDay, stayOnPage: true)
@@ -95,13 +101,13 @@ public struct AllDayWorkspaceView: View {
 
     private var dateAndExportStrip: some View {
         KoeCard {
-            HStack(spacing: 10) {
+            HStack(spacing: AppSpacing.md) {
                 Text("日期")
                     .font(.system(size: AppFontSizes.xs, weight: .medium))
                     .foregroundStyle(AppColors.textMuted)
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: AppSpacing.sm) {
                         let dates = allDay.availableDates.isEmpty ? [allDay.selectedDate] : allDay.availableDates
                         ForEach(dates, id: \.self) { date in
                             let selected = date == allDay.selectedDate
@@ -109,10 +115,10 @@ public struct AllDayWorkspaceView: View {
                                 store.send(.selectAllDayDate(date: date))
                             } label: {
                                 Text(date)
-                                    .font(.system(size: AppFontSizes.xs, weight: selected ? .medium : .regular))
-                                    .foregroundStyle(selected ? AppColors.accent : AppColors.textMuted)
+                                    .font(.system(size: AppFontSizes.xs, weight: selected ? .semibold : .regular))
+                                    .foregroundStyle(selected ? AppColors.textPrimary : AppColors.textMuted)
                                     .monospacedDigit()
-                                    .padding(.horizontal, 12)
+                                    .padding(.horizontal, AppSpacing.md)
                                     .frame(minHeight: 30)
                                     .background(
                                         selected ? AppColors.accentSoft : AppColors.bgSubtle,
@@ -120,7 +126,7 @@ public struct AllDayWorkspaceView: View {
                                     )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: AppRadii.control)
-                                            .stroke(selected ? AppColors.accent.opacity(0.35) : AppColors.border)
+                                            .stroke(selected ? AppColors.accent.opacity(0.45) : AppColors.border)
                                     )
                                     .contentShape(Rectangle())
                             }
@@ -129,31 +135,51 @@ public struct AllDayWorkspaceView: View {
                     }
                 }
 
-                Spacer(minLength: 8)
+                Spacer(minLength: AppSpacing.sm)
 
-                Toggle("附带 AI 整理", isOn: $includeAnalysis)
-                    .font(.system(size: AppFontSizes.xs))
-                    .toggleStyle(.checkbox)
-                Toggle("附带来源标签", isOn: $includeSources)
-                    .font(.system(size: AppFontSizes.xs))
-                    .toggleStyle(.checkbox)
                 KoeActionButton("导出当日记录", systemImage: "square.and.arrow.up") {
-                    onExportWorkspace(
-                        WorkspaceExportRequest.forAllDay(
-                            date: allDay.selectedDate,
-                            includeAnalysis: includeAnalysis,
-                            includeSources: includeSources
-                        )
-                    )
+                    showExportPopover.toggle()
+                }
+                .popover(isPresented: $showExportPopover, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: AppSpacing.md) {
+                        Text("导出当日全天听记")
+                            .font(.system(size: AppFontSizes.sm, weight: .semibold))
+                            .foregroundStyle(AppColors.textPrimary)
+                        Toggle("附带 AI 整理", isOn: $includeAnalysis)
+                            .font(.system(size: AppFontSizes.xs))
+                            .toggleStyle(.checkbox)
+                        Toggle("附带来源标签", isOn: $includeSources)
+                            .font(.system(size: AppFontSizes.xs))
+                            .toggleStyle(.checkbox)
+                        HStack {
+                            Spacer()
+                            KoeActionButton("导出 Markdown", systemImage: "square.and.arrow.up", isPrimary: true) {
+                                showExportPopover = false
+                                onExportWorkspace(
+                                    WorkspaceExportRequest.forAllDay(
+                                        date: allDay.selectedDate,
+                                        includeAnalysis: includeAnalysis,
+                                        includeSources: includeSources
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    .padding(AppSpacing.lg)
+                    .frame(width: 240)
+                    .background(AppColors.surfaceElevated)
+                    .foregroundStyle(AppColors.textPrimary)
+                    .tint(AppColors.brandAccent)
                 }
             }
         }
     }
 
     private var timelineColumn: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: AppSpacing.md) {
             Text("全天时间轴")
                 .font(.system(size: AppFontSizes.md, weight: .semibold))
+                .foregroundStyle(AppColors.textPrimary)
 
             if allDay.spans.isEmpty {
                 KoeCard {
@@ -164,7 +190,7 @@ public struct AllDayWorkspaceView: View {
                     )
                 }
             } else {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: AppSpacing.md) {
                     ForEach(allDay.spans) { span in
                         switch span.kind {
                         case "event":

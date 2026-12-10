@@ -5,7 +5,7 @@ struct TodayView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: AppSpacing.page) {
                 if store.activeCaptureMode != nil {
                     ActiveCaptureBar(store: store, compact: true)
                 } else {
@@ -16,7 +16,7 @@ struct TodayView: View {
                 }
                 pendingActions
             }
-            .padding(24)
+            .padding(AppSpacing.page)
             .frame(maxWidth: 960, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
@@ -26,23 +26,28 @@ struct TodayView: View {
         let picker = today.picker
         let dji = store.djiSlice
         let beanOnly = today.deviceConnected && (picker?.djiState ?? "disconnected") == "disconnected"
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Circle().fill(beanOnly ? AppColors.success : dji.statusColor).frame(width: 7, height: 7)
+        return VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            HStack(spacing: AppSpacing.sm) {
+                Circle()
+                    .fill(beanOnly ? AppColors.success : dji.statusColor)
+                    .frame(width: 8, height: 8)
                 Button {
                     store.send(.navigate(section: "capture"))
                 } label: {
                     Text(beanOnly ? "录音豆" : dji.displayName)
                         .font(.system(size: AppFontSizes.sm, weight: .semibold))
+                        .foregroundStyle(AppColors.textPrimary)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).help("设置音源")
-                KoeBadge(beanOnly ? today.deviceState : captureBadge(picker, dji: dji))
+                .buttonStyle(.plain)
+                .help("设置音源")
+                KoeBadge(beanOnly ? today.deviceState : captureBadge(picker, dji: dji), tint: AppColors.textSecondary)
                 if beanOnly && picker?.canSwitchToBean == true {
-                    Button("切换为录音豆") { store.send(.selectCaptureSource(source: "bean")) }
-                        .buttonStyle(.borderless)
+                    KoeInlineActionButton(title: "切换为录音豆") {
+                        store.send(.selectCaptureSource(source: "bean"))
+                    }
                 }
-                Spacer(minLength: 2)
+                Spacer(minLength: 4)
                 KoeActionButton("开始会议", systemImage: "waveform", isPrimary: true) {
                     store.send(.startSystemAudioMeeting)
                 }
@@ -53,14 +58,18 @@ struct TodayView: View {
             .lineLimit(1)
             if let hint = hardwareHint(picker, dji: dji) {
                 Button { store.send(.navigate(section: "capture")) } label: {
-                    Text(hint).contentShape(Rectangle())
+                    Text(hint)
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textSecondary)
+                        .lineLimit(1)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).font(.system(size: AppFontSizes.xs))
-                .foregroundStyle(AppColors.textSecondary)
+                .buttonStyle(.plain)
             }
         }
-        .padding(14)
-        .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
+        .padding(AppSpacing.lg)
+        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
     }
 
     private func captureBadge(_ picker: ModePickerSnapshot?, dji: DjiSnapshot) -> String {
@@ -91,26 +100,46 @@ struct TodayView: View {
 
     private var pendingActions: some View {
         let pending = pendingTasks
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: AppSpacing.md) {
             HStack {
-                Text("待确认行动").font(.headline)
+                Text("待确认行动")
+                    .font(.system(size: AppFontSizes.md, weight: .semibold))
+                    .foregroundStyle(AppColors.textPrimary)
                 Spacer()
-                Button("查看全部与记忆 ›") { store.send(.navigate(section: "tasks")) }
-                    .buttonStyle(.borderless)
+                KoeInlineActionButton(title: "查看全部与记忆", trailingIcon: "chevron.right", tint: AppColors.textSecondary) {
+                    store.send(.navigate(section: "tasks"))
+                }
             }
             if pending.isEmpty {
-                Text("暂无待处理行动").foregroundStyle(AppColors.textMuted)
-            }
-            ForEach(pending) { item in
-                HStack {
-                    Text(item.text).lineLimit(2)
-                    Spacer()
-                    if item.state == "proposed" {
-                        KoeActionButton("确认") { store.send(.reviewItem(itemId: item.id, decision: .accept)) }
-                    } else {
-                        KoeActionButton("完成") { store.send(.completeTask(itemId: item.id, completed: true)) }
+                KoeCard {
+                    Text("暂无待处理行动")
+                        .font(.system(size: AppFontSizes.sm))
+                        .foregroundStyle(AppColors.textMuted)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(pending.enumerated()), id: \.element.id) { idx, item in
+                        HStack(spacing: AppSpacing.md) {
+                            Text(item.text)
+                                .font(.system(size: AppFontSizes.sm))
+                                .foregroundStyle(AppColors.textPrimary)
+                                .lineLimit(2)
+                            Spacer(minLength: AppSpacing.sm)
+                            if item.state == "proposed" {
+                                KoeActionButton("确认") { store.send(.reviewItem(itemId: item.id, decision: .accept)) }
+                            } else {
+                                KoeActionButton("完成") { store.send(.completeTask(itemId: item.id, completed: true)) }
+                            }
+                        }
+                        .padding(.horizontal, AppSpacing.lg)
+                        .padding(.vertical, AppSpacing.md)
+                        if idx < pending.count - 1 {
+                            Divider().overlay(AppColors.border).padding(.leading, AppSpacing.lg)
+                        }
                     }
                 }
+                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
+                .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
             }
         }
     }
@@ -119,6 +148,7 @@ struct TodayView: View {
 struct TodayTimeline: View {
     let store: HostSessionStore
     let date: Date
+    @State private var hoveredRecordId: String?
 
     var records: [RecordSnapshot] {
         guard let day = Calendar.current.dateInterval(of: .day, for: date) else { return [] }
@@ -129,50 +159,89 @@ struct TodayTimeline: View {
 
     var body: some View {
         let today = records
-        VStack(alignment: .leading, spacing: 12) {
-            Text("今日时间轴").font(.headline)
+        VStack(alignment: .leading, spacing: AppSpacing.md) {
+            Text("今日时间轴")
+                .font(.system(size: AppFontSizes.md, weight: .semibold))
+                .foregroundStyle(AppColors.textPrimary)
             if today.isEmpty {
-                HStack {
-                    Text("今天还没有记录").foregroundStyle(AppColors.textMuted)
-                    Spacer()
-                    if let latest = store.records.first {
-                        Button("最近记录  " + latest.title) { store.send(.selectRecord(recordId: latest.id)) }
-                            .lineLimit(1).buttonStyle(.borderless)
-                    } else {
-                        Button("查看记录") { store.send(.navigate(section: "records")) }.buttonStyle(.borderless)
-                    }
-                }.padding(16).background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
-            } else {
-                LazyVStack(spacing: 0) {
-                    ForEach(today) { record in
-                        timelineRow(record)
-                        Divider()
+                KoeCard {
+                    HStack {
+                        Text("今天还没有记录")
+                            .font(.system(size: AppFontSizes.sm))
+                            .foregroundStyle(AppColors.textMuted)
+                        Spacer()
+                        if let latest = store.records.first {
+                            KoeInlineActionButton(title: "最近记录  " + latest.title) {
+                                store.send(.selectRecord(recordId: latest.id))
+                            }
+                        } else {
+                            KoeInlineActionButton(title: "查看记录") {
+                                store.send(.navigate(section: "records"))
+                            }
+                        }
                     }
                 }
+            } else {
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(today.enumerated()), id: \.element.id) { idx, record in
+                        timelineRow(record)
+                        if idx < today.count - 1 {
+                            Divider().overlay(AppColors.border).padding(.leading, AppSpacing.lg)
+                        }
+                    }
+                }
+                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
+                .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
             }
         }
     }
 
     private func timelineRow(_ record: RecordSnapshot) -> some View {
-        HStack(spacing: 12) {
+        let isHovered = hoveredRecordId == record.id
+        return HStack(spacing: AppSpacing.md) {
             Button {
                 store.send(.selectRecord(recordId: record.id))
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: AppSpacing.md) {
                     Text(Date(timeIntervalSince1970: Double(record.createdAtEpochSec)), style: .time)
+                        .font(.system(size: AppFontSizes.xs, weight: .medium))
+                        .foregroundStyle(AppColors.textSecondary)
                         .monospacedDigit()
-                    KoeBadge(record.effectiveMode == "meeting" ? "会议纪要" : record.modeLabel)
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(record.title).font(.body.weight(.medium)).lineLimit(1)
+                        .frame(width: 68, alignment: .leading)
+                    KoeBadge(
+                        record.effectiveMode == "meeting" ? "会议纪要" : record.modeLabel,
+                        tint: record.effectiveMode == "meeting" ? AppColors.accent : AppColors.textSecondary
+                    )
+                    .frame(width: 72, alignment: .leading)
+                    VStack(alignment: .leading, spacing: AppSpacing.xs) {
+                        Text(record.title)
+                            .font(.system(size: AppFontSizes.sm, weight: .medium))
+                            .foregroundStyle(AppColors.textPrimary)
+                            .lineLimit(1)
                         Text("\(TimeLabel.duration(record.durationMs))  \(record.source)")
-                            .font(.caption).foregroundStyle(AppColors.textSecondary)
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.textMuted)
+                            .monospacedDigit()
+                            .lineLimit(1)
                     }
-                    Spacer()
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain)
+                    Spacer(minLength: AppSpacing.sm)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
             if record.effectiveMode != "meeting" {
                 KoeActionButton("转为会议纪要") { store.promoteRecordToMeeting(recordID: record.id) }
             }
-        }.padding(.vertical, 10)
+        }
+        .padding(.horizontal, AppSpacing.lg)
+        .padding(.vertical, AppSpacing.md)
+        .background(isHovered ? AppColors.hoverFill.opacity(0.45) : Color.clear)
+        .onHover { hovering in
+            if hovering {
+                hoveredRecordId = record.id
+            } else if hoveredRecordId == record.id {
+                hoveredRecordId = nil
+            }
+        }
     }
 }

@@ -54,7 +54,7 @@ public struct CaptureView: View {
                             Text("当前生效音源").font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textMuted)
                             Button { store.send(.selectCaptureSource(source: "auto")) } label: {
                                 HStack(spacing: 4) {
-                                    Image(systemName: isAuto ? "checkmark.circle.fill" : "sparkles")
+                                    Image(systemName: isAuto ? "checkmark.circle.fill" : "circle")
                                     Text("自动优先")
                                 }
                                 .font(.system(size: AppFontSizes.xs, weight: .medium))
@@ -84,9 +84,8 @@ public struct CaptureView: View {
                     djiSourceCard
                     if dji.isVisible {
                         DjiDeviceDetails(store: store, dji: dji, showHeader: false)
-                            .padding(14)
-                            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-                            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+                            .padding(AppSpacing.md)
+                            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
                     }
                 }
                 VStack(alignment: .leading, spacing: 10) {

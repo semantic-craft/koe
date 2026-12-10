@@ -90,10 +90,11 @@ struct SpeechSettingsCard: View {
         let qwenMeta = catalog.qwenAsrOption(for: draft.qwenAsrModel)
         let isQwen = draft.asrProvider == "qwen"
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 12) {
+            HStack(alignment: .top, spacing: AppSpacing.md) {
                 qwenAsrCard(selected: isQwen, catalog: catalog)
                 deepseekAsrCard(selected: !isQwen, catalog: catalog)
             }
+            .fixedSize(horizontal: false, vertical: true)
 
             if isQwen, let warning = qwenMeta.nonRealtimeWarning {
                 HStack(spacing: 8) {
@@ -176,18 +177,28 @@ struct SpeechSettingsCard: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(picked ? AppColors.accentSoft : AppColors.surface0, in: RoundedRectangle(cornerRadius: AppRadii.control))
-                        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(picked ? AppColors.accent : AppColors.border))
+                        .background(
+                            picked ? AppColors.accentSoft : AppColors.surface1,
+                            in: RoundedRectangle(cornerRadius: AppRadii.control)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadii.control)
+                                .stroke(picked ? AppColors.accent.opacity(0.55) : Color.clear)
+                        )
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
             }
+            Spacer(minLength: 0)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(selected ? AppColors.surface0 : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(selected ? AppColors.accent : AppColors.border))
+        .padding(AppSpacing.md)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadii.cardInner)
+                .stroke(selected ? AppColors.accent.opacity(0.45) : Color.clear)
+        )
     }
 
     private func deepseekAsrCard(selected: Bool, catalog: ProviderCatalogSnapshot) -> some View {
@@ -225,7 +236,7 @@ struct SpeechSettingsCard: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: 4))
+                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control))
 
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "exclamationmark.triangle")
@@ -236,12 +247,16 @@ struct SpeechSettingsCard: View {
             }
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(AppColors.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadii.control))
+            .background(AppColors.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: AppRadii.control))
+            Spacer(minLength: 0)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(selected ? AppColors.surface0 : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(selected ? AppColors.accent : AppColors.border))
+        .padding(AppSpacing.md)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadii.cardInner)
+                .stroke(selected ? AppColors.accent.opacity(0.45) : Color.clear)
+        )
     }
 
     private func specTile(label: String, value: String) -> some View {
@@ -251,7 +266,7 @@ struct SpeechSettingsCard: View {
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: 4))
+        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control))
     }
 
     private func modelRow(_ model: SpeechModelSnapshot) -> some View {

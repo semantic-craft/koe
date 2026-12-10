@@ -80,13 +80,13 @@ struct PulsingRingIndicator: View {
             let ringSize = 18.0 + 32.0 * progress
             ZStack {
                 Circle()
-                    .stroke(AppColors.accent.opacity(0.9 * (1.0 - progress)), lineWidth: 2.5)
+                    .stroke(AppColors.brandLive.opacity(0.9 * (1.0 - progress)), lineWidth: 2.5)
                     .frame(width: ringSize, height: ringSize)
                 Circle()
-                    .fill(AppColors.accent.opacity(0.28))
+                    .fill(AppColors.brandLive.opacity(0.26))
                     .frame(width: 24, height: 24)
                 Circle()
-                    .fill(AppColors.accent)
+                    .fill(AppColors.brandLive)
                     .frame(width: 10, height: 10)
             }
             .frame(width: 52, height: 52)
@@ -115,13 +115,13 @@ public struct ConnectGuideSheet: View {
                 }
             }
         }
-        .padding(28)
+        .padding(AppSpacing.page)
         .frame(width: 520)
-        .background(AppColors.surface0, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
+        .background(AppColors.surfaceElevated, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
         .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
-        .shadow(color: Color.black.opacity(0.45), radius: 24, x: 0, y: 12)
+        .shadow(color: Color.black.opacity(0.28), radius: 20, x: 0, y: 10)
         .foregroundStyle(AppColors.textPrimary)
-        .preferredColorScheme(.light)
+        .tint(AppColors.brandAccent)
     }
 
     private func connectGuideContent(_ guide: DeviceGuideSnapshot) -> some View {

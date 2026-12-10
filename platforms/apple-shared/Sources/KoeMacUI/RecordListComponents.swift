@@ -7,6 +7,7 @@ struct RecordRow: View {
     let isManaging: Bool
     let isSelected: Bool
     let isRenaming: Bool
+    var showBottomDivider: Bool = true
     @Binding var renameDraft: String
     let onToggleSelect: () -> Void
     let onBeginRename: () -> Void
@@ -22,6 +23,9 @@ struct RecordRow: View {
         var parts = [TimeLabel.date(record.createdAtEpochSec), record.source]
         if record.durationMs > 0 {
             parts.append(TimeLabel.duration(record.durationMs))
+        }
+        if !record.status.isEmpty {
+            parts.append(record.status)
         }
         return parts.joined(separator: "  ")
     }
@@ -42,11 +46,15 @@ struct RecordRow: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 15)
+        .padding(.horizontal, AppSpacing.lg)
+        .padding(.vertical, AppSpacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(rowBackground, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(alignment: .bottom) { Rectangle().fill(AppColors.border).frame(height: 1) }
+        .background(rowBackground)
+        .overlay(alignment: .bottom) {
+            if showBottomDivider {
+                Rectangle().fill(AppColors.border).frame(height: 1).padding(.leading, AppSpacing.lg)
+            }
+        }
         .contentShape(Rectangle())
         .onHover { hovering in
             isHovered = hovering
@@ -95,7 +103,7 @@ struct RecordRow: View {
             return AppColors.accentSoft
         }
         if isHovered && !isRenaming {
-            return AppColors.bgPanel
+            return AppColors.hoverFill.opacity(0.45)
         }
         return Color.clear
     }
@@ -168,26 +176,28 @@ struct RecordRow: View {
 
     private var recordIcon: some View {
         Image(systemName: record.durationMs > 0 ? "waveform" : "doc.text")
-            .foregroundStyle(AppColors.accent)
-            .frame(width: 38, height: 38)
-            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: 7))
+            .foregroundStyle(AppColors.textSecondary)
+            .frame(width: 36, height: 36)
+            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
     }
 
     private var metadataBadges: some View {
-        HStack(spacing: 8) {
-            KoeBadge(record.effectiveMode == "meeting" ? "会议纪要" : record.modeLabel, tint: AppColors.accent)
+        HStack(spacing: AppSpacing.sm) {
+            KoeBadge(
+                record.effectiveMode == "meeting" ? "会议纪要" : record.modeLabel,
+                tint: record.effectiveMode == "meeting" ? AppColors.accent : AppColors.textSecondary
+            )
             if let project = record.project, !project.isEmpty {
                 KoeBadge(project, tint: AppColors.textSecondary)
             } else if record.isQuickNoteInbox {
                 KoeBadge("收件箱", tint: AppColors.warning)
             }
             if record.archived {
-                KoeBadge("已归档", tint: AppColors.textSecondary)
+                KoeBadge("已归档", tint: AppColors.textMuted)
             }
-            KoeBadge(record.status)
             if !isManaging {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: AppFontSizes.xs))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(AppColors.textMuted)
             }
         }
@@ -329,10 +339,11 @@ struct RecordProjectPickerPopover: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(14)
+        .padding(AppSpacing.md)
         .frame(width: 264)
-        .background(AppColors.surface0)
-        .preferredColorScheme(.light)
+        .background(AppColors.surfaceElevated)
+        .foregroundStyle(AppColors.textPrimary)
+        .tint(AppColors.brandAccent)
     }
 
     private func submitDraft() {
@@ -399,30 +410,16 @@ struct BatchRecordActionBar: View {
             }
             .disabled(selectedCount == 0)
 
-            Button {
-                onTrash()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "trash")
-                    Text(deletableCount > 0 ? "移到回收站 (\(deletableCount))" : "移到回收站")
-                }
-                .font(.system(size: AppFontSizes.xs, weight: .medium))
-                .foregroundStyle(AppColors.danger)
-                .padding(.horizontal, 12)
-                .frame(minHeight: 34)
-                .background(AppColors.danger.opacity(0.07), in: RoundedRectangle(cornerRadius: AppRadii.control))
-                .overlay(
-                    RoundedRectangle(cornerRadius: AppRadii.control)
-                        .stroke(AppColors.danger.opacity(0.35))
-                )
-                .opacity(deletableCount > 0 ? 1.0 : 0.42)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+            KoeActionButton(
+                deletableCount > 0 ? "移到回收站 (\(deletableCount))" : "移到回收站",
+                systemImage: "trash",
+                isDestructive: true,
+                action: onTrash
+            )
             .disabled(deletableCount == 0)
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 12)
+        .padding(.horizontal, AppSpacing.page)
+        .padding(.vertical, AppSpacing.md)
         .background(AppColors.surface1)
         .overlay(alignment: .top) { Rectangle().fill(AppColors.border).frame(height: 1) }
     }

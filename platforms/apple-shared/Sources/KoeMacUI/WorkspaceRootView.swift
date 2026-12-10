@@ -40,30 +40,40 @@ public struct KoeWorkspaceRootView: View {
                         Text(message).textSelection(.enabled)
                         Spacer()
                         Button("关闭") { store.clearError() }.buttonStyle(.borderless)
-                    }.font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.danger)
-                        .padding(12).background(AppColors.danger.opacity(0.08))
+                    }
+                    .font(.system(size: AppFontSizes.xs))
+                    .foregroundStyle(AppColors.danger)
+                    .padding(.horizontal, AppSpacing.page)
+                    .padding(.vertical, AppSpacing.md)
+                    .background(AppColors.danger.opacity(0.10))
                 } else if let notice = nav.notice, !notice.isEmpty {
-                    HStack { Text(notice); Spacer() }.font(.system(size: AppFontSizes.xs))
-                        .foregroundStyle(AppColors.textSecondary).padding(12).background(AppColors.surface1)
+                    HStack { Text(notice); Spacer() }
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textSecondary)
+                        .padding(.horizontal, AppSpacing.page)
+                        .padding(.vertical, AppSpacing.md)
+                        .background(AppColors.surface1)
                 }
                 page(nav.section).frame(maxWidth: .infinity, maxHeight: .infinity)
-                if nav.section != "today" {
-                    ActiveCaptureBar(store: store, isLiveMinutesSection: nav.section == "live_minutes")
+                if nav.section != "today" && nav.section != "live_minutes" {
+                    ActiveCaptureBar(store: store, isLiveMinutesSection: false)
                 }
                 if let undo = nav.undoTrash {
                     UndoTrashBar(undo: undo, store: store)
                 }
-                if nav.hasPlayableDetailAsset {
+                if nav.hasPlayableDetailAsset && (nav.section == "detail" || store.playback.isPlaying) {
                     PlayerBarView(store: store)
                 }
-            }.background(AppColors.surface0)
+            }
+            .background(AppColors.surface0)
         }
-        .foregroundStyle(AppColors.textPrimary).tint(AppColors.accent)
-        .preferredColorScheme(.light).frame(minWidth: 1040, minHeight: 680)
+        .foregroundStyle(AppColors.textPrimary)
+        .tint(AppColors.brandAccent)
+        .frame(minWidth: 920, minHeight: 680)
         .overlay {
             if nav.hasConnectGuide {
                 ZStack {
-                    Color.black.opacity(0.58)
+                    Color.black.opacity(0.55)
                         .ignoresSafeArea()
                         .onTapGesture { store.send(.deviceCloseGuide) }
                     ConnectGuideSheet(store: store)
@@ -73,24 +83,33 @@ public struct KoeWorkspaceRootView: View {
     }
 
     private func toolbar(_ nav: NavigationChromeSlice) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: AppSpacing.md) {
             Button { store.send(.back) } label: {
-                Image(systemName: "chevron.left").frame(width: 30, height: 34).contentShape(Rectangle())
+                Image(systemName: "chevron.left")
+                    .font(.system(size: AppFontSizes.xs, weight: .medium))
+                    .foregroundStyle(nav.canGoBack ? AppColors.textPrimary : AppColors.textMuted.opacity(0.45))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!nav.canGoBack)
             .help("返回上一页")
-            Text(sectionTitle(nav)).font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textSecondary)
+            Text(sectionTitle(nav))
+                .font(.system(size: AppFontSizes.sm, weight: .medium))
+                .foregroundStyle(AppColors.textSecondary)
+                .lineLimit(1)
             Spacer()
             if let detailId = nav.detailId, nav.section == "detail" {
-                KoeActionButton("问这条记录", systemImage: "sparkles") {
+                KoeActionButton("问这条记录", systemImage: "bubble.left.and.text.bubble.right") {
                     store.send(.setAskScope(scope: "record", recordId: detailId))
                     store.send(.navigate(section: "ask"))
                 }
-                KoeActionButton("导出") { exportAction(detailId) }
+                KoeActionButton("导出", systemImage: "square.and.arrow.up") { exportAction(detailId) }
             }
         }
-        .padding(.horizontal, 22).frame(height: 62)
+        .padding(.horizontal, AppSpacing.page)
+        .frame(height: 48)
+        .background(AppColors.surface0)
         .overlay(alignment: .bottom) { Rectangle().fill(AppColors.border).frame(height: 1) }
     }
 
@@ -133,7 +152,7 @@ private struct UndoTrashBar: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: AppSpacing.md) {
             Image(systemName: "trash")
                 .font(.system(size: AppFontSizes.xs))
                 .foregroundStyle(AppColors.textMuted)
@@ -149,20 +168,12 @@ private struct UndoTrashBar: View {
                     store.send(.restoreRecord(recordId: undo.recordId))
                 }
             }
-            Button {
+            KoeInlineActionButton(title: "关闭", tint: AppColors.textMuted) {
                 store.send(.dismissUndoTrash)
-            } label: {
-                Text("关闭")
-                    .font(.system(size: AppFontSizes.xs))
-                    .foregroundStyle(AppColors.textMuted)
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 34)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 22)
-        .padding(.vertical, 10)
+        .padding(.horizontal, AppSpacing.page)
+        .padding(.vertical, AppSpacing.sm)
         .background(AppColors.surface1)
         .overlay(alignment: .top) { Rectangle().fill(AppColors.border).frame(height: 1) }
     }

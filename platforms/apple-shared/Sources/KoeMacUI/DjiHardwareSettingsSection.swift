@@ -252,9 +252,9 @@ struct DjiHardwareSettingsSection: View {
             ))
             .font(.system(size: AppFontSizes.xs))
         }
-        .padding(10)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.surface0, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
     }
 }

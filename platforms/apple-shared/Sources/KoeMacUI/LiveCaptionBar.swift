@@ -5,30 +5,31 @@ struct LiveCaptionBar: View {
 
     var body: some View {
         if let caption = store.liveCaption {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "waveform")
-                    .foregroundStyle(AppColors.accent)
+            HStack(alignment: .center, spacing: AppSpacing.md) {
+                Circle()
+                    .fill(AppColors.brandLive)
+                    .frame(width: 8, height: 8)
                     .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: AppSpacing.xs) {
                     Text(caption.status)
-                        .font(.system(size: AppFontSizes.xs))
+                        .font(.system(size: AppFontSizes.xs, weight: .medium))
                         .foregroundStyle(AppColors.textSecondary)
                     Text(caption.text.isEmpty ? "开始说话，字幕会显示在这里" : caption.text)
-                        .font(.system(size: AppFontSizes.md))
+                        .font(.system(size: AppFontSizes.sm))
                         .foregroundStyle(AppColors.textPrimary)
-                        .lineLimit(3)
+                        .lineLimit(2)
                         .textSelection(.enabled)
                         .accessibilityIdentifier("live-caption-text")
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: AppSpacing.sm)
                 KoeActionButton("查看记录", systemImage: "text.alignleft") {
                     store.send(.selectRecord(recordId: caption.recordId))
                 }
             }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 14)
+            .padding(.horizontal, AppSpacing.page)
+            .padding(.vertical, AppSpacing.md)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(AppColors.accent.opacity(0.08))
+            .background(AppColors.surface1)
             .overlay(alignment: .bottom) { Rectangle().fill(AppColors.border).frame(height: 1) }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("live-caption-bar")

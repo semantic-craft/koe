@@ -20,10 +20,11 @@ struct ModelSettingsCredentialsCard: View {
                     )
                 }
 
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: AppSpacing.md) {
                     qwenCredentialBox(provider)
                     deepseekCredentialBox(provider)
                 }
+                .fixedSize(horizontal: false, vertical: true)
 
                 if let warning = credentialWarning(provider) {
                     HStack(spacing: 10) {
@@ -119,15 +120,19 @@ struct ModelSettingsCredentialsCard: View {
                     .font(.system(size: AppFontSizes.xs, design: .monospaced))
                     .onSubmit { onSave() }
             }
+            Spacer(minLength: 0)
             HStack(spacing: 6) {
                 KoeBadge("主力 ASR", tint: AppColors.success)
                 KoeBadge("流式 / 异步转写", tint: AppColors.textSecondary)
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(active ? AppColors.surface0 : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(active ? AppColors.accent.opacity(0.45) : AppColors.border))
+        .padding(AppSpacing.md)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadii.cardInner)
+                .stroke(active ? AppColors.accent.opacity(0.35) : Color.clear)
+        )
     }
 
     private func deepseekCredentialBox(_ provider: ProviderSnapshot) -> some View {
@@ -169,23 +174,27 @@ struct ModelSettingsCredentialsCard: View {
                     Spacer()
                     Text("OpenAI 兼容").font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textMuted)
                 }
-                Text("https://api.deepseek.com")
+                Text(verbatim: "https://api.deepseek.com")
                     .font(.system(size: AppFontSizes.xs, design: .monospaced))
                     .foregroundStyle(AppColors.textSecondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: 4))
+                    .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control))
             }
+            Spacer(minLength: 0)
             HStack(spacing: 6) {
                 KoeBadge("默认文本 LLM", tint: AppColors.success)
                 KoeBadge("可选短语音 ASR（<=120s）", tint: AppColors.textSecondary)
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(active ? AppColors.surface0 : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(active ? AppColors.accent.opacity(0.45) : AppColors.border))
+        .padding(AppSpacing.md)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadii.cardInner)
+                .stroke(active ? AppColors.accent.opacity(0.35) : Color.clear)
+        )
     }
 
     private func credentialWarning(_ provider: ProviderSnapshot) -> String? {

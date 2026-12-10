@@ -96,9 +96,9 @@ final class NativeQuitPanel: NSObject {
                         styleMask: [.titled], backing: .buffered, defer: false)
         super.init()
         panel.title = "正在退出 Koe"
-        panel.appearance = NSAppearance(named: .aqua)
-        panel.backgroundColor = .white
+        panel.backgroundColor = .windowBackgroundColor
         panel.isReleasedWhenClosed = false
+        message.textColor = .labelColor
         let button = NSButton(title: "取消退出", target: self, action: #selector(cancelQuit))
         button.keyEquivalent = "\u{1b}"
         let stack = NSStackView(views: [message, button])

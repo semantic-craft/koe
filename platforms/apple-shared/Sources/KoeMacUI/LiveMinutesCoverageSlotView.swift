@@ -5,7 +5,7 @@ struct LiveMinutesCoverageSlotView: View {
 
     var body: some View {
         if let cov = store.liveMinutesCoverage {
-            HStack(spacing: 12) {
+            HStack(spacing: AppSpacing.md) {
                 coverageMetricCard(
                     title: "转写覆盖",
                     primary: "\(cov.transcriptPercent)%",
@@ -22,6 +22,7 @@ struct LiveMinutesCoverageSlotView: View {
                     detail: "仅引用已确认原文，不虚构未录区间"
                 )
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -29,10 +30,10 @@ struct LiveMinutesCoverageSlotView: View {
         KoeCard {
             VStack(alignment: .leading, spacing: 6) {
                 Text(title)
-                    .font(.system(size: AppFontSizes.xs))
+                    .font(.system(size: AppFontSizes.xs, weight: .medium))
                     .foregroundStyle(AppColors.textMuted)
                 Text(primary)
-                    .font(.system(size: AppFontSizes.md, weight: .semibold))
+                    .font(.system(size: AppFontSizes.lg, weight: .semibold))
                     .foregroundStyle(AppColors.textPrimary)
                     .monospacedDigit()
                     .lineLimit(1)
@@ -42,6 +43,7 @@ struct LiveMinutesCoverageSlotView: View {
                     .monospacedDigit()
                     .lineLimit(1)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 }
