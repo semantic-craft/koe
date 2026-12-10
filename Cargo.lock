@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "koe-cli"
-version = "2.7.1"
+version = "2.8.0"
 dependencies = [
  "koe-client-base",
  "koe-engine",
@@ -604,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "koe-client-base"
-version = "2.7.1"
+version = "2.8.0"
 dependencies = [
  "fs2",
  "libc",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "koe-client-providers"
-version = "2.7.1"
+version = "2.8.0"
 dependencies = [
  "futures-util",
  "hound",
@@ -627,7 +627,7 @@ dependencies = [
 
 [[package]]
 name = "koe-client-services"
-version = "2.7.1"
+version = "2.8.0"
 dependencies = [
  "koe-client-base",
  "koe-engine",
@@ -638,11 +638,11 @@ dependencies = [
 
 [[package]]
 name = "koe-engine"
-version = "2.7.1"
+version = "2.8.0"
 
 [[package]]
 name = "koe-host-api"
-version = "2.7.1"
+version = "2.8.0"
 dependencies = [
  "koe-runtime",
  "libc",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "koe-opus"
-version = "2.7.1"
+version = "2.8.0"
 dependencies = [
  "audiopus_sys",
  "koe-engine",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "koe-runtime"
-version = "2.7.1"
+version = "2.8.0"
 dependencies = [
  "chrono",
  "futures-util",

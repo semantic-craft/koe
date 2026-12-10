@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/v2.7.1.md"><img alt="v2.7.1" src="https://img.shields.io/badge/release-v2.7.1-1f6f54?style=flat-square"></a>
+  <a href="docs/releases/v2.8.0.md"><img alt="v2.8.0" src="https://img.shields.io/badge/release-v2.8.0-1f6f54?style=flat-square"></a>
   <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-000000?style=flat-square&logo=rust&logoColor=white">
   <img alt="SwiftUI Native" src="https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-000000?style=flat-square&logo=apple&logoColor=white">
@@ -113,7 +113,7 @@ iOS (17+) uses the [XcodeGen spec](platforms/ios/project.yml) and [native build 
 
 ## Four-layer architecture and documentation
 
-Koe follows a four-layer dependency direction. C ABI `KOE_HOST_API_VERSION = 2` exports 16 symbols and uses `catch_unwind` to contain Rust panics. `verify-ui-principles.py` applies the 500-line limit to scanned Swift and Android Kotlin files and `crates/koe-host-api/src/lib.rs`.
+Koe follows a four-layer dependency direction. C ABI `KOE_HOST_API_VERSION = 2` exports 19 symbols and uses `catch_unwind` to contain Rust panics. `verify-ui-principles.py` applies the 500-line limit to scanned Swift and Android Kotlin files and `crates/koe-host-api/src/lib.rs`.
 
 | Layer | Paths | Responsibility |
 | --- | --- | --- |
@@ -122,7 +122,7 @@ Koe follows a four-layer dependency direction. C ABI `KOE_HOST_API_VERSION = 2` 
 | Layer 3 · Runtime & Host API | [koe-runtime](crates/koe-runtime/), [koe-host-api](crates/koe-host-api/) | Session orchestration, `RequestKey` transactions, binary PCM FFI fast path, immutable `generation` snapshots, and `.koe/koe.sock` local RPC |
 | Layer 4 · Native Hosts & CLI | [apple-shared](platforms/apple-shared/), [macOS](platforms/macos/), [iOS](platforms/ios/), [Android](platforms/android/), [koe-cli](crates/koe-cli/) | UI-free `KoeAppleCore` on both Apple hosts, macOS `KoeMacUI`, iOS `KoeiOSApp`, and Android Compose/JNI. Hosts own system I/O, and CLI/MCP use the same workspace contract |
 
-Further reading: [Architecture & State Ownership](docs/ARCHITECTURE.md) · [D3200 Protocol Notes](PROTOCOL.md) · [Mode Workspaces](docs/mode-workspaces.md) · [v2.7.1 Release Notes](docs/releases/v2.7.1.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md).
+Further reading: [Architecture & State Ownership](docs/ARCHITECTURE.md) · [D3200 Protocol Notes](PROTOCOL.md) · [Mode Workspaces](docs/mode-workspaces.md) · [v2.8.0 Release Notes](docs/releases/v2.8.0.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md).
 
 ## Open-source acknowledgements
 
@@ -144,7 +144,7 @@ Koe combines ideas from open-source voice and wearable projects into an independ
 
 | Status | Scope |
 | --- | --- |
-| **Distributed (`v2.7.1` build `17`)** | Notarized macOS Apple Silicon bundle, signed Android arm64 APK, and an iOS internal TestFlight build. See the [release notes](docs/releases/v2.7.1.md). |
+| **Distributed (`v2.8.0` build `18`)** | Notarized macOS Apple Silicon bundle published; signed Android arm64 APK and iOS TestFlight build 18 follow from Karios (previous tri-platform build at `v2.7.1`). See the [release notes](docs/releases/v2.8.0.md). |
 | **Mainline implementation and automation evidence** | Three native hosts, CLI/MCP, and redacted diagnostics. See [progress](progress/) for iOS simulator, Android emulator, and automated test evidence. |
 | **Physical device acceptance (`ready-for-human`)** | Tracked separately for iOS [#775](https://github.com/semantic-craft/koe/issues/775), Android [#777](https://github.com/semantic-craft/koe/issues/777), and Mac with a physical recorder [#668](https://github.com/semantic-craft/koe/issues/668). See the [roadmap](ROADMAP.md) for cross-device sync, screen capture, and dynamic segmentation. |
 

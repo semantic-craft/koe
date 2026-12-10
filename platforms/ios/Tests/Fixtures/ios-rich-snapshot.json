@@ -264,8 +264,8 @@
     "appleMessage": "Apple 本机语音识别已就绪"
   },
   "appUpdate": {
-    "currentVersion": "2.7.1",
-    "currentBuild": "17",
+    "currentVersion": "2.8.0",
+    "currentBuild": "18",
     "phase": "idle",
     "checkedAtEpochSec": null,
     "latestVersion": null,
