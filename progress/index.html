@@ -3,8 +3,8 @@
 <title>Koe · Rust 与三端原生产品进度</title>
 <style>body{font:16px system-ui;max-width:960px;margin:3rem auto;padding:0 1rem;color:#202936;background:#f7f8fb}article,section{padding:1rem;margin:1rem 0;background:white;border-radius:12px}a{color:#1555ac}.badge{padding:.25rem .6rem;border-radius:20px;background:#e9edf5}small{color:#566}</style>
 <h1>Koe · Rust 与三端原生产品进度</h1>
-<p>Observed: 2026-12-10T16:08:05.303038Z</p>
-<p>Main: <code>main: f8c48994a9f20e43eaab6f0daf7bfdeb26f3970e</code></p>
+<p>Observed: 2026-12-10T18:16:39.642040Z</p>
+<p>Main: <code>main: f01c40c91bf671712b398b6fc0a07537cad17d17</code></p>
 <section id="mode-workspaces-definition"><h2>三模式工作区业务定义</h2>
 <article id="mode-workspaces-spec"><h3>三种业务与界面方案</h3><span class="badge">done</span><p>随心闪记保留原话并梳理事项/项目；全天听记整理事件与全天上下文；实时纪要并排原文和纪要。本项交付业务定义文档，正式页面已由 PR #712 实现并收敛为三模式工作区。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/688">pull 688: 业务定义文档已squash合并dec5813，受验head与远端合并tree相同；正式业务页面仍待实现。</a></li>
@@ -239,6 +239,9 @@
 <li><a href="https://github.com/semantic-craft/koe/blob/main/assets/artwork/AppIcon.icon/icon.json">file assets/artwork/AppIcon.icon/icon.json: 原生 Apple Icon Composer 多层昼环图标源文件，供 macOS actool 编译 Liquid Glass Assets.car。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/platforms/macos/Sources/Koe/KoeMenuBarIcon.swift">file platforms/macos/Sources/Koe/KoeMenuBarIcon.swift: 18×18 pt CoreGraphics 动态昼环菜单栏图标状态机与矢量渲染器。</a></li>
 </ul><p>Next: 在日常使用签名版 /Applications/Koe.app 时结合真实浅/深壁纸与不同录音模式持续核对顶部菜单栏视觉观感。</p></article>
+<article id="tri-platform-dayring-ui-polish"><h3>三端 Dayring 视觉系统、深色模式与 HIG/Material 3 体验精修</h3><span class="badge">done</span><p>基于真实宿主截屏（macOS 2x Retina 浅/深色与窄窗、iOS 27.2 Simulator iPhone/iPad、Android 15 API 35 竖/横屏）完成三端 System 2 视觉审计与落地修复：三端统一 Dayring 石墨层级与 WCAG AA 朱红主色（浅色压深、深色高亮）并清除 AI 星星图标；macOS 解锁 6 处浅色硬锁、修复深色 DJI 弹窗白底白字、以 GeometryReader 恢复真双栏转写并收起闲置播放条；iOS/iPadOS 消除深色 ON 开关白块与系统蓝渗漏、合并 iOS 27 单胶囊顶栏、修复采集源抽屉裁切并重构详情页 2x2 操作网格与顶栏菜单；Android 补齐 KoeModalSheet 状态栏避让（y=58px-&gt;194px）与深色抬升、横屏 &gt;=600dp 切换 Material 3 NavigationRail、单行播放条收回 103dp 并修复禁用按钮对比度。PR #905 已通过全量 ./scripts/check 与 6 项 CI 合并入 main。</p><ul>
+<li><a href="https://github.com/semantic-craft/koe/pull/905">pull 905: squash f01c40c 已合并主线，三端 Dayring 视觉与原生 HIG/M3 体验修复通过全量 ./scripts/check 与 6 项 GitHub Actions CI。</a></li>
+</ul><p>Next: 如需向终端用户分发本次三端视觉升级，可按需切 v2.8.2（构建 20）发版并在实体设备完成目视与真机回归。</p></article>
 </section>
 <section id="validation"><h2>验收与交付</h2>
 <article id="automated-check"><h3>自动化与独立代码评审</h3><span class="badge">done</span><p>该阶段的全量 scripts/check 通过 48 项 Python 契约测试、89 文件 verify-ui-principles 零违规、check_swiftui_perf 零告警、391 项离线 Rust 工作区测试（Clippy 零警告）与 Swift apple-shared（29 项）及 macos（38 项 Swift Testing + 57 项 XCTest）测试；PR #712、#714、#715、#721、#724、#726 均经独立审查与远端 CI 通过后 squash 合并。</p><ul>

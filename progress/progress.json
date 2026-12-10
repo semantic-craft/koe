@@ -369,7 +369,7 @@
         "updated_at": "2026-12-07T01:50:23Z"
       }
     ],
-    "main": "f8c48994a9f20e43eaab6f0daf7bfdeb26f3970e",
+    "main": "f01c40c91bf671712b398b6fc0a07537cad17d17",
     "open_pulls": [],
     "pulls": [
       {
@@ -1779,6 +1779,14 @@
         "merged": true,
         "number": 903,
         "state": "closed"
+      },
+      {
+        "base": "4c5817e36732e7f33124992a7262a9374cfaf1d9",
+        "head": "3a1f1d93661e4d5f3520d9da171d96d6ff05973d",
+        "merge_commit": "f01c40c91bf671712b398b6fc0a07537cad17d17",
+        "merged": true,
+        "number": 905,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -1855,7 +1863,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-10T16:08:05.303038Z",
+  "observed_at": "2026-12-10T18:16:39.642040Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -3003,6 +3011,20 @@
           "status": "done",
           "summary": "PR #897（91b5582）以统一品牌视觉的昼环（Dayring）图标替代旧动漫头像与纯文字 \"Koe\" 菜单栏入口：入库 Apple Icon Composer 原生分层源 assets/artwork/AppIcon.icon 与 1024 px 确定性母版，macOS 随包通过 actool 编译原生 Liquid Glass Assets.car 并保留 AppIcon.icns 回退，iOS 补齐 Default / Dark / Tinted 三外观 AppIcon.appiconset，Android 升级为 #1A1B1F 底色与五密度自适应前景及保透明度单色层；macOS 侧新增 KoeMenuBarIcon.swift，由 Rust HostSnapshot 纯状态机驱动 18×18 pt CoreGraphics 五态昼环模板图标（idle、allDay 9 档进度、recording 暖橙采集珠、syncing、paused 35% 透明度）并缓存渲染状态避免空载额外唤醒。全量 6/6 CI 与 KoeMenuBarIconTests（4/4）通过后已 squash 合并入 main。",
           "title": "昼环（Dayring）三端应用图标与 macOS 动态菜单栏图标"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "pull",
+              "note": "squash f01c40c 已合并主线，三端 Dayring 视觉与原生 HIG/M3 体验修复通过全量 ./scripts/check 与 6 项 GitHub Actions CI。",
+              "ref": 905
+            }
+          ],
+          "id": "tri-platform-dayring-ui-polish",
+          "next": "如需向终端用户分发本次三端视觉升级，可按需切 v2.8.2（构建 20）发版并在实体设备完成目视与真机回归。",
+          "status": "done",
+          "summary": "基于真实宿主截屏（macOS 2x Retina 浅/深色与窄窗、iOS 27.2 Simulator iPhone/iPad、Android 15 API 35 竖/横屏）完成三端 System 2 视觉审计与落地修复：三端统一 Dayring 石墨层级与 WCAG AA 朱红主色（浅色压深、深色高亮）并清除 AI 星星图标；macOS 解锁 6 处浅色硬锁、修复深色 DJI 弹窗白底白字、以 GeometryReader 恢复真双栏转写并收起闲置播放条；iOS/iPadOS 消除深色 ON 开关白块与系统蓝渗漏、合并 iOS 27 单胶囊顶栏、修复采集源抽屉裁切并重构详情页 2x2 操作网格与顶栏菜单；Android 补齐 KoeModalSheet 状态栏避让（y=58px->194px）与深色抬升、横屏 >=600dp 切换 Material 3 NavigationRail、单行播放条收回 103dp 并修复禁用按钮对比度。PR #905 已通过全量 ./scripts/check 与 6 项 CI 合并入 main。",
+          "title": "三端 Dayring 视觉系统、深色模式与 HIG/Material 3 体验精修"
         }
       ],
       "title": "当前产品实现"
@@ -4958,7 +4980,12 @@
       900,
       901,
       902,
-      903
+      903,
+      905
+    ],
+    "reviewed_pulls": [
+      904,
+      905
     ]
   },
   "visibility": "PUBLIC"
