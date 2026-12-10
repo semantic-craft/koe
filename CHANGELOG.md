@@ -2,9 +2,13 @@
 
 ## 未发布
 
-- DJI 桌面录音现在可分别挂载 TX1、TX2 回仓备份，详情显示接收器来源。双轨转写会按时间和音量差过滤串音，保留两人同时说话的片段。云端模式下，充电仓导入的录音显示「待手动转写」。
+## [2.8.0] - 2026-12-10
 
-- macOS「模式选择」将 DJI 和录音豆操作分行显示，修复充电仓和录音豆同时连接时按钮文字在窄窗口内折行的问题。
+- 准备 `2.8.0`（构建 18）公开里程碑 Release，将 macOS、iOS 与 Android 三端版本号与构建号同步锁步至 `2.8.0`（构建 18），先行发布 macOS Apple Silicon 公证包（Android 签名 APK 与 iOS TestFlight 构建 18 将在 Karios 端补齐上传），范围与验收边界见[发行说明](docs/releases/v2.8.0.md)。
+- DJI Mic Mini 2S 一等主力硬件与 System 1 桌面重塑（`#859`、`#864`、`#866`–`#870`、`#873`–`#876`、`#878`、`#880`、`#883`）：确立 DJI 一等主力硬件地位，支持 TX1 / TX2 分槽挂载与双轨串音过滤、6 项 DUML v2 硬件控制、回仓智能分流与清理凭据、自动纪要静默重试、macOS「今天」首页与 4+1 导航、模式选择分行排布及 `scripts/dji-smoke-check.py` 实机验收卡。
+- 热路径回执、分层音频冷库与架构零债（第一至二期，`#884`–`#888`）：新增 56 字节 `KoePcmReceipt`、二进制 DJI FFI 与按需解码的分层音频冷库（Helios 真实 `audio/` 体积 `-90.81%`）；拆解 `koe-runtime` 9 处模块循环并收敛 15 条 DJI 指令，全仓清零 `.deslop-please.allow` 并通过三档 `deslop-please` 零错误门禁。
+- 单写者 SQLite WAL + FTS5 存储引擎与日期分页检索（第三期，`#889`–`#891`）：以单写者 SQLite WAL、内容分离中文双字/英文词干 FTS5、两级 `RecordHeader` 懒加载与 64 条有界 LRU 替代整文件 JSON 读写（3,000 记录冷启动 `9.53 ms` 提速 `34.3x`，单句落库 `0.105 ms` 提速 `2,141x`），落地默认 7 天日期分页、三端全历史 FTS5 检索与 `scripts/storage-accept-check.py`。
+- 事件驱动零空转、强类型 DTO 契约与后台异步解码（第四期，`#892`–`#894`）：清零 `SnapshotDto` 上 9 棵无类型 `Value` 子树并由 `scripts/test_snapshot_and_jni_contracts.py` 锁定 62 组 DTO 与 JNI 索引；以 `pipe()` + `libc::poll` 阻塞桥接、目录缓存与 Ghostty 风格三端唤醒 C-ABI 替代 25 ms/4 Hz 空载轮询（实机空载唤醒 `40.76/s -> 1.30/s`，纯待机 `0.000/s`）；Apple 新增 `HostSnapshotDecodeQueue` 后台解码队列（`3.13 MiB` 快照 `@MainActor` 阻塞 `20.515 ms -> 0.573 ms`，降低 `35.8x`），Android 快照解码移出 `stateLock`，新增 `scripts/phase4-accept-check.py`。
 
 ## [2.7.1] - 2026-11-22
 
