@@ -315,6 +315,12 @@ class InstallMacosScriptTest(unittest.TestCase):
         self.assertEqual(extract(android_models, r'DEFAULT_VERSION\s*=\s*"([^"]+)"'), expected_version)
         self.assertEqual(extract(android_models, r'DEFAULT_BUILD\s*=\s*"([^"]+)"'), expected_build)
         extract("platforms/ios/project.yml", r'(ASSETCATALOG_COMPILER_APPICON_NAME:\s*AppIcon\b)')
+        ios_info_plist = plistlib.loads((REPO_ROOT / "platforms" / "ios" / "App" / "Info.plist").read_bytes())
+        self.assertIs(
+            ios_info_plist.get("ITSAppUsesNonExemptEncryption"),
+            False,
+            "platforms/ios/App/Info.plist must declare ITSAppUsesNonExemptEncryption=false so TestFlight builds clear export compliance automatically",
+        )
 
         icon_composer_dir = REPO_ROOT / "assets" / "artwork" / "AppIcon.icon"
         icon_composer_json = icon_composer_dir / "icon.json"
