@@ -2,6 +2,11 @@
 
 ## 未发布
 
+## [2.8.1] - 2026-12-10
+
+- 准备 `2.8.1`（构建 19）公开补丁 Release，将 macOS、iOS 与 Android 三端版本号与构建号同步锁步至 `2.8.1`（构建 19），先行发布 macOS Apple Silicon 公证包（Android 签名 APK 与 iOS TestFlight 构建 19 将在 Karios 端补齐上传），范围与验收边界见[发行说明](docs/releases/v2.8.1.md)。
+- 三端 Dayring 应用图标与 macOS 动态菜单栏图标（`#897`）：新增规范 `assets/artwork/AppIcon.icon` 与 1024 px 确定性主图，macOS 随包编译 Liquid Glass `Assets.car` 与 `AppIcon.icns`，iOS 补齐 Default / Dark / Tinted 三态 `AppIcon.appiconset`，Android 生成 `#1A1B1F` 底色、五密度自适应前景与保透明度单色层；macOS 菜单栏以 `18×18 pt` CoreGraphics 动态 Dayring 图标（5 种 Rust 快照状态与渲染缓存）替代纯文字 `"Koe"`。
+
 ## [2.8.0] - 2026-12-10
 
 - 准备 `2.8.0`（构建 18）公开里程碑 Release，将 macOS、iOS 与 Android 三端版本号与构建号同步锁步至 `2.8.0`（构建 18），先行发布 macOS Apple Silicon 公证包（Android 签名 APK 与 iOS TestFlight 构建 18 将在 Karios 端补齐上传），范围与验收边界见[发行说明](docs/releases/v2.8.0.md)。
