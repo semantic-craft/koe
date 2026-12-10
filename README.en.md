@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/artwork/koe-schoolgirl-b-cheerful.png" width="132" alt="Koe">
+  <img src="assets/artwork/koe-dayring-icon.png" width="132" alt="Koe">
 </p>
 
 <h1 align="center">Koe</h1>
