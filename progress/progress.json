@@ -318,13 +318,13 @@
         "number": 775,
         "reason": null,
         "state": "open",
-        "updated_at": "2026-11-21T07:09:18Z"
+        "updated_at": "2026-12-10T15:40:17Z"
       },
       {
         "number": 777,
         "reason": null,
         "state": "open",
-        "updated_at": "2026-11-21T07:09:20Z"
+        "updated_at": "2026-12-10T15:40:19Z"
       },
       {
         "number": 829,
@@ -369,7 +369,7 @@
         "updated_at": "2026-12-07T01:50:23Z"
       }
     ],
-    "main": "dd01d996c6daabe79b0c6112be68905f8625e82c",
+    "main": "f8c48994a9f20e43eaab6f0daf7bfdeb26f3970e",
     "open_pulls": [],
     "pulls": [
       {
@@ -1763,6 +1763,22 @@
         "merged": true,
         "number": 901,
         "state": "closed"
+      },
+      {
+        "base": "dd01d996c6daabe79b0c6112be68905f8625e82c",
+        "head": "4da70a7ea639e6bb5e669ba307843261de10caa2",
+        "merge_commit": "913d81055c40e4ccae41a72fa20cfed76e74bb20",
+        "merged": true,
+        "number": 902,
+        "state": "closed"
+      },
+      {
+        "base": "913d81055c40e4ccae41a72fa20cfed76e74bb20",
+        "head": "13df0bdc3272e084e7598a3f8a86fa07785417b2",
+        "merge_commit": "f8c48994a9f20e43eaab6f0daf7bfdeb26f3970e",
+        "merged": true,
+        "number": 903,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -1839,7 +1855,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-10T09:18:18.180713Z",
+  "observed_at": "2026-12-10T16:08:05.303038Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -4013,13 +4029,18 @@
               "ref": 901
             },
             {
+              "kind": "pull",
+              "note": "在 platforms/ios/App/Info.plist 声明 ITSAppUsesNonExemptEncryption=false 并锁定单测（f8c4899，5/5 CI 全绿），避免后续 TestFlight 构建停留在出口合规待确认。",
+              "ref": 903
+            },
+            {
               "kind": "file",
               "note": "2.8.1（构建 19）公开三端补丁发行说明与验收边界。",
               "ref": "docs/releases/v2.8.1.md"
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪 iOS 物理真机验收与 TestFlight Build 19 安装实测。",
+              "note": "开放真机验收单，追踪 iOS 物理真机验收；Hermes（iPhone 17 Pro Max）与 iPad mini 已签装 2.8.1（19），待解锁交互与实体 BLE 核验。",
               "ref": 775
             },
             {
@@ -4029,9 +4050,9 @@
             }
           ],
           "id": "public-release-281",
-          "next": "三端 v2.8.1（构建 19）安装包与 TestFlight Build 19 均已发布；在 App Store Connect 确认 Build 19 出口合规即可向 Internal Team 开放安装；物理真机硬件验收继续保持 unverified 并按 #775、#777 与 #668 追踪。",
+          "next": "三端 v2.8.1（构建 19）安装包与 TestFlight Build 19（usesNonExemptEncryption=false，READY_FOR_BETA_TESTING）均已发布，且实体 iPhone 17 Pro Max（Hermes）与 iPad mini 已签装 2.8.1（19）；在 App Store Connect 的 Internal Team 组勾入账号即可开放 TestFlight 推送，物理设备交互与硬件验收继续保持 unverified 并按 #775、#777 与 #668 追踪。",
           "status": "done",
-          "summary": "2026-12-10 已在公开仓库 semantic-craft/koe 完成补丁版本 Koe v2.8.1（构建 19，https://github.com/semantic-craft/koe/releases/tag/v2.8.1，tag 指向 358bc5c）三端分发，附带 Koe-2.8.1-macos-arm64.zip（11031692 bytes，sha256 1b8ab29ca7ede7663da1ccb9ae50fdd0171e03aeb0ef5924e20827419b4a7f02）、Koe-2.8.1-android-arm64.apk（54200627 bytes，sha256 5dae2b92e3c06ce495402cdff4eeff15b08cdbb6187aa633979d2c4969da61f7）、Koe-2.8.1-release-receipt.json 与 SHA256SUMS.txt。PR #897（91b5582）落地三端昼环 App Icon 与 macOS 动态菜单栏图标；PR #899（358bc5c）将三端版本号与构建号同步锁步至 2.8.1（构建 19）并经 6/6 CI 与独立发货核验 PASS 合并；PR #901（dd01d99）同步更新 docs/releases/v2.8.1.md、CHANGELOG.md、README.md 与 README.en.md。macOS 产物经 Developer ID Application: Xianwei Zhang (LQAVR62TK2) 与 xw-notary 公证通过（submission_id 5e7c671d-abe0-4a9e-9634-7f008466110f，Accepted，CDHash cfd90e389df2713de48e630e5a1e804b494f0017，Timestamp Dec 10, 2026 at 12:15:01 PM），内含原生 Liquid Glass Assets.car（1.9 MB）与 AppIcon.icns（275 KB），独立解压与本机原子替换 /Applications/Koe.app 均通过 stapler validate、spctl --assess（Notarized Developer ID）、--verify-self、--smoke-test 及活体 koe-cli status（2.8.1 构建 19）。Android github 渠道 APK 经 1Password Signing｜Koe｜Android Release Keystore（RSA-4096 APK Signature Scheme v2，cert_sha256 d5a040db0e163e5a8558e6a313e98e98bbba4746d6d0d2efd0060534d1cd86ff，与 v2.7.1 同一证书）正式签名，通过 apksigner verify、zipalign -c -P 16 4、全部 4 个 arm64-v8a .so 的 ZIP_STORED 16 KB 页对齐校验，以及 aapt2 验证包名 com.semanticcraft.koe、versionCode=19、versionName=2.8.1、targetSdkVersion=36 与昼环自适应图标三层（#ff1a1b1f 底色 + 五密度 108..432px 前景与单色 PNG）。iOS com.semanticcraft.koe.ios（App Store Connect App ID 6837671016）KoeiOSApp.xcarchive（Release arm64，2.8.1 构建 19，Assets.car 456504 B 含 phone/pad 8 项 Default/Dark/Tinted 昼环图标）已通过 Helios Apple Distribution 证书上传至 TestFlight（EXPORT SUCCEEDED，Build ID caadda9f-38d6-4d1f-84b3-46356e1a1d43，processingState=VALID，uploadedDate=2026-12-10T01:04:35-08:00，Internal Team 组 hasAccessToAllBuilds=true，出口合规待 App Store Connect 确认）。三端物理设备硬件验收仍保持 unverified 并继续追踪在 #775、#777 与 #668。",
+          "summary": "2026-12-10 已在公开仓库 semantic-craft/koe 完成补丁版本 Koe v2.8.1（构建 19，https://github.com/semantic-craft/koe/releases/tag/v2.8.1，tag 指向 358bc5c）三端分发，附带 Koe-2.8.1-macos-arm64.zip（11031692 bytes，sha256 1b8ab29ca7ede7663da1ccb9ae50fdd0171e03aeb0ef5924e20827419b4a7f02）、Koe-2.8.1-android-arm64.apk（54200627 bytes，sha256 5dae2b92e3c06ce495402cdff4eeff15b08cdbb6187aa633979d2c4969da61f7）、Koe-2.8.1-release-receipt.json 与 SHA256SUMS.txt。PR #897（91b5582）落地三端昼环 App Icon 与 macOS 动态菜单栏图标；PR #899（358bc5c）将三端版本号与构建号同步锁步至 2.8.1（构建 19）并经 6/6 CI 与独立发货核验 PASS 合并；PR #901（dd01d99）同步更新发布文档；PR #903（f8c4899）在 platforms/ios/App/Info.plist 声明 ITSAppUsesNonExemptEncryption=false 并锁定单测以自动化后续 TestFlight 出口合规。macOS 产物经 Developer ID Application: Xianwei Zhang (LQAVR62TK2) 与 xw-notary 公证通过（submission_id 5e7c671d-abe0-4a9e-9634-7f008466110f，Accepted，CDHash cfd90e389df2713de48e630e5a1e804b494f0017，Timestamp Dec 10, 2026 at 12:15:01 PM），内含原生 Liquid Glass Assets.car（1.9 MB）与 AppIcon.icns（275 KB），独立解压与本机原子替换 /Applications/Koe.app 均通过 stapler validate、spctl --assess（Notarized Developer ID）、--verify-self、--smoke-test 及活体 koe-cli status（2.8.1 构建 19）。Android github 渠道 APK 经 1Password Signing｜Koe｜Android Release Keystore（RSA-4096 APK Signature Scheme v2，cert_sha256 d5a040db0e163e5a8558e6a313e98e98bbba4746d6d0d2efd0060534d1cd86ff，与 v2.7.1 同一证书）正式签名，通过 apksigner verify、zipalign -c -P 16 4、全部 4 个 arm64-v8a .so 的 ZIP_STORED 16 KB 页对齐校验，以及 aapt2 验证包名 com.semanticcraft.koe、versionCode=19、versionName=2.8.1、targetSdkVersion=36 与昼环自适应图标三层（#ff1a1b1f 底色 + 五密度 108..432px 前景与单色 PNG）。iOS com.semanticcraft.koe.ios（App Store Connect App ID 6837671016）KoeiOSApp.xcarchive（Release arm64，2.8.1 构建 19，Assets.car 456504 B 含 phone/pad 8 项 Default/Dark/Tinted 昼环图标）已通过 Helios Apple Distribution 证书上传至 TestFlight（EXPORT SUCCEEDED，Build ID caadda9f-38d6-4d1f-84b3-46356e1a1d43，processingState=VALID，已通过 ASC API 将 usesNonExemptEncryption 设为 false 并转为 READY_FOR_BETA_TESTING）；同日经局域网 devicectl 将 Release iphoneos arm64 2.8.1（19）就地升级至实体 Hermes（iPhone 17 Pro Max，iOS 27.2.1，2.7.0/16 -> 2.8.1/19，KoeWorkspace 容器完好）并新装至 Xianwei’s iPad（iPad mini A20 Pro），因设备锁屏未执行前台冷启交互。三端物理设备交互与硬件验收仍保持 unverified 并继续追踪在 #775、#777 与 #668。",
           "title": "Koe 2.8.1 公开三端补丁发行包（macOS 公证、Android 昼环签名 APK、iOS TestFlight Build 19）"
         }
       ],
@@ -4935,7 +4956,9 @@
       898,
       899,
       900,
-      901
+      901,
+      902,
+      903
     ]
   },
   "visibility": "PUBLIC"
