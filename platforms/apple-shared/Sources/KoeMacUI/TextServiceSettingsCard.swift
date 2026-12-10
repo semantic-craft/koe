@@ -28,13 +28,14 @@ struct TextServiceSettingsCard: View {
                 }
 
                 if draft.llmProvider != "custom" {
-                    HStack(alignment: .top, spacing: 10) {
+                    HStack(alignment: .top, spacing: AppSpacing.md) {
                         ForEach(catalog.deepseekLlmModels) { option in
                             llmOptionCard(option, selected: draft.deepseekLlmModel == option.id) {
                                 draft.deepseekLlmModel = option.id
                             }
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                 } else {
                     HStack(alignment: .top, spacing: 12) {
                         VStack(alignment: .leading, spacing: 6) {
@@ -124,10 +125,13 @@ struct TextServiceSettingsCard: View {
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
-            .padding(12)
+            .padding(AppSpacing.md)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(selected ? AppColors.accentSoft : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(selected ? AppColors.accent : AppColors.border))
+            .background(selected ? AppColors.accentSoft : AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadii.cardInner)
+                    .stroke(selected ? AppColors.accent.opacity(0.45) : Color.clear)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

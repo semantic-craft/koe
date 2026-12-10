@@ -108,9 +108,10 @@ struct IOSRootTabView: View {
             .tag(IOSAppTab.ask)
         }
         .onChange(of: store.navigation.notice) { dismissedNotice = nil }
-        .tint(IOSColors.accent)
+        .tint(IOSColors.brand)
         .sheet(isPresented: $showingDeviceSheet) {
             IOSDeviceSheetView(store: store, onOpenRecord: openRecordInCurrentTab)
+                .tint(IOSColors.brand)
         }
         .sheet(isPresented: $showingSettingsSheet, onDismiss: {
             if pendingDiagnosticsExport {
@@ -122,6 +123,7 @@ struct IOSRootTabView: View {
                 store: store,
                 onExportDiagnostics: fileActions == nil ? nil : { pendingDiagnosticsExport = true }
             )
+            .tint(IOSColors.brand)
         }
     }
 
@@ -135,11 +137,9 @@ struct IOSRootTabView: View {
             NavigationStack(path: path) {
                 root()
                     .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            HStack(spacing: 8) {
-                                deviceStatusPill
-                                settingsButton
-                            }
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            deviceStatusPill
+                            settingsButton
                         }
                     }
                     .navigationDestination(for: IOSDetailRoute.self) { route in
@@ -185,70 +185,129 @@ struct IOSRootTabView: View {
         return Button {
             showingDeviceSheet = true
         } label: {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
-                Text(pillLabel)
-                    .font(.system(size: AppFontSizes.xs, weight: .semibold))
-                    .foregroundStyle(IOSColors.textPrimary)
-                    .monospacedDigit()
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(IOSColors.bgSubtle, in: Capsule())
-            .overlay(Capsule().stroke(IOSColors.border, lineWidth: 1))
-            .contentShape(Rectangle())
+            devicePillContent(label: pillLabel, dotColor: dotColor)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("device-status-pill")
         .accessibilityLabel(pillLabel)
     }
 
+    @ViewBuilder
+    private func devicePillContent(label: String, dotColor: Color) -> some View {
+        let content = HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+            Text(label)
+                .font(IOSFonts.captionSemibold)
+                .foregroundStyle(IOSColors.textPrimary)
+                .monospacedDigit()
+                .lineLimit(1)
+        }
+        if #available(iOS 26, *) {
+            content
+                .padding(.horizontal, 6)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+        } else {
+            content
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(IOSColors.bgSubtle, in: Capsule())
+                .overlay(Capsule().stroke(IOSColors.border, lineWidth: 1))
+                .contentShape(Rectangle())
+        }
+    }
+
     private var settingsButton: some View {
         Button {
             showingSettingsSheet = true
         } label: {
-            Image(systemName: "gearshape")
-                .font(.system(size: AppFontSizes.sm, weight: .medium))
-                .foregroundStyle(IOSColors.textPrimary)
-                .frame(width: 32, height: 32)
-                .background(IOSColors.bgSubtle, in: Circle())
-                .overlay(Circle().stroke(IOSColors.border, lineWidth: 1))
-                .contentShape(Rectangle())
+            settingsIconContent
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("settings-button")
         .accessibilityLabel("设置")
     }
 
-    private func dockedOverlayStack(route: IOSDetailRoute?) -> some View {
-        VStack(spacing: 8) {
-            IOSHostErrorBar(store: store)
-            if let notice = store.navigation.notice, !notice.isEmpty, notice != dismissedNotice {
-                HStack {
-                    Text(notice)
-                        .font(.system(size: AppFontSizes.xs))
-                        .lineLimit(2)
-                    Spacer()
-                    Button("关闭提示", systemImage: "xmark") { dismissedNotice = notice }
-                        .labelStyle(.iconOnly)
-                }
-                .padding(10)
-                .background(IOSColors.surface1, in: RoundedRectangle(cornerRadius: IOSRadii.card))
-            }
-            IOSMiniPlayerBar(store: store, visibleRoute: route, openRecord: openRecordInCurrentTab)
-            IOSLiveCaptionBar(store: store) { recordId in
-                openRecordInCurrentTab(recordId)
-            }
-            IOSActiveCaptureBar(store: store)
-            IOSUndoTrashBar(store: store)
+    @ViewBuilder
+    private var settingsIconContent: some View {
+        let icon = Image(systemName: "gearshape")
+            .font(IOSFonts.subheadlineMedium)
+            .foregroundStyle(IOSColors.textPrimary)
+        if #available(iOS 26, *) {
+            icon
+                .frame(minWidth: 32, minHeight: 32)
+                .contentShape(Rectangle())
+        } else {
+            icon
+                .frame(width: 34, height: 34)
+                .background(IOSColors.bgSubtle, in: Circle())
+                .overlay(Circle().stroke(IOSColors.border, lineWidth: 1))
+                .contentShape(Rectangle())
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 8)
-        .frame(maxWidth: .infinity)
-        .iosChromeSurface()
+    }
+
+    private func hasVisibleDockedBars(route: IOSDetailRoute?) -> Bool {
+        if store.navigation.effectiveError != nil { return true }
+        if let notice = store.navigation.notice, !notice.isEmpty, notice != dismissedNotice { return true }
+        if IOSMiniPlayerBar.miniPlayerRecordID(store.playback, visibleRoute: route) != nil { return true }
+        if store.liveCaption != nil { return true }
+        if store.activeCapture != nil { return true }
+        return store.navigation.undoTrash != nil
+    }
+
+    @ViewBuilder
+    private func dockedOverlayStack(route: IOSDetailRoute?) -> some View {
+        if hasVisibleDockedBars(route: route) {
+            VStack(spacing: 6) {
+                IOSHostErrorBar(store: store)
+                if let notice = store.navigation.notice, !notice.isEmpty, notice != dismissedNotice {
+                    HStack(spacing: 8) {
+                        Text(notice)
+                            .font(IOSFonts.captionMedium)
+                            .foregroundStyle(IOSColors.textPrimary)
+                            .lineLimit(2)
+                        Spacer()
+                        Button {
+                            dismissedNotice = notice
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(IOSFonts.captionSemibold)
+                                .foregroundStyle(IOSColors.textSecondary)
+                                .frame(minWidth: 44, minHeight: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭提示")
+                    }
+                    .padding(.leading, 12)
+                    .padding(.trailing, 2)
+                    .padding(.vertical, 2)
+                    .background(IOSColors.surface1, in: RoundedRectangle(cornerRadius: IOSRadii.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: IOSRadii.card)
+                            .stroke(IOSColors.border, lineWidth: 1)
+                    )
+                }
+                IOSMiniPlayerBar(store: store, visibleRoute: route, openRecord: openRecordInCurrentTab)
+                IOSLiveCaptionBar(store: store) { recordId in
+                    openRecordInCurrentTab(recordId)
+                }
+                IOSActiveCaptureBar(store: store)
+                IOSUndoTrashBar(store: store)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 8)
+            .frame(maxWidth: .infinity)
+            .iosChromeSurface()
+            .overlay(alignment: .top) {
+                Rectangle()
+                    .fill(IOSColors.border)
+                    .frame(height: 0.5)
+            }
+        }
     }
 
     private func popToRoot(for tab: IOSAppTab) {
@@ -292,14 +351,14 @@ private struct IOSUndoTrashBar: View {
         if let undo = store.navigation.undoTrash {
             HStack(spacing: 10) {
                 Image(systemName: "trash")
-                    .font(.system(size: AppFontSizes.xs))
+                    .font(IOSFonts.footnote)
                     .foregroundStyle(IOSColors.textSecondary)
                 Text("已移入回收站  \(undo.title)")
-                    .font(.system(size: AppFontSizes.xs))
+                    .font(IOSFonts.footnote)
                     .foregroundStyle(IOSColors.textPrimary)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                IOSPrimaryButton("撤销", isPrimary: true) {
+                IOSPrimaryButton("撤销", isPrimary: true, minimumHeight: 34) {
                     let ids = undo.effectiveRecordIds
                     if ids.count > 1 {
                         store.send(.batchRestoreRecords(recordIds: ids))
@@ -309,8 +368,8 @@ private struct IOSUndoTrashBar: View {
                 }
                 .accessibilityIdentifier("trash-undo")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
             .background(IOSColors.surface1, in: RoundedRectangle(cornerRadius: IOSRadii.card))
             .overlay(
                 RoundedRectangle(cornerRadius: IOSRadii.card)
@@ -337,20 +396,20 @@ struct IOSHostErrorBar: View {
         if let errorMessage = store.navigation.effectiveError {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: AppFontSizes.xs))
+                    .font(IOSFonts.footnote)
                     .foregroundStyle(IOSColors.danger)
                 Text(errorMessage)
                     .accessibilityIdentifier(identifier)
-                    .font(.system(size: AppFontSizes.xs))
+                    .font(IOSFonts.caption)
                     .foregroundStyle(IOSColors.textPrimary)
                     .lineLimit(2)
                 Spacer(minLength: 4)
-                IOSPrimaryButton("知道了", isPrimary: false) {
+                IOSPrimaryButton("知道了", isPrimary: false, minimumHeight: 32) {
                     store.clearError()
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
             .background(IOSColors.surface1, in: RoundedRectangle(cornerRadius: IOSRadii.card))
             .overlay(
                 RoundedRectangle(cornerRadius: IOSRadii.card)

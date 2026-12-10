@@ -179,7 +179,7 @@ fun SettingsCredentialsCard(
                 onClick = { showAdvancedEndpoints = !showAdvancedEndpoints },
                 shape = KoeShapes.control,
                 color = colors.bgSubtle,
-                border = BorderStroke(1.dp, colors.border),
+                border = BorderStroke(0.5.dp, colors.border),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("settings-advanced-toggle"),
@@ -270,8 +270,8 @@ private fun CredentialSectionBox(
     val colors = KoeTheme.colors
     Surface(
         shape = KoeShapes.control,
-        color = if (active) colors.surface0 else colors.bgSubtle,
-        border = BorderStroke(1.dp, if (active) colors.accent.copy(alpha = 0.45f) else colors.border),
+        color = colors.bgSubtle,
+        border = if (active) BorderStroke(0.5.dp, colors.border) else null,
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(

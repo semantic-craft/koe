@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
@@ -28,9 +30,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.automirrored.outlined.Send
-import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Forum
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.PersonOutline
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -41,6 +43,8 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -66,17 +70,16 @@ import com.semanticcraft.koe.core.AskMessageSnapshot
 import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.SourceSnapshot
-import com.semanticcraft.koe.core.TimeLabel
 import com.semanticcraft.koe.core.loadOlderRecords
 import com.semanticcraft.koe.core.recordWindow
 import com.semanticcraft.koe.ui.components.KoeBadge
 import com.semanticcraft.koe.ui.components.KoeCard
 import com.semanticcraft.koe.ui.components.KoeEmptyState
 import com.semanticcraft.koe.ui.components.KoeFilterChip
-import com.semanticcraft.koe.ui.components.KoeModalSheet
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
@@ -173,14 +176,15 @@ fun AskScreen(
         if (!compact) Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = if (compact) 2.dp else 10.dp),
+                .padding(top = 10.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 modifier = Modifier
                     .weight(1f)
-                    .horizontalScroll(rememberScrollState()),
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 KoeFilterChip(
@@ -188,7 +192,13 @@ fun AskScreen(
                     selected = ask.scope == "all",
                     onClick = { store.send(HostCommand.SetAskScope(scope = "all", recordId = null)) },
                 )
-                if (records.isNotEmpty()) KoeFilterChip("选择记录", false, { picking = true }, Modifier.testTag("ask-scope-picker"))
+                if (records.isNotEmpty()) KoeFilterChip(
+                    label = "选择记录",
+                    selected = false,
+                    onClick = { picking = true },
+                    modifier = Modifier.testTag("ask-scope-picker"),
+                    trailingIcon = Icons.Outlined.KeyboardArrowDown,
+                )
                 if (scopedRecord != null) {
                     KoeFilterChip(
                         label = scopedRecord.title,
@@ -201,7 +211,11 @@ fun AskScreen(
             }
 
             if (!settings.provider.configured) {
-                KoeBadge(text = "本地检索", tint = colors.textMuted)
+                KoeBadge(
+                    text = "本地检索",
+                    tint = colors.textMuted,
+                    modifier = Modifier.padding(end = 16.dp),
+                )
             }
         }
 
@@ -214,7 +228,7 @@ fun AskScreen(
             if (ask.messages.isEmpty()) {
                 item(key = "ask-empty") {
                     KoeEmptyState(
-                        icon = Icons.Outlined.AutoAwesome,
+                        icon = Icons.Outlined.Forum,
                         title = "向已保存的记录提问",
                         detail = "提问讨论结论、待办或决定，回答将附带可追溯的原文出处。",
                     )
@@ -252,7 +266,7 @@ fun AskScreen(
             }
         }
 
-        HorizontalDivider(color = colors.border)
+        HorizontalDivider(thickness = 0.5.dp, color = colors.border)
 
         Row(
             modifier = Modifier
@@ -360,13 +374,14 @@ private fun AskMessageCard(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (compact) body()
             Row(
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Icon(
-                    imageVector = if (isUser) Icons.Outlined.PersonOutline else Icons.Outlined.AutoAwesome,
+                    imageVector = if (isUser) Icons.Outlined.PersonOutline else Icons.Outlined.Forum,
                     contentDescription = null,
-                    tint = colors.textMuted,
+                    tint = if (isUser) colors.textMuted else colors.brand,
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
@@ -379,10 +394,22 @@ private fun AskMessageCard(
                     KoeBadge(text = "原文检索", tint = colors.textMuted)
                 }
                 if (!isUser) {
+                    Spacer(modifier = Modifier.weight(1f))
                     val clipboard = LocalContext.current.getSystemService(ClipboardManager::class.java)
-                    TextButton(onClick = {
-                        clipboard?.setPrimaryClip(ClipData.newPlainText("Koe", message.text))
-                    }, modifier = Modifier.testTag("copy-" + message.id)) { Text("复制") }
+                    TextButton(
+                        onClick = {
+                            clipboard?.setPrimaryClip(ClipData.newPlainText("Koe", message.text))
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("copy-" + message.id),
+                    ) {
+                        Text(
+                            text = "复制",
+                            color = colors.textSecondary,
+                            fontSize = KoeFontSizes.xs,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
                 }
             }
 
@@ -394,94 +421,58 @@ private fun AskMessageCard(
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     message.sources.forEachIndexed { index, source ->
                         val rank = index + 1
                         Surface(
-                            onClick = { onOpenSource(source) },
                             shape = KoeShapes.pill,
-                            color = colors.accentSoft,
-                            border = BorderStroke(1.dp, colors.border),
-                            modifier = Modifier.testTag("ask-source-chip-$rank"),
+                            color = colors.bgSubtle,
+                            border = BorderStroke(0.5.dp, colors.border),
                         ) {
-                            Text(
-                                text = "[S$rank]",
-                                color = colors.accent,
-                                fontSize = KoeFontSizes.xs,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .heightIn(min = 36.dp)
+                                        .testTag("ask-source-chip-$rank")
+                                        .clickable { onOpenSource(source) }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "[S$rank]",
+                                        color = colors.brand,
+                                        fontSize = KoeFontSizes.xs,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                                    )
+                                }
+                                VerticalDivider(
+                                    modifier = Modifier.height(16.dp),
+                                    thickness = 0.5.dp,
+                                    color = colors.border,
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .heightIn(min = 36.dp)
+                                        .clickable { onInspectSource(source) }
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "查看摘录",
+                                        color = colors.textPrimary,
+                                        fontSize = KoeFontSizes.xs,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
                         }
-                        KoePrimaryButton(title = "查看摘录", isPrimary = false, onClick = { onInspectSource(source) })
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun SourceEvidenceSheet(
-    source: SourceSnapshot,
-    onDismiss: () -> Unit,
-    onJumpToRecord: () -> Unit,
-) {
-    val colors = KoeTheme.colors
-    KoeModalSheet(onDismissRequest = onDismiss) {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "原文来源",
-                    color = colors.textPrimary,
-                    fontSize = KoeFontSizes.md,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(modifier = Modifier.weight(1f))
-                KoePrimaryButton(
-                    title = "关闭",
-                    isPrimary = false,
-                    onClick = onDismiss,
-                    modifier = Modifier.testTag("source-evidence-close"),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = source.title,
-                    color = colors.textPrimary,
-                    fontSize = KoeFontSizes.sm,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                KoeBadge(text = TimeLabel.duration(source.startMs), tint = colors.textSecondary)
-            }
-
-            Surface(
-                shape = KoeShapes.control,
-                color = colors.bgSubtle,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = source.quote,
-                    color = colors.textSecondary,
-                    fontSize = KoeFontSizes.sm,
-                    modifier = Modifier.padding(12.dp),
-                )
-            }
-
-            KoePrimaryButton(
-                title = "打开完整记录",
-                icon = Icons.AutoMirrored.Outlined.OpenInNew,
-                isPrimary = true,
-                onClick = onJumpToRecord,
-            )
         }
     }
 }

@@ -142,4 +142,28 @@ class AndroidSystemUxTest {
         ui.onNodeWithText("定位段落").assertIsDisplayed()
         ui.onNodeWithText(segments[40].text).assertIsDisplayed()
     }
+
+    @Config(qualifiers = "w900dp-h412dp-land-mdpi")
+    @Test fun wideViewportUsesLeadingNavigationRailAndKeepsCaptureBarUncramped() {
+        val store = store()
+        ui.setContent { KoeTheme { KoeRootScreen(store) } }
+        val todayTab = ui.onNodeWithTag("tab-today").fetchSemanticsNode().boundsInRoot
+        val recordsTab = ui.onNodeWithTag("tab-records").fetchSemanticsNode().boundsInRoot
+        val captureBar = ui.onNodeWithTag("active-capture-bar").fetchSemanticsNode().boundsInRoot
+        assertTrue("NavigationRail tabs should stack vertically: $todayTab vs $recordsTab", recordsTab.top >= todayTab.bottom - 1f)
+        assertTrue("NavigationRail should sit left of docked capture bar: $todayTab vs $captureBar", todayTab.right <= captureBar.left + 1f)
+    }
+
+    @Test fun deviceSheetTelemetryRowTwoTilesShareEqualHeight() {
+        val store = store()
+        ui.setContent { KoeTheme { DeviceSheet(store, onDismiss = {}) } }
+        val firmware = ui.onNodeWithText("固件版本").fetchSemanticsNode().boundsInRoot
+        val storage = ui.onNodeWithText("设备存储").fetchSemanticsNode().boundsInRoot
+        assertEquals(firmware.top, storage.top, 2f)
+        val firmwareTile = ui.onNodeWithText("v1.4.2").fetchSemanticsNode().layoutInfo.parentInfo?.parentInfo
+        val storageTile = ui.onNodeWithTag("storage-progress").fetchSemanticsNode().layoutInfo.parentInfo?.parentInfo
+        assertNotNull(firmwareTile)
+        assertNotNull(storageTile)
+        assertEquals(firmwareTile!!.height, storageTile!!.height)
+    }
 }

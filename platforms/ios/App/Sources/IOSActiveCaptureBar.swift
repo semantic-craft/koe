@@ -6,24 +6,25 @@ struct IOSActiveCaptureBar: View {
 
     var body: some View {
         if let capture = store.activeCapture {
+            let isRecording = capture.phase == "recording"
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
                     captureInfo(capture)
                     Spacer(minLength: 4)
                     IOSCaptureActionButtons(store: store, mode: capture.mode)
                 }
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
                     captureInfo(capture)
                     IOSCaptureActionButtons(store: store, mode: capture.mode)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(IOSColors.bgSubtle, in: RoundedRectangle(cornerRadius: IOSRadii.card))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(IOSColors.surface1, in: RoundedRectangle(cornerRadius: IOSRadii.card))
             .overlay(
                 RoundedRectangle(cornerRadius: IOSRadii.card)
-                    .stroke(IOSColors.border, lineWidth: 1)
+                    .stroke(isRecording ? IOSColors.live.opacity(0.42) : IOSColors.border, lineWidth: 1)
             )
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("active-capture-bar")
@@ -31,19 +32,32 @@ struct IOSActiveCaptureBar: View {
     }
 
     private func captureInfo(_ capture: ActiveCaptureSnapshot) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: capture.mode.icon)
-                .font(.system(size: AppFontSizes.sm, weight: .semibold))
-                .foregroundStyle(capture.phase == "recording" ? IOSColors.danger : IOSColors.textSecondary)
-                .accessibilityHidden(true)
+        let isRecording = capture.phase == "recording"
+        return HStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill(isRecording ? IOSColors.brandSoft : IOSColors.bgSubtle)
+                    .frame(width: 28, height: 28)
+                Image(systemName: capture.mode.icon)
+                    .font(IOSFonts.captionSemibold)
+                    .foregroundStyle(isRecording ? IOSColors.live : IOSColors.textSecondary)
+            }
+            .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(capture.mode.title)  \(phaseLabel(capture.phase))")
-                    .font(.system(size: AppFontSizes.xs, weight: .semibold))
-                    .foregroundStyle(IOSColors.textPrimary)
-                    .lineLimit(1)
-                Text(capture.error ?? "\(capture.sourceLabel)  \(TimeLabel.duration(capture.durationMs))")
-                    .font(.system(size: AppFontSizes.xs))
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    if isRecording {
+                        Circle()
+                            .fill(IOSColors.live)
+                            .frame(width: 6, height: 6)
+                    }
+                    Text("\(capture.mode.title) · \(phaseLabel(capture.phase))")
+                        .font(IOSFonts.captionSemibold)
+                        .foregroundStyle(IOSColors.textPrimary)
+                        .lineLimit(1)
+                }
+                Text(capture.error ?? "\(capture.sourceLabel) · \(TimeLabel.duration(capture.durationMs))")
+                    .font(IOSFonts.caption)
                     .foregroundStyle(IOSColors.textSecondary)
                     .monospacedDigit()
                     .lineLimit(1)
@@ -61,7 +75,6 @@ struct IOSActiveCaptureBar: View {
         default: "正在保存"
         }
     }
-
 }
 
 struct IOSCaptureActionButtons: View {
@@ -73,7 +86,7 @@ struct IOSCaptureActionButtons: View {
         if store.activeCaptureMode == mode {
             HStack(spacing: 6) {
                 ForEach(store.activeCaptureActions, id: \.self) { action in
-                    IOSPrimaryButton(action.iosTitle, isPrimary: action == .end) {
+                    IOSPrimaryButton(action.iosTitle, isPrimary: action == .end, minimumHeight: 34) {
                         store.performCaptureAction(action)
                     }
                     .accessibilityIdentifier("\(identifierPrefix)-\(action.rawValue)")

@@ -32,7 +32,7 @@ struct TrashView: View {
                     }
                 }
             }
-            .padding(30)
+            .padding(AppSpacing.page)
         }
         .onChange(of: trashRecords) { _, items in
             if let target = purgeTarget, !items.contains(where: { $0.id == target.id }) {
@@ -108,7 +108,7 @@ struct TrashView: View {
                 KoeActionButton("恢复", systemImage: "arrow.uturn.backward") {
                     store.send(.restoreRecord(recordId: item.id))
                 }
-                KoeActionButton("彻底删除") {
+                KoeActionButton("彻底删除", isDestructive: true) {
                     purgeTarget = item
                 }
             }

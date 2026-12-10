@@ -1,14 +1,16 @@
 package com.semanticcraft.koe.ui.leaves
 
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material3.Icon
@@ -18,18 +20,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.semanticcraft.koe.core.CaptureMode
 import com.semanticcraft.koe.core.CaptureAction
+import com.semanticcraft.koe.core.CaptureMode
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.TimeLabel
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
 @Composable
@@ -42,35 +47,44 @@ fun AndroidActiveCaptureBar(
     val active = capture ?: return
     if (active.mode == workspaceMode) return
     val colors = KoeTheme.colors
+    val isLive = active.phase == "recording"
 
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .testTag("active-capture-bar"),
-        shape = KoeShapes.card,
-        color = colors.bgSubtle,
-        border = BorderStroke(1.dp, colors.border),
+        shape = KoeShapes.control,
+        color = if (isLive) colors.brandSoft else colors.bgSubtle,
+        border = BorderStroke(0.5.dp, if (isLive) colors.brand.copy(alpha = 0.35f) else colors.border),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (isLive) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(KoeShapes.pill)
+                        .background(colors.brandLive),
+                )
+            }
             Icon(
                 imageVector = Icons.Outlined.GraphicEq,
                 contentDescription = null,
-                tint = if (active.phase == "recording") colors.danger else colors.textSecondary,
-                modifier = Modifier.size(18.dp),
+                tint = if (isLive) colors.brandLive else colors.textSecondary,
+                modifier = Modifier.size(16.dp),
             )
 
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
                 Text(
-                    text = "${active.mode.title}  ${capturePhaseLabel(active.phase)}",
+                    text = "${active.mode.title} · ${capturePhaseLabel(active.phase)}",
                     color = colors.textPrimary,
                     fontSize = KoeFontSizes.xs,
                     fontWeight = FontWeight.SemiBold,
@@ -78,9 +92,10 @@ fun AndroidActiveCaptureBar(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = active.error ?: "${active.sourceLabel}  ${TimeLabel.duration(active.durationMs)}",
-                    color = colors.textSecondary,
+                    text = active.error ?: "${active.sourceLabel} · ${TimeLabel.duration(active.durationMs)}",
+                    color = if (active.error != null) colors.danger else colors.textSecondary,
                     fontSize = KoeFontSizes.xs,
+                    style = TextStyle(fontFeatureSettings = KoeTabularDigits),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -114,10 +129,14 @@ private fun capturePhaseLabel(phase: String): String =
 internal fun WorkspaceCaptureActions(store: HostSessionStore, mode: CaptureMode) {
     val capture by store.activeCapture.collectAsStateWithLifecycle()
     val active = capture?.takeIf { it.mode == mode } ?: return
-    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         active.actions.forEach { action ->
-            KoePrimaryButton(captureActionTitle(action), { store.performCaptureAction(action) },
-                Modifier.testTag("workspace-capture-" + action.name.lowercase()), isPrimary = action == CaptureAction.END)
+            KoePrimaryButton(
+                title = captureActionTitle(action),
+                onClick = { store.performCaptureAction(action) },
+                modifier = Modifier.testTag("workspace-capture-" + action.name.lowercase()),
+                isPrimary = action == CaptureAction.END,
+            )
         }
     }
 }

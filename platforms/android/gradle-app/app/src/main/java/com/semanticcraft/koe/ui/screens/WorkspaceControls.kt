@@ -2,6 +2,8 @@ package com.semanticcraft.koe.ui.screens
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,8 +12,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -20,8 +25,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.semanticcraft.koe.core.CaptureMode
@@ -38,6 +45,7 @@ import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.components.StableList
 import com.semanticcraft.koe.ui.leaves.WorkspaceCaptureActions
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
 @Composable
@@ -55,22 +63,44 @@ internal fun WorkspaceTitle(text: String, modifier: Modifier = Modifier) {
     Text(text, modifier, color = KoeTheme.colors.textPrimary, fontSize = KoeFontSizes.md, fontWeight = FontWeight.SemiBold)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun WorkspaceHeader(
     store: HostSessionStore, mode: CaptureMode, title: String, source: String, status: String,
     isActive: Boolean, canStart: Boolean, onOpenCaptureSource: () -> Unit,
 ) {
-    KoeCard {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+    val colors = KoeTheme.colors
+    KoeCard(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             WorkspaceTitle(title, Modifier.weight(1f))
-            KoeBadge(status, tint = if (isActive) KoeTheme.colors.success else KoeTheme.colors.textSecondary)
+            KoeBadge(status, tint = if (isActive) colors.brand else colors.textSecondary)
         }
-        KoePrimaryButton(source, onOpenCaptureSource, Modifier.testTag("workspace-source-button"), isPrimary = false)
-        if (isActive) {
-            WorkspaceCaptureActions(store, mode)
-        } else {
-            KoePrimaryButton("开始" + mode.title, { store.startCapture(mode, stayOnPage = true) },
-                enabled = canStart)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            KoePrimaryButton(
+                title = source,
+                onClick = onOpenCaptureSource,
+                modifier = Modifier.testTag("workspace-source-button"),
+                icon = Icons.Outlined.KeyboardArrowDown,
+                isPrimary = false,
+            )
+            if (isActive) {
+                WorkspaceCaptureActions(store, mode)
+            } else {
+                KoePrimaryButton(
+                    title = "开始" + mode.title,
+                    onClick = { store.startCapture(mode, stayOnPage = true) },
+                    enabled = canStart,
+                )
+            }
         }
     }
 }
@@ -81,7 +111,7 @@ internal fun WorkspaceExport(
 ) {
     var analysis by rememberSaveable(recordId, date) { mutableStateOf(true) }
     var sources by rememberSaveable(recordId, date) { mutableStateOf(true) }
-    KoeCard {
+    KoeCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         ExportSwitch("附带 AI 分析", analysis) { analysis = it }
         ExportSwitch("附带来源引用", sources) { sources = it }
         KoePrimaryButton(title, {
@@ -92,10 +122,31 @@ internal fun WorkspaceExport(
 
 @Composable
 private fun ExportSwitch(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
-    Row(Modifier.fillMaxWidth().toggleable(checked, role = Role.Switch, onValueChange = onChange)
-        .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f))
-        Switch(checked, onCheckedChange = null)
+    val colors = KoeTheme.colors
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(checked, role = Role.Switch, onValueChange = onChange)
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            color = colors.textPrimary,
+            fontSize = KoeFontSizes.sm,
+            modifier = Modifier.weight(1f),
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = colors.brand,
+                uncheckedThumbColor = colors.textMuted,
+                uncheckedTrackColor = colors.bgSubtle,
+                uncheckedBorderColor = colors.border,
+            ),
+        )
     }
 }
 
@@ -106,21 +157,28 @@ internal fun WorkspaceSources(sources: StableList<SourceSnapshot>, onOpenSource:
 
 @Composable
 internal fun WorkspaceReviewRow(store: HostSessionStore, item: WorkspaceSourcedItemSnapshot, onOpenSource: (SourceSnapshot) -> Unit) {
-    KoeCard {
+    val colors = KoeTheme.colors
+    KoeCard(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         ReviewStateBadge(
             state = item.state,
             accepted = if (item.completed) "已完成" else "已采纳",
             prefix = if (item.kind == "task") "待办" else "记忆",
         )
-        Text(item.text)
-        item.due?.let { Text(it, color = KoeTheme.colors.textSecondary) }
+        Text(item.text, color = colors.textPrimary, fontSize = KoeFontSizes.sm)
+        item.due?.let { Text(it, color = colors.textMuted, fontSize = KoeFontSizes.xs) }
         ReviewSources(StableList(item.sources), onOpenSource, tag = "item")
         if (item.kind == "task" && item.state == "accepted") {
-            Row(Modifier.testTag("complete-" + item.id).toggleable(item.completed, role = Role.Checkbox) {
-                store.send(HostCommand.CompleteTask(item.id, it))
-            }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier
+                    .testTag("complete-" + item.id)
+                    .toggleable(item.completed, role = Role.Checkbox) {
+                        store.send(HostCommand.CompleteTask(item.id, it))
+                    }
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Checkbox(item.completed, onCheckedChange = null)
-                Text("已完成", Modifier.padding(start = 8.dp))
+                Text("已完成", color = colors.textPrimary, fontSize = KoeFontSizes.sm, modifier = Modifier.padding(start = 8.dp))
             }
         }
         ReviewActionButtons(store = store, id = item.id, state = item.state, acceptLabel = "采纳")
@@ -129,9 +187,14 @@ internal fun WorkspaceReviewRow(store: HostSessionStore, item: WorkspaceSourcedI
 
 @Composable
 internal fun TranscriptSegment(segment: SegmentSnapshot) {
+    val colors = KoeTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(listOfNotNull(segment.speaker, TimeLabel.duration(segment.startMs)).joinToString("  |  "),
-            color = KoeTheme.colors.textMuted, fontSize = KoeFontSizes.xs)
-        Text(segment.text)
+        Text(
+            text = listOfNotNull(segment.speaker, TimeLabel.duration(segment.startMs)).joinToString(" · "),
+            color = colors.textMuted,
+            fontSize = KoeFontSizes.xs,
+            style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+        )
+        Text(segment.text, color = colors.textPrimary, fontSize = KoeFontSizes.sm)
     }
 }

@@ -4,22 +4,31 @@ struct QuickNoteCardInspectorView: View {
     let card: QuickNoteCardSnapshot
     let projects: [QuickNoteProjectCountSnapshot]
     let store: HostSessionStore
+    var availableWidth: CGFloat = 940
     @Binding var includeAnalysis: Bool
     @Binding var includeSources: Bool
     let onExportWorkspace: (WorkspaceExportRequest) -> Void
 
     @State private var projectDraft = ""
+    @State private var showExportPopover = false
+
+    private var usesSideBySideLayout: Bool {
+        availableWidth >= 760
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: AppSpacing.lg) {
             actionHeaderCard
 
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 16) {
-                    rawTranscriptColumn.frame(minWidth: 380, maxWidth: .infinity)
-                    analysisAndNextStepsColumn.frame(minWidth: 360, maxWidth: .infinity)
+            if usesSideBySideLayout {
+                HStack(alignment: .top, spacing: AppSpacing.lg) {
+                    rawTranscriptColumn
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    analysisAndNextStepsColumn
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
-                VStack(alignment: .leading, spacing: 16) {
+            } else {
+                VStack(alignment: .leading, spacing: AppSpacing.lg) {
                     rawTranscriptColumn
                     analysisAndNextStepsColumn
                 }
@@ -31,17 +40,18 @@ struct QuickNoteCardInspectorView: View {
 
     private var actionHeaderCard: some View {
         KoeCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: AppSpacing.md) {
+                HStack(spacing: AppSpacing.sm) {
                     Text(card.title)
                         .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .foregroundStyle(AppColors.textPrimary)
                         .lineLimit(1)
                     KoeBadge(
                         card.project ?? "收件箱",
                         tint: card.project == nil ? AppColors.warning : AppColors.accent
                     )
                     KoeBadge(card.status, tint: AppColors.textSecondary)
-                    Spacer()
+                    Spacer(minLength: AppSpacing.sm)
                     KoeActionButton("问本次内容", systemImage: "bubble.left.and.text.bubble.right") {
                         store.send(.setAskScope(scope: "record", recordId: card.id))
                         store.send(.navigate(section: "ask"))
@@ -51,7 +61,7 @@ struct QuickNoteCardInspectorView: View {
                     }
                 }
 
-                HStack(spacing: 10) {
+                HStack(spacing: AppSpacing.sm) {
                     if !projects.isEmpty {
                         Menu {
                             ForEach(projects) { project in
@@ -61,16 +71,25 @@ struct QuickNoteCardInspectorView: View {
                                 }
                             }
                         } label: {
-                            Label("已有项目", systemImage: "folder")
-                                .font(.system(size: AppFontSizes.xs))
-                                .padding(.horizontal, 10)
-                                .frame(minHeight: 30)
+                            HStack(spacing: 5) {
+                                Image(systemName: "folder")
+                                Text("已有项目")
+                            }
+                            .font(.system(size: AppFontSizes.xs, weight: .medium))
+                            .foregroundStyle(AppColors.textPrimary)
                         }
+                        .menuStyle(.borderlessButton)
+                        .tint(AppColors.textPrimary)
+                        .fixedSize()
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 32)
+                        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
+                        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
                     }
 
                     TextField("归入项目名称", text: $projectDraft)
                         .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 200)
+                        .frame(maxWidth: 190)
                         .onSubmit { assignTypedProject() }
 
                     KoeActionButton("归入项目", systemImage: "folder.badge.plus") {
@@ -85,22 +104,41 @@ struct QuickNoteCardInspectorView: View {
                         }
                     }
 
-                    Spacer(minLength: 8)
+                    Spacer(minLength: AppSpacing.sm)
 
-                    Toggle("附带 AI 整理", isOn: $includeAnalysis)
-                        .font(.system(size: AppFontSizes.xs))
-                        .toggleStyle(.checkbox)
-                    Toggle("附带来源标签", isOn: $includeSources)
-                        .font(.system(size: AppFontSizes.xs))
-                        .toggleStyle(.checkbox)
                     KoeActionButton("导出 Markdown", systemImage: "square.and.arrow.up") {
-                        onExportWorkspace(
-                            WorkspaceExportRequest.forQuickNote(
-                                card,
-                                includeAnalysis: includeAnalysis,
-                                includeSources: includeSources
-                            )
-                        )
+                        showExportPopover.toggle()
+                    }
+                    .popover(isPresented: $showExportPopover, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: AppSpacing.md) {
+                            Text("导出闪记")
+                                .font(.system(size: AppFontSizes.sm, weight: .semibold))
+                                .foregroundStyle(AppColors.textPrimary)
+                            Toggle("附带 AI 整理", isOn: $includeAnalysis)
+                                .font(.system(size: AppFontSizes.xs))
+                                .toggleStyle(.checkbox)
+                            Toggle("附带来源标签", isOn: $includeSources)
+                                .font(.system(size: AppFontSizes.xs))
+                                .toggleStyle(.checkbox)
+                            HStack {
+                                Spacer()
+                                KoeActionButton("导出", systemImage: "square.and.arrow.up", isPrimary: true) {
+                                    showExportPopover = false
+                                    onExportWorkspace(
+                                        WorkspaceExportRequest.forQuickNote(
+                                            card,
+                                            includeAnalysis: includeAnalysis,
+                                            includeSources: includeSources
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                        .padding(AppSpacing.lg)
+                        .frame(width: 220)
+                        .background(AppColors.surfaceElevated)
+                        .foregroundStyle(AppColors.textPrimary)
+                        .tint(AppColors.brandAccent)
                     }
                 }
             }
@@ -109,10 +147,11 @@ struct QuickNoteCardInspectorView: View {
 
     private var rawTranscriptColumn: some View {
         KoeCard {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: AppSpacing.md) {
                 HStack {
                     Text("原文保留")
                         .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .foregroundStyle(AppColors.textPrimary)
                     Spacer()
                     Text("点击任意原话跳转校对与定位")
                         .font(.system(size: AppFontSizes.xs))
@@ -123,9 +162,9 @@ struct QuickNoteCardInspectorView: View {
                     Text(card.status)
                         .font(.system(size: AppFontSizes.sm))
                         .foregroundStyle(AppColors.textMuted)
-                        .padding(.vertical, 12)
+                        .padding(.vertical, AppSpacing.md)
                 } else {
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: AppSpacing.sm) {
                         ForEach(Array(card.segments.enumerated()), id: \.element.id) { index, segment in
                             segmentRow(index: index + 1, segment: segment)
                         }
@@ -142,8 +181,8 @@ struct QuickNoteCardInspectorView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Text("[S\(index)]")
-                        .font(.system(size: AppFontSizes.xs, weight: .medium))
-                        .foregroundStyle(AppColors.accent)
+                        .font(.system(size: AppFontSizes.xs, weight: .semibold))
+                        .foregroundStyle(AppColors.brandAccent)
                         .monospacedDigit()
                     if let speaker = segment.speaker, !speaker.isEmpty {
                         KoeBadge(speaker, tint: AppColors.textSecondary)
@@ -162,23 +201,26 @@ struct QuickNoteCardInspectorView: View {
                 Text(segment.text)
                     .font(.system(size: AppFontSizes.sm))
                     .foregroundStyle(AppColors.textPrimary)
+                    .lineSpacing(4)
                     .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(10)
+            .padding(AppSpacing.md)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
+            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
     private var analysisAndNextStepsColumn: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: AppSpacing.lg) {
             KoeCard {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: AppSpacing.md) {
                     HStack {
                         Text("这段话在说什么")
                             .font(.system(size: AppFontSizes.md, weight: .semibold))
+                            .foregroundStyle(AppColors.textPrimary)
                         Spacer()
                         if card.minutesStale {
                             KoeBadge("原文已改，待更新", tint: AppColors.warning)
@@ -186,7 +228,7 @@ struct QuickNoteCardInspectorView: View {
                         if card.canSummarize {
                             KoeActionButton(
                                 card.gist == nil && card.topics.isEmpty ? "生成理解" : "重新整理",
-                                systemImage: "sparkles"
+                                systemImage: "text.alignleft"
                             ) {
                                 store.send(.summarize(recordId: card.id))
                             }
@@ -197,25 +239,29 @@ struct QuickNoteCardInspectorView: View {
                         Text(gist)
                             .font(.system(size: AppFontSizes.sm))
                             .foregroundStyle(AppColors.textPrimary)
+                            .lineSpacing(4)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     if !card.topics.isEmpty {
                         ForEach(card.topics) { topic in
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(topic.title)
-                                    .font(.system(size: AppFontSizes.sm, weight: .medium))
+                                    .font(.system(size: AppFontSizes.sm, weight: .semibold))
+                                    .foregroundStyle(AppColors.textPrimary)
                                 if !topic.summary.isEmpty {
                                     Text(topic.summary)
                                         .font(.system(size: AppFontSizes.xs))
                                         .foregroundStyle(AppColors.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                                 ForEach(topic.sources) { source in
                                     SourceLink(source: source, store: store)
                                 }
                             }
-                            .padding(10)
+                            .padding(AppSpacing.md)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
+                            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
                         }
                     } else if card.gist == nil {
                         Text(card.canSummarize ? "尚未生成 AI 理解，原文已完整保留。" : "在模型设置中配置文本服务后可生成 AI 理解。")
@@ -226,16 +272,17 @@ struct QuickNoteCardInspectorView: View {
             }
 
             KoeCard {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: AppSpacing.md) {
                     Text("下一步确认")
                         .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .foregroundStyle(AppColors.textPrimary)
 
                     if card.nextSteps.isEmpty {
                         Text("还没有关联到本条闪记的待办或记忆。")
                             .font(.system(size: AppFontSizes.xs))
                             .foregroundStyle(AppColors.textMuted)
                         if let firstSegment = card.segments.first {
-                            HStack(spacing: 8) {
+                            HStack(spacing: AppSpacing.sm) {
                                 KoeActionButton("从首段建待办", systemImage: "checklist") {
                                     store.send(.createTask(recordId: card.id, segmentId: firstSegment.id))
                                 }
@@ -266,8 +313,8 @@ struct WorkspaceReviewItemRow: View {
     let store: HostSessionStore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 8) {
+        VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            HStack(alignment: .top, spacing: AppSpacing.sm) {
                 if item.kind == "task" && item.state == "accepted" {
                     Button {
                         store.send(.completeTask(itemId: item.id, completed: !item.completed))
@@ -280,7 +327,7 @@ struct WorkspaceReviewItemRow: View {
                     }
                     .buttonStyle(.plain)
                 }
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         KoeBadge(
                             item.kind == "task" ? "待办" : "记忆",
@@ -298,25 +345,29 @@ struct WorkspaceReviewItemRow: View {
                     Text(item.text)
                         .font(.system(size: AppFontSizes.sm))
                         .foregroundStyle(item.completed ? AppColors.textMuted : AppColors.textPrimary)
-                }
-                Spacer(minLength: 6)
-                if item.state == "proposed" {
-                    HStack(spacing: 6) {
-                        KoeActionButton("采纳", isPrimary: true) {
-                            store.send(.reviewItem(itemId: item.id, decision: .accept))
-                        }
-                        KoeActionButton("忽略") {
-                            store.send(.reviewItem(itemId: item.id, decision: .dismiss))
-                        }
-                    }
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
+
+            if item.state == "proposed" {
+                HStack(spacing: AppSpacing.sm) {
+                    KoeActionButton("采纳", isPrimary: true) {
+                        store.send(.reviewItem(itemId: item.id, decision: .accept))
+                    }
+                    KoeActionButton("忽略") {
+                        store.send(.reviewItem(itemId: item.id, decision: .dismiss))
+                    }
+                    Spacer()
+                }
+            }
+
             ForEach(item.sources) { source in
                 SourceLink(source: source, store: store)
             }
         }
-        .padding(10)
+        .padding(AppSpacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
+        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
     }
 }

@@ -10,25 +10,21 @@ struct IOSQuickNoteComposer: View {
         IOSCard {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
-                    Image(systemName: "bolt.horizontal")
-                        .font(.system(size: AppFontSizes.sm))
-                        .foregroundStyle(IOSColors.accent)
+                    Image(systemName: "square.and.pencil")
+                        .font(IOSFonts.subheadlineSemibold)
+                        .foregroundStyle(IOSColors.brand)
                     Text("快速文字闪记")
-                        .font(.system(size: AppFontSizes.sm, weight: .semibold))
+                        .font(IOSFonts.subheadlineSemibold)
                         .foregroundStyle(IOSColors.textPrimary)
                     Spacer()
-                    IOSInfoTip(
-                        "输入文字后按回车或点击保存闪记，将直接写入本地 Rust 工作区。",
-                        title: "文字闪记"
-                    )
                 }
 
                 HStack(spacing: 8) {
                     TextField("快速记下一段想法…", text: $quickNoteDraft)
-                        .font(.system(size: AppFontSizes.sm))
+                        .font(IOSFonts.subheadline)
                         .foregroundStyle(IOSColors.textPrimary)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
                         .background(IOSColors.bgSubtle, in: RoundedRectangle(cornerRadius: IOSRadii.control))
                         .overlay(
                             RoundedRectangle(cornerRadius: IOSRadii.control)
@@ -41,7 +37,7 @@ struct IOSQuickNoteComposer: View {
                             submitQuickNote()
                         }
 
-                    IOSPrimaryButton("保存闪记", isPrimary: true) {
+                    IOSPrimaryButton("保存闪记", isPrimary: true, minimumHeight: 44) {
                         submitQuickNote()
                     }
                     .disabled(quickNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -55,5 +51,4 @@ struct IOSQuickNoteComposer: View {
         isQuickNoteFocused = false
         IOSTodayView.submitQuickNote(draft: &quickNoteDraft, store: store)
     }
-
 }

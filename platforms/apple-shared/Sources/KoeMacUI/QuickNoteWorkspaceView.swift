@@ -36,47 +36,53 @@ public struct QuickNoteWorkspaceView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                headerAndControlStrip
-                quickInputCard
-                workflowStrip
-                filterBar
-
-                if quickNote.cards.isEmpty {
-                    EmptyState(
-                        icon: CaptureMode.quickNote.icon,
-                        title: "还没有随心闪记",
-                        detail: "使用上方开始一段语音闪记，或直接输入一段文字想法。"
-                    )
-                } else if visibleCards.isEmpty {
-                    EmptyState(
-                        icon: "tray",
-                        title: "当前分组没有闪记",
-                        detail: "切换收件箱或项目筛选查看其他已保存的闪记。"
-                    )
-                } else {
-                    cardSelectorStrip
-                    if let card = activeCard {
-                        QuickNoteCardInspectorView(
-                            card: card,
-                            projects: quickNote.projects,
-                            store: store,
-                            includeAnalysis: $includeAnalysis,
-                            includeSources: $includeSources,
-                            onExportWorkspace: onExportWorkspace
-                        )
+        GeometryReader { proxy in
+            let contentWidth = max(0, min(proxy.size.width - AppSpacing.page * 2, 1140))
+            ScrollView {
+                VStack(alignment: .leading, spacing: AppSpacing.xl) {
+                    headerAndControlStrip
+                    quickInputCard
+                    if quickNote.cards.isEmpty {
+                        workflowStrip
                     }
-                }
+                    filterBar
 
-                Text(quickNote.mcpReadNote)
-                    .font(.system(size: AppFontSizes.xs))
-                    .foregroundStyle(AppColors.textMuted)
-                    .padding(.top, 4)
+                    if quickNote.cards.isEmpty {
+                        EmptyState(
+                            icon: CaptureMode.quickNote.icon,
+                            title: "还没有随心闪记",
+                            detail: "使用上方开始一段语音闪记，或直接输入一段文字想法。"
+                        )
+                    } else if visibleCards.isEmpty {
+                        EmptyState(
+                            icon: "tray",
+                            title: "当前分组没有闪记",
+                            detail: "切换收件箱或项目筛选查看其他已保存的闪记。"
+                        )
+                    } else {
+                        cardSelectorStrip
+                        if let card = activeCard {
+                            QuickNoteCardInspectorView(
+                                card: card,
+                                projects: quickNote.projects,
+                                store: store,
+                                availableWidth: contentWidth,
+                                includeAnalysis: $includeAnalysis,
+                                includeSources: $includeSources,
+                                onExportWorkspace: onExportWorkspace
+                            )
+                        }
+                    }
+
+                    Text(quickNote.mcpReadNote)
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textMuted)
+                        .padding(.top, AppSpacing.xs)
+                }
+                .padding(AppSpacing.page)
+                .frame(maxWidth: 1140, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .center)
             }
-            .padding(30)
-            .frame(maxWidth: 1080, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .center)
         }
         .onChange(of: quickNote.projects) { _, updated in
             if case .project(let name) = selectedFilter,
@@ -87,16 +93,16 @@ public struct QuickNoteWorkspaceView: View {
     }
 
     private var headerAndControlStrip: some View {
-        HStack(alignment: .top, spacing: 16) {
+        HStack(alignment: .top, spacing: AppSpacing.lg) {
             PageHeading(
                 title: "随心闪记",
                 subtitle: "说一段就收一段，完整保留原话，同时给出独立 AI 理解和下一步整理。"
             )
-            Spacer(minLength: 12)
-            HStack(spacing: 10) {
+            Spacer(minLength: AppSpacing.md)
+            HStack(spacing: AppSpacing.sm) {
                 KoeBadge(quickNote.sourceLabel, tint: AppColors.textSecondary)
                 if quickNote.isActive {
-                    KoeBadge("记录中", tint: AppColors.success)
+                    KoeBadge("记录中", tint: AppColors.brandAccent)
                 }
                 KoeActionButton(
                     quickNote.isActive ? "结束当前闪记" : "开始一段闪记",
@@ -116,12 +122,12 @@ public struct QuickNoteWorkspaceView: View {
 
     private var quickInputCard: some View {
         KoeCard {
-            HStack(spacing: 10) {
-                TextField("输入闪记标题（可选）", text: $draftTitle)
+            HStack(spacing: AppSpacing.sm) {
+                TextField("闪记标题（可选）", text: $draftTitle)
                     .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 210)
+                    .frame(maxWidth: 200)
                     .onSubmit { saveQuickTextNote() }
-                TextField("随手记下一段想法，回车直接保存", text: $draftText)
+                TextField("随手记下一段想法，回车保存", text: $draftText)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { saveQuickTextNote() }
                 KoeActionButton("保存文字闪记", systemImage: "plus", isPrimary: false) {
@@ -143,35 +149,35 @@ public struct QuickNoteWorkspaceView: View {
             "录音或输入", "原文保留", "AI 理解", "收件箱与项目归类", "复查与导出"
         ].enumerated().map { WorkflowStage(step: $0.offset + 1, title: $0.element) }
         return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: AppSpacing.sm) {
                 ForEach(stages) { stage in
                     HStack(spacing: 6) {
                         Text("\(stage.step)")
                             .font(.system(size: AppFontSizes.xs, weight: .semibold))
-                            .foregroundStyle(AppColors.accent)
+                            .foregroundStyle(AppColors.textPrimary)
                             .frame(width: 20, height: 20)
-                            .background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 4))
+                            .background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: AppRadii.control))
                         Text(stage.title)
                             .font(.system(size: AppFontSizes.xs))
                             .foregroundStyle(AppColors.textSecondary)
                         if stage.step < stages.count {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: AppFontSizes.xs))
+                                .font(.system(size: 10))
                                 .foregroundStyle(AppColors.textMuted)
                         }
                     }
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+            .padding(.horizontal, AppSpacing.md)
+            .padding(.vertical, AppSpacing.sm)
+            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
         }
     }
 
     private var filterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: AppSpacing.sm) {
                 filterPill("全部 (\(quickNote.totalCount))", isSelected: selectedFilter == .all) {
                     selectedFilter = .all
                 }
@@ -192,7 +198,7 @@ public struct QuickNoteWorkspaceView: View {
 
     private var cardSelectorStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
+            HStack(spacing: AppSpacing.md) {
                 ForEach(visibleCards) { card in
                     let selected = activeCard?.id == card.id
                     Button {
@@ -202,6 +208,7 @@ public struct QuickNoteWorkspaceView: View {
                             HStack(spacing: 6) {
                                 Text(card.title)
                                     .font(.system(size: AppFontSizes.sm, weight: selected ? .semibold : .medium))
+                                    .foregroundStyle(AppColors.textPrimary)
                                     .lineLimit(1)
                                 Spacer(minLength: 4)
                                 KoeBadge(
@@ -211,14 +218,15 @@ public struct QuickNoteWorkspaceView: View {
                             }
                             Text(card.segments.first?.text ?? card.status)
                                 .font(.system(size: AppFontSizes.xs))
-                                .foregroundStyle(AppColors.textMuted)
+                                .foregroundStyle(AppColors.textSecondary)
                                 .lineLimit(1)
                             Text("\(TimeLabel.date(card.createdAtEpochSec))  \(card.source)")
                                 .font(.system(size: AppFontSizes.xs))
                                 .foregroundStyle(AppColors.textMuted)
+                                .monospacedDigit()
                         }
-                        .padding(12)
-                        .frame(width: 250, alignment: .leading)
+                        .padding(AppSpacing.md)
+                        .frame(width: 260, alignment: .leading)
                         .background(
                             selected ? AppColors.accentSoft : AppColors.surface1,
                             in: RoundedRectangle(cornerRadius: AppRadii.cardOuter)
@@ -238,17 +246,19 @@ public struct QuickNoteWorkspaceView: View {
     private func filterPill(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: AppFontSizes.xs, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(isSelected ? AppColors.accent : AppColors.textMuted)
-                .padding(.horizontal, 12)
+                .font(.system(size: AppFontSizes.xs, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? AppColors.textPrimary : AppColors.textMuted)
+                .monospacedDigit()
+                .lineLimit(1)
+                .padding(.horizontal, AppSpacing.md)
                 .frame(minHeight: 30)
                 .background(
-                    isSelected ? AppColors.accentSoft : AppColors.bgSubtle,
+                    isSelected ? AppColors.accentSoft : AppColors.surface1,
                     in: RoundedRectangle(cornerRadius: AppRadii.control)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: AppRadii.control)
-                        .stroke(isSelected ? AppColors.accent.opacity(0.35) : AppColors.border)
+                        .stroke(isSelected ? AppColors.accent.opacity(0.45) : AppColors.border)
                 )
                 .contentShape(Rectangle())
         }

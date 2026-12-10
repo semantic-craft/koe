@@ -10,24 +10,26 @@ struct IOSTaskCard: View {
     var body: some View {
         IOSCard {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
                     if task.state == "accepted" {
                         Button {
                             store.send(.completeTask(itemId: task.id, completed: !task.completed))
                         } label: {
                             Image(systemName: task.completed ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: AppFontSizes.md))
+                                .font(IOSFonts.title3)
                                 .foregroundStyle(task.completed ? IOSColors.success : IOSColors.textMuted)
-                                .frame(width: 28, height: 28)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .padding(.leading, -10)
+                        .padding(.top, -8)
                         .accessibilityLabel(task.completed ? "标记未完成" : "标记已完成")
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 6) {
                         Text(task.text)
-                            .font(.system(size: AppFontSizes.sm, weight: .medium))
+                            .font(IOSFonts.subheadlineMedium)
                             .foregroundStyle(IOSColors.textPrimary)
                             .strikethrough(task.completed)
                         HStack(spacing: 8) {
@@ -37,7 +39,7 @@ struct IOSTaskCard: View {
                             )
                             if let due = task.due, !due.isEmpty {
                                 Text("截止 \(due)")
-                                    .font(.system(size: AppFontSizes.xs))
+                                    .font(IOSFonts.caption)
                                     .foregroundStyle(IOSColors.textMuted)
                             }
                         }
@@ -56,15 +58,18 @@ struct IOSTaskCard: View {
                         }
                         .accessibilityIdentifier("review-dismiss-\(task.id)")
                     }
-                }
-
-                if task.state == "accepted" {
-                    Button("编辑待办") { editing = true }
-                        .accessibilityIdentifier("review-edit-\(task.id)")
+                } else if task.state == "accepted" {
+                    IOSInlineTextButton("编辑待办", systemImage: "pencil") {
+                        editing = true
+                    }
+                    .accessibilityIdentifier("review-edit-\(task.id)")
                 } else if task.state == "dismissed" {
-                    Button("恢复") { store.send(.reviewItem(itemId: task.id, decision: .reset)) }
+                    IOSInlineTextButton("恢复", systemImage: "arrow.uturn.backward") {
+                        store.send(.reviewItem(itemId: task.id, decision: .reset))
+                    }
                     .accessibilityIdentifier("review-reset-\(task.id)")
                 }
+
                 if !task.sources.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -80,6 +85,7 @@ struct IOSTaskCard: View {
         }
         .sheet(isPresented: $editing) {
             IOSItemEditorSheet(store: store, task: task)
+                .tint(IOSColors.brand)
         }
     }
 }
@@ -95,7 +101,7 @@ struct IOSMemoryCard: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .top, spacing: 8) {
                     Text(memory.text)
-                        .font(.system(size: AppFontSizes.sm))
+                        .font(IOSFonts.subheadline)
                         .foregroundStyle(IOSColors.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
@@ -114,21 +120,26 @@ struct IOSMemoryCard: View {
                         IOSPrimaryButton("忽略", systemImage: "xmark", isPrimary: false) {
                             store.send(.reviewItem(itemId: memory.id, decision: .dismiss))
                         }
-                            .accessibilityIdentifier("review-dismiss-\(memory.id)")
+                        .accessibilityIdentifier("review-dismiss-\(memory.id)")
                     }
-                }
-
-                if memory.state == "accepted" {
-                    HStack {
-                        Button("编辑记忆") { editing = true }
+                } else if memory.state == "accepted" {
+                    HStack(spacing: 8) {
+                        IOSInlineTextButton("编辑记忆", systemImage: "pencil") {
+                            editing = true
+                        }
                         .accessibilityIdentifier("review-edit-\(memory.id)")
-                        Button("移除", role: .destructive) { store.send(.reviewItem(itemId: memory.id, decision: .dismiss)) }
+                        IOSInlineTextButton("移除", systemImage: "trash", role: .destructive) {
+                            store.send(.reviewItem(itemId: memory.id, decision: .dismiss))
+                        }
                         .accessibilityIdentifier("review-dismiss-\(memory.id)")
                     }
                 } else if memory.state == "dismissed" {
-                    Button("恢复") { store.send(.reviewItem(itemId: memory.id, decision: .reset)) }
+                    IOSInlineTextButton("恢复", systemImage: "arrow.uturn.backward") {
+                        store.send(.reviewItem(itemId: memory.id, decision: .reset))
+                    }
                     .accessibilityIdentifier("review-reset-\(memory.id)")
                 }
+
                 if !memory.sources.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -144,7 +155,7 @@ struct IOSMemoryCard: View {
         }
         .sheet(isPresented: $editing) {
             IOSItemEditorSheet(store: store, memory: memory)
+                .tint(IOSColors.brand)
         }
     }
-
 }

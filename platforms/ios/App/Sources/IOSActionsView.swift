@@ -22,27 +22,40 @@ struct IOSActionsView: View {
         let activeMemories = store.memories.filter { $0.state == memoryFilter.rawValue }
 
         VStack(spacing: 0) {
-            Picker("行动分类", selection: $selectedSegment) {
-                ForEach(IOSActionsSegment.allCases) { segment in
-                    Text(segment.rawValue).tag(segment).accessibilityIdentifier("review-section-\(segment.rawValue)")
+            VStack(alignment: .leading, spacing: 6) {
+                Picker("行动分类", selection: $selectedSegment) {
+                    ForEach(IOSActionsSegment.allCases) { segment in
+                        Text(segment.rawValue).tag(segment).accessibilityIdentifier("review-section-\(segment.rawValue)")
+                    }
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        if selectedSegment == .tasks {
+                            ForEach(IOSTaskFilter.allCases, id: \.self) { filter in
+                                IOSFilterChip(filter.rawValue, selected: taskFilter == filter) {
+                                    taskFilter = filter
+                                }
+                            }
+                        } else {
+                            ForEach(IOSMemoryFilter.allCases, id: \.self) { filter in
+                                IOSFilterChip(filter.title, selected: memoryFilter == filter) {
+                                    memoryFilter = filter
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .accessibilityIdentifier("review-status-filter")
             }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
+            .frame(maxWidth: .infinity)
             .background(IOSColors.bgPanel)
 
-            if selectedSegment == .tasks {
-                Picker("待办状态", selection: $taskFilter) {
-                    ForEach(IOSTaskFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).padding(.horizontal, 16)
-                .accessibilityIdentifier("review-status-filter")
-            } else {
-                Picker("记忆状态", selection: $memoryFilter) {
-                    ForEach(IOSMemoryFilter.allCases, id: \.self) { Text($0.title).tag($0) }
-                }.pickerStyle(.segmented).padding(.horizontal, 16)
-                .accessibilityIdentifier("review-status-filter")
-            }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     switch selectedSegment {
@@ -74,13 +87,13 @@ struct IOSActionsView: View {
                 }
                 .frame(maxWidth: 760)
                 .padding(16)
+                .frame(maxWidth: .infinity)
             }
             .background(IOSColors.bgPanel)
         }
         .navigationTitle("行动")
         .navigationBarTitleDisplayMode(.inline)
     }
-
 }
 
 enum IOSTaskFilter: String, CaseIterable {

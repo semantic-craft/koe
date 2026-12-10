@@ -27,6 +27,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.semanticcraft.koe.core.CaptureMode
@@ -42,6 +43,8 @@ import com.semanticcraft.koe.ui.components.KoeFilterChip
 import com.semanticcraft.koe.ui.components.KoeModalSheet
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.components.StableList
+import com.semanticcraft.koe.ui.theme.KoeFontSizes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
 @Composable
@@ -87,7 +90,7 @@ internal fun QuickNoteWorkspaceScreen(
                 if (selection != null) KoePrimaryButton("归类所选", { assignIds = selectedIds }, enabled = selectedIds.isNotEmpty())
             }
         }
-        if (cards.isEmpty()) item { Text("此分类暂无闪记") }
+        if (cards.isEmpty()) item { Text("此分类暂无闪记", color = KoeTheme.colors.textMuted, fontSize = KoeFontSizes.sm) }
         cards.forEach { card ->
             item(key = "card-" + card.id) {
                 KoeCard {
@@ -95,11 +98,16 @@ internal fun QuickNoteWorkspaceScreen(
                         val ids = selection
                         if (ids == null) store.send(HostCommand.SelectQuickNoteRecord(card.id))
                         else selection = if (card.id in ids) ids - card.id else ids + card.id
-                    }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
+                    }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             WorkspaceTitle(card.title)
-                            Text(listOf(TimeLabel.date(card.createdAtEpochSec), card.project ?: "收件箱", card.status)
-                                .filter { it.isNotBlank() }.joinToString("  |  "), color = KoeTheme.colors.textSecondary)
+                            Text(
+                                text = listOf(TimeLabel.date(card.createdAtEpochSec), card.project ?: "收件箱", card.status)
+                                    .filter { it.isNotBlank() }.joinToString(" · "),
+                                color = KoeTheme.colors.textMuted,
+                                fontSize = KoeFontSizes.xs,
+                                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                            )
                         }
                         selection?.let { Checkbox(card.id in it, onCheckedChange = null) }
                     }
@@ -131,25 +139,33 @@ private fun LazyListScope.quickNoteDetail(
 ) {
     item { WorkspaceTitle("原文") }
     items(card.segments, key = { "segment-${card.id}-${it.id}" }) { TranscriptSegment(it) }
-    if (card.segments.isEmpty()) item { Text("暂无原文") }
+    if (card.segments.isEmpty()) item { Text("暂无原文", color = KoeTheme.colors.textMuted, fontSize = KoeFontSizes.sm) }
     item {
-        WorkspaceTitle("AI 分析")
-        card.gist?.let { Text(it) }
-        if (card.gist.isNullOrBlank() && card.topics.isEmpty()) Text("尚未生成分析")
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            WorkspaceTitle("AI 分析")
+            card.gist?.let { Text(it, color = KoeTheme.colors.textPrimary, fontSize = KoeFontSizes.sm) }
+            if (card.gist.isNullOrBlank() && card.topics.isEmpty()) {
+                Text("尚未生成分析", color = KoeTheme.colors.textMuted, fontSize = KoeFontSizes.sm)
+            }
+        }
     }
     items(card.topics) { topic ->
         KoeCard {
             WorkspaceTitle(topic.title)
-            Text(topic.summary)
+            Text(topic.summary, color = KoeTheme.colors.textSecondary, fontSize = KoeFontSizes.sm)
             WorkspaceSources(StableList(topic.sources), onOpenSource, "topic")
         }
     }
     if (card.nextSteps.isNotEmpty()) item { WorkspaceTitle("下一步") }
     items(card.nextSteps, key = { "step-" + it.id }) { WorkspaceReviewRow(store, it, onOpenSource) }
     item {
-        if (card.minutesStale) Text("原文已有更新，分析需要重新整理。")
-        if (card.canSummarize) KoePrimaryButton("重新整理", { store.send(HostCommand.Summarize(card.id)) })
-        KoePrimaryButton("打开详情", { onSelectRecord(card.id) }, isPrimary = false)
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (card.minutesStale) Text("原文已有更新，分析需要重新整理。", color = KoeTheme.colors.warning, fontSize = KoeFontSizes.xs)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (card.canSummarize) KoePrimaryButton("重新整理", { store.send(HostCommand.Summarize(card.id)) })
+                KoePrimaryButton("打开详情", { onSelectRecord(card.id) }, isPrimary = false)
+            }
+        }
     }
     item(key = "export-" + card.id) {
         WorkspaceExport(store, card.id, null, "${card.title}.md", "导出闪记 Markdown", "note-export-button")

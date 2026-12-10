@@ -10,10 +10,10 @@ public struct BeanDevicePopoverView: View {
     public var body: some View {
         let device = store.device
         let isPhoneOwner = store.today.picker?.beanControlOwner == "phone"
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: AppSpacing.md) {
+            HStack(spacing: AppSpacing.sm) {
                 Image(systemName: "waveform.badge.mic")
-                    .foregroundStyle(AppColors.accent)
+                    .foregroundStyle(AppColors.textPrimary)
                 Text(device.deviceName)
                     .font(.system(size: AppFontSizes.sm, weight: .semibold))
                     .foregroundStyle(AppColors.textPrimary)
@@ -28,7 +28,7 @@ public struct BeanDevicePopoverView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if device.connected && !isPhoneOwner {
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: AppSpacing.sm), GridItem(.flexible(), spacing: AppSpacing.sm)], spacing: AppSpacing.sm) {
                     telemetryTile(
                         label: "麦克风电量",
                         value: device.batteryPercent.map { device.charging ? "\($0)% 充电中" : "\($0)%" } ?? "—"
@@ -50,7 +50,10 @@ public struct BeanDevicePopoverView: View {
                     }
                 }
             )) {
-                Text(isPhoneOwner ? "手机接管" : "Mac 使用").frame(maxWidth: .infinity, alignment: .leading)
+                Text(isPhoneOwner ? "手机接管" : "Mac 使用")
+                    .font(.system(size: AppFontSizes.xs, weight: .medium))
+                    .foregroundStyle(AppColors.textPrimary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             .toggleStyle(.switch)
             .disabled(isPhoneOwner ? device.busy : !store.canReleaseToPhone)
@@ -73,14 +76,15 @@ public struct BeanDevicePopoverView: View {
                 .accessibilityLabel("启动时自动重连录音豆")
             }
         }
-        .padding(16)
+        .padding(AppSpacing.lg)
         .frame(width: 344)
-        .background(AppColors.surface0)
-        .preferredColorScheme(.light)
+        .background(AppColors.surfaceElevated)
+        .foregroundStyle(AppColors.textPrimary)
+        .tint(AppColors.brandAccent)
     }
 
     private func telemetryTile(label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: AppSpacing.xs) {
             Text(label)
                 .font(.system(size: AppFontSizes.xs))
                 .foregroundStyle(AppColors.textMuted)
@@ -92,7 +96,7 @@ public struct BeanDevicePopoverView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
+        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
     }
 
     private func statusLabel(device: DeviceSnapshot, isPhoneOwner: Bool) -> String {

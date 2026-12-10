@@ -1,8 +1,6 @@
 package com.semanticcraft.koe.ui.screens
 
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.text.selection.SelectionContainer
-import com.semanticcraft.koe.core.SourceSnapshot
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -13,20 +11,24 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Subject
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -35,27 +37,31 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.RecordDetailSnapshot
+import com.semanticcraft.koe.core.SourceSnapshot
 import com.semanticcraft.koe.core.SummarySectionItem
-import com.semanticcraft.koe.ui.components.StableList
 import com.semanticcraft.koe.core.TimeLabel
 import com.semanticcraft.koe.ui.components.KoeBadge
 import com.semanticcraft.koe.ui.components.KoeCard
 import com.semanticcraft.koe.ui.components.KoeEmptyState
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
+import com.semanticcraft.koe.ui.components.StableList
 import com.semanticcraft.koe.ui.leaves.AndroidPlayerBar
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
+import com.semanticcraft.koe.ui.theme.KoeShapes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 
 private enum class DetailTab(val label: String) {
     SUMMARY("纪要"),
@@ -151,7 +157,11 @@ fun RecordDetailScreen(
                     DetailTab.SUMMARY -> {
                         if (detail.minutesStale) item {
                             KoeCard {
-                                Text("原文已更新，当前纪要已过期。")
+                                Text(
+                                    text = "原文已更新，当前纪要已过期。",
+                                    color = colors.textSecondary,
+                                    fontSize = KoeFontSizes.sm,
+                                )
                                 KoePrimaryButton("重新整理", { store.send(HostCommand.Summarize(detail.id)) })
                             }
                         }
@@ -215,9 +225,8 @@ fun RecordDetailScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            Text(
-                                                text = TimeLabel.duration(segment.startMs),
-                                                modifier = Modifier.testTag("segment-time-" + segment.id).clickable {
+                                            Surface(
+                                                onClick = {
                                                     if (!store.navigation.value.hasPlayableDetailAsset) {
                                                         store.reportNativeError("这条记录没有可播放的音频。")
                                                     } else {
@@ -228,16 +237,29 @@ fun RecordDetailScreen(
                                                         }
                                                     }
                                                 },
-                                                color = colors.textMuted,
-                                                fontSize = KoeFontSizes.xs,
-                                                fontWeight = FontWeight.Medium,
-                                            )
+                                                shape = KoeShapes.pill,
+                                                color = colors.bgSubtle,
+                                                border = BorderStroke(0.5.dp, colors.border),
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .heightIn(min = 32.dp)
+                                                    .testTag("segment-time-" + segment.id),
+                                            ) {
+                                                Text(
+                                                    text = TimeLabel.duration(segment.startMs),
+                                                    color = colors.brand,
+                                                    fontSize = KoeFontSizes.xs,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                                )
+                                            }
                                             val speaker = segment.speaker
                                             if (!speaker.isNullOrBlank()) {
                                                 KoeBadge(text = speaker, tint = colors.textSecondary)
                                             }
                                             if (isFocused) {
-                                                KoeBadge(text = "定位段落", tint = colors.accent)
+                                                KoeBadge(text = "定位段落", tint = colors.brand)
                                             }
                                         }
                                         SelectionContainer {
@@ -290,6 +312,7 @@ fun RecordDetailScreen(
                                             color = colors.textMuted,
                                             fontSize = KoeFontSizes.xs,
                                             fontWeight = FontWeight.Medium,
+                                            style = TextStyle(fontFeatureSettings = KoeTabularDigits),
                                         )
                                         SelectionContainer {
                                             Text(
@@ -368,6 +391,7 @@ private fun DetailHeaderCard(
                     color = colors.textMuted,
                     fontSize = KoeFontSizes.xs,
                     fontWeight = FontWeight.Medium,
+                    style = TextStyle(fontFeatureSettings = KoeTabularDigits),
                 )
             }
 
@@ -379,9 +403,10 @@ private fun DetailHeaderCard(
             )
 
             Text(
-                text = "${TimeLabel.date(detail.createdAtEpochSec)}  |  ${detail.source}  |  ${detail.segments.size} 段原文",
+                text = "${TimeLabel.date(detail.createdAtEpochSec)} · ${detail.source} · ${detail.segments.size} 段原文",
                 color = colors.textMuted,
                 fontSize = KoeFontSizes.xs,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
             )
 
             FlowRow(
@@ -389,7 +414,11 @@ private fun DetailHeaderCard(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                KoePrimaryButton("重命名", { renaming = true }, Modifier.testTag("detail-rename"), isPrimary = false)
+                KoePrimaryButton(
+                    title = "整理纪要",
+                    isPrimary = true,
+                    onClick = { store.send(HostCommand.Summarize(detail.id)) },
+                )
                 KoePrimaryButton("问这条记录", {
                     if (actionInFlight) return@KoePrimaryButton
                     actionInFlight = true
@@ -401,17 +430,22 @@ private fun DetailHeaderCard(
                         }
                     }
                 }, Modifier.testTag("detail-ask"), enabled = !actionInFlight, isPrimary = false)
-                KoePrimaryButton("移入回收站", {
-                    if (actionInFlight || !detail.canTrash || store.navigation.value.savingRecordId == detail.id) return@KoePrimaryButton
-                    actionInFlight = true
-                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                        try {
-                            if (store.sendReturningErrorAsync(HostCommand.TrashRecord(detail.id)) == null) onTrashed()
-                        } finally {
-                            actionInFlight = false
-                        }
-                    }
-                }, Modifier.testTag("detail-trash"), enabled = !actionInFlight && detail.canTrash && navigation.savingRecordId != detail.id, isPrimary = false)
+                KoePrimaryButton(
+                    title = "导出",
+                    isPrimary = false,
+                    onClick = { store.bridgeActions.requestExportWorkspace(detail.id, null, "${detail.title}.md") },
+                    modifier = Modifier.testTag("detail-export-button"),
+                )
+            }
+
+            HorizontalDivider(thickness = 0.5.dp, color = colors.border.copy(alpha = 0.65f))
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                KoePrimaryButton("重命名", { renaming = true }, Modifier.testTag("detail-rename"), isPrimary = false)
                 if (detail.canRetranscribe) {
                     KoePrimaryButton(
                         title = "重新转写",
@@ -420,21 +454,28 @@ private fun DetailHeaderCard(
                     )
                 }
                 KoePrimaryButton(
-                    title = "整理纪要",
-                    isPrimary = false,
-                    onClick = { store.send(HostCommand.Summarize(detail.id)) },
-                )
-                KoePrimaryButton(
-                    title = "导出",
-                    isPrimary = false,
-                    onClick = { store.bridgeActions.requestExportWorkspace(detail.id, null, "${detail.title}.md") },
-                    modifier = Modifier.testTag("detail-export-button"),
-                )
-                KoePrimaryButton(
                     title = if (detail.archived) "取消归档" else "归档",
                     modifier = Modifier.testTag("detail-archive"),
                     isPrimary = false,
                     onClick = { store.send(HostCommand.SetRecordArchived(detail.id, !detail.archived)) },
+                )
+                KoePrimaryButton(
+                    title = "移入回收站",
+                    onClick = {
+                        if (actionInFlight || !detail.canTrash || store.navigation.value.savingRecordId == detail.id) return@KoePrimaryButton
+                        actionInFlight = true
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            try {
+                                if (store.sendReturningErrorAsync(HostCommand.TrashRecord(detail.id)) == null) onTrashed()
+                            } finally {
+                                actionInFlight = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("detail-trash"),
+                    isPrimary = false,
+                    enabled = !actionInFlight && detail.canTrash && navigation.savingRecordId != detail.id,
+                    isDestructive = true,
                 )
             }
         }

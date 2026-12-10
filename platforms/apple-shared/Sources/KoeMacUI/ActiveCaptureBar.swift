@@ -7,18 +7,43 @@ struct ActiveCaptureBar: View {
 
     var body: some View {
         if let capture = store.activeCapture {
-            HStack(spacing: 12) {
-                Image(systemName: capture.mode.icon)
-                    .foregroundStyle(capture.phase == "recording" ? AppColors.danger : AppColors.textSecondary)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("\(capture.mode.title)  \(phaseLabel(capture))")
-                        .font(.system(size: AppFontSizes.sm, weight: .semibold))
+            let isLive = capture.phase == "recording"
+            let content = HStack(spacing: AppSpacing.md) {
+                ZStack {
+                    if isLive {
+                        Circle()
+                            .fill(AppColors.brandLive.opacity(0.16))
+                            .frame(width: 28, height: 28)
+                    }
+                    Image(systemName: capture.mode.icon)
+                        .font(.system(size: AppFontSizes.sm, weight: .medium))
+                        .foregroundStyle(isLive ? AppColors.brandLive : AppColors.textSecondary)
+                }
+                .frame(width: 28, height: 28)
+                .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        if isLive {
+                            Circle()
+                                .fill(AppColors.brandLive)
+                                .frame(width: 6, height: 6)
+                        }
+                        Text("\(capture.mode.title)  \(phaseLabel(capture))")
+                            .font(.system(size: AppFontSizes.sm, weight: .semibold))
+                            .foregroundStyle(AppColors.textPrimary)
+                            .lineLimit(1)
+                    }
                     Text(capture.error ?? "\(capture.sourceLabel)  \(TimeLabel.duration(capture.durationMs))")
-                        .font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textSecondary)
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(capture.error == nil ? AppColors.textSecondary : AppColors.danger)
+                        .monospacedDigit()
+                        .lineLimit(1)
                 }
                 if !compact, let level = capture.level {
-                    ProgressView(value: level).frame(width: 68)
+                    ProgressView(value: level)
+                        .tint(AppColors.brandLive)
+                        .frame(width: 68)
                         .accessibilityLabel("麦克风电平")
                 }
                 Spacer(minLength: 4)
@@ -28,12 +53,14 @@ struct ActiveCaptureBar: View {
                         store.send(.navigate(section: "live_minutes"))
                     }
                 }
-                if capture.phase == "recording" && capture.actions.contains(.end) {
+                if isLive && capture.actions.contains(.end) {
                     KoeActionButton("标记重点", systemImage: "bookmark") { store.send(.markActiveCapture) }
                 }
                 let collapseExtras = compact && capture.actions.contains(.end)
                 ForEach(collapseExtras ? [.end] : capture.actions, id: \.self) { action in
-                    KoeActionButton(actionTitle(action)) { store.performCaptureAction(action) }
+                    KoeActionButton(actionTitle(action), isPrimary: action == .end) {
+                        store.performCaptureAction(action)
+                    }
                 }
                 if compact && (hasMinutes || (collapseExtras && capture.actions.count > 1)) {
                     Menu {
@@ -47,14 +74,29 @@ struct ActiveCaptureBar: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
+                            .foregroundStyle(AppColors.textSecondary)
                     }
                     .fixedSize()
                     .accessibilityLabel("更多录音操作")
                 }
             }
-            .padding(.horizontal, 22).padding(.vertical, 10)
-            .background(AppColors.bgSubtle)
-            .overlay(alignment: .top) { Rectangle().fill(AppColors.border).frame(height: 1) }
+            .padding(.horizontal, compact ? AppSpacing.lg : AppSpacing.page)
+            .padding(.vertical, AppSpacing.md)
+
+            Group {
+                if compact {
+                    content
+                        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: AppRadii.cardOuter)
+                                .stroke(isLive ? AppColors.brandAccent.opacity(0.40) : AppColors.border)
+                        )
+                } else {
+                    content
+                        .background(AppColors.surface1)
+                        .overlay(alignment: .top) { Rectangle().fill(AppColors.border).frame(height: 1) }
+                }
+            }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("active-capture-bar")
         }

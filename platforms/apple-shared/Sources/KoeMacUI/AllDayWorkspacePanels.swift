@@ -6,12 +6,13 @@ struct AllDayEventSpanCard: View {
 
     var body: some View {
         KoeCard {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: AppSpacing.md) {
+                HStack(spacing: AppSpacing.sm) {
                     Text(span.timeRangeLabel)
                         .font(.system(size: AppFontSizes.xs, weight: .semibold))
-                        .foregroundStyle(AppColors.accent)
+                        .foregroundStyle(AppColors.textPrimary)
                         .monospacedDigit()
+                        .lineLimit(1)
                     KoeBadge(TimeLabel.duration(span.durationMs), tint: AppColors.textSecondary)
                     if let sliceBadge = span.sliceBadgeText {
                         KoeBadge(sliceBadge, tint: AppColors.accent)
@@ -19,7 +20,7 @@ struct AllDayEventSpanCard: View {
                     ForEach(span.speakers, id: \.self) { speaker in
                         KoeBadge(speaker, tint: AppColors.textSecondary)
                     }
-                    Spacer()
+                    Spacer(minLength: 4)
                     if span.firstSegment != nil || span.primaryRecordId != nil {
                         KoeActionButton("回到原文", systemImage: "arrow.up.right") {
                             if let first = span.firstSegment {
@@ -36,13 +37,15 @@ struct AllDayEventSpanCard: View {
 
                 Text(span.title ?? "对话片段")
                     .font(.system(size: AppFontSizes.md, weight: .semibold))
+                    .foregroundStyle(AppColors.textPrimary)
 
                 if !span.summaryPoints.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 6) {
                         ForEach(span.summaryPoints, id: \.self) { point in
-                            Text("- \(point)")
+                            Text("· \(point)")
                                 .font(.system(size: AppFontSizes.sm))
                                 .foregroundStyle(AppColors.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 } else if !span.preview.isEmpty {
@@ -62,20 +65,20 @@ struct AllDayIntervalMarkerRow: View {
     let text: String
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: AppSpacing.sm) {
             Image(systemName: icon)
                 .font(.system(size: AppFontSizes.sm))
                 .foregroundStyle(tint)
             Text(text)
                 .font(.system(size: AppFontSizes.xs))
-                .foregroundStyle(AppColors.textMuted)
+                .foregroundStyle(AppColors.textSecondary)
                 .monospacedDigit()
             Spacer()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+        .padding(.horizontal, AppSpacing.md)
+        .padding(.vertical, AppSpacing.sm)
+        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
     }
 }
 
@@ -94,13 +97,14 @@ struct AllDayReviewColumn: View {
     @State private var selectedTab: AllDayReviewTab = .tasks
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: AppSpacing.lg) {
             KoeCard {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: AppSpacing.md) {
                     Text("集中复查")
                         .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .foregroundStyle(AppColors.textPrimary)
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: AppSpacing.sm) {
                         reviewTabPill(.tasks, title: "待办 (\(allDay.reviewTasks.count))")
                         reviewTabPill(.decisions, title: "决定 (\(allDay.reviewDecisions.count))")
                         reviewTabPill(.memories, title: "记忆 (\(allDay.reviewMemories.count))")
@@ -124,13 +128,14 @@ struct AllDayReviewColumn: View {
                                     Text(decision.text)
                                         .font(.system(size: AppFontSizes.sm))
                                         .foregroundStyle(AppColors.textPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                     ForEach(decision.sources) { source in
                                         SourceLink(source: source, store: store)
                                     }
                                 }
-                                .padding(10)
+                                .padding(AppSpacing.md)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
+                                .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
                             }
                         }
                     case .memories:
@@ -146,27 +151,31 @@ struct AllDayReviewColumn: View {
             }
 
             KoeCard {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: AppSpacing.md) {
                     Text("当日回顾")
                         .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .foregroundStyle(AppColors.textPrimary)
 
                     if let review = allDay.dailyReview {
                         Text(review.overview)
                             .font(.system(size: AppFontSizes.sm))
                             .foregroundStyle(AppColors.textPrimary)
+                            .lineSpacing(4)
+                            .fixedSize(horizontal: false, vertical: true)
 
                         if !review.highlights.isEmpty {
-                            VStack(alignment: .leading, spacing: 5) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 ForEach(review.highlights, id: \.self) { highlight in
-                                    Text("- \(highlight)")
+                                    Text("· \(highlight)")
                                         .font(.system(size: AppFontSizes.xs))
                                         .foregroundStyle(AppColors.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                         }
 
                         if !review.sources.isEmpty {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: AppSpacing.xs) {
                                 ForEach(review.sources) { source in
                                     SourceLink(source: source, store: store)
                                 }
@@ -188,9 +197,10 @@ struct AllDayReviewColumn: View {
             selectedTab = tab
         } label: {
             Text(title)
-                .font(.system(size: AppFontSizes.xs, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(isSelected ? AppColors.accent : AppColors.textMuted)
+                .font(.system(size: AppFontSizes.xs, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? AppColors.textPrimary : AppColors.textMuted)
                 .monospacedDigit()
+                .lineLimit(1)
                 .padding(.horizontal, 10)
                 .frame(minHeight: 30)
                 .background(
@@ -199,7 +209,7 @@ struct AllDayReviewColumn: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: AppRadii.control)
-                        .stroke(isSelected ? AppColors.accent.opacity(0.35) : AppColors.border)
+                        .stroke(isSelected ? AppColors.accent.opacity(0.45) : AppColors.border)
                 )
                 .contentShape(Rectangle())
         }

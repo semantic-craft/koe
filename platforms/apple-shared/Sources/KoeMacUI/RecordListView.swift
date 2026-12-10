@@ -142,7 +142,7 @@ struct RecordListView: View {
                         windowedRecordsContent
                     }
                 }
-                .padding(30)
+                .padding(AppSpacing.page)
             }
 
             if isManaging {
@@ -235,6 +235,8 @@ struct RecordListView: View {
                     )
                 }
             }
+            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
         }
     }
 
@@ -254,7 +256,7 @@ struct RecordListView: View {
             )
         } else {
             LazyVStack(spacing: 0) {
-                ForEach(filtered) { record in
+                ForEach(Array(filtered.enumerated()), id: \.element.id) { index, record in
                     RecordRow(
                         record: record,
                         store: store,
@@ -262,6 +264,7 @@ struct RecordListView: View {
                         isManaging: isManaging,
                         isSelected: selectedIds.contains(record.id),
                         isRenaming: renamingRecordId == record.id,
+                        showBottomDivider: index < filtered.count - 1,
                         renameDraft: $renameDraft,
                         onToggleSelect: { toggleSelection(record.id) },
                         onBeginRename: { beginRename(record) },
@@ -271,6 +274,8 @@ struct RecordListView: View {
                     )
                 }
             }
+            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
         }
         if store.recordWindow.hasMore {
             RecordWindowFooter(window: store.recordWindow) {
@@ -282,22 +287,18 @@ struct RecordListView: View {
     }
 
     private var headerBar: some View {
-        HStack(alignment: .top, spacing: 16) {
+        HStack(alignment: .top, spacing: AppSpacing.lg) {
             PageHeading(
                 title: "记录",
                 subtitle: "检索、排序、归类并清理每一条录音与资料。"
             )
-            Spacer(minLength: 12)
-            HStack(spacing: 8) {
+            Spacer(minLength: AppSpacing.md)
+            HStack(spacing: AppSpacing.sm) {
                 KoeActionButton("手动导入…", systemImage: "square.and.arrow.down", action: onImport)
                 KoeActionButton("回收站", systemImage: "trash") {
                     store.send(.navigate(section: "trash"))
                 }
                 if !store.records.isEmpty || store.recordWindow.totalLiveCount > 0 {
-                    Text(summaryMetaText)
-                        .font(.system(size: AppFontSizes.xs))
-                        .foregroundStyle(AppColors.textMuted)
-                        .monospacedDigit()
                     KoeActionButton(
                         isManaging ? "完成管理" : "批量管理",
                         systemImage: isManaging ? "checkmark" : "checklist",
@@ -312,14 +313,16 @@ struct RecordListView: View {
     }
 
     private var searchAndFilters: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: AppSpacing.md) {
+            HStack(spacing: AppSpacing.sm) {
+                HStack(spacing: AppSpacing.sm) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
-                    TextField("搜索全部历史标题、转写原文或项目名称", text: $searchQuery)
-                        .textFieldStyle(.roundedBorder)
+                    TextField("搜索标题、原文或项目", text: $searchQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: AppFontSizes.sm))
+                        .foregroundStyle(AppColors.textPrimary)
                         .focused($isSearchFocused)
                         .onSubmit {
                             isSearchFocused = false
@@ -334,16 +337,20 @@ struct RecordListView: View {
                                 store.sendAsync(.searchRecords(query: "", limit: 40))
                             }
                         } label: {
-                            Text("清除")
+                            Image(systemName: "xmark.circle.fill")
                                 .font(.system(size: AppFontSizes.xs))
-                                .foregroundStyle(AppColors.textSecondary)
-                                .padding(.horizontal, 8)
-                                .frame(minHeight: 30)
+                                .foregroundStyle(AppColors.textMuted)
+                                .frame(width: 24, height: 24)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
                     }
                 }
+                .padding(.horizontal, 10)
+                .frame(minHeight: 32)
+                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control))
+                .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
 
                 if !distinctProjects.isEmpty || selectedProjectFilter != .all {
                     RecordProjectFilterMenu(
@@ -355,24 +362,33 @@ struct RecordListView: View {
                 RecordSortOrderMenu(sortOrder: $sortOrder)
             }
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach([RecordFilterCategory.all, .meeting, .quickNote, .allDay, .inbox, .archived]) { category in
-                        RecordFilterPill(
-                            title: category == .meeting ? "会议纪要" : category.title,
-                            count: categoryCount(category),
-                            isSelected: selectedFilter == category
-                        ) {
-                            selectedFilter = category
+            HStack(spacing: AppSpacing.md) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: AppSpacing.sm) {
+                        ForEach([RecordFilterCategory.all, .meeting, .quickNote, .allDay, .inbox, .archived]) { category in
+                            RecordFilterPill(
+                                title: category == .meeting ? "会议纪要" : category.title,
+                                count: categoryCount(category),
+                                isSelected: selectedFilter == category
+                            ) {
+                                selectedFilter = category
+                            }
                         }
                     }
                 }
+                if !store.records.isEmpty || store.recordWindow.totalLiveCount > 0 {
+                    Text(summaryMetaText)
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textMuted)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
             }
             if let section = selectedFilter.workspaceSection {
-                Button("打开" + section.title + "工作区 ›") {
+                KoeInlineActionButton(title: "打开" + section.title + "工作区", trailingIcon: "arrow.up.right") {
                     store.send(.navigate(section: section.rawValue))
                 }
-                .buttonStyle(.borderless)
             }
         }
     }

@@ -35,6 +35,7 @@ struct IOSModeWorkspacesView: View {
             }
             .frame(maxWidth: route == .liveMinutes ? 1200 : 760)
             .padding(16)
+            .frame(maxWidth: .infinity)
         }
         .background(IOSColors.bgPanel)
         .navigationTitle(route.title)

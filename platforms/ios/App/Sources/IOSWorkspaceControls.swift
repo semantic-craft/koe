@@ -11,23 +11,40 @@ struct IOSWorkspaceCaptureHeader: View {
     let canStart: Bool
 
     var body: some View {
-        IOSCard {
+        IOSCard(borderColor: isActive ? IOSColors.live.opacity(0.4) : IOSColors.border) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .top) {
-                    Text(title).font(.headline)
+                HStack(alignment: .center, spacing: 8) {
+                    Text(title)
+                        .font(IOSFonts.headline)
+                        .foregroundStyle(IOSColors.textPrimary)
                     Spacer(minLength: 4)
-                    IOSBadge(status, tint: isActive ? IOSColors.success : IOSColors.textSecondary)
+                    IOSBadge(status, tint: isActive ? IOSColors.brand : IOSColors.textSecondary)
                 }
-                IOSCaptureSourceButton(store: store, title: source)
-                if isActive {
-                    IOSCaptureActionButtons(store: store, mode: mode, identifierPrefix: "workspace-capture")
-                } else {
-                    IOSPrimaryButton("开始\(mode.title)", systemImage: "mic.fill") {
-                        store.startCapture(mode, stayOnPage: true)
-                    }.disabled(!canStart)
-                    .accessibilityIdentifier("workspace-capture-start")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        IOSCaptureSourceButton(store: store, title: source)
+                        Spacer(minLength: 4)
+                        actionControl
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        IOSCaptureSourceButton(store: store, title: source)
+                        actionControl
+                    }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var actionControl: some View {
+        if isActive {
+            IOSCaptureActionButtons(store: store, mode: mode, identifierPrefix: "workspace-capture")
+        } else {
+            IOSPrimaryButton("开始\(mode.title)", systemImage: "mic.fill") {
+                store.startCapture(mode, stayOnPage: true)
+            }
+            .disabled(!canStart)
+            .accessibilityIdentifier("workspace-capture-start")
         }
     }
 }
@@ -43,12 +60,14 @@ struct IOSWorkspaceExport: View {
         IOSCard {
             VStack(alignment: .leading, spacing: 10) {
                 Toggle("附带 AI 分析", isOn: $includeAnalysis)
+                    .tint(IOSColors.brand)
                 Toggle("附带来源引用", isOn: $includeSources)
+                    .tint(IOSColors.brand)
                 IOSPrimaryButton(title, systemImage: "square.and.arrow.up", isPrimary: false) {
                     files.exportWorkspace(request(includeAnalysis, includeSources))
                 }
             }
-            .font(.subheadline)
+            .font(IOSFonts.subheadline)
         }
     }
 }
@@ -71,19 +90,25 @@ struct IOSWorkspaceReviewRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                IOSBadge(item.kind == "task" ? "待办" : "记忆")
+            HStack(spacing: 6) {
+                IOSBadge(item.kind == "task" ? "待办" : "记忆", tint: IOSColors.textSecondary)
                 if item.state == "proposed" {
                     IOSBadge("待确认", tint: IOSColors.warning)
                 } else if item.state == "accepted" {
                     IOSBadge(item.completed ? "已完成" : "已采纳", tint: IOSColors.success)
                 }
-                if let due = item.due { Text(due).font(.caption) }
+                if let due = item.due {
+                    Text(due)
+                        .font(IOSFonts.caption)
+                        .foregroundStyle(IOSColors.textMuted)
+                }
             }
             Text(item.text)
+                .font(IOSFonts.subheadline)
+                .foregroundStyle(IOSColors.textPrimary)
             IOSWorkspaceSources(sources: item.sources, onOpenSource: onOpenSource)
             if item.state == "proposed" {
-                HStack {
+                HStack(spacing: 8) {
                     IOSPrimaryButton("采纳") { store.send(.reviewItem(itemId: item.id, decision: .accept)) }
                     IOSPrimaryButton("忽略", isPrimary: false) { store.send(.reviewItem(itemId: item.id, decision: .dismiss)) }
                 }
@@ -106,13 +131,17 @@ struct IOSWorkspaceTranscript: View {
                 }
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack {
+                    HStack(spacing: 6) {
                         Text(TimeLabel.duration(segment.startMs)).monospacedDigit()
                         if let speaker = segment.speaker { Text(speaker) }
                         Image(systemName: "arrow.up.right")
                     }
-                    .font(.caption).foregroundStyle(IOSColors.accent)
-                    Text(segment.text).multilineTextAlignment(.leading)
+                    .font(IOSFonts.captionMedium)
+                    .foregroundStyle(IOSColors.brand)
+                    Text(segment.text)
+                        .font(IOSFonts.subheadline)
+                        .foregroundStyle(IOSColors.textPrimary)
+                        .multilineTextAlignment(.leading)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())

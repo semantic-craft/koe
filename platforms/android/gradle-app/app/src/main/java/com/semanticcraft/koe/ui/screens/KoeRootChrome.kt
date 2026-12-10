@@ -5,18 +5,23 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -27,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -40,6 +46,7 @@ import com.semanticcraft.koe.ui.leaves.AndroidActiveCaptureBar
 import com.semanticcraft.koe.ui.leaves.AndroidLiveCaptionBar
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 import kotlinx.coroutines.delay
 
@@ -72,20 +79,24 @@ internal fun DeviceStatusPill(
         onClick = onClick,
         shape = KoeShapes.pill,
         color = colors.bgSubtle,
-        border = BorderStroke(1.dp, colors.border),
-        modifier = Modifier.testTag("device-status-pill"),
+        border = BorderStroke(0.5.dp, colors.border),
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 36.dp)
+            .testTag("device-status-pill"),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Box(modifier = Modifier.size(7.dp).clip(KoeShapes.pill).background(dotColor))
+            Box(modifier = Modifier.size(8.dp).clip(KoeShapes.pill).background(dotColor))
             Text(
                 text = label,
                 color = colors.textPrimary,
                 fontSize = KoeFontSizes.xs,
                 fontWeight = FontWeight.SemiBold,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
                 maxLines = 1,
             )
         }
@@ -101,61 +112,105 @@ internal fun DockedBottomChrome(
     compact: Boolean = false,
 ) {
     val colors = KoeTheme.colors
+    val showCapture = navigation.activeCaptureMode != null && navigation.activeCaptureMode != workspace?.mode
+    val notice = navigation.notice
+    var dismissed by rememberSaveable(notice) { mutableStateOf(false) }
+    val showNotice = !notice.isNullOrBlank() && !dismissed
+    val hasAny = navigation.effectiveError != null || showNotice ||
+        navigation.hasLiveCaption || showCapture || navigation.undoTrash != null
+    if (!hasAny) return
 
-    Column(modifier = Modifier.fillMaxWidth().background(colors.bgPanel)) {
-        navigation.effectiveError?.let { errorMessage ->
-            Surface(
-                shape = KoeShapes.card,
-                color = colors.surface1,
-                border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.4f)),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-            ) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.surface0),
+    ) {
+        HorizontalDivider(thickness = 0.5.dp, color = colors.border)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            navigation.effectiveError?.let { errorMessage ->
+                Surface(
+                    shape = KoeShapes.control,
+                    color = colors.danger.copy(alpha = 0.08f),
+                    border = BorderStroke(0.5.dp, colors.danger.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.WarningAmber,
+                            contentDescription = null,
+                            tint = colors.danger,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = errorMessage,
+                            color = colors.textPrimary,
+                            fontSize = KoeFontSizes.xs,
+                            maxLines = if (compact) 1 else 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = { store.clearError() },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = "知道了",
+                                color = colors.danger,
+                                fontSize = KoeFontSizes.xs,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (showNotice) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = notice.orEmpty(),
+                        modifier = Modifier.weight(1f),
+                        color = colors.success,
+                        fontSize = KoeFontSizes.xs,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    IconButton(onClick = { dismissed = true }) {
+                        Icon(Icons.Outlined.Close, contentDescription = "关闭提示", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            if (compact && navigation.hasLiveCaption && showCapture) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = colors.danger, modifier = Modifier.size(18.dp))
-                    Text(
-                        text = errorMessage,
-                        color = colors.textPrimary,
-                        fontSize = KoeFontSizes.xs,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    KoePrimaryButton(title = "知道了", isPrimary = false, onClick = { store.clearError() })
+                    AndroidLiveCaptionBar(store, onOpenRecord, Modifier.weight(1f), compact = true)
+                    AndroidActiveCaptureBar(store, Modifier.weight(1f), workspace?.mode)
                 }
+            } else {
+                AndroidLiveCaptionBar(store, onOpenRecord, compact = compact)
+                AndroidActiveCaptureBar(store, workspaceMode = workspace?.mode)
             }
+            UndoTrashBar(store = store, undo = navigation.undoTrash)
         }
-
-        val notice = navigation.notice
-        var dismissed by rememberSaveable(notice) { mutableStateOf(false) }
-        if (!notice.isNullOrBlank() && !dismissed) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(start = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(notice, modifier = Modifier.weight(1f), color = colors.success, fontSize = KoeFontSizes.xs)
-                IconButton(onClick = { dismissed = true }) {
-                    Icon(Icons.Outlined.Close, contentDescription = "关闭提示")
-                }
-            }
-        }
-
-        val barPadding = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-        if (compact && navigation.hasLiveCaption && navigation.activeCaptureMode != null &&
-            navigation.activeCaptureMode != workspace?.mode
-        ) {
-            Row(verticalAlignment = Alignment.Bottom) {
-                AndroidLiveCaptionBar(store, onOpenRecord, Modifier.weight(1f).then(barPadding))
-                AndroidActiveCaptureBar(store, Modifier.weight(1f).then(barPadding), workspace?.mode)
-            }
-        } else {
-            AndroidLiveCaptionBar(store, onOpenRecord, barPadding)
-            AndroidActiveCaptureBar(store, barPadding, workspace?.mode)
-        }
-        UndoTrashBar(store = store, undo = navigation.undoTrash)
     }
 }
 
@@ -172,20 +227,21 @@ private fun UndoTrashBar(store: HostSessionStore, undo: UndoTrashSnapshot?) {
     }
 
     Surface(
-        shape = KoeShapes.card,
-        color = colors.surface1,
-        border = BorderStroke(1.dp, colors.border),
+        shape = KoeShapes.control,
+        color = colors.bgSubtle,
+        border = BorderStroke(0.5.dp, colors.border),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp)
             .testTag("undo-trash-bar"),
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
+            Icon(Icons.Outlined.DeleteOutline, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(16.dp))
             Text(
                 text = "已移入回收站  ${undo.title}",
                 color = colors.textPrimary,

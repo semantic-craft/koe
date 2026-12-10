@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.semanticcraft.koe.core.CaptureMode
@@ -30,6 +31,7 @@ import com.semanticcraft.koe.ui.components.KoeFilterChip
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.components.StableList
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
 @Composable
@@ -38,6 +40,7 @@ internal fun AllDayWorkspaceScreen(
     onOpenCaptureSource: () -> Unit, modifier: Modifier = Modifier,
 ) {
     val workspace by store.allDayWorkspace.collectAsStateWithLifecycle()
+    val colors = KoeTheme.colors
     val date = workspace.selectedDate
     val status = when {
         workspace.isPaused -> "已暂停"
@@ -49,7 +52,14 @@ internal fun AllDayWorkspaceScreen(
             WorkspaceHeader(store, CaptureMode.ALL_DAY, date, workspace.sourceLabel, status,
                 workspace.isActive, workspace.canStart, onOpenCaptureSource)
         }
-        item { Text("事件 ${workspace.eventCount}  |  已录 ${TimeLabel.duration(workspace.totalRecordedMs)}  |  暂停 ${workspace.pauseCount}  |  空档 ${workspace.gapCount}") }
+        item {
+            Text(
+                text = "事件 ${workspace.eventCount} · 已录 ${TimeLabel.duration(workspace.totalRecordedMs)} · 暂停 ${workspace.pauseCount} · 空档 ${workspace.gapCount}",
+                color = colors.textMuted,
+                fontSize = KoeFontSizes.xs,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+            )
+        }
         if (workspace.availableDates.isNotEmpty()) item {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 workspace.availableDates.forEach { day ->
@@ -64,8 +74,8 @@ internal fun AllDayWorkspaceScreen(
             item {
                 KoeCard {
                     WorkspaceTitle("每日回顾")
-                    Text(review.overview)
-                    review.highlights.forEach { Text(it) }
+                    Text(review.overview, color = colors.textPrimary, fontSize = KoeFontSizes.sm)
+                    review.highlights.forEach { Text(it, color = colors.textSecondary, fontSize = KoeFontSizes.xs) }
                     WorkspaceSources(StableList(review.sources), onOpenSource)
                 }
             }
@@ -73,7 +83,7 @@ internal fun AllDayWorkspaceScreen(
         if (workspace.reviewDecisions.isNotEmpty()) item { WorkspaceTitle("当日决定") }
         items(workspace.reviewDecisions, key = { "decision-" + it.id }) { decision ->
             KoeCard {
-                Text(decision.text)
+                Text(decision.text, color = colors.textPrimary, fontSize = KoeFontSizes.sm)
                 WorkspaceSources(StableList(decision.sources), onOpenSource)
             }
         }
@@ -87,18 +97,30 @@ internal fun AllDayWorkspaceScreen(
         items(workspace.spans, key = { "span-" + it.id }) { span ->
             if (span.kind == "pause" || span.kind == "unrecorded_gap") {
                 Column(Modifier.fillMaxWidth().testTag("span-" + span.id)) {
-                    HorizontalDivider()
-                    Text(span.statusSummaryLabel(), Modifier.padding(vertical = 4.dp),
-                        color = KoeTheme.colors.textMuted, fontSize = KoeFontSizes.xs)
+                    HorizontalDivider(thickness = 0.5.dp, color = colors.border)
+                    Text(
+                        text = span.statusSummaryLabel(),
+                        modifier = Modifier.padding(vertical = 4.dp),
+                        color = colors.textMuted,
+                        fontSize = KoeFontSizes.xs,
+                        style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                    )
                 }
             } else {
                 KoeCard {
                     WorkspaceTitle(span.title ?: "对话事件")
-                    Text(span.statusSummaryLabel())
-                    if (span.speakers.isNotEmpty()) Text(span.speakers.joinToString("、"))
+                    Text(
+                        text = span.statusSummaryLabel(),
+                        color = colors.textMuted,
+                        fontSize = KoeFontSizes.xs,
+                        style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                    )
+                    if (span.speakers.isNotEmpty()) {
+                        Text(span.speakers.joinToString("、"), color = colors.textSecondary, fontSize = KoeFontSizes.xs)
+                    }
                     span.sliceBadgeText?.let { KoeBadge(it) }
-                    span.summaryPoints.forEach { Text(it) }
-                    if (span.preview.isNotBlank()) Text(span.preview, color = KoeTheme.colors.textSecondary)
+                    span.summaryPoints.forEach { Text(it, color = colors.textPrimary, fontSize = KoeFontSizes.sm) }
+                    if (span.preview.isNotBlank()) Text(span.preview, color = colors.textSecondary, fontSize = KoeFontSizes.xs)
                     val source = span.firstSegment
                     val recordId = span.primaryRecordId ?: span.recordId
                     if (source != null || recordId != null) {

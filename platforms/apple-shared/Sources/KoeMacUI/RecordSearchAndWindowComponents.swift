@@ -143,10 +143,10 @@ struct RecordWindowFooter: View {
             Spacer(minLength: 8)
             KoeActionButton("加载更早记录", systemImage: "clock.arrow.circlepath", action: onLoadOlder)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+        .padding(.horizontal, AppSpacing.lg)
+        .padding(.vertical, AppSpacing.md)
+        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
     }
 }
 
@@ -172,13 +172,14 @@ struct RecordProjectFilterMenu: View {
             }
             .font(.system(size: AppFontSizes.xs, weight: .medium))
             .foregroundStyle(AppColors.textPrimary)
-            .padding(.horizontal, 11)
-            .frame(minHeight: 32)
-            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
         }
         .menuStyle(.borderlessButton)
+        .tint(AppColors.textPrimary)
         .fixedSize()
+        .padding(.horizontal, 10)
+        .frame(minHeight: 32)
+        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
     }
 }
 
@@ -205,13 +206,14 @@ struct RecordSortOrderMenu: View {
             }
             .font(.system(size: AppFontSizes.xs, weight: .medium))
             .foregroundStyle(AppColors.textPrimary)
-            .padding(.horizontal, 11)
-            .frame(minHeight: 32)
-            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
         }
         .menuStyle(.borderlessButton)
+        .tint(AppColors.textPrimary)
         .fixedSize()
+        .padding(.horizontal, 10)
+        .frame(minHeight: 32)
+        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
     }
 }
 
@@ -267,17 +269,17 @@ struct RecordFilterPill: View {
                     Text("\(count)").monospacedDigit()
                 }
             }
-            .font(.system(size: AppFontSizes.xs, weight: isSelected ? .medium : .regular))
-            .foregroundStyle(isSelected ? AppColors.accent : AppColors.textMuted)
-            .padding(.horizontal, 11)
+            .font(.system(size: AppFontSizes.xs, weight: isSelected ? .semibold : .regular))
+            .foregroundStyle(isSelected ? AppColors.textPrimary : AppColors.textMuted)
+            .padding(.horizontal, AppSpacing.md)
             .frame(minHeight: 30)
             .background(
-                isSelected ? AppColors.accentSoft : AppColors.bgSubtle,
+                isSelected ? AppColors.accentSoft : AppColors.surface1,
                 in: RoundedRectangle(cornerRadius: AppRadii.control)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: AppRadii.control)
-                    .stroke(isSelected ? AppColors.accent.opacity(0.35) : AppColors.border)
+                    .stroke(isSelected ? AppColors.accent.opacity(0.45) : AppColors.border)
             )
             .contentShape(Rectangle())
         }

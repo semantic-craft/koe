@@ -36,13 +36,10 @@ struct IOSQuickNoteWorkspaceView: View {
     }
 
     private func filterButton(_ title: String, _ value: QuickNoteFilterSelection) -> some View {
-        Button(title) {
+        IOSFilterChip(title, selected: filter == value) {
             filter = value
             selection = nil
         }
-        .buttonStyle(.bordered)
-        .tint(filter == value ? IOSColors.accent : IOSColors.textSecondary)
-        .accessibilityAddTraits(filter == value ? .isSelected : [])
     }
 
     @ViewBuilder
@@ -95,7 +92,7 @@ struct IOSQuickNoteCardList: View {
 
     var body: some View {
         HStack {
-            Button(selection != nil ? "取消多选" : "多选") {
+            IOSInlineTextButton(selection != nil ? "取消多选" : "多选", systemImage: selection != nil ? "xmark" : "checklist") {
                 selection = selection == nil ? [] : nil
             }
             if let selectedIDs = selection {
@@ -133,15 +130,21 @@ struct IOSQuickNoteCardList: View {
                 } label: {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(card.title).font(.headline)
-                            Text("\(TimeLabel.date(card.createdAtEpochSec))  |  \(card.project ?? "收件箱")  |  \(card.status)")
-                                .font(.caption).foregroundStyle(.secondary)
+                            Text(card.title)
+                                .font(IOSFonts.headline)
+                                .foregroundStyle(IOSColors.textPrimary)
+                            Text("\(TimeLabel.date(card.createdAtEpochSec))  ·  \(card.project ?? "收件箱")  ·  \(card.status)")
+                                .font(IOSFonts.caption)
+                                .foregroundStyle(IOSColors.textMuted)
                         }
                         Spacer()
                         if let selectedIDs = selection {
                             Image(systemName: selectedIDs.contains(card.id) ? "checkmark.circle.fill" : "circle")
+                                .foregroundStyle(selectedIDs.contains(card.id) ? IOSColors.brand : IOSColors.textMuted)
                         } else if inspectedID == card.id {
-                            Image(systemName: "checkmark").foregroundStyle(IOSColors.accent)
+                            Image(systemName: "checkmark")
+                                .font(IOSFonts.footnoteSemibold)
+                                .foregroundStyle(IOSColors.brand)
                         }
                     }
                     .contentShape(Rectangle())
@@ -174,7 +177,7 @@ struct IOSProjectMenu: View {
             .accessibilityIdentifier("project-new")
             Button("移回收件箱") { assign(nil) }
         } label: {
-            Label(title, systemImage: "folder")
+            IOSMenuPillLabel(title: title, systemImage: "folder")
         }
         .accessibilityIdentifier(identifier)
         .alert("新建项目", isPresented: $creating) {

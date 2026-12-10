@@ -23,11 +23,13 @@ public struct SettingsDoctorView: View {
         let provider = store.settings.provider
         let speech = store.settings.speech
         ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
+            VStack(alignment: .leading, spacing: AppSpacing.xl) {
                 Picker("设置", selection: $tab) {
                     ForEach(SettingsTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }
-                .labelsHidden().pickerStyle(.segmented).frame(maxWidth: 420)
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .fixedSize()
                 switch tab {
                 case .hardware:
                     CaptureView(store: store)
@@ -44,8 +46,8 @@ public struct SettingsDoctorView: View {
                     }
                 }
             }
-            .padding(30)
-            .frame(maxWidth: 880, alignment: .leading)
+            .padding(AppSpacing.page)
+            .frame(maxWidth: 920, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onChange(of: store.navigation.section) { _, section in
@@ -82,10 +84,10 @@ public struct SettingsDoctorView: View {
             presetChip("DeepSeek 官方全套", id: "deepseek-full", active: matched == "deepseek-full")
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+        .padding(.horizontal, AppSpacing.md)
+        .padding(.vertical, AppSpacing.sm)
+        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
     }
 
     private func presetChip(_ title: String, id: String, active: Bool) -> some View {
@@ -98,9 +100,9 @@ public struct SettingsDoctorView: View {
             Text(title)
                 .font(.system(size: AppFontSizes.xs, weight: .medium))
                 .foregroundStyle(active ? AppColors.onAccent : AppColors.textSecondary)
-                .padding(.horizontal, 11)
+                .padding(.horizontal, 12)
                 .frame(minHeight: 28)
-                .background(active ? AppColors.accent : AppColors.surface0, in: Capsule())
+                .background(active ? AppColors.accent : AppColors.bgSubtle, in: Capsule())
                 .overlay(Capsule().stroke(active ? AppColors.accent : AppColors.border))
                 .contentShape(Rectangle())
         }

@@ -16,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -26,6 +27,7 @@ import com.semanticcraft.koe.ui.components.KoeBadge
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
 @Composable
@@ -58,7 +60,12 @@ internal fun DeviceFilesSection(device: DeviceSnapshot, store: HostSessionStore,
 
         if ((device.busy && device.transferPhase == "pulling_offline") || device.files.any { it.downloading }) {
             val ratio = device.progress.coerceIn(0.0, 1.0).toFloat()
-            Text("${(ratio * 100).roundToInt()}%")
+            Text(
+                text = "${(ratio * 100).roundToInt()}%",
+                color = colors.textSecondary,
+                fontSize = KoeFontSizes.xs,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+            )
             DeviceProgress(ratio, "transfer-progress")
         }
         if (device.files.isEmpty()) {
@@ -97,6 +104,7 @@ internal fun DeviceFilesSection(device: DeviceSnapshot, store: HostSessionStore,
                                 text = TimeLabel.duration(file.durationMs),
                                 color = colors.textMuted,
                                 fontSize = KoeFontSizes.xs,
+                                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
                             )
                         }
                         if (file.synced) {
@@ -124,5 +132,11 @@ internal fun DeviceFilesSection(device: DeviceSnapshot, store: HostSessionStore,
 
 @Composable
 internal fun DeviceProgress(ratio: Float, tag: String) {
-    LinearProgressIndicator(progress = { ratio.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth().testTag(tag))
+    val colors = KoeTheme.colors
+    LinearProgressIndicator(
+        progress = { ratio.coerceIn(0f, 1f) },
+        color = colors.brand,
+        trackColor = colors.surfaceContainerHigh,
+        modifier = Modifier.fillMaxWidth().testTag(tag),
+    )
 }

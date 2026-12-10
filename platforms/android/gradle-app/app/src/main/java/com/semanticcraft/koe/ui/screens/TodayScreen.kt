@@ -1,5 +1,6 @@
 package com.semanticcraft.koe.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,6 +10,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -17,7 +20,10 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Summarize
 import androidx.compose.material3.Icon
@@ -27,6 +33,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,16 +41,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,7 +68,10 @@ import com.semanticcraft.koe.ui.components.KoeInfoTip
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 
 @Composable
 fun TodayScreen(
@@ -136,7 +146,7 @@ internal fun QuickNoteComposer(store: HostSessionStore) {
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Icon(
-                    imageVector = Icons.Outlined.Bolt,
+                    imageVector = Icons.Outlined.EditNote,
                     contentDescription = null,
                     tint = colors.accent,
                     modifier = Modifier.size(18.dp),
@@ -202,11 +212,11 @@ internal fun QuickNoteComposer(store: HostSessionStore) {
 private fun TodayHeaderCard(today: TodaySlice, onOpenCaptureSource: () -> Unit) {
     val colors = KoeTheme.colors
     KoeCard(shape = KoeShapes.largeCard) {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
                     text = "模式选择",
@@ -219,24 +229,62 @@ private fun TodayHeaderCard(today: TodaySlice, onOpenCaptureSource: () -> Unit) 
                     message = "三种模式共享本地录音与转写引擎，按场景独立组织内容。进入工作区不会自动开始录音。",
                 )
                 Spacer(modifier = Modifier.weight(1f))
-                KoeBadge(
-                    text = today.picker?.sourceBadge ?: today.captureSelectedBadge,
-                    tint = colors.accent,
-                )
+                Surface(
+                    onClick = onOpenCaptureSource,
+                    shape = KoeShapes.pill,
+                    color = colors.bgSubtle,
+                    border = BorderStroke(0.5.dp, colors.border),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .heightIn(min = 36.dp)
+                        .testTag("today-capture-source-button"),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Mic,
+                            contentDescription = null,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = today.picker?.sourceLabel ?: today.captureSelectedLabel,
+                            color = colors.textPrimary,
+                            fontSize = KoeFontSizes.xs,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Icon(
+                            imageVector = Icons.Outlined.KeyboardArrowDown,
+                            contentDescription = null,
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
             }
 
-            KoePrimaryButton(
-                title = today.picker?.sourceLabel ?: today.captureSelectedLabel,
-                onClick = onOpenCaptureSource,
-                isPrimary = false,
-                modifier = Modifier.testTag("today-capture-source-button"),
-            )
-
-            Text(
-                text = "共 ${today.recordCount} 条记录  |  待确认行动 ${today.proposedActionCount} 项",
-                color = colors.textMuted,
-                fontSize = KoeFontSizes.xs,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "共 ${today.recordCount} 条记录 · 待确认行动 ${today.proposedActionCount} 项",
+                    color = colors.textMuted,
+                    fontSize = KoeFontSizes.xs,
+                    style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                    modifier = Modifier.weight(1f),
+                )
+                KoeBadge(
+                    text = today.picker?.sourceBadge ?: today.captureSelectedBadge,
+                    tint = colors.textSecondary,
+                )
+            }
         }
     }
 }
@@ -248,7 +296,9 @@ private fun ModePickerCard(
     onEnterWorkspace: () -> Unit,
 ) {
     val colors = KoeTheme.colors
-    KoeCard {
+    KoeCard(
+        borderColor = if (card.isSessionActive) colors.brand.copy(alpha = 0.4f) else colors.border,
+    ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -257,14 +307,14 @@ private fun ModePickerCard(
             ) {
                 Surface(
                     shape = KoeShapes.control,
-                    color = colors.bgSubtle,
+                    color = if (card.isSessionActive) colors.brandSoft else colors.bgSubtle,
                     modifier = Modifier.size(36.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = modeIconFor(card.id),
                             contentDescription = null,
-                            tint = colors.accent,
+                            tint = if (card.isSessionActive) colors.brand else colors.accent,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -288,19 +338,18 @@ private fun ModePickerCard(
                         )
                         KoeBadge(
                             text = card.statusBadge,
-                            tint = if (card.isSessionActive) colors.success else colors.textSecondary,
+                            tint = if (card.isSessionActive) colors.brand else colors.textSecondary,
                         )
                     }
                     Text(
                         text = card.metricText,
                         color = colors.textMuted,
                         fontSize = KoeFontSizes.xs,
+                        style = TextStyle(fontFeatureSettings = KoeTabularDigits),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-
-                KoeInfoTip(title = card.title, message = card.subtitle)
             }
 
             Text(
@@ -325,10 +374,11 @@ private fun ModePickerCard(
                         onCheckedChange = { onToggle() },
                         enabled = card.canToggleSession,
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = colors.onAccent,
-                            checkedTrackColor = colors.accent,
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = colors.brand,
                             uncheckedThumbColor = colors.textMuted,
                             uncheckedTrackColor = colors.bgSubtle,
+                            uncheckedBorderColor = colors.border,
                         ),
                         modifier = Modifier
                             .testTag("mode-switch-${card.id}")
@@ -338,7 +388,7 @@ private fun ModePickerCard(
                     )
                     Text(
                         text = if (card.isSessionActive) "录音中" else "待机",
-                        color = colors.textSecondary,
+                        color = if (card.isSessionActive) colors.brand else colors.textSecondary,
                         fontSize = KoeFontSizes.xs,
                         fontWeight = FontWeight.Medium,
                     )

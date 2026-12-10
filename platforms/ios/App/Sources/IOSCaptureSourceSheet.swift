@@ -10,14 +10,14 @@ struct IOSCaptureSourceButton: View {
         Button {
             showingSources = true
         } label: {
-            Label(title, systemImage: "mic")
-                .font(.subheadline)
-                .multilineTextAlignment(.leading)
+            IOSMenuPillLabel(title: title, systemImage: "mic")
         }
+        .buttonStyle(.plain)
         .accessibilityIdentifier("capture-source-picker")
         .accessibilityHint("选择录音输入源")
         .sheet(isPresented: $showingSources) {
             IOSCaptureSourceSheet(store: store)
+                .tint(IOSColors.brand)
         }
     }
 }
@@ -29,23 +29,38 @@ struct IOSCaptureSourceSheet: View {
 
     private var studio: CaptureStudioSnapshot { store.captureStudio.studio }
     private var effectiveSource: String { studio.activeSource ?? studio.selectedSource }
+    private var isAutoMode: Bool { studio.selectionMode == "auto" }
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    sourceRow("自动优先", key: "auto", selected: studio.selectionMode == "auto")
-                    sourceRow("Soundcore Work 录音豆", key: "bean", selected: effectiveSource == "bean")
+                    sourceRow("自动优先", key: "auto", selected: isAutoMode, showsActiveBadge: false)
+                    sourceRow(
+                        "Soundcore Work 录音豆",
+                        key: "bean",
+                        selected: !isAutoMode && effectiveSource == "bean",
+                        showsActiveBadge: isAutoMode && effectiveSource == "bean"
+                    )
                     if studio.inputs.isEmpty {
-                        sourceRow("系统默认麦克风", key: "system_default", selected: effectiveSource == "system_default")
+                        sourceRow(
+                            "系统默认麦克风",
+                            key: "system_default",
+                            selected: !isAutoMode && effectiveSource == "system_default",
+                            showsActiveBadge: isAutoMode && effectiveSource == "system_default"
+                        )
                     }
                     ForEach(studio.inputs) { input in
-                        sourceRow(input.name, key: input.sourceKey,
-                                  selected: effectiveSource == input.sourceKey || (effectiveSource == "system_default" && input.isDefault),
-                                  detail: input.isDefault ? "\(input.badge)  |  系统默认" : input.badge)
+                        let matchesInput = effectiveSource == input.sourceKey
+                            || (effectiveSource == "system_default" && input.isDefault)
+                        sourceRow(
+                            input.name,
+                            key: input.sourceKey,
+                            selected: !isAutoMode && matchesInput,
+                            showsActiveBadge: isAutoMode && matchesInput,
+                            detail: input.isDefault ? "\(input.badge) · 系统默认" : input.badge
+                        )
                     }
-                } header: {
-                    Text("录音输入源")
                 } footer: {
                     if store.captureStudio.isRecordingLocked {
                         Text("正在录音，请先结束当前录音再切换输入源。")
@@ -63,34 +78,59 @@ struct IOSCaptureSourceSheet: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(IOSColors.bgPanel)
             .navigationTitle("录音输入源")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() }.accessibilityIdentifier("source-sheet-close") }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                        .accessibilityIdentifier("source-sheet-close")
+                }
             }
         }
-        .presentationDetents([.medium, .large])
+        .tint(IOSColors.brand)
+        .presentationDetents([.fraction(0.76), .large])
         .presentationDragIndicator(.visible)
+        .presentationBackground(IOSColors.bgPanel)
     }
 
-    private func sourceRow(_ title: String, key: String, selected: Bool, detail: String? = nil) -> some View {
+    private func sourceRow(
+        _ title: String,
+        key: String,
+        selected: Bool,
+        showsActiveBadge: Bool,
+        detail: String? = nil
+    ) -> some View {
         Button {
             selectionError = store.sendReturningError(.selectCaptureSource(source: key))
         } label: {
-            HStack {
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title)
-                    if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+                        .font(IOSFonts.subheadlineMedium)
+                        .foregroundStyle(IOSColors.textPrimary)
+                    if let detail {
+                        Text(detail)
+                            .font(IOSFonts.caption)
+                            .foregroundStyle(IOSColors.textMuted)
+                    }
                 }
                 Spacer()
                 if selected {
-                    Image(systemName: "checkmark").foregroundStyle(IOSColors.accent)
+                    Image(systemName: "checkmark")
+                        .font(IOSFonts.footnoteSemibold)
+                        .foregroundStyle(IOSColors.brand)
+                } else if showsActiveBadge {
+                    IOSBadge("当前生效", tint: IOSColors.brand)
                 }
             }
+            .frame(minHeight: 36)
+            .contentShape(Rectangle())
         }
-        .foregroundStyle(.primary)
+        .foregroundStyle(IOSColors.textPrimary)
         .disabled(store.captureStudio.isRecordingLocked)
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAddTraits((selected || showsActiveBadge) ? .isSelected : [])
         .accessibilityIdentifier("source-\(key)")
     }
 }
