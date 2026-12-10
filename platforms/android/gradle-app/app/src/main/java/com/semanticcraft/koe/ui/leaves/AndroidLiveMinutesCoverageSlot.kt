@@ -10,6 +10,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -19,6 +20,7 @@ import com.semanticcraft.koe.core.TimeLabel
 import com.semanticcraft.koe.ui.components.KoeBadge
 import com.semanticcraft.koe.ui.components.KoeCard
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
 @Composable
@@ -97,13 +99,15 @@ private fun CoverageMetricCard(
             Text(
                 text = primary,
                 color = colors.textPrimary,
-                fontSize = KoeFontSizes.md,
+                fontSize = KoeFontSizes.lg,
                 fontWeight = FontWeight.SemiBold,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
             )
             Text(
                 text = detail,
                 color = colors.textSecondary,
                 fontSize = KoeFontSizes.xs,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )

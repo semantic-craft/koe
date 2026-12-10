@@ -23,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -299,10 +300,11 @@ private fun SettingsToggleRow(
             onCheckedChange = onCheckedChange,
             modifier = Modifier.testTag(switchTestTag),
             colors = SwitchDefaults.colors(
-                checkedThumbColor = colors.onAccent,
-                checkedTrackColor = colors.accent,
+                checkedThumbColor = Color.White,
+                checkedTrackColor = colors.brand,
                 uncheckedThumbColor = colors.textMuted,
                 uncheckedTrackColor = colors.bgSubtle,
+                uncheckedBorderColor = colors.border,
             ),
         )
     }
@@ -318,8 +320,8 @@ private fun QwenAsrOptionRow(
     Surface(
         onClick = onClick,
         shape = KoeShapes.control,
-        color = if (selected) colors.accentSoft else colors.surface0,
-        border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+        color = if (selected) colors.accentSoft else colors.bgSubtle,
+        border = BorderStroke(if (selected) 1.dp else 0.5.dp, if (selected) colors.brand else colors.border),
         modifier = Modifier.fillMaxWidth().testTag("settings-asr-option-${option.id}"),
     ) {
         Row(
@@ -330,7 +332,7 @@ private fun QwenAsrOptionRow(
             Icon(
                 imageVector = if (selected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
                 contentDescription = null,
-                tint = if (selected) colors.accent else colors.textMuted,
+                tint = if (selected) colors.brand else colors.textMuted,
                 modifier = Modifier.size(18.dp),
             )
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -362,7 +364,7 @@ private fun DeepSeekLlmOptionCard(
         onClick = onClick,
         shape = KoeShapes.control,
         color = if (selected) colors.accentSoft else colors.bgSubtle,
-        border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+        border = BorderStroke(if (selected) 1.dp else 0.5.dp, if (selected) colors.brand else colors.border),
         modifier = Modifier.fillMaxWidth().testTag("settings-llm-option-${option.id}"),
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -378,7 +380,7 @@ private fun DeepSeekLlmOptionCard(
                 Icon(
                     imageVector = if (selected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
                     contentDescription = null,
-                    tint = if (selected) colors.accent else colors.textMuted,
+                    tint = if (selected) colors.brand else colors.textMuted,
                     modifier = Modifier.size(18.dp),
                 )
             }

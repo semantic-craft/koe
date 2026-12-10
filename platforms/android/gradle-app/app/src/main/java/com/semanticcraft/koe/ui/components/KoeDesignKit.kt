@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -30,6 +31,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -46,6 +48,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTagsAsResourceId
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -54,6 +57,7 @@ import com.semanticcraft.koe.core.SourceSnapshot
 import com.semanticcraft.koe.core.TimeLabel
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
 @Immutable
@@ -66,18 +70,26 @@ fun KoeCard(
     containerColor: Color = KoeTheme.colors.surface1,
     borderColor: Color = KoeTheme.colors.border,
     contentPadding: PaddingValues = PaddingValues(16.dp),
+    verticalArrangement: Arrangement.Vertical = Arrangement.spacedBy(8.dp),
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    val defaultBorder = KoeTheme.colors.border
+    val stroke = if (borderColor == defaultBorder) {
+        BorderStroke(0.5.dp, borderColor.copy(alpha = 0.7f))
+    } else {
+        BorderStroke(1.dp, borderColor)
+    }
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = shape,
         color = containerColor,
-        border = BorderStroke(1.dp, borderColor),
+        border = stroke,
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(contentPadding),
+            verticalArrangement = verticalArrangement,
             content = content,
         )
     }
@@ -99,6 +111,7 @@ fun KoeBadge(
             color = tint,
             fontSize = KoeFontSizes.xs,
             fontWeight = FontWeight.Medium,
+            style = TextStyle(fontFeatureSettings = KoeTabularDigits),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -114,19 +127,43 @@ fun KoePrimaryButton(
     icon: ImageVector? = null,
     isPrimary: Boolean = true,
     enabled: Boolean = true,
+    isDestructive: Boolean = false,
 ) {
     val colors = KoeTheme.colors
+    val borderStroke = when {
+        isPrimary -> null
+        isDestructive -> BorderStroke(
+            0.5.dp,
+            if (enabled) colors.danger.copy(alpha = 0.45f) else colors.border.copy(alpha = 0.4f),
+        )
+        else -> BorderStroke(
+            0.5.dp,
+            if (enabled) colors.border else colors.border.copy(alpha = 0.4f),
+        )
+    }
+    val containerColor = when {
+        isPrimary && isDestructive -> colors.danger
+        isPrimary -> colors.accent
+        isDestructive -> colors.danger.copy(alpha = 0.08f)
+        else -> colors.bgSubtle
+    }
+    val contentColor = when {
+        isPrimary && isDestructive -> Color.White
+        isPrimary -> colors.onAccent
+        isDestructive -> colors.danger
+        else -> colors.textPrimary
+    }
     Button(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.heightIn(min = 38.dp),
+        modifier = modifier.heightIn(min = 40.dp),
         shape = KoeShapes.control,
-        border = BorderStroke(1.dp, if (isPrimary) colors.accent else colors.border),
+        border = borderStroke,
         colors = ButtonDefaults.buttonColors(
-            containerColor = if (isPrimary) colors.accent else colors.bgSubtle,
-            contentColor = if (isPrimary) colors.onAccent else colors.textPrimary,
-            disabledContainerColor = (if (isPrimary) colors.accent else colors.bgSubtle).copy(alpha = 0.45f),
-            disabledContentColor = (if (isPrimary) colors.onAccent else colors.textPrimary).copy(alpha = 0.6f),
+            containerColor = containerColor,
+            contentColor = contentColor,
+            disabledContainerColor = colors.bgSubtle,
+            disabledContentColor = colors.textMuted,
         ),
         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
         elevation = ButtonDefaults.buttonElevation(
@@ -165,7 +202,7 @@ fun KoeInfoTip(
 
     IconButton(
         onClick = { expanded = true },
-        modifier = modifier.size(32.dp),
+        modifier = modifier.size(44.dp),
     ) {
         Icon(
             imageVector = Icons.AutoMirrored.Outlined.HelpOutline,
@@ -179,7 +216,7 @@ fun KoeInfoTip(
         AlertDialog(
             onDismissRequest = { expanded = false },
             modifier = Modifier.semantics { testTagsAsResourceId = true },
-            containerColor = colors.surface1,
+            containerColor = colors.sheetSurface,
             titleContentColor = colors.textPrimary,
             textContentColor = colors.textSecondary,
             title = {
@@ -201,7 +238,7 @@ fun KoeInfoTip(
                     Text(
                         text = "知道了",
                         fontSize = KoeFontSizes.sm,
-                        color = colors.accent,
+                        color = colors.brand,
                         fontWeight = FontWeight.SemiBold,
                     )
                 }
@@ -215,6 +252,7 @@ fun KoeInfoTip(
 fun KoeModalSheet(
     onDismissRequest: () -> Unit,
     modifier: Modifier = Modifier,
+    verticalArrangement: Arrangement.Vertical = Arrangement.spacedBy(12.dp),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -224,10 +262,12 @@ fun KoeModalSheet(
         onDismissRequest = onDismissRequest,
         sheetState = sheetState,
         shape = KoeShapes.sheetTop,
-        containerColor = colors.surface0,
+        containerColor = colors.sheetSurface,
         contentColor = colors.textPrimary,
-        dragHandle = { BottomSheetDefaults.DragHandle(color = colors.border) },
-        modifier = modifier,
+        dragHandle = {
+            BottomSheetDefaults.DragHandle(color = colors.textMuted.copy(alpha = 0.4f))
+        },
+        modifier = modifier.statusBarsPadding(),
     ) {
         Column(
             modifier = Modifier
@@ -238,6 +278,7 @@ fun KoeModalSheet(
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp)
                 .navigationBarsPadding(),
+            verticalArrangement = verticalArrangement,
             content = content,
         )
     }
@@ -249,24 +290,46 @@ fun KoeFilterChip(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    trailingIcon: ImageVector? = null,
 ) {
     val colors = KoeTheme.colors
     Surface(
         onClick = onClick,
-        modifier = modifier,
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 36.dp),
         shape = KoeShapes.pill,
         color = if (selected) colors.accent else colors.surface1,
-        border = BorderStroke(1.dp, if (selected) colors.accent else colors.border),
+        border = if (selected) null else BorderStroke(0.5.dp, colors.border),
     ) {
-        Text(
-            text = label,
-            color = if (selected) colors.onAccent else colors.textSecondary,
-            fontSize = KoeFontSizes.xs,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-        )
+        Row(
+            modifier = Modifier.padding(
+                start = 12.dp,
+                end = if (trailingIcon != null) 8.dp else 12.dp,
+                top = 8.dp,
+                bottom = 8.dp,
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = label,
+                color = if (selected) colors.onAccent else colors.textSecondary,
+                fontSize = KoeFontSizes.xs,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (trailingIcon != null) {
+                Icon(
+                    imageVector = trailingIcon,
+                    contentDescription = null,
+                    tint = if (selected) colors.onAccent else colors.textMuted,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
     }
 }
 
@@ -279,13 +342,16 @@ fun KoeSourceLink(
     val colors = KoeTheme.colors
     Surface(
         onClick = onClick,
-        modifier = modifier.semantics { contentDescription = "跳转来源 ${source.title}" },
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 36.dp)
+            .semantics { contentDescription = "跳转来源 ${source.title}" },
         shape = KoeShapes.control,
         color = colors.accentSoft,
-        border = BorderStroke(1.dp, colors.border),
+        border = BorderStroke(0.5.dp, colors.border),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -308,6 +374,7 @@ fun KoeSourceLink(
                 color = colors.textMuted,
                 fontSize = KoeFontSizes.xs,
                 fontWeight = FontWeight.Medium,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
             )
         }
     }
@@ -331,7 +398,7 @@ fun KoeEmptyState(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = colors.accent,
+            tint = colors.textMuted,
             modifier = Modifier.size(28.dp),
         )
         Text(

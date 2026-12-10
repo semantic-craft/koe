@@ -1,15 +1,24 @@
 package com.semanticcraft.koe.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -20,11 +29,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.mapSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -41,7 +49,11 @@ import com.semanticcraft.koe.ui.components.KoeInfoTip
 import com.semanticcraft.koe.ui.components.KoeModalSheet
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
+import com.semanticcraft.koe.ui.theme.KoeShapes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 
 // Only non-secret fields belong in Android saved instance state.
 private val settingsDraftSaver = mapSaver(
@@ -184,13 +196,35 @@ fun SettingsSheet(
             navigation.effectiveError?.let { errorMessage ->
                 val errorBanner = remember { BringIntoViewRequester() }
                 LaunchedEffect(errorMessage) { errorBanner.bringIntoView() }
-                Text(
-                    modifier = Modifier.bringIntoViewRequester(errorBanner),
-                    text = errorMessage,
-                    color = colors.danger,
-                    fontSize = KoeFontSizes.xs,
-                    fontWeight = FontWeight.Medium,
-                )
+                Surface(
+                    shape = KoeShapes.control,
+                    color = colors.danger.copy(alpha = 0.08f),
+                    border = BorderStroke(0.5.dp, colors.danger.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth().bringIntoViewRequester(errorBanner),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(Icons.Outlined.WarningAmber, contentDescription = null, tint = colors.danger, modifier = Modifier.size(16.dp))
+                        Text(
+                            text = errorMessage,
+                            color = colors.textPrimary,
+                            fontSize = KoeFontSizes.xs,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = store::clearError,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text("知道了", color = colors.danger, fontSize = KoeFontSizes.xs, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
             }
 
             KoeCard {
@@ -368,6 +402,7 @@ internal fun SettingsKeyValueRow(label: String, value: String) {
             color = colors.textPrimary,
             fontSize = KoeFontSizes.xs,
             fontWeight = FontWeight.Medium,
+            style = TextStyle(fontFeatureSettings = KoeTabularDigits),
             textAlign = TextAlign.End,
         )
     }

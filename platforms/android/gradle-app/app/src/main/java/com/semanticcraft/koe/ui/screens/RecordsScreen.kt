@@ -42,11 +42,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -66,6 +65,7 @@ import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.components.StableList
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
@@ -218,15 +218,15 @@ fun RecordsScreen(
 
     LazyColumn(
         modifier = modifier.fillMaxSize().background(colors.bgPanel),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
+        contentPadding = PaddingValues(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item(key = "records-controls") {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                    .padding(top = 10.dp, bottom = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 OutlinedTextField(
                     value = searchQuery,
@@ -284,13 +284,15 @@ fun RecordsScreen(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
                         .testTag("records-search-input"),
                 )
 
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     RecordFilterCategory.entries.forEach { category ->
@@ -322,14 +324,17 @@ fun RecordsScreen(
                 )
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
                         text = countLabel,
                         color = colors.textMuted,
                         fontSize = KoeFontSizes.xs,
+                        style = TextStyle(fontFeatureSettings = KoeTabularDigits),
                         maxLines = 1,
                     )
                     Box(
@@ -338,7 +343,7 @@ fun RecordsScreen(
                     ) {
                         Row(
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             KoePrimaryButton(
@@ -378,7 +383,7 @@ fun RecordsScreen(
                         text = "正在搜索全历史记录…",
                         color = colors.textMuted,
                         fontSize = KoeFontSizes.xs,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 12.dp),
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                     )
                 }
             } else if (filteredHits.isEmpty()) {
@@ -394,6 +399,7 @@ fun RecordsScreen(
                     RecordSearchHitCard(
                         hit = hit,
                         onOpen = { openSearchHit(hit) },
+                        modifier = Modifier.padding(horizontal = 16.dp),
                     )
                 }
             }
@@ -422,35 +428,11 @@ fun RecordsScreen(
                     )
                     SwipeToDismissBox(
                         state = dismissState,
+                        modifier = Modifier.padding(horizontal = 16.dp),
                         enableDismissFromStartToEnd = false,
                         enableDismissFromEndToStart = canTrash,
                         backgroundContent = {
-                            if (canTrash) Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .clip(KoeShapes.card)
-                                    .background(colors.danger.copy(alpha = 0.14f))
-                                    .padding(horizontal = 20.dp),
-                                contentAlignment = Alignment.CenterEnd,
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.DeleteOutline,
-                                        contentDescription = null,
-                                        tint = colors.danger,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Text(
-                                        text = "移入回收站",
-                                        color = colors.danger,
-                                        fontSize = KoeFontSizes.xs,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
-                            }
+                            if (canTrash) RecordSwipeTrashBackground()
                         },
                     ) {
                         RecordRowCard(
@@ -477,6 +459,7 @@ fun RecordsScreen(
                         loadedCount = activeWindow.loadedCount,
                         totalLiveCount = activeWindow.totalLiveCount,
                         onLoadOlder = { store.loadOlderRecords() },
+                        modifier = Modifier.padding(horizontal = 16.dp),
                     )
                 }
             }

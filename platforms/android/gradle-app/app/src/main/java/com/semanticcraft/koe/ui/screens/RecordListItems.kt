@@ -1,10 +1,14 @@
 package com.semanticcraft.koe.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -15,7 +19,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -26,6 +32,8 @@ import com.semanticcraft.koe.ui.components.KoeBadge
 import com.semanticcraft.koe.ui.components.KoeCard
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
+import com.semanticcraft.koe.ui.theme.KoeShapes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
 @Composable
@@ -59,7 +67,7 @@ internal fun RecordRowCard(
                 IconButton(
                     onClick = onTrash,
                     enabled = canTrash,
-                    modifier = Modifier.size(32.dp).testTag("row-trash-" + record.id),
+                    modifier = Modifier.size(44.dp).testTag("row-trash-" + record.id),
                 ) {
                     Icon(
                         imageVector = Icons.Outlined.DeleteOutline,
@@ -89,6 +97,7 @@ internal fun RecordRowCard(
                     text = recordMetadataLine(record),
                     color = colors.textMuted,
                     fontSize = KoeFontSizes.xs,
+                    style = TextStyle(fontFeatureSettings = KoeTabularDigits),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -199,11 +208,42 @@ internal fun RecordWindowFooter(
     }
 }
 
+@Composable
+internal fun RecordSwipeTrashBackground(modifier: Modifier = Modifier) {
+    val colors = KoeTheme.colors
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .clip(KoeShapes.card)
+            .background(colors.danger.copy(alpha = 0.14f))
+            .padding(horizontal = 20.dp),
+        contentAlignment = Alignment.CenterEnd,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.DeleteOutline,
+                contentDescription = null,
+                tint = colors.danger,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = "移入回收站",
+                color = colors.danger,
+                fontSize = KoeFontSizes.xs,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+}
+
 private fun recordMetadataLine(record: RecordSnapshot): String {
     val durationLabel = if (record.durationMs > 0L) {
         TimeLabel.duration(record.durationMs)
     } else {
         "${record.segmentCount} 段"
     }
-    return "${TimeLabel.date(record.createdAtEpochSec)}  |  $durationLabel  |  ${record.status}"
+    return "${TimeLabel.date(record.createdAtEpochSec)} · $durationLabel · ${record.status}"
 }

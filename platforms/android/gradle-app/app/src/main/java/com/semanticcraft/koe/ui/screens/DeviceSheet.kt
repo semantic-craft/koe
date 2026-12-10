@@ -3,8 +3,12 @@ package com.semanticcraft.koe.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -13,16 +17,21 @@ import androidx.compose.material.icons.automirrored.outlined.BluetoothSearching
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -36,6 +45,7 @@ import com.semanticcraft.koe.ui.components.KoeModalSheet
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
 @Composable
@@ -96,9 +106,38 @@ fun DeviceSheet(
             }
 
             navigation.effectiveError?.let { message ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(message, color = colors.danger, modifier = Modifier.weight(1f).testTag("device-error"))
-                    KoePrimaryButton(title = "知道了", isPrimary = false, onClick = store::clearError)
+                Surface(
+                    shape = KoeShapes.control,
+                    color = colors.danger.copy(alpha = 0.08f),
+                    border = BorderStroke(0.5.dp, colors.danger.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.WarningAmber,
+                            contentDescription = null,
+                            tint = colors.danger,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = message,
+                            color = colors.textPrimary,
+                            fontSize = KoeFontSizes.xs,
+                            modifier = Modifier.weight(1f).testTag("device-error"),
+                        )
+                        TextButton(
+                            onClick = store::clearError,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text("知道了", color = colors.danger, fontSize = KoeFontSizes.xs, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                 }
             }
 
@@ -110,7 +149,9 @@ fun DeviceSheet(
 
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     DeviceTelemetryTile(
@@ -118,31 +159,33 @@ fun DeviceSheet(
                         value = device.batteryPercent?.let {
                             if (device.charging) "$it% 充电中" else "$it%"
                         } ?: "-",
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
                     )
                     DeviceTelemetryTile(
                         label = "充电仓电量",
                         value = device.boxBatteryPercent?.let {
                             if (device.boxCharging) "$it% 充电中" else "$it%"
                         } ?: "-",
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
                     )
                 }
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     DeviceTelemetryTile(
                         label = "固件版本",
                         value = device.firmwareVersion.ifBlank { "-" },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
                     )
                     DeviceTelemetryTile(
                         label = "设备存储",
                         value = device.storageLabel,
                         ratio = device.storageUsedRatio,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
                     )
                 }
             }
@@ -157,7 +200,7 @@ fun DeviceSheet(
                 Surface(
                     shape = KoeShapes.control,
                     color = colors.bgSubtle,
-                    border = BorderStroke(1.dp, colors.border),
+                    border = BorderStroke(0.5.dp, colors.border),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
@@ -209,10 +252,11 @@ fun DeviceSheet(
                     checked = device.autoConnect,
                     onCheckedChange = { enabled -> store.send(HostCommand.SetBleAutoConnect(enabled)) },
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = colors.onAccent,
-                        checkedTrackColor = colors.accent,
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = colors.brand,
                         uncheckedThumbColor = colors.textMuted,
                         uncheckedTrackColor = colors.bgSubtle,
+                        uncheckedBorderColor = colors.border,
                     ),
                 )
             }
@@ -349,6 +393,7 @@ private fun DeviceTelemetryTile(
                 color = colors.textPrimary,
                 fontSize = KoeFontSizes.sm,
                 fontWeight = FontWeight.SemiBold,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -369,7 +414,9 @@ private fun ControlModeButton(
     Surface(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.heightIn(min = 36.dp),
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 44.dp),
         shape = KoeShapes.control,
         color = if (active) colors.accent else colors.bgSubtle,
     ) {

@@ -102,15 +102,22 @@ fun ActionsScreen(
             }
         }
 
-        Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             val labels = if (selectedSegment == ActionsSegment.TASKS) listOf("活跃", "待处理", "已完成", "已忽略")
-                else listOf("活跃", "待确认", "已记住", "已忽略")
-            labels.forEach { label -> KoeFilterChip(label, filter == label, { filter = label }, Modifier.testTag("review-filter-" + label)) }
+            else listOf("活跃", "待确认", "已记住", "已忽略")
+            labels.forEach { label ->
+                KoeFilterChip(label, filter == label, { filter = label }, Modifier.testTag("review-filter-" + label))
+            }
         }
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             when (selectedSegment) {

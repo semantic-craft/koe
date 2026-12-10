@@ -55,7 +55,7 @@ internal fun TaskItemCard(
                 if (task.state == "accepted") {
                     IconButton(
                         onClick = { store.send(HostCommand.CompleteTask(task.id, !task.completed)) },
-                        modifier = Modifier.size(32.dp),
+                        modifier = Modifier.size(44.dp),
                     ) {
                         Icon(
                             imageVector = if (task.completed) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,

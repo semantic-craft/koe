@@ -17,6 +17,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.semanticcraft.koe.core.CaptureMode
@@ -33,6 +34,8 @@ import com.semanticcraft.koe.ui.components.KoeInfoTip
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.components.StableList
 import com.semanticcraft.koe.ui.leaves.AndroidLiveMinutesCoverageSlot
+import com.semanticcraft.koe.ui.theme.KoeFontSizes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
 @Composable
@@ -41,6 +44,7 @@ internal fun LiveMinutesWorkspaceScreen(
     onOpenCaptureSource: () -> Unit, onOpenSettings: () -> Unit, modifier: Modifier = Modifier,
 ) {
     val workspace by store.liveMinutesWorkspace.collectAsStateWithLifecycle()
+    val colors = KoeTheme.colors
     val recordId = workspace.selectedRecordId
     val title = workspace.selectedTitle ?: "当前会议"
     val hasFinal = workspace.finalSections.isNotEmpty()
@@ -52,12 +56,20 @@ internal fun LiveMinutesWorkspaceScreen(
                 workspace.isActive, workspace.canStart, onOpenCaptureSource)
         }
         workspace.error?.takeIf { it.isNotBlank() }?.let { error ->
-            item { KoeCard { Text(error, color = KoeTheme.colors.danger) } }
+            item {
+                KoeCard(borderColor = colors.danger.copy(alpha = 0.4f)) {
+                    Text(error, color = colors.danger, fontSize = KoeFontSizes.sm)
+                }
+            }
         }
         if (!workspace.configured) item {
             KoeCard {
                 WorkspaceTitle("未配置模型")
-                Text("实时原文会继续保存。配置文字模型后即可整理会议纪要。")
+                Text(
+                    text = "实时原文会继续保存。配置文字模型后即可整理会议纪要。",
+                    color = colors.textSecondary,
+                    fontSize = KoeFontSizes.sm,
+                )
                 KoePrimaryButton("配置模型", onOpenSettings)
             }
         }
@@ -76,7 +88,7 @@ internal fun LiveMinutesWorkspaceScreen(
         }
         if (workspace.minutesStale && workspace.canSummarize && recordId != null) item {
             KoeCard {
-                Text("原文已有更新，纪要需要重新生成。")
+                Text("原文已有更新，纪要需要重新生成。", color = colors.textSecondary, fontSize = KoeFontSizes.sm)
                 KoePrimaryButton("重新生成", { store.send(HostCommand.Summarize(recordId)) })
             }
         }
@@ -84,7 +96,7 @@ internal fun LiveMinutesWorkspaceScreen(
             val section = keyed.section
             KoeCard {
                 WorkspaceTitle(section.title)
-                Text(section.text)
+                Text(section.text, color = colors.textSecondary, fontSize = KoeFontSizes.sm)
                 WorkspaceSources(StableList(section.sources), onOpenSource, "minutes")
             }
         }
@@ -97,11 +109,13 @@ internal fun LiveMinutesWorkspaceScreen(
         items(workspace.segments, key = { "segment-" + it.id }) { TranscriptSegment(it) }
         items(workspace.drafts) { draft ->
             KoeCard {
-                KoeBadge("识别中")
-                Text(draft)
+                KoeBadge("识别中", tint = colors.brand)
+                Text(draft, color = colors.textPrimary, fontSize = KoeFontSizes.sm)
             }
         }
-        if (workspace.segments.isEmpty() && workspace.drafts.isEmpty()) item { Text("暂无会议原文") }
+        if (workspace.segments.isEmpty() && workspace.drafts.isEmpty()) item {
+            Text("暂无会议原文", color = colors.textMuted, fontSize = KoeFontSizes.sm)
+        }
     }
     val actions: LazyListScope.() -> Unit = {
         if (workspace.actionItems.isNotEmpty()) item { WorkspaceTitle("行动项审核") }
@@ -116,7 +130,12 @@ internal fun LiveMinutesWorkspaceScreen(
                 store.send(HostCommand.SelectLiveMinutesRecord(meeting.id))
             }) {
                 WorkspaceTitle(meeting.title)
-                Text("${TimeLabel.duration(meeting.durationMs)}  |  ${meeting.segmentCount} 段原文")
+                Text(
+                    text = "${TimeLabel.duration(meeting.durationMs)} · ${meeting.segmentCount} 段原文",
+                    color = colors.textMuted,
+                    fontSize = KoeFontSizes.xs,
+                    style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                )
             }
         }
     }

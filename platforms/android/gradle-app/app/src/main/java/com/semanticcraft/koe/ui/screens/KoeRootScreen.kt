@@ -8,19 +8,22 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Settings
@@ -31,10 +34,15 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailDefaults
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -68,7 +76,7 @@ enum class AndroidAppTab(val label: String, val icon: ImageVector) {
     TODAY("今天", Icons.Outlined.GridView),
     RECORDS("记录", Icons.Outlined.Inbox),
     ACTIONS("行动", Icons.Outlined.Checklist),
-    ASK("问 AI", Icons.Outlined.AutoAwesome),
+    ASK("问 AI", Icons.Outlined.Forum),
 }
 
 sealed interface AndroidDetailRoute {
@@ -159,121 +167,135 @@ fun KoeRootScreen(
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize().semantics { testTagsAsResourceId = true }) {
-        val compactLandscape = maxWidth >= 600.dp && maxHeight < 600.dp
+        val useNavRail = maxWidth >= 600.dp
+        val compactLandscape = useNavRail && maxHeight < 600.dp
         val landscapeKeyboard = rememberLandscapeKeyboardVisible(
             compactLandscape && selectedTab == AndroidAppTab.ASK && topRoute == null,
         )
-        Scaffold(
-            containerColor = colors.bgPanel,
-            topBar = {
-                if (landscapeKeyboard) return@Scaffold
-                Column {
-                    TopAppBar(
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = colors.surface0,
-                            titleContentColor = colors.textPrimary,
-                            navigationIconContentColor = colors.textPrimary,
-                            actionIconContentColor = colors.textPrimary,
-                        ),
-                        navigationIcon = {
-                            if (topRoute != null) {
-                                IconButton(onClick = { popCurrentTab() }) {
-                                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+        val openTab: (AndroidAppTab) -> Unit = { tab ->
+            if (selectedTab == tab) tabStacks[tab] = emptyList() else selectedTab = tab
+        }
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (useNavRail && !landscapeKeyboard) {
+                TabNavigationRail(selectedTab = selectedTab, onSelect = openTab)
+                VerticalDivider(
+                    modifier = Modifier.fillMaxHeight(),
+                    thickness = 0.5.dp,
+                    color = colors.border,
+                )
+            }
+
+            Scaffold(
+                modifier = Modifier.weight(1f).fillMaxSize(),
+                containerColor = colors.bgPanel,
+                topBar = {
+                    if (landscapeKeyboard) return@Scaffold
+                    val topBarInsets = if (useNavRail) {
+                        TopAppBarDefaults.windowInsets.only(WindowInsetsSides.Top + WindowInsetsSides.End)
+                    } else {
+                        TopAppBarDefaults.windowInsets
+                    }
+                    Column {
+                        TopAppBar(
+                            windowInsets = topBarInsets,
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = colors.surface0,
+                                titleContentColor = colors.textPrimary,
+                                navigationIconContentColor = colors.textPrimary,
+                                actionIconContentColor = colors.textPrimary,
+                            ),
+                            navigationIcon = {
+                                if (topRoute != null) {
+                                    IconButton(onClick = { popCurrentTab() }) {
+                                        Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "返回")
+                                    }
                                 }
-                            }
-                        },
-                        title = {
-                            Text(
-                                text = topTitle,
-                                fontSize = KoeFontSizes.md,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        actions = {
-                            DeviceStatusPill(
-                                store = store,
-                                onClick = { activeSheet = AndroidRootSheet.DEVICE },
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            IconButton(
-                                onClick = { activeSheet = AndroidRootSheet.SETTINGS },
-                                modifier = Modifier.testTag("settings-button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Settings,
-                                    contentDescription = "设置",
-                                    tint = colors.textPrimary,
-                                    modifier = Modifier.size(20.dp),
+                            },
+                            title = {
+                                Text(
+                                    text = topTitle,
+                                    fontSize = KoeFontSizes.md,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
-                            }
-                        },
-                    )
-                    HorizontalDivider(color = colors.border)
-                }
-            },
-            bottomBar = {
-                val openTab: (AndroidAppTab) -> Unit = { tab ->
-                    if (selectedTab == tab) tabStacks[tab] = emptyList() else selectedTab = tab
-                }
-                val captureWorkspace = (topRoute as? AndroidDetailRoute.Workspace)?.route
-                val visibleRecord = (topRoute as? AndroidDetailRoute.Record)?.recordId
-                val showDock = (navigation.activeCaptureMode != null && navigation.activeCaptureMode != captureWorkspace?.mode) ||
-                    navigation.hasLiveCaption ||
-                    navigation.effectiveError != null || navigation.notice != null || navigation.undoTrash != null
-                if (landscapeKeyboard) return@Scaffold
-                if (compactLandscape && showDock) {
-                    Row(Modifier.fillMaxWidth().navigationBarsPadding(), verticalAlignment = Alignment.Bottom) {
-                        Box(Modifier.weight(2f)) { DockedBottomChrome(store, navigation, ::openRecord, captureWorkspace, compact = true) }
-                        Column(Modifier.weight(1f)) {
+                            },
+                            actions = {
+                                DeviceStatusPill(
+                                    store = store,
+                                    onClick = { activeSheet = AndroidRootSheet.DEVICE },
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                IconButton(
+                                    onClick = { activeSheet = AndroidRootSheet.SETTINGS },
+                                    modifier = Modifier.testTag("settings-button"),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Settings,
+                                        contentDescription = "设置",
+                                        tint = colors.textPrimary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            },
+                        )
+                        HorizontalDivider(thickness = 0.5.dp, color = colors.border)
+                    }
+                },
+                bottomBar = {
+                    val captureWorkspace = (topRoute as? AndroidDetailRoute.Workspace)?.route
+                    val visibleRecord = (topRoute as? AndroidDetailRoute.Record)?.recordId
+                    if (landscapeKeyboard) return@Scaffold
+                    if (useNavRail) {
+                        Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
                             AndroidMiniPlayerBar(store, visibleRecord, ::openRecord)
+                            DockedBottomChrome(store, navigation, ::openRecord, captureWorkspace, compact = compactLandscape)
+                        }
+                    } else {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            AndroidMiniPlayerBar(store, visibleRecord, ::openRecord)
+                            DockedBottomChrome(store, navigation, ::openRecord, captureWorkspace)
+                            HorizontalDivider(thickness = 0.5.dp, color = colors.border)
                             TabNavigationBar(selectedTab, openTab)
                         }
                     }
-                } else {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        AndroidMiniPlayerBar(store, visibleRecord, ::openRecord)
-                        DockedBottomChrome(store, navigation, ::openRecord, captureWorkspace)
-                        HorizontalDivider(color = colors.border)
-                        TabNavigationBar(selectedTab, openTab)
-                    }
-                }
-            },
-        ) { innerPadding ->
-            Box(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding), contentAlignment = Alignment.TopCenter) {
-                val liveMeeting = (topRoute as? AndroidDetailRoute.Workspace)?.route == AndroidModeWorkspaceRoute.LIVE_MINUTES
-                val readingWidth = if (liveMeeting) Modifier else Modifier.widthIn(max = 840.dp)
-                Box(readingWidth.fillMaxSize()) {
-                    when (topRoute) {
-                        is AndroidDetailRoute.Record -> RecordDetailScreen(
-                            store, topRoute.recordId, compact = compactLandscape, onOpenSource = ::openSource, onTrashed = ::popCurrentTab,
-                            onAsk = {
-                                tabStacks[AndroidAppTab.ASK] = emptyList()
-                                selectedTab = AndroidAppTab.ASK
-                            },
-                        )
-                        is AndroidDetailRoute.Workspace -> ModeWorkspacesScreen(
-                            store = store,
-                            route = topRoute.route,
-                            onSelectRecord = ::openRecord,
-                            onOpenSource = ::openSource,
-                            onOpenCaptureSource = { activeSheet = AndroidRootSheet.CAPTURE_SOURCE },
-                            onOpenSettings = { activeSheet = AndroidRootSheet.SETTINGS },
-                        )
-                        null -> when (selectedTab) {
-                            AndroidAppTab.TODAY -> TodayScreen(
-                                store = store,
-                                onOpenCaptureSource = { activeSheet = AndroidRootSheet.CAPTURE_SOURCE },
-                                onOpenWorkspace = { route -> pushRoute(AndroidDetailRoute.Workspace(route)) },
+                },
+            ) { innerPadding ->
+                Box(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding), contentAlignment = Alignment.TopCenter) {
+                    val liveMeeting = (topRoute as? AndroidDetailRoute.Workspace)?.route == AndroidModeWorkspaceRoute.LIVE_MINUTES
+                    val readingWidth = if (liveMeeting) Modifier else Modifier.widthIn(max = 840.dp)
+                    Box(readingWidth.fillMaxSize()) {
+                        when (topRoute) {
+                            is AndroidDetailRoute.Record -> RecordDetailScreen(
+                                store, topRoute.recordId, compact = compactLandscape, onOpenSource = ::openSource, onTrashed = ::popCurrentTab,
+                                onAsk = {
+                                    tabStacks[AndroidAppTab.ASK] = emptyList()
+                                    selectedTab = AndroidAppTab.ASK
+                                },
                             )
-                            AndroidAppTab.RECORDS -> RecordsScreen(
+                            is AndroidDetailRoute.Workspace -> ModeWorkspacesScreen(
                                 store = store,
+                                route = topRoute.route,
                                 onSelectRecord = ::openRecord,
                                 onOpenSource = ::openSource,
+                                onOpenCaptureSource = { activeSheet = AndroidRootSheet.CAPTURE_SOURCE },
+                                onOpenSettings = { activeSheet = AndroidRootSheet.SETTINGS },
                             )
-                            AndroidAppTab.ACTIONS -> ActionsScreen(store = store, onOpenSource = ::openSource)
-                            AndroidAppTab.ASK -> AskScreen(store, ::openSource, compact = compactLandscape)
+                            null -> when (selectedTab) {
+                                AndroidAppTab.TODAY -> TodayScreen(
+                                    store = store,
+                                    onOpenCaptureSource = { activeSheet = AndroidRootSheet.CAPTURE_SOURCE },
+                                    onOpenWorkspace = { route -> pushRoute(AndroidDetailRoute.Workspace(route)) },
+                                )
+                                AndroidAppTab.RECORDS -> RecordsScreen(
+                                    store = store,
+                                    onSelectRecord = ::openRecord,
+                                    onOpenSource = ::openSource,
+                                )
+                                AndroidAppTab.ACTIONS -> ActionsScreen(store = store, onOpenSource = ::openSource)
+                                AndroidAppTab.ASK -> AskScreen(store, ::openSource, compact = compactLandscape)
+                            }
                         }
                     }
                 }
@@ -286,6 +308,43 @@ fun KoeRootScreen(
             AndroidRootSheet.CAPTURE_SOURCE -> CaptureSourceSheet(store) { activeSheet = AndroidRootSheet.NONE }
             AndroidRootSheet.NONE -> Unit
         }
+    }
+}
+
+@Composable
+private fun TabNavigationRail(selectedTab: AndroidAppTab, onSelect: (AndroidAppTab) -> Unit) {
+    val colors = KoeTheme.colors
+    NavigationRail(
+        containerColor = colors.surface0,
+        contentColor = colors.textPrimary,
+        windowInsets = NavigationRailDefaults.windowInsets,
+    ) {
+        Spacer(modifier = Modifier.weight(1f))
+        AndroidAppTab.entries.forEach { tab ->
+            val selected = selectedTab == tab
+            NavigationRailItem(
+                modifier = Modifier.testTag("tab-" + tab.name.lowercase()),
+                selected = selected,
+                onClick = { onSelect(tab) },
+                icon = { Icon(tab.icon, contentDescription = null, modifier = Modifier.size(20.dp)) },
+                label = {
+                    Text(
+                        text = tab.label,
+                        fontSize = KoeFontSizes.xs,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                },
+                colors = NavigationRailItemDefaults.colors(
+                    selectedIconColor = colors.accent,
+                    selectedTextColor = colors.accent,
+                    unselectedIconColor = colors.textMuted,
+                    unselectedTextColor = colors.textMuted,
+                    indicatorColor = colors.accentSoft,
+                ),
+            )
+        }
+        Spacer(modifier = Modifier.weight(1f))
     }
 }
 

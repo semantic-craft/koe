@@ -1,15 +1,26 @@
 package com.semanticcraft.koe.ui.screens
 
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
-import androidx.compose.runtime.*
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
 import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
@@ -17,6 +28,9 @@ import com.semanticcraft.koe.core.RecordSnapshot
 import com.semanticcraft.koe.ui.components.KoeFilterChip
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.components.StableList
+import com.semanticcraft.koe.ui.theme.KoeFontSizes
+import com.semanticcraft.koe.ui.theme.KoeTabularDigits
+import com.semanticcraft.koe.ui.theme.KoeTheme
 
 internal enum class RecordSort(val label: String, val order: Comparator<RecordSnapshot>) {
     NEWEST("最新", compareByDescending { it.createdAtEpochSec }),
@@ -37,10 +51,21 @@ internal fun RecordBatchControls(
     fun classify(name: String?) {
         store.send(HostCommand.BatchSetRecordProject(ids, name))
     }
-    Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
         Box {
-            KoeFilterChip(sort.label, false, { menu = "sort" })
+            KoeFilterChip(
+                label = sort.label,
+                selected = false,
+                onClick = { menu = "sort" },
+                trailingIcon = Icons.Outlined.KeyboardArrowDown,
+            )
             DropdownMenu(menu == "sort", { menu = null }) {
                 RecordSort.entries.forEach { choice ->
                     DropdownMenuItem({ Text(choice.label) }, { menu = null; onSort(choice) })
@@ -48,7 +73,12 @@ internal fun RecordBatchControls(
             }
         }
         Box {
-            KoeFilterChip(project?.ifEmpty { "未归类" } ?: "全部项目", project != null, { menu = "filter" })
+            KoeFilterChip(
+                label = project?.ifEmpty { "未归类" } ?: "全部项目",
+                selected = project != null,
+                onClick = { menu = "filter" },
+                trailingIcon = Icons.Outlined.KeyboardArrowDown,
+            )
             DropdownMenu(menu == "filter", { menu = null }) {
                 DropdownMenuItem({ Text("全部项目") }, { onProject(null); menu = null })
                 DropdownMenuItem({ Text("未归类") }, { onProject(""); menu = null })
@@ -57,7 +87,12 @@ internal fun RecordBatchControls(
         }
         KoeFilterChip(if (selecting) "退出多选" else "多选", selecting, onToggle)
         if (selecting) {
-            Text("已选 " + ids.size)
+            Text(
+                text = "已选 " + ids.size,
+                color = KoeTheme.colors.textSecondary,
+                fontSize = KoeFontSizes.xs,
+                style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+            )
             Box {
                 KoePrimaryButton("批量操作", { menu = "batch" }, enabled = ids.isNotEmpty(), isPrimary = false)
                 DropdownMenu(menu == "batch", { menu = null }) {
