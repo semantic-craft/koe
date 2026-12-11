@@ -369,7 +369,7 @@
         "updated_at": "2026-12-07T01:50:23Z"
       }
     ],
-    "main": "f01c40c91bf671712b398b6fc0a07537cad17d17",
+    "main": "5f86477d963a406c23679928dabd54b804287dad",
     "open_pulls": [],
     "pulls": [
       {
@@ -1787,9 +1787,32 @@
         "merged": true,
         "number": 905,
         "state": "closed"
+      },
+      {
+        "base": "f01c40c91bf671712b398b6fc0a07537cad17d17",
+        "head": "af3c044bfdd550a2fc937eda5cfe159c64990872",
+        "merge_commit": "2582b8365bea8c4061cc22eb9b9309728080d81f",
+        "merged": true,
+        "number": 906,
+        "state": "closed"
+      },
+      {
+        "base": "2582b8365bea8c4061cc22eb9b9309728080d81f",
+        "head": "64b0e40913380f22d145e23b0d2ed6593197d1ac",
+        "merge_commit": "5f86477d963a406c23679928dabd54b804287dad",
+        "merged": true,
+        "number": 907,
+        "state": "closed"
       }
     ],
     "releases": [
+      {
+        "draft": false,
+        "id": 477600871,
+        "prerelease": false,
+        "published_at": "2026-12-11T02:45:33Z",
+        "tag": "v2.8.2"
+      },
       {
         "draft": false,
         "id": 476164662,
@@ -1852,18 +1875,11 @@
         "prerelease": false,
         "published_at": "2026-11-16T18:33:56Z",
         "tag": "v2.2.0"
-      },
-      {
-        "draft": false,
-        "id": 446804077,
-        "prerelease": false,
-        "published_at": "2026-11-16T09:05:32Z",
-        "tag": "v2.1.0"
       }
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-10T18:16:39.642040Z",
+  "observed_at": "2026-12-11T02:52:28.805135Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -3168,7 +3184,7 @@
               "ref": 706
             },
             {
-              "kind": "release",
+              "kind": "note",
               "note": "本机 /Applications/Koe.app 已从正式公证发行包升级至 2.1.0 构建 10（CDHash 10fe6b57bbbd3e64c0555e8269583456c3c70b49，PID 40289），Gatekeeper 通过，68 条记录与 Keychain 授权完整保留，soundcore Work (63:9D) 自动重连并输出「录音豆 已连接」状态胶囊。",
               "ref": "v2.1.0"
             },
@@ -3455,7 +3471,7 @@
         {
           "evidence": [
             {
-              "kind": "release",
+              "kind": "note",
               "note": "正式私有 Release，arm64 zip、SHA256SUMS 与无秘密验收回执均已上传并完成下载哈希回读校验。zip SHA-256 8701a8b6fa406a4c1ddc3469ff6d4dc96e43109888e30a0d0a2e445e9a278801。",
               "ref": "v2.1.0"
             },
@@ -4076,6 +4092,30 @@
           "status": "done",
           "summary": "2026-12-10 已在公开仓库 semantic-craft/koe 完成补丁版本 Koe v2.8.1（构建 19，https://github.com/semantic-craft/koe/releases/tag/v2.8.1，tag 指向 358bc5c）三端分发，附带 Koe-2.8.1-macos-arm64.zip（11031692 bytes，sha256 1b8ab29ca7ede7663da1ccb9ae50fdd0171e03aeb0ef5924e20827419b4a7f02）、Koe-2.8.1-android-arm64.apk（54200627 bytes，sha256 5dae2b92e3c06ce495402cdff4eeff15b08cdbb6187aa633979d2c4969da61f7）、Koe-2.8.1-release-receipt.json 与 SHA256SUMS.txt。PR #897（91b5582）落地三端昼环 App Icon 与 macOS 动态菜单栏图标；PR #899（358bc5c）将三端版本号与构建号同步锁步至 2.8.1（构建 19）并经 6/6 CI 与独立发货核验 PASS 合并；PR #901（dd01d99）同步更新发布文档；PR #903（f8c4899）在 platforms/ios/App/Info.plist 声明 ITSAppUsesNonExemptEncryption=false 并锁定单测以自动化后续 TestFlight 出口合规。macOS 产物经 Developer ID Application: Xianwei Zhang (LQAVR62TK2) 与 xw-notary 公证通过（submission_id 5e7c671d-abe0-4a9e-9634-7f008466110f，Accepted，CDHash cfd90e389df2713de48e630e5a1e804b494f0017，Timestamp Dec 10, 2026 at 12:15:01 PM），内含原生 Liquid Glass Assets.car（1.9 MB）与 AppIcon.icns（275 KB），独立解压与本机原子替换 /Applications/Koe.app 均通过 stapler validate、spctl --assess（Notarized Developer ID）、--verify-self、--smoke-test 及活体 koe-cli status（2.8.1 构建 19）。Android github 渠道 APK 经 1Password Signing｜Koe｜Android Release Keystore（RSA-4096 APK Signature Scheme v2，cert_sha256 d5a040db0e163e5a8558e6a313e98e98bbba4746d6d0d2efd0060534d1cd86ff，与 v2.7.1 同一证书）正式签名，通过 apksigner verify、zipalign -c -P 16 4、全部 4 个 arm64-v8a .so 的 ZIP_STORED 16 KB 页对齐校验，以及 aapt2 验证包名 com.semanticcraft.koe、versionCode=19、versionName=2.8.1、targetSdkVersion=36 与昼环自适应图标三层（#ff1a1b1f 底色 + 五密度 108..432px 前景与单色 PNG）。iOS com.semanticcraft.koe.ios（App Store Connect App ID 6837671016）KoeiOSApp.xcarchive（Release arm64，2.8.1 构建 19，Assets.car 456504 B 含 phone/pad 8 项 Default/Dark/Tinted 昼环图标）已通过 Helios Apple Distribution 证书上传至 TestFlight（EXPORT SUCCEEDED，Build ID caadda9f-38d6-4d1f-84b3-46356e1a1d43，processingState=VALID，已通过 ASC API 将 usesNonExemptEncryption 设为 false 并转为 READY_FOR_BETA_TESTING）；同日经局域网 devicectl 将 Release iphoneos arm64 2.8.1（19）就地升级至实体 Hermes（iPhone 17 Pro Max，iOS 27.2.1，2.7.0/16 -> 2.8.1/19，KoeWorkspace 容器完好）并新装至 Xianwei’s iPad（iPad mini A20 Pro），因设备锁屏未执行前台冷启交互。三端物理设备交互与硬件验收仍保持 unverified 并继续追踪在 #775、#777 与 #668。",
           "title": "Koe 2.8.1 公开三端补丁发行包（macOS 公证、Android 昼环签名 APK、iOS TestFlight Build 19）"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "release",
+              "ref": "v2.8.2",
+              "note": "GitHub Release v2.8.2（macOS 公证包 + iOS TestFlight 构建 20 READY_FOR_BETA_TESTING；Android 签名 APK 待 1Password 放行补传）"
+            },
+            {
+              "kind": "pull",
+              "note": "squash 5f86477 合并主线，三端 2.8.2（构建 20）版本锁步与 6/6 CI 全绿",
+              "ref": 907
+            },
+            {
+              "kind": "file",
+              "note": "v2.8.2 发行说明与下载边界",
+              "ref": "docs/releases/v2.8.2.md"
+            }
+          ],
+          "id": "public-release-282",
+          "next": "在本机 1Password Touch ID 放行后执行签名脚本补传 Koe-2.8.2-android-arm64.apk 至 v2.8.2 Release；三端物理硬件与前台交互验收继续追踪在 #775 / #777 / #668。",
+          "status": "in_progress",
+          "summary": "基于 PR #905（三端 Dayring 视觉系统、深色模式与原生 HIG/M3 体验精修）、PR #903（iOS Info.plist 声明 ITSAppUsesNonExemptEncryption=false）与锁步 PR #907（6/6 CI 全绿，main@5f86477）发布 GitHub Release v2.8.2：macOS Apple Silicon 公证包 Koe-2.8.2-macos-arm64.zip（submission f4ebe7e1-a0f5-4370-89cd-718b3619b719）已发布、原子升级至本机 /Applications/Koe.app 并实拍自检主窗口通过；iOS TestFlight 构建 20（build_id b7014f38-3153-4c81-b1db-1ece57fdc8f0）自动放行出口合规进入 READY_FOR_BETA_TESTING，并已通过 devicectl 就地签装至实体 Hermes 与 Xianwei's iPad；Android arm64-v8a 原生库（16 KB 对齐）与 CI/android 已过，正式签名 APK（Koe-2.8.2-android-arm64.apk）因本机 1Password Touch ID 未放行待补传。",
+          "title": "Koe v2.8.2（构建 20）三端视觉精修发版与实机升级"
         }
       ],
       "title": "验收与交付"
@@ -4981,11 +5021,15 @@
       901,
       902,
       903,
-      905
+      905,
+      906,
+      907
     ],
     "reviewed_pulls": [
       904,
-      905
+      905,
+      906,
+      907
     ]
   },
   "visibility": "PUBLIC"
