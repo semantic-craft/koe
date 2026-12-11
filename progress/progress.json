@@ -318,13 +318,13 @@
         "number": 775,
         "reason": null,
         "state": "open",
-        "updated_at": "2026-12-11T03:16:23Z"
+        "updated_at": "2026-12-11T03:47:08Z"
       },
       {
         "number": 777,
         "reason": null,
         "state": "open",
-        "updated_at": "2026-12-11T03:16:24Z"
+        "updated_at": "2026-12-11T03:44:55Z"
       },
       {
         "number": 829,
@@ -369,7 +369,7 @@
         "updated_at": "2026-12-07T01:50:23Z"
       }
     ],
-    "main": "8884d618430987e76ef36dfe62a292c95a6b3d77",
+    "main": "61122a3434cde2bae994a88ec7bc643a425c709e",
     "open_pulls": [],
     "pulls": [
       {
@@ -1811,6 +1811,14 @@
         "merged": true,
         "number": 908,
         "state": "closed"
+      },
+      {
+        "base": "8884d618430987e76ef36dfe62a292c95a6b3d77",
+        "head": "f3e354bad379fee926508b23ffc696666bc14985",
+        "merge_commit": "61122a3434cde2bae994a88ec7bc643a425c709e",
+        "merged": true,
+        "number": 909,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -1887,7 +1895,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-11T03:19:26.948628Z",
+  "observed_at": "2026-12-11T04:52:13.855847Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -4120,9 +4128,9 @@
             }
           ],
           "id": "public-release-282",
-          "next": "三端已发版装机完毕；解锁各实体设备完成前台视觉、Keychain/权限与实体硬件联调验收（#775 / #777 / #668）。",
+          "next": "三端发版、装机与四台实体机解锁冷启视觉验收均已完成；日常使用时顺手补测录音权限与 D3200 BLE 真机链路即可关闭 #775 / #777 / #668。",
           "status": "unverified",
-          "summary": "三端 v2.8.2（构建 20）全部正式交付物已发布至 GitHub Release v2.8.2 与 TestFlight 并完成四台实体设备就地安装：macOS 公证包 Koe-2.8.2-macos-arm64.zip（submission f4ebe7e1-a0f5-4370-89cd-718b3619b719）已原子升级至 Helios /Applications/Koe.app 并实拍主窗口目视验收通过；Android RSA-4096 正式签名包 Koe-2.8.2-android-arm64.apk（54,249,779 B，16 KB 对齐）已上传 Release 并在实体 Pixel 11 Pro 完成 2.7.0 (16) -> 2.8.2 (20) 就地升级与进程拉起；iOS TestFlight 构建 20（build_id b7014f38-3153-4c81-b1db-1ece57fdc8f0）自动放行出口合规进入 READY_FOR_BETA_TESTING，并已就地签装至实体 Hermes 与 Xianwei's iPad。三端待解锁后的物理前台交互与硬件 BLE 验收继续追踪在 #775 / #777 / #668。",
+          "summary": "三端 v2.8.2（构建 20）全部正式交付物已发布至 GitHub Release v2.8.2 与 TestFlight，且四台实体设备均已完成解锁冷启与真机实拍目视验收：macOS 公证包 Koe-2.8.2-macos-arm64.zip（submission f4ebe7e1-a0f5-4370-89cd-718b3619b719）已原子升级至 Helios /Applications/Koe.app 并实拍 920x708 主窗口通过；Android RSA-4096 正式签名包 Koe-2.8.2-android-arm64.apk（54,249,779 B，16 KB 对齐）已在实体 Pixel 11 Pro 完成 2.7.0 (16) -> 2.8.2 (20) 就地升级、解锁冷启（PID 23287）并实拍首页与设置抽屉（状态栏避让与版本 2.8.2/20 确认）；iOS TestFlight 构建 20（build_id b7014f38-3153-4c81-b1db-1ece57fdc8f0）自动放行出口合规进入 READY_FOR_BETA_TESTING，并已在实体 Hermes（iPhone 17 Pro Max，PID 71576，1320x2868）与 Xianwei's iPad（iPad mini A20 Pro，PID 2590，1512x2316）解锁冷启与实机抓屏验收通过。三端后续仅余录音权限、D3200 BLE 真实硬件联调与后台录音验收（继续追踪在 #775 / #777 / #668）。",
           "title": "Koe v2.8.2（构建 20）三端视觉精修发版与实机升级"
         }
       ],
@@ -5032,14 +5040,16 @@
       905,
       906,
       907,
-      908
+      908,
+      909
     ],
     "reviewed_pulls": [
       904,
       905,
       906,
       907,
-      908
+      908,
+      909
     ]
   },
   "visibility": "PUBLIC"
