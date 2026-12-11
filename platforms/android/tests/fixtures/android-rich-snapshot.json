@@ -264,8 +264,8 @@
     "appleMessage": "Android 本机语音识别已就绪"
   },
   "appUpdate": {
-    "currentVersion": "2.8.1",
-    "currentBuild": "19",
+    "currentVersion": "2.8.2",
+    "currentBuild": "20",
     "phase": "idle",
     "checkedAtEpochSec": null,
     "latestVersion": null,

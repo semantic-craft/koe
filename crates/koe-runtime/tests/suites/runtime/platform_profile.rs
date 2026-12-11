@@ -378,7 +378,7 @@ fn first_install_persists_the_supported_speech_engine() {
         let ws = TempWorkspace::new(platform);
         let mut runtime = KoeRuntime::open(&ws.0).expect("open fresh workspace");
         let metadata = json!({
-            "type": "sync_app_metadata", "version": "2.8.1", "build": "19", "platform": platform
+            "type": "sync_app_metadata", "version": "2.8.2", "build": "20", "platform": platform
         });
         let snapshot = send(&mut runtime, metadata, 1);
         assert!(

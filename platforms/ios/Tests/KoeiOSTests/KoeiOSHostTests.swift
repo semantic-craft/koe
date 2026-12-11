@@ -21,8 +21,8 @@ final class KoeiOSHostTests: XCTestCase {
         XCTAssertNotEqual(store.handle, 0)
         store.send(
             .syncAppMetadata(
-                version: "2.8.1",
-                build: "19",
+                version: "2.8.2",
+                build: "20",
                 platform: "ios",
                 hostDisplayName: "iPhone",
                 supportsSystemAudio: false,
