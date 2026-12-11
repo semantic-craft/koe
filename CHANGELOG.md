@@ -2,6 +2,12 @@
 
 ## 未发布
 
+## [2.8.2] - 2026-12-11
+
+- 准备 `2.8.2`（构建 20）三端公开补丁 Release，将 macOS、iOS 与 Android 三端版本号与构建号同步锁步至 `2.8.2`（构建 20），发版后将统一分发 macOS Apple Silicon 公证包、Android RSA-4096 正式签名 `arm64-v8a` APK 与 iOS TestFlight 构建 `20`，范围与验收边界见[发行说明](docs/releases/v2.8.2.md)。
+- 三端 Dayring 视觉系统、深色模式与原生交互精修（`#905`）：macOS 启用真深色模式与 DJI 深色弹层高对比度，以 `GeometryReader` 双栏布局替代 `ViewThatFits`、窗口最小宽度降至 `920 pt` 并隐藏空闲态播放条；iOS 收拢 iOS 27 Liquid Glass 单胶囊顶栏、对齐 WCAG AA 朱砂红、修复深色 `Toggle` 白块与 System Blue 泄漏、改用不透明音源面板及 `.topBarTrailing` 菜单配 2×2 详情操作网格；Android 为 `KoeModalSheet` 补齐状态栏避让与深色层级抬升，`>=600 dp` 横屏启用 Material 3 `NavigationRail`，以单行朱砂红播放条回收 `103 dp` 空间，修复禁用按钮对比度，落地双层详情操作与统一「问 AI」证据来源弹层。
+- iOS TestFlight 出口合规自动放行（`#903`）：在 `platforms/ios/App/Info.plist` 声明 `ITSAppUsesNonExemptEncryption=false` 并新增 `scripts/test_install_macos.py` 断言锁步，避免后续 TestFlight 构建停留在出口合规待确认状态。
+
 ## [2.8.1] - 2026-12-10
 
 - 发布 `2.8.1`（构建 19）三端公开补丁 Release，将 macOS、iOS 与 Android 三端版本号与构建号同步锁步至 `2.8.1`（构建 19），已完成 macOS Apple Silicon 公证包、Android RSA-4096 正式签名 `arm64-v8a` APK 与 iOS TestFlight 构建 `19` 三端分发，范围与验收边界见[发行说明](docs/releases/v2.8.1.md)。

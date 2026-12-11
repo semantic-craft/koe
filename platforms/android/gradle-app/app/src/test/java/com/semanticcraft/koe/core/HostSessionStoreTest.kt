@@ -157,7 +157,7 @@ class HostSessionStoreTest {
         assertTrue(store.captureStudio.value.isRecordingLocked)
         assertEquals(85, store.device.value.batteryPercent)
         assertEquals(72, store.device.value.boxBatteryPercent)
-        assertEquals("2.8.1", store.settings.value.appUpdate.currentVersion)
+        assertEquals("2.8.2", store.settings.value.appUpdate.currentVersion)
         assertEquals(12_000L, store.playback.value.positionMs)
         assertEquals(CaptureMode.MEETING, store.activeCapture.value?.mode)
         assertEquals("实时字幕", store.liveCaption.value?.status)
@@ -224,8 +224,8 @@ class HostSessionStoreTest {
     @Test
     fun encodesAndroidMetadataAndHostCommandsMatchingRustSchema() {
         val syncEvent = HostAdapterEvent.SyncAppMetadata(
-            version = "2.8.1",
-            build = "19",
+            version = "2.8.2",
+            build = "20",
             platform = "android",
             hostDisplayName = "Android",
             supportsSystemAudio = false,
@@ -234,8 +234,8 @@ class HostSessionStoreTest {
         )
         val syncObj = HostJson.json.parseToJsonElement(syncEvent.toJsonString()) as JsonObject
         assertEquals("sync_app_metadata", syncObj["type"]?.jsonPrimitive?.content)
-        assertEquals("2.8.1", syncObj["version"]?.jsonPrimitive?.content)
-        assertEquals("19", syncObj["build"]?.jsonPrimitive?.content)
+        assertEquals("2.8.2", syncObj["version"]?.jsonPrimitive?.content)
+        assertEquals("20", syncObj["build"]?.jsonPrimitive?.content)
         assertEquals("android", syncObj["platform"]?.jsonPrimitive?.content)
         assertEquals("Android", syncObj["hostDisplayName"]?.jsonPrimitive?.content)
         assertEquals(false, syncObj["supportsSystemAudio"]?.jsonPrimitive?.boolean)

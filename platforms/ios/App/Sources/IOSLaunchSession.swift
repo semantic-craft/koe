@@ -84,8 +84,8 @@ final class IOSLaunchSession {
                                          allowsLocalSpeech: config.snapshotFixturePath == nil)
         inputMonitor = IOSAudioInputMonitor(store: store, audioSession: audioSession)
 
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.1"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "19"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.2"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "20"
         store.send(
             .syncAppMetadata(
                 version: version,

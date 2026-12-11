@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/v2.8.1.md"><img alt="v2.8.1" src="https://img.shields.io/badge/release-v2.8.1-1f6f54?style=flat-square"></a>
+  <a href="docs/releases/v2.8.2.md"><img alt="v2.8.2" src="https://img.shields.io/badge/release-v2.8.2-1f6f54?style=flat-square"></a>
   <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-000000?style=flat-square&logo=rust&logoColor=white">
   <img alt="SwiftUI Native" src="https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-000000?style=flat-square&logo=apple&logoColor=white">
@@ -122,7 +122,7 @@ Koe 严格按四层单向依赖组织代码。C ABI `KOE_HOST_API_VERSION = 2` �
 | 第三层 Runtime & Host API | [koe-runtime](crates/koe-runtime/)、[koe-host-api](crates/koe-host-api/) | 会话编排、`RequestKey` 持久化事务、二进制采样快路径、不可变 `generation` 快照与 `.koe/koe.sock` 本地 RPC |
 | 第四层 Native Hosts & CLI | [apple-shared](platforms/apple-shared/)、[macOS](platforms/macos/)、[iOS](platforms/ios/)、[Android](platforms/android/)、[koe-cli](crates/koe-cli/) | Apple 共用无界面的 `KoeAppleCore`，macOS 使用 `KoeMacUI`，iOS 使用 `KoeiOSApp`，Android 使用 Compose/JNI。宿主适配系统 I/O，CLI/MCP 使用同一工作区契约 |
 
-延伸阅读：[架构与状态所有权](docs/ARCHITECTURE.md) · [D3200 协议逆向笔记](PROTOCOL.md) · [三模式工作区定义](docs/mode-workspaces.md) · [v2.8.1 发行说明](docs/releases/v2.8.1.md) · [路线图](ROADMAP.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方组件与署名](THIRD_PARTY_NOTICES.md)。
+延伸阅读：[架构与状态所有权](docs/ARCHITECTURE.md) · [D3200 协议逆向笔记](PROTOCOL.md) · [三模式工作区定义](docs/mode-workspaces.md) · [v2.8.2 发行说明](docs/releases/v2.8.2.md) · [路线图](ROADMAP.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方组件与署名](THIRD_PARTY_NOTICES.md)。
 
 ## 开源致谢
 
@@ -144,7 +144,7 @@ Koe 在独立实现的 Rust 与原生宿主 代码底座上吸收了多个开源
 
 | 状态 | 覆盖范围 |
 | --- | --- |
-| **已分发（`v2.8.1` 构建 `19`）** | macOS Apple Silicon 公证安装包、Android 正式签名 `arm64-v8a` APK 与 iOS TestFlight 构建 `19` 三端均已发布。见[发行说明](docs/releases/v2.8.1.md)。 |
+| **发版准备（`v2.8.2` 构建 `20`）** | 三端元数据已锁步至 `v2.8.2`（构建 `20`），待合入后发布 macOS Apple Silicon 公证安装包、Android RSA-4096 正式签名 `arm64-v8a` APK 与 iOS TestFlight 构建 `20`（最近已发布三端版本见 [v2.8.1](docs/releases/v2.8.1.md)）。见[发行说明](docs/releases/v2.8.2.md)。 |
 | **主线实现与自动化证据** | 三端原生工作区、CLI/MCP 和脱敏诊断。iOS 模拟器、Android 模拟器与自动化检查的实跑范围见[进度页](progress/)。 |
 | **物理设备验收（`ready-for-human`）** | iOS [#775](https://github.com/semantic-craft/koe/issues/775)、Android [#777](https://github.com/semantic-craft/koe/issues/777) 与 Mac 实体录音豆 [#668](https://github.com/semantic-craft/koe/issues/668) 分别跟踪。跨设备同步、屏幕采集和动态切段见[路线图](ROADMAP.md)。 |
 

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/v2.8.1.md"><img alt="v2.8.1" src="https://img.shields.io/badge/release-v2.8.1-1f6f54?style=flat-square"></a>
+  <a href="docs/releases/v2.8.2.md"><img alt="v2.8.2" src="https://img.shields.io/badge/release-v2.8.2-1f6f54?style=flat-square"></a>
   <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-000000?style=flat-square&logo=rust&logoColor=white">
   <img alt="SwiftUI Native" src="https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-000000?style=flat-square&logo=apple&logoColor=white">
@@ -122,7 +122,7 @@ Koe follows a four-layer dependency direction. C ABI `KOE_HOST_API_VERSION = 2` 
 | Layer 3 · Runtime & Host API | [koe-runtime](crates/koe-runtime/), [koe-host-api](crates/koe-host-api/) | Session orchestration, `RequestKey` transactions, binary PCM FFI fast path, immutable `generation` snapshots, and `.koe/koe.sock` local RPC |
 | Layer 4 · Native Hosts & CLI | [apple-shared](platforms/apple-shared/), [macOS](platforms/macos/), [iOS](platforms/ios/), [Android](platforms/android/), [koe-cli](crates/koe-cli/) | UI-free `KoeAppleCore` on both Apple hosts, macOS `KoeMacUI`, iOS `KoeiOSApp`, and Android Compose/JNI. Hosts own system I/O, and CLI/MCP use the same workspace contract |
 
-Further reading: [Architecture & State Ownership](docs/ARCHITECTURE.md) · [D3200 Protocol Notes](PROTOCOL.md) · [Mode Workspaces](docs/mode-workspaces.md) · [v2.8.1 Release Notes](docs/releases/v2.8.1.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md).
+Further reading: [Architecture & State Ownership](docs/ARCHITECTURE.md) · [D3200 Protocol Notes](PROTOCOL.md) · [Mode Workspaces](docs/mode-workspaces.md) · [v2.8.2 Release Notes](docs/releases/v2.8.2.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md).
 
 ## Open-source acknowledgements
 
@@ -144,7 +144,7 @@ Koe combines ideas from open-source voice and wearable projects into an independ
 
 | Status | Scope |
 | --- | --- |
-| **Distributed (`v2.8.1` build `19`)** | Notarized macOS Apple Silicon bundle, signed Android `arm64-v8a` APK, and iOS TestFlight build `19` are published. See the [release notes](docs/releases/v2.8.1.md). |
+| **Release prep (`v2.8.2` build `20`)** | Tri-platform metadata locked to `v2.8.2` (build `20`); notarized macOS Apple Silicon bundle, RSA-4096 signed Android `arm64-v8a` APK, and iOS TestFlight build `20` publish upon release (latest published tri-platform build at [v2.8.1](docs/releases/v2.8.1.md)). See the [release notes](docs/releases/v2.8.2.md). |
 | **Mainline implementation and automation evidence** | Three native hosts, CLI/MCP, and redacted diagnostics. See [progress](progress/) for iOS simulator, Android emulator, and automated test evidence. |
 | **Physical device acceptance (`ready-for-human`)** | Tracked separately for iOS [#775](https://github.com/semantic-craft/koe/issues/775), Android [#777](https://github.com/semantic-craft/koe/issues/777), and Mac with a physical recorder [#668](https://github.com/semantic-craft/koe/issues/668). See the [roadmap](ROADMAP.md) for cross-device sync, screen capture, and dynamic segmentation. |
 
