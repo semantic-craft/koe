@@ -3,8 +3,8 @@
 <title>Koe · Rust 与三端原生产品进度</title>
 <style>body{font:16px system-ui;max-width:960px;margin:3rem auto;padding:0 1rem;color:#202936;background:#f7f8fb}article,section{padding:1rem;margin:1rem 0;background:white;border-radius:12px}a{color:#1555ac}.badge{padding:.25rem .6rem;border-radius:20px;background:#e9edf5}small{color:#566}</style>
 <h1>Koe · Rust 与三端原生产品进度</h1>
-<p>Observed: 2026-12-11T02:52:28.805135Z</p>
-<p>Main: <code>main: 5f86477d963a406c23679928dabd54b804287dad</code></p>
+<p>Observed: 2026-12-11T03:19:26.948628Z</p>
+<p>Main: <code>main: 8884d618430987e76ef36dfe62a292c95a6b3d77</code></p>
 <section id="mode-workspaces-definition"><h2>三模式工作区业务定义</h2>
 <article id="mode-workspaces-spec"><h3>三种业务与界面方案</h3><span class="badge">done</span><p>随心闪记保留原话并梳理事项/项目；全天听记整理事件与全天上下文；实时纪要并排原文和纪要。本项交付业务定义文档，正式页面已由 PR #712 实现并收敛为三模式工作区。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/688">pull 688: 业务定义文档已squash合并dec5813，受验head与远端合并tree相同；正式业务页面仍待实现。</a></li>
@@ -460,11 +460,11 @@
 <li><a href="https://github.com/semantic-craft/koe/issues/775">issue 775: 开放真机验收单，追踪 iOS 物理真机验收；Hermes（iPhone 17 Pro Max）与 iPad mini 已签装 2.8.1（19），待解锁交互与实体 BLE 核验。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/issues/777">issue 777: 开放真机验收单，追踪 Android 物理真机验收与 Koe-2.8.1-android-arm64.apk 覆盖安装实测。</a></li>
 </ul><p>Next: 三端 v2.8.1（构建 19）安装包与 TestFlight Build 19（usesNonExemptEncryption=false，READY_FOR_BETA_TESTING）均已发布，且实体 iPhone 17 Pro Max（Hermes）与 iPad mini 已签装 2.8.1（19）；在 App Store Connect 的 Internal Team 组勾入账号即可开放 TestFlight 推送，物理设备交互与硬件验收继续保持 unverified 并按 #775、#777 与 #668 追踪。</p></article>
-<article id="public-release-282"><h3>Koe v2.8.2（构建 20）三端视觉精修发版与实机升级</h3><span class="badge">in_progress</span><p>基于 PR #905（三端 Dayring 视觉系统、深色模式与原生 HIG/M3 体验精修）、PR #903（iOS Info.plist 声明 ITSAppUsesNonExemptEncryption=false）与锁步 PR #907（6/6 CI 全绿，main@5f86477）发布 GitHub Release v2.8.2：macOS Apple Silicon 公证包 Koe-2.8.2-macos-arm64.zip（submission f4ebe7e1-a0f5-4370-89cd-718b3619b719）已发布、原子升级至本机 /Applications/Koe.app 并实拍自检主窗口通过；iOS TestFlight 构建 20（build_id b7014f38-3153-4c81-b1db-1ece57fdc8f0）自动放行出口合规进入 READY_FOR_BETA_TESTING，并已通过 devicectl 就地签装至实体 Hermes 与 Xianwei&#x27;s iPad；Android arm64-v8a 原生库（16 KB 对齐）与 CI/android 已过，正式签名 APK（Koe-2.8.2-android-arm64.apk）因本机 1Password Touch ID 未放行待补传。</p><ul>
-<li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.8.2">release v2.8.2: GitHub Release v2.8.2（macOS 公证包 + iOS TestFlight 构建 20 READY_FOR_BETA_TESTING；Android 签名 APK 待 1Password 放行补传）</a></li>
+<article id="public-release-282"><h3>Koe v2.8.2（构建 20）三端视觉精修发版与实机升级</h3><span class="badge">unverified</span><p>三端 v2.8.2（构建 20）全部正式交付物已发布至 GitHub Release v2.8.2 与 TestFlight 并完成四台实体设备就地安装：macOS 公证包 Koe-2.8.2-macos-arm64.zip（submission f4ebe7e1-a0f5-4370-89cd-718b3619b719）已原子升级至 Helios /Applications/Koe.app 并实拍主窗口目视验收通过；Android RSA-4096 正式签名包 Koe-2.8.2-android-arm64.apk（54,249,779 B，16 KB 对齐）已上传 Release 并在实体 Pixel 11 Pro 完成 2.7.0 (16) -&gt; 2.8.2 (20) 就地升级与进程拉起；iOS TestFlight 构建 20（build_id b7014f38-3153-4c81-b1db-1ece57fdc8f0）自动放行出口合规进入 READY_FOR_BETA_TESTING，并已就地签装至实体 Hermes 与 Xianwei&#x27;s iPad。三端待解锁后的物理前台交互与硬件 BLE 验收继续追踪在 #775 / #777 / #668。</p><ul>
+<li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.8.2">release v2.8.2: GitHub Release v2.8.2 全四件交付物已齐备（macOS 公证包 + Android RSA-4096 签名 APK + SHA256SUMS + receipt），iOS TestFlight 构建 20 已 READY_FOR_BETA_TESTING。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/pull/907">pull 907: squash 5f86477 合并主线，三端 2.8.2（构建 20）版本锁步与 6/6 CI 全绿</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/docs/releases/v2.8.2.md">file docs/releases/v2.8.2.md: v2.8.2 发行说明与下载边界</a></li>
-</ul><p>Next: 在本机 1Password Touch ID 放行后执行签名脚本补传 Koe-2.8.2-android-arm64.apk 至 v2.8.2 Release；三端物理硬件与前台交互验收继续追踪在 #775 / #777 / #668。</p></article>
+</ul><p>Next: 三端已发版装机完毕；解锁各实体设备完成前台视觉、Keychain/权限与实体硬件联调验收（#775 / #777 / #668）。</p></article>
 </section>
 <section id="mobile-platforms"><h2>移动端原生宿主（iOS 与 Android）</h2>
 <article id="mobile-core-foundation"><h3>移动端 Rust 跨端底座与 C++17 JNI 桥接（Phase 0）</h3><span class="badge">done</span><p>PR #774（2fdc49f）已合并主线，完成移动端 Rust 与原生桥接实现。本次拆分 offline-speech 与 local-bridge 特性，在 koe-host-api 增加 cdylib 产物，引入 HostPlatformProfile 并泛化 BeanControlOwner，新增 C++17 JniCallbacks 与 client_jni 桥接。产物构建与静态门禁均已本地验证。iOS device 与 simulator 静态库产出 arm64、15 个 C ABI 符号且 minos 为 17.0。Android NDK 28.2 的 arm64-v8a 与 x86_64 产物通过 16 KB LOAD 对齐、ANDROID_RELR 与 NEEDED 白名单校验。桌面 OpenJDK 17 HotSpot JNI 跨线程回调与真实 KoeRuntime 生命周期测试已接入 scripts/verify-local.sh，全量离线测试与托管 macos-26 CI 通过。本项仅含原生库、JNI 与构建校验，不含移动端 App 壳与真机验收。</p><ul>
