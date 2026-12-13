@@ -3,7 +3,6 @@ import Foundation
 import Testing
 
 @Suite("TextInboxSyncBridge and InboxSyncSnapshot contract", .serialized)
-@MainActor
 struct TextInboxSyncBridgeTests {
     @Test("InboxSyncSnapshot decodes full 9-key wire payload, applies resilient defaults, and survives fast-path updates")
     func inboxSyncSnapshotDecodeDefaultsAndFastPathParity() throws {
@@ -83,6 +82,7 @@ struct TextInboxSyncBridgeTests {
     }
 
     @Test("defaultInboxDirectoryURL prefers ubiquity Documents/KoeInbox and falls back to workspace KoeInbox")
+    @MainActor
     func defaultInboxDirectoryResolution() {
         let ubiquityRoot = URL(fileURLWithPath: "/tmp/mock-icloud-container", isDirectory: true)
         let resolvedUbiquity = TextInboxSyncBridge.defaultInboxDirectoryURL(
@@ -99,6 +99,7 @@ struct TextInboxSyncBridgeTests {
     }
 
     @Test("flushPendingOutboxSynchronously writes atomically inside background task window, rejects symlinks, and emits acks")
+    @MainActor
     func flushPendingOutboxSynchronouslyContract() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("koe-outbox-sync-\(UUID().uuidString)", isDirectory: true)
@@ -170,6 +171,7 @@ struct TextInboxSyncBridgeTests {
     }
 
     @Test("syncDirectoryWatcher emits initial pollInboxSync, triggers on dropped .koepack file, and stops cleanly")
+    @MainActor
     func directoryWatcherTriggersPollOnKoepackDrop() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("koe-inbox-watch-\(UUID().uuidString)", isDirectory: true)
