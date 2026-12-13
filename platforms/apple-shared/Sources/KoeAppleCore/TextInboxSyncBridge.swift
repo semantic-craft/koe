@@ -124,6 +124,7 @@ public final class TextInboxSyncBridge {
     private var isFlushingOutbox = false
     private var isPollingInbox = false
     private var lastAutoPolledPendingKey: PendingPollKey?
+    private var lastObservedIngestedByStore: (storeID: ObjectIdentifier, count: UInt64)?
 
     public init(
         retryBackoffSeconds: TimeInterval = 30,
@@ -422,6 +423,11 @@ public final class TextInboxSyncBridge {
 
         let canonicalPath = stdURL.resolvingSymlinksInPath().path
         let storeID = ObjectIdentifier(store)
+        if lastObservedIngestedByStore?.storeID != storeID {
+            lastObservedIngestedByStore = (storeID: storeID, count: snapshot.ingestedCount)
+        } else {
+            reconcileIngestedMarker(currentCount: snapshot.ingestedCount, store: store)
+        }
         let activeHandle = watcherBox.withLockUnchecked { $0 }
         let isNewlyBound = activeHandle?.canonicalPath != canonicalPath || activeHandle?.storeID != storeID
 
@@ -490,6 +496,7 @@ public final class TextInboxSyncBridge {
 
     public func stop() {
         lastAutoPolledPendingKey = nil
+        lastObservedIngestedByStore = nil
         Self.cancelWatchedDirectory(in: watcherBox)
         Self.releaseSecurityScopedURL(in: securityScopedURLBox)
     }
@@ -525,8 +532,13 @@ public final class TextInboxSyncBridge {
         guard !isPollingInbox else { return }
         isPollingInbox = true
         defer { isPollingInbox = false }
+        let storeID = ObjectIdentifier(store)
+        if lastObservedIngestedByStore?.storeID != storeID {
+            lastObservedIngestedByStore = (storeID: storeID, count: store.snapshot.inboxSync.ingestedCount)
+        }
         store.send(.pollInboxSync)
         let updated = store.snapshot.inboxSync
+        reconcileIngestedMarker(currentCount: updated.ingestedCount, store: store)
         if updated.pendingTransitCount > 0,
            let currentPath = watcherBox.withLockUnchecked({ $0?.canonicalPath }) {
             lastAutoPolledPendingKey = PendingPollKey(
@@ -538,6 +550,26 @@ public final class TextInboxSyncBridge {
             )
         } else {
             lastAutoPolledPendingKey = nil
+        }
+    }
+
+    private func reconcileIngestedMarker(currentCount: UInt64, store: HostSessionStore) {
+        let storeID = ObjectIdentifier(store)
+        guard let previous = lastObservedIngestedByStore, previous.storeID == storeID else {
+            lastObservedIngestedByStore = (storeID: storeID, count: currentCount)
+            return
+        }
+        if currentCount > previous.count {
+            let delta = currentCount - previous.count
+            lastObservedIngestedByStore = (storeID: storeID, count: currentCount)
+            store.diagnostics.recordAcceptanceMarker(
+                .inboxPackIngested,
+                category: "inbox",
+                detail: "count=\(delta) total=\(currentCount)",
+                workspacePath: store.workspacePath
+            )
+        } else if currentCount < previous.count {
+            lastObservedIngestedByStore = (storeID: storeID, count: currentCount)
         }
     }
 

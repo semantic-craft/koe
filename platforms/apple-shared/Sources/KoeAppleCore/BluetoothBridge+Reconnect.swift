@@ -167,11 +167,14 @@ extension BluetoothBridge {
         if hadLink {
             emit("disconnected")
         }
+        let cleanReason: BleYieldCleanReason = (reason == .screenLocked) ? .screenLocked : .phoneHandoff
+        armYieldCleanTimer(reason: cleanReason)
     }
 
     public func reclaimFromHostYield() {
         guard isHostActivated, !teardownPending else { return }
         guard store?.runtimeDevice.autoConnect != false, reconnectState != .suppressedByUser else { return }
+        cancelYieldCleanTimer()
         if isLinkHealthyAndReady {
             hostYieldState = .active
             pendingUnlockReconnect = false
@@ -180,6 +183,7 @@ extension BluetoothBridge {
         hostYieldState = .active
         pendingUnlockReconnect = false
         guard peripheral == nil, reconnectingPeripheral == nil else { return }
+        pendingAutoReconnectCause = .reclaim
         if let central, central.state == .poweredOn,
            let savedString = defaultsStore.string(forKey: Self.savedPeripheralKey),
            let savedUUID = UUID(uuidString: savedString),
@@ -244,10 +248,13 @@ extension BluetoothBridge {
         treatAsHavingPeer: Bool = false
     ) {
         if trigger == .userScan || trigger == .autoConnectChanged(true) {
+            cancelYieldCleanTimer()
+            if trigger == .userScan { pendingAutoReconnectCause = nil }
             hostYieldState = .active
             pendingUnlockReconnect = false
             if trigger == .userScan { isScreenLocked = false }
         } else if trigger == .userDisconnectOrRelease || trigger == .autoConnectChanged(false) {
+            pendingAutoReconnectCause = nil
             pendingUnlockReconnect = false
         } else if hostYieldState != .active {
             if trigger != .peerReady { return }
@@ -260,6 +267,16 @@ extension BluetoothBridge {
             case .peerReady, .userDisconnectOrRelease, .autoConnectChanged, .userScan:
                 break
             }
+        }
+        switch trigger {
+        case .unexpectedDisconnect, .connectFailed:
+            if pendingAutoReconnectCause == nil { pendingAutoReconnectCause = .backoff }
+        case .hostWake:
+            if pendingAutoReconnectCause == nil { pendingAutoReconnectCause = .wake }
+        case .radioPoweredOn:
+            if pendingAutoReconnectCause == nil { pendingAutoReconnectCause = .radio }
+        case .userScan, .userDisconnectOrRelease, .autoConnectChanged, .peerReady:
+            break
         }
         let autoConnect = store?.runtimeDevice.autoConnect ?? true
         let (nextState, effect) = BleReconnectPolicy.reduce(
@@ -320,6 +337,54 @@ extension BluetoothBridge {
             return current
         }
         cancel?()
+    }
+
+    func cancelYieldCleanTimer() {
+        yieldCleanTimer?.invalidate()
+        yieldCleanTimer = nil
+        let cancel = teardownBox.withLockUnchecked { state -> (@MainActor @Sendable () -> Void)? in
+            let current = state.cancelScheduledYieldClean
+            state.cancelScheduledYieldClean = nil
+            return current
+        }
+        cancel?()
+    }
+
+    func armYieldCleanTimer(reason: BleYieldCleanReason) {
+        cancelYieldCleanTimer()
+        guard isHostActivated else { return }
+        let baselineScanCount = scanStartCount
+        let action: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            self.cancelYieldCleanTimer()
+            let stillYielded = (self.hostYieldState != .active) || (self.reconnectState == .suppressedByUser)
+            guard self.isHostActivated,
+                  stillYielded,
+                  self.scanStartCount == baselineScanCount,
+                  !self.isScanRequested,
+                  !self.reportedReady,
+                  self.peripheral == nil,
+                  self.reconnectingPeripheral == nil else {
+                return
+            }
+            self.activeDiagnostics.recordAcceptanceMarker(
+                .bleYieldClean60s,
+                category: "ble",
+                detail: "reason=\(reason.rawValue)",
+                workspacePath: self.store?.workspacePath
+            )
+        }
+        if let scheduler = scheduleYieldCleanTimer {
+            let cancel = scheduler(yieldCleanVerifySeconds, action)
+            teardownBox.withLockUnchecked { $0.cancelScheduledYieldClean = cancel }
+            return
+        }
+        let timer = Timer(timeInterval: max(0.01, yieldCleanVerifySeconds), repeats: false) { _ in
+            MainActor.assumeIsolated(action)
+        }
+        timer.tolerance = 5.0
+        RunLoop.main.add(timer, forMode: .common)
+        yieldCleanTimer = timer
     }
 
     private enum ReconnectTimerSlot {

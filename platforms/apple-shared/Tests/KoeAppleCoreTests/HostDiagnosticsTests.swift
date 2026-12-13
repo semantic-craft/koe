@@ -1,3 +1,4 @@
+import CoreBluetooth
 import Foundation
 @testable import KoeAppleCore
 import os
@@ -224,6 +225,246 @@ struct HostDiagnosticsTests {
         #expect(keyTrace.hasError)
         #expect(keyTrace.errorDetail?.contains("records[0].title") == true)
     }
+
+    @Test("HostDiagnosticLog.redact strips device serial numbers, MAC addresses, BLE encryption keys, and transcript bodies")
+    func redactStripsDeviceSerialsKeysAndTranscriptBodies() {
+        let rawDevice = """
+        sn=D3200A9F81C22 "serialNumber":"A3200998877" device_sn: SN_776655 \
+        peer=D3200-F0192A3B lower=d3200native639d0 under_D3200_ABC123 \
+        mac=AA:BB:CC:11:22:33 tag_aa:bb:cc:44:55:66 cause=reclaim
+        """
+        let rawContent = """
+        sharedKey=deadbeef01020304 "wrap_key":"a1b2c3d4e5f6" audio_key=cafebabe99 \
+        "transcript":"今天下午三点开秘密评审会" quote="敏感原文摘录" utterance_text='绝密发言正文' \
+        count=1 total=3
+        """
+        let redacted = HostDiagnosticLog.redact(rawDevice) + " " + HostDiagnosticLog.redact(rawContent)
+
+        for secret in [
+            "D3200A9F81C22",
+            "A3200998877",
+            "SN_776655",
+            "D3200-F0192A3B",
+            "d3200native639d0",
+            "D3200_ABC123",
+            "AA:BB:CC:11:22:33",
+            "aa:bb:cc:44:55:66",
+            "deadbeef01020304",
+            "a1b2c3d4e5f6",
+            "cafebabe99",
+            "今天下午三点开秘密评审会",
+            "敏感原文摘录",
+            "绝密发言正文",
+        ] {
+            #expect(!redacted.contains(secret), "leaked \(secret) in \(redacted)")
+        }
+        #expect(redacted.contains("cause=reclaim"))
+        #expect(redacted.contains("count=1 total=3"))
+    }
+
+    @Test("HostDiagnosticLog.recordAcceptanceMarker writes 0600 redacted workspace JSONL and rejects symlink targets")
+    func acceptanceMarkerWritesPrivateJsonlAndRejectsSymlink() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("koe-marker-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let log = HostDiagnosticLog(maxCapacity: 20)
+        let entry = log.recordAcceptanceMarker(
+            .bleAutoReconnected,
+            category: "ble",
+            detail: "cause=wake sn=D3200A9F81C22 sharedKey=00112233 transcript=\"机密会话\"",
+            workspacePath: directory.path
+        )
+        #expect(entry.event == "ble_auto_reconnected")
+        #expect(!entry.detail.contains("D3200A9F81C22"))
+        #expect(!entry.detail.contains("00112233"))
+        #expect(!entry.detail.contains("机密会话"))
+
+        let jsonlURL = directory.appendingPathComponent(HostDiagnosticLog.acceptanceMarkersFilename)
+        let attrs = try FileManager.default.attributesOfItem(atPath: jsonlURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect(perms & 0o777 == 0o600)
+
+        let rawLines = try String(contentsOf: jsonlURL, encoding: .utf8)
+            .split(separator: "\n")
+            .map(String.init)
+        #expect(rawLines.count == 1)
+        let parsed = try #require(try JSONSerialization.jsonObject(with: Data(rawLines[0].utf8)) as? [String: Any])
+        #expect(parsed["event"] as? String == "ble_auto_reconnected")
+        #expect((parsed["detail"] as? String)?.contains("D3200A9F81C22") == false)
+
+        try FileManager.default.removeItem(at: jsonlURL)
+        let decoyURL = directory.appendingPathComponent("decoy.txt")
+        try Data("untouched".utf8).write(to: decoyURL)
+        try FileManager.default.createSymbolicLink(at: jsonlURL, withDestinationURL: decoyURL)
+        _ = log.recordAcceptanceMarker(
+            .bleYieldClean60s,
+            category: "ble",
+            detail: "reason=phone_handoff",
+            workspacePath: directory.path
+        )
+        #expect(try String(contentsOf: decoyURL, encoding: .utf8) == "untouched")
+        try FileManager.default.removeItem(at: jsonlURL)
+
+        let symDirURL = directory.appendingPathComponent("sym-workspace")
+        try FileManager.default.createSymbolicLink(at: symDirURL, withDestinationURL: directory)
+        _ = log.recordAcceptanceMarker(
+            .bleYieldClean60s,
+            category: "ble",
+            detail: "reason=phone_handoff",
+            workspacePath: symDirURL.path + "/"
+        )
+        #expect(!FileManager.default.fileExists(atPath: jsonlURL.path))
+
+        let seedLine = #"{"detail":"\#(String(repeating: "x", count: 200))","event":"ble_auto_reconnected","pid":1,"timestampEpochMs":1000}"# + "\n"
+        let largeSeed = String(repeating: seedLine, count: (140 * 1024) / seedLine.utf8.count)
+        try Data(largeSeed.utf8).write(to: jsonlURL)
+        _ = log.recordAcceptanceMarker(
+            .inboxPackIngested,
+            category: "inbox",
+            detail: "count=1 total=99",
+            workspacePath: directory.path
+        )
+        let compactedText = try String(contentsOf: jsonlURL, encoding: .utf8)
+        let compactedLines = compactedText.split(separator: "\n").map(String.init)
+        #expect(compactedLines.count == 64)
+        #expect(compactedText.contains("count=1 total=99"))
+        for line in compactedLines {
+            #expect((try? JSONSerialization.jsonObject(with: Data(line.utf8))) is [String: Any])
+        }
+    }
+
+    @Test("BluetoothBridge and TextInboxSyncBridge emit ble_auto_reconnected, ble_yield_clean_60s, and inbox_pack_ingested without PII")
+    @MainActor
+    func realCallSitesEmitThreeRedactedAcceptanceMarkers() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("koe-pr5-sites-\(UUID().uuidString)")
+        let workspaceDir = root.appendingPathComponent("workspace", isDirectory: true)
+        let inboxDir = root.appendingPathComponent("KoeInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let diagnostics = HostDiagnosticLog(maxCapacity: 50)
+        let store = HostSessionStore(
+            workspacePath: workspaceDir.path,
+            credentials: AppleCredentialStore(mode: .isolated),
+            diagnostics: diagnostics
+        )
+        defer { store.shutdown() }
+
+        let peer = ReconnectTestPeer()
+        peer.name = "soundcore Work D3200-SECRET99"
+        let defaults = ReconnectTestDefaultsStore(initial: [BluetoothBridge.savedPeripheralKey: peer.identifier.uuidString])
+        let central = ReconnectTestCentral()
+        central.knownPeers = [peer]
+        let yieldClock = VirtualReconnectClock()
+        let bridge = BluetoothBridge(store: store, defaultsStore: defaults)
+        bridge.makeCentral = { delegate, _ in
+            central.delegate = delegate
+            return central
+        }
+        bridge.scheduleYieldCleanTimer = { delay, action in
+            yieldClock.schedule(delay, action: action)
+        }
+        defer { bridge.shutdown() }
+
+        bridge.activateHost(allowsCoreBluetooth: true)
+        bridge.centralStateDidChange(.poweredOn)
+        bridge.requestScan()
+        markDiagnosticPeerReady(peer, on: bridge, central: central)
+        #expect(!diagnostics.recentEntries().contains { $0.event == "ble_auto_reconnected" })
+
+        bridge.yieldForHost(.phoneHandoff)
+        yieldClock.advance(by: 30)
+        #expect(!diagnostics.recentEntries().contains { $0.event == "ble_yield_clean_60s" })
+
+        bridge.reclaimFromHostYield()
+        yieldClock.advance(by: 45)
+        #expect(!diagnostics.recentEntries().contains { $0.event == "ble_yield_clean_60s" })
+
+        markDiagnosticPeerReady(peer, on: bridge, central: central)
+        let autoEntry = try #require(diagnostics.recentEntries().last { $0.event == "ble_auto_reconnected" })
+        #expect(autoEntry.detail == "cause=reclaim")
+        #expect(!autoEntry.detail.contains("SECRET99"))
+        #expect(!autoEntry.detail.contains(peer.identifier.uuidString))
+
+        bridge.yieldForHost(.phoneHandoff)
+        yieldClock.advance(by: 60)
+        let yieldEntry = try #require(diagnostics.recentEntries().last { $0.event == "ble_yield_clean_60s" })
+        #expect(yieldEntry.detail == "reason=phone_handoff")
+
+        store.send(.configureInboxSync(enabled: true, inboxDir: inboxDir.path))
+        let packJSON = """
+        {
+          "format": "koe-material-pack",
+          "version": 2,
+          "exportedAt": "2026-12-14T00:00:00Z",
+          "material": {
+            "contentHash": "54370a7178413ef4ee81e569935f80e855235d517443e8f349de9feea66f9868",
+            "title": "私密闪记标题",
+            "deviceFileId": 1770000123,
+            "origin": "bean"
+          },
+          "audio": { "included": false },
+          "segments": [
+            {
+              "id": 1,
+              "text": "绝不能出现在诊断日志里的私密转写正文",
+              "startMs": 0,
+              "endMs": 2000,
+              "language": "zh",
+              "provider": "qwen"
+            }
+          ]
+        }
+        """
+        let packBody = Data(packJSON.utf8)
+        var wire = Data("KOEPACK1\n\(packBody.count)\n".utf8)
+        wire.append(packBody)
+        try wire.write(to: inboxDir.appendingPathComponent("mobile-note.koepack"), options: .atomic)
+
+        let inboxBridge = TextInboxSyncBridge()
+        defer { inboxBridge.stop() }
+        inboxBridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store)
+
+        let inboxEntry = try #require(diagnostics.recentEntries().last { $0.event == "inbox_pack_ingested" })
+        #expect(inboxEntry.detail == "count=1 total=1")
+        #expect(!inboxEntry.detail.contains("私密"))
+        #expect(!inboxEntry.detail.contains("mobile-note"))
+
+        let jsonlText = try String(
+            contentsOf: workspaceDir.appendingPathComponent(HostDiagnosticLog.acceptanceMarkersFilename),
+            encoding: .utf8
+        )
+        for marker in ["ble_auto_reconnected", "ble_yield_clean_60s", "inbox_pack_ingested"] {
+            #expect(jsonlText.contains(marker))
+        }
+        for forbidden in ["SECRET99", peer.identifier.uuidString, "私密", "mobile-note"] {
+            #expect(!jsonlText.contains(forbidden))
+        }
+    }
+}
+
+@MainActor
+private func markDiagnosticPeerReady(
+    _ peer: ReconnectTestPeer,
+    on bridge: BluetoothBridge,
+    central: ReconnectTestCentral
+) {
+    peer.state = .connected
+    bridge.peripheral = peer
+    bridge.reconnectingPeripheral = nil
+    bridge.pendingServices = 0
+    bridge.writeCharacteristic = CBMutableCharacteristic(
+        type: BluetoothBridge.writeCharacteristicUUID,
+        properties: [.write, .writeWithoutResponse],
+        value: nil,
+        permissions: .writeable
+    )
+    bridge.notifyFound = true
+    bridge.notifyReady = true
+    bridge.checkReady()
+    _ = central
 }
 
 @Suite("Long snapshot decoding")

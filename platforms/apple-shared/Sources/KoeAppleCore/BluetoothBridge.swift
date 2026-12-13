@@ -54,7 +54,10 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
     var resumeReconnectOnPowerOn = false
     var lastObservedExplicitDisconnectCount: UInt64 = 0
     var reconnectScanWindowSeconds: TimeInterval = BleReconnectPolicy.defaultScanWindowSeconds
+    var yieldCleanVerifySeconds: TimeInterval = 60
     var scheduleReconnectTimer: ((TimeInterval, @escaping @MainActor @Sendable () -> Void) -> (@MainActor @Sendable () -> Void))?
+    var scheduleYieldCleanTimer: ((TimeInterval, @escaping @MainActor @Sendable () -> Void) -> (@MainActor @Sendable () -> Void))?
+    var pendingAutoReconnectCause: BleAutoReconnectCause?
     var makeCentral: (CBCentralManagerDelegate, [String: Any]?) -> any BleCentral = { delegate, options in
         CBCentralManager(delegate: delegate, queue: .main, options: options)
     }
@@ -88,6 +91,7 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
     var outboundFlushTimer: Timer? { get { teardownBox.withLockUnchecked(\.outboundFlushTimer) } set { teardownBox.withLockUnchecked { $0.outboundFlushTimer = newValue } } }
     var reconnectTimer: Timer? { get { teardownBox.withLockUnchecked(\.reconnectTimer) } set { teardownBox.withLockUnchecked { $0.reconnectTimer = newValue } } }
     var scanWindowTimer: Timer? { get { teardownBox.withLockUnchecked(\.scanWindowTimer) } set { teardownBox.withLockUnchecked { $0.scanWindowTimer = newValue } } }
+    var yieldCleanTimer: Timer? { get { teardownBox.withLockUnchecked(\.yieldCleanTimer) } set { teardownBox.withLockUnchecked { $0.yieldCleanTimer = newValue } } }
     public internal(set) var lastTeardownStopFrames: [Data] = []
     public internal(set) var lastObservedAutoConnect: Bool?
     var notifyReady = false
@@ -129,6 +133,8 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
 
     public func startScanningIfPoweredOn(initiatedByUser: Bool = false) {
         if initiatedByUser {
+            pendingAutoReconnectCause = nil
+            cancelYieldCleanTimer()
             hostYieldState = .active
             pendingUnlockReconnect = false
             isScreenLocked = false
@@ -155,6 +161,7 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
             scanAfterTeardown = true
             return
         }
+        cancelYieldCleanTimer()
         if reportedReady, peripheral?.state == .connected {
             store?.send(.deviceRefresh)
             flushOutboundFrames()
@@ -199,6 +206,7 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
     public func disconnect() {
         resumeReconnectOnPowerOn = false
         scanAfterTeardown = false
+        pendingAutoReconnectCause = nil
         applyReconnectTrigger(.userDisconnectOrRelease)
         beginTeardown(for: store?.runtimeDevice, disconnectRuntime: true)
     }
@@ -206,6 +214,8 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
     public func shutdown() {
         isHostActivated = false
         resumeReconnectOnPowerOn = false
+        pendingAutoReconnectCause = nil
+        cancelYieldCleanTimer()
         #if os(iOS)
         pendingRestoration = nil
         awaitingStateRestoration = false
@@ -223,6 +233,7 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
     }
 
     func attachAndConnect(_ target: any BlePeripheral, on central: any BleCentral, displayName: String) {
+        cancelYieldCleanTimer()
         peripheral = target
         reconnectingPeripheral = nil
         announceConnection(target, name: displayName)
@@ -252,8 +263,18 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
         writeLink = GattWriteLink(central, peripheral, characteristic)
         defaultsStore.set(peripheral.identifier.uuidString, forKey: Self.savedPeripheralKey)
         reportedReady = true
+        let autoCause = pendingAutoReconnectCause
+        pendingAutoReconnectCause = nil
         applyReconnectTrigger(.peerReady)
         emit("ready")
+        if let autoCause {
+            activeDiagnostics.recordAcceptanceMarker(
+                .bleAutoReconnected,
+                category: "ble",
+                detail: "cause=\(autoCause.rawValue)",
+                workspacePath: store?.workspacePath
+            )
+        }
         flushOutboundFrames()
     }
 

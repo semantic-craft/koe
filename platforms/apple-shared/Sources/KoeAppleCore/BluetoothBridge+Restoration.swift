@@ -145,6 +145,7 @@ extension BluetoothBridge {
             central.cancelPeer(other)
         }
         if let peer {
+            pendingAutoReconnectCause = .restoration
             stopScanning()
             isScanRequested = false
             if peer.state == .connecting {
@@ -172,6 +173,7 @@ extension BluetoothBridge {
               let saved = defaultsStore.string(forKey: Self.savedPeripheralKey),
               UUID(uuidString: saved) != nil else { return }
         stopScanning()
+        pendingAutoReconnectCause = .restoration
         isScanRequested = true
         connectionID = UUID().uuidString
         scanStartCount += 1
