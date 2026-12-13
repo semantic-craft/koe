@@ -825,4 +825,3 @@ pub(super) fn split_offline_all_day_stream<R: Read>(
     }
     Ok((segments, any_decoded))
 }
-
