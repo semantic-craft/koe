@@ -9,16 +9,18 @@ SKIP_BUILD=0
 SKIP_SELF_CHECK=0
 VALIDATE_PATHS_ONLY=0
 DUMP_INFO_PLIST=0
+DRY_RUN=0
 IDENTITY="${MACOS_SIGN_IDENTITY:-}"
 
 usage() {
-  echo 'Usage: scripts/install-macos.sh [--skip-build] [--skip-self-check] [--identity NAME] [--dump-info-plist] [--validate-paths-only]'
+  echo 'Usage: scripts/install-macos.sh [--skip-build] [--skip-self-check] [--dry-run] [--identity NAME] [--dump-info-plist] [--validate-paths-only]'
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-build) SKIP_BUILD=1 ;;
     --skip-self-check) SKIP_SELF_CHECK=1 ;;
+    --dry-run) DRY_RUN=1 ;;
     --validate-paths-only) VALIDATE_PATHS_ONLY=1 ;;
     --dump-info-plist) DUMP_INFO_PLIST=1 ;;
     --identity) IDENTITY="${2:?--identity requires a certificate name}"; shift ;;
@@ -87,8 +89,12 @@ fi
 SOURCE="${KOE_BUILD_APP:-$ROOT/build/macos/Build/Products/Release/${APP_NAME}.app}"
 SIGN_SCRIPT="${KOE_SIGN_SCRIPT:-$ROOT/scripts/sign-macos.sh}"
 OTOOL_BIN="${KOE_OTOOL_BIN:-otool}"
+OSASCRIPT_BIN="${KOE_OSASCRIPT_BIN:-osascript}"
+OPEN_BIN="${KOE_OPEN_BIN:-open}"
+QUIT_WAIT_SECONDS="${KOE_QUIT_WAIT_SECONDS:-15}"
 LSREGISTER="${KOE_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
 export KOE_LSREGISTER="$LSREGISTER"
+WAS_RUNNING=0
 
 if ! { IFS= read -r -d '' TARGET && IFS= read -r -d '' SOURCE; } < <(
   python3 - "$ROOT" "$CALLER_PWD" "$TARGET" "$SOURCE" "${HOME:-}" <<'PY'
@@ -128,22 +134,186 @@ fi
 # shellcheck source=scripts/lib/macos-signing.sh
 source "$ROOT/scripts/lib/macos-signing.sh"
 
-ensure_target_not_running() {
-  if ! python3 - "$ROOT" "$TARGET" "$APP_NAME" <<'PY'
+wait_for_target_quit() {
+  local wait_raw="${1:-0}"
+  python3 - "$ROOT" "$TARGET" "$APP_NAME" "$wait_raw" <<'PY'
 from pathlib import Path
 import sys
+import time
 
-root_arg, target_arg, app_name = sys.argv[1:4]
+root_arg, target_arg, app_name, wait_raw = sys.argv[1:5]
 sys.path.insert(0, str(Path(root_arg) / "scripts"))
 import cleanup_app_registrations as car
 
-if car.has_running_bundle(Path(target_arg), app_name):
-    raise SystemExit(1)
+try:
+    wait_seconds = float(wait_raw)
+except ValueError as exc:
+    sys.stderr.write(f"error: invalid KOE_QUIT_WAIT_SECONDS={wait_raw!r}: {exc}\n")
+    raise SystemExit(2)
+
+deadline = time.monotonic() + max(0.0, wait_seconds)
+target_path = Path(target_arg)
+try:
+    while car.has_running_bundle(target_path, app_name):
+        if time.monotonic() >= deadline:
+            raise SystemExit(1)
+        time.sleep(0.05)
+except OSError as exc:
+    sys.stderr.write(f"error: failed checking running bundle {target_path}: {exc}\n")
+    raise SystemExit(2)
 PY
-  then
-    echo "Quit ${APP_NAME} before installing." >&2
+}
+
+target_has_active_session() {
+  python3 - <<'PY'
+import errno
+import json
+import os
+import socket
+import stat
+import sys
+
+MAX_STATUS_LINE_BYTES = 4 * 1024 * 1024
+
+raw_env = os.environ.get("KOE_BRIDGE_SOCKET")
+if raw_env is not None:
+    trimmed = raw_env.strip()
+    if not trimmed or trimmed == "0" or trimmed.lower() == "off":
+        raise SystemExit(0)
+    candidates = [trimmed]
+else:
+    candidates = []
+    home = os.environ.get("HOME", "")
+    if home:
+        container_koe = os.path.join(home, "Library", "Containers", "com.anker.ankerRecorder", "Data", ".koe")
+        candidates.append(os.path.join(container_koe, "koe.sock"))
+        candidates.append(os.path.join(container_koe, "koe-dev.sock"))
+    workspace = os.environ.get("KOE_WORKSPACE", "").strip()
+    if workspace:
+        candidates.append(os.path.join(workspace, "koe.sock"))
+
+seen = set()
+for sock_arg in candidates:
+    if not sock_arg or sock_arg in seen:
+        continue
+    seen.add(sock_arg)
+    try:
+        st = os.stat(sock_arg)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            continue
+        sys.stderr.write(f"Failed inspecting bridge socket {sock_arg}: {exc}\n")
+        raise SystemExit(10)
+    if not stat.S_ISSOCK(st.st_mode):
+        continue
+
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        conn.settimeout(3.0)
+        try:
+            conn.connect(sock_arg)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ECONNREFUSED):
+                continue
+            sys.stderr.write(f"Failed connecting to live bridge socket {sock_arg}: {exc}\n")
+            raise SystemExit(10)
+
+        try:
+            conn.sendall(b'{"jsonrpc":"2.0","id":1,"method":"koe/status","params":{}}\n')
+            buf = bytearray()
+            while b"\n" not in buf and len(buf) <= MAX_STATUS_LINE_BYTES:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+        except OSError as exc:
+            sys.stderr.write(f"Timed out or failed reading live bridge status from {sock_arg}: {exc}\n")
+            raise SystemExit(10)
+    finally:
+        conn.close()
+
+    if not buf:
+        sys.stderr.write(f"Received empty status response from live bridge socket {sock_arg}.\n")
+        raise SystemExit(10)
+    if b"\n" not in buf and len(buf) > MAX_STATUS_LINE_BYTES:
+        sys.stderr.write(f"Bridge status response exceeded {MAX_STATUS_LINE_BYTES} bytes on {sock_arg}.\n")
+        raise SystemExit(10)
+    try:
+        payload = json.loads(bytes(buf).split(b"\n", 1)[0].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        sys.stderr.write(f"Malformed JSON status from live bridge socket {sock_arg}: {exc}\n")
+        raise SystemExit(10)
+
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        sys.stderr.write(f"Missing result object in bridge status from {sock_arg}.\n")
+        raise SystemExit(10)
+    device = result.get("device") if isinstance(result.get("device"), dict) else {}
+    mic = result.get("microphone") if isinstance(result.get("microphone"), dict) else {}
+    dji = result.get("dji") if isinstance(result.get("dji"), dict) else {}
+    lifecycle = result.get("lifecycle") if isinstance(result.get("lifecycle"), dict) else {}
+    transfer_phase = str(device.get("transferPhase") or "idle").lower()
+    mic_phase = str(mic.get("phase") or "idle").lower()
+    quit_phase = str(lifecycle.get("quitPhase") or "running").lower()
+    volumes = dji.get("volumes") if isinstance(dji.get("volumes"), list) else []
+    dji_importing = any(isinstance(v, dict) and bool(v.get("importing")) for v in volumes)
+    busy = (
+        result.get("activeCapture") is not None
+        or bool(device.get("recording"))
+        or bool(device.get("busy"))
+        or bool(device.get("stopping"))
+        or transfer_phase not in ("idle", "failed")
+        or mic_phase not in ("idle", "")
+        or dji_importing
+        or bool(lifecycle.get("keepAwake"))
+        or quit_phase in ("draining", "blocked")
+    )
+    if busy:
+        raise SystemExit(10)
+
+raise SystemExit(0)
+PY
+}
+
+ensure_target_not_running() {
+  local wait_rc=0
+  wait_for_target_quit 0 || wait_rc=$?
+  if [[ "$wait_rc" -eq 0 ]]; then
+    return 0
+  elif [[ "$wait_rc" -eq 2 ]]; then
     exit 1
   fi
+  WAS_RUNNING=1
+  local sock_rc=0
+  target_has_active_session || sock_rc=$?
+  if [[ "$sock_rc" -ne 0 ]]; then
+    echo "Quit ${APP_NAME} before installing." >&2
+    echo "${APP_NAME} is actively recording or transferring; refused to send quit." >&2
+    exit 1
+  fi
+  local osa_err=""
+  local osa_rc=0
+  osa_err="$("$OSASCRIPT_BIN" \
+    -e 'on run argv' \
+    -e 'with timeout of 3 seconds' \
+    -e 'if application (item 1 of argv) is running then tell application (item 1 of argv) to quit' \
+    -e 'end timeout' \
+    -e 'end run' "$TARGET" 2>&1)" || osa_rc=$?
+  if [[ "$osa_rc" -ne 0 && "$osa_err" != *"(-1712)"* ]]; then
+    [[ -n "$osa_err" ]] && echo "$osa_err" >&2
+    echo "Failed sending AppleEvent quit to ${APP_NAME}." >&2
+    exit 1
+  fi
+  wait_rc=0
+  wait_for_target_quit "$QUIT_WAIT_SECONDS" || wait_rc=$?
+  if [[ "$wait_rc" -eq 0 ]]; then
+    return 0
+  elif [[ "$wait_rc" -eq 2 ]]; then
+    exit 1
+  fi
+  echo "Quit ${APP_NAME} before installing." >&2
+  echo "${APP_NAME} remained running after AppleEvent quit request." >&2
+  exit 1
 }
 
 atomic_swap_or_move() {
@@ -238,9 +408,60 @@ if offenders:
 PY
 }
 
-ensure_target_not_running
+DARWIN_TEMP="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo "${TMPDIR:-/tmp}")"
+STAGING="$(mktemp -d "${DARWIN_TEMP%/}/koe-install.XXXXXX")"
+TARGET_STAGE=""
+ROLLBACK_MODE=""
+ACTOOL_OUT=""
+cleanup_stage() {
+  local status=$?
+  trap - EXIT
+  set +e
+  if [[ -n "${ACTOOL_OUT:-}" && -e "$ACTOOL_OUT" ]]; then
+    rm -rf "$ACTOOL_OUT" || status=1
+  fi
+  if [[ "${ROLLBACK_MODE:-}" == "swap" && -n "${TARGET_STAGE:-}" && -d "$TARGET_STAGE/${APP_NAME}.app" ]]; then
+    if atomic_swap_or_move "$TARGET_STAGE/${APP_NAME}.app" "$TARGET" >/dev/null 2>&1; then
+      "$LSREGISTER" -f "$TARGET" >/dev/null 2>&1 || true
+      if [[ -d "$TARGET_STAGE/${APP_NAME}.app" ]]; then
+        "$LSREGISTER" -u "$TARGET_STAGE/${APP_NAME}.app" >/dev/null 2>&1 || true
+      fi
+      rm -rf "$TARGET_STAGE" || status=1
+    else
+      echo "rollback failed; previous app retained at $TARGET_STAGE/${APP_NAME}.app" >&2
+      status=1
+    fi
+  elif [[ "${ROLLBACK_MODE:-}" == "new" ]]; then
+    "$LSREGISTER" -u "$TARGET" >/dev/null 2>&1 || true
+    rm -rf "$TARGET" || true
+    if [[ -n "${TARGET_STAGE:-}" && -e "$TARGET_STAGE" ]]; then
+      rm -rf "$TARGET_STAGE" || status=1
+    fi
+  elif [[ -n "${TARGET_STAGE:-}" && -e "$TARGET_STAGE" ]]; then
+    if [[ -d "$TARGET_STAGE/${APP_NAME}.app" ]]; then
+      "$LSREGISTER" -u "$TARGET_STAGE/${APP_NAME}.app" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$TARGET_STAGE" || status=1
+  fi
+  if [[ -n "${STAGING:-}" && -e "$STAGING" ]]; then
+    if ! python3 "$ROOT/scripts/cleanup_app_registrations.py" --remove "$STAGING"; then
+      echo "cleanup: retained $STAGING; unregister failed or the build is running" >&2
+      [[ "$status" != 0 ]] || status=1
+    fi
+  fi
+  exit "$status"
+}
+trap cleanup_stage EXIT
+: > "$STAGING/.metadata_never_index"
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  ensure_target_not_running
+fi
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    SOURCE="$STAGING/Build/${APP_NAME}.app"
+  fi
   mkdir -p "$ROOT/build"
   : > "$ROOT/build/.metadata_never_index"
   cargo build --manifest-path "$ROOT/Cargo.toml" --package koe-host-api --release --offline \
@@ -254,7 +475,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
   swift "$ROOT/scripts/generate-app-icons.swift" >/dev/null
   iconutil -c icns "$ROOT/build/macos/AppIcon.iconset" -o "$SOURCE/Contents/Resources/AppIcon.icns"
   ACTOOL_OUT="$(mktemp -d "${TMPDIR:-/tmp}/koe-actool.XXXXXX")"
-  if ! xcrun actool "$ROOT/assets/artwork/AppIcon.icon" \
+  xcrun actool "$ROOT/assets/artwork/AppIcon.icon" \
     --compile "$ACTOOL_OUT" \
     --app-icon AppIcon \
     --enable-on-demand-resources NO \
@@ -262,61 +483,19 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     --target-device mac \
     --minimum-deployment-target 14.0 \
     --platform macosx \
-    --output-partial-info-plist "$ACTOOL_OUT/partial.plist" >/dev/null; then
-    rm -rf "$ACTOOL_OUT"
-    exit 1
-  fi
+    --output-partial-info-plist "$ACTOOL_OUT/partial.plist" >/dev/null
   cp "$ACTOOL_OUT/Assets.car" "$SOURCE/Contents/Resources/Assets.car"
   rm -rf "$ACTOOL_OUT"
+  ACTOOL_OUT=""
   cp "$ROOT/assets/product/"*.webp "$ROOT/assets/product/"*.png "$SOURCE/Contents/Resources/product/"
   printf 'APPL????' > "$SOURCE/Contents/PkgInfo"
   write_info_plist "$SOURCE/Contents/Info.plist"
 fi
 
 [[ -d "$SOURCE" ]] || { echo 'Release build missing.' >&2; exit 1; }
-"$LSREGISTER" -u "$SOURCE" >/dev/null 2>&1 || true
-
-DARWIN_TEMP="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo "${TMPDIR:-/tmp}")"
-STAGING="$(mktemp -d "${DARWIN_TEMP%/}/koe-install.XXXXXX")"
-TARGET_STAGE=""
-ROLLBACK_MODE=""
-cleanup_stage() {
-  local status=$?
-  trap - EXIT
-  set +e
-  if [[ "${ROLLBACK_MODE:-}" == "swap" && -n "${TARGET_STAGE:-}" && -d "$TARGET_STAGE/${APP_NAME}.app" ]]; then
-    if atomic_swap_or_move "$TARGET_STAGE/${APP_NAME}.app" "$TARGET" >/dev/null 2>&1; then
-      "$LSREGISTER" -f "$TARGET" >/dev/null 2>&1 || true
-      if [[ -d "$TARGET_STAGE/${APP_NAME}.app" ]]; then
-        "$LSREGISTER" -u "$TARGET_STAGE/${APP_NAME}.app" >/dev/null 2>&1 || true
-      fi
-      rm -rf "$TARGET_STAGE" || true
-    else
-      echo "rollback failed; previous app retained at $TARGET_STAGE/${APP_NAME}.app" >&2
-      status=1
-    fi
-  elif [[ "${ROLLBACK_MODE:-}" == "new" ]]; then
-    "$LSREGISTER" -u "$TARGET" >/dev/null 2>&1 || true
-    rm -rf "$TARGET" || true
-    if [[ -n "${TARGET_STAGE:-}" && -e "$TARGET_STAGE" ]]; then
-      rm -rf "$TARGET_STAGE" || true
-    fi
-  elif [[ -n "${TARGET_STAGE:-}" && -e "$TARGET_STAGE" ]]; then
-    if [[ -d "$TARGET_STAGE/${APP_NAME}.app" ]]; then
-      "$LSREGISTER" -u "$TARGET_STAGE/${APP_NAME}.app" >/dev/null 2>&1 || true
-    fi
-    rm -rf "$TARGET_STAGE" || true
-  fi
-  if [[ -n "${STAGING:-}" && -e "$STAGING" ]]; then
-    if ! python3 "$ROOT/scripts/cleanup_app_registrations.py" --remove "$STAGING"; then
-      echo "cleanup: retained $STAGING; unregister failed or the build is running" >&2
-      [[ "$status" != 0 ]] || status=1
-    fi
-  fi
-  exit "$status"
-}
-trap cleanup_stage EXIT
-: > "$STAGING/.metadata_never_index"
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  "$LSREGISTER" -u "$SOURCE" >/dev/null 2>&1 || true
+fi
 
 APP="$STAGING/${APP_NAME}.app"
 ditto "$SOURCE" "$APP"
@@ -347,6 +526,16 @@ if [[ -e "$TARGET" ]]; then
     echo "  new:       $NEXT"
     echo 'The first read of an existing Keychain item needs a one-time authorization in the app.'
   fi
+fi
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  "$SIGN_SCRIPT" --verify-only "$APP"
+  if [[ "$SKIP_SELF_CHECK" -eq 0 ]]; then
+    "$APP/Contents/MacOS/$APP_NAME" --verify-self
+    "$APP/Contents/MacOS/$APP_NAME" --smoke-test
+  fi
+  echo 'Dry run passed; staged bundle verified without touching running app or target.'
+  exit 0
 fi
 
 mkdir -p "$(dirname "$TARGET")"
@@ -397,6 +586,9 @@ rm -rf "$TARGET_STAGE"
 TARGET_STAGE=""
 if [[ "$SOURCE" != "$STAGING"/* ]]; then
   python3 "$ROOT/scripts/cleanup_app_registrations.py" "$SOURCE"
+fi
+if [[ "$WAS_RUNNING" -eq 1 ]]; then
+  "$OPEN_BIN" -n "$TARGET"
 fi
 
 echo 'Installed signed macOS Release; existing app data retained.'

@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import plistlib
 import shutil
+import socket
 import subprocess
 import tempfile
+import threading
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -879,7 +881,7 @@ class InstallMacosScriptTest(unittest.TestCase):
 
             proc = self._run_installer(
                 "--skip-build",
-                extra_env={"MACOS_INSTALL_PATH": str(install_app)},
+                extra_env={"MACOS_INSTALL_PATH": str(install_app), "KOE_QUIT_WAIT_SECONDS": "0.2"},
             )
             self.assertNotEqual(proc.returncode, 0, "live process with regex metacharacters must block install")
             self.assertIn("Quit Koe before installing.", proc.stderr)
@@ -889,7 +891,7 @@ class InstallMacosScriptTest(unittest.TestCase):
             if folded_path.exists() and folded_path.samefile(install_app):
                 proc_folded = self._run_installer(
                     "--skip-build",
-                    extra_env={"MACOS_INSTALL_PATH": str(folded_path)},
+                    extra_env={"MACOS_INSTALL_PATH": str(folded_path), "KOE_QUIT_WAIT_SECONDS": "0.2"},
                 )
                 self.assertNotEqual(proc_folded.returncode, 0, "case-folded live bundle path must block install")
                 self.assertIn("Quit Koe before installing.", proc_folded.stderr)
@@ -900,6 +902,228 @@ class InstallMacosScriptTest(unittest.TestCase):
             if live_proc.stdout is not None:
                 live_proc.stdout.close()
             live_proc.terminate()
+            live_proc.wait()
+
+    def _compile_waiter_binary(self, exe: Path, quit_flag_file: Path | None) -> None:
+        src = self.sandbox / f"waiter_{exe.parent.parent.parent.name}.c"
+        if quit_flag_file is None:
+            code = '#include <unistd.h>\nint main(void) { write(1, "R", 1); pause(); return 0; }\n'
+        else:
+            code = (
+                '#include <unistd.h>\n'
+                f'int main(void) {{ write(1, "R", 1); while (access("{quit_flag_file}", F_OK) != 0) {{ usleep(20000); }} return 0; }}\n'
+            )
+        src.write_text(code, encoding="utf-8")
+        subprocess.run(["cc", str(src), "-o", str(exe)], check=True)
+
+    def _make_osascript_and_open_spies(self, quit_flag_file: Path | None) -> tuple[Path, Path]:
+        osa = self.sandbox / "bin" / "osascript"
+        flag_line = f'Path("{quit_flag_file}").write_text("quit\\n", encoding="utf-8")\n' if quit_flag_file else ""
+        self._write_executable(
+            osa,
+            f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+log_path = os.environ.get("KOE_SPY_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(["osascript", *sys.argv[1:]]) + "\\n")
+{flag_line}""",
+        )
+        opener = self.sandbox / "bin" / "open"
+        self._write_executable(
+            opener,
+            """#!/usr/bin/env python3
+import json, os, sys
+log_path = os.environ.get("KOE_SPY_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(["open", *sys.argv[1:]]) + "\\n")
+""",
+        )
+        return osa, opener
+
+    def test_idle_running_app_quits_via_appleevent_and_relaunches_target(self) -> None:
+        install_app = self.sandbox / "IdleInstall" / "Koe.app"
+        self._make_build_app(install_app)
+        obsolete = install_app / "Contents" / "Resources" / "obsolete.txt"
+        obsolete.write_text("stale\n", encoding="utf-8")
+        quit_flag = self.sandbox / "idle-quit.flag"
+        self._compile_waiter_binary(install_app / "Contents" / "MacOS" / "Koe", quit_flag)
+        subprocess.run(["codesign", "--force", "--sign", "-", str(install_app)], check=True)
+        osa, opener = self._make_osascript_and_open_spies(quit_flag)
+
+        live_proc = subprocess.Popen([str(install_app / "Contents" / "MacOS" / "Koe")], stdout=subprocess.PIPE)
+        try:
+            assert live_proc.stdout is not None
+            self.assertEqual(live_proc.stdout.read(1), b"R")
+            proc = self._run_installer(
+                "--skip-build",
+                extra_env={
+                    "MACOS_INSTALL_PATH": str(install_app),
+                    "KOE_OSASCRIPT_BIN": str(osa),
+                    "KOE_OPEN_BIN": str(opener),
+                    "KOE_QUIT_WAIT_SECONDS": "3",
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(obsolete.exists())
+            events = self._read_spy_events()
+            osa_events = [e for e in events if e[0] == "osascript"]
+            self.assertEqual(len(osa_events), 1, f"expected single AppleEvent quit request: {events}")
+            self.assertTrue(any("quit" in arg for arg in osa_events[0]))
+            self.assertEqual(osa_events[0][-1], str(install_app))
+            self.assertIn(["koe", str(install_app / "Contents" / "MacOS" / "Koe"), "--verify-self"], events)
+            self.assertIn(["koe", str(install_app / "Contents" / "MacOS" / "Koe"), "--smoke-test"], events)
+            self.assertIn(["open", "-n", str(install_app)], events)
+        finally:
+            if live_proc.stdout is not None:
+                live_proc.stdout.close()
+            if live_proc.poll() is None:
+                live_proc.terminate()
+            live_proc.wait()
+
+    def test_recording_active_defers_quit_and_aborts_without_force_kill(self) -> None:
+        install_app = self.sandbox / "RecordingInstall" / "Koe.app"
+        self._make_build_app(install_app)
+        obsolete = install_app / "Contents" / "Resources" / "keep.txt"
+        obsolete.write_text("recording-in-progress\n", encoding="utf-8")
+        self._compile_waiter_binary(install_app / "Contents" / "MacOS" / "Koe", None)
+        subprocess.run(["codesign", "--force", "--sign", "-", str(install_app)], check=True)
+        osa, opener = self._make_osascript_and_open_spies(None)
+
+        live_proc = subprocess.Popen([str(install_app / "Contents" / "MacOS" / "Koe")], stdout=subprocess.PIPE)
+        try:
+            assert live_proc.stdout is not None
+            self.assertEqual(live_proc.stdout.read(1), b"R")
+            proc = self._run_installer(
+                "--skip-build",
+                extra_env={
+                    "MACOS_INSTALL_PATH": str(install_app),
+                    "KOE_OSASCRIPT_BIN": str(osa),
+                    "KOE_OPEN_BIN": str(opener),
+                    "KOE_QUIT_WAIT_SECONDS": "0.2",
+                },
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Quit Koe before installing.", proc.stderr)
+            self.assertIsNone(live_proc.poll(), "installer must never SIGTERM/SIGKILL a recording host")
+            self.assertTrue(obsolete.is_file())
+            events = self._read_spy_events()
+            self.assertTrue(any(e[0] == "osascript" for e in events), events)
+            self.assertFalse(any(e[0] == "open" for e in events), events)
+        finally:
+            if live_proc.stdout is not None:
+                live_proc.stdout.close()
+            if live_proc.poll() is None:
+                live_proc.terminate()
+            live_proc.wait()
+
+    def test_active_koe_socket_recording_aborts_without_sending_appleevent_quit(self) -> None:
+        install_app = self.sandbox / "SocketBusyInstall" / "Koe.app"
+        self._make_build_app(install_app)
+        obsolete = install_app / "Contents" / "Resources" / "keep.txt"
+        obsolete.write_text("active-socket-recording\n", encoding="utf-8")
+        self._compile_waiter_binary(install_app / "Contents" / "MacOS" / "Koe", None)
+        subprocess.run(["codesign", "--force", "--sign", "-", str(install_app)], check=True)
+        osa, opener = self._make_osascript_and_open_spies(None)
+
+        sock_path = self.sandbox / "koe.sock"
+        stop_srv = threading.Event()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        srv.settimeout(0.1)
+
+        def serve() -> None:
+            while not stop_srv.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    _ = conn.recv(4096)
+                    conn.sendall(
+                        json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "activeCapture": {"recordId": "rec-live", "mode": "quick_note"},
+                                "device": {"recording": True, "busy": True, "transferPhase": "streaming"},
+                            },
+                        }).encode("utf-8")
+                        + b"\n"
+                    )
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        live_proc = subprocess.Popen([str(install_app / "Contents" / "MacOS" / "Koe")], stdout=subprocess.PIPE)
+        try:
+            assert live_proc.stdout is not None
+            self.assertEqual(live_proc.stdout.read(1), b"R")
+            proc = self._run_installer(
+                "--skip-build",
+                extra_env={
+                    "MACOS_INSTALL_PATH": str(install_app),
+                    "KOE_BRIDGE_SOCKET": str(sock_path),
+                    "KOE_OSASCRIPT_BIN": str(osa),
+                    "KOE_OPEN_BIN": str(opener),
+                },
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Quit Koe before installing.", proc.stderr)
+            self.assertIsNone(live_proc.poll())
+            self.assertTrue(obsolete.is_file())
+            events = self._read_spy_events()
+            self.assertFalse(any(e[0] == "osascript" for e in events), f"must not send quit when koe.sock is active: {events}")
+            self.assertFalse(any(e[0] == "open" for e in events), events)
+        finally:
+            stop_srv.set()
+            t.join(timeout=1)
+            srv.close()
+            if live_proc.stdout is not None:
+                live_proc.stdout.close()
+            if live_proc.poll() is None:
+                live_proc.terminate()
+            live_proc.wait()
+
+    def test_dry_run_verifies_staged_bundle_without_overwriting_target(self) -> None:
+        install_app = self.sandbox / "DryRunInstall" / "Koe.app"
+        self._make_build_app(install_app)
+        sentinel = install_app / "Contents" / "Resources" / "existing.txt"
+        sentinel.write_text("do-not-overwrite\n", encoding="utf-8")
+        self._compile_waiter_binary(install_app / "Contents" / "MacOS" / "Koe", None)
+        subprocess.run(["codesign", "--force", "--sign", "-", str(install_app)], check=True)
+        osa, opener = self._make_osascript_and_open_spies(None)
+
+        live_proc = subprocess.Popen([str(install_app / "Contents" / "MacOS" / "Koe")], stdout=subprocess.PIPE)
+        try:
+            assert live_proc.stdout is not None
+            self.assertEqual(live_proc.stdout.read(1), b"R")
+            proc = self._run_installer(
+                "--skip-build",
+                "--dry-run",
+                extra_env={
+                    "MACOS_INSTALL_PATH": str(install_app),
+                    "KOE_OSASCRIPT_BIN": str(osa),
+                    "KOE_OPEN_BIN": str(opener),
+                    "KOE_QUIT_WAIT_SECONDS": "3",
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIsNone(live_proc.poll(), "--dry-run must never quit a running host")
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "do-not-overwrite\n")
+            events = self._read_spy_events()
+            self.assertFalse(any(e[0] == "osascript" for e in events), events)
+            koe_calls = [e for e in events if e[0] == "koe"]
+            self.assertEqual(len(koe_calls), 2, f"expected staged verify-self and smoke-test only: {koe_calls}")
+            self.assertNotIn(str(install_app), koe_calls[0][1])
+            self.assertFalse(any(e[0] == "open" for e in events), events)
+        finally:
+            if live_proc.stdout is not None:
+                live_proc.stdout.close()
+            if live_proc.poll() is None:
+                live_proc.terminate()
             live_proc.wait()
 
     def test_static_host_api_link_guard_rejects_dylib_and_accepts_static_macho(self) -> None:
@@ -1028,6 +1252,150 @@ class InstallMacosScriptTest(unittest.TestCase):
                                 flag.startswith("-L") and "/target/" in flag,
                                 f"{pkg_dir.name}/{target_name} must not add -L search path into cargo target/: {flag}",
                             )
+
+    def _run_installer_with_mock_status(
+        self,
+        raw_reply: bytes,
+        sock_path: Path,
+        *,
+        extra_env: dict[str, str] | None = None,
+        clear_bridge_env: bool = False,
+    ) -> tuple[subprocess.CompletedProcess[str], Path, list[list[object]]]:
+        case_dir = self.sandbox / f"Status-{abs(hash(sock_path)) % 100000}"
+        install_app = case_dir / "Koe.app"
+        self._make_build_app(install_app)
+        quit_flag = case_dir / "quit.flag"
+        self._compile_waiter_binary(install_app / "Contents" / "MacOS" / "Koe", quit_flag)
+        subprocess.run(["codesign", "--force", "--sign", "-", str(install_app)], check=True)
+        osa, opener = self._make_osascript_and_open_spies(quit_flag)
+        sock_path.parent.mkdir(parents=True, exist_ok=True)
+        stop_srv = threading.Event()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        srv.settimeout(0.1)
+
+        def serve() -> None:
+            while not stop_srv.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                with conn:
+                    _ = conn.recv(4096)
+                    if raw_reply:
+                        conn.sendall(raw_reply)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        live_proc = subprocess.Popen([str(install_app / "Contents" / "MacOS" / "Koe")], stdout=subprocess.PIPE)
+        try:
+            assert live_proc.stdout is not None
+            self.assertEqual(live_proc.stdout.read(1), b"R")
+            env = {
+                "MACOS_INSTALL_PATH": str(install_app),
+                "KOE_OSASCRIPT_BIN": str(osa),
+                "KOE_OPEN_BIN": str(opener),
+            }
+            if extra_env:
+                env.update(extra_env)
+            before = len(self._read_spy_events()) if self.spy_log.is_file() else 0
+            root = self.repo
+            child_env = dict(
+                os.environ,
+                KOE_BUILD_APP=str(self.build_app),
+                KOE_SIGN_SCRIPT=str(self.sign_script),
+                KOE_LSREGISTER=str(self.lsregister_spy),
+                KOE_CLEANUP_SETTLE_SECONDS="0",
+                KOE_SPY_LOG=str(self.spy_log),
+            )
+            child_env.update(env)
+            if clear_bridge_env:
+                child_env.pop("KOE_BRIDGE_SOCKET", None)
+            proc = subprocess.run(
+                [str(root / "scripts" / "install-macos.sh"), "--skip-build"],
+                cwd=root,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return proc, install_app, self._read_spy_events()[before:]
+        finally:
+            stop_srv.set()
+            t.join(timeout=1)
+            srv.close()
+            if live_proc.stdout is not None:
+                live_proc.stdout.close()
+            if live_proc.poll() is None:
+                live_proc.terminate()
+            live_proc.wait()
+
+    def test_live_bridge_socket_handles_large_payloads_fails_closed_and_protects_dji_import(self) -> None:
+        large_idle = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "activeCapture": None,
+                "device": {"recording": False, "busy": False, "transferPhase": "idle"},
+                "microphone": {"phase": "idle"},
+                "dji": {"volumes": [{"volumeId": "v1", "importing": False}]},
+                "lifecycle": {"keepAwake": False, "quitPhase": "running"},
+                "padding": "x" * (1400 * 1024),
+            },
+        }).encode("utf-8") + b"\n"
+        large_sock = self.sandbox / "large.sock"
+        proc_idle, _, events_idle = self._run_installer_with_mock_status(
+            large_idle,
+            large_sock,
+            extra_env={"KOE_BRIDGE_SOCKET": str(large_sock)},
+        )
+        self.assertEqual(proc_idle.returncode, 0, proc_idle.stderr)
+        self.assertTrue(any(e[0] == "osascript" for e in events_idle), events_idle)
+
+        malformed_sock = self.sandbox / "bad.sock"
+        proc_bad, _, events_bad = self._run_installer_with_mock_status(
+            b"{not-valid-json\n",
+            malformed_sock,
+            extra_env={"KOE_BRIDGE_SOCKET": str(malformed_sock)},
+        )
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertFalse(any(e[0] == "osascript" for e in events_bad), events_bad)
+
+        empty_sock = self.sandbox / "empty.sock"
+        proc_empty, _, events_empty = self._run_installer_with_mock_status(
+            b"",
+            empty_sock,
+            extra_env={"KOE_BRIDGE_SOCKET": str(empty_sock)},
+        )
+        self.assertNotEqual(proc_empty.returncode, 0)
+        self.assertFalse(any(e[0] == "osascript" for e in events_empty), events_empty)
+
+        fake_home = Path(tempfile.mkdtemp(prefix="khm-", dir="/tmp")).resolve()
+        try:
+            koe_dev_sock = fake_home / "Library" / "Containers" / "com.anker.ankerRecorder" / "Data" / ".koe" / "koe-dev.sock"
+            dji_busy = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "activeCapture": None,
+                    "device": {"recording": False, "busy": False, "transferPhase": "idle"},
+                    "microphone": {"phase": "starting"},
+                    "dji": {"volumes": [{"volumeId": "v1", "importing": True}]},
+                    "lifecycle": {"keepAwake": True, "quitPhase": "running"},
+                },
+            }).encode("utf-8") + b"\n"
+            self.assertLess(len(str(koe_dev_sock).encode("utf-8")), 103)
+            proc_dji, _, events_dji = self._run_installer_with_mock_status(
+                dji_busy,
+                koe_dev_sock,
+                extra_env={"HOME": str(fake_home)},
+                clear_bridge_env=True,
+            )
+            self.assertNotEqual(proc_dji.returncode, 0)
+            self.assertFalse(any(e[0] == "osascript" for e in events_dji), events_dji)
+        finally:
+            shutil.rmtree(fake_home, ignore_errors=True)
 
 
 if __name__ == "__main__":
