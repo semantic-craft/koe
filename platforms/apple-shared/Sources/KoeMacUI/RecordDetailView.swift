@@ -1,19 +1,70 @@
 import SwiftUI
 
+private final class AccessibilityAnchorNSView: NSView {
+    var onPress: (() -> Void)?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let onPress else { return false }
+        onPress()
+        return true
+    }
+}
+
+private struct AccessibilityAnchor: NSViewRepresentable {
+    let identifier: String
+    var label: String?
+    var onPress: (() -> Void)?
+
+    func makeNSView(context: Context) -> AccessibilityAnchorNSView {
+        let view = AccessibilityAnchorNSView(frame: .zero)
+        view.setAccessibilityElement(false)
+        apply(to: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: AccessibilityAnchorNSView, context: Context) {
+        apply(to: nsView)
+    }
+
+    private func apply(to view: AccessibilityAnchorNSView) {
+        view.setAccessibilityIdentifier(identifier)
+        view.setAccessibilityLabel(label)
+        view.onPress = onPress
+    }
+}
+
+private struct TranscriptScrollTrigger: Equatable {
+    let recordId: String
+    let focusSegmentId: String?
+    let highlightJumpGeneration: UInt64
+    let highlightJumpTargetId: String?
+}
+
 struct RecordDetailView: View {
     let store: HostSessionStore
     @State private var tab = "summary"
     @State private var renaming = false
     @State private var titleDraft = ""
+    @State private var highlightJumpGeneration: UInt64 = 0
+    @State private var highlightJumpTargetId: String?
 
     var body: some View {
         let slice = store.recordDetail
         if let detail = slice.detail {
+            let jumpHighlights = Self.deduplicatedHighlights(detail.highlights)
             VStack(alignment: .leading, spacing: 0) {
                 heading(detail)
                     .padding(.horizontal, AppSpacing.page)
                     .padding(.top, AppSpacing.xl)
                     .padding(.bottom, AppSpacing.md)
+
+                if !jumpHighlights.isEmpty {
+                    highlightJumpBar(jumpHighlights, focusedSegmentId: slice.focusSegmentId)
+                        .padding(.horizontal, AppSpacing.page)
+                        .padding(.bottom, AppSpacing.md)
+                }
 
                 HStack(spacing: AppSpacing.xl) {
                     tabButton("summary", "纪要")
@@ -34,8 +85,15 @@ struct RecordDetailView: View {
                                     TranscriptDetailView(detail: detail, store: store) { segmentId in
                                         proxy.scrollTo(segmentId, anchor: .center)
                                     }
-                                    .task(id: [detail.id, slice.focusSegmentId]) {
-                                        guard let focus = slice.focusSegmentId else { return }
+                                    .task(
+                                        id: TranscriptScrollTrigger(
+                                            recordId: detail.id,
+                                            focusSegmentId: slice.focusSegmentId,
+                                            highlightJumpGeneration: highlightJumpGeneration,
+                                            highlightJumpTargetId: highlightJumpTargetId
+                                        )
+                                    ) {
+                                        guard let focus = slice.focusSegmentId ?? highlightJumpTargetId else { return }
                                         for pass in 0..<2 {
                                             if pass == 0 {
                                                 await Task.yield()
@@ -70,6 +128,7 @@ struct RecordDetailView: View {
             }
             .onChange(of: detail.id) { _, _ in
                 renaming = false
+                highlightJumpTargetId = nil
                 tab = store.recordDetail.focusSegmentId == nil ? "summary" : "transcript"
             }
         } else {
@@ -174,6 +233,97 @@ struct RecordDetailView: View {
             .font(.system(size: AppFontSizes.xs))
             .foregroundStyle(AppColors.textMuted)
         }
+    }
+
+    private func highlightJumpBar(_ highlights: [SourceSnapshot], focusedSegmentId: String?) -> some View {
+        HStack(spacing: AppSpacing.sm) {
+            HStack(spacing: AppSpacing.xs) {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(AppColors.brandAccent)
+                Text("重点标记")
+                    .font(.system(size: AppFontSizes.xs, weight: .medium))
+                    .foregroundStyle(AppColors.textMuted)
+            }
+            .fixedSize()
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: AppSpacing.sm) {
+                    ForEach(highlights) { source in
+                        highlightJumpChip(
+                            source,
+                            isFocused: tab == "transcript" && focusedSegmentId == source.segmentId
+                        )
+                    }
+                }
+            }
+        }
+        .background(AccessibilityAnchor(identifier: "record-detail-highlight-bar"))
+        .accessibilityIdentifier("record-detail-highlight-bar")
+    }
+
+    private func highlightJumpChip(_ source: SourceSnapshot, isFocused: Bool) -> some View {
+        let preview = Self.highlightPreviewQuote(source.quote)
+        let timeText = TimeLabel.duration(source.startMs)
+        let chipIdentifier = "record-detail-highlight-chip-\(source.segmentId)"
+        let chipLabel = "★ \(timeText) \(preview)"
+        return Button {
+            jumpToHighlight(source)
+        } label: {
+            HStack(spacing: AppSpacing.xs) {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(AppColors.brandAccent)
+                Text(timeText)
+                    .font(.system(size: AppFontSizes.xs, weight: .semibold))
+                    .foregroundStyle(AppColors.brandAccent)
+                    .monospacedDigit()
+                Text(preview)
+                    .font(.system(size: AppFontSizes.xs, weight: isFocused ? .semibold : .regular))
+                    .foregroundStyle(isFocused ? AppColors.textPrimary : AppColors.textSecondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: 220, alignment: .leading)
+            }
+            .padding(.horizontal, AppSpacing.sm)
+            .frame(minHeight: 28)
+            .background(
+                isFocused ? AppColors.accentSoft : AppColors.bgSubtle,
+                in: RoundedRectangle(cornerRadius: AppRadii.control)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadii.control)
+                    .stroke(isFocused ? AppColors.brandAccent.opacity(0.45) : AppColors.border)
+            )
+            .background(
+                AccessibilityAnchor(identifier: chipIdentifier, label: chipLabel) {
+                    jumpToHighlight(source)
+                }
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(source.quote)
+        .accessibilityLabel(chipLabel)
+        .accessibilityIdentifier(chipIdentifier)
+    }
+
+    private func jumpToHighlight(_ source: SourceSnapshot) {
+        tab = "transcript"
+        highlightJumpTargetId = source.segmentId
+        highlightJumpGeneration &+= 1
+        store.send(.openSource(recordId: source.recordId, segmentId: source.segmentId))
+    }
+
+    nonisolated static func deduplicatedHighlights(_ highlights: [SourceSnapshot]) -> [SourceSnapshot] {
+        var seenSegmentIds = Set<String>()
+        return highlights.filter { seenSegmentIds.insert($0.segmentId).inserted }
+    }
+
+    nonisolated static func highlightPreviewQuote(_ quote: String, maxCharacters: Int = 24) -> String {
+        let normalized = quote.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !normalized.isEmpty else { return "重点段落" }
+        guard normalized.count > maxCharacters else { return normalized }
+        return String(normalized.prefix(maxCharacters)) + "…"
     }
 
     private func tabButton(_ key: String, _ title: String) -> some View {
