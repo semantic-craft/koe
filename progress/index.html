@@ -3,8 +3,8 @@
 <title>Koe · Rust 与三端原生产品进度</title>
 <style>body{font:16px system-ui;max-width:960px;margin:3rem auto;padding:0 1rem;color:#202936;background:#f7f8fb}article,section{padding:1rem;margin:1rem 0;background:white;border-radius:12px}a{color:#1555ac}.badge{padding:.25rem .6rem;border-radius:20px;background:#e9edf5}small{color:#566}</style>
 <h1>Koe · Rust 与三端原生产品进度</h1>
-<p>Observed: 2026-12-13T21:41:20.773560Z</p>
-<p>Main: <code>main: c5b2c56f0bc44d123f12f819ae8977ccacbb3aaf</code></p>
+<p>Observed: 2026-12-13T23:11:11.509318Z</p>
+<p>Main: <code>main: 778cd7ca1c09c6c6f9da2858699507be7e5fdd64</code></p>
 <section id="mode-workspaces-definition"><h2>三模式工作区业务定义</h2>
 <article id="mode-workspaces-spec"><h3>三种业务与界面方案</h3><span class="badge">done</span><p>随心闪记保留原话并梳理事项/项目；全天听记整理事件与全天上下文；实时纪要并排原文和纪要。本项交付业务定义文档，正式页面已由 PR #712 实现并收敛为三模式工作区。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/688">pull 688: 业务定义文档已squash合并dec5813，受验head与远端合并tree相同；正式业务页面仍待实现。</a></li>
@@ -242,15 +242,14 @@
 <article id="tri-platform-dayring-ui-polish"><h3>三端 Dayring 视觉系统、深色模式与 HIG/Material 3 体验精修</h3><span class="badge">done</span><p>基于真实宿主截屏（macOS 2x Retina 浅/深色与窄窗、iOS 27.2 Simulator iPhone/iPad、Android 15 API 35 竖/横屏）完成三端 System 2 视觉审计与落地修复：三端统一 Dayring 石墨层级与 WCAG AA 朱红主色（浅色压深、深色高亮）并清除 AI 星星图标；macOS 解锁 6 处浅色硬锁、修复深色 DJI 弹窗白底白字、以 GeometryReader 恢复真双栏转写并收起闲置播放条；iOS/iPadOS 消除深色 ON 开关白块与系统蓝渗漏、合并 iOS 27 单胶囊顶栏、修复采集源抽屉裁切并重构详情页 2x2 操作网格与顶栏菜单；Android 补齐 KoeModalSheet 状态栏避让（y=58px-&gt;194px）与深色抬升、横屏 &gt;=600dp 切换 Material 3 NavigationRail、单行播放条收回 103dp 并修复禁用按钮对比度。PR #905 已通过全量 ./scripts/check 与 6 项 CI 合并入 main。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/905">pull 905: squash f01c40c 已合并主线，三端 Dayring 视觉与原生 HIG/M3 体验修复通过全量 ./scripts/check 与 6 项 GitHub Actions CI。</a></li>
 </ul><p>Next: 如需向终端用户分发本次三端视觉升级，可按需切 v2.8.2（构建 20）发版并在实体设备完成目视与真机回归。</p></article>
-<article id="soundcore-first-architecture-pr1-5"><h3>Soundcore-First 架构演进、离线快车道、纯文字收件箱桥接与无感验收（ADR 0007 · PR-1 至 PR-5）</h3><span class="badge">done</span><p>基于 ADR 0007 分五波完成 Soundcore-First 双栖演进：PR-1（#911，b505e92）入库 ADR 0007，落地 D3200 PausedOnDevice 托管隔离与偏移续录、BLE 内存暂让态与 DarkWake/锁屏过滤及 scripts/install-macos.sh AppleEvent 优雅重装；PR-2（#912，a256c2a）恢复三端 Soundcore Work 默认主力音源与静默按键启录，将未接入 DJI 折叠至次席并保留全部 6 项双向 DUML 控制与双轨合成零回退；PR-3（#913，77746c8）落地 .part 流式盘断点续传、超长分段解码、防饥饿快车道、&lt; 3m 闪记 / &gt;= 3m 全天智能分流与机身双击 [S# ★ 重点标记] 注入有据纪要；PR-4（#914，c5b2c56）新增 local_audio_retention_days 本地原声自动过期（永久保留原文与纪要）、移动端 iCloud KoeInbox / Android SAF 纯文字 .koepack v2 零重扣费幂等入库及 MCP 字段扩展；PR-5 补齐 HostDiagnostics 3 条紧凑脱敏事件（ble_auto_reconnected、ble_yield_clean_60s、inbox_pack_ingested）、298 行只读验收探针 scripts/koe-accept.py（含进程二进制 SHA-256 + inode 防伪绿与 ?mode=ro 零写入校验）及 dji-smoke-check.py 兼容转发层，并将 9 张分散真机工单统一收编至 #915。</p><ul>
+<article id="soundcore-first-architecture-pr1-5"><h3>Soundcore-First 架构演进、离线快车道、纯文字收件箱桥接与无感验收（ADR 0007 · PR-1 至 PR-5）</h3><span class="badge">done</span><p>基于 ADR 0007 分五波完成 Soundcore-First 双栖演进并全部合入 main（778cd7c）：PR-1（#911，b505e92）入库 ADR 0007，落地 D3200 PausedOnDevice 托管隔离与偏移续录、BLE 内存暂让态与 DarkWake/锁屏过滤及 scripts/install-macos.sh AppleEvent 优雅重装；PR-2（#912，a256c2a）恢复三端 Soundcore Work 默认主力音源与静默按键启录，将未接入 DJI 折叠至次席并保留全部 6 项双向 DUML 控制与双轨合成零回退；PR-3（#913，77746c8）落地 .part 流式盘断点续传、超长分段解码、防饥饿快车道、&lt; 3m 闪记 / &gt;= 3m 全天智能分流与机身双击 [S# ★ 重点标记] 注入有据纪要；PR-4（#914，c5b2c56）新增 local_audio_retention_days 本地原声自动过期（永久保留原文与纪要）、移动端 iCloud KoeInbox / Android SAF 纯文字 .koepack v2 零重扣费幂等入库及 MCP 字段扩展；PR-5（#916，778cd7c）补齐 HostDiagnostics 3 条紧凑脱敏事件（ble_auto_reconnected、ble_yield_clean_60s、inbox_pack_ingested）、299 行只读验收探针 scripts/koe-accept.py（含进程二进制 SHA-256 + inode 防伪绿与 ?mode=ro 零写入校验）及 dji-smoke-check.py 兼容转发层，并将全仓 13 张历史分散真机工单统一收编至唯一滚动总单 #915。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/docs/adr/0007-soundcore-first-and-agent-workflow.md">file docs/adr/0007-soundcore-first-and-agent-workflow.md: ADR 0007 Soundcore-First 架构决策与五阶段路线。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/pull/911">pull 911: PR-1（b505e92）：ADR 0007、D3200 暂停托管安全、BLE 暂让与 DarkWake 过滤、AppleEvent 优雅安装。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/pull/912">pull 912: PR-2（a256c2a）：三端回归录音豆主力音源、静默启录与 DJI 折叠次席零回退。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/pull/913">pull 913: PR-3（77746c8）：.part 断点续传、快车道智能分流、双击重点入纪要与静默通知。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/pull/914">pull 914: PR-4（c5b2c56）：本地原音频过期保留原文、纯文字 .koepack v2 收件箱同步与 MCP 扩展。</a></li>
-<li><a href="https://github.com/semantic-craft/koe/blob/main/scripts/koe-accept.py">file scripts/koe-accept.py: PR-5：&lt;= 300 行只读 System 1 实机验收探针（3,000 记录中位数 358.43 ms）。</a></li>
-<li><a href="https://github.com/semantic-craft/koe/blob/main/platforms/apple-shared/Sources/KoeAppleCore/HostDiagnostics.swift">file platforms/apple-shared/Sources/KoeAppleCore/HostDiagnostics.swift: PR-5：3 条脱敏验收标记与序列号/密钥/转写正文擦除。</a></li>
-<li><a href="https://github.com/semantic-craft/koe/issues/915">issue 915: 唯一长期滚动真机验收总单（收编 #757/#775/#777/#829/#834/#850/#871/#877/#879）。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/916">pull 916: PR-5（778cd7c）：299 行只读 System 1 探针 scripts/koe-accept.py（3,000 记录中位数 364.68 ms）、3 条脱敏诊断与工单收编。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/issues/915">issue 915: 全仓唯一开放的长期滚动真机验收总单（统一收编 #757/#775/#777/#819/#821/#823/#827/#829/#834/#850/#871/#877/#879）。</a></li>
 </ul><p>Next: 日常使用后运行 python3 scripts/koe-accept.py 读取 6 行只读计分卡，按唯一滚动总单 #915 持续跟进四端实体硬件体感。</p></article>
 </section>
 <section id="validation"><h2>验收与交付</h2>
@@ -475,8 +474,9 @@
 <li><a href="https://github.com/semantic-craft/koe/pull/907">pull 907: squash 5f86477 合并主线，三端 2.8.2（构建 20）版本锁步与 6/6 CI 全绿</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/docs/releases/v2.8.2.md">file docs/releases/v2.8.2.md: v2.8.2 发行说明与下载边界</a></li>
 </ul><p>Next: 三端发版、装机与四台实体机解锁冷启视觉验收均已完成；日常使用时顺手补测录音权限与 D3200 BLE 真机链路即可关闭 #775 / #777 / #668；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。</p></article>
-<article id="soundcore-first-rolling-acceptance"><h3>Soundcore-First 实机滚动验收总单与 System 1 无感探针（#915）</h3><span class="badge">in_progress</span><p>将原分散在 #757、#775、#777、#829、#834、#850、#871、#877、#879 的 9 张历史 ready-for-human 真机工单统一关闭并收编为唯一长期滚动总单 #915（Koe 实机滚动验收 · Soundcore-First）。配套只读探针 scripts/koe-accept.py 通过 codesign、运行中 PID 磁盘二进制 SHA-256 与 txt inode 核对、workspace.db?mode=ro 只读聚合、HostDiagnostics 3 条脱敏轻诊断标记、按需 DJI IF0 HID 共存检查以及 xcrun devicectl / adb 只读手机探测，输出 6 行红黄绿计分卡与单句 30 字内下一步提示；实体 D3200 射频、双 TX 离仓及移动真机日常链路继续在 #915 滚动核验。</p><ul>
-<li><a href="https://github.com/semantic-craft/koe/issues/915">issue 915: 唯一活跃的长期滚动真机验收总单（Koe 实机滚动验收 · Soundcore-First）。</a></li>
+<article id="soundcore-first-rolling-acceptance"><h3>Soundcore-First 实机滚动验收总单与 System 1 无感探针（#915）</h3><span class="badge">in_progress</span><p>已关闭并统一收编全部 13 张历史分散 ready-for-human 真机工单（#757、#775、#777、#819、#821、#823、#827、#829、#834、#850、#871、#877、#879），全仓仅保留唯一滚动总单 #915（Koe 实机滚动验收 · Soundcore-First）。本机已完成 main@778cd7c 签名安装至 /Applications/Koe.app（LQAVR62TK2，AppleEvent 优雅重启且 Keychain 凭据免重授），并经生产 koe.sock 实测实体 soundcore Work（固件 04.92，78 条目录）与 DJI Mic Mini 2S（10.00.03.02）双硬件共存、Responsay 按键零冲突及 MCP 新字段输出；scripts/koe-accept.py 实时计分卡当前 3 绿（签名与进程、DJI 备选兼容、移动端构建 iOS 2.8.2(20)），剩余录音豆当前构建闪记/全天分流、双击重点纪要与收件箱投递待日常使用补齐。</p><ul>
+<li><a href="https://github.com/semantic-craft/koe/issues/915">issue 915: 全仓唯一开放的长期滚动真机验收总单（含 2026-12-14 本机签名安装与双硬件共存实测回执）。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/916">pull 916: PR-5（778cd7c）落地 scripts/koe-accept.py、HostDiagnostics 脱敏事件与进度页同步。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/scripts/koe-accept.py">file scripts/koe-accept.py: 只读 System 1 实机验收计分卡探针（--json 与默认终端双模式）。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/scripts/dji-smoke-check.py">file scripts/dji-smoke-check.py: 向 scripts/koe-accept.py 转发的兼容薄包装层。</a></li>
 </ul><p>Next: 装机或日常录音后执行 python3 scripts/koe-accept.py，按单句提示补齐未点亮项并在 #915 勾选对应物理验收项。</p></article>
