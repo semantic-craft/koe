@@ -44,6 +44,20 @@ public enum BleHostYieldState: Equatable, Sendable {
     case yielded(BleHostYieldReason)
 }
 
+public enum BleAutoReconnectCause: String, Equatable, Sendable {
+    case reclaim
+    case wake
+    case backoff
+    case radio
+    case restoration
+}
+
+public enum BleYieldCleanReason: String, Equatable, Sendable {
+    case phoneHandoff = "phone_handoff"
+    case screenLocked = "screen_locked"
+    case userRelease = "user_release"
+}
+
 struct BleTeardownResources {
     var central: (any BleCentral)?
     var peripheral: (any BlePeripheral)?
@@ -52,8 +66,10 @@ struct BleTeardownResources {
     var outboundFlushTimer: Timer?
     var reconnectTimer: Timer?
     var scanWindowTimer: Timer?
+    var yieldCleanTimer: Timer?
     var cancelScheduledReconnect: (@MainActor @Sendable () -> Void)?
     var cancelScheduledScanWindow: (@MainActor @Sendable () -> Void)?
+    var cancelScheduledYieldClean: (@MainActor @Sendable () -> Void)?
     var hostYieldState: BleHostYieldState = .active
     var pendingUnlockReconnect = false
     var isScreenLocked = false
@@ -115,8 +131,10 @@ extension BluetoothBridge {
             resources.outboundFlushTimer?.invalidate()
             resources.reconnectTimer?.invalidate()
             resources.scanWindowTimer?.invalidate()
+            resources.yieldCleanTimer?.invalidate()
             resources.cancelScheduledReconnect?()
             resources.cancelScheduledScanWindow?()
+            resources.cancelScheduledYieldClean?()
             if let central = resources.central {
                 if central.isScanning { central.stopScan() }
                 central.delegate = nil
@@ -175,23 +193,28 @@ extension BluetoothBridge {
         if disabledAutoConnect {
             resumeReconnectOnPowerOn = false
             scanAfterTeardown = false
+            pendingAutoReconnectCause = nil
             applyReconnectTrigger(.autoConnectChanged(false))
             if hasLocalLink {
                 beginTeardown(for: device, disconnectRuntime: device.phase != "disconnected")
-                return
             }
+            armYieldCleanTimer(reason: .userRelease)
+            return
         } else if !device.autoConnect && !hasLocalLink {
             resumeReconnectOnPowerOn = false
             scanAfterTeardown = false
+            pendingAutoReconnectCause = nil
             applyReconnectTrigger(.autoConnectChanged(false))
         }
         if receivedExplicitDisconnect || (hasLocalLink && device.phase == "disconnected") {
             resumeReconnectOnPowerOn = false
             scanAfterTeardown = false
+            pendingAutoReconnectCause = nil
             applyReconnectTrigger(.userDisconnectOrRelease)
             if hasLocalLink {
                 beginTeardown(for: device, disconnectRuntime: false)
             }
+            armYieldCleanTimer(reason: .userRelease)
             return
         }
         // Rust clears the projection when it accepts a disconnect or a release.
