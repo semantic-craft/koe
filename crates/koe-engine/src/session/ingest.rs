@@ -34,10 +34,13 @@ impl TransportSession {
     ) {
         match (pkt.cmd_type, pkt.cmd_id) {
             (RxCmd::ENCRYPT_TYPE, RxCmd::ENCRYPT_HANDSHAKE_ID) => {
-                self.handle_handshake_packet(pkt, outcome);
+                self.handle_handshake_packet(pkt, now_epoch_sec, outcome);
             }
             (RxCmd::DEVICE_INFO_TYPE, RxCmd::DEVICE_INFO_ID) => {
                 self.handle_device_info_packet(pkt, now_epoch_sec, outcome);
+            }
+            (RxCmd::DEVICE_INFO_TYPE, RxCmd::SYNC_TIME_ID) => {
+                self.handle_sync_time_ack_packet(pkt);
             }
             (RxCmd::AUDIO_TYPE, RxCmd::AUDIO_REALTIME_START_ID)
             | (RxCmd::AUDIO_TYPE, RxCmd::AUDIO_CONTROL_ID) => {
@@ -326,7 +329,8 @@ impl TransportSession {
 
                 let is_resuming_same_file = self.active_file_id
                     == Some(head.secret.file_id)
-                    && !self.opus_buffer.is_empty();
+                    && self.received_slice_count() > 0;
+                let was_solicited_for_file = self.active_file_id == Some(head.secret.file_id);
                 let switching_or_fresh = !is_resuming_same_file
                     && self.active_file_id != Some(head.secret.file_id);
                 let next_base_slices = if switching_or_fresh {
@@ -359,8 +363,21 @@ impl TransportSession {
                         if let Some(file_id) = self.finalize_transfer(now_epoch_sec, complete) {
                             outcome.finalized_file_id = Some(file_id);
                         }
+                    } else if !self.active_is_realtime && self.staged_offline_slices > 0 {
+                        if let (Some(prev_fid), Some(staging)) =
+                            (self.active_file_id, self.offline_staging())
+                        {
+                            if prev_fid != head.secret.file_id {
+                                let _ = staging.flush_checkpoint(
+                                    prev_fid,
+                                    self.transfer.expected_wire_bytes,
+                                    &self.marks_ms,
+                                );
+                            }
+                        }
                     }
                     self.opus_buffer.clear();
+                    self.staged_offline_slices = 0;
                     self.marks_ms.clear();
                     if let Some(dec) = self.live_decoder_16k.as_mut() {
                         dec.reset();
@@ -372,6 +389,44 @@ impl TransportSession {
                 }
                 let is_realtime =
                     head.unfinished || was_realtime_for_file || starting_realtime_for_file;
+                if !is_realtime {
+                    if let Some(staging) = self.offline_staging() {
+                        if !was_solicited_for_file {
+                            let _ = staging.discard(head.secret.file_id);
+                        }
+                        match staging.reconcile_head(head.secret.file_id, head.secret.file_size) {
+                            Ok(meta) => {
+                                self.staged_offline_slices = meta.received_slices;
+                                self.marks_ms = meta.marks_ms;
+                            }
+                            Err(_) => {
+                                let durable_wire = self
+                                    .staged_offline_slices
+                                    .saturating_mul(SLICE_RECORD_BYTES as u32);
+                                let expected = head.secret.file_size.max(durable_wire);
+                                self.active_file_id = Some(head.secret.file_id);
+                                self.active_is_realtime = false;
+                                self.runtime_state = TransferRuntimeState::Suspended {
+                                    file_id: head.secret.file_id,
+                                    expected_wire_bytes: expected,
+                                    retries_used,
+                                };
+                                self.transfer = TransferProgress {
+                                    phase: TransferPhaseTag::PullingOffline,
+                                    file_id: head.secret.file_id,
+                                    received_wire_bytes: durable_wire,
+                                    expected_wire_bytes: expected,
+                                    mark_count: self.marks_ms.len() as u32,
+                                    error_code: 0,
+                                    retry_count: retries_used,
+                                    quiet_draining: false,
+                                };
+                                outcome.transfer_updated = true;
+                                return;
+                            }
+                        }
+                    }
+                }
                 if is_realtime && !was_realtime_for_file {
                     if self.catalog_started_for_subscribe {
                         self.catalog_load_phase = CatalogLoadPhase::Idle;
@@ -504,25 +559,8 @@ impl TransportSession {
                 require_contiguous,
             );
             if batch.slice_count > 0 {
-                if self
-                    .opus_buffer
-                    .len()
-                    .saturating_add(batch.opus_bytes.len())
-                    > MAX_OPUS_BUFFER_BYTES
-                {
-                    let was_realtime = self.active_is_realtime;
-                    self.fail_active_transfer(fid, TRANSFER_ERR_BUFFER_LIMIT, self.transfer.retry_count);
-                    self.opus_buffer = Vec::new();
-                    if was_realtime {
-                        self.capture_events.push_back(CaptureEvent::Finished {
-                            file_id: fid,
-                            saved: false,
-                        });
-                    }
-                    outcome.transfer_updated = true;
-                    return;
-                }
-                self.opus_buffer.extend_from_slice(&batch.opus_bytes);
+                let mut next_marks = self.marks_ms.clone();
+                let mut added_marks = Vec::new();
                 for seq in batch.marked_sequences {
                     let rel_seq = seq.saturating_sub(if self.active_is_realtime {
                         self.stream_base_slices
@@ -530,12 +568,96 @@ impl TransportSession {
                         0
                     });
                     let ms = SliceMark::position_ms(rel_seq);
-                    if self.marks_ms.len() < MAX_MARKS_PER_FILE && !self.marks_ms.contains(&ms) {
-                        self.marks_ms.push(ms);
-                        outcome.new_marks_ms.push(ms);
+                    if next_marks.len() < MAX_MARKS_PER_FILE && !next_marks.contains(&ms) {
+                        next_marks.push(ms);
+                        added_marks.push(ms);
                     }
                 }
-                self.marks_ms.sort_unstable();
+                let marks_changed = !added_marks.is_empty();
+                if marks_changed {
+                    next_marks.sort_unstable();
+                }
+
+                if !self.active_is_realtime {
+                    if let Some(staging) = self.offline_staging() {
+                        match staging.append_slices(
+                            fid,
+                            self.transfer.expected_wire_bytes,
+                            &batch.opus_bytes,
+                            &next_marks,
+                            marks_changed,
+                        ) {
+                            Ok(new_slices) => {
+                                self.staged_offline_slices = new_slices;
+                                self.marks_ms = next_marks;
+                                outcome.new_marks_ms.extend(added_marks);
+                            }
+                            Err(_) => {
+                                if let Ok(Some(meta)) = staging.load(fid) {
+                                    self.staged_offline_slices = meta.received_slices;
+                                    self.marks_ms = meta.marks_ms;
+                                }
+                                let durable_wire = self
+                                    .staged_offline_slices
+                                    .saturating_mul(SLICE_RECORD_BYTES as u32);
+                                let expected = self.transfer.expected_wire_bytes.max(durable_wire);
+                                self.runtime_state = TransferRuntimeState::Suspended {
+                                    file_id: fid,
+                                    expected_wire_bytes: expected,
+                                    retries_used: self.transfer.retry_count,
+                                };
+                                self.transfer.received_wire_bytes = durable_wire;
+                                self.transfer.expected_wire_bytes = expected;
+                                self.transfer.mark_count = self.marks_ms.len() as u32;
+                                self.transfer.quiet_draining = false;
+                                outcome.transfer_updated = true;
+                                return;
+                            }
+                        }
+                    } else {
+                        if self
+                            .opus_buffer
+                            .len()
+                            .saturating_add(batch.opus_bytes.len())
+                            > MAX_OPUS_BUFFER_BYTES
+                        {
+                            self.fail_active_transfer(
+                                fid,
+                                TRANSFER_ERR_BUFFER_LIMIT,
+                                self.transfer.retry_count,
+                            );
+                            self.opus_buffer = Vec::new();
+                            outcome.transfer_updated = true;
+                            return;
+                        }
+                        self.opus_buffer.extend_from_slice(&batch.opus_bytes);
+                        self.marks_ms = next_marks;
+                        outcome.new_marks_ms.extend(added_marks);
+                    }
+                } else {
+                    if self
+                        .opus_buffer
+                        .len()
+                        .saturating_add(batch.opus_bytes.len())
+                        > MAX_OPUS_BUFFER_BYTES
+                    {
+                        self.fail_active_transfer(
+                            fid,
+                            TRANSFER_ERR_BUFFER_LIMIT,
+                            self.transfer.retry_count,
+                        );
+                        self.opus_buffer = Vec::new();
+                        self.capture_events.push_back(CaptureEvent::Finished {
+                            file_id: fid,
+                            saved: false,
+                        });
+                        outcome.transfer_updated = true;
+                        return;
+                    }
+                    self.opus_buffer.extend_from_slice(&batch.opus_bytes);
+                    self.marks_ms = next_marks;
+                    outcome.new_marks_ms.extend(added_marks);
+                }
                 if self.active_is_realtime {
                     if self.live_decoder_16k.is_none() {
                         if let Some(factory) = self.decoder_factory {
@@ -674,6 +796,12 @@ impl TransportSession {
                     outcome.transfer_updated = true;
                 }
             }
+    }
+
+    pub(super) fn handle_sync_time_ack_packet(&mut self, pkt: &DecodedPacket) {
+        if !pkt.is_success() {
+            self.last_synced_utc_sec = None;
+        }
     }
 }
 

@@ -1,4 +1,65 @@
+use std::collections::BTreeSet;
+
 use super::json::write_escaped_json_string;
+use crate::domain::{SegmentId, UtteranceSegment, UtteranceSpine};
+
+const MARK_PAUSE_FALLBACK_WINDOW_MS: u64 = 1_000;
+
+fn segment_distance_ms(seg: &UtteranceSegment, timestamp_ms: u64) -> u64 {
+    if timestamp_ms < seg.start_ms {
+        seg.start_ms - timestamp_ms
+    } else {
+        timestamp_ms.saturating_sub(seg.end_ms)
+    }
+}
+
+/// Formats an [`UtteranceSpine`] for LLM minutes grounding, tagging segments covered by
+/// hardware double-tap `marks_ms` (or nearest within `1,000 ms` on an inter-segment pause)
+/// as `[S# ★ 重点标记]` while formatting unmarked segments identically to
+/// [`UtteranceSpine::format_cited_sources`].
+#[must_use]
+pub fn format_numbered_transcript_with_marks(spine: &UtteranceSpine, marks_ms: &[u64]) -> String {
+    if spine.is_empty() {
+        return String::new();
+    }
+    let mut flagged: BTreeSet<SegmentId> = BTreeSet::new();
+    for &mark_ms in marks_ms {
+        if let Some(seg) = spine.segment_covering_ms(mark_ms) {
+            flagged.insert(seg.id);
+        } else if let Some(nearest) = spine
+            .iter()
+            .min_by_key(|seg| (segment_distance_ms(seg, mark_ms), seg.id))
+            .filter(|seg| segment_distance_ms(seg, mark_ms) <= MARK_PAUSE_FALLBACK_WINDOW_MS)
+        {
+            flagged.insert(nearest.id);
+        }
+    }
+    spine
+        .iter()
+        .map(|seg| {
+            let tag = if flagged.contains(&seg.id) {
+                format!("{} ★ 重点标记", seg.id)
+            } else {
+                seg.id.to_string()
+            };
+            match &seg.speaker {
+                Some(spk) if !spk.is_empty() => format!("[{tag}] {spk}: {}", seg.text),
+                _ => format!("[{tag}] {}", seg.text),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+impl UtteranceSpine {
+    /// Formats every segment for LLM minutes prompts, flagging segments matched by
+    /// `marks_ms` as `[S# ★ 重点标记]` while keeping unflagged lines identical to
+    /// [`Self::format_cited_sources`].
+    #[must_use]
+    pub fn format_numbered_transcript_with_marks(&self, marks_ms: &[u64]) -> String {
+        format_numbered_transcript_with_marks(self, marks_ms)
+    }
+}
 
 /// Builds the trilingual (`zh` / `en` / `ja`) meeting minutes LLM system/user prompt with
 /// optional custom template sections, custom instructions, and hot-word vocabulary hints.
@@ -100,13 +161,85 @@ pub fn build_meeting_minutes_system_prompt(
 
     match locale_code {
         "en" => format!(
-            "Turn the numbered transcript below into structured meeting minutes.\nReturn ONLY a single JSON object (no markdown fences, no commentary) matching this exact schema:\n{{\n  \"schemaVersion\": 2,\n  \"title\": \"Concise title (<= 16 words)\",\n  \"overview\": \"2-4 sentence executive summary\",\n  \"topics\": [\n    {{\n      \"text\": \"Topic title\",\n      \"summary\": \"1-2 sentence synthesis of this topic\",\n      \"sources\": [\"S1\", \"S2\"],\n      \"points\": [\n        {{ \"text\": \"Specific viewpoint, argument, or fact\", \"sources\": [\"S1\"] }}\n      ],\n      \"fishbone\": {{\n        \"question\": \"Core problem or question (optional: include ONLY when the topic analyzes causes of an issue)\",\n        \"branches\": [\n          {{ \"text\": \"Cause category\", \"detail\": \"Specific cause\", \"sources\": [\"S2\"] }}\n        ]\n      }}\n    }}\n  ],\n  \"decisions\": [\n    {{ \"text\": \"Decision reached\", \"sources\": [\"S3\"] }}\n  ],\n  \"actions\": [\n    {{ \"text\": \"Concrete next step\", \"owner\": \"Person (optional)\", \"due\": \"Deadline (optional)\", \"sources\": [\"S4\"] }}\n  ],\n  \"questions\": [\n    {{ \"text\": \"Unresolved question or risk\", \"sources\": [\"S5\"] }}\n  ],\n  \"terms\": [\n    {{ \"name\": \"Proper noun or domain term (<= 6 items)\", \"note\": \"Brief role or meaning in this recording\", \"heard\": [\"Exact substring in cited S# if ASR misheard it\"], \"sources\": [\"S1\"] }}\n  ],\n  \"reviewItems\": [\"S3: possible ASR error or ambiguity worth checking\"]{custom_schema}\n}}\n\nStrict grounding rules:\n- Every item in topics, topic.points, fishbone.branches, decisions, actions, questions, and terms MUST have a non-empty \"sources\" array containing only sentence IDs (S1, S2, ...) that directly support it.\n- Never invent facts, numbers, ratios, formulas, or deadlines not stated in the transcript.\n- Never combine numbers from different sentences to infer a formula or calculation (e.g., do NOT write \"salary is base * 80%\" or \"calculated at 80% of X\" unless a single source sentence explicitly states that exact calculation).\n- Use [] for any list that has no grounded items; omit \"fishbone\" when a topic is not a root-cause discussion; omit \"owner\" / \"due\" when not explicitly mentioned.\n- In \"terms.heard\", include ONLY exact substrings that literally appear in the cited sentences when ASR misheard the term; omit \"heard\" if the transcript already uses the canonical spelling.\n- Keep the language of the transcript.{custom_rule}{vocab_rule}"
+            "Turn the numbered transcript below into structured meeting minutes.\nReturn ONLY a single JSON object (no markdown fences, no commentary) matching this exact schema:\n{{\n  \"schemaVersion\": 2,\n  \"title\": \"Concise title (<= 16 words)\",\n  \"overview\": \"2-4 sentence executive summary\",\n  \"topics\": [\n    {{\n      \"text\": \"Topic title\",\n      \"summary\": \"1-2 sentence synthesis of this topic\",\n      \"sources\": [\"S1\", \"S2\"],\n      \"points\": [\n        {{ \"text\": \"Specific viewpoint, argument, or fact\", \"sources\": [\"S1\"] }}\n      ],\n      \"fishbone\": {{\n        \"question\": \"Core problem or question (optional: include ONLY when the topic analyzes causes of an issue)\",\n        \"branches\": [\n          {{ \"text\": \"Cause category\", \"detail\": \"Specific cause\", \"sources\": [\"S2\"] }}\n        ]\n      }}\n    }}\n  ],\n  \"decisions\": [\n    {{ \"text\": \"Decision reached\", \"sources\": [\"S3\"] }}\n  ],\n  \"actions\": [\n    {{ \"text\": \"Concrete next step\", \"owner\": \"Person (optional)\", \"due\": \"Deadline (optional)\", \"sources\": [\"S4\"] }}\n  ],\n  \"questions\": [\n    {{ \"text\": \"Unresolved question or risk\", \"sources\": [\"S5\"] }}\n  ],\n  \"terms\": [\n    {{ \"name\": \"Proper noun or domain term (<= 6 items)\", \"note\": \"Brief role or meaning in this recording\", \"heard\": [\"Exact substring in cited S# if ASR misheard it\"], \"sources\": [\"S1\"] }}\n  ],\n  \"reviewItems\": [\"S3: possible ASR error or ambiguity worth checking\"]{custom_schema}\n}}\n\nStrict grounding rules:\n- Every item in topics, topic.points, fishbone.branches, decisions, actions, questions, and terms MUST have a non-empty \"sources\" array containing only sentence IDs (S1, S2, ...) that directly support it.\n- Sentences tagged with \"[S# ★ 重点标记]\" were explicitly marked by the user during recording; prioritize surfacing their grounded key points, decisions, or action items, while keeping JSON \"sources\" strictly bare sentence IDs (such as \"S1\").\n- Never invent facts, numbers, ratios, formulas, or deadlines not stated in the transcript.\n- Never combine numbers from different sentences to infer a formula or calculation (e.g., do NOT write \"salary is base * 80%\" or \"calculated at 80% of X\" unless a single source sentence explicitly states that exact calculation).\n- Use [] for any list that has no grounded items; omit \"fishbone\" when a topic is not a root-cause discussion; omit \"owner\" / \"due\" when not explicitly mentioned.\n- In \"terms.heard\", include ONLY exact substrings that literally appear in the cited sentences when ASR misheard the term; omit \"heard\" if the transcript already uses the canonical spelling.\n- Keep the language of the transcript.{custom_rule}{vocab_rule}"
         ),
         "ja" => format!(
-            "以下の番号付き文字起こしから構造化された議事録を作成してください。\nマークダウンのコードブロックや説明文は一切付けず、次のスキーマに厳密に従う JSON オブジェクトのみを返してください:\n{{\n  \"schemaVersion\": 2,\n  \"title\": \"簡潔なタイトル（25文字以内）\",\n  \"overview\": \"2〜4文の要約\",\n  \"topics\": [\n    {{\n      \"text\": \"トピック見出し\",\n      \"summary\": \"このトピックの1〜2文のまとめ\",\n      \"sources\": [\"S1\", \"S2\"],\n      \"points\": [\n        {{ \"text\": \"具体的な発言・論点・事実\", \"sources\": [\"S1\"] }}\n      ],\n      \"fishbone\": {{\n        \"question\": \"中心となる問題・問い（原因分析をしているトピックのみ任意で記載）\",\n        \"branches\": [\n          {{ \"text\": \"要因カテゴリ\", \"detail\": \"具体的な原因\", \"sources\": [\"S2\"] }}\n        ]\n      }}\n    }}\n  ],\n  \"decisions\": [\n    {{ \"text\": \"決定事項\", \"sources\": [\"S3\"] }}\n  ],\n  \"actions\": [\n    {{ \"text\": \"具体的な次のアクション\", \"owner\": \"担当者（任意）\", \"due\": \"期限（任意）\", \"sources\": [\"S4\"] }}\n  ],\n  \"questions\": [\n    {{ \"text\": \"未解決の課題・疑問\", \"sources\": [\"S5\"] }}\n  ],\n  \"terms\": [\n    {{ \"name\": \"固有名詞・専門用語（最大6件）\", \"note\": \"この録音における簡単な説明\", \"heard\": [\"誤変換されている場合、引用した S# 内に実際に出現する文字列\"], \"sources\": [\"S1\"] }}\n  ],\n  \"reviewItems\": [\"S3: 認識誤りや曖昧さがあり確認が必要な箇所\"]{custom_schema}\n}}\n\n厳守事項:\n- topics、topic.points、fishbone.branches、decisions、actions、questions、terms の各要素には、根拠となる文番号（S1, S2, ...）のみを含む非空の \"sources\" 配列を必ず付けてください。\n- 文字起こしにない事実・数値・割合・計算式・期限を絶対に創作しないでください。\n- 複数の文の数値を組み合わせて計算式や割合を推測しないでください（1つの文で明言されていない限り「基本給×80%」「Xの80%で計算」等と書かないこと）。\n- 該当がない配列は [] にし、原因分析でないトピックでは \"fishbone\" を省略し、明言されていない \"owner\" / \"due\" は省略してください。\n- \"terms.heard\" には、音声認識の誤りがある場合に引用元の文にそのまま含まれる部分文字列のみを入れてください。元の文がすでに正しい表記なら \"heard\" は省略してください。{custom_rule}{vocab_rule}"
+            "以下の番号付き文字起こしから構造化された議事録を作成してください。\nマークダウンのコードブロックや説明文は一切付けず、次のスキーマに厳密に従う JSON オブジェクトのみを返してください:\n{{\n  \"schemaVersion\": 2,\n  \"title\": \"簡潔なタイトル（25文字以内）\",\n  \"overview\": \"2〜4文の要約\",\n  \"topics\": [\n    {{\n      \"text\": \"トピック見出し\",\n      \"summary\": \"このトピックの1〜2文のまとめ\",\n      \"sources\": [\"S1\", \"S2\"],\n      \"points\": [\n        {{ \"text\": \"具体的な発言・論点・事実\", \"sources\": [\"S1\"] }}\n      ],\n      \"fishbone\": {{\n        \"question\": \"中心となる問題・問い（原因分析をしているトピックのみ任意で記載）\",\n        \"branches\": [\n          {{ \"text\": \"要因カテゴリ\", \"detail\": \"具体的な原因\", \"sources\": [\"S2\"] }}\n        ]\n      }}\n    }}\n  ],\n  \"decisions\": [\n    {{ \"text\": \"決定事項\", \"sources\": [\"S3\"] }}\n  ],\n  \"actions\": [\n    {{ \"text\": \"具体的な次のアクション\", \"owner\": \"担当者（任意）\", \"due\": \"期限（任意）\", \"sources\": [\"S4\"] }}\n  ],\n  \"questions\": [\n    {{ \"text\": \"未解決の課題・疑問\", \"sources\": [\"S5\"] }}\n  ],\n  \"terms\": [\n    {{ \"name\": \"固有名詞・専門用語（最大6件）\", \"note\": \"この録音における簡単な説明\", \"heard\": [\"誤変換されている場合、引用した S# 内に実際に出現する文字列\"], \"sources\": [\"S1\"] }}\n  ],\n  \"reviewItems\": [\"S3: 認識誤りや曖昧さがあり確認が必要な箇所\"]{custom_schema}\n}}\n\n厳守事項:\n- topics、topic.points、fishbone.branches、decisions、actions、questions、terms の各要素には、根拠となる文番号（S1, S2, ...）のみを含む非空の \"sources\" 配列を必ず付けてください。\n- \"[S# ★ 重点标记]\" が付いた文は録音中にユーザーが重要箇所としてマークした発言です。根拠がある場合は要点・決定事項・アクションとして優先的に取り上げつつ、JSON の \"sources\" には必ず通常の文番号のみ（例: \"S1\"）を記載してください。\n- 文字起こしにない事実・数値・割合・計算式・期限を絶対に創作しないでください。\n- 複数の文の数値を組み合わせて計算式や割合を推測しないでください（1つの文で明言されていない限り「基本給×80%」「Xの80%で計算」等と書かないこと）。\n- 該当がない配列は [] にし、原因分析でないトピックでは \"fishbone\" を省略し、明言されていない \"owner\" / \"due\" は省略してください。\n- \"terms.heard\" には、音声認識の誤りがある場合に引用元の文にそのまま含まれる部分文字列のみを入れてください。元の文がすでに正しい表記なら \"heard\" は省略してください。{custom_rule}{vocab_rule}"
         ),
         _ => format!(
-            "请根据下方带编号的逐句原话，整理结构化闪记纪要。\n只返回一个 JSON 对象（不要 ``` 代码块，不要任何额外说明），严格符合以下结构：\n{{\n  \"schemaVersion\": 2,\n  \"title\": \"简短标题（20字以内）\",\n  \"overview\": \"2到4句话的整体概述\",\n  \"topics\": [\n    {{\n      \"text\": \"主题标题\",\n      \"summary\": \"1到2句话概括该主题的核心内容\",\n      \"sources\": [\"S1\", \"S2\"],\n      \"points\": [\n        {{ \"text\": \"该主题下的具体观点、论据或事实\", \"sources\": [\"S1\"] }}\n      ],\n      \"fishbone\": {{\n        \"question\": \"核心问题（可选：仅在该主题讨论问题成因/故障排查时填写）\",\n        \"branches\": [\n          {{ \"text\": \"原因类别（如人员/流程/环境）\", \"detail\": \"具体原因说明\", \"sources\": [\"S2\"] }}\n        ]\n      }}\n    }}\n  ],\n  \"decisions\": [\n    {{ \"text\": \"已达成的决定或结论\", \"sources\": [\"S3\"] }}\n  ],\n  \"actions\": [\n    {{ \"text\": \"具体待办事项\", \"owner\": \"负责人（原话未提则省略）\", \"due\": \"期限（原话未提则省略）\", \"sources\": [\"S4\"] }}\n  ],\n  \"questions\": [\n    {{ \"text\": \"未解决的问题或风险\", \"sources\": [\"S5\"] }}\n  ],\n  \"terms\": [\n    {{ \"name\": \"专有名词/人名/项目名/术语（最多6个）\", \"note\": \"在本次录音中的简短说明\", \"heard\": [\"若原话被识别成同音错字，填所引原句中实际出现的错字子串\"], \"sources\": [\"S1\"] }}\n  ],\n  \"reviewItems\": [\"S3：疑似识别有误或表述含糊、建议人工复核的地方\"]{custom_schema}\n}}\n\n严格约束：\n- topics、topic.points、fishbone.branches、decisions、actions、questions、terms 中的每一条都必须带有非空的 \"sources\" 数组，且只能引用直接支撑该条内容的原句编号（S1、S2……）。\n- 严禁编造原话中没有的事实、数字、比例、计算公式、人名或期限。\n- 严禁把不同句子的数字拼在一起推算工资、基数或比例公式（例如原话未在同一句明确说出“按基本工资乘以80%计算”，绝不能自行合成此类算式）。\n- 没有对应内容的列表填 []；非原因分析的主题省略 \"fishbone\"；未明确提及的 \"owner\" / \"due\" 直接省略字段。\n- \"terms.heard\" 只能填写所引原句（sources）中逐字出现过的错别字子串；若原话本身写法正确则省略 \"heard\"。{custom_rule}{vocab_rule}"
+            "请根据下方带编号的逐句原话，整理结构化闪记纪要。\n只返回一个 JSON 对象（不要 ``` 代码块，不要任何额外说明），严格符合以下结构：\n{{\n  \"schemaVersion\": 2,\n  \"title\": \"简短标题（20字以内）\",\n  \"overview\": \"2到4句话的整体概述\",\n  \"topics\": [\n    {{\n      \"text\": \"主题标题\",\n      \"summary\": \"1到2句话概括该主题的核心内容\",\n      \"sources\": [\"S1\", \"S2\"],\n      \"points\": [\n        {{ \"text\": \"该主题下的具体观点、论据或事实\", \"sources\": [\"S1\"] }}\n      ],\n      \"fishbone\": {{\n        \"question\": \"核心问题（可选：仅在该主题讨论问题成因/故障排查时填写）\",\n        \"branches\": [\n          {{ \"text\": \"原因类别（如人员/流程/环境）\", \"detail\": \"具体原因说明\", \"sources\": [\"S2\"] }}\n        ]\n      }}\n    }}\n  ],\n  \"decisions\": [\n    {{ \"text\": \"已达成的决定或结论\", \"sources\": [\"S3\"] }}\n  ],\n  \"actions\": [\n    {{ \"text\": \"具体待办事项\", \"owner\": \"负责人（原话未提则省略）\", \"due\": \"期限（原话未提则省略）\", \"sources\": [\"S4\"] }}\n  ],\n  \"questions\": [\n    {{ \"text\": \"未解决的问题或风险\", \"sources\": [\"S5\"] }}\n  ],\n  \"terms\": [\n    {{ \"name\": \"专有名词/人名/项目名/术语（最多6个）\", \"note\": \"在本次录音中的简短说明\", \"heard\": [\"若原话被识别成同音错字，填所引原句中实际出现的错字子串\"], \"sources\": [\"S1\"] }}\n  ],\n  \"reviewItems\": [\"S3：疑似识别有误或表述含糊、建议人工复核的地方\"]{custom_schema}\n}}\n\n严格约束：\n- topics、topic.points、fishbone.branches、decisions、actions、questions、terms 中的每一条都必须带有非空的 \"sources\" 数组，且只能引用直接支撑该条内容的原句编号（S1、S2……）。\n- 带有 \"[S# ★ 重点标记]\" 标签的原句是用户在录音时双击重点标记的关键时刻，请在有据前提下优先提炼其中的核心观点、结论或待办，但 JSON 的 \"sources\" 数组仍必须严格只填纯编号（如 \"S1\"）。\n- 严禁编造原话中没有的事实、数字、比例、计算公式、人名或期限。\n- 严禁把不同句子的数字拼在一起推算工资、基数或比例公式（例如原话未在同一句明确说出“按基本工资乘以80%计算”，绝不能自行合成此类算式）。\n- 没有对应内容的列表填 []；非原因分析的主题省略 \"fishbone\"；未明确提及的 \"owner\" / \"due\" 直接省略字段。\n- \"terms.heard\" 只能填写所引原句（sources）中逐字出现过的错别字子串；若原话本身写法正确则省略 \"heard\"。{custom_rule}{vocab_rule}"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::minutes::{parse_meeting_minutes_json, validate_minutes_grounding};
+
+    #[test]
+    fn format_numbered_transcript_with_marks_flags_covered_and_pause_adjacent_segments_and_grounds_bare_citations() {
+        let mut spine = UtteranceSpine::new("rec-marks");
+        let s1 = spine
+            .append_segment("开场同步本季度硬件排期。", 0, 2_000, "zh", "qwen")
+            .unwrap();
+        let s2 = spine
+            .append_segment("下周五前必须完成离线流式压测。", 2_600, 5_000, "zh", "qwen")
+            .unwrap();
+        spine.set_speaker(s2, Some("Alice".into()));
+        let s3 = spine
+            .append_segment("普通补充背景说明。", 7_500, 9_000, "zh", "qwen")
+            .unwrap();
+        let s4 = spine
+            .append_segment("确认全量门禁零告警合并。", 11_000, 13_000, "zh", "qwen")
+            .unwrap();
+        let _ = (s1, s3, s4);
+
+        assert_eq!(
+            format_numbered_transcript_with_marks(&spine, &[]),
+            spine.format_cited_sources().join("\n")
+        );
+
+        let formatted = format_numbered_transcript_with_marks(&spine, &[3_200, 6_200, 10_400]);
+        assert_eq!(
+            formatted,
+            "[S1] 开场同步本季度硬件排期。\n\
+             [S2 ★ 重点标记] Alice: 下周五前必须完成离线流式压测。\n\
+             [S3] 普通补充背景说明。\n\
+             [S4 ★ 重点标记] 确认全量门禁零告警合并。"
+        );
+
+        for locale in ["zh", "en", "ja"] {
+            let sys = build_meeting_minutes_system_prompt(locale, &[], None, &[]);
+            assert!(sys.contains("★ 重点标记"), "missing mark rule for {locale}");
+        }
+
+        let llm_json = r#"{
+            "schemaVersion": 2,
+            "title": "离线流式压测安排",
+            "overview": "明确了下周五前完成压测与全量门禁零告警要求。",
+            "topics": [
+                {
+                    "text": "压测与门禁",
+                    "summary": "跟进离线流式压测及门禁标准。",
+                    "sources": ["S2", "S4"],
+                    "points": [
+                        { "text": "下周五前必须完成离线流式压测", "sources": ["S2"] }
+                    ]
+                }
+            ],
+            "decisions": [
+                { "text": "全量门禁零告警合并", "sources": ["S4"] }
+            ],
+            "actions": [
+                { "text": "完成离线流式压测", "owner": "Alice", "due": "下周五前", "sources": ["S2"] }
+            ],
+            "questions": [],
+            "terms": [],
+            "reviewItems": []
+        }"#;
+        let parsed = parse_meeting_minutes_json(llm_json, &spine)
+            .expect("grounded minutes citing marked S# lines must parse");
+        assert_eq!(validate_minutes_grounding(&parsed, &spine), Ok(()));
     }
 }

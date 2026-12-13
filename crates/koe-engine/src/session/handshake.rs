@@ -102,6 +102,53 @@ impl TransportSession {
         self.catalog_timeout_retries = 0;
         self.catalog_refresh_queued = false;
         self.catalog_started_for_subscribe = false;
+        self.time_synced_in_connection = false;
+    }
+
+    fn flush_active_offline_staging_checkpoint(&self) {
+        if !self.active_is_realtime {
+            if let (Some(fid), Some(staging)) = (self.active_file_id, self.offline_staging()) {
+                let _ = staging.flush_checkpoint(
+                    fid,
+                    self.transfer.expected_wire_bytes,
+                    &self.marks_ms,
+                );
+            }
+        }
+    }
+
+    pub(super) fn maybe_emit_sync_time(
+        &mut self,
+        now_epoch_sec: u64,
+        outcome: &mut SessionIngestOutcome,
+    ) {
+        if self.time_synced_in_connection {
+            return;
+        }
+        let SyncTimePolicy::VerifiedFirmware0492 { tz_offset_hours } = self.sync_time_policy else {
+            return;
+        };
+        if self.session_key.is_none() {
+            return;
+        }
+        if !self
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.firmware_version.trim() == "04.92")
+        {
+            return;
+        }
+        let Ok(utc_sec) = u32::try_from(now_epoch_sec) else {
+            return;
+        };
+        if !crate::commands::is_synced_epoch_file_id(utc_sec) {
+            return;
+        }
+        self.time_synced_in_connection = true;
+        self.last_synced_utc_sec = Some(utc_sec);
+        outcome
+            .outbound_tx_frames
+            .push(DeviceCommands::sync_time(utc_sec, tz_offset_hours));
     }
 
     /// Transitions the transport session into `Scanning` for D3200 BLE advertisements.
@@ -121,6 +168,7 @@ impl TransportSession {
         self.reassembler.reset();
         self.ecdh_private_key = Some(private_key);
         self.session_key = None;
+        self.time_synced_in_connection = false;
         self.clear_file_decryption();
         self.connection_phase = ConnectionPhaseTag::Handshaking;
         Some(vec![
@@ -132,6 +180,7 @@ impl TransportSession {
 
     /// Handles explicit GATT disconnection by resetting transfer state and entering `Disconnected`.
     pub fn on_disconnected(&mut self) {
+        self.flush_active_offline_staging_checkpoint();
         self.reset_connection_state();
         if self.active_is_realtime {
             let _ = self.finalize_transfer(0, false);
@@ -145,6 +194,7 @@ impl TransportSession {
     /// resume from `received_slice_count() * 166` upon reconnect, or salvages buffered realtime
     /// Opus slices into `finalized_queue`.
     pub fn on_transport_interrupted(&mut self) {
+        self.flush_active_offline_staging_checkpoint();
         self.reset_connection_state();
         self.connection_phase = ConnectionPhaseTag::Disconnected;
         match self.runtime_state {
@@ -318,6 +368,7 @@ impl TransportSession {
     pub(super) fn handle_handshake_packet(
         &mut self,
         pkt: &DecodedPacket,
+        now_epoch_sec: u64,
         outcome: &mut SessionIngestOutcome,
     ) {
         if pkt.payload.len() >= 97 {
@@ -337,6 +388,7 @@ impl TransportSession {
                                 .outbound_tx_frames
                                 .push(DeviceCommands::get_device_info());
                         }
+                        self.maybe_emit_sync_time(now_epoch_sec, outcome);
                         if self.is_offline_pull_suspended()
                             && self.connection_phase == ConnectionPhaseTag::Connected
                         {
@@ -389,6 +441,7 @@ impl TransportSession {
                 self.connection_phase = ConnectionPhaseTag::Connected;
             }
             outcome.telemetry_updated = true;
+            self.maybe_emit_sync_time(now_epoch_sec, outcome);
             let tx = self.request_full_catalog();
             if !tx.is_empty() {
                 outcome.outbound_tx_frames.push(tx);

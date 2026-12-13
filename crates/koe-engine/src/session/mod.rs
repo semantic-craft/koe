@@ -136,6 +136,11 @@ pub struct TransportSession {
     /// Whether the session is awaiting the next `1A/0E` or `1B/0E` catalog response to subscribe to the newest active file in realtime mode.
     pub pending_realtime_subscribe: bool,
     pub(in crate::session) opus_buffer: Vec<u8>,
+    offline_staging: std::sync::RwLock<Option<std::sync::Arc<dyn OfflinePullStaging>>>,
+    pub(in crate::session) staged_offline_slices: u32,
+    pub(in crate::session) sync_time_policy: SyncTimePolicy,
+    pub(in crate::session) time_synced_in_connection: bool,
+    pub(in crate::session) last_synced_utc_sec: Option<u32>,
     /// Sorted, deduplicated double-tap mark positions in milliseconds.
     pub marks_ms: Vec<u64>,
     /// FIFO queue of finalized recordings produced during multi-file batches.
@@ -193,6 +198,11 @@ impl Clone for TransportSession {
             paused_slices: self.paused_slices.clone(),
             pending_realtime_subscribe: self.pending_realtime_subscribe,
             opus_buffer: self.opus_buffer.clone(),
+            offline_staging: std::sync::RwLock::new(self.offline_staging()),
+            staged_offline_slices: self.staged_offline_slices,
+            sync_time_policy: self.sync_time_policy,
+            time_synced_in_connection: self.time_synced_in_connection,
+            last_synced_utc_sec: self.last_synced_utc_sec,
             marks_ms: self.marks_ms.clone(),
             finalized_queue: self.finalized_queue.clone(),
             custody_receipts: self.custody_receipts.clone(),
@@ -233,6 +243,10 @@ impl core::fmt::Debug for TransportSession {
                 &self.pending_realtime_subscribe,
             )
             .field("opus_buffer_len", &self.opus_buffer.len())
+            .field("has_offline_staging", &self.offline_staging().is_some())
+            .field("staged_offline_slices", &self.staged_offline_slices)
+            .field("sync_time_policy", &self.sync_time_policy)
+            .field("last_synced_utc_sec", &self.last_synced_utc_sec)
             .field("marks_ms", &self.marks_ms)
             .field("finalized_queue_len", &self.finalized_queue.len())
             .field("has_decoder_factory", &self.decoder_factory.is_some())
@@ -292,6 +306,11 @@ impl TransportSession {
             paused_slices: BTreeMap::new(),
             pending_realtime_subscribe: false,
             opus_buffer: Vec::new(),
+            offline_staging: std::sync::RwLock::new(None),
+            staged_offline_slices: 0,
+            sync_time_policy: SyncTimePolicy::DisabledUntilVerified0492,
+            time_synced_in_connection: false,
+            last_synced_utc_sec: None,
             marks_ms: Vec::new(),
             finalized_queue: VecDeque::new(),
             custody_receipts: BTreeMap::new(),
@@ -460,10 +479,49 @@ impl TransportSession {
         })
     }
 
-    /// Returns the number of complete 160-byte Opus slices currently buffered for the active file.
+    /// Attaches or clears the durable [`OfflinePullStaging`] backend used for offline pulls.
+    pub fn set_offline_staging(&self, staging: Option<std::sync::Arc<dyn OfflinePullStaging>>) {
+        let mut slot = self
+            .offline_staging
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = staging;
+    }
+
+    /// Returns a clone of the attached [`OfflinePullStaging`] backend, if any.
+    #[must_use]
+    pub fn offline_staging(&self) -> Option<std::sync::Arc<dyn OfflinePullStaging>> {
+        self.offline_staging
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Configures the `0x01 / 0xA6` RTC time-sync guard policy for subsequent connections.
+    pub fn set_sync_time_policy(&mut self, policy: SyncTimePolicy) {
+        self.sync_time_policy = policy;
+    }
+
+    /// Returns the active `0x01 / 0xA6` RTC time-sync guard policy.
+    #[must_use]
+    pub const fn sync_time_policy(&self) -> SyncTimePolicy {
+        self.sync_time_policy
+    }
+
+    /// Returns the last UTC epoch timestamp (in seconds) sent via `0x01 / 0xA6`, if any.
+    #[must_use]
+    pub const fn last_synced_utc_sec(&self) -> Option<u32> {
+        self.last_synced_utc_sec
+    }
+
+    /// Returns the number of complete 160-byte Opus slices currently buffered or staged for the active file.
     #[must_use]
     pub fn received_slice_count(&self) -> u32 {
-        (self.opus_buffer.len() / OPUS_FRAME_BYTES) as u32
+        if !self.active_is_realtime && self.offline_staging().is_some() {
+            self.staged_offline_slices
+        } else {
+            (self.opus_buffer.len() / OPUS_FRAME_BYTES) as u32
+        }
     }
 
     /// Returns the total slice offset for the active realtime stream (`base + received`).

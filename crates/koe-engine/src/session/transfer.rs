@@ -16,6 +16,7 @@ impl TransportSession {
         self.realtime_stop_kind = RealtimeStopKind::None;
         self.stream_base_slices = 0;
         self.opus_buffer.clear();
+        self.staged_offline_slices = 0;
         self.marks_ms.clear();
         if let Some(dec) = self.live_decoder_16k.as_mut() {
             dec.reset();
@@ -98,6 +99,7 @@ impl TransportSession {
             }
             self.bind_file_decryption(file_id);
             self.opus_buffer.clear();
+            self.staged_offline_slices = 0;
             self.marks_ms.clear();
             if let Some(dec) = self.live_decoder_16k.as_mut() {
                 dec.reset();
@@ -326,14 +328,39 @@ impl TransportSession {
 
     /// Prepares an offline file pull for `file_id` and returns the encoded `1A/07` TX frame.
     pub fn begin_offline_pull(&mut self, file_id: u32, duration_ms: u32) -> Vec<u8> {
-        let estimated_wire = ((duration_ms / 20).max(1)).saturating_mul(SLICE_RECORD_BYTES as u32);
+        if !self.active_is_realtime {
+            if let (Some(prev_fid), Some(staging)) = (self.active_file_id, self.offline_staging()) {
+                if prev_fid != file_id && self.staged_offline_slices > 0 {
+                    let _ = staging.flush_checkpoint(
+                        prev_fid,
+                        self.transfer.expected_wire_bytes,
+                        &self.marks_ms,
+                    );
+                }
+            }
+        }
+        let staged = self
+            .offline_staging()
+            .and_then(|s| s.load(file_id).ok().flatten());
+        let (resumed_slices, resumed_marks, staged_expected) = match staged {
+            Some(meta) if meta.received_slices > 0 => {
+                (meta.received_slices, meta.marks_ms, meta.expected_wire_bytes)
+            }
+            _ => (0, Vec::new(), 0),
+        };
+        let already_transferred = resumed_slices.saturating_mul(SLICE_RECORD_BYTES as u32);
+        let estimated_wire = ((duration_ms / 20).max(1))
+            .saturating_mul(SLICE_RECORD_BYTES as u32)
+            .max(staged_expected)
+            .max(already_transferred);
         self.active_file_id = Some(file_id);
         self.bind_file_decryption(file_id);
         self.active_is_realtime = false;
         self.realtime_stop_kind = RealtimeStopKind::None;
         self.stream_base_slices = 0;
         self.opus_buffer.clear();
-        self.marks_ms.clear();
+        self.staged_offline_slices = resumed_slices;
+        self.marks_ms = resumed_marks;
         if let Some(dec) = self.live_decoder_16k.as_mut() {
             dec.reset();
         }
@@ -346,14 +373,14 @@ impl TransportSession {
         self.transfer = TransferProgress {
             phase: TransferPhaseTag::PullingOffline,
             file_id,
-            received_wire_bytes: 0,
+            received_wire_bytes: already_transferred,
             expected_wire_bytes: estimated_wire,
-            mark_count: 0,
+            mark_count: self.marks_ms.len() as u32,
             error_code: 0,
             retry_count: 0,
             quiet_draining: false,
         };
-        DeviceCommands::start_transport_audio_file(file_id, 0, 0)
+        DeviceCommands::start_transport_audio_file(file_id, already_transferred, 0)
     }
 
 
@@ -442,6 +469,54 @@ impl TransportSession {
         } else if is_complete {
             self.clear_paused_on_device(fid);
         }
+        if !self.active_is_realtime {
+            if let Some(staging) = self.offline_staging() {
+                if slice_count == 0 {
+                    self.capture_events.push_back(CaptureEvent::Finished {
+                        file_id: fid,
+                        saved: false,
+                    });
+                    self.reset_active_transfer();
+                    return None;
+                }
+                let _ = staging.flush_checkpoint(
+                    fid,
+                    self.transfer.expected_wire_bytes,
+                    &self.marks_ms,
+                );
+                let pcm_duration_ms = u64::from(slice_count) * 20;
+                let duration_ms = pcm_duration_ms.max(400);
+                let mut marks_ms: Vec<u64> = self
+                    .marks_ms
+                    .iter()
+                    .map(|&m| m.min(pcm_duration_ms))
+                    .collect();
+                marks_ms.sort_unstable();
+                marks_ms.dedup();
+                let entry = RecordingEntry {
+                    id: fid,
+                    bean_file_id: fid,
+                    created_at_epoch_sec: now_epoch_sec,
+                    duration_ms,
+                    byte_count: slice_count.saturating_mul(OPUS_FRAME_BYTES as u32),
+                    marks_ms,
+                };
+                self.finalized_queue.push_back(FinalizedRecording {
+                    entry,
+                    ogg_opus_bytes: Vec::new(),
+                    raw_opus_frames: Vec::new(),
+                    is_realtime: false,
+                    is_complete,
+                    base_slice_offset: self.stream_base_slices,
+                });
+                self.capture_events.push_back(CaptureEvent::Finished {
+                    file_id: fid,
+                    saved: true,
+                });
+                self.reset_active_transfer();
+                return Some(fid);
+            }
+        }
         if self.opus_buffer.is_empty() {
             self.capture_events.push_back(CaptureEvent::Finished {
                 file_id: fid,
@@ -513,6 +588,7 @@ impl TransportSession {
         self.active_nonce = None;
         self.clear_active_file_decryptor();
         self.opus_buffer.clear();
+        self.staged_offline_slices = 0;
         self.marks_ms.clear();
         self.stream_base_slices = 0;
         self.transfer.phase = TransferPhaseTag::Failed;

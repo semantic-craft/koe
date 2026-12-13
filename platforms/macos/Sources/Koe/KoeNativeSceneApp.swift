@@ -7,7 +7,55 @@ import SwiftUI
 @MainActor
 @Observable
 final class KoeSessionHolder {
-    var store: HostSessionStore?
+    @ObservationIgnored let notificationCoordinator: KoeNotificationCoordinator
+    @ObservationIgnored private var hookedStoreID: ObjectIdentifier?
+    @ObservationIgnored private var upstreamSnapshotHook: ((HostSnapshot) -> Void)?
+
+    var store: HostSessionStore? {
+        willSet {
+            if let current = store, hookedStoreID == ObjectIdentifier(current) {
+                current.onSnapshotChanged = upstreamSnapshotHook
+            }
+            hookedStoreID = nil
+            upstreamSnapshotHook = nil
+        }
+        didSet {
+            let activeStore = store
+            if activeStore == nil || oldValue !== activeStore {
+                notificationCoordinator.onOpenRecord = nil
+                notificationCoordinator.reset()
+            }
+            guard let activeStore else { return }
+            Task { @MainActor [weak self, weak activeStore] in
+                self?.installSnapshotHookIfNeeded(on: activeStore)
+            }
+        }
+    }
+
+    init(notificationCoordinator: KoeNotificationCoordinator = KoeNotificationCoordinator()) {
+        self.notificationCoordinator = notificationCoordinator
+    }
+
+    func installSnapshotHookIfNeeded(on candidateStore: HostSessionStore?) {
+        guard let candidateStore,
+              candidateStore === store,
+              hookedStoreID != ObjectIdentifier(candidateStore) else {
+            return
+        }
+        hookedStoreID = ObjectIdentifier(candidateStore)
+        notificationCoordinator.onOpenRecord = { [weak candidateStore] recordId in
+            guard let candidateStore else { return }
+            candidateStore.send(.selectRecord(recordId: recordId))
+            KoeWindowPresenter.presentPrimaryWorkspaceWindow()
+        }
+        notificationCoordinator.process(snapshot: candidateStore.snapshot)
+        let previous = candidateStore.onSnapshotChanged
+        upstreamSnapshotHook = previous
+        candidateStore.onSnapshotChanged = { [weak self] snapshot in
+            previous?(snapshot)
+            self?.notificationCoordinator.process(snapshot: snapshot)
+        }
+    }
 }
 
 private struct KoeWorkspaceSceneHost: View {
@@ -24,6 +72,7 @@ private struct KoeWorkspaceSceneHost: View {
                 onExportDiagnostics: { appDelegate.files.exportDiagnosticsBundle() }
             )
             .onAppear {
+                appDelegate.sessionHolder.installSnapshotHookIfNeeded(on: store)
                 KoeWindowPresenter.presentPrimaryWorkspaceWindow()
             }
         } else {

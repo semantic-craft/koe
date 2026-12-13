@@ -1393,3 +1393,249 @@
             resume_out.outbound_tx_frames
         );
     }
+
+    #[derive(Default)]
+    struct MockMemoryStaging {
+        files: std::sync::Mutex<std::collections::BTreeMap<u32, (Vec<u8>, StagedOfflineMeta)>>,
+        fail_next_append: std::sync::atomic::AtomicBool,
+    }
+
+    impl OfflinePullStaging for MockMemoryStaging {
+        fn load(&self, file_id: u32) -> Result<Option<StagedOfflineMeta>, String> {
+            let guard = self.files.lock().unwrap();
+            Ok(guard.get(&file_id).map(|(bytes, meta)| {
+                let slices = (bytes.len() / OPUS_FRAME_BYTES) as u32;
+                StagedOfflineMeta {
+                    file_id,
+                    expected_wire_bytes: meta.expected_wire_bytes,
+                    received_slices: slices,
+                    marks_ms: meta
+                        .marks_ms
+                        .iter()
+                        .copied()
+                        .filter(|&m| m <= u64::from(slices) * 20)
+                        .collect(),
+                }
+            }))
+        }
+
+        fn reconcile_head(
+            &self,
+            file_id: u32,
+            expected_wire_bytes: u32,
+        ) -> Result<StagedOfflineMeta, String> {
+            let mut guard = self.files.lock().unwrap();
+            let entry = guard.entry(file_id).or_insert_with(|| {
+                (
+                    Vec::new(),
+                    StagedOfflineMeta {
+                        file_id,
+                        expected_wire_bytes: 0,
+                        received_slices: 0,
+                        marks_ms: Vec::new(),
+                    },
+                )
+            });
+            if entry.1.expected_wire_bytes > 0
+                && expected_wire_bytes > 0
+                && entry.1.expected_wire_bytes != expected_wire_bytes
+            {
+                entry.0.clear();
+                entry.1.marks_ms.clear();
+            }
+            if expected_wire_bytes > 0 {
+                entry.1.expected_wire_bytes = expected_wire_bytes;
+            }
+            entry.1.received_slices = (entry.0.len() / OPUS_FRAME_BYTES) as u32;
+            Ok(entry.1.clone())
+        }
+
+        fn append_slices(
+            &self,
+            file_id: u32,
+            expected_wire_bytes: u32,
+            raw_opus_frames: &[u8],
+            marks_ms: &[u64],
+            _marks_changed: bool,
+        ) -> Result<u32, String> {
+            if self
+                .fail_next_append
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("injected staging append fault".into());
+            }
+            let mut guard = self.files.lock().unwrap();
+            let entry = guard.entry(file_id).or_insert_with(|| {
+                (
+                    Vec::new(),
+                    StagedOfflineMeta {
+                        file_id,
+                        expected_wire_bytes,
+                        received_slices: 0,
+                        marks_ms: Vec::new(),
+                    },
+                )
+            });
+            if expected_wire_bytes > 0 {
+                entry.1.expected_wire_bytes = expected_wire_bytes;
+            }
+            entry.1.marks_ms = marks_ms.to_vec();
+            entry.0.extend_from_slice(raw_opus_frames);
+            entry.1.received_slices = (entry.0.len() / OPUS_FRAME_BYTES) as u32;
+            Ok(entry.1.received_slices)
+        }
+
+        fn flush_checkpoint(
+            &self,
+            file_id: u32,
+            expected_wire_bytes: u32,
+            marks_ms: &[u64],
+        ) -> Result<(), String> {
+            let mut guard = self.files.lock().unwrap();
+            if let Some(entry) = guard.get_mut(&file_id) {
+                if expected_wire_bytes > 0 {
+                    entry.1.expected_wire_bytes = expected_wire_bytes;
+                }
+                entry.1.marks_ms = marks_ms.to_vec();
+                entry.1.received_slices = (entry.0.len() / OPUS_FRAME_BYTES) as u32;
+            }
+            Ok(())
+        }
+
+        fn discard(&self, file_id: u32) -> Result<(), String> {
+            self.files.lock().unwrap().remove(&file_id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn offline_pull_staging_streams_zero_ram_resumes_at_166n_and_survives_fault_or_disconnect() {
+        let staging = std::sync::Arc::new(MockMemoryStaging::default());
+        let sk = [0x11u8; 32];
+        let fk = [0x22u8; 32];
+        let fn_iv = [0x33u8; 16];
+        let fid = 1_800_000_777u32;
+
+        let mut s1 = TransportSession::new();
+        s1.set_offline_staging(Some(staging.clone()));
+        s1.set_session_key(sk);
+
+        let pull0 = s1.begin_offline_pull(fid, 120);
+        assert_eq!(pull0, DeviceCommands::start_transport_audio_file(fid, 0, 0));
+        let _ = s1.ingest_ble_chunk(
+            &build_test_head_frame(&sk, fid, 6 * SLICE_RECORD_BYTES as u32, &fk, &fn_iv),
+            1_800_000_800,
+        );
+        let _ = s1.ingest_ble_chunk(
+            &build_test_slice_frame(&fk, &fn_iv, &[(0, 0), (1, 0x01), (2, 0)]),
+            1_800_000_800,
+        );
+        assert_eq!(s1.opus_buffer.len(), 0, "offline staging must keep opus_buffer empty");
+        assert_eq!(s1.received_slice_count(), 3);
+        assert_eq!(s1.marks_ms, vec![20]);
+
+        staging
+            .fail_next_append
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = s1.ingest_ble_chunk(
+            &build_test_slice_frame(&fk, &fn_iv, &[(3, 0x01)]),
+            1_800_000_801,
+        );
+        assert!(s1.is_offline_pull_suspended());
+        assert_eq!(s1.received_slice_count(), 3);
+        assert_eq!(s1.marks_ms, vec![20]);
+        s1.on_disconnected();
+        assert_eq!(staging.load(fid).unwrap().unwrap().received_slices, 3);
+
+        let mut s2 = TransportSession::new();
+        s2.set_offline_staging(Some(staging.clone()));
+        s2.set_session_key(sk);
+        let pull_resumed = s2.begin_offline_pull(fid, 120);
+        assert_eq!(
+            pull_resumed,
+            DeviceCommands::start_transport_audio_file(fid, 3 * SLICE_RECORD_BYTES as u32, 0)
+        );
+        let _ = s2.ingest_ble_chunk(
+            &build_test_head_frame(&sk, fid, 6 * SLICE_RECORD_BYTES as u32, &fk, &fn_iv),
+            1_800_000_810,
+        );
+        assert_eq!(s2.received_slice_count(), 3);
+        assert_eq!(s2.marks_ms, vec![20]);
+        let _ = s2.ingest_ble_chunk(
+            &build_test_slice_frame(&fk, &fn_iv, &[(3, 0), (4, 0x01), (5, 0)]),
+            1_800_000_810,
+        );
+        let done_out = s2.ingest_ble_chunk(
+            &TransportSession::build_rx_frame(0x1A, 0x0A, &fid.to_le_bytes()),
+            1_800_000_811,
+        );
+        assert_eq!(done_out.finalized_file_id, Some(fid));
+        let fin = s2.take_next_finalized().unwrap();
+        assert!(fin.is_disk_staged());
+        assert_eq!(fin.slice_range(), SliceRange::new(0, 6));
+        assert_eq!(fin.entry.marks_ms, vec![20, 80]);
+    }
+
+    #[test]
+    fn sync_time_policy_emits_01_a6_once_per_connection_only_on_firmware_0492() {
+        let build_tel = |fw: &[u8; 5]| -> Vec<u8> {
+            let mut p = vec![1u8, 8, 0];
+            p.extend_from_slice(fw);
+            p.extend_from_slice(b"D3200NATIVE639D0");
+            p.extend_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
+            p.extend_from_slice(&(58u32 * 1024 * 1024).to_le_bytes());
+            p.push(0);
+            p.extend_from_slice(b"2.1.0");
+            p.push(9);
+            p.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0x63, 0x9D]);
+            TransportSession::build_rx_frame(0x01, 0x01, &p)
+        };
+
+        let mut disabled = TransportSession::new();
+        disabled.set_session_key([0x55; 32]);
+        let out_disabled = disabled.ingest_ble_chunk(&build_tel(b"04.92"), 1_800_000_500);
+        assert!(
+            !out_disabled
+                .outbound_tx_frames
+                .iter()
+                .any(|f| f.len() >= 7 && f[5] == 0x01 && f[6] == 0xA6)
+        );
+        assert_eq!(disabled.last_synced_utc_sec(), None);
+
+        let mut wrong_fw = TransportSession::new();
+        wrong_fw.set_sync_time_policy(SyncTimePolicy::VerifiedFirmware0492 {
+            tz_offset_hours: 8,
+        });
+        wrong_fw.set_session_key([0x55; 32]);
+        let out_wrong = wrong_fw.ingest_ble_chunk(&build_tel(b"1.4.8"), 1_800_000_500);
+        assert!(
+            !out_wrong
+                .outbound_tx_frames
+                .iter()
+                .any(|f| f.len() >= 7 && f[5] == 0x01 && f[6] == 0xA6)
+        );
+        assert_eq!(wrong_fw.last_synced_utc_sec(), None);
+
+        let mut ok_fw = TransportSession::new();
+        ok_fw.set_sync_time_policy(SyncTimePolicy::VerifiedFirmware0492 {
+            tz_offset_hours: 8,
+        });
+        ok_fw.set_session_key([0x55; 32]);
+        let expected_sync = DeviceCommands::sync_time(1_800_000_500, 8);
+        let out_first = ok_fw.ingest_ble_chunk(&build_tel(b"04.92"), 1_800_000_500);
+        assert!(out_first.outbound_tx_frames.contains(&expected_sync));
+        assert_eq!(ok_fw.last_synced_utc_sec(), Some(1_800_000_500));
+
+        let ack = TransportSession::build_rx_frame(0x01, 0xA6, &[]);
+        let _ = ok_fw.ingest_ble_chunk(&ack, 1_800_000_501);
+        assert_eq!(ok_fw.last_synced_utc_sec(), Some(1_800_000_500));
+
+        let out_second = ok_fw.ingest_ble_chunk(&build_tel(b"04.92"), 1_800_000_505);
+        assert!(
+            !out_second
+                .outbound_tx_frames
+                .iter()
+                .any(|f| f.len() >= 7 && f[5] == 0x01 && f[6] == 0xA6),
+            "must emit sync_time at most once per connection"
+        );
+    }
