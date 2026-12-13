@@ -112,15 +112,45 @@ internal fun DeviceStatusPill(
             content = content,
         )
     } else {
-        Surface(
-            shape = KoeShapes.pill,
-            color = colors.bgSubtle,
-            border = BorderStroke(0.5.dp, colors.border),
-            modifier = Modifier
-                .heightIn(min = 36.dp)
-                .testTag("device-status-pill"),
-            content = content,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Surface(
+                shape = KoeShapes.pill,
+                color = colors.bgSubtle,
+                border = BorderStroke(0.5.dp, colors.border),
+                modifier = Modifier
+                    .heightIn(min = 36.dp)
+                    .testTag("device-status-pill"),
+                content = content,
+            )
+            Surface(
+                onClick = onClick,
+                shape = KoeShapes.pill,
+                color = colors.bgSubtle,
+                border = BorderStroke(0.5.dp, colors.border),
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .heightIn(min = 36.dp)
+                    .testTag("bean-connect-pill"),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(modifier = Modifier.size(8.dp).clip(KoeShapes.pill).background(colors.textMuted))
+                    Text(
+                        text = "连接录音豆",
+                        color = colors.textPrimary,
+                        fontSize = KoeFontSizes.xs,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
     }
 }
 

@@ -231,6 +231,9 @@ class KoeComposeUiTest {
         composeRule.onNodeWithText("DJI 充电仓已挂载").assertIsDisplayed()
         composeRule.onNodeWithTag("device-status-pill").performClick()
         composeRule.runOnIdle { assertEquals(1, pillClicks) }
+        composeRule.onNodeWithText("连接录音豆").assertIsDisplayed()
+        composeRule.onNodeWithTag("bean-connect-pill").performClick()
+        composeRule.runOnIdle { assertEquals(2, pillClicks) }
 
         composeRule.runOnIdle {
             show(fixture.copy(
@@ -245,8 +248,9 @@ class KoeComposeUiTest {
             ))
         }
         composeRule.onNodeWithText("录音豆").assertIsDisplayed()
+        composeRule.onNodeWithTag("bean-connect-pill").assertDoesNotExist()
         composeRule.onNodeWithTag("device-status-pill").performClick()
-        composeRule.runOnIdle { assertEquals(2, pillClicks) }
+        composeRule.runOnIdle { assertEquals(3, pillClicks) }
     }
 
     @Test

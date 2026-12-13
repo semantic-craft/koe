@@ -194,14 +194,15 @@ impl KoeRuntime {
         } = counts;
         let can_control = !self.is_quitting() && !self.store.requires_reopen();
         let cap = self.capture.view();
+        let dev = self.device.view();
         let can_start = capture_selection.can_start && cap.is_idle;
         let notes_active = active_mode == Some(CaptureMode::QuickNote);
         let all_day_active =
             cap.all_day_active || active_mode == Some(CaptureMode::AllDay);
-        let all_day_paused = cap.all_day_active && cap.mic_is_paused;
+        let all_day_paused = cap.all_day_active
+            && (cap.mic_is_paused || (cap.all_day_is_bean && dev.ble_realtime_paused));
         let meeting_active = active_mode == Some(CaptureMode::Meeting);
 
-        let dev = self.device.view();
         let is_pulling_offline =
             matches!(dev.ble_transfer_phase, TransferPhaseTag::PullingOffline);
         let device_busy = dev.ble_busy;

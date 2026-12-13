@@ -1092,96 +1092,121 @@ fn cross_platform_bean_pause_resume_actions_emitted_on_macos_ios_and_android() {
         ("ios", "iPhone", false),
         ("android", "Android", false),
     ] {
-        let dir = Sandbox::new();
-        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-        dispatch_ok(
-            &mut runtime,
-            json!({
-                "type": "sync_app_metadata",
-                "version": "2.9.0",
-                "build": "30",
-                "platform": platform,
-                "hostDisplayName": display_name,
-                "supportsSystemAudio": supports_system_audio,
-                "supportsSelfUpdate": platform == "macos",
-                "nativeSpeechLabel": format!("{display_name} 本机"),
-            }),
-            NOW,
-        );
-        let session_key =
-            connect_bean_with_session_key(&mut runtime, "c-pause", "Soundcore Work", NOW);
-        let started = dispatch_ok(
-            &mut runtime,
-            json!({"type": "start_capture_mode", "mode": "quick_note", "stayOnPage": true}),
-            NOW + 1,
-        );
-        assert_eq!(started["activeCapture"]["phase"], "starting", "{platform}");
+        for mode in ["quick_note", "all_day"] {
+            let dir = Sandbox::new();
+            let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+            dispatch_ok(
+                &mut runtime,
+                json!({
+                    "type": "sync_app_metadata",
+                    "version": "2.9.0",
+                    "build": "30",
+                    "platform": platform,
+                    "hostDisplayName": display_name,
+                    "supportsSystemAudio": supports_system_audio,
+                    "supportsSelfUpdate": platform == "macos",
+                    "nativeSpeechLabel": format!("{display_name} 本机"),
+                }),
+                NOW,
+            );
+            let session_key =
+                connect_bean_with_session_key(&mut runtime, "c-pause", "Soundcore Work", NOW);
+            let started = dispatch_ok(
+                &mut runtime,
+                json!({"type": "start_capture_mode", "mode": mode, "stayOnPage": true}),
+                NOW + 1,
+            );
+            assert_eq!(started["activeCapture"]["phase"], "starting", "{platform}/{mode}");
 
-        let file_id = 4242u32;
-        runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x06, &file_id.to_le_bytes()), NOW + 1);
-        let file_key = [0x11u8; 32];
-        let file_nonce = [0x22u8; 16];
-        let session_nonce = [0x33u8; 16];
-        let mut plain_key_mat = Vec::with_capacity(44);
-        plain_key_mat.extend_from_slice(b"soundcored3200");
-        plain_key_mat.extend_from_slice(&file_key);
-        let enc_file_key =
-            DeviceCrypto::aes_ctr_decrypt(&plain_key_mat, &session_key, &session_nonce).unwrap();
-        let mut head_payload = Vec::with_capacity(87);
-        head_payload.extend_from_slice(&file_id.to_le_bytes());
-        head_payload.extend_from_slice(&u32::MAX.to_le_bytes());
-        head_payload.extend_from_slice(&file_nonce);
-        head_payload.extend_from_slice(&enc_file_key);
-        head_payload.extend_from_slice(&session_nonce);
-        head_payload.push(0);
-        runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x07, &head_payload), NOW + 1);
+            let file_id = 4242u32;
+            runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x06, &file_id.to_le_bytes()), NOW + 1);
+            let file_key = [0x11u8; 32];
+            let file_nonce = [0x22u8; 16];
+            let session_nonce = [0x33u8; 16];
+            let mut plain_key_mat = Vec::with_capacity(44);
+            plain_key_mat.extend_from_slice(b"soundcored3200");
+            plain_key_mat.extend_from_slice(&file_key);
+            let enc_file_key =
+                DeviceCrypto::aes_ctr_decrypt(&plain_key_mat, &session_key, &session_nonce)
+                    .unwrap();
+            let mut head_payload = Vec::with_capacity(87);
+            head_payload.extend_from_slice(&file_id.to_le_bytes());
+            head_payload.extend_from_slice(&u32::MAX.to_le_bytes());
+            head_payload.extend_from_slice(&file_nonce);
+            head_payload.extend_from_slice(&enc_file_key);
+            head_payload.extend_from_slice(&session_nonce);
+            head_payload.push(0);
+            runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x07, &head_payload), NOW + 1);
 
-        let dec = AesCtrStreamDecrypt::new(&file_key, &file_nonce).unwrap();
-        let mut slice_payload = Vec::with_capacity(SLICE_RECORD_BYTES);
-        slice_payload.extend_from_slice(&0u32.to_le_bytes());
-        slice_payload.push(0x00);
-        let mut opus = [0u8; OPUS_FRAME_BYTES];
-        opus[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
-        dec.decrypt_contiguous_in_place(&mut opus, 0);
-        slice_payload.extend_from_slice(&opus);
-        slice_payload.push(0);
-        runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x08, &slice_payload), NOW + 1);
+            let dec = AesCtrStreamDecrypt::new(&file_key, &file_nonce).unwrap();
+            let mut slice_payload = Vec::with_capacity(SLICE_RECORD_BYTES);
+            slice_payload.extend_from_slice(&0u32.to_le_bytes());
+            slice_payload.push(0x00);
+            let mut opus = [0u8; OPUS_FRAME_BYTES];
+            opus[..REAL_OPUS_20MS_440HZ_PACKET.len()]
+                .copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+            dec.decrypt_contiguous_in_place(&mut opus, 0);
+            slice_payload.extend_from_slice(&opus);
+            slice_payload.push(0);
+            runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x08, &slice_payload), NOW + 1);
 
-        let recording = runtime.snapshot(NOW + 1);
-        assert_eq!(recording["activeCapture"]["phase"], "recording", "{platform}");
-        assert_eq!(
-            recording["activeCapture"]["actions"],
-            json!(["pause", "end"]),
-            "{platform}"
-        );
+            let recording = runtime.snapshot(NOW + 1);
+            assert_eq!(recording["activeCapture"]["phase"], "recording", "{platform}/{mode}");
+            assert_eq!(
+                recording["activeCapture"]["actions"],
+                json!(["pause", "end"]),
+                "{platform}/{mode}"
+            );
+            if mode == "all_day" {
+                assert_eq!(recording["workspaces"]["allDay"]["isActive"], true, "{platform}");
+                assert_eq!(recording["workspaces"]["allDay"]["isPaused"], false, "{platform}");
+                assert_eq!(recording["workspaces"]["allDay"]["canPause"], true, "{platform}");
+                assert_eq!(recording["workspaces"]["allDay"]["canResume"], false, "{platform}");
+            }
 
-        dispatch_ok(
-            &mut runtime,
-            json!({"type": "capture_action", "action": "pause"}),
-            NOW + 2,
-        );
-        runtime.ingest_ble_chunk(&rx_frame(0x18, 0x82, &[2]), NOW + 2);
-        let paused = runtime.snapshot(NOW + 2);
-        assert_eq!(paused["activeCapture"]["phase"], "paused", "{platform}");
-        assert_eq!(
-            paused["activeCapture"]["actions"],
-            json!(["resume", "end"]),
-            "{platform}"
-        );
+            dispatch_ok(
+                &mut runtime,
+                json!({"type": "capture_action", "action": "pause"}),
+                NOW + 2,
+            );
+            runtime.ingest_ble_chunk(&rx_frame(0x18, 0x82, &[2]), NOW + 2);
+            let paused = runtime.snapshot(NOW + 2);
+            assert_eq!(paused["activeCapture"]["phase"], "paused", "{platform}/{mode}");
+            assert_eq!(
+                paused["activeCapture"]["actions"],
+                json!(["resume", "end"]),
+                "{platform}/{mode}"
+            );
+            if mode == "all_day" {
+                assert_eq!(paused["workspaces"]["allDay"]["isPaused"], true, "{platform}");
+                assert_eq!(paused["workspaces"]["allDay"]["canPause"], false, "{platform}");
+                assert_eq!(paused["workspaces"]["allDay"]["canResume"], true, "{platform}");
+                assert_eq!(
+                    paused["workspaces"]["picker"]["cards"][1]["statusBadge"],
+                    "已暂停",
+                    "{platform}"
+                );
+            }
 
-        dispatch_ok(
-            &mut runtime,
-            json!({"type": "capture_action", "action": "resume"}),
-            NOW + 3,
-        );
-        runtime.ingest_ble_chunk(&rx_frame(0x18, 0x82, &[1]), NOW + 3);
-        let resumed = runtime.snapshot(NOW + 3);
-        assert_eq!(resumed["activeCapture"]["phase"], "recording", "{platform}");
-        assert_eq!(
-            resumed["activeCapture"]["actions"],
-            json!(["pause", "end"]),
-            "{platform}"
-        );
+            dispatch_ok(
+                &mut runtime,
+                json!({"type": "capture_action", "action": "resume"}),
+                NOW + 3,
+            );
+            runtime.ingest_ble_chunk(&rx_frame(0x18, 0x82, &[1]), NOW + 3);
+            let resumed = runtime.snapshot(NOW + 3);
+            assert_eq!(resumed["activeCapture"]["phase"], "recording", "{platform}/{mode}");
+            assert_eq!(
+                resumed["activeCapture"]["actions"],
+                json!(["pause", "end"]),
+                "{platform}/{mode}"
+            );
+            if mode == "all_day" {
+                assert_eq!(resumed["workspaces"]["allDay"]["isPaused"], false, "{platform}");
+                assert_eq!(resumed["workspaces"]["allDay"]["canPause"], true, "{platform}");
+                assert_eq!(resumed["workspaces"]["allDay"]["canResume"], false, "{platform}");
+            }
+        }
     }
 }
 
