@@ -797,6 +797,7 @@ impl DeviceHub {
                         .is_some())
                     && entry.has_duration()
                     && entry.end_time != Some(0)
+                    && !self.session.is_file_paused_on_device(entry.file_id)
                     && !self.auto_pull_attempted.contains(&entry.file_id)
                     && !store.state().is_bean_file_purged(entry.file_id)
                     && !index.get(&entry.file_id).is_some_and(|c| c.synced)
@@ -964,6 +965,9 @@ impl DeviceHub {
                 w.finish_capture(&id, entry.duration_ms, &entry.marks_ms)
             })?;
             if self.finalized[0].is_complete
+                && self.finalized[0].base_slice_offset == 0
+                && !self.session.is_file_paused_on_device(entry.id)
+                && !self.session.is_device_recording_paused()
                 && reused_audio.is_none()
                 && ctx
                     .store
@@ -1799,5 +1803,149 @@ mod tests {
             runtime.next_timer_delay_ms(1_800_000_000)
         );
         assert!(!runtime.drain_outbound_ble_frames().is_empty());
+    }
+
+    #[test]
+    fn paused_recording_status_2_never_earns_disk_custody() {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let sk = [0x33; 32];
+        runtime.device.test_session_mut().set_session_key(sk);
+        runtime.ingest_ble_chunk(&rx(0x06, &888u32.to_le_bytes()), 1_800_000_000);
+        file_head(&mut runtime, 888, u32::MAX);
+        plain_slices(&mut runtime, 0, 2);
+        let _ = serde_json::from_str::<Value>(
+            &runtime.dispatch_json(r#"{"type":"device_stop"}"#, 1_800_000_001),
+        )
+        .unwrap();
+        runtime.ingest_ble_chunk(
+            &{
+                use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
+                let mut f = RX_MAGIC.to_vec();
+                f.extend_from_slice(&[1, 0x18, 0x82, 11, 0, 0x02]);
+                f.push(ProtocolFrame::checksum(&f));
+                f
+            },
+            1_800_000_001,
+        );
+        runtime.poll_timers(2_000, 1_800_000_003);
+        assert_eq!(runtime.query_headers(RecordQuery::All).len(), 1);
+        assert!(
+            !runtime.device.test_session().has_disk_custody(888),
+            "paused 18/82 [02] realtime segment must never earn CustodyReceipt"
+        );
+        assert!(runtime.device.test_session().request_reclaim_bean_file(888).is_err());
+
+        runtime.device.test_session_mut().begin_offline_pull(888, 40);
+        file_head(&mut runtime, 888, 2 * 166);
+        plain_slices(&mut runtime, 0, 2);
+        runtime.ingest_ble_chunk(&rx(0x0a, &888u32.to_le_bytes()), 1_800_000_004);
+        assert!(
+            !runtime.device.test_session().has_disk_custody(888),
+            "offline pull of paused file 888 must not clear paused state or issue CustodyReceipt"
+        );
+        assert!(runtime.device.test_session().is_file_paused_on_device(888));
+
+        let dir2 = Sandbox::new();
+        let mut rt2 = KoeRuntime::open(&dir2.0).unwrap();
+        rt2.device.test_session_mut().set_session_key([0x44; 32]);
+        rt2.ingest_ble_chunk(&rx(0x06, &889u32.to_le_bytes()), 1_800_000_010);
+        file_head(&mut rt2, 889, u32::MAX);
+        plain_slices(&mut rt2, 0, 1);
+        let _ = serde_json::from_str::<Value>(
+            &rt2.dispatch_json(r#"{"type":"capture_action","action":"pause"}"#, 1_800_000_011),
+        )
+        .unwrap();
+        rt2.ingest_ble_chunk(
+            &{
+                use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
+                let mut f = RX_MAGIC.to_vec();
+                f.extend_from_slice(&[1, 0x18, 0x82, 11, 0, 0x02]);
+                f.push(ProtocolFrame::checksum(&f));
+                f
+            },
+            1_800_000_011,
+        );
+        rt2.ingest_ble_chunk(
+            &{
+                use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
+                let mut pkt = RX_MAGIC.to_vec();
+                pkt.extend_from_slice(&[0x01, 0x01, 0x01, 0x00, 0x00, 1, 8, 2]);
+                pkt.extend_from_slice(b"04.92D3200CAT00000001");
+                pkt.extend_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
+                pkt.extend_from_slice(&(60u32 * 1024 * 1024).to_le_bytes());
+                pkt.push(0);
+                pkt.extend_from_slice(b"2.1.0");
+                pkt.push(9);
+                pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0x63, 0x9D, 0, 0, 0, 0, 0, 0]);
+                pkt.extend_from_slice(b"1.0.0");
+                let total = u16::try_from(pkt.len() + 1).unwrap().to_le_bytes();
+                pkt[7] = total[0];
+                pkt[8] = total[1];
+                pkt.push(ProtocolFrame::checksum(&pkt));
+                pkt
+            },
+            1_800_000_011,
+        );
+        let _ = serde_json::from_str::<Value>(
+            &rt2.dispatch_json(r#"{"type":"capture_action","action":"resume"}"#, 1_800_000_012),
+        )
+        .unwrap();
+        rt2.ingest_ble_chunk(
+            &{
+                use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
+                let mut f = RX_MAGIC.to_vec();
+                f.extend_from_slice(&[1, 0x18, 0x82, 11, 0, 0x01]);
+                f.push(ProtocolFrame::checksum(&f));
+                f
+            },
+            1_800_000_012,
+        );
+        plain_slices(&mut rt2, 1, 1);
+        rt2.ingest_ble_chunk(
+            &{
+                use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
+                let mut f = RX_MAGIC.to_vec();
+                f.extend_from_slice(&[1, 0x18, 0x82, 11, 0, 0x00]);
+                f.push(ProtocolFrame::checksum(&f));
+                f
+            },
+            1_800_000_013,
+        );
+        rt2.ingest_ble_chunk(&rx(0x0a, &889u32.to_le_bytes()), 1_800_000_013);
+        assert!(
+            rt2.device.test_session().has_disk_custody(889),
+            "paused -> resumed -> sealed 18/82 [00] + 1A/0A full buffer must clear stale status=2 and earn custody"
+        );
+    }
+
+    #[test]
+    fn sealed_resumed_suffix_via_direct_1a07_switch_refuses_custody() {
+        use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
+        let dir = Sandbox::new();
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        rt.device.test_session_mut().set_session_key([0x45; 32]);
+        file_head(&mut rt, 890, u32::MAX);
+        plain_slices(&mut rt, 0, 2);
+        let mut pause = RX_MAGIC.to_vec();
+        pause.extend_from_slice(&[1, 0x18, 0x82, 11, 0, 0x02]);
+        pause.push(ProtocolFrame::checksum(&pause));
+        rt.ingest_ble_chunk(&pause, 1_800_000_020);
+        rt.poll_timers(2_000, 1_800_000_022);
+        assert!(!rt.device.test_session().has_disk_custody(890));
+
+        let _ = rt.device.test_session_mut().enter_or_resume_realtime_stream_at(890, 2, 1_800_000_023);
+        file_head(&mut rt, 890, u32::MAX);
+        plain_slices(&mut rt, 2, 2);
+        let mut seal = RX_MAGIC.to_vec();
+        seal.extend_from_slice(&[1, 0x18, 0x82, 11, 0, 0x00]);
+        seal.push(ProtocolFrame::checksum(&seal));
+        rt.ingest_ble_chunk(&seal, 1_800_000_024);
+        file_head(&mut rt, 891, u32::MAX);
+        assert!(
+            !rt.device.test_session().has_disk_custody(890),
+            "partial resumed suffix [2..4) finalized by direct 1A/07 switch must never earn CustodyReceipt"
+        );
+        assert!(rt.device.test_session().request_reclaim_bean_file(890).is_err());
     }
 }

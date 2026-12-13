@@ -421,4 +421,237 @@ struct BluetoothReconnectTests {
         #expect(weakBridge == nil && !timer.isValid && central.delegate == nil)
         timer.invalidate()
     }
+
+    @Test("Disabling autoConnect preserves savedPeripheralKey while suppressing scan")
+    func autoConnectDisabledPreservesSavedPeripheralKey() {
+        let peer = ReconnectTestPeer()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+
+        let defaults = ReconnectTestDefaultsStore(initial: [BluetoothBridge.savedPeripheralKey: peer.identifier.uuidString])
+        let central = ReconnectTestCentral()
+        central.knownPeers = [peer]
+        let bridge = BluetoothBridge(store: store, defaultsStore: defaults)
+        bridge.makeCentral = { delegate, _ in
+            central.delegate = delegate
+            return central
+        }
+        bridge.activateHost(allowsCoreBluetooth: true)
+        bridge.centralStateDidChange(.poweredOn)
+        markPeerReady(peer, on: bridge, central: central)
+
+        store.send(.setBleAutoConnect(enabled: false))
+        bridge.syncWithRuntimeDevice(store.snapshot.device)
+
+        #expect(bridge.reconnectState == .suppressedByUser)
+        #expect(!bridge.isScanRequested)
+        #expect(defaults.string(forKey: BluetoothBridge.savedPeripheralKey) == peer.identifier.uuidString)
+        bridge.shutdown()
+    }
+
+    @Test("Host yield disconnects cleanly without clearing savedPeripheralKey or autoConnect and reclaims without scan")
+    func yieldAndReclaimPreservesSavedKeyAndConnectsWithoutScan() {
+        let peer = ReconnectTestPeer()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+
+        let defaults = ReconnectTestDefaultsStore(initial: [BluetoothBridge.savedPeripheralKey: peer.identifier.uuidString])
+        let central = ReconnectTestCentral()
+        central.knownPeers = [peer]
+        let bridge = BluetoothBridge(store: store, defaultsStore: defaults)
+        bridge.makeCentral = { delegate, _ in
+            central.delegate = delegate
+            return central
+        }
+        bridge.activateHost(allowsCoreBluetooth: true)
+        bridge.centralStateDidChange(.poweredOn)
+        markPeerReady(peer, on: bridge, central: central)
+
+        let scansAfterConnect = central.scanCalls.count
+        let connectsAfterReady = central.connectCalls.count
+        bridge.yieldForHost(.phoneHandoff)
+
+        #expect(bridge.hostYieldState == .yielded(.phoneHandoff))
+        #expect(central.cancelCalls == [peer.identifier])
+        #expect(defaults.string(forKey: BluetoothBridge.savedPeripheralKey) == peer.identifier.uuidString)
+        #expect(store.snapshot.device.autoConnect == true)
+
+        bridge.handleHostWake(isConsoleUnlocked: true)
+        #expect(central.connectCalls.count == connectsAfterReady)
+
+        bridge.reclaimFromHostYield()
+        #expect(bridge.hostYieldState == .active)
+        #expect(central.connectCalls.count == connectsAfterReady + 1)
+        #expect(central.connectCalls.last == peer.identifier)
+        #expect(central.scanCalls.count == scansAfterConnect)
+        bridge.shutdown()
+    }
+
+    @Test("DarkWake while screen is locked suppresses reconnect until unlock")
+    func darkWakeWhileLockedSuppressesUntilUnlock() {
+        let peer = ReconnectTestPeer()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+
+        let defaults = ReconnectTestDefaultsStore(initial: [BluetoothBridge.savedPeripheralKey: peer.identifier.uuidString])
+        let central = ReconnectTestCentral()
+        central.knownPeers = [peer]
+        let clock = VirtualReconnectClock()
+        let bridge = BluetoothBridge(store: store, defaultsStore: defaults)
+        bridge.makeCentral = { delegate, _ in
+            central.delegate = delegate
+            return central
+        }
+        bridge.scheduleReconnectTimer = { delay, action in
+            clock.schedule(delay, action: action)
+        }
+        bridge.activateHost(allowsCoreBluetooth: true)
+        bridge.centralStateDidChange(.poweredOn)
+        markPeerReady(peer, on: bridge, central: central)
+        bridge.didDisconnect(peer, on: central, error: nil)
+        bridge.handleHostWillSleep()
+
+        let connectsBeforeWake = central.connectCalls.count
+        let scansBeforeWake = central.scanCalls.count
+
+        bridge.handleHostWake(isConsoleUnlocked: false)
+        #expect(central.connectCalls.count == connectsBeforeWake)
+        #expect(central.scanCalls.count == scansBeforeWake)
+
+        bridge.handleScreenUnlocked(isConsoleUnlocked: true)
+        #expect(central.connectCalls.count == connectsBeforeWake + 1)
+        #expect(central.connectCalls.last == peer.identifier)
+        bridge.shutdown()
+    }
+
+    @Test("reclaimFromHostYield emits connecting before connectPeer so Rust accepts ready and lock grace blocks reconnect")
+    func reclaimAnnouncesConnectingToRustAndScreenLockPreservesHandoff() {
+        let peer = ReconnectTestPeer()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+
+        let defaults = ReconnectTestDefaultsStore(initial: [BluetoothBridge.savedPeripheralKey: peer.identifier.uuidString])
+        let central = ReconnectTestCentral()
+        central.knownPeers = [peer]
+        let bridge = BluetoothBridge(store: store, defaultsStore: defaults)
+        bridge.makeCentral = { delegate, _ in
+            central.delegate = delegate
+            return central
+        }
+        bridge.activateHost(allowsCoreBluetooth: true)
+        bridge.centralStateDidChange(.poweredOn)
+        markPeerReady(peer, on: bridge, central: central)
+        #expect(store.snapshot.device.phase == "handshaking")
+
+        bridge.yieldForHost(.phoneHandoff)
+        #expect(store.snapshot.device.phase == "disconnected")
+        bridge.handleScreenLocked()
+        bridge.yieldForHost(.screenLocked)
+        #expect(bridge.hostYieldState == .yielded(.phoneHandoff))
+
+        let scansBeforeReclaim = central.scanCalls.count
+        bridge.reclaimFromHostYield()
+        #expect(bridge.hostYieldState == .active)
+        #expect(store.snapshot.device.phase == "connecting")
+        #expect(central.scanCalls.count == scansBeforeReclaim)
+
+        bridge.syncWithRuntimeDevice(store.snapshot.device)
+        #expect(bridge.reconnectState != .suppressedByUser)
+        peer.state = .connected
+        bridge.peripheral = peer
+        bridge.reconnectingPeripheral = nil
+        bridge.writeCharacteristic = CBMutableCharacteristic(
+            type: BluetoothBridge.writeCharacteristicUUID,
+            properties: [.write, .writeWithoutResponse],
+            value: nil,
+            permissions: .writeable
+        )
+        bridge.notifyFound = true
+        bridge.notifyReady = true
+        bridge.checkReady()
+        #expect(store.snapshot.device.phase == "handshaking")
+        bridge.syncWithRuntimeDevice(store.snapshot.device)
+        #expect(bridge.reportedReady)
+        bridge.shutdown()
+    }
+
+    @Test("reclaimFromHostYield arms bounded scan window timer when known peer stays unreachable")
+    func reclaimKnownPeripheralArmsScanWindowTimeout() {
+        let peer = ReconnectTestPeer()
+        let (store, bridge, central, clock, directory) = makeHarness(savedPeer: peer)
+        defer {
+            store.onSnapshotChanged = nil
+            bridge.shutdown()
+            store.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        bridge.activateHost(allowsCoreBluetooth: true)
+        bridge.centralStateDidChange(.poweredOn)
+        markPeerReady(peer, on: bridge, central: central)
+
+        bridge.yieldForHost(.screenLocked)
+        #expect(bridge.hostYieldState == .yielded(.screenLocked))
+        #expect(clock.activeCount == 0)
+
+        bridge.reclaimFromHostYield()
+        #expect(bridge.hostYieldState == .active)
+        #expect(bridge.reconnectState == .scanning(windowAttempt: 0))
+        #expect(central.connectCalls.last == peer.identifier)
+        #expect(clock.activeCount == 1)
+
+        clock.advance(by: bridge.reconnectScanWindowSeconds)
+        #expect(central.cancelCalls.contains(peer.identifier))
+        #expect(bridge.reconnectState == .waitingBackoff(attempt: 0, delaySeconds: 1))
+    }
+
+    @Test("Explicit disconnect or disabling autoConnect while locked clears pending unlock reconnect")
+    func explicitDisconnectAndDisableAutoConnectClearPendingUnlockReconnectWhileLocked() {
+        let peer = ReconnectTestPeer()
+        let (store, bridge, central, _, directory) = makeHarness(savedPeer: peer)
+        defer {
+            store.onSnapshotChanged = nil
+            bridge.shutdown()
+            store.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        bridge.activateHost(allowsCoreBluetooth: true)
+        bridge.centralStateDidChange(.poweredOn)
+        markPeerReady(peer, on: bridge, central: central)
+
+        bridge.didDisconnect(peer, on: central, error: nil)
+        bridge.handleHostWillSleep()
+        bridge.handleHostWake(isConsoleUnlocked: false)
+
+        store.send(.deviceDisconnect)
+        #expect(bridge.reconnectState == .suppressedByUser)
+        let connectsAfterDisconnect = central.connectCalls.count
+        let scansAfterDisconnect = central.scanCalls.count
+        bridge.handleScreenUnlocked(isConsoleUnlocked: true)
+        #expect(central.connectCalls.count == connectsAfterDisconnect)
+        #expect(central.scanCalls.count == scansAfterDisconnect)
+
+        bridge.requestScan()
+        markPeerReady(peer, on: bridge, central: central)
+        bridge.didDisconnect(peer, on: central, error: nil)
+        bridge.handleHostWillSleep()
+        bridge.handleHostWake(isConsoleUnlocked: false)
+
+        store.send(.setBleAutoConnect(enabled: false))
+        #expect(bridge.reconnectState == .suppressedByUser)
+        let connectsAfterDisable = central.connectCalls.count
+        let scansAfterDisable = central.scanCalls.count
+        bridge.handleScreenUnlocked(isConsoleUnlocked: true)
+        #expect(central.connectCalls.count == connectsAfterDisable)
+        #expect(central.scanCalls.count == scansAfterDisable)
+    }
 }

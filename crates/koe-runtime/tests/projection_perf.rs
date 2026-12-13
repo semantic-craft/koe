@@ -666,7 +666,7 @@ fn catalog_custody_and_latest_live_record_match_disk_and_detail_stays_fresh() {
     let wav = recording_assets::audio_path(&dir.0, "live-caption").unwrap();
     fs::write(&wav, b"fixture").unwrap();
     let mut rt = runtime(&dir);
-    catalog(&mut rt, [(11, 0), (12, 0), (13, 0)].into_iter());
+    catalog(&mut rt, [(11, NOW as u32), (12, NOW as u32), (13, NOW as u32)].into_iter());
     send(
         &mut rt,
         json!({"type":"select_record","recordId":"live-caption"}),

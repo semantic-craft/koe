@@ -287,7 +287,7 @@ fn live_words_are_durable_before_stop_and_keep_their_owner_after_selection_chang
     let wav = koe_engine::wav::parse_pcm_wave(&audio).unwrap();
     assert_eq!(wav.sample_rate, 48_000);
     assert_eq!(wav.samples.len(), 2 * 960 * 2);
-    assert!(runtime.device.test_session().has_disk_custody(701));
+    assert!(!runtime.device.test_session().has_disk_custody(701));
     drop(runtime);
 
     let mut reopened = KoeRuntime::open(&dir.0).unwrap();

@@ -208,7 +208,7 @@ struct KoeMacHostTests {
         let delegate = KoeAppDelegate()
         delegate.store = store
         #expect(!delegate.bluetoothBridge.isScanRequested)
-        #expect(UserDefaults.standard.string(forKey: key) == nil)
+        #expect(UserDefaults.standard.string(forKey: key) == savedUUID)
 
         delegate.prepareManualScan()
         #expect(store.snapshot.device.autoConnect == true)
@@ -218,7 +218,7 @@ struct KoeMacHostTests {
         store.send(.deviceRelease)
         #expect(store.snapshot.device.autoConnect == false)
         #expect(!delegate.bluetoothBridge.isScanRequested)
-        #expect(UserDefaults.standard.string(forKey: key) == nil)
+        #expect(UserDefaults.standard.string(forKey: key) == savedUUID)
 
         store.send(.setBleAutoConnect(enabled: true))
         UserDefaults.standard.set(savedUUID, forKey: key)
@@ -226,7 +226,7 @@ struct KoeMacHostTests {
 
         store.send(.deviceRelease)
         #expect(store.snapshot.device.autoConnect == false)
-        #expect(UserDefaults.standard.string(forKey: key) == nil)
+        #expect(UserDefaults.standard.string(forKey: key) == savedUUID)
     }
 
     @Test("Runtime disconnect with autoConnect enabled resets bridge link state without clearing saved peripheral")
@@ -266,7 +266,7 @@ struct KoeMacHostTests {
         bridge.syncWithRuntimeDevice(store.snapshot.device)
         #expect(!bridge.reportedReady)
         #expect(store.snapshot.device.autoConnect == false)
-        #expect(UserDefaults.standard.string(forKey: key) == nil)
+        #expect(UserDefaults.standard.string(forKey: key) == savedUUID)
     }
 
     @Test("Re-enabling autoConnect after deviceRelease syncs bridge without headless CBCentralManager instantiation")

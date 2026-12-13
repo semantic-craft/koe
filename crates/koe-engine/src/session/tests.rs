@@ -1340,3 +1340,56 @@
         );
         assert!(!session.is_catalog_loading());
     }
+
+    #[test]
+    fn stop_realtime_pause_marks_incomplete_and_resumes_catalog_from_captured_slices() {
+        let mut session = TransportSession::new();
+        let sk = [0x42u8; 32];
+        session.set_session_key(sk);
+
+        let _ = session.start_realtime_recording(None, 1_700_000_000_000);
+        let cat = build_1b0e_page(0, &[(960, 0, Some(0))]);
+        let _ = session.ingest_ble_chunk(&cat, 1_700_000_000);
+
+        let fk = [0x24u8; 32];
+        let nonce = [0x44u8; 16];
+        let mut key_material = b"soundcored3200".to_vec();
+        key_material.extend_from_slice(&fk);
+        let wrapped = DeviceCrypto::aes_ctr_decrypt(&key_material, &sk, &nonce).unwrap();
+        let mut head = Vec::new();
+        head.extend_from_slice(&960u32.to_le_bytes());
+        head.extend_from_slice(&u32::MAX.to_le_bytes());
+        head.extend_from_slice(&nonce);
+        head.extend_from_slice(&wrapped);
+        head.extend_from_slice(&nonce);
+        head.push(0);
+        let _ = session.ingest_ble_chunk(&TransportSession::build_rx_frame(0x1A, 0x07, &head), 1_700_000_001);
+
+        let stream_enc = AesCtrStreamDecrypt::new(&fk, &nonce).unwrap();
+        for seq in 0..3u32 {
+            let cipher = stream_enc.decrypt_chunk(&[0x78u8; 160], seq);
+            let mut sp = Vec::new();
+            sp.extend_from_slice(&seq.to_le_bytes());
+            sp.extend_from_slice(&cipher);
+            sp.extend_from_slice(&[0u8, 0u8]);
+            let _ = session.ingest_ble_chunk(&TransportSession::build_rx_frame(0x1A, 0x08, &sp), 1_700_000_001);
+        }
+
+        let _ = session.stop_realtime_recording();
+        let _ = session.ingest_ble_chunk(&TransportSession::build_rx_frame(0x18, 0x82, &[0x02]), 1_700_000_002);
+        let _ = session.poll_timers(2_000, 1_700_000_004);
+
+        let finalized = session.take_next_finalized().expect("paused segment finalized");
+        assert!(!finalized.is_complete, "18/82 [02] must emit is_complete = false");
+        assert_eq!(finalized.base_slice_offset, 0);
+
+        let _ = session.start_realtime_recording(None, 1_700_000_005_000);
+        let resume_out = session.ingest_ble_chunk(&build_1b0e_page(0, &[(960, 60, Some(0))]), 1_700_000_006);
+        assert!(
+            resume_out
+                .outbound_tx_frames
+                .contains(&DeviceCommands::start_transport_audio_file(960, 3 * 166, 1)),
+            "resuming paused file 960 must request offset 3 * 166 bytes, got: {:?}",
+            resume_out.outbound_tx_frames
+        );
+    }

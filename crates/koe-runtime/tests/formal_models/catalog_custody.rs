@@ -6,7 +6,7 @@ use koe_engine::{
     crypto::DeviceCrypto,
     frame::{ProtocolFrame, RX_MAGIC},
     models::OfflineFileEntry,
-    session::{CatalogLoadPhase, CustodyReceipt, TransportSession},
+    session::{CatalogLoadPhase, CustodyReceipt, PausedOnDevice, SliceRange, TransportSession},
 };
 use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
@@ -835,4 +835,309 @@ fn catalog_custody_real_code_trace_replay() {
         ids.iter().any(|id| id.starts_with("live-952-")),
         "PR #704: non-empty 952 must save under live-952-*: {ids:?}"
     );
+}
+
+#[test]
+fn paused_file_never_earns_custody_or_replays_prefix() {
+    let mut direct = TransportSession::new();
+    direct.set_session_key([0x55; 32]);
+    let _ = direct.start_realtime_recording(Some(960), NOW * 1000);
+    let _ = direct.ingest_ble_chunk(&wrapped_file_head_rx(&[0x55; 32], 960, u32::MAX), NOW);
+    for seq in 0..3u32 {
+        let _ = direct.ingest_ble_chunk(&encrypted_slice_rx(seq), NOW);
+    }
+    let _ = direct.stop_realtime_recording();
+    let _ = direct.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x02]), NOW + 1);
+    let _ = direct.poll_timers(2_000, NOW + 3);
+    let finalized = direct.take_next_finalized().expect("paused segment");
+    assert!(!finalized.is_complete, "18/82 [02] pause must emit is_complete = false");
+    assert_eq!(finalized.slice_range(), SliceRange::new(0, 3));
+    assert_eq!(
+        direct.paused_on_device(),
+        Some(PausedOnDevice {
+            file_id: 960,
+            captured_slices: 3,
+            slice_range: SliceRange::new(0, 3),
+        })
+    );
+    if finalized.is_complete {
+        let _ = direct.confirm_disk_custody(CustodyReceipt {
+            file_id: 960,
+            byte_count: finalized.ogg_opus_bytes.len() as u32,
+            sha256_hex: koe_engine::hash::sha256_hex(&finalized.ogg_opus_bytes),
+            fsynced_at_epoch_sec: NOW + 3,
+        });
+    }
+    assert!(!direct.has_disk_custody(960));
+    assert!(direct.request_reclaim_bean_file(960).is_err());
+
+    let dir = Sandbox::new("pr1-paused-custody");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_runtime_bean(&mut rt, "conn-pause");
+
+    let start1: Value =
+        serde_json::from_str(&rt.dispatch_json(r#"{"type":"device_start"}"#, NOW)).unwrap();
+    assert!(start1["error"].is_null(), "{start1}");
+    rt.drain_outbound_ble_frames();
+    rt.ingest_ble_chunk(
+        &catalog_1b0e_rx(&[OfflineFileEntry {
+            file_id: 960,
+            duration_ms: 0,
+            end_time: Some(0),
+        }]),
+        NOW + 1,
+    );
+    rt.drain_outbound_ble_frames();
+    rt.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 960, u32::MAX), NOW + 1);
+    rt.ingest_ble_chunk(&encrypted_slice_rx(0), NOW + 1);
+    rt.ingest_ble_chunk(&encrypted_slice_rx(1), NOW + 1);
+    rt.ingest_ble_chunk(&encrypted_slice_rx(2), NOW + 1);
+
+    let stop1: Value =
+        serde_json::from_str(&rt.dispatch_json(r#"{"type":"device_stop"}"#, NOW + 2)).unwrap();
+    assert!(stop1["error"].is_null(), "{stop1}");
+    rt.drain_outbound_ble_frames();
+    rt.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x02]), NOW + 2);
+    rt.ingest_ble_chunk(&telemetry_rx(2), NOW + 2);
+    rt.poll_timers(2_000, NOW + 4);
+    let post_stop_tx = rt.drain_outbound_ble_frames();
+    if post_stop_tx
+        .contains(&koe_engine::commands::DeviceCommands::list_files_with_end_time(0))
+    {
+        rt.ingest_ble_chunk(
+            &catalog_1b0e_rx(&[OfflineFileEntry {
+                file_id: 960,
+                duration_ms: 60,
+                end_time: Some(0),
+            }]),
+            NOW + 4,
+        );
+        rt.drain_outbound_ble_frames();
+    }
+
+    let first_records: Vec<String> = rt
+        .query_headers(RecordQuery::All)
+        .into_iter()
+        .map(|r| r.id().to_owned())
+        .collect();
+    assert_eq!(first_records.len(), 1);
+    let first_opus = dir.0.join("audio").join(format!("{}.opus", first_records[0]));
+    assert!(first_opus.is_file(), "first segment opus must still save to disk");
+
+    let start2: Value =
+        serde_json::from_str(&rt.dispatch_json(r#"{"type":"device_start"}"#, NOW + 5)).unwrap();
+    assert!(start2["error"].is_null(), "{start2}");
+    rt.drain_outbound_ble_frames();
+    rt.ingest_ble_chunk(
+        &catalog_1b0e_rx(&[OfflineFileEntry {
+            file_id: 960,
+            duration_ms: 60,
+            end_time: Some(0),
+        }]),
+        NOW + 6,
+    );
+    let resume_tx = rt.drain_outbound_ble_frames();
+    let expected_resume =
+        koe_engine::commands::DeviceCommands::start_transport_audio_file(960, 3 * 166, 1);
+    assert!(
+        resume_tx.contains(&expected_resume),
+        "second app session on paused file 960 must resume at slice 3 (498 bytes), got: {resume_tx:?}"
+    );
+    rt.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 960, u32::MAX), NOW + 6);
+    rt.ingest_ble_chunk(&encrypted_slice_rx(0), NOW + 6);
+    rt.ingest_ble_chunk(&encrypted_slice_rx(3), NOW + 6);
+    rt.ingest_ble_chunk(&encrypted_slice_rx(4), NOW + 6);
+    let stop2: Value =
+        serde_json::from_str(&rt.dispatch_json(r#"{"type":"device_stop"}"#, NOW + 7)).unwrap();
+    assert!(stop2["error"].is_null(), "{stop2}");
+    rt.drain_outbound_ble_frames();
+    rt.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x02]), NOW + 7);
+    rt.poll_timers(2_000, NOW + 9);
+
+    let all_records: Vec<String> = rt
+        .query_headers(RecordQuery::All)
+        .into_iter()
+        .map(|r| r.id().to_owned())
+        .collect();
+    assert_eq!(all_records.len(), 2);
+    let second_id = all_records
+        .iter()
+        .find(|id| *id != &first_records[0])
+        .expect("second segment record");
+    let second_opus = fs::read(dir.0.join("audio").join(format!("{second_id}.opus"))).unwrap();
+    let mut packet_count = 0usize;
+    koe_engine::ogg_opus::read_audio_packets(&mut std::io::Cursor::new(&second_opus), |_| {
+        packet_count += 1;
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(
+        packet_count, 2,
+        "replayed seq 0 prefix must be rejected; only 2 new slices (3, 4) belong in second record"
+    );
+}
+
+#[test]
+fn adversarial_pause_switch_offline_and_seal_transitions() {
+    let mut s1 = TransportSession::new();
+    let sk = [0x55; 32];
+    s1.set_session_key(sk);
+    let _ = s1.start_realtime_recording(Some(960), NOW * 1000);
+    let _ = s1.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 960, u32::MAX), NOW);
+    for seq in 0..3u32 {
+        let _ = s1.ingest_ble_chunk(&encrypted_slice_rx(seq), NOW);
+    }
+    let _ = s1.stop_realtime_recording();
+    let _ = s1.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x02]), NOW + 1);
+    let _ = s1.enter_or_resume_realtime_stream_at(961, 0, NOW + 1);
+    let f960 = s1.take_next_finalized().expect("switched away from paused 960");
+    assert!(!f960.is_complete, "file switch after 18/82 [02] must keep 960 incomplete");
+    assert!(s1.is_file_paused_on_device(960));
+
+    let _ = s1.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 961, u32::MAX), NOW + 2);
+    let _ = s1.ingest_ble_chunk(&encrypted_slice_rx(0), NOW + 2);
+    let _ = s1.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x02]), NOW + 2);
+    let _ = s1.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 962, u32::MAX), NOW + 2);
+    let f961 = s1.take_next_finalized().expect("1A/07 switch from paused 961");
+    assert!(!f961.is_complete, "1A/07 switch during paused quiet drain must stay incomplete");
+    assert!(s1.is_file_paused_on_device(961));
+
+    let mut s2 = TransportSession::new();
+    s2.set_session_key(sk);
+    let _ = s2.start_realtime_recording(Some(970), NOW * 1000);
+    let _ = s2.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 970, u32::MAX), NOW);
+    for seq in 0..3u32 {
+        let _ = s2.ingest_ble_chunk(&encrypted_slice_rx(seq), NOW);
+    }
+    let _ = s2.stop_realtime_recording();
+    let _ = s2.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x02]), NOW + 1);
+    let _ = s2.poll_timers(2_000, NOW + 3);
+    assert!(!s2.take_next_finalized().unwrap().is_complete);
+    let _ = s2.begin_offline_pull(970, 60);
+    let _ = s2.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 970, 3 * 166), NOW + 4);
+    for seq in 0..3u32 {
+        let _ = s2.ingest_ble_chunk(&encrypted_slice_rx(seq), NOW + 4);
+    }
+    let _ = s2.ingest_ble_chunk(&rx_cmd(0x1A, 0x0A, &970u32.to_le_bytes()), NOW + 4);
+    let offline_paused = s2.take_next_finalized().expect("offline pull of paused file");
+    assert!(!offline_paused.is_complete, "offline pull of paused file must remain incomplete");
+    assert!(s2.is_file_paused_on_device(970));
+    let _ = s2.start_realtime_recording(None, (NOW + 5) * 1000);
+    let resumed = s2.ingest_ble_chunk(
+        &catalog_1b0e_rx(&[OfflineFileEntry {
+            file_id: 970,
+            duration_ms: 60,
+            end_time: Some(0),
+        }]),
+        NOW + 6,
+    );
+    assert!(
+        resumed
+            .outbound_tx_frames
+            .contains(&koe_engine::commands::DeviceCommands::start_transport_audio_file(970, 3 * 166, 1))
+    );
+
+    let dir = Sandbox::new("pr1-seal-after-pause");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let rsk = connect_runtime_bean(&mut rt, "conn-seal");
+    let _ = rt.dispatch_json(r#"{"type":"device_start"}"#, NOW);
+    rt.drain_outbound_ble_frames();
+    rt.ingest_ble_chunk(
+        &catalog_1b0e_rx(&[OfflineFileEntry {
+            file_id: 980,
+            duration_ms: 0,
+            end_time: Some(0),
+        }]),
+        NOW + 1,
+    );
+    rt.drain_outbound_ble_frames();
+    rt.ingest_ble_chunk(&wrapped_file_head_rx(&rsk, 980, u32::MAX), NOW + 1);
+    rt.ingest_ble_chunk(&encrypted_slice_rx(0), NOW + 1);
+    rt.ingest_ble_chunk(&telemetry_rx(2), NOW + 1);
+    rt.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x01]), NOW + 2);
+    rt.ingest_ble_chunk(&encrypted_slice_rx(1), NOW + 2);
+    rt.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x00]), NOW + 3);
+    rt.ingest_ble_chunk(&rx_cmd(0x1A, 0x0A, &980u32.to_le_bytes()), NOW + 3);
+    let recs = rt.query_headers(RecordQuery::All);
+    assert_eq!(recs.len(), 1);
+}
+
+#[test]
+fn direct_1a07_switch_from_sealed_resumed_segment_and_into_paused_file_preserve_offsets() {
+    let count_packets = |ogg: &[u8]| -> usize {
+        let mut n = 0usize;
+        koe_engine::ogg_opus::read_audio_packets(&mut std::io::Cursor::new(ogg), |_| {
+            n += 1;
+            Ok(true)
+        })
+        .unwrap();
+        n
+    };
+    let sk = [0x61; 32];
+    let mut s1 = TransportSession::new();
+    s1.set_session_key(sk);
+
+    let _ = s1.start_realtime_recording(Some(960), NOW * 1000);
+    let _ = s1.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 960, u32::MAX), NOW);
+    for seq in 0..3u32 {
+        let _ = s1.ingest_ble_chunk(&encrypted_slice_rx(seq), NOW);
+    }
+    let _ = s1.stop_realtime_recording();
+    let _ = s1.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x02]), NOW + 1);
+    let _ = s1.poll_timers(2_000, NOW + 3);
+    let p1 = s1.take_next_finalized().expect("initial paused 960");
+    assert!(!p1.is_complete && p1.base_slice_offset == 0);
+
+    let _ = s1.enter_or_resume_realtime_stream_at(960, 3, NOW + 4);
+    let _ = s1.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 960, u32::MAX), NOW + 4);
+    for seq in 3..5u32 {
+        let _ = s1.ingest_ble_chunk(&encrypted_slice_rx(seq), NOW + 4);
+    }
+    let _ = s1.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x00]), NOW + 5);
+    let _ = s1.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 961, u32::MAX), NOW + 5);
+    let f960_suffix = s1.take_next_finalized().expect("finalized sealed suffix for 960");
+    assert!(f960_suffix.is_complete);
+    assert_eq!(f960_suffix.entry.id, 960);
+    assert_eq!(f960_suffix.base_slice_offset, 3);
+    assert_eq!(count_packets(&f960_suffix.ogg_opus_bytes), 2);
+
+    let mut s2 = TransportSession::new();
+    s2.set_session_key(sk);
+    let _ = s2.start_realtime_recording(Some(961), NOW * 1000);
+    let _ = s2.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 961, u32::MAX), NOW);
+    for seq in 0..3u32 {
+        let _ = s2.ingest_ble_chunk(&encrypted_slice_rx(seq), NOW);
+    }
+    let _ = s2.stop_realtime_recording();
+    let _ = s2.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x02]), NOW + 1);
+    let _ = s2.poll_timers(2_000, NOW + 3);
+    let _ = s2.take_next_finalized().unwrap();
+
+    let _ = s2.start_realtime_recording(Some(960), (NOW + 4) * 1000);
+    let _ = s2.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 960, u32::MAX), NOW + 4);
+    let _ = s2.ingest_ble_chunk(&encrypted_slice_rx(0), NOW + 4);
+    let _ = s2.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 961, u32::MAX), NOW + 5);
+    let _ = s2.take_next_finalized().expect("finalized 960 on direct 1A/07 switch");
+    for seq in 0..5u32 {
+        let _ = s2.ingest_ble_chunk(&encrypted_slice_rx(seq), NOW + 5);
+    }
+    let _ = s2.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x00]), NOW + 6);
+    let _ = s2.poll_timers(2_000, NOW + 8);
+    let f961 = s2.take_next_finalized().expect("finalized 961");
+    assert_eq!(f961.entry.id, 961);
+    assert_eq!(f961.base_slice_offset, 3);
+    assert_eq!(count_packets(&f961.ogg_opus_bytes), 2);
+
+    let mut s3 = TransportSession::new();
+    s3.set_session_key(sk);
+    let _ = s3.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[0x00]), NOW);
+    let _ = s3.start_realtime_recording(None, (NOW + 1) * 1000);
+    let _ = s3.ingest_ble_chunk(&wrapped_file_head_rx(&sk, 962, u32::MAX), NOW + 1);
+    for seq in 0..2u32 {
+        let _ = s3.ingest_ble_chunk(&encrypted_slice_rx(seq), NOW + 1);
+    }
+    let _ = s3.stop_realtime_recording();
+    let _ = s3.poll_timers(2_000, NOW + 4);
+    let f962 = s3.take_next_finalized().expect("finalized paused 962");
+    assert!(!f962.is_complete, "stale idle 18/82 [00] must never seal a later stopped transfer");
 }

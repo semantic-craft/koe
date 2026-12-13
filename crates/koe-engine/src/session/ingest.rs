@@ -99,10 +99,12 @@ impl TransportSession {
                 }
                 if state == 1 {
                     self.device_recording_active = true;
+                    self.sync_telemetry_recording_status(1);
                     if fid > 0 {
+                        let base = self.paused_slices_for(fid);
                         if let Some(tx) = self.enter_or_resume_realtime_stream_at(
                             fid,
-                            0,
+                            base,
                             now_epoch_sec,
                         ) {
                             outcome.outbound_tx_frames.push(tx);
@@ -113,9 +115,10 @@ impl TransportSession {
                         .filter(|&id| id > 0 && self.active_is_realtime)
                     {
                         if self.is_realtime_quiet_draining() {
+                            let base = self.paused_slices_for(active_fid);
                             if let Some(tx) = self.enter_or_resume_realtime_stream_at(
                                 active_fid,
-                                0,
+                                base,
                                 now_epoch_sec,
                             ) {
                                 outcome.outbound_tx_frames.push(tx);
@@ -126,6 +129,7 @@ impl TransportSession {
                         self.queue_realtime_subscribe(outcome);
                     }
                 } else if state == 0 || state == 2 {
+                    self.note_realtime_stop_state(state, (fid > 0).then_some(fid));
                     self.device_recording_active = false;
                     outcome.recording_stopped = true;
                     self.pending_realtime_subscribe = false;
@@ -193,10 +197,12 @@ impl TransportSession {
                 }
                 if state == 1 {
                     self.device_recording_active = true;
+                    self.sync_telemetry_recording_status(1);
                     if fid > 0 {
+                        let base = self.paused_slices_for(fid);
                         if let Some(tx) = self.enter_or_resume_realtime_stream_at(
                             fid,
-                            0,
+                            base,
                             now_epoch_sec,
                         ) {
                             outcome.outbound_tx_frames.push(tx);
@@ -206,9 +212,10 @@ impl TransportSession {
                         .active_file_id
                         .filter(|&id| id > 0 && self.active_is_realtime)
                     {
+                        let base = self.paused_slices_for(active_fid);
                         if let Some(tx) = self.enter_or_resume_realtime_stream_at(
                             active_fid,
-                            0,
+                            base,
                             now_epoch_sec,
                         ) {
                             outcome.outbound_tx_frames.push(tx);
@@ -218,6 +225,7 @@ impl TransportSession {
                         self.queue_realtime_subscribe(outcome);
                     }
                 } else if state == 0 || state == 2 {
+                    self.note_realtime_stop_state(state, (fid > 0).then_some(fid));
                     self.device_recording_active = false;
                     outcome.recording_stopped = true;
                     self.pending_realtime_subscribe = false;
@@ -246,12 +254,14 @@ impl TransportSession {
                 }
                 if state == 1 {
                     self.device_recording_active = true;
+                    self.sync_telemetry_recording_status(1);
                     if let Some(fid) = self
                         .active_file_id
                         .filter(|&id| id > 0 && self.active_is_realtime)
                     {
+                        let base = self.paused_slices_for(fid);
                         if let Some(tx) =
-                            self.enter_or_resume_realtime_stream_at(fid, 0, now_epoch_sec)
+                            self.enter_or_resume_realtime_stream_at(fid, base, now_epoch_sec)
                         {
                             outcome.outbound_tx_frames.push(tx);
                             outcome.transfer_updated = true;
@@ -260,6 +270,7 @@ impl TransportSession {
                         self.queue_realtime_subscribe(outcome);
                     }
                 } else if state == 0 || state == 2 {
+                    self.note_realtime_stop_state(state, None);
                     self.device_recording_active = false;
                     outcome.recording_stopped = true;
                     self.pending_realtime_subscribe = false;
@@ -316,11 +327,17 @@ impl TransportSession {
                 let is_resuming_same_file = self.active_file_id
                     == Some(head.secret.file_id)
                     && !self.opus_buffer.is_empty();
-                if !is_resuming_same_file
-                    && self.active_file_id != Some(head.secret.file_id)
-                {
-                    self.stream_base_slices = 0;
-                }
+                let switching_or_fresh = !is_resuming_same_file
+                    && self.active_file_id != Some(head.secret.file_id);
+                let next_base_slices = if switching_or_fresh {
+                    if is_offline_pull || !head.unfinished {
+                        0
+                    } else {
+                        self.paused_slices_for(head.secret.file_id)
+                    }
+                } else {
+                    self.stream_base_slices
+                };
                 let retries_used = if self.active_file_id == Some(head.secret.file_id) {
                     match self.runtime_state {
                         TransferRuntimeState::PullingOffline { retries_used, .. }
@@ -337,7 +354,9 @@ impl TransportSession {
                         && self.active_file_id.is_some()
                         && self.active_file_id != Some(head.secret.file_id)
                     {
-                        if let Some(file_id) = self.finalize_active_transfer(now_epoch_sec) {
+                        let complete =
+                            matches!(self.realtime_stop_kind, RealtimeStopKind::Sealed);
+                        if let Some(file_id) = self.finalize_transfer(now_epoch_sec, complete) {
                             outcome.finalized_file_id = Some(file_id);
                         }
                     }
@@ -345,6 +364,10 @@ impl TransportSession {
                     self.marks_ms.clear();
                     if let Some(dec) = self.live_decoder_16k.as_mut() {
                         dec.reset();
+                    }
+                    self.realtime_stop_kind = RealtimeStopKind::None;
+                    if switching_or_fresh {
+                        self.stream_base_slices = next_base_slices;
                     }
                 }
                 let is_realtime =
@@ -601,7 +624,24 @@ impl TransportSession {
             {
                 return;
             }
-            if let Some(file_id) = self.finalize_active_transfer(now_epoch_sec) {
+            let is_complete = if self.active_is_realtime {
+                matches!(self.realtime_stop_kind, RealtimeStopKind::Sealed)
+                    || (!matches!(self.realtime_stop_kind, RealtimeStopKind::Paused)
+                        && !self.is_device_recording_paused()
+                        && self
+                            .active_file_id
+                            .is_none_or(|fid| !self.is_file_paused_on_device(fid)))
+            } else {
+                let fid_open = self.active_file_id.is_some_and(|fid| {
+                    self.is_file_paused_on_device(fid)
+                        || self
+                            .raw_catalog
+                            .iter()
+                            .any(|f| f.file_id == fid && f.end_time == Some(0))
+                });
+                !fid_open && !self.is_device_recording_paused()
+            };
+            if let Some(file_id) = self.finalize_transfer(now_epoch_sec, is_complete) {
                 outcome.finalized_file_id = Some(file_id);
                 outcome.transfer_updated = true;
             }

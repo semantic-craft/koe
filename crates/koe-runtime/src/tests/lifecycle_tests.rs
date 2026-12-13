@@ -658,8 +658,8 @@ fn retrying_unconfirmed_stop_does_not_reset_audio_drain() {
     assert!(frames.iter().any(|f| f.get(5..7) == Some(&[0x18, 0x82])));
     runtime.poll_timers(500, NOW + 2);
     assert!(
-        runtime.device.test_session().has_disk_custody(912),
-        "retry must not postpone saving captured audio"
+        !runtime.device.test_session().has_disk_custody(912),
+        "18/82 [02] device pause without state == 0 seal must not earn disk custody"
     );
     dispatch(&mut runtime, json!({"type":"request_quit"}));
     assert_ne!(quit_phase(&runtime), "ready");

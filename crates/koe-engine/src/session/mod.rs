@@ -69,6 +69,14 @@ enum RealtimePause {
     Paused,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::session) enum RealtimeStopKind {
+    #[default]
+    None,
+    Paused,
+    Sealed,
+}
+
 /// Stateful D3200 transport session engine.
 pub struct TransportSession {
     pub(in crate::session) capture_events: VecDeque<CaptureEvent>,
@@ -122,6 +130,9 @@ pub struct TransportSession {
     /// Whether the recording bean hardware is currently recording (`01/01`, `18/81`, `18/82`, or `1A/06` state `1`).
     pub device_recording_active: bool,
     realtime_pause: RealtimePause,
+    pub(in crate::session) realtime_stop_kind: RealtimeStopKind,
+    paused_on_device: Option<PausedOnDevice>,
+    paused_slices: BTreeMap<u32, u32>,
     /// Whether the session is awaiting the next `1A/0E` or `1B/0E` catalog response to subscribe to the newest active file in realtime mode.
     pub pending_realtime_subscribe: bool,
     pub(in crate::session) opus_buffer: Vec<u8>,
@@ -177,6 +188,9 @@ impl Clone for TransportSession {
             active_is_realtime: self.active_is_realtime,
             device_recording_active: self.device_recording_active,
             realtime_pause: self.realtime_pause,
+            realtime_stop_kind: self.realtime_stop_kind,
+            paused_on_device: self.paused_on_device,
+            paused_slices: self.paused_slices.clone(),
             pending_realtime_subscribe: self.pending_realtime_subscribe,
             opus_buffer: self.opus_buffer.clone(),
             marks_ms: self.marks_ms.clone(),
@@ -213,6 +227,7 @@ impl core::fmt::Debug for TransportSession {
             .field("active_nonce", &self.active_nonce)
             .field("active_is_realtime", &self.active_is_realtime)
             .field("device_recording_active", &self.device_recording_active)
+            .field("paused_on_device", &self.paused_on_device)
             .field(
                 "pending_realtime_subscribe",
                 &self.pending_realtime_subscribe,
@@ -272,6 +287,9 @@ impl TransportSession {
             active_is_realtime: false,
             device_recording_active: false,
             realtime_pause: RealtimePause::Running,
+            realtime_stop_kind: RealtimeStopKind::None,
+            paused_on_device: None,
+            paused_slices: BTreeMap::new(),
             pending_realtime_subscribe: false,
             opus_buffer: Vec::new(),
             marks_ms: Vec::new(),
@@ -322,6 +340,66 @@ impl TransportSession {
     #[must_use]
     pub fn has_disk_custody(&self, file_id: u32) -> bool {
         self.custody_receipts.contains_key(&file_id)
+    }
+
+    /// Active D3200 unclosed-file pause cursor (`18/82 [02]` / status `2`).
+    #[must_use]
+    pub const fn paused_on_device(&self) -> Option<PausedOnDevice> {
+        self.paused_on_device
+    }
+
+    #[must_use]
+    pub(in crate::session) fn paused_slices_for(&self, file_id: u32) -> u32 {
+        self.paused_slices.get(&file_id).copied().unwrap_or(0)
+    }
+
+    /// Whether latest telemetry reports D3200 `recording_status == 2`.
+    #[must_use]
+    pub fn is_device_recording_paused(&self) -> bool {
+        self.telemetry
+            .as_ref()
+            .is_some_and(|t| t.recording_status == 2)
+    }
+
+    /// Whether `file_id` is unclosed on device flash.
+    #[must_use]
+    pub fn is_file_paused_on_device(&self, file_id: u32) -> bool {
+        self.paused_slices.contains_key(&file_id)
+            || self.paused_on_device.is_some_and(|p| p.file_id == file_id)
+            || self.telemetry.as_ref().is_some_and(|t| {
+                t.recording_status == 2
+                    && (self.active_file_id == Some(file_id)
+                        || self
+                            .raw_catalog
+                            .iter()
+                            .any(|f| f.file_id == file_id && f.end_time == Some(0)))
+            })
+    }
+
+    pub(in crate::session) fn record_paused_on_device(
+        &mut self,
+        file_id: u32,
+        start_slice: u32,
+        captured_slices: u32,
+    ) {
+        if file_id == 0 {
+            return;
+        }
+        let prior = self.paused_slices_for(file_id);
+        let next_captured = captured_slices.max(prior);
+        self.paused_slices.insert(file_id, next_captured);
+        self.paused_on_device = Some(PausedOnDevice {
+            file_id,
+            captured_slices: next_captured,
+            slice_range: SliceRange::new(start_slice, next_captured),
+        });
+    }
+
+    pub(in crate::session) fn clear_paused_on_device(&mut self, file_id: u32) {
+        self.paused_slices.remove(&file_id);
+        if self.paused_on_device.is_some_and(|p| p.file_id == file_id) {
+            self.paused_on_device = None;
+        }
     }
 
     /// Builds a D3200 `0x1A/0x10` hardware file deletion command ONLY if a verified

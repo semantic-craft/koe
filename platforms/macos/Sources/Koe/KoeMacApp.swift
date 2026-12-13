@@ -82,6 +82,13 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private var lastObservedHardwareGeneration: UInt64 = 0
     private let workspaceNotificationCenter: NotificationCenter
     private let workspaceObserverBox = OSAllocatedUnfairLock<[NSObjectProtocol]>(uncheckedState: [])
+    private let distributedNotificationCenter: NotificationCenter
+    private let distributedObserverBox = OSAllocatedUnfairLock<[NSObjectProtocol]>(uncheckedState: [])
+    private let isConsoleSessionUnlocked: @MainActor () -> Bool
+    private let screenLockGraceSeconds: TimeInterval
+    private let screenLockTimerBox = OSAllocatedUnfairLock<Timer?>(uncheckedState: nil)
+    private var isScreenLocked = false
+    private var pendingUnlockSystemWake = false
     let defaultNotificationCenter: NotificationCenter
     let dayChangedObserverBox = OSAllocatedUnfairLock<[NSObjectProtocol]>(uncheckedState: [])
     let wakeupScheduler = HostWakeupScheduler()
@@ -105,7 +112,10 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         audioInputMonitor: CoreAudioInputMonitor = CoreAudioInputMonitor(),
         defaultInputsProvider: @escaping () -> [MicrophoneInput] = NativeAudioSource.inputs,
         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        distributedNotificationCenter: NotificationCenter = DistributedNotificationCenter.default(),
         defaultNotificationCenter: NotificationCenter = .default,
+        isConsoleSessionUnlocked: @escaping @MainActor () -> Bool = { KoeAppDelegate.defaultConsoleSessionUnlocked() },
+        screenLockGraceSeconds: TimeInterval = 120,
         makeDefaultStore: @escaping @MainActor () -> HostSessionStore = { KoeAppDelegate.createDefaultStore() }
     ) {
         self.bluetoothBridge = bluetoothBridge
@@ -116,14 +126,20 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         self.audioInputMonitor = audioInputMonitor
         self.defaultInputsProvider = defaultInputsProvider
         self.workspaceNotificationCenter = workspaceNotificationCenter
+        self.distributedNotificationCenter = distributedNotificationCenter
         self.defaultNotificationCenter = defaultNotificationCenter
+        self.isConsoleSessionUnlocked = isConsoleSessionUnlocked
+        self.screenLockGraceSeconds = screenLockGraceSeconds
         self.makeDefaultStore = makeDefaultStore
         super.init()
         startObservingWorkspacePowerNotifications()
+        startObservingScreenLockNotifications()
         startObservingCalendarDayChanged()
     }
     deinit {
+        Self.invalidateScreenLockTimer(screenLockTimerBox)
         Self.removeWorkspaceObservers(workspaceObserverBox, from: workspaceNotificationCenter)
+        Self.removeWorkspaceObservers(distributedObserverBox, from: distributedNotificationCenter)
         Self.removeWorkspaceObservers(dayChangedObserverBox, from: defaultNotificationCenter)
     }
 
@@ -354,7 +370,9 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     }
     public func applicationWillTerminate(_ notification: Notification) {
         stopWakeupScheduler()
+        Self.invalidateScreenLockTimer(screenLockTimerBox)
         Self.removeWorkspaceObservers(workspaceObserverBox, from: workspaceNotificationCenter)
+        Self.removeWorkspaceObservers(distributedObserverBox, from: distributedNotificationCenter)
         Self.removeWorkspaceObservers(dayChangedObserverBox, from: defaultNotificationCenter)
         audioInputMonitor.stop()
         capture.shutdown()
@@ -373,9 +391,93 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         }
         let onWake = workspaceNotificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: nil) { [weak self] _ in
             guard let delegate = self else { return }
-            Self.runOnMainActor { delegate.handleHostWake() }
+            Self.runOnMainActor { delegate.handleSystemWake() }
         }
         workspaceObserverBox.withLockUnchecked { $0 = [onSleep, onWake] }
+    }
+
+    private func startObservingScreenLockNotifications() {
+        let onLock = distributedNotificationCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let delegate = self else { return }
+            Self.runOnMainActor { delegate.handleScreenLocked() }
+        }
+        let onUnlock = distributedNotificationCenter.addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            guard let delegate = self else { return }
+            Self.runOnMainActor { delegate.handleScreenUnlocked() }
+        }
+        distributedObserverBox.withLockUnchecked { $0 = [onLock, onUnlock] }
+    }
+
+    private func handleSystemWake() {
+        if isScreenLocked || !isConsoleSessionUnlocked() {
+            pendingUnlockSystemWake = true
+            bluetoothBridge.handleHostWake(isConsoleUnlocked: false)
+            return
+        }
+        pendingUnlockSystemWake = false
+        handleHostWake()
+    }
+
+    private func handleScreenLocked() {
+        isScreenLocked = true
+        bluetoothBridge.handleScreenLocked()
+        Self.invalidateScreenLockTimer(screenLockTimerBox)
+        let delay = max(0, screenLockGraceSeconds)
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            guard let delegate = self else { return }
+            Self.runOnMainActor {
+                guard delegate.isScreenLocked else { return }
+                delegate.bluetoothBridge.yieldForHost(.screenLocked)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        screenLockTimerBox.withLockUnchecked { $0 = timer }
+    }
+
+    private func handleScreenUnlocked() {
+        let unlocked = isConsoleSessionUnlocked()
+        guard unlocked else { return }
+        isScreenLocked = false
+        Self.invalidateScreenLockTimer(screenLockTimerBox)
+        bluetoothBridge.handleScreenUnlocked(isConsoleUnlocked: unlocked)
+        if pendingUnlockSystemWake {
+            pendingUnlockSystemWake = false
+            djiHardware.didWake()
+            if isWakeupSchedulerActive {
+                tick()
+            }
+        }
+    }
+
+    nonisolated static func defaultConsoleSessionUnlocked() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return false
+        }
+        let onConsole = (session[kCGSessionOnConsoleKey as String] as? Bool) ?? false
+        let screenLocked = (session["CGSSessionScreenIsLocked"] as? Bool) ?? false
+        return onConsole && !screenLocked
+    }
+
+    nonisolated private static func invalidateScreenLockTimer(_ box: OSAllocatedUnfairLock<Timer?>) {
+        let timer = box.withLockUnchecked { current -> Timer? in
+            let snapshot = current
+            current = nil
+            return snapshot
+        }
+        guard let timer else { return }
+        if Thread.isMainThread {
+            timer.invalidate()
+        } else {
+            DispatchQueue.main.async { timer.invalidate() }
+        }
     }
 
     nonisolated private static func removeWorkspaceObservers(_ box: OSAllocatedUnfairLock<[NSObjectProtocol]>, from center: NotificationCenter) {
