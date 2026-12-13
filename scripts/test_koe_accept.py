@@ -84,7 +84,7 @@ def load_accept_module():
     return mod
 
 
-def build_fake_app(root: Path, version: str = '2.8.2', build: str = '20', payload: bytes = b'koe-macho-v20', mtime: int = 1_800_000_000) -> tuple[Path, str, int]:
+def build_fake_app(root: Path, version: str = '2.8.3', build: str = '21', payload: bytes = b'koe-macho-v21', mtime: int = 1_800_000_000) -> tuple[Path, str, int]:
     app = root / 'Koe.app'
     macos = app / 'Contents' / 'MacOS'
     macos.mkdir(parents=True, exist_ok=True)
