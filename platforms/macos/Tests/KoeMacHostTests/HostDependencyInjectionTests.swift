@@ -88,7 +88,8 @@ struct HostDependencyInjectionTests {
 
         store.send(.setBleAutoConnect(enabled: false))
         bridge.syncWithRuntimeDevice(store.snapshot.device)
-        #expect(defaultsStore.string(forKey: key) == nil)
+        #expect(bridge.reconnectState == .suppressedByUser)
+        #expect(defaultsStore.string(forKey: key) == knownUUID)
         #expect(UserDefaults.standard.string(forKey: key) == sentinel)
         bridge.shutdown()
     }

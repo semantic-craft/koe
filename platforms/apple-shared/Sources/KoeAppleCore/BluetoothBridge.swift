@@ -116,7 +116,7 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
             guard let saved = defaultsStore.string(forKey: Self.savedPeripheralKey),
                   UUID(uuidString: saved) != nil else { return }
             #endif
-            if device.autoConnect && !device.connected && !reportedReady && !isScanRequested && peripheral == nil && reconnectingPeripheral == nil {
+            if device.autoConnect && hostYieldState == .active && !isScreenLocked && !device.connected && !reportedReady && !isScanRequested && peripheral == nil && reconnectingPeripheral == nil {
                 startScanningIfPoweredOn()
             }
         }
@@ -129,6 +129,9 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
 
     public func startScanningIfPoweredOn(initiatedByUser: Bool = false) {
         if initiatedByUser {
+            hostYieldState = .active
+            pendingUnlockReconnect = false
+            isScreenLocked = false
             let (nextState, _) = BleReconnectPolicy.reduce(
                 state: reconnectState,
                 trigger: .userScan,
@@ -139,7 +142,7 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
             )
             reconnectState = nextState
         } else {
-            guard reconnectState != .suppressedByUser else { return }
+            guard hostYieldState == .active, !isScreenLocked, reconnectState != .suppressedByUser else { return }
             if !teardownPending && !isLinkHealthyAndReady {
                 reconnectState = .scanning(windowAttempt: 0)
             }

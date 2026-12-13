@@ -33,6 +33,17 @@ public struct SystemBluetoothDefaultsStore: BluetoothDefaultsStore {
     }
 }
 
+public enum BleHostYieldReason: String, Equatable, Sendable {
+    case phoneHandoff
+    case hostSleep
+    case screenLocked
+}
+
+public enum BleHostYieldState: Equatable, Sendable {
+    case active
+    case yielded(BleHostYieldReason)
+}
+
 struct BleTeardownResources {
     var central: (any BleCentral)?
     var peripheral: (any BlePeripheral)?
@@ -43,6 +54,9 @@ struct BleTeardownResources {
     var scanWindowTimer: Timer?
     var cancelScheduledReconnect: (@MainActor @Sendable () -> Void)?
     var cancelScheduledScanWindow: (@MainActor @Sendable () -> Void)?
+    var hostYieldState: BleHostYieldState = .active
+    var pendingUnlockReconnect = false
+    var isScreenLocked = false
 }
 
 @MainActor
@@ -117,6 +131,21 @@ extension BluetoothBridge {
         }
     }
 
+    public internal(set) var hostYieldState: BleHostYieldState {
+        get { teardownBox.withLockUnchecked { $0.hostYieldState } }
+        set { teardownBox.withLockUnchecked { $0.hostYieldState = newValue } }
+    }
+
+    var pendingUnlockReconnect: Bool {
+        get { teardownBox.withLockUnchecked { $0.pendingUnlockReconnect } }
+        set { teardownBox.withLockUnchecked { $0.pendingUnlockReconnect = newValue } }
+    }
+
+    var isScreenLocked: Bool {
+        get { teardownBox.withLockUnchecked { $0.isScreenLocked } }
+        set { teardownBox.withLockUnchecked { $0.isScreenLocked = newValue } }
+    }
+
     public func syncWithRuntimeDevice(_ device: DeviceSnapshot) {
         let wasAutoConnectDisabled = lastObservedAutoConnect == false
         lastObservedAutoConnect = device.autoConnect
@@ -124,7 +153,9 @@ extension BluetoothBridge {
         lastObservedExplicitDisconnectCount = device.explicitDisconnectCount
         let hasLocalLink = reportedReady || isScanRequested || peripheral != nil || reconnectingPeripheral != nil
 
-        if !device.autoConnect { defaultsStore.removeObject(forKey: Self.savedPeripheralKey) }
+        if !device.autoConnect {
+            pendingUnlockReconnect = false
+        }
         if teardownPending {
             if receivedExplicitDisconnect {
                 scanAfterTeardown = false
@@ -166,6 +197,7 @@ extension BluetoothBridge {
         // Rust clears the projection when it accepts a disconnect or a release.
         projectedStopFramesHex = device.teardownStopFramesHex
         if wasAutoConnectDisabled && device.autoConnect {
+            hostYieldState = .active
             let wasSuppressed = reconnectState == .suppressedByUser
             applyReconnectTrigger(.autoConnectChanged(true), deferAutoEnableScan: true)
             if !wasSuppressed && device.phase == "disconnected" { scheduleScanIfIdle() }
@@ -173,10 +205,11 @@ extension BluetoothBridge {
     }
 
     func scheduleScanIfIdle() {
-        guard isHostActivated else { return }
+        guard isHostActivated, hostYieldState == .active, !isScreenLocked else { return }
         let previousScanCount = scanStartCount
         Task { @MainActor [weak self] in
-            guard let self, self.isHostActivated, self.scanStartCount == previousScanCount,
+            guard let self, self.isHostActivated, self.hostYieldState == .active,
+                  !self.isScreenLocked, self.scanStartCount == previousScanCount,
                   self.store?.runtimeDevice.autoConnect == true, !self.isScanRequested,
                   !self.reportedReady, self.peripheral == nil, self.reconnectingPeripheral == nil else { return }
             self.startScanningIfPoweredOn()

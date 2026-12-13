@@ -133,10 +133,73 @@ extension BluetoothBridge {
             )
             reconnectState = nextState
         }
-        guard store?.runtimeDevice.autoConnect != false, reconnectState != .suppressedByUser,
+        guard hostYieldState == .active, !isScreenLocked,
+              store?.runtimeDevice.autoConnect != false, reconnectState != .suppressedByUser,
               !reportedReady, peripheral == nil, reconnectingPeripheral == nil,
               hasSavedPeripheral else { return }
         startScanningIfPoweredOn()
+    }
+
+    public func handleScreenLocked() {
+        isScreenLocked = true
+    }
+
+    public func yieldForHost(_ reason: BleHostYieldReason = .phoneHandoff) {
+        guard !teardownPending else { return }
+        if reason == .screenLocked {
+            guard case .active = hostYieldState else { return }
+            if let dev = store?.runtimeDevice,
+               dev.recording || dev.busy || dev.stopping
+               || (dev.transferPhase != "idle" && dev.transferPhase != "failed")
+            {
+                return
+            }
+        }
+        hostYieldState = .yielded(reason)
+        pendingUnlockReconnect = false
+        resumeReconnectOnPowerOn = false
+        cancelReconnectTimers()
+        let hadLink = isScanRequested || peripheral != nil || reconnectingPeripheral != nil || reportedReady || writeLink != nil
+        teardownLocalBleLink()
+        if reconnectState != .suppressedByUser {
+            reconnectState = .idle
+        }
+        if hadLink {
+            emit("disconnected")
+        }
+    }
+
+    public func reclaimFromHostYield() {
+        guard isHostActivated, !teardownPending else { return }
+        guard store?.runtimeDevice.autoConnect != false, reconnectState != .suppressedByUser else { return }
+        if isLinkHealthyAndReady {
+            hostYieldState = .active
+            pendingUnlockReconnect = false
+            return
+        }
+        hostYieldState = .active
+        pendingUnlockReconnect = false
+        guard peripheral == nil, reconnectingPeripheral == nil else { return }
+        if let central, central.state == .poweredOn,
+           let savedString = defaultsStore.string(forKey: Self.savedPeripheralKey),
+           let savedUUID = UUID(uuidString: savedString),
+           let known = central.knownPeripherals(withIdentifiers: [savedUUID]).first
+        {
+            cancelReconnectTimers()
+            connectionID = UUID().uuidString
+            scanInitiatedByUser = false
+            isBoundedReconnectScan = true
+            isScanRequested = true
+            reconnectState = .scanning(windowAttempt: 0)
+            reconnectingPeripheral = known
+            known.delegate = self
+            Self.logger.info("Reclaiming D3200 via known peripheral without full scan")
+            announceConnection(known)
+            central.connectPeer(known)
+            armScanWindowIfNeeded()
+            return
+        }
+        applyReconnectTrigger(.hostWake)
     }
 
     public func handleHostWillSleep() {
@@ -151,9 +214,28 @@ extension BluetoothBridge {
         isScanRequested = false
     }
 
-    public func handleHostWake() {
+    public func handleHostWake(isConsoleUnlocked: Bool = true) {
         guard isHostActivated else { return }
+        guard isConsoleUnlocked, !isScreenLocked else {
+            pendingUnlockReconnect = true
+            return
+        }
+        pendingUnlockReconnect = false
+        guard hostYieldState == .active else { return }
         applyReconnectTrigger(.hostWake)
+    }
+
+    public func handleScreenUnlocked(isConsoleUnlocked: Bool = true) {
+        guard isScreenLocked || isHostActivated else { return }
+        guard isConsoleUnlocked else { return }
+        isScreenLocked = false
+        guard isHostActivated else { return }
+        if case .yielded(.screenLocked) = hostYieldState {
+            reclaimFromHostYield()
+        } else if hostYieldState == .active && pendingUnlockReconnect {
+            pendingUnlockReconnect = false
+            applyReconnectTrigger(.hostWake)
+        }
     }
 
     func applyReconnectTrigger(
@@ -161,6 +243,24 @@ extension BluetoothBridge {
         deferAutoEnableScan: Bool = false,
         treatAsHavingPeer: Bool = false
     ) {
+        if trigger == .userScan || trigger == .autoConnectChanged(true) {
+            hostYieldState = .active
+            pendingUnlockReconnect = false
+            if trigger == .userScan { isScreenLocked = false }
+        } else if trigger == .userDisconnectOrRelease || trigger == .autoConnectChanged(false) {
+            pendingUnlockReconnect = false
+        } else if hostYieldState != .active {
+            if trigger != .peerReady { return }
+        } else if isScreenLocked {
+            switch trigger {
+            case .unexpectedDisconnect, .connectFailed, .radioPoweredOn, .hostWake:
+                cancelReconnectTimers()
+                pendingUnlockReconnect = true
+                return
+            case .peerReady, .userDisconnectOrRelease, .autoConnectChanged, .userScan:
+                break
+            }
+        }
         let autoConnect = store?.runtimeDevice.autoConnect ?? true
         let (nextState, effect) = BleReconnectPolicy.reduce(
             state: reconnectState,
@@ -391,7 +491,7 @@ extension BluetoothBridge {
         if reconnectingPeripheral === failed {
             reconnectingPeripheral = nil
             #if os(iOS)
-            if isHostActivated, store?.runtimeDevice.autoConnect != false, central.state == .poweredOn, !central.isScanning {
+            if isHostActivated, hostYieldState == .active, !isScreenLocked, store?.runtimeDevice.autoConnect != false, central.state == .poweredOn, !central.isScanning {
                 isScanRequested = true
                 emit("scanning")
                 scan(central)
