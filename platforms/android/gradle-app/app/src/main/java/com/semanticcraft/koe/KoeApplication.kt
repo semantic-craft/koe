@@ -12,6 +12,7 @@ import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.JniHostBridgeClient
 import com.semanticcraft.koe.core.KoeLogger
 import com.semanticcraft.koe.platform.AndroidHostCoordinator
+import com.semanticcraft.koe.platform.TextInboxSyncBridge
 import com.semanticcraft.koe.platform.ble.AndroidBleCoordinator
 import com.semanticcraft.koe.platform.ble.BleForegroundActivity
 import com.semanticcraft.koe.platform.ble.SharedPreferencesBleAddressStore
@@ -94,6 +95,9 @@ open class KoeApplication : Application() {
     val fileActions: AndroidFileActions by lazy {
         AndroidFileActions(this)
     }
+    val inboxSyncBridge: TextInboxSyncBridge by lazy {
+        TextInboxSyncBridge(this)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -102,6 +106,7 @@ open class KoeApplication : Application() {
         hostCoordinator.registerAdapter(playbackCoordinator)
         hostCoordinator.registerAdapter(bleCoordinator)
         hostCoordinator.registerAdapter(fileActions)
+        hostCoordinator.registerAdapter(inboxSyncBridge)
     }
 
     internal fun updateCaptureForegroundState(state: CaptureForegroundState) {

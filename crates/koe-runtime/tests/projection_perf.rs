@@ -542,10 +542,25 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
             "hits": [],
         })
     );
+    assert_eq!(
+        state["inboxSync"],
+        json!({
+            "localAudioRetentionDays": 30,
+            "enabled": false,
+            "inboxDir": null,
+            "pendingTransitCount": 0,
+            "ingestedCount": 0,
+            "exportedCount": 0,
+            "outboxPendingFiles": [],
+            "lastSyncedAtEpochSec": null,
+            "lastError": null,
+        })
+    );
     let strip_post_v2_additions = |mut snap: Value| -> Value {
         let obj = snap.as_object_mut().unwrap();
         obj.remove("recordWindow");
         obj.remove("recordSearch");
+        obj.remove("inboxSync");
         if let Some(picker) = obj
             .get_mut("workspaces")
             .and_then(|w| w.get_mut("picker"))
@@ -626,17 +641,17 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         (
             "initial",
             digest_initial.as_str(),
-            "ec7e5e7f6e451791e53234da46d5b557b01a172890f213a43f07309926113ea7",
+            "76e1b61a937b1fd73033ef577365fb2f281393d22ac0fbd73d3b04a44639a744",
         ),
         (
             "after_trash",
             digest_after_trash.as_str(),
-            "4d5db8f323e7617f967130a69e732202496d7aab7b9b6f4875772e34bdd34429",
+            "c619af96b8c4ef718855567e9dabdedaba865bc4523c085d76042c7728fc04dd",
         ),
         (
             "error_state",
             digest_error.as_str(),
-            "2216ba91635e3f20ee44f47196acafb32eb86d3b5adeb5b0eae1f99980e8cae3",
+            "4d75f72e2d9c23968bfc8b5d7d4ea97f3715e0d821d9faa913d8710b21038349",
         ),
     ]
     .into_iter()

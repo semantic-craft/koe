@@ -96,6 +96,10 @@ sealed interface HostCommand {
             is RetryProviderCredentials -> "retry_provider_credentials"
             is ClearProviderCredential -> "clear_provider_credential"
             CheckAppUpdate -> "check_app_update"
+            is SetLocalAudioRetentionDays -> "set_local_audio_retention_days"
+            is ConfigureInboxSync -> "configure_inbox_sync"
+            PollInboxSync -> "poll_inbox_sync"
+            is AckInboxOutboxExport -> "ack_inbox_outbox_export"
         }
 
     @Serializable @SerialName("navigate") data class Navigate(val section: String) : HostCommand
@@ -263,4 +267,13 @@ sealed interface HostCommand {
     @Serializable @SerialName("clear_provider_credential")
     data class ClearProviderCredential(val provider: String? = null) : HostCommand
     @Serializable @SerialName("check_app_update") data object CheckAppUpdate : HostCommand
+    @Serializable @SerialName("set_local_audio_retention_days")
+    data class SetLocalAudioRetentionDays(val days: Int) : HostCommand {
+        init {
+            require(days >= 0) { "localAudioRetentionDays must be >= 0" }
+        }
+    }
+    @Serializable @SerialName("configure_inbox_sync") data class ConfigureInboxSync(val enabled: Boolean, val inboxDir: String? = null) : HostCommand
+    @Serializable @SerialName("poll_inbox_sync") data object PollInboxSync : HostCommand
+    @Serializable @SerialName("ack_inbox_outbox_export") data class AckInboxOutboxExport(val fileName: String, val error: String? = null) : HostCommand
 }

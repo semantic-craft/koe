@@ -8,6 +8,7 @@ mod device;
 mod diagnostics;
 mod dispatch;
 mod host;
+mod inbox_bridge;
 /// Centralized 17-tool MCP registry and step/poll dispatcher shared by native host and CLI.
 pub mod mcp_surface;
 mod observability;
@@ -167,6 +168,8 @@ pub struct KoeRuntime {
     selection: host::selection::WorkspaceSelection,
     processing: ProcessingHub,
     platform: host::platform::HostPlatformProfile,
+    retention: inbox_bridge::RetentionState,
+    inbox_bridge: inbox_bridge::InboxBridgeState,
     capture: capture::CaptureHub,
     speech: speech::SpeechState,
     job_seq: command::JobSequence,
@@ -207,6 +210,8 @@ impl KoeRuntime {
         let wakeup = WakeupSignal::new();
         let store = ProductStore::open(&root).map_err(|e| e.to_string())?;
         let device = DeviceHub::open(&root, wakeup.clone())?;
+        let retention = inbox_bridge::RetentionState::open(&root)?;
+        let inbox_bridge = inbox_bridge::InboxBridgeState::open(&root)?;
         let processing = ProcessingHub::open(credentials, wakeup.clone())?;
         let speech = speech::SpeechState::new(&root, wakeup.clone());
         let mut runtime = Self {
@@ -219,6 +224,8 @@ impl KoeRuntime {
             selection: Default::default(),
             processing,
             platform: host::platform::HostPlatformProfile::default(),
+            retention,
+            inbox_bridge,
             capture: Default::default(),
             job_seq: command::JobSequence::default(),
             error: None,
@@ -1403,9 +1410,14 @@ impl KoeRuntime {
         let mut completed = self.poll_speech_timers(elapsed_ms)
             | self.poll_provider()
             | self.poll_captures();
+        changed |= self.poll_inbox_on_timer(elapsed_ms, now);
         let analysis_progressed = self.drive_analysis_queue();
         self.drive_live_minutes(elapsed_ms);
         completed |= self.maybe_start_auto_offline_pull();
+        changed |= self
+            .sweep_expired_local_audio(self.effective_now_sec(now))
+            .removed_files
+            > 0;
         let dev = self.device.view();
         let (_, non_error_progress) = self.finish_runtime_step_outcome(
             entry,
@@ -1680,6 +1692,27 @@ impl KoeRuntime {
         .unwrap_or(Value::Null)
     }
 
+    pub(crate) fn device_status_mcp_json(&self, now: u64) -> Value {
+        let mut device = self.device_json();
+        if let Some(obj) = device.as_object_mut() {
+            obj.insert(
+                "secondaryHardware".into(),
+                self.device.secondary_hardware_mcp_json(),
+            );
+            obj.insert(
+                "inboxSyncStatus".into(),
+                serde_json::to_value(self.inbox_sync_dto(now)).unwrap_or(Value::Null),
+            );
+        }
+        device
+    }
+
+    pub(crate) fn record_has_highlights(&self, id: &str) -> bool {
+        self.store
+            .record_header(id)
+            .is_some_and(RecordHeader::has_highlights)
+    }
+
     pub(crate) fn reclaim_cold_opus_wavs(&mut self) {
         let _ = self.reclaim_cold_opus_wavs_with_budget(
             recording_assets::OPUS_WAV_HOT_BUDGET_BYTES,
@@ -1750,9 +1783,16 @@ impl KoeRuntime {
 
     pub(crate) fn maybe_start_auto_offline_pull(&mut self) -> bool {
         let quitting = self.is_quitting();
+        let evicted_bean_ids = self.retention.evicted_bean_file_ids();
         let (started, skip_error) = self.capture.with_bean_queues_mut(|active, targets| {
-            self.device
-                .maybe_start_auto_offline_pull(&self.root, &self.store, quitting, active, targets)
+            self.device.maybe_start_auto_offline_pull(
+                &self.root,
+                &self.store,
+                evicted_bean_ids,
+                quitting,
+                active,
+                targets,
+            )
         });
         if let Some(error) = skip_error {
             self.set_error(error);
@@ -1798,7 +1838,13 @@ impl KoeRuntime {
             let had_live = self.capture_saved(&saved.id);
             self.reclaim_cold_opus_wavs_protecting(&saved.id);
             self.refresh_audio_storage_summary();
-            if saved.should_auto_transcribe && !had_live {
+            let already_transcribed = self
+                .store
+                .record_header(&saved.id)
+                .is_some_and(|h| {
+                    h.segment_count() > 0 && !h.has_recoverable_partial_transcription()
+                });
+            if saved.should_auto_transcribe && !had_live && !already_transcribed {
                 self.processing.enqueue_auto_transcribe([saved.id]);
             }
         }

@@ -275,8 +275,8 @@ struct RecordHeaderMetadataDto {
     speech_model_id: Option<String>,
     #[serde(default)]
     capture_lanes: Vec<CaptureLaneDto>,
-    bookmarks: serde::de::IgnoredAny,
-    highlighted_segments: serde::de::IgnoredAny,
+    bookmarks: Vec<u64>,
+    highlighted_segments: Vec<u32>,
     analysis: AnalysisDto,
     #[serde(default)]
     live_summary: Option<AnalysisDto>,
@@ -1314,6 +1314,7 @@ pub(super) type DecodedHeaderMeta = (
     Option<SpeechEngine>,
     Vec<CaptureLaneRecord>,
     Option<RequestKey>,
+    bool,
 );
 
 pub(super) fn decode_record_header_metadata(
@@ -1322,7 +1323,8 @@ pub(super) fn decode_record_header_metadata(
 ) -> Result<DecodedHeaderMeta, StoreError> {
     let dto: RecordHeaderMetadataDto =
         serde_json::from_str(raw).map_err(|e| invalid(e.to_string()))?;
-    let _ = (dto.bookmarks, dto.highlighted_segments, dto.final_keys);
+    let _ = dto.final_keys;
+    let has_highlights = !dto.bookmarks.is_empty() || !dto.highlighted_segments.is_empty();
     let analysis = dto.analysis.into_analysis()?;
     check_analysis_kind(&analysis, expected_analysis_kind)?;
     let live_summary = dto
@@ -1339,6 +1341,7 @@ pub(super) fn decode_record_header_metadata(
         speech_engine,
         capture_lanes,
         completed_request,
+        has_highlights,
     ))
 }
 

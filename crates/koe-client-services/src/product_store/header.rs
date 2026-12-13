@@ -37,6 +37,7 @@ pub(super) struct PersistedRecordHeader {
     pub(super) last_segment_preview: String,
     pub(super) capture_lanes: Vec<CaptureLaneRecord>,
     pub(super) completed_request: Option<RequestKey>,
+    pub(super) has_highlights: bool,
     pub(super) record_version: u64,
 }
 
@@ -64,6 +65,7 @@ pub struct RecordHeader {
     last_segment_preview: String,
     capture_lanes: Vec<CaptureLaneRecord>,
     has_minutes: bool,
+    has_highlights: bool,
     has_completed_request: bool,
     record_version: u64,
 }
@@ -100,6 +102,7 @@ impl RecordHeader {
             last_segment_preview,
             capture_lanes: record.capture_lanes.clone(),
             has_minutes: a.minutes.is_some(),
+            has_highlights: record.has_highlights(),
             has_completed_request: record.completed_request().is_some(),
             record_version,
         }
@@ -203,6 +206,7 @@ impl RecordHeader {
                 last_segment_preview: input.last_segment_preview,
                 capture_lanes: input.capture_lanes,
                 has_minutes,
+                has_highlights: input.has_highlights,
                 has_completed_request: input.completed_request.is_some(),
                 record_version: input.record_version,
             },
@@ -529,6 +533,12 @@ impl RecordHeader {
     #[must_use]
     pub const fn has_minutes(&self) -> bool {
         self.has_minutes
+    }
+
+    /// Returns `true` when this recording has at least one highlighted segment or bookmark.
+    #[must_use]
+    pub const fn has_highlights(&self) -> bool {
+        self.has_highlights
     }
 
     /// Returns `true` when retained structured minutes lag behind `content_revision`.

@@ -10,6 +10,9 @@ use crate::device::{
     AudioInventoryUpdate, BeanControlOwner, BleCommand, DjiConfigPatch, DjiImportContext,
     DjiTxRecordingIntent, DjiUsbAdapterEvent, DjiUsbIngestOutcome, DjiUsbInput,
 };
+use crate::inbox_bridge::{
+    InboxPollMode, InboxStepOutcome, InboxSyncDto, RetentionGuardUpdate,
+};
 use crate::observability::lifecycle;
 use crate::KoeRuntime;
 use koe_client_services::recording_assets;
@@ -42,6 +45,7 @@ impl KoeRuntime {
         }
         self.capture
             .reconcile_session(&self.root, &self.store, &self.device, &self.speech);
+        let _ = self.reconcile_mobile_outbox_if_needed(now);
         Ok(())
     }
 
@@ -511,7 +515,10 @@ impl KoeRuntime {
             HostIntent::StopAllDay => self.capture.stop_all_day(&mut self.device, &self.env)?,
             HostIntent::Transcribe { record_id } => self.start_transcription(&record_id)?,
             HostIntent::SetMeetingAudioPolicy { policy } => self.set_meeting_audio_policy(&policy)?,
-            HostIntent::Summarize { record_id } => self.start_summary(&record_id)?,
+            HostIntent::Summarize { record_id } => {
+                self.note_incomplete_transcription_before_summary(&record_id);
+                self.start_summary(&record_id)?;
+            }
             HostIntent::ConfigureProvider {
                 api_key,
                 deepseek_api_key,
@@ -601,8 +608,11 @@ impl KoeRuntime {
             }
             HostIntent::DeviceDownload { file_id } => {
                 let quitting = self.is_quitting();
+                let eff_now = self.effective_now_sec(now);
                 let store = &mut self.store;
                 let processing = &mut self.processing;
+                let retention = &mut self.retention;
+                let root = &self.root;
                 self.device.download_ble_file(file_id, quitting, |fid| {
                     if store.state().is_bean_file_purged(fid) {
                         store
@@ -621,6 +631,13 @@ impl KoeRuntime {
                                 e.to_string()
                             })?;
                     }
+                    retention.update_guard(
+                        root,
+                        RetentionGuardUpdate::ManualBeanRestore {
+                            file_id: fid,
+                            now_sec: eff_now,
+                        },
+                    )?;
                     Ok(())
                 })?;
             }
@@ -652,6 +669,18 @@ impl KoeRuntime {
             }
             HostIntent::DeviceStop => {
                 self.stop_device_recording();
+            }
+            HostIntent::SetLocalAudioRetentionDays { days } => {
+                self.set_local_audio_retention_days(days, now)?;
+            }
+            HostIntent::ConfigureInboxSync { enabled, inbox_dir } => {
+                self.configure_inbox_sync(enabled, inbox_dir, now)?;
+            }
+            HostIntent::PollInboxSync => {
+                self.poll_inbox_sync_intent(now)?;
+            }
+            HostIntent::AckInboxOutboxExport { file_name, error } => {
+                self.ack_inbox_outbox_export(&file_name, error, now)?;
             }
         }
         Ok(())
@@ -1285,5 +1314,213 @@ impl KoeRuntime {
                 }
             }
         }
+    }
+
+    pub(crate) fn effective_audio_retention_days(&self) -> u32 {
+        self.retention.effective_days(self.platform.kind)
+    }
+
+    pub(crate) fn set_local_audio_retention_days(
+        &mut self,
+        days: u32,
+        now: u64,
+    ) -> Result<(), String> {
+        let _ = self.retention.set_retention_days(&self.root, days)?;
+        if days > 0 && !self.env.is_replay_mode() {
+            let eff_now = self.effective_now_sec(now);
+            let _ = self.sweep_expired_local_audio(eff_now);
+        }
+        self.notice = Some(if days == 0 {
+            "已关闭本机音频到期自动清理".into()
+        } else {
+            format!("已设置本机音频保留 {days} 天")
+        });
+        Ok(())
+    }
+
+    pub(crate) fn sweep_expired_local_audio(
+        &mut self,
+        now: u64,
+    ) -> recording_assets::AudioRetentionEvictSummary {
+        if self.env.is_replay_mode()
+            || self.is_quitting()
+            || !self.capture.view().is_idle
+            || self.is_device_busy()
+            || self.device.defer_dji_audio_cleanup()
+            || now == 0
+        {
+            return recording_assets::AudioRetentionEvictSummary::default();
+        }
+        let active_filenames = self.active_runtime_audio_filenames();
+        let active_selected: Vec<String> = self
+            .selection
+            .active_record_ids()
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect();
+        let non_deletable: BTreeSet<String> = self
+            .store
+            .query_headers(koe_client_services::product_store::RecordQuery::Live)
+            .into_iter()
+            .filter_map(|h| {
+                let id = h.id();
+                (self.processing.is_transcription_pending(id)
+                    || self.ensure_record_deletable(id).is_err())
+                .then(|| id.to_owned())
+            })
+            .collect();
+        let (summary, newly_evicted_bean_ids, mutated) = self.retention.sweep_expired(
+            &self.root,
+            &self.store,
+            self.platform.kind,
+            now,
+            active_filenames,
+            active_selected,
+            |id| !non_deletable.contains(id),
+        );
+        if mutated {
+            if !newly_evicted_bean_ids.is_empty() {
+                self.device.retain_custody_receipts(&newly_evicted_bean_ids);
+            }
+            self.refresh_audio_storage_summary();
+        }
+        summary
+    }
+
+    fn note_incomplete_transcription_before_summary(&mut self, id: &str) {
+        if !self.env.is_replay_mode()
+            && self.store.record_header(id).is_some_and(
+                koe_client_services::product_store::RecordHeader::is_transcription_interrupted_or_failed,
+            )
+        {
+            let _ = self.retention.update_guard(
+                &self.root,
+                RetentionGuardUpdate::IncompleteTranscription {
+                    record_id: id,
+                    incomplete: true,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn inbox_sync_dto(&self, _now: u64) -> InboxSyncDto {
+        self.inbox_bridge.dto(
+            &self.root,
+            self.platform.kind,
+            self.effective_audio_retention_days(),
+        )
+    }
+
+    fn apply_inbox_step_outcome(&mut self, outcome: &InboxStepOutcome) {
+        if outcome.reopen_required {
+            self.processing.mark_reopen_required();
+        }
+        for record_id in &outcome.ingested_record_ids {
+            self.reset_poll_retry_backoff();
+            if self.store.record_header(record_id).is_some_and(|h| {
+                h.segment_count() > 0 && !h.has_recoverable_partial_transcription()
+            }) {
+                self.processing
+                    .cancel_all_transcriptions_for_record(record_id);
+                self.cancel_capture_speech(record_id);
+                let _ = self.retention.update_guard(
+                    &self.root,
+                    RetentionGuardUpdate::IncompleteTranscription {
+                        record_id,
+                        incomplete: false,
+                    },
+                );
+            }
+            self.clear_undo_trash_for(record_id);
+        }
+    }
+
+    pub(crate) fn configure_inbox_sync(
+        &mut self,
+        enabled: bool,
+        inbox_dir: Option<String>,
+        now: u64,
+    ) -> Result<(), String> {
+        let eff_now = self.effective_now_sec(now);
+        let host_flags = (self.platform.kind, self.env.is_replay_mode(), self.is_quitting());
+        let outcome = self.inbox_bridge.configure(
+            &self.root,
+            &mut self.store,
+            host_flags,
+            enabled,
+            inbox_dir,
+            eff_now,
+        )?;
+        self.apply_inbox_step_outcome(&outcome);
+        Ok(())
+    }
+
+    pub(crate) fn poll_inbox_sync_intent(&mut self, now: u64) -> Result<(), String> {
+        let _ = self.poll_inbox_manual(now)?;
+        Ok(())
+    }
+
+    pub(crate) fn poll_inbox_manual(&mut self, now: u64) -> Result<InboxStepOutcome, String> {
+        let eff_now = self.effective_now_sec(now);
+        let host_flags = (self.platform.kind, self.env.is_replay_mode(), self.is_quitting());
+        let res = self.inbox_bridge.poll_step(
+            &self.root,
+            &mut self.store,
+            host_flags,
+            InboxPollMode::Manual,
+            eff_now,
+        );
+        if let Ok(ref outcome) = res {
+            self.apply_inbox_step_outcome(outcome);
+        }
+        res
+    }
+
+    pub(crate) fn reconcile_mobile_outbox_if_needed(&mut self, now: u64) -> bool {
+        let eff_now = self.effective_now_sec(now);
+        let host_flags = (self.platform.kind, self.env.is_replay_mode(), self.is_quitting());
+        self.inbox_bridge
+            .poll_step(
+                &self.root,
+                &mut self.store,
+                host_flags,
+                InboxPollMode::ReconcileOutbox,
+                eff_now,
+            )
+            .map(|o| {
+                self.apply_inbox_step_outcome(&o);
+                o.state_changed
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn poll_inbox_on_timer(&mut self, elapsed_ms: u64, now: u64) -> bool {
+        let eff_now = self.effective_now_sec(now);
+        let host_flags = (self.platform.kind, self.env.is_replay_mode(), self.is_quitting());
+        self.inbox_bridge
+            .poll_step(
+                &self.root,
+                &mut self.store,
+                host_flags,
+                InboxPollMode::Timer { elapsed_ms },
+                eff_now,
+            )
+            .map(|o| {
+                self.apply_inbox_step_outcome(&o);
+                o.state_changed
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn ack_inbox_outbox_export(
+        &mut self,
+        file_name: &str,
+        error: Option<String>,
+        now: u64,
+    ) -> Result<(), String> {
+        let eff_now = self.effective_now_sec(now);
+        self.inbox_bridge
+            .ack_outbox_export(&self.root, file_name, error, eff_now)
     }
 }

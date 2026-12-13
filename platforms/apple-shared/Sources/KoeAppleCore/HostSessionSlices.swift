@@ -223,6 +223,7 @@ public struct SettingsSlice: Equatable, Sendable {
     public let speech: SpeechSnapshot
     public let provider: ProviderSnapshot
     public let appUpdate: AppUpdateSnapshot
+    public let inboxSync: InboxSyncSnapshot
 
     public static let empty = SettingsSlice(snapshot: .empty)
 
@@ -230,6 +231,7 @@ public struct SettingsSlice: Equatable, Sendable {
         speech = snapshot.speech
         provider = snapshot.provider
         appUpdate = snapshot.appUpdate
+        inboxSync = snapshot.inboxSync
     }
 }
 

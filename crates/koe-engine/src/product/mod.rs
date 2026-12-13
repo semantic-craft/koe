@@ -288,6 +288,68 @@ pub struct AllDaySegment {
 /// Retention window for soft-deleted recordings in milliseconds (30 days).
 pub const TRASH_RETENTION_MS: u64 = 30 * 86_400_000;
 
+/// Default local audio retention window on macOS (`30` days).
+pub const DEFAULT_MACOS_AUDIO_RETENTION_DAYS: u32 = 30;
+
+/// Default local audio retention window on mobile hosts (`7` days).
+pub const DEFAULT_MOBILE_AUDIO_RETENTION_DAYS: u32 = 7;
+
+/// Maximum configurable local audio retention window (`3,650` days / 10 years).
+pub const MAX_AUDIO_RETENTION_DAYS: u32 = 3_650;
+
+/// Validated local audio retention policy (`0` disables automatic local audio eviction).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioRetentionPolicy {
+    days: u32,
+}
+
+impl AudioRetentionPolicy {
+    /// Disabled local audio eviction (`0` days).
+    pub const DISABLED: Self = Self { days: 0 };
+
+    /// Default macOS local audio retention policy (`30` days).
+    pub const MACOS_DEFAULT: Self = Self {
+        days: DEFAULT_MACOS_AUDIO_RETENTION_DAYS,
+    };
+
+    /// Default mobile local audio retention policy (`7` days).
+    pub const MOBILE_DEFAULT: Self = Self {
+        days: DEFAULT_MOBILE_AUDIO_RETENTION_DAYS,
+    };
+
+    /// Creates a validated local audio retention policy (`0..=3_650` days).
+    pub fn new(days: u32) -> Result<Self, ProductError> {
+        if days > MAX_AUDIO_RETENTION_DAYS {
+            return Err(ProductError::InvalidInput(format!(
+                "本机音频保留天数不能超过 {MAX_AUDIO_RETENTION_DAYS} 天"
+            )));
+        }
+        Ok(Self { days })
+    }
+
+    /// Configured retention window in days (`0` when disabled).
+    #[must_use]
+    pub const fn days(self) -> u32 {
+        self.days
+    }
+
+    /// Returns `true` when automatic local audio eviction is active (`days > 0`).
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        self.days > 0
+    }
+
+    /// Retention window in seconds, or `None` when disabled (`days == 0`).
+    #[must_use]
+    pub const fn retention_seconds(self) -> Option<u64> {
+        if self.days == 0 {
+            None
+        } else {
+            Some((self.days as u64).saturating_mul(86_400))
+        }
+    }
+}
+
 /// Exclusive retention and accidental-deletion protection state of a recording.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RecordRetention {
@@ -437,6 +499,55 @@ impl ProductRecord {
         } else {
             Ok(())
         }
+    }
+
+    /// Returns `true` when this recording carries at least one highlighted segment or bookmark.
+    #[must_use]
+    pub fn has_highlights(&self) -> bool {
+        !self.highlighted_segments.is_empty() || !self.aggregate.bookmarks.is_empty()
+    }
+
+    /// Returns `true` when this recording has a non-empty transcript with no active, failed, or interrupted transcription.
+    #[must_use]
+    pub fn has_completed_transcription(&self) -> bool {
+        !self.aggregate.spine.is_empty()
+            && !self.has_pending_analysis()
+            && !self.capture_lanes.iter().any(|l| l.interruption.is_some())
+            && !matches!(
+                self.analysis,
+                AnalysisState::Failed {
+                    stage: None | Some(AnalysisStage::Transcribing),
+                    ..
+                } | AnalysisState::Interrupted {
+                    stage: None | Some(AnalysisStage::Transcribing),
+                    ..
+                }
+            )
+    }
+
+    /// Returns `true` when this recording's local audio must never be evicted by automatic retention.
+    #[must_use]
+    pub fn is_exempt_from_audio_retention(&self) -> bool {
+        !self.is_live()
+            || self.is_archived()
+            || self.has_highlights()
+            || !self.has_completed_transcription()
+    }
+
+    /// Returns `true` when this recording's local audio is eligible for expiry at `now_epoch_sec` under `policy`.
+    #[must_use]
+    pub fn is_local_audio_expired_at(
+        &self,
+        policy: AudioRetentionPolicy,
+        now_epoch_sec: u64,
+    ) -> bool {
+        let Some(window_sec) = policy.retention_seconds() else {
+            return false;
+        };
+        if self.is_exempt_from_audio_retention() || self.aggregate.created_at_epoch_sec == 0 {
+            return false;
+        }
+        now_epoch_sec >= self.aggregate.created_at_epoch_sec.saturating_add(window_sec)
     }
 }
 
@@ -991,6 +1102,244 @@ impl ProductWorkspace {
             let record = self.records.get(id).ok_or(ProductError::UnknownRecord)?;
             record.ensure_live()?;
         }
+        Ok(())
+    }
+
+    /// Materializes or enriches a live recording from a validated audio-less `.koepack` manifest.
+    pub fn apply_portable_pack(
+        &mut self,
+        id: &str,
+        pack: &crate::koepack::MaterialPack,
+        fallback_created_at_sec: u64,
+    ) -> Result<(), ProductError> {
+        let origin = if pack.material.device_file_id.is_some_and(|fid| fid > 0)
+            || matches!(pack.material.source.as_str(), "bean" | "device")
+        {
+            RecordOrigin::Bean
+        } else {
+            RecordOrigin::ImportedText
+        };
+        let file_id = pack.material.device_file_id.unwrap_or(0);
+        let mode = pack
+            .material
+            .mode
+            .as_deref()
+            .and_then(RecordMode::parse)
+            .unwrap_or(RecordMode::QuickNote);
+        let duration_ms = pack
+            .material
+            .duration_ms
+            .unwrap_or_else(|| pack.segments.iter().map(|s| s.end_ms).max().unwrap_or(0));
+
+        if !self.records.contains_key(id) {
+            self.insert_record(
+                id.to_string(),
+                pack.material.title.clone(),
+                origin,
+                file_id,
+                fallback_created_at_sec,
+                duration_ms,
+            )?;
+            if let (Some(ref run_id), Some(ordinal)) = (
+                &pack.material.all_day_run_id,
+                pack.material.all_day_ordinal,
+            ) {
+                self.group_all_day(
+                    id,
+                    AllDaySegment {
+                        run_id: run_id.clone(),
+                        ordinal,
+                    },
+                )?;
+            } else if mode == RecordMode::Meeting {
+                self.promote_record_to_meeting(id)?;
+            } else {
+                self.set_record_mode(id, mode)?;
+            }
+        } else {
+            if self.record(id).is_some_and(ProductRecord::is_trashed) {
+                return Ok(());
+            }
+            if self.record(id).is_some_and(ProductRecord::is_archived) {
+                return Err(ProductError::RecordArchived);
+            }
+            let can_adopt_portable_spine = self.record(id).is_some_and(|r| {
+                r.aggregate.spine.is_empty()
+                    || r.aggregate.spine.iter().all(|s| s.provider == "koepack")
+            });
+            if can_adopt_portable_spine {
+                if let Some(rec) = self.records.get_mut(id) {
+                    if matches!(
+                        rec.analysis,
+                        AnalysisState::Pending {
+                            stage: AnalysisStage::Transcribing,
+                            ..
+                        } | AnalysisState::Failed {
+                            stage: None | Some(AnalysisStage::Transcribing),
+                            ..
+                        } | AnalysisState::Interrupted {
+                            stage: None | Some(AnalysisStage::Transcribing),
+                            ..
+                        }
+                    ) {
+                        rec.analysis = AnalysisState::Idle;
+                        self.changed();
+                    }
+                }
+            }
+            let should_rename = self.record(id).is_some_and(|r| {
+                let incoming = pack.material.title.trim();
+                !incoming.is_empty()
+                    && r.title != incoming
+                    && (can_adopt_portable_spine || r.title.starts_with("录音 "))
+            });
+            if should_rename {
+                self.rename_record(id, &pack.material.title)?;
+            }
+            if let (Some(ref run_id), Some(ordinal)) = (
+                &pack.material.all_day_run_id,
+                pack.material.all_day_ordinal,
+            ) {
+                if self
+                    .record(id)
+                    .is_some_and(|r| r.all_day.is_none() && r.mode != RecordMode::Meeting)
+                {
+                    self.group_all_day(
+                        id,
+                        AllDaySegment {
+                            run_id: run_id.clone(),
+                            ordinal,
+                        },
+                    )?;
+                }
+            } else if mode == RecordMode::Meeting {
+                if self
+                    .record(id)
+                    .is_some_and(|r| r.mode != RecordMode::Meeting)
+                {
+                    self.promote_record_to_meeting(id)?;
+                }
+            } else if self
+                .record(id)
+                .is_some_and(|r| r.all_day.is_none() && r.mode == RecordMode::QuickNote && r.mode != mode)
+            {
+                self.set_record_mode(id, mode)?;
+            }
+        }
+
+        if self.record(id).is_some_and(|r| r.aggregate.spine.is_empty()) {
+            if !pack.segments.is_empty() {
+                for seg in &pack.segments {
+                    let seg_id =
+                        self.append_transcript(id, &seg.text, seg.start_ms, seg.end_ms, "koepack")?;
+                    if seg.speaker.is_some() {
+                        self.import_segment_speaker(
+                            &SourceRef {
+                                record_id: id.to_string(),
+                                segment_id: seg_id,
+                            },
+                            seg.speaker.as_deref(),
+                        )?;
+                    }
+                }
+            } else if let Some(ref mins) = pack.minutes {
+                for src in &mins.current.sources {
+                    self.append_transcript(id, src.as_str(), 0, 0, "koepack")?;
+                }
+            }
+        } else if !pack.segments.is_empty()
+            && self.record(id).is_some_and(|r| {
+                r.aggregate.spine.len() == pack.segments.len()
+                    && r.aggregate.spine.iter().all(|s| s.provider == "koepack")
+            })
+        {
+            for (idx, seg) in pack.segments.iter().enumerate() {
+                if let Some(segment_id) = u32::try_from(idx + 1).ok().and_then(SegmentId::new) {
+                    let source_ref = SourceRef {
+                        record_id: id.to_string(),
+                        segment_id,
+                    };
+                    let needs_text_edit = self
+                        .record(id)
+                        .and_then(|r| r.aggregate.spine.get(segment_id))
+                        .is_some_and(|existing| existing.text.trim() != seg.text.trim());
+                    if needs_text_edit {
+                        let _ = self.edit_segment_text(&source_ref, &seg.text)?;
+                    }
+                    let needs_speaker_edit = self
+                        .record(id)
+                        .and_then(|r| r.aggregate.spine.get(segment_id))
+                        .is_some_and(|existing| existing.speaker != seg.speaker);
+                    if needs_speaker_edit {
+                        self.import_segment_speaker(&source_ref, seg.speaker.as_deref())?;
+                    }
+                }
+            }
+        }
+
+        self.finish_capture(id, duration_ms, &pack.bookmarks_ms)?;
+
+        let spine_matches_pack = self.record(id).is_some_and(|r| {
+            let expected: Vec<&str> = if !pack.segments.is_empty() {
+                pack.segments.iter().map(|s| s.text.trim()).collect()
+            } else if let Some(ref mins) = pack.minutes {
+                mins.current.sources.iter().map(|s| s.trim()).collect()
+            } else {
+                Vec::new()
+            };
+            !expected.is_empty()
+                && r.aggregate.spine.len() == expected.len()
+                && r.aggregate
+                    .spine
+                    .iter()
+                    .zip(expected.iter())
+                    .all(|(seg, exp)| seg.text.trim() == *exp)
+        });
+
+        if spine_matches_pack {
+            for &ordinal in &pack.highlighted_ordinals {
+                if let Some(segment_id) = SegmentId::new(ordinal) {
+                    let resolves = self
+                        .record(id)
+                        .is_some_and(|r| r.aggregate.spine.get(segment_id).is_some());
+                    if resolves {
+                        self.add_highlight(SourceRef {
+                            record_id: id.to_string(),
+                            segment_id,
+                        })?;
+                    }
+                }
+            }
+
+            if let Some(ref mins) = pack.minutes {
+                let parsed_minutes = match self.record(id) {
+                    Some(r)
+                        if !r.has_pending_analysis()
+                            && !r.aggregate.spine.is_empty()
+                            && (r.aggregate.minutes.is_none()
+                                || r.is_minutes_stale()
+                                || r.aggregate.minutes.as_ref().is_some_and(|existing| {
+                                    crate::minutes::encode_meeting_minutes_json(existing)
+                                        != mins.current.text
+                                })) =>
+                    {
+                        Some(
+                            crate::minutes::parse_meeting_minutes_json(
+                                &mins.current.text,
+                                &r.aggregate.spine,
+                            )
+                            .map_err(|_| ProductError::InvalidEvidence)?,
+                        )
+                    }
+                    _ => None,
+                };
+                if let Some(minutes) = parsed_minutes {
+                    let key = self.begin_analysis(id, AnalysisStage::Summarizing)?;
+                    self.complete_summary(&key, minutes)?;
+                }
+            }
+        }
+
         Ok(())
     }
 

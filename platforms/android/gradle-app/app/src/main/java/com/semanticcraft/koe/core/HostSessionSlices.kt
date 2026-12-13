@@ -331,6 +331,7 @@ data class SettingsSlice(
     val speech: SpeechSnapshot,
     val provider: ProviderSnapshot,
     val appUpdate: AppUpdateSnapshot,
+    val inboxSync: InboxSyncSnapshot = InboxSyncSnapshot.empty,
 ) {
     companion object {
         val empty = from(HostSnapshot.empty)
@@ -340,6 +341,7 @@ data class SettingsSlice(
                 speech = snapshot.speech,
                 provider = snapshot.provider,
                 appUpdate = snapshot.appUpdate,
+                inboxSync = snapshot.inboxSync,
             )
     }
 }

@@ -443,6 +443,20 @@ pub(crate) enum HostIntent {
     DeviceDownloadAll,
     DeviceStart,
     DeviceStop,
+    SetLocalAudioRetentionDays {
+        days: u32,
+    },
+    ConfigureInboxSync {
+        enabled: bool,
+        #[serde(default)]
+        inbox_dir: Option<String>,
+    },
+    PollInboxSync,
+    AckInboxOutboxExport {
+        file_name: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
 }
 
 impl HostIntent {

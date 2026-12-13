@@ -23,6 +23,14 @@ struct IOSSettingsView: View {
         let provider = store.settings.provider
         let catalog = provider.effectiveCatalog
         let speech = store.settings.speech
+        let inboxSync = store.settings.inboxSync
+        let configuredInboxDir: String? = {
+            guard let trimmed = inboxSync.inboxDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }()
 
         NavigationStack {
             Form {
@@ -43,6 +51,60 @@ struct IOSSettingsView: View {
                         LabeledContent("应用更新通道", value: platform.supportsSelfUpdate ? "应用内更新" : "App Store 分发")
                     } label: {
                         LabeledContent("宿主设备", value: platform.hostDisplayName)
+                    }
+                }
+
+                Section("本地原声与收件箱同步") {
+                    Picker("本地原声保留天数", selection: Binding<UInt32>(
+                        get: { inboxSync.localAudioRetentionDays },
+                        set: { days in
+                            guard days != inboxSync.localAudioRetentionDays else { return }
+                            store.send(.setLocalAudioRetentionDays(days: days))
+                        }
+                    )) {
+                        Text("7 天（默认）").tag(UInt32(7))
+                        Text("14 天").tag(UInt32(14))
+                        Text("30 天").tag(UInt32(30))
+                        Text("90 天").tag(UInt32(90))
+                        Text("永久保留").tag(UInt32(0))
+                        if !([7, 14, 30, 90, 0] as [UInt32]).contains(inboxSync.localAudioRetentionDays) {
+                            Text("\(inboxSync.localAudioRetentionDays) 天").tag(inboxSync.localAudioRetentionDays)
+                        }
+                    }
+                    .accessibilityIdentifier("settings-audio-retention-picker")
+
+                    Text("到期仅自动清理已完成转写的本机音频（重点标记、归档、回收站及未转写记录严格豁免）；原文与纪要永久保留，绝不触碰录音豆 58.2 GB 闪存。")
+                        .font(IOSFonts.footnote)
+                        .foregroundStyle(IOSColors.textSecondary)
+
+                    Toggle(isOn: Binding<Bool>(
+                        get: { inboxSync.enabled },
+                        set: { enabled in
+                            guard enabled != inboxSync.enabled else { return }
+                            let resolvedDir = enabled
+                                ? (configuredInboxDir ?? TextInboxSyncBridge.defaultInboxDirectoryURL(workspacePath: store.workspacePath).path)
+                                : configuredInboxDir
+                            store.send(.configureInboxSync(enabled: enabled, inboxDir: resolvedDir))
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("纯文字收件箱同步")
+                            Text("iCloud Drive · KoeInbox")
+                                .font(IOSFonts.footnote)
+                                .foregroundStyle(IOSColors.textSecondary)
+                        }
+                    }
+                    .accessibilityIdentifier("settings-inbox-sync-toggle")
+
+                    LabeledContent(
+                        "同步状态",
+                        value: inboxSync.enabled ? "已投递 \(inboxSync.exportedCount) 条" : "未开启（回 Mac 可蓝牙直拉）"
+                    )
+
+                    if let lastError = inboxSync.lastError, !lastError.isEmpty {
+                        Label(lastError, systemImage: "exclamationmark.triangle.fill")
+                            .font(IOSFonts.footnote)
+                            .foregroundStyle(IOSColors.warning)
                     }
                 }
 

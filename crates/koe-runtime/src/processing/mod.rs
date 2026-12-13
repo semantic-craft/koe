@@ -330,6 +330,26 @@ impl ProcessingHub {
         self.auto_transcribe.extend(ids);
     }
 
+    pub(crate) fn cancel_all_transcriptions_for_record(&mut self, id: &str) {
+        self.auto_transcribe.remove(id);
+        self.local_opus_windows.remove(id);
+        self.dual_transcriptions.retain(|(rid, _), _| rid != id);
+        let jobs: Vec<u64> = self
+            .pending
+            .iter()
+            .filter_map(|(op_id, work)| {
+                matches!(work, PendingWork::Transcription(key) if key.record_id == id)
+                    .then_some(*op_id)
+            })
+            .collect();
+        if !jobs.is_empty() {
+            let _ = self.provider.cancel_audio();
+            self.pending.retain(|op_id, _| !jobs.contains(op_id));
+            self.completed
+                .retain(|event| !jobs.contains(&event.operation_id));
+        }
+    }
+
     pub(crate) fn queue_auto_summarize(&mut self, id: String) {
         if !self.local_opus_windows.contains_key(&id) {
             self.auto_summarize.insert(id);
@@ -411,7 +431,9 @@ impl ProcessingHub {
                         _ => ask_cites_id(None),
                     })
         });
-        pending_work_busy || completed_busy
+        pending_work_busy
+            || completed_busy
+            || self.local_opus_windows.contains_key(id)
     }
 
     pub(crate) fn has_queued_auto_work(
@@ -490,19 +512,19 @@ impl ProcessingHub {
         self.auto_transcribe.remove(id);
     }
 
-    fn set_local_opus_window(&mut self, id: String, next_start_ms: u64) {
+    pub(super) fn set_local_opus_window(&mut self, id: String, next_start_ms: u64) {
         self.local_opus_windows.insert(id, next_start_ms);
     }
 
-    fn clear_local_opus_window(&mut self, id: &str) {
+    pub(super) fn clear_local_opus_window(&mut self, id: &str) {
         self.local_opus_windows.remove(id);
     }
 
-    fn local_opus_window_ids(&self) -> Vec<String> {
+    pub(super) fn local_opus_window_ids(&self) -> Vec<String> {
         self.local_opus_windows.keys().cloned().collect()
     }
 
-    fn local_opus_window_offset(&self, id: &str) -> Option<u64> {
+    pub(super) fn local_opus_window_offset(&self, id: &str) -> Option<u64> {
         self.local_opus_windows.get(id).copied()
     }
 
@@ -1663,130 +1685,6 @@ impl KoeRuntime {
             notice: &mut self.notice,
             drain_error: &mut self.drain_error,
         })
-    }
-
-    fn start_next_local_opus_window(
-        &mut self,
-        id: &str,
-        mut win_start: u64,
-        skip_to_ms: u64,
-    ) -> Result<bool, StartError> {
-        loop {
-            let (mut pcm, has_more) = self.device.decode_transcription_opus_window(
-                &self.root,
-                id,
-                win_start,
-                TRANSCRIPTION_WINDOW_MS,
-            )?;
-            if pcm.is_empty() {
-                self.processing.clear_local_opus_window(id);
-                return Ok(false);
-            }
-            let mut track_offset_ms = win_start;
-            if skip_to_ms > win_start {
-                let skip_ms = skip_to_ms - win_start;
-                let skip_bytes = ((skip_ms as usize).saturating_mul(32)).min(pcm.len());
-                pcm.drain(..skip_bytes);
-                track_offset_ms = skip_to_ms;
-            }
-            let next_start = win_start.saturating_add(TRANSCRIPTION_WINDOW_MS);
-            if pcm.is_empty() {
-                if !has_more {
-                    self.processing.clear_local_opus_window(id);
-                    return Ok(false);
-                }
-                win_start = next_start;
-                continue;
-            }
-            if has_more {
-                self.processing.set_local_opus_window(id.to_owned(), next_start);
-            } else {
-                self.processing.clear_local_opus_window(id);
-            }
-            let tracks = vec![
-                crate::speech::FileSpeechTrack {
-                    pcm,
-                    offset_ms: track_offset_ms,
-                    speaker: None,
-                },
-                crate::speech::FileSpeechTrack {
-                    pcm: Vec::new(),
-                    offset_ms: next_start,
-                    speaker: None,
-                },
-            ];
-            if let Err(err) = self.start_file_speech_tracks(id, tracks) {
-                self.processing.clear_local_opus_window(id);
-                return Err(err.into());
-            }
-            return Ok(true);
-        }
-    }
-
-    fn drive_local_opus_windows(&mut self) -> bool {
-        let ids = self.processing.local_opus_window_ids();
-        if ids.is_empty() {
-            return false;
-        }
-        let mut progressed = false;
-        for id in ids {
-            let Some(next_start) = self.processing.local_opus_window_offset(&id) else {
-                continue;
-            };
-            let Some(record) = self.store.record_header(&id) else {
-                self.processing.clear_local_opus_window(&id);
-                continue;
-            };
-            if !record.is_live() {
-                self.processing.clear_local_opus_window(&id);
-                continue;
-            }
-            if record.is_analysis_pending() {
-                continue;
-            }
-            if record.is_transcription_interrupted_or_failed()
-                && record.latest_failure_message() != Some("未识别到语音，原始录音已保留")
-            {
-                self.processing.clear_local_opus_window(&id);
-                continue;
-            }
-            let engine = self.record_speech_engine(&id);
-            if engine == SpeechEngine::Cloud {
-                self.processing.clear_local_opus_window(&id);
-                if !record.is_transcription_interrupted_or_failed() {
-                    let _ = self.store.transact_record(&id, |w| {
-                        let _ = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
-                        w.interrupt_pending();
-                        Ok(())
-                    });
-                }
-                continue;
-            }
-            if !self.can_admit_local_file_speech(&engine) {
-                if !record.is_transcription_interrupted_or_failed() {
-                    let _ = self.store.transact_record(&id, |w| {
-                        let _ = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
-                        w.interrupt_pending();
-                        Ok(())
-                    });
-                }
-                continue;
-            }
-            match self.start_next_local_opus_window(&id, next_start, next_start) {
-                Ok(started) => {
-                    progressed = true;
-                    if started {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    self.processing.clear_local_opus_window(&id);
-                    self.set_error(error.message());
-                    progressed = true;
-                }
-            }
-        }
-        progressed
     }
 
     pub(crate) fn drive_analysis_queue(&mut self) -> bool {

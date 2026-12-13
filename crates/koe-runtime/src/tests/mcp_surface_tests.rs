@@ -1710,3 +1710,142 @@ fn manage_record_if_idle_skips_cloud_partial_transcriptions_without_creating_ret
     assert_eq!(skip_completed_apple["reason"], "already_transcribed");
     assert_eq!(runtime.query_records(RecordQuery::All).len(), count_before_apple);
 }
+
+#[test]
+fn mcp_device_status_and_record_highlights_filters_expose_pr4_fields() {
+    let sandbox = Sandbox::new();
+    let inbox_dir = sandbox.0.join("mcp-inbox");
+    fs::create_dir_all(&inbox_dir).unwrap();
+    let mut runtime = KoeRuntime::open(&sandbox.0).unwrap();
+
+    let _ = runtime.dispatch_json(
+        &json!({
+            "type": "configure_inbox_sync",
+            "enabled": true,
+            "inboxDir": inbox_dir.to_string_lossy()
+        })
+        .to_string(),
+        NOW,
+    );
+    let _ = runtime.dispatch_json(
+        &json!({
+            "type": "set_local_audio_retention_days",
+            "days": 14
+        })
+        .to_string(),
+        NOW + 1,
+    );
+
+    let dev_status = match runtime
+        .call_mcp_tool_step("device_status", &json!({}), NOW + 2)
+        .unwrap()
+    {
+        McpToolCallState::Completed(Ok(v)) => v,
+        other => panic!("device_status failed: {other:?}"),
+    };
+    assert_eq!(dev_status["connected"], false);
+    assert_eq!(dev_status["deviceName"], "Soundcore Work");
+    assert_eq!(dev_status["secondaryHardware"]["kind"], "dji_mic_mini_2s");
+    assert_eq!(dev_status["secondaryHardware"]["connected"], false);
+    assert_eq!(dev_status["secondaryHardware"]["audioReady"], false);
+    assert!(dev_status["secondaryHardware"]["deviceName"].is_null());
+    assert!(dev_status["secondaryHardware"]["firmwareVersion"].is_null());
+    assert!(dev_status["secondaryHardware"]["rxBatteryLevel"].is_null());
+    assert!(dev_status["secondaryHardware"]["rxChannelMode"].is_null());
+    assert_eq!(dev_status["secondaryHardware"]["onlineTransmitters"], 0);
+    assert_eq!(dev_status["secondaryHardware"]["mountedCaseVolumes"], 0);
+    assert_eq!(dev_status["secondaryHardware"]["caseImporting"], false);
+
+    assert_eq!(
+        dev_status["inboxSyncStatus"]["localAudioRetentionDays"],
+        14
+    );
+    assert_eq!(dev_status["inboxSyncStatus"]["enabled"], true);
+    assert_eq!(
+        dev_status["inboxSyncStatus"]["inboxDir"],
+        inbox_dir.to_string_lossy().as_ref()
+    );
+    assert_eq!(dev_status["inboxSyncStatus"]["pendingTransitCount"], 0);
+    assert_eq!(dev_status["inboxSyncStatus"]["ingestedCount"], 0);
+    assert_eq!(dev_status["inboxSyncStatus"]["exportedCount"], 0);
+    assert_eq!(dev_status["inboxSyncStatus"]["outboxPendingFiles"], json!([]));
+
+    let plain_note = match runtime
+        .call_mcp_tool_step(
+            "create_note",
+            &json!({"title": "普通笔记", "text": "没有重点标记的段落。"}),
+            NOW + 3,
+        )
+        .unwrap()
+    {
+        McpToolCallState::Completed(Ok(v)) => v["id"].as_str().unwrap().to_owned(),
+        other => panic!("create_note plain failed: {other:?}"),
+    };
+    let starred_note = match runtime
+        .call_mcp_tool_step(
+            "create_note",
+            &json!({"title": "重点笔记", "text": "包含重要行动项的段落。"}),
+            NOW + 4,
+        )
+        .unwrap()
+    {
+        McpToolCallState::Completed(Ok(v)) => v["id"].as_str().unwrap().to_owned(),
+        other => panic!("create_note starred failed: {other:?}"),
+    };
+    let _ = runtime
+        .call_mcp_tool_step(
+            "annotate_segment",
+            &json!({"record_id": starred_note, "segment_id": "S1", "kind": "highlight"}),
+            NOW + 5,
+        )
+        .unwrap();
+
+    let conflict_err = runtime
+        .call_mcp_tool_step(
+            "list_records",
+            &json!({"has_highlights": true, "hasHighlights": false}),
+            NOW + 6,
+        )
+        .unwrap_err();
+    assert_eq!(conflict_err.code, -32602);
+
+    let only_starred = match runtime
+        .call_mcp_tool_step("list_records", &json!({"has_highlights": true}), NOW + 6)
+        .unwrap()
+    {
+        McpToolCallState::Completed(Ok(v)) => v,
+        other => panic!("list_records starred failed: {other:?}"),
+    };
+    assert_eq!(only_starred["total"], 1);
+    assert_eq!(only_starred["records"][0]["id"], starred_note);
+    assert_eq!(only_starred["records"][0]["hasHighlights"], true);
+
+    let only_plain = match runtime
+        .call_mcp_tool_step("list_records", &json!({"hasHighlights": false}), NOW + 6)
+        .unwrap()
+    {
+        McpToolCallState::Completed(Ok(v)) => v,
+        other => panic!("list_records plain failed: {other:?}"),
+    };
+    assert_eq!(only_plain["total"], 1);
+    assert_eq!(only_plain["records"][0]["id"], plain_note);
+    assert_eq!(only_plain["records"][0]["hasHighlights"], false);
+
+    let starred_detail = match runtime
+        .call_mcp_tool_step("get_record", &json!({"record_id": starred_note}), NOW + 7)
+        .unwrap()
+    {
+        McpToolCallState::Completed(Ok(v)) => v,
+        other => panic!("get_record starred failed: {other:?}"),
+    };
+    assert_eq!(starred_detail["hasHighlights"], true);
+
+    let plain_detail = match runtime
+        .call_mcp_tool_step("get_record", &json!({"record_id": plain_note}), NOW + 7)
+        .unwrap()
+    {
+        McpToolCallState::Completed(Ok(v)) => v,
+        other => panic!("get_record plain failed: {other:?}"),
+    };
+    assert_eq!(plain_detail["hasHighlights"], false);
+}

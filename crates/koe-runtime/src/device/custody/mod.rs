@@ -350,6 +350,8 @@ pub(super) struct AutoPullIdleKey {
     catalog_len: usize,
     catalog_hash: u64,
     store_revision: u64,
+    evicted_len: usize,
+    evicted_hash: u64,
     inventory_revision: u64,
     staging_revision: u64,
     fast_lane_streak: u8,
@@ -567,6 +569,7 @@ impl DeviceHub {
     fn auto_pull_idle_key(
         &self,
         store: &ProductStore,
+        evicted_bean_file_ids: &BTreeSet<u32>,
         quitting: bool,
         active: &BTreeMap<u32, String>,
         targets: &VecDeque<(u32, String)>,
@@ -583,6 +586,10 @@ impl DeviceHub {
                     | (u64::from(entry.end_time.is_some()) << 32)
                     | (u64::from(self.session.has_disk_custody(entry.file_id)) << 33),
             );
+        }
+        let mut evicted_hash = FNV_OFFSET;
+        for &fid in evicted_bean_file_ids {
+            evicted_hash = fnv_u64(evicted_hash, u64::from(fid));
         }
         let mut attempted_hash = FNV_OFFSET;
         for &fid in &self.auto_pull_attempted {
@@ -605,6 +612,8 @@ impl DeviceHub {
             catalog_len,
             catalog_hash,
             store_revision: store.state().revision,
+            evicted_len: evicted_bean_file_ids.len(),
+            evicted_hash,
             inventory_revision,
             staging_revision,
             fast_lane_streak,
@@ -1209,6 +1218,7 @@ impl DeviceHub {
         &mut self,
         root: &Path,
         store: &ProductStore,
+        evicted_bean_file_ids: &BTreeSet<u32>,
         quitting: bool,
         active: &BTreeMap<u32, String>,
         targets: &VecDeque<(u32, String)>,
@@ -1230,7 +1240,7 @@ impl DeviceHub {
         {
             return (false, None);
         }
-        let key = self.auto_pull_idle_key(store, quitting, active, targets);
+        let key = self.auto_pull_idle_key(store, evicted_bean_file_ids, quitting, active, targets);
         if self.auto_pull_idle_key == Some(key) {
             return (false, None);
         }
@@ -1259,7 +1269,22 @@ impl DeviceHub {
                     && !self.session.is_file_paused_on_device(entry.file_id)
                     && !self.auto_pull_attempted.contains(&entry.file_id)
                     && !store.state().is_bean_file_purged(entry.file_id)
+                    && !evicted_bean_file_ids.contains(&entry.file_id)
                     && !index.get(&entry.file_id).is_some_and(|c| c.synced)
+                    && !{
+                        let mut any_match = false;
+                        let mut all_trashed = true;
+                        for r in store.query_headers(RecordQuery::All) {
+                            if r.origin() == RecordOrigin::Bean && r.file_id() == entry.file_id {
+                                any_match = true;
+                                if !r.is_trashed() {
+                                    all_trashed = false;
+                                    break;
+                                }
+                            }
+                        }
+                        any_match && all_trashed
+                    }
             })
             .map(|(catalog_pos, entry)| {
                 let staged_slices = staging
@@ -1283,8 +1308,13 @@ impl DeviceHub {
             return (true, skip_error);
         }
         if inventory.is_some() && self.audio_inventory_cache.is_cacheable() {
-            self.auto_pull_idle_key =
-                Some(self.auto_pull_idle_key(store, quitting, active, targets));
+            self.auto_pull_idle_key = Some(self.auto_pull_idle_key(
+                store,
+                evicted_bean_file_ids,
+                quitting,
+                active,
+                targets,
+            ));
         } else {
             self.auto_pull_idle_key = None;
         }

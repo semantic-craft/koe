@@ -11,6 +11,7 @@ final class IOSHostCoordinator {
     private let nowPlaying: IOSNowPlayingController
     private let playback: NativePlayback
     let bluetoothBridge: BluetoothBridge
+    let inboxSyncBridge = TextInboxSyncBridge()
     var currentPlaybackItem: AVPlayerItem? { playback.currentItem }
     typealias BeginBackgroundTask = @MainActor (String, @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier
     private let beginBackgroundTask: BeginBackgroundTask
@@ -98,11 +99,13 @@ final class IOSHostCoordinator {
             self.bluetoothBridge.syncWithRuntimeDevice(snapshot.device)
             self.bluetoothBridge.flushOutboundFrames()
             self.localTranscription.apply()
+            self.flushPendingInboxOutboxIfNeeded(snapshot.inboxSync)
             guard !self.isTicking else { return }
             rescheduleWakeup()
         }
         if allowsLocalSpeech { localTranscription.store = store }
         nowPlaying.sync(store.snapshot)
+        flushPendingInboxOutboxIfNeeded(store.snapshot.inboxSync)
         bridge.setSceneInBackground(scenePhase != .active)
         if allowsCoreBluetooth {
             bridge.restoreCentralIfNeeded(restoreIdentifiers: restoreIdentifiers)
@@ -129,6 +132,17 @@ final class IOSHostCoordinator {
     private func handleRuntimeStateMutated() {
         guard !isTicking else { return }
         rescheduleWakeup()
+    }
+
+    private func flushPendingInboxOutboxIfNeeded(_ inboxSync: InboxSyncSnapshot) {
+        guard inboxSync.enabled, !inboxSync.outboxPendingFiles.isEmpty else { return }
+        inboxSyncBridge.flushPendingOutboxSynchronously(
+            snapshot: inboxSync,
+            store: store,
+            invalidTaskID: UIBackgroundTaskIdentifier.invalid,
+            beginBackgroundTask: beginBackgroundTask,
+            endBackgroundTask: endBackgroundTask
+        )
     }
 
     private func handleCalendarDayChanged() {

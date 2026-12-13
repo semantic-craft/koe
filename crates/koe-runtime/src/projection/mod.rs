@@ -403,6 +403,7 @@ pub(crate) struct SnapshotDto<'a> {
     app_update: AppUpdateDto<'a>,
     provider: ProviderSnapshotDto<'a>,
     playback: PlaybackSnapshotDto,
+    inbox_sync: crate::inbox_bridge::InboxSyncDto,
     error: Option<&'a str>,
     notice: Option<&'a str>,
 }
@@ -914,6 +915,7 @@ impl KoeRuntime {
             app_update: self.app_update_dto(),
             provider: self.provider_dto(),
             playback: self.playback_dto(),
+            inbox_sync: self.inbox_sync_dto(now),
             error: self.error_str(),
             notice: self.notice.as_deref(),
         }

@@ -29,7 +29,7 @@ pub(in crate::mcp_surface) fn tool_definitions() -> Vec<Value> {
             }),
             json!({
                 "name": "list_records",
-                "description": "按归档、回收站状态与来源类型分页列出记录元数据。",
+                "description": "按归档、回收站状态、来源类型与重点标记分页列出记录元数据。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -39,6 +39,8 @@ pub(in crate::mcp_surface) fn tool_definitions() -> Vec<Value> {
                             "type": "string",
                             "enum": ["all", "microphone", "bean", "imported_audio", "imported_text", "note"]
                         },
+                        "has_highlights": { "type": "boolean" },
+                        "hasHighlights": { "type": "boolean" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
                         "offset": { "type": "integer", "minimum": 0 }
                     },

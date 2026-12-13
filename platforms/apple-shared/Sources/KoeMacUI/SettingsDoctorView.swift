@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 public enum SettingsTab: String, CaseIterable {
     case hardware = "硬件与音频"
@@ -33,6 +34,7 @@ public struct SettingsDoctorView: View {
                 switch tab {
                 case .hardware:
                     CaptureView(store: store)
+                    RetentionAndInboxSyncSettingsCard(store: store)
                 case .models:
                     presetBar(speechEngine: speech.engine)
                     ModelSettingsCredentialsCard(store: store, draft: $draft, onSave: saveConfiguration)
@@ -157,6 +159,150 @@ public struct SettingsDoctorView: View {
         if store.navigation.effectiveError == nil {
             draft.qwenApiKey = ""
             draft.deepseekApiKey = ""
+        }
+    }
+}
+
+struct RetentionAndInboxSyncSettingsCard: View {
+    private static let presetRetentionDays: [UInt32] = [7, 14, 30, 90, 0]
+    let store: HostSessionStore
+    @State private var pickingInboxFolder = false
+
+    private var inboxSync: InboxSyncSnapshot { store.settings.inboxSync }
+
+    private var configuredInboxDir: String? {
+        guard let trimmed = inboxSync.inboxDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private var displayedInboxDir: String {
+        configuredInboxDir ?? TextInboxSyncBridge.defaultInboxDirectoryURL(workspacePath: store.workspacePath).path
+    }
+
+    var body: some View {
+        KoeCard {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 8) {
+                    Label("本地原声保留与收件箱同步", systemImage: "tray.and.arrow.down")
+                        .font(.system(size: AppFontSizes.md, weight: .medium))
+                        .foregroundStyle(AppColors.textPrimary)
+                    KoeBadge(
+                        "已入库 \(inboxSync.ingestedCount) 条",
+                        tint: inboxSync.enabled ? AppColors.success : AppColors.textMuted
+                    )
+                    KoeBadge(
+                        "待处理 \(inboxSync.pendingTransitCount) 条",
+                        tint: inboxSync.pendingTransitCount > 0 ? AppColors.info : AppColors.textMuted
+                    )
+                    Spacer()
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 12) {
+                        Text("本地原声保留天数")
+                            .font(.system(size: AppFontSizes.sm, weight: .medium))
+                            .foregroundStyle(AppColors.textPrimary)
+                        Spacer()
+                        Picker("本地原声保留天数", selection: Binding<UInt32>(
+                            get: { inboxSync.localAudioRetentionDays },
+                            set: { days in
+                                guard days != inboxSync.localAudioRetentionDays else { return }
+                                store.send(.setLocalAudioRetentionDays(days: days))
+                            }
+                        )) {
+                            Text("7 天").tag(UInt32(7))
+                            Text("14 天").tag(UInt32(14))
+                            Text("30 天（推荐）").tag(UInt32(30))
+                            Text("90 天").tag(UInt32(90))
+                            Text("永久保留").tag(UInt32(0))
+                            if !Self.presetRetentionDays.contains(inboxSync.localAudioRetentionDays) {
+                                Text("\(inboxSync.localAudioRetentionDays) 天").tag(inboxSync.localAudioRetentionDays)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 160)
+                    }
+                    Text("到期仅自动清理已完成转写的本机音频（重点标记、归档、回收站及未转写记录严格豁免）；原文与纪要永久保留，绝不触碰录音豆 58.2 GB 闪存。")
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textMuted)
+                }
+
+                Divider().overlay(AppColors.border)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        Text("纯文字收件箱同步（.koepack v2）")
+                            .font(.system(size: AppFontSizes.sm, weight: .medium))
+                            .foregroundStyle(AppColors.textPrimary)
+                        Spacer()
+                        KoeActionButton("选择目录", systemImage: "folder") {
+                            pickingInboxFolder = true
+                        }
+                        KoeActionButton("立即扫描", systemImage: "arrow.clockwise") {
+                            store.send(.pollInboxSync)
+                        }
+                        Toggle("", isOn: Binding<Bool>(
+                            get: { inboxSync.enabled },
+                            set: { enabled in
+                                guard enabled != inboxSync.enabled else { return }
+                                let resolvedDir = enabled
+                                    ? (configuredInboxDir ?? TextInboxSyncBridge.defaultInboxDirectoryURL(workspacePath: store.workspacePath).path)
+                                    : configuredInboxDir
+                                store.send(.configureInboxSync(enabled: enabled, inboxDir: resolvedDir))
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .accessibilityLabel("纯文字收件箱同步（.koepack v2）")
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("收件箱目录")
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.textMuted)
+                        Text(displayedInboxDir)
+                            .font(.system(size: AppFontSizes.xs, design: .monospaced))
+                            .foregroundStyle(AppColors.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
+
+                    if let lastError = inboxSync.lastError, !lastError.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: AppFontSizes.xs))
+                            Text(lastError)
+                                .font(.system(size: AppFontSizes.xs))
+                                .lineLimit(2)
+                        }
+                        .foregroundStyle(AppColors.danger)
+                    }
+                }
+            }
+        }
+        .fileImporter(
+            isPresented: $pickingInboxFolder,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case let .success(urls):
+                guard let selected = urls.first else { return }
+                let accessed = selected.startAccessingSecurityScopedResource()
+                defer { if accessed { selected.stopAccessingSecurityScopedResource() } }
+                let persistedPath = TextInboxSyncBridge.persistSecurityScopedBookmark(for: selected)
+                store.send(.configureInboxSync(enabled: inboxSync.enabled, inboxDir: persistedPath))
+            case let .failure(error):
+                store.reportNativeError(error.localizedDescription)
+            }
         }
     }
 }

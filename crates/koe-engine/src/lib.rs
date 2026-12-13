@@ -40,9 +40,9 @@ pub use protocol::{commands, frame, models, slice_marks, transport};
 pub use security::{crypto, hash, prng};
 
 pub use koepack::{
-    decode_koepack, MaterialPack, MaterialPackError, PackMaterialMeta, PackMinutes,
-    PortableMinutesEntry, KOEPACK_FORMAT_NAME, KOEPACK_MAGIC, KOEPACK_MAX_MANIFEST_BYTES,
-    KOEPACK_MAX_MINUTES_HISTORY,
+    decode_koepack, encode_text_koepack_v2, MaterialPack, MaterialPackError, PackMaterialMeta,
+    PackMinutes, PortableMinutesEntry, PortableSegment, KOEPACK_FORMAT_NAME, KOEPACK_MAGIC,
+    KOEPACK_MAX_MANIFEST_BYTES, KOEPACK_MAX_MINUTES_HISTORY,
 };
 pub use context::{
     cited_labels, is_delegation_request, is_followup_question, rank_texts, relabel_citations,

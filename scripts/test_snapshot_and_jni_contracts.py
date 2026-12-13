@@ -109,6 +109,7 @@ SNAPSHOT_DTO_PARITY_MAP: tuple[tuple[str, str, str], ...] = (
     ('PlaybackLaneDto', 'PlaybackLaneSnapshot', 'PlaybackLaneSnapshot'),
     ('PlaybackAssetDto', 'PlaybackAssetSnapshot', 'PlaybackAssetSnapshot'),
     ('PlaybackSegmentDto', 'PlaybackSegmentSnapshot', 'PlaybackSegmentSnapshot'),
+    ('InboxSyncDto', 'InboxSyncSnapshot', 'InboxSyncSnapshot'),
 )
 
 # Bounded allowlist for intentional client-side omissions from shared Rust DTOs.
