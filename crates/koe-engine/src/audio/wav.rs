@@ -12,7 +12,10 @@
 //! assert!(OggOpus::is_wav(&hdr));
 //! ```
 
-use crate::ogg_opus::{read_audio_packets, OggOpus, FRAME_SIZE};
+use crate::ogg_opus::{
+    read_audio_packets, OggOpus, FRAMES_PER_PAGE, FRAME_SIZE, OGG_SERIAL, OPUS_PRE_SKIP_SAMPLES,
+    SAMPLES_PER_FRAME, SAMPLE_RATE,
+};
 use std::{
     fmt,
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
@@ -55,6 +58,14 @@ pub const WAV_BITS_PER_SAMPLE: u16 = 16;
 
 /// Maximum samples per channel for a single 120 ms Opus packet at 48 kHz (`5760`).
 pub const MAX_OPUS_FRAME_SAMPLES_48K: usize = 5760;
+
+/// Safe upper duration bound (`12 hours` = `43,200,000 ms`) for 48 kHz mono PCM16 RIFF WAV
+/// containers, remaining safely below the `4 GiB` (`~12.4275 hours`) 32-bit RIFF ceiling.
+pub const SAFE_WAV_DURATION_MS: u64 = 12 * 60 * 60 * 1_000;
+
+/// Bounded PCM16 transcription decode window (`15 minutes` = `900,000 ms`, `28.8 MiB` at 16 kHz)
+/// used when streaming long `.opus`-only recordings without materializing a full `.wav`.
+pub const TRANSCRIPTION_WINDOW_MS: u64 = 15 * 60 * 1_000;
 
 /// Object-safe stateful Opus packet decoder implemented by the FFI layer (`libopus`).
 pub trait OpusStreamDecoder: Send {
@@ -330,9 +341,7 @@ pub fn pcm16_wave_mono_window(
     )?;
     let frame_bytes = usize::from(layout.channels) * 2;
     let total_frames = (layout.data.end - layout.data.start) / frame_bytes as u64;
-    let start_frame = start_ms
-        .saturating_mul(u64::from(layout.sample_rate))
-        / 1_000;
+    let start_frame = start_ms.saturating_mul(u64::from(layout.sample_rate)) / 1_000;
     if start_frame >= total_frames {
         return Ok(Vec::new());
     }
@@ -349,16 +358,16 @@ pub fn pcm16_wave_mono_window(
     ))?;
     let mut buffered = BufReader::with_capacity(STREAM_BUFFER_BYTES, reader.take(read_bytes));
     let dst_rate = target_rate.min(layout.sample_rate);
-    let out_len = (read_frames.saturating_mul(u64::from(dst_rate)) / u64::from(layout.sample_rate))
-        as usize;
+    let out_len =
+        (read_frames.saturating_mul(u64::from(dst_rate)) / u64::from(layout.sample_rate)) as usize;
     let mut output = Vec::with_capacity(out_len);
     let mut frame = [0u8; 4];
     let mut read_index: u64 = 0;
     for out_idx in 0..out_len {
         let bucket_end = (((out_idx as u64 + 1) * u64::from(layout.sample_rate))
             / u64::from(dst_rate))
-            .max(read_index + 1)
-            .min(read_frames);
+        .max(read_index + 1)
+        .min(read_frames);
         let mut sum = 0.0f64;
         let mut count = 0u64;
         while read_index < bucket_end {
@@ -754,6 +763,92 @@ fn mark_samples(sample_rate: u32, marks_ms: &[u64]) -> Vec<usize> {
     samples
 }
 
+fn read_until_full_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+struct OggPageSpec<'a> {
+    packets: &'a [&'a [u8]],
+    sequence: u32,
+    granule: u64,
+    bos: bool,
+    eos: bool,
+}
+
+impl<'a> OggPageSpec<'a> {
+    const fn header(packets: &'a [&'a [u8]], sequence: u32, bos: bool) -> Self {
+        Self {
+            packets,
+            sequence,
+            granule: 0,
+            bos,
+            eos: false,
+        }
+    }
+    const fn audio(packets: &'a [&'a [u8]], sequence: u32, granule: u64, eos: bool) -> Self {
+        Self {
+            packets,
+            sequence,
+            granule,
+            bos: false,
+            eos,
+        }
+    }
+}
+
+fn write_ogg_page<W: Write>(
+    writer: &mut W,
+    out: &mut Vec<u8>,
+    page: OggPageSpec<'_>,
+    total_written: &mut u64,
+) -> io::Result<()> {
+    out.clear();
+    let mut header_type = 0u8;
+    if page.bos {
+        header_type |= 0x02;
+    }
+    if page.eos {
+        header_type |= 0x04;
+    }
+    let mut num_segs = 0usize;
+    for pkt in page.packets {
+        num_segs += pkt.len() / 255 + 1;
+    }
+    out.extend_from_slice(b"OggS");
+    out.push(0);
+    out.push(header_type);
+    out.extend_from_slice(&page.granule.to_le_bytes());
+    out.extend_from_slice(&OGG_SERIAL.to_le_bytes());
+    out.extend_from_slice(&page.sequence.to_le_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0]);
+    out.push(num_segs as u8);
+    for pkt in page.packets {
+        let mut rem = pkt.len();
+        while rem >= 255 {
+            out.push(255);
+            rem -= 255;
+        }
+        out.push(rem as u8);
+    }
+    for pkt in page.packets {
+        out.extend_from_slice(pkt);
+    }
+    let crc = OggOpus::ogg_crc(out).to_le_bytes();
+    out[22..26].copy_from_slice(&crc);
+    writer.write_all(out)?;
+    *total_written += out.len() as u64;
+    Ok(())
+}
+
 fn mix_mark_chimes(pcm: &mut [u8], sample_rate: u32, marks: &[usize], sample_offset: usize) {
     let pairs = pcm.as_chunks_mut::<2>().0;
     let half_window = (sample_rate as usize / 20).max(1);
@@ -867,7 +962,11 @@ impl OpusWave {
         if raw_frame.is_empty() {
             return false;
         }
-        decode_packet_into(decoder, OggOpus::trim_trailing_zeros(raw_frame), out_pcm16_le)
+        decode_packet_into(
+            decoder,
+            OggOpus::trim_trailing_zeros(raw_frame),
+            out_pcm16_le,
+        )
     }
 
     /// Splits `raw_opus` into 160-byte D3200 frames (plus any non-empty tail), trims
@@ -1038,6 +1137,224 @@ impl OpusWave {
         Ok(pcm)
     }
 
+    /// Streams raw concatenated 160-byte D3200 Opus frames from `raw_reader` into a valid
+    /// Ogg Opus container on `writer` in O(1) memory, producing byte-for-byte identical output
+    /// to [`OggOpus::mux_raw_frames`] and returning the total number of Ogg bytes written.
+    pub fn mux_raw_reader_to_ogg_writer<R: Read, W: Write>(
+        raw_reader: &mut R,
+        writer: &mut W,
+    ) -> io::Result<u64> {
+        const PAGE_RAW_CAP: usize = FRAMES_PER_PAGE * FRAME_SIZE;
+        let mut cur_buf = [0u8; PAGE_RAW_CAP];
+        let mut cur_len = read_until_full_or_eof(raw_reader, &mut cur_buf)?;
+        if cur_len == 0 {
+            return Ok(0);
+        }
+
+        let skip = (OPUS_PRE_SKIP_SAMPLES as u16).to_le_bytes();
+        let sr = SAMPLE_RATE.to_le_bytes();
+        let head: [u8; 19] = [
+            b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', 1, 1, skip[0], skip[1], sr[0], sr[1],
+            sr[2], sr[3], 0, 0, 0,
+        ];
+        let tags: [u8; 29] = [
+            b'O', b'p', b'u', b's', b'T', b'a', b'g', b's', 13, 0, 0, 0, b'A', b'n', b'k', b'e',
+            b'r', b'R', b'e', b'c', b'o', b'r', b'd', b'e', b'r', 0, 0, 0, 0,
+        ];
+
+        let mut page_out = Vec::with_capacity(64 + FRAMES_PER_PAGE * (1 + FRAME_SIZE));
+        let mut total_written = 0u64;
+        let mut seq = 0u32;
+
+        write_ogg_page(
+            writer,
+            &mut page_out,
+            OggPageSpec::header(&[&head], seq, true),
+            &mut total_written,
+        )?;
+        seq += 1;
+        write_ogg_page(
+            writer,
+            &mut page_out,
+            OggPageSpec::header(&[&tags], seq, false),
+            &mut total_written,
+        )?;
+        seq += 1;
+
+        let mut granule = 0u64;
+        loop {
+            let mut lookahead = [0u8; 1];
+            let has_more = if cur_len == PAGE_RAW_CAP {
+                read_until_full_or_eof(raw_reader, &mut lookahead)? == 1
+            } else {
+                false
+            };
+
+            let mut packets: [&[u8]; FRAMES_PER_PAGE] = [&[]; FRAMES_PER_PAGE];
+            let mut count = 0usize;
+            if cur_len < FRAME_SIZE {
+                packets[0] = OggOpus::trim_trailing_zeros(&cur_buf[..cur_len]);
+                count = 1;
+            } else {
+                let mut offset = 0usize;
+                while count < FRAMES_PER_PAGE && offset < cur_len {
+                    let end = (offset + FRAME_SIZE).min(cur_len);
+                    packets[count] = OggOpus::trim_trailing_zeros(&cur_buf[offset..end]);
+                    offset = end;
+                    count += 1;
+                }
+            }
+            granule += SAMPLES_PER_FRAME * (count as u64);
+            let eos = !has_more;
+            write_ogg_page(
+                writer,
+                &mut page_out,
+                OggPageSpec::audio(&packets[..count], seq, granule, eos),
+                &mut total_written,
+            )?;
+            seq += 1;
+
+            if !has_more {
+                break;
+            }
+            cur_buf[0] = lookahead[0];
+            cur_len = 1 + read_until_full_or_eof(raw_reader, &mut cur_buf[1..])?;
+        }
+        Ok(total_written)
+    }
+
+    /// Streams the half-open slice range `[start_slice, end_slice)` (`160` bytes/slice) from
+    /// a seekable raw D3200 Opus stream into an Ogg Opus container on `writer` in O(1) memory.
+    pub fn mux_raw_slice_range_to_ogg_writer<R: Read + Seek, W: Write>(
+        raw_reader: &mut R,
+        start_slice: u32,
+        end_slice: u32,
+        writer: &mut W,
+    ) -> io::Result<u64> {
+        let slice_count = end_slice.saturating_sub(start_slice);
+        if slice_count == 0 {
+            return Ok(0);
+        }
+        let byte_start = u64::from(start_slice) * (FRAME_SIZE as u64);
+        let byte_len = u64::from(slice_count) * (FRAME_SIZE as u64);
+        raw_reader.seek(SeekFrom::Start(byte_start))?;
+        let mut limited = raw_reader.take(byte_len);
+        Self::mux_raw_reader_to_ogg_writer(&mut limited, writer)
+    }
+
+    /// Streams raw 160-byte D3200 Opus frames from `raw_reader` into a marked PCM16 WAV on `writer`,
+    /// reusing one 50-frame batch buffer without reading the raw stream into memory.
+    ///
+    /// Returns `Ok(false)` without writing when no frames decode. Carries [`WavCapacityExceeded`]
+    /// on 32-bit RIFF overflow.
+    pub fn decode_raw_reader_to_wav_writer<R: Read, W: Write + Seek>(
+        raw_reader: &mut R,
+        sample_rate: u32,
+        mark_positions_ms: &[u64],
+        factory: Option<OpusDecoderFactory>,
+        writer: &mut W,
+    ) -> io::Result<bool> {
+        if !Self::is_valid_sample_rate(sample_rate) {
+            return Ok(false);
+        }
+        let Some(mut decoder) = factory.and_then(|f| f(sample_rate)) else {
+            return Ok(false);
+        };
+        const RAW_BATCH_BYTES: usize = WAV_BATCH_FRAMES * FRAME_SIZE;
+        let mut raw_batch = [0u8; RAW_BATCH_BYTES];
+        let mut pcm = Vec::with_capacity(WAV_BATCH_FRAMES * (sample_rate as usize / 50) * 2);
+        let marks = mark_samples(sample_rate, mark_positions_ms);
+        let mut written = 0u32;
+        loop {
+            let n = read_until_full_or_eof(raw_reader, &mut raw_batch)?;
+            if n == 0 {
+                break;
+            }
+            pcm.clear();
+            if !decode_frames_into(decoder.as_mut(), &raw_batch[..n], &mut pcm) || pcm.is_empty() {
+                continue;
+            }
+            let next = checked_pcm_len(u64::from(written) + pcm.len() as u64, MAX_WAV_PCM_BYTES)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, WavCapacityExceeded))?;
+            if written == 0 {
+                writer.write_all(&[0; WAV_HEADER_BYTES])?;
+            }
+            mix_mark_chimes(&mut pcm, sample_rate, &marks, written as usize / 2);
+            writer.write_all(&pcm)?;
+            written = next;
+        }
+        if written == 0 {
+            return Ok(false);
+        }
+        writer.seek(SeekFrom::Start(0))?;
+        writer.write_all(&Self::wav_header_with_rate(written, sample_rate))?;
+        Ok(true)
+    }
+
+    /// Decodes a bounded time window `[start_ms, start_ms + max_duration_ms)` from an Ogg Opus
+    /// stream into mono PCM16 LE bytes at `sample_rate`, warming up the decoder across up to
+    /// 2 preceding 20 ms packets (`40 ms` pre-roll) while retaining only O(window) PCM memory.
+    ///
+    /// Returns `(pcm16_bytes, has_more)` where `has_more` is `true` when additional packets
+    /// remain at or beyond `start_ms + max_duration_ms`.
+    pub fn decode_ogg_opus_window_to_pcm16<R: Read>(
+        reader: &mut R,
+        sample_rate: u32,
+        start_ms: u64,
+        max_duration_ms: u64,
+        factory: Option<OpusDecoderFactory>,
+    ) -> io::Result<(Vec<u8>, bool)> {
+        if !Self::is_valid_sample_rate(sample_rate) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "无效的 Opus 采样率",
+            ));
+        }
+        let Some(mut decoder) = factory.and_then(|f| f(sample_rate)) else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "缺少 Opus 解码器",
+            ));
+        };
+        if max_duration_ms == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let start_pkt = usize::try_from(start_ms / 20).unwrap_or(usize::MAX);
+        let window_pkts = usize::try_from(max_duration_ms.div_ceil(20)).unwrap_or(usize::MAX);
+        let end_pkt = start_pkt.saturating_add(window_pkts);
+        let preroll_start = start_pkt.saturating_sub(2);
+
+        let mut window_pcm = Vec::new();
+        let mut preroll_pcm = Vec::with_capacity((sample_rate as usize / 50) * 2);
+        let mut pkt_idx = 0usize;
+
+        let total_packets = read_audio_packets(reader, |packet| {
+            let cur = pkt_idx;
+            pkt_idx += 1;
+            if cur < preroll_start {
+                return Ok(true);
+            }
+            if cur < start_pkt {
+                preroll_pcm.clear();
+                decode_packet_into(decoder.as_mut(), packet, &mut preroll_pcm);
+                return Ok(true);
+            }
+            if cur < end_pkt {
+                decode_packet_into(decoder.as_mut(), packet, &mut window_pcm);
+                return Ok(cur + 1 < end_pkt);
+            }
+            Ok(false)
+        })?;
+
+        if start_pkt >= total_packets {
+            return Ok((Vec::new(), false));
+        }
+        if window_pcm.is_empty() {
+            return Err(invalid_wave("Ogg Opus 未解码出有效音频"));
+        }
+        Ok((window_pcm, total_packets > end_pkt))
+    }
+
     /// Streams an Ogg Opus bitstream into a marked PCM16 WAV using one reused batch buffer.
     /// Returns `Ok(false)` without writing when no packets decode. An overflow carries
     /// [`WavCapacityExceeded`] as the I/O error's inner error. Discard partial output on error.
@@ -1065,7 +1382,9 @@ impl OpusWave {
                 return Ok(());
             }
             let next = checked_pcm_len(u64::from(*written) + pcm.len() as u64, MAX_WAV_PCM_BYTES)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, WavCapacityExceeded))?;
+                .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, WavCapacityExceeded)
+            })?;
             if *written == 0 {
                 writer.write_all(&[0; WAV_HEADER_BYTES])?;
             }
@@ -1478,11 +1797,14 @@ mod tests {
         let ogg = OggOpus::mux_raw_frames(&raw);
         let factory = Some(mock_decoder_factory as OpusDecoderFactory);
 
-        let expected_pcm = OpusWave::decode_raw_frames_to_pcm16(&raw, ASR_SAMPLE_RATE, factory)
-            .expect("raw pcm");
-        let streamed_pcm =
-            OpusWave::decode_ogg_opus_to_pcm16(&mut io::Cursor::new(&ogg), ASR_SAMPLE_RATE, factory)
-                .expect("ogg pcm");
+        let expected_pcm =
+            OpusWave::decode_raw_frames_to_pcm16(&raw, ASR_SAMPLE_RATE, factory).expect("raw pcm");
+        let streamed_pcm = OpusWave::decode_ogg_opus_to_pcm16(
+            &mut io::Cursor::new(&ogg),
+            ASR_SAMPLE_RATE,
+            factory,
+        )
+        .expect("ogg pcm");
         assert_eq!(streamed_pcm, expected_pcm);
 
         let marks = [40u64, 1020];
@@ -1534,5 +1856,124 @@ mod tests {
         )
         .expect("undecodable ogg writes nothing"));
         assert!(empty_out.into_inner().is_empty());
+    }
+
+    struct TrickleReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        max_chunk: usize,
+    }
+
+    impl Read for TrickleReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos)
+                .min(buf.len())
+                .min(self.max_chunk.max(1));
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn mux_raw_reader_to_ogg_writer_matches_mux_raw_frames_byte_for_byte() {
+        use crate::prng::SplitMix64;
+
+        let mut rng = SplitMix64::new(2026_1213);
+        for raw_len in [
+            0usize,
+            1,
+            37,
+            FRAME_SIZE - 1,
+            FRAME_SIZE,
+            FRAME_SIZE + 1,
+            FRAMES_PER_PAGE * FRAME_SIZE - 1,
+            FRAMES_PER_PAGE * FRAME_SIZE,
+            FRAMES_PER_PAGE * FRAME_SIZE + 1,
+            125 * FRAME_SIZE,
+            125 * FRAME_SIZE + 73,
+        ] {
+            let mut raw = rng.next_bytes(raw_len);
+            for chunk in raw.chunks_mut(FRAME_SIZE) {
+                let tail_zeros = chunk.len().min(17);
+                let keep = chunk.len() - tail_zeros / 2;
+                chunk[keep..].fill(0);
+            }
+            let expected = OggOpus::mux_raw_frames(&raw);
+
+            let mut streamed = Vec::new();
+            let mut trickle = TrickleReader {
+                data: &raw,
+                pos: 0,
+                max_chunk: 7,
+            };
+            let written = OpusWave::mux_raw_reader_to_ogg_writer(&mut trickle, &mut streamed)
+                .expect("streaming ogg mux must succeed");
+            assert_eq!(written, expected.len() as u64, "len={raw_len}");
+            assert_eq!(streamed, expected, "byte mismatch for len={raw_len}");
+        }
+
+        let mut sliced_raw = vec![0u8; 80 * FRAME_SIZE];
+        for i in 0..80usize {
+            let start = i * FRAME_SIZE;
+            sliced_raw[start] = 0x78;
+            sliced_raw[start + 1] = (i as u8).wrapping_add(1);
+        }
+        let mut range_out = Vec::new();
+        let range_written = OpusWave::mux_raw_slice_range_to_ogg_writer(
+            &mut io::Cursor::new(&sliced_raw),
+            12,
+            67,
+            &mut range_out,
+        )
+        .expect("slice range ogg mux");
+        let expected_range = OggOpus::mux_raw_frames(&sliced_raw[12 * FRAME_SIZE..67 * FRAME_SIZE]);
+        assert_eq!(range_written, expected_range.len() as u64);
+        assert_eq!(range_out, expected_range);
+    }
+
+    #[test]
+    fn decode_ogg_opus_window_to_pcm16_warms_up_preroll_and_guards_riff_ceiling() {
+        const {
+            assert!(SAFE_WAV_DURATION_MS < 44_739_242);
+        }
+        let safe_48k_bytes = (SAFE_WAV_DURATION_MS / 1_000) * u64::from(WAV_SAMPLE_RATE) * 2;
+        assert!(
+            u32::try_from(safe_48k_bytes).is_ok() && safe_48k_bytes <= u64::from(MAX_WAV_PCM_BYTES)
+        );
+        let thirteen_hours_48k_bytes = 13 * 3600 * u64::from(WAV_SAMPLE_RATE) * 2;
+        assert!(checked_pcm_len(thirteen_hours_48k_bytes, MAX_WAV_PCM_BYTES).is_none());
+
+        let total_frames = 12usize;
+        let mut raw = vec![0u8; total_frames * FRAME_SIZE];
+        for idx in 0..total_frames {
+            let start = idx * FRAME_SIZE;
+            raw[start] = 0x78;
+            raw[start + 1] = (idx as u8) + 1;
+        }
+        let ogg = OggOpus::mux_raw_frames(&raw);
+        let factory = Some(mock_decoder_factory as OpusDecoderFactory);
+
+        let decode_win = |start_ms: u64| {
+            OpusWave::decode_ogg_opus_window_to_pcm16(&mut io::Cursor::new(&ogg), ASR_SAMPLE_RATE, start_ms, 100, factory).unwrap()
+        };
+        let (win0, more0) = decode_win(0);
+        assert!(more0 && win0.len() == 5 * 320 * 2 && i16::from_le_bytes([win0[0], win0[1]]) == 100);
+        let (win1, more1) = decode_win(100);
+        assert!(more1 && win1.len() == 5 * 320 * 2 && i16::from_le_bytes([win1[0], win1[1]]) == 300);
+        let (win2, more2) = decode_win(200);
+        assert!(!more2 && win2.len() == 2 * 320 * 2);
+        let (past_eof, more_eof) = decode_win(500);
+        assert!(past_eof.is_empty() && !more_eof);
+
+        let marks = [40u64, 180];
+        let expected_wav = OpusWave::decode_raw_frames_to_wav(&raw, WAV_SAMPLE_RATE, &marks, factory).unwrap();
+        let mut streamed_raw_wav = io::Cursor::new(Vec::new());
+        let mut trickle = TrickleReader { data: &raw, pos: 0, max_chunk: 53 };
+        assert!(OpusWave::decode_raw_reader_to_wav_writer(&mut trickle, WAV_SAMPLE_RATE, &marks, factory, &mut streamed_raw_wav).unwrap());
+        assert_eq!(streamed_raw_wav.into_inner(), expected_wav);
     }
 }

@@ -41,6 +41,72 @@ pub const MAX_MARKS_PER_FILE: usize = 4_096;
 /// Maximum per-file decryption contexts retained in memory per transport session.
 pub const MAX_FILE_DECRYPTION_ENTRIES: usize = 1_024;
 
+/// Durable checkpoint metadata for an in-progress disk-staged offline D3200 file pull.
+///
+/// Contains zero cryptographic keys or nonces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedOfflineMeta {
+    /// Originating D3200 hardware file identifier.
+    pub file_id: u32,
+    /// Expected wire transfer byte length reported by `1A/07` (`0` before `1A/07`).
+    pub expected_wire_bytes: u32,
+    /// Number of complete 160-byte decrypted Opus slices persisted in `<file_id>.part`.
+    pub received_slices: u32,
+    /// Sorted, deduplicated double-tap mark positions in milliseconds.
+    pub marks_ms: Vec<u64>,
+}
+
+/// Pure engine seam for streaming decrypted 160-byte offline Opus frames to durable staging
+/// without buffering multi-hour transfers in memory or coupling `koe-engine` to filesystem I/O.
+pub trait OfflinePullStaging: Send + Sync {
+    /// Loads any existing staged metadata and truncated complete-slice count for `file_id`.
+    fn load(&self, file_id: u32) -> Result<Option<StagedOfflineMeta>, String>;
+
+    /// Reconciles `1A/07` `expected_wire_bytes` against existing staged data, resetting `.part`
+    /// to 0 only when both stored and incoming `expected_wire_bytes` are non-zero and differ.
+    fn reconcile_head(
+        &self,
+        file_id: u32,
+        expected_wire_bytes: u32,
+    ) -> Result<StagedOfflineMeta, String>;
+
+    /// Appends `raw_opus_frames` (`160 * K` decrypted bytes) to `file_id`'s staged stream,
+    /// persisting `marks_ms` atomically before slice bytes whenever `marks_changed` is true.
+    fn append_slices(
+        &self,
+        file_id: u32,
+        expected_wire_bytes: u32,
+        raw_opus_frames: &[u8],
+        marks_ms: &[u64],
+        marks_changed: bool,
+    ) -> Result<u32, String>;
+
+    /// Flushes buffered slice bytes and checkpoints `expected_wire_bytes` and `marks_ms`.
+    fn flush_checkpoint(
+        &self,
+        file_id: u32,
+        expected_wire_bytes: u32,
+        marks_ms: &[u64],
+    ) -> Result<(), String>;
+
+    /// Removes staged `.part` and `.part.meta` artifacts for `file_id`.
+    fn discard(&self, file_id: u32) -> Result<(), String>;
+}
+
+/// Guard policy controlling whether `0x01 / 0xA6` (`DeviceCommands::sync_time`) is emitted
+/// upon authenticated connection to a D3200 peripheral.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SyncTimePolicy {
+    /// Do not emit `0x01 / 0xA6` until hardware vectors on firmware `04.92` are verified.
+    #[default]
+    DisabledUntilVerified0492,
+    /// Emit `0x01 / 0xA6` once per authenticated connection when telemetry reports firmware `"04.92"`.
+    VerifiedFirmware0492 {
+        /// Signed local timezone offset in hours from UTC (for example `+8` or `-5`).
+        tz_offset_hours: i8,
+    },
+}
+
 /// Connection phase of the D3200 transport session.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -204,10 +270,24 @@ pub struct FinalizedRecording {
 }
 
 impl FinalizedRecording {
+    /// Returns `true` when this offline recording's raw 160-byte Opus frames were streamed into
+    /// [`OfflinePullStaging`] rather than buffered in `raw_opus_frames` / `ogg_opus_bytes`.
+    #[must_use]
+    pub const fn is_disk_staged(&self) -> bool {
+        !self.is_realtime
+            && self.raw_opus_frames.is_empty()
+            && self.ogg_opus_bytes.is_empty()
+            && self.entry.byte_count > 0
+    }
+
     /// Slice range covered by this recording.
     #[must_use]
     pub fn slice_range(&self) -> SliceRange {
-        let count = (self.raw_opus_frames.len() / crate::transport::OPUS_FRAME_BYTES) as u32;
+        let count = if self.is_disk_staged() {
+            self.entry.byte_count / (crate::transport::OPUS_FRAME_BYTES as u32)
+        } else {
+            (self.raw_opus_frames.len() / crate::transport::OPUS_FRAME_BYTES) as u32
+        };
         SliceRange::new(
             self.base_slice_offset,
             self.base_slice_offset.saturating_add(count),

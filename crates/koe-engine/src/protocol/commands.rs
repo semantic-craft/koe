@@ -2,6 +2,16 @@
 
 use crate::frame::{u16_le, u32_le, ProtocolFrame};
 
+/// Earliest valid UTC Unix timestamp (`2023-11-14T22:13:20Z`) recognized as a clock-synced
+/// D3200 `file_id`; lower values indicate an unsynced post-reboot device counter.
+pub const MIN_SYNCED_EPOCH_FILE_ID: u32 = 1_700_000_000;
+
+/// Returns `true` when `file_id` is at or above [`MIN_SYNCED_EPOCH_FILE_ID`].
+#[must_use]
+pub const fn is_synced_epoch_file_id(file_id: u32) -> bool {
+    file_id >= MIN_SYNCED_EPOCH_FILE_ID
+}
+
 /// Durable disk `fsync` custody receipt required before hardware file deletion (`0x1A/0x10`),
 /// modeled after `BasedHardware/omi` `PENDANT_RING_CUSTODY.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +167,18 @@ impl DeviceCommands {
     pub fn notify_encrypt_public_key(public_key_bytes: &[u8]) -> Vec<u8> {
         ProtocolFrame::encode(0x2E, 0x01, public_key_bytes)
     }
+
+    /// Synchronizes the D3200 hardware RTC (`0x01 0xA6`): 4-byte little-endian UTC timestamp
+    /// in seconds followed by a 1-byte signed timezone hour offset.
+    #[must_use]
+    pub fn sync_time(utc_epoch_sec: u32, tz_offset_hours: i8) -> Vec<u8> {
+        let ts = u32_le(utc_epoch_sec);
+        ProtocolFrame::encode(
+            0x01,
+            RxCmd::SYNC_TIME_ID,
+            &[ts[0], ts[1], ts[2], ts[3], tz_offset_hours as u8],
+        )
+    }
 }
 
 /// Known RX command types and identifiers used for packet dispatch.
@@ -167,6 +189,8 @@ impl RxCmd {
     pub const DEVICE_INFO_TYPE: u8 = 0x01;
     /// Device info report (`0x01`).
     pub const DEVICE_INFO_ID: u8 = 0x01;
+    /// Device RTC time synchronization command/response (`0xA6`).
+    pub const SYNC_TIME_ID: u8 = 0xA6;
 
     /// Audio control command family (`0x18`).
     pub const AUDIO_TYPE: u8 = 0x18;
@@ -250,5 +274,27 @@ mod tests {
         assert_eq!(del[6], 0x10);
         assert_eq!(&del[9..13], &42u32.to_le_bytes());
         assert!(ProtocolFrame::verify_checksum(&del));
+    }
+
+    #[test]
+    fn sync_time_encodes_utc_epoch_and_signed_tz_offset_with_valid_checksum() {
+        let utc = 1_800_000_123u32;
+        for (tz, expected_tz_byte) in [(8i8, 0x08u8), (-5i8, 0xFBu8), (0i8, 0x00u8)] {
+            let frame = DeviceCommands::sync_time(utc, tz);
+            assert_eq!(frame.len(), 15);
+            assert_eq!(&frame[0..5], &[0x08, 0xEE, 0x00, 0x00, 0x00]);
+            assert_eq!(frame[5], 0x01);
+            assert_eq!(frame[6], 0xA6);
+            assert_eq!(&frame[7..9], &15u16.to_le_bytes());
+            assert_eq!(&frame[9..13], &utc.to_le_bytes());
+            assert_eq!(frame[13], expected_tz_byte);
+            assert!(ProtocolFrame::verify_checksum(&frame));
+        }
+
+        assert!(!is_synced_epoch_file_id(0));
+        assert!(!is_synced_epoch_file_id(950));
+        assert!(!is_synced_epoch_file_id(MIN_SYNCED_EPOCH_FILE_ID - 1));
+        assert!(is_synced_epoch_file_id(MIN_SYNCED_EPOCH_FILE_ID));
+        assert!(is_synced_epoch_file_id(1_800_000_000));
     }
 }
