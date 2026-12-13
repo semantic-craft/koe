@@ -310,39 +310,39 @@
       },
       {
         "number": 757,
-        "reason": null,
-        "state": "open",
-        "updated_at": "2026-11-19T04:35:12Z"
+        "reason": "not_planned",
+        "state": "closed",
+        "updated_at": "2026-12-13T21:36:24Z"
       },
       {
         "number": 775,
-        "reason": null,
-        "state": "open",
-        "updated_at": "2026-12-11T03:47:08Z"
+        "reason": "not_planned",
+        "state": "closed",
+        "updated_at": "2026-12-13T21:36:27Z"
       },
       {
         "number": 777,
-        "reason": null,
-        "state": "open",
-        "updated_at": "2026-12-11T03:44:55Z"
+        "reason": "not_planned",
+        "state": "closed",
+        "updated_at": "2026-12-13T21:36:29Z"
       },
       {
         "number": 829,
-        "reason": null,
-        "state": "open",
-        "updated_at": "2026-11-23T05:12:31Z"
+        "reason": "not_planned",
+        "state": "closed",
+        "updated_at": "2026-12-13T21:36:32Z"
       },
       {
         "number": 834,
-        "reason": null,
-        "state": "open",
-        "updated_at": "2026-11-27T15:37:30Z"
+        "reason": "not_planned",
+        "state": "closed",
+        "updated_at": "2026-12-13T21:36:34Z"
       },
       {
         "number": 850,
-        "reason": null,
-        "state": "open",
-        "updated_at": "2026-12-03T10:20:38Z"
+        "reason": "not_planned",
+        "state": "closed",
+        "updated_at": "2026-12-13T21:36:37Z"
       },
       {
         "number": 863,
@@ -352,24 +352,30 @@
       },
       {
         "number": 871,
-        "reason": null,
-        "state": "open",
-        "updated_at": "2026-12-07T02:22:01Z"
+        "reason": "not_planned",
+        "state": "closed",
+        "updated_at": "2026-12-13T21:36:40Z"
       },
       {
         "number": 877,
-        "reason": null,
-        "state": "open",
-        "updated_at": "2026-12-07T07:27:08Z"
+        "reason": "not_planned",
+        "state": "closed",
+        "updated_at": "2026-12-13T21:36:42Z"
       },
       {
         "number": 879,
+        "reason": "not_planned",
+        "state": "closed",
+        "updated_at": "2026-12-13T21:36:45Z"
+      },
+      {
+        "number": 915,
         "reason": null,
         "state": "open",
-        "updated_at": "2026-12-07T01:50:23Z"
+        "updated_at": "2026-12-13T21:36:11Z"
       }
     ],
-    "main": "61122a3434cde2bae994a88ec7bc643a425c709e",
+    "main": "c5b2c56f0bc44d123f12f819ae8977ccacbb3aaf",
     "open_pulls": [],
     "pulls": [
       {
@@ -1819,6 +1825,46 @@
         "merged": true,
         "number": 909,
         "state": "closed"
+      },
+      {
+        "base": "61122a3434cde2bae994a88ec7bc643a425c709e",
+        "head": "b32ba82f47f540ecbdd53c0f0d65b75bd4c07f28",
+        "merge_commit": "1faf8ff8629fad8dbfe1f9cf4b15bc567c9be2dd",
+        "merged": true,
+        "number": 910,
+        "state": "closed"
+      },
+      {
+        "base": "1faf8ff8629fad8dbfe1f9cf4b15bc567c9be2dd",
+        "head": "1ab9d6568a293ffa11d045049269541f443ef5e4",
+        "merge_commit": "b505e9266146143aebf91aafe60d8f89b89fe44b",
+        "merged": true,
+        "number": 911,
+        "state": "closed"
+      },
+      {
+        "base": "b505e9266146143aebf91aafe60d8f89b89fe44b",
+        "head": "8574c22d92903e864b3ead85ef21577ad2512d91",
+        "merge_commit": "a256c2a16024ff6fa18c447ef77f446a458d25e5",
+        "merged": true,
+        "number": 912,
+        "state": "closed"
+      },
+      {
+        "base": "a256c2a16024ff6fa18c447ef77f446a458d25e5",
+        "head": "83373095dd8e0e14b841bbe3d35d7f80fa503461",
+        "merge_commit": "77746c87ac4bd6dcdf8a175455067b2f902154cc",
+        "merged": true,
+        "number": 913,
+        "state": "closed"
+      },
+      {
+        "base": "77746c87ac4bd6dcdf8a175455067b2f902154cc",
+        "head": "aff0629da2c0230586f80101f321d9427211ee59",
+        "merge_commit": "c5b2c56f0bc44d123f12f819ae8977ccacbb3aaf",
+        "merged": true,
+        "number": 914,
+        "state": "closed"
       }
     ],
     "releases": [
@@ -1895,7 +1941,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-11T04:52:13.855847Z",
+  "observed_at": "2026-12-13T21:41:20.773560Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -2371,7 +2417,7 @@
             }
           ],
           "id": "collar-companion-mcp-bridge",
-          "next": "koe.sock 服务本地 CLI 与 17 项 MCP stdio 工具（#837 补齐 --bridge-only 与分段分页，#838 新增 manage_vocabulary）；实体 D3200 真机验收见 #834 与 #757。",
+          "next": "koe.sock 服务本地 CLI 与 17 项 MCP stdio 工具（#837 补齐 --bridge-only 与分段分页，#838 新增 manage_vocabulary）；实体 D3200 真机验收见 #834 与 #757；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "PR #642（#640）在 koe-host-api 新增属主私有 AF_UNIX 本地 RPC（0700 目录与 0600 套接字、getpeereid 同 UID 校验），使 koe CLI 与 mcp-stdio 在 Koe.app 打开期间零锁冲突直连实时工作区并暴露全部只读及可逆工具（不暴露永久删除），关闭时默认回退离线单写模式；并在设置页提供蓝牙自动连接开关与先暂停采集再释放蓝牙控制权操作。后续已移除语音输入模式与外部伴侣流接口，并于 #837/#838 扩展至 17 项 MCP 工具（新增 --bridge-only、get_record 分段分页与 manage_vocabulary 纪要热词同步）。",
           "title": "17 工具实时 MCP 本地桥接"
@@ -2750,7 +2796,7 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单：追踪实体 D3200 离身回连、蓝牙开关重置、pmset sleepnow 休眠唤醒与跨进程断开抑制。",
+              "note": "已收编至 #915：追踪实体 D3200 离身回连、蓝牙开关重置、pmset sleepnow 休眠唤醒与跨进程断开抑制。",
               "ref": 834
             },
             {
@@ -2770,7 +2816,7 @@
             }
           ],
           "id": "autonomous-ingest-and-agent-contract",
-          "next": "按 #834 完成实体 D3200 自动重连、真实 pmset 休眠唤醒与签名版跨进程断开抑制真机验收，随后推进 ADR 0004 第二阶段外置薄调度层接入。",
+          "next": "按 #834 完成实体 D3200 自动重连、真实 pmset 休眠唤醒与签名版跨进程断开抑制真机验收，随后推进 ADR 0004 第二阶段外置薄调度层接入；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "ADR 0004（#833，c761df0）第一阶段 Koe 四项核心里程碑及跨进程主动断开对齐已全部通过自动化测试、独立 Pro 盲审与托管 CI 并合并进 main。PR #835（26284dc）落地 macOS BLE 意外断链、蓝牙重置与 NSWorkspace 休眠唤醒退避重连状态机，PR #839（326f896）将 explicitDisconnectCount 上移至 Rust DeviceSnapshot 实现跨进程 koe.sock MCP 主动断开抑制一致；PR #836（7109866）实现本机离线批量转写单飞准入与基于持久化 AnalysisStage 的免费本机队列幂等恢复，严守零云端 Interrupted 静默重扣费；PR #837（3c8b0c8）新增零抢锁 --bridge-only、<= 1.2 MB 预算的 get_record 分段分页、poll_updates 重启代次归零与活跃本机任务暴露，以及幂等 manage_record（set_project / if_idle）与 device_control（download_all）；PR #838（8b5f8d7）持久化 200 词规范化 minutes_vocabulary 注入纪要提示词并纳入 FlightRecorder 脱敏，新增第 17 项 MCP 工具 manage_vocabulary。物理 D3200 自动重连与休眠唤醒实测另归入 #834 独立验收。",
           "title": "无人值守采集底座、自动重连与 17 工具外部代理契约（ADR 0004 第一阶段）"
@@ -2809,12 +2855,12 @@
             },
             {
               "kind": "issue",
-              "note": "实体 D3200 长录音传输、断链重连与休眠唤醒真机验收工单。",
+              "note": "实体 D3200 长录音传输、断链重连与休眠唤醒真机验收工单（已收编至滚动总单 #915）。",
               "ref": 834
             },
             {
               "kind": "issue",
-              "note": "macOS 签名版真实录音豆与 DeepSeek/千问实网验收工单。",
+              "note": "macOS 签名版真实录音豆与 DeepSeek/千问实网验收工单（已收编至滚动总单 #915）。",
               "ref": 757
             },
             {
@@ -2829,7 +2875,7 @@
             }
           ],
           "id": "rust-backend-perf-vad-and-streaming",
-          "next": "安装新版签名应用后，结合 #834、#757、#775、#777 在实体 D3200、三端真机与真实云端账号上核验长录音内存、帧率与全天 VAD 切段体验。",
+          "next": "安装新版签名应用后，结合 #834、#757、#775、#777 在实体 D3200、三端真机与真实云端账号上核验长录音内存、帧率与全天 VAD 切段体验；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "Wave 1 至 Wave 3 共六项纯 Rust 后端优化经独立只读红队审查、宿主全量 check 与托管 CI 后全部 squash 合入 main：PR #841（300f999）落地按记录 JSON 片段缓存与 0600 自愈增量 BM25 索引 search-index.cache，保持 product-workspace.json 字节等价；PR #842（fabfb0b）落地纯 Rust 零 unsafe 自适应 AllDayVadSegmenter（120 秒软窗 + 2 秒静音谷 + 300 秒硬上限）及形式状态模型；PR #843（892c91b）拆分纪要系统提示词与转写正文消除双倍传参、修复 <think>/中文占比校验误拒并升级问答至增量 BM25 + ±1 邻段与单记录隔离；PR #844（fe4392e）修复僵尸 SpeechSession 阻塞退出/编辑、CloudLive 停录尾句丢失与长音频 256 MiB 上限及 4 窗口有界背压；PR #845（f754842）实现 D3200 零拷贝移交与 StreamingWavWriter 流式写盘（30 分钟峰值 RSS 377.05 MiB -> 40.17 MiB，-89.35%）及 RIFF 块头流式 CaptureAsset::recover（1 小时 336.73 MiB -> 7.13 MiB，-97.88%），并收紧 1A/07 短错帧与保管重试边界；PR #847（6c3e86d）改为借用 DTO 直接序列化、单遍投影聚合与零墙钟确定性 BLE 进度节流（200 记录大工作区 release snapshot_json 中位数 10.094 ms -> 1.241 ms 提速 8.13x，3,000 离线切片代次 2,998 -> 102，1,100 次宿主轮询零淘汰）。实机 D3200、真实云端账号与移动端内存/帧率验收仍分别归入既有真机工单独立核验。",
           "title": "纯 Rust 内核三波深度优化（存储检索、自适应 VAD、语音纪要、流式 WAV 与快照投影）"
@@ -2853,7 +2899,7 @@
             }
           ],
           "id": "dji-mic-mini-2s-case-integration",
-          "next": "基础三动作（#863）已在 Helios 实机验证并关闭；后续扩展真机验收统一见 #871、#877、#879。",
+          "next": "基础三动作（#863）已在 Helios 实机验证并关闭；后续扩展真机验收统一见 #871、#877、#879；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "PR #859（d8058bd）交付 RX IF4 Bulk 状态流与充电仓有界只读 WAV 导入；PR #864（6e6591a）结合 Helios 真机实测修复 DjiUsbBulkBridge 插件句柄生命周期（消除首包 0xe00002cd 秒断）、充电仓 NO NAME 双盘 TX01/TX02_MIC..._orig.wav 识别与标签区分、非 ASCII 词干边界守卫，以及 DJI 24-bit Broadcast WAV 含块头 +8 长度兼容。",
           "title": "DJI Mic Mini 2S 接收器联动与充电仓导入"
@@ -2892,7 +2938,7 @@
             }
           ],
           "id": "dji-first-architecture-waves-1-4",
-          "next": "按 #871 运行 ./scripts/install-macos.sh 安装签名版 Koe.app 并完成 Waves 1–4 实体双 TX 真机验收。",
+          "next": "按 #871 运行 ./scripts/install-macos.sh 安装签名版 Koe.app 并完成 Waves 1–4 实体双 TX 真机验收；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "PR #866–#870 完整交付 ADR 0006 四波代码演进：DJI 唯一主角三态投影与防录空优先级（Wave 1）、TX 内录键闪记联动/智能路由/重叠备份轨补尾/三重核验安全清理（Wave 2）、6 项双向 DUML 控制与回读抽屉（Wave 3）、跨卷 2TX NCC 精对齐合轨/双轨转写说话人分离与桌面实时 RX 立体声 L/R 分轨（Wave 4）。全量自动化门禁与 CI 已通过并合入 main，真机与签名安装验收拆至 #871。",
           "title": "DJI-First 架构演进（Waves 1–4）"
@@ -2931,7 +2977,7 @@
             }
           ],
           "id": "system1-subtraction-waves-a-b",
-          "next": "按 #877 与 #879 在已安装的签名版 /Applications/Koe.app 上做离桌按键内录回仓自动分析与双 TX 离仓自动立体声体感复核。",
+          "next": "按 #877 与 #879 在已安装的签名版 /Applications/Koe.app 上做离桌按键内录回仓自动分析与双 TX 离仓自动立体声体感复核；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "基于 Helios 真机实测与对标减法重构，合入 PR #873–#876 修复充电仓与录音豆并发排版、虚拟回环（BlackHole）自动回退规避、双 TX 备份分槽去重、6 dB 串音抑制与实机验收评分卡；随后合入 Wave A（#878，首次挂载含 DJI 命名卷 0 点击只读导入、本地与已授权云端自动转写分析、2TX 离仓自动立体声、硬件设置 14 减半至 7 项、DJI-First macOS 菜单栏与一键标记重点、录音豆静默退居备用）与 Wave B（#880，侧栏 10 变 4+1、「今天」活首页、统一记录筛选、行动与记忆合并及三栏统一设置）。",
           "title": "System 1 减法重构与真机打磨（Wave A + Wave B）"
@@ -3057,6 +3103,55 @@
           "status": "done",
           "summary": "基于真实宿主截屏（macOS 2x Retina 浅/深色与窄窗、iOS 27.2 Simulator iPhone/iPad、Android 15 API 35 竖/横屏）完成三端 System 2 视觉审计与落地修复：三端统一 Dayring 石墨层级与 WCAG AA 朱红主色（浅色压深、深色高亮）并清除 AI 星星图标；macOS 解锁 6 处浅色硬锁、修复深色 DJI 弹窗白底白字、以 GeometryReader 恢复真双栏转写并收起闲置播放条；iOS/iPadOS 消除深色 ON 开关白块与系统蓝渗漏、合并 iOS 27 单胶囊顶栏、修复采集源抽屉裁切并重构详情页 2x2 操作网格与顶栏菜单；Android 补齐 KoeModalSheet 状态栏避让（y=58px->194px）与深色抬升、横屏 >=600dp 切换 Material 3 NavigationRail、单行播放条收回 103dp 并修复禁用按钮对比度。PR #905 已通过全量 ./scripts/check 与 6 项 CI 合并入 main。",
           "title": "三端 Dayring 视觉系统、深色模式与 HIG/Material 3 体验精修"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "file",
+              "note": "ADR 0007 Soundcore-First 架构决策与五阶段路线。",
+              "ref": "docs/adr/0007-soundcore-first-and-agent-workflow.md"
+            },
+            {
+              "kind": "pull",
+              "note": "PR-1（b505e92）：ADR 0007、D3200 暂停托管安全、BLE 暂让与 DarkWake 过滤、AppleEvent 优雅安装。",
+              "ref": 911
+            },
+            {
+              "kind": "pull",
+              "note": "PR-2（a256c2a）：三端回归录音豆主力音源、静默启录与 DJI 折叠次席零回退。",
+              "ref": 912
+            },
+            {
+              "kind": "pull",
+              "note": "PR-3（77746c8）：.part 断点续传、快车道智能分流、双击重点入纪要与静默通知。",
+              "ref": 913
+            },
+            {
+              "kind": "pull",
+              "note": "PR-4（c5b2c56）：本地原音频过期保留原文、纯文字 .koepack v2 收件箱同步与 MCP 扩展。",
+              "ref": 914
+            },
+            {
+              "kind": "file",
+              "note": "PR-5：<= 300 行只读 System 1 实机验收探针（3,000 记录中位数 358.43 ms）。",
+              "ref": "scripts/koe-accept.py"
+            },
+            {
+              "kind": "file",
+              "note": "PR-5：3 条脱敏验收标记与序列号/密钥/转写正文擦除。",
+              "ref": "platforms/apple-shared/Sources/KoeAppleCore/HostDiagnostics.swift"
+            },
+            {
+              "kind": "issue",
+              "note": "唯一长期滚动真机验收总单（收编 #757/#775/#777/#829/#834/#850/#871/#877/#879）。",
+              "ref": 915
+            }
+          ],
+          "id": "soundcore-first-architecture-pr1-5",
+          "next": "日常使用后运行 python3 scripts/koe-accept.py 读取 6 行只读计分卡，按唯一滚动总单 #915 持续跟进四端实体硬件体感。",
+          "status": "done",
+          "summary": "基于 ADR 0007 分五波完成 Soundcore-First 双栖演进：PR-1（#911，b505e92）入库 ADR 0007，落地 D3200 PausedOnDevice 托管隔离与偏移续录、BLE 内存暂让态与 DarkWake/锁屏过滤及 scripts/install-macos.sh AppleEvent 优雅重装；PR-2（#912，a256c2a）恢复三端 Soundcore Work 默认主力音源与静默按键启录，将未接入 DJI 折叠至次席并保留全部 6 项双向 DUML 控制与双轨合成零回退；PR-3（#913，77746c8）落地 .part 流式盘断点续传、超长分段解码、防饥饿快车道、< 3m 闪记 / >= 3m 全天智能分流与机身双击 [S# ★ 重点标记] 注入有据纪要；PR-4（#914，c5b2c56）新增 local_audio_retention_days 本地原声自动过期（永久保留原文与纪要）、移动端 iCloud KoeInbox / Android SAF 纯文字 .koepack v2 零重扣费幂等入库及 MCP 字段扩展；PR-5 补齐 HostDiagnostics 3 条紧凑脱敏事件（ble_auto_reconnected、ble_yield_clean_60s、inbox_pack_ingested）、298 行只读验收探针 scripts/koe-accept.py（含进程二进制 SHA-256 + inode 防伪绿与 ?mode=ro 零写入校验）及 dji-smoke-check.py 兼容转发层，并将 9 张分散真机工单统一收编至 #915。",
+          "title": "Soundcore-First 架构演进、离线快车道、纯文字收件箱桥接与无感验收（ADR 0007 · PR-1 至 PR-5）"
         }
       ],
       "title": "当前产品实现"
@@ -3142,7 +3237,7 @@
             }
           ],
           "id": "hardware-cloud",
-          "next": "日常使用签名版 /Applications/Koe.app 持续核对完整音频取回与真实云端服务；当前开放真机验收以 #757 为入口。",
+          "next": "日常使用签名版 /Applications/Koe.app 持续核对完整音频取回与真实云端服务；当前开放真机验收以 #757 为入口；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "in_progress",
           "summary": "实体 D3200（soundcore Work，固件 04.92，存储 27.5 MB / 58.2 GB）已在签名版 /Applications/Koe.app 完成真机 BLE 发现、2E/01 ECDH 握手、01/01 双端 100% 电量遥测、1B/0E 10 条硬件录音目录同步及 5 步使用引导验证；完整音频取回与真实付费云服务继续在 #588 验收。",
           "title": "真实设备与付费服务"
@@ -3691,12 +3786,12 @@
             },
             {
               "kind": "issue",
-              "note": "签名版 Koe.app 窗口巡检、双钥匙串继承、DeepSeek 实网调用与物理 D3200 离线文件 -filetrans 异步转写真机验收工单。",
+              "note": "签名版 Koe.app 窗口巡检、双钥匙串继承、DeepSeek 实网调用与物理 D3200 离线文件 -filetrans 异步转写真机验收工单（已收编至滚动总单 #915）。",
               "ref": 757
             }
           ],
           "id": "model-settings-and-recording-management",
-          "next": "按 #757 填入 DEEPSEEK_API_KEY 后完成 DeepSeek 实网调用（deepseek-flash / deepseek-v4-pro / /v1/tools/asr）与物理 D3200 离线文件 -filetrans 异步转写验收。",
+          "next": "按 #757 填入 DEEPSEEK_API_KEY 后完成 DeepSeek 实网调用（deepseek-flash / deepseek-v4-pro / /v1/tools/asr）与物理 D3200 离线文件 -filetrans 异步转写验收；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "unverified",
           "summary": "已将原设置拆分为「模型设置」、独立顶级页「录音管理」与侧栏底栏录音豆常驻状态弹层，并将版本检查收口至侧栏顶部版本胶囊弹层；#763 进一步收口模型分工——文本处理默认采用 DeepSeek 4.1 Flash（deepseek-flash）并由 DeepSeek（+ 自定义兼容）承担，Qwen 专注主力 ASR（Qwen-Audio 3.1 四款模型含实时流式与说话人分离），同时保留 DeepSeek 次选 ASR（超 120s 自动静音切片）。公证版 /Applications/Koe.app（v2.6.0 构建 15）已替换安装并完成实机升级验证：原 v2.5.0 Qwen LLM 工作区自动迁移至 llmProvider=deepseek / model=deepseek-flash，既有 Qwen 钥匙串静默继承（ready），且 cua-driver 已实机巡检新版「模型设置」界面；剩余 DeepSeek 实网调用与物理 D3200 -filetrans 离线转写继续按 #757 推进。",
           "title": "模型设置重构、独立录音管理与录音豆状态弹层"
@@ -3744,7 +3839,7 @@
             }
           ],
           "id": "private-release-260",
-          "next": "已被公开三端发行版 v2.7.0（构建 16）接替；DeepSeek 实网调用与物理 D3200 -filetrans 离线转写继续按 #757 追踪。",
+          "next": "已被公开三端发行版 v2.7.0（构建 16）接替；DeepSeek 实网调用与物理 D3200 -filetrans 离线转写继续按 #757 追踪；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "2026-11-19 已在私有仓库发布经 xw-notary 完成 Apple 公证（提交 aea774a8-fc4a-4b06-a036-39f753ab2b47 Accepted）并装订票据的 v2.6.0（构建 15，tag 指向 e2c431d）发行包，提供 arm64 zip（sha256 c67be8ebdc56f1589e94ac75ff3003785ad86f6f2288b3598e720aa3f2552cd2，7992241 bytes）、SHA256SUMS.txt 与无秘密验收回执；解压包及替换安装的 /Applications/Koe.app 均已通过 codesign、xcrun stapler validate、spctl（source=Notarized Developer ID）、--verify-self 与 --smoke-test，且已实机确认 v2.5.0 工作区自动迁移至 DeepSeek 4.1 Flash、Qwen 钥匙串静默继承与新版「模型设置」窗口呈现。",
           "title": "Koe 2.6.0 私有发行包与本机公证升级"
@@ -3855,17 +3950,17 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪 iOS 物理真机硬件验收与 TestFlight 分发闭环。",
+              "note": "已收编至 #915，追踪 iOS 物理真机硬件验收与 TestFlight 分发闭环。",
               "ref": 775
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪 Android 物理真机硬件验收、16 KB 页大小真机验证与 Release Keystore 归档。",
+              "note": "已收编至 #915，追踪 Android 物理真机硬件验收、16 KB 页大小真机验证与 Release Keystore 归档。",
               "ref": 777
             }
           ],
           "id": "public-release-270",
-          "next": "已被公开三端补丁发行版 v2.7.1（构建 17）接替；App Store Connect App ID 6837671016 与 TestFlight Internal Team（hasAccessToAllBuilds=true）已就绪并已上传 Build 16 与 Build 17；双端物理设备硬件验收继续保持 unverified 并按 #775 与 #777 推进。",
+          "next": "已被公开三端补丁发行版 v2.7.1（构建 17）接替；App Store Connect App ID 6837671016 与 TestFlight Internal Team（hasAccessToAllBuilds=true）已就绪并已上传 Build 16 与 Build 17；双端物理设备硬件验收继续保持 unverified 并按 #775 与 #777 推进；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "2026-11-21 已在公开仓库 semantic-craft/koe 发布 Koe v2.7.0（构建 16，tag 指向 4cf8b4d）。PR #803（00322b9）将 macOS、Android 与 iOS 三端同步至 2.7.0（构建 16），新增 1024x1024 不透明 iOS AppIcon 并补齐三端锁步门禁与 docs/releases/v2.7.0.md；PR #804（4cf8b4d）修复 macOS SwiftPM 静态链接 libkoe_host_api.a 并补充 otool -L 门禁与真实 Mach-O 回归测试。macOS 产物 Koe-2.7.0-macos-arm64.zip（sha256 9af9c0129cac71037fea3d56e916bd316f325d6510dd5b9301df848a65100483，8167440 bytes，CDHash c57042425cb2e8910286ba9294b69f747f122dc4）已通过 otool -L 校验、Developer ID 签名加时间戳、xw-notary 公证（提交 ad96503b-3f39-4262-a2ff-854359f0f1fc Accepted）、票据装订、Gatekeeper（Notarized Developer ID）、--verify-self 与 --smoke-test，并已升级安装至本机 /Applications/Koe.app。Android 产物 Koe-2.7.0-android-arm64.apk（sha256 3d8485f6a5c2efab23aa36968daa0bfc77e5ad9220bdee61ab0a7b744a23167c，49834913 bytes，github 渠道）已用 RSA-4096 v2 Release Keystore 签名，通过 apksigner verify 与全部 arm64-v8a .so 的 16 KB ZIP_STORED 对齐校验并随 v2.7.0 发布。iOS 2.7.0（构建 16，com.semanticcraft.koe.ios）已签名并直接安装至真机 Hermes（iPhone 17 Pro Max），同时产出 Release arm64 KoeiOSApp.xcarchive 准备上传 TestFlight。iOS TestFlight 上传待在 App Store Connect 创建 App 记录，Android Release Keystore 待归档至 1Password，双端物理设备硬件验收仍保持 unverified 并由 #775 与 #777 追踪。",
           "title": "Koe 2.7.0 公开三端发行包（macOS 公证、Android 签名 APK、iOS 真机签装与归档）"
@@ -3904,17 +3999,17 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪 iOS 物理真机硬件验收与 TestFlight Build 17 真机安装实测。",
+              "note": "已收编至 #915，追踪 iOS 物理真机硬件验收与 TestFlight Build 17 真机安装实测。",
               "ref": 775
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪 Android 物理真机硬件验收、16 KB 页大小真机验证与 Pixel 11 Pro 覆盖安装。",
+              "note": "已收编至 #915，追踪 Android 物理真机硬件验收、16 KB 页大小真机验证与 Pixel 11 Pro 覆盖安装。",
               "ref": 777
             }
           ],
           "id": "public-release-271",
-          "next": "已被公开三端补丁发行版 v2.8.1（构建 19，macOS 公证包、Android 昼环签名 APK 与 iOS TestFlight Build 19 均已发布）接替；双端物理真机硬件验收继续保持 unverified 并按 #775 与 #777 推进。",
+          "next": "已被公开三端补丁发行版 v2.8.1（构建 19，macOS 公证包、Android 昼环签名 APK 与 iOS TestFlight Build 19 均已发布）接替；双端物理真机硬件验收继续保持 unverified 并按 #775 与 #777 推进；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "2026-11-22 已在公开仓库 semantic-craft/koe 发布补丁版 Koe v2.7.1（构建 17，https://github.com/semantic-craft/koe/releases/tag/v2.7.1，tag 指向 3e2d60c），附带 Koe-2.7.1-macos-arm64.zip（8167514 bytes，sha256 5be1ec59b15ddc7b1d693ad9fc288807ee6d0370bfdadf0faf70bb2aa53ed157）、Koe-2.7.1-android-arm64.apk（50471125 bytes，sha256 a5c441e8c1243efeda13971987dfe2337e39bfed80fbc2be9cb9543d139809eb）、Koe-2.7.1-release-receipt.json 与 SHA256SUMS.txt。PR #806（9c75e92）统一 Android 官方自适应与 Material You 单色启动图标、扩展 scripts/generate-app-icons.swift 为三端单一生成入口并在 scripts/test_install_macos.py 增加跨平台图标契约门禁；PR #807（3e2d60c）将三端版本与构建号锁步至 2.7.1（构建 17）并发布 docs/releases/v2.7.1.md。macOS 产物经 xw-notary 公证通过（submission_id b91ecf0b-f0d4-4784-b67a-c599b1f79a96，Accepted，CDHash 5fabe6569d1610eb2fb3c3726e91df4307de66d7，Timestamp Nov 22, 2026 at 10:15:55 AM），解压包通过 spctl --assess、xcrun stapler validate、otool -L（仅系统库）、--verify-self 与 --smoke-test，本机 /Applications/Koe.app 已就地升级至 2.7.1（17）并保留 Keychain 签名要求。Android github 渠道 APK 使用 RSA-4096 APK Signature Scheme v2 签名（cert_sha256 d5a040db0e163e5a8558e6a313e98e98bbba4746d6d0d2efd0060534d1cd86ff，apksigner verify PASS），全部 arm64-v8a .so 均为 ZIP_STORED 且 16 KB 对齐，aapt2 验证包名 com.semanticcraft.koe、versionCode=17、versionName=2.7.1 及自适应图标三层（#ffffd9bb 底色 + 5 密度前景与单色 PNG）；发布构建时 Pixel 11 Pro 未通过 USB 连接（可通过应用内 GitHub Release 检查或 adb install -r 升级）。iOS com.semanticcraft.koe.ios（App Store Connect App ID 6837671016）Build 17（2.7.1）已成功上传至 TestFlight（EXPORT SUCCEEDED，Internal Team 组 hasAccessToAllBuilds=true）。双端物理真机硬件验收仍保持 unverified 并继续追踪在 #775 与 #777。",
           "title": "Koe 2.7.1 公开三端补丁发行包（macOS 公证、Android 官方图标签名 APK、iOS TestFlight Build 17）"
@@ -3923,7 +4018,7 @@
           "evidence": [
             {
               "kind": "issue",
-              "note": "开放 ready-for-human 真机验收单：实体 D3200 离身回连、蓝牙开关重置、pmset sleepnow 休眠唤醒与主动断开/切回手机抑制。",
+              "note": "已收编至 #915：实体 D3200 离身回连、蓝牙开关重置、pmset sleepnow 休眠唤醒与主动断开/切回手机抑制。",
               "ref": 834
             },
             {
@@ -3943,7 +4038,7 @@
             }
           ],
           "id": "macos-ble-auto-reconnect-acceptance",
-          "next": "安装合入 #835 与 #839 后的签名版 /Applications/Koe.app，按 #834 搭配实体 D3200 完成离身回连、蓝牙重置、pmset sleepnow 休眠唤醒及跨进程 MCP 主动断开抑制四项真机核验。",
+          "next": "安装合入 #835 与 #839 后的签名版 /Applications/Koe.app，按 #834 搭配实体 D3200 完成离身回连、蓝牙重置、pmset sleepnow 休眠唤醒及跨进程 MCP 主动断开抑制四项真机核验；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "unverified",
           "summary": "PR #835（26284dc）与 PR #839（326f896）已通过虚拟蓝牙适配器、可注入 NSWorkspace 休眠唤醒通知以及真实 koe.sock 跨进程 MCP device_control(action=\"disconnect\") 自动化回归测试，但实体硬件行为仍未验证（保持 unverified）。待在实体 Mac 与物理 soundcore Work（D3200）上实测离身断链退避回连、系统蓝牙开关重置恢复、真实 macOS pmset 休眠唤醒，以及签名版 /Applications/Koe.app 下跨进程 MCP 主动断开与切回手机后的零抢连抑制。",
           "title": "macOS 实体 D3200 自动重连、休眠唤醒与跨进程断开抑制真机验收（#834）"
@@ -3952,7 +4047,7 @@
           "evidence": [
             {
               "kind": "issue",
-              "note": "开放 ready-for-human 真机验收单：覆盖实体 D3200 半途断连补齐与 >2.3h 拉取、签名版 Koe.app 仅系统音恢复及 iPhone/Mac 千段长会触控滚动。",
+              "note": "已收编至 #915：覆盖实体 D3200 半途断连补齐与 >2.3h 拉取、签名版 Koe.app 仅系统音恢复及 iPhone/Mac 千段长会触控滚动。",
               "ref": 850
             },
             {
@@ -3967,7 +4062,7 @@
             }
           ],
           "id": "wave-abc-hardware-acceptance",
-          "next": "搭配实体 D3200、签名版 /Applications/Koe.app 与 iPhone 真机逐项执行 #850 并回填实测证据。",
+          "next": "搭配实体 D3200、签名版 /Applications/Koe.app 与 iPhone 真机逐项执行 #850 并回填实测证据；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "unverified",
           "summary": "PR #851 与 PR #852 的全部协议、持久化、崩溃恢复与原生宿主渲染行为已通过离线回归测试、50 项形式状态模型及 NSHostingView 离屏渲染验证，但物理硬件与真机触控尚未实测（保持 unverified）。",
           "title": "D3200 半途补齐/超长拉取、macOS 仅系统音断电恢复与千段长会真机验收（#850）"
@@ -3976,7 +4071,7 @@
           "evidence": [
             {
               "kind": "issue",
-              "note": "开放真机验收单：DJI-First Waves 1–4（#866–#870）实体双 TX、DUML 控制与签名安装验收清单。",
+              "note": "已收编至 #915：DJI-First Waves 1–4（#866–#870）实体双 TX、DUML 控制与签名安装验收清单。",
               "ref": 871
             },
             {
@@ -4001,12 +4096,12 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单：Wave A（#878）首次插仓自动转写分析、2TX 自动立体声与系统音频会议。",
+              "note": "已收编至 #915：Wave A（#878）首次插仓自动转写分析、2TX 自动立体声与系统音频会议。",
               "ref": 877
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单：Wave B（#880）4+1 导航与「今天」活首页签名版实机体验。",
+              "note": "已收编至 #915：Wave B（#880）4+1 导航与「今天」活首页签名版实机体验。",
               "ref": 879
             },
             {
@@ -4021,7 +4116,7 @@
             }
           ],
           "id": "dji-mic-mini-2s-hardware-acceptance",
-          "next": "用已装好的签名版 /Applications/Koe.app 补测离桌按键内录回仓自动分析、>=3 分钟全天分流、断线补尾与 2TX 离仓自动立体声后关闭 #871、#877、#879。",
+          "next": "用已装好的签名版 /Applications/Koe.app 补测离桌按键内录回仓自动分析、>=3 分钟全天分流、断线补尾与 2TX 离仓自动立体声后关闭 #871、#877、#879；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "in_progress",
           "summary": "已在 Helios 安装基于 c2e975a 的签名版 /Applications/Koe.app（v2.7.1 build 17，koe-verify-self 与 koe-smoke-test 全绿），实机验证：USB IF4 Bulk 由 Koe 持有且 IF0 Consumer HID 由 Responsay 持有零冲突、19/19 项双向 DUML 写回读恢复、TX1 实体键触发桌面闪记并回仓无重复去重、实时双人立体声 L/R 分轨、12/12 充电仓 WAV SHA-256 指纹核验，以及新版 4+1「今天」实机桌面窗口无排版挤压；尚待人工体感的物理场景（离桌长录 >=3 分钟全天分流、断线尾段补全、离桌读书按内录回仓自动云端分析、双 TX 离仓自动立体声与真实系统音频会议）保留在 #871、#877、#879。",
           "title": "DJI Mic Mini 2S 签名版真机验收"
@@ -4045,17 +4140,17 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪 iOS 物理真机验收与 TestFlight Build 18 补传后的安装实测。",
+              "note": "已收编至 #915，追踪 iOS 物理真机验收与 TestFlight Build 18 补传后的安装实测。",
               "ref": 775
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪 Android 物理真机验收与签名 APK 补传后的覆盖安装。",
+              "note": "已收编至 #915，追踪 Android 物理真机验收与签名 APK 补传后的覆盖安装。",
               "ref": 777
             }
           ],
           "id": "public-release-280",
-          "next": "已被公开三端补丁发行版 v2.8.1（构建 19，macOS 公证包、Android 签名 arm64 APK 与 iOS TestFlight Build 19 均已发布）接替；物理真机硬件验收继续按 #775、#777 与 #668 追踪。",
+          "next": "已被公开三端补丁发行版 v2.8.1（构建 19，macOS 公证包、Android 签名 arm64 APK 与 iOS TestFlight Build 19 均已发布）接替；物理真机硬件验收继续按 #775、#777 与 #668 追踪；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "2026-12-10 已在公开仓库 semantic-craft/koe 发布里程碑版本 Koe v2.8.0（构建 18，https://github.com/semantic-craft/koe/releases/tag/v2.8.0，tag 指向 28b0264），附带 Koe-2.8.0-macos-arm64.zip（10789703 bytes，sha256 560bc499f008771fe09d1bd29e0334c5a5bcba3ed89d65641a05c8a6e3fd3fd9）、Koe-2.8.0-release-receipt.json 与 SHA256SUMS.txt。PR #895（28b0264）同步将 macOS、iOS 与 Android 三端版本号与构建号锁步至 2.8.0（构建 18）、刷新 Cargo.lock 与测试夹具、更新 CHANGELOG.md / README.md / README.en.md 并新增 docs/releases/v2.8.0.md，经全量 6/6 GitHub Actions CI（android 5m16s、ios 11m59s、test 23m30s、swiftlint 17s、lint-scripts 11s、changes 7s）通过后 squash 合并进 main。macOS 产物经 Developer ID Application: Xianwei Zhang (LQAVR62TK2) 与 xw-notary 公证通过（submission_id c554858c-7d29-4d3e-8c0d-895740ea5ef8，Accepted，CDHash ce5a72b5136fc3e6f3d2b6f75e9acabc125ef390，Timestamp Dec 10, 2026 at 9:05:06 AM），独立解压通过 stapler validate、spctl --assess（Notarized Developer ID）、otool -L（仅系统库）、--verify-self 与 --smoke-test，且已就地升级 Helios /Applications/Koe.app 并通过 scripts/phase4-accept-check.py --live 实机核验（1.25/s 空载唤醒、CPU 0.28%、park_timeout=0 custody_stat=0 pollTimers=0、实机库 100 条 / 1369 段 / rev 2013 integrity ok）。Android 签名 arm64-v8a APK（versionCode 18）与 iOS TestFlight Build 18 源码已完成锁步并通过 CI，待切至 Karios 签名环境后构建并补传至 v2.8.0 Release。",
           "title": "Koe 2.8.0 公开里程碑发行包（macOS 公证包已发，Android/iOS 构建 18 源码锁步待 Karios 补传）"
@@ -4094,17 +4189,17 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪 iOS 物理真机验收；Hermes（iPhone 17 Pro Max）与 iPad mini 已签装 2.8.1（19），待解锁交互与实体 BLE 核验。",
+              "note": "已收编至 #915，追踪 iOS 物理真机验收；Hermes（iPhone 17 Pro Max）与 iPad mini 已签装 2.8.1（19），待解锁交互与实体 BLE 核验。",
               "ref": 775
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪 Android 物理真机验收与 Koe-2.8.1-android-arm64.apk 覆盖安装实测。",
+              "note": "已收编至 #915，追踪 Android 物理真机验收与 Koe-2.8.1-android-arm64.apk 覆盖安装实测。",
               "ref": 777
             }
           ],
           "id": "public-release-281",
-          "next": "三端 v2.8.1（构建 19）安装包与 TestFlight Build 19（usesNonExemptEncryption=false，READY_FOR_BETA_TESTING）均已发布，且实体 iPhone 17 Pro Max（Hermes）与 iPad mini 已签装 2.8.1（19）；在 App Store Connect 的 Internal Team 组勾入账号即可开放 TestFlight 推送，物理设备交互与硬件验收继续保持 unverified 并按 #775、#777 与 #668 追踪。",
+          "next": "三端 v2.8.1（构建 19）安装包与 TestFlight Build 19（usesNonExemptEncryption=false，READY_FOR_BETA_TESTING）均已发布，且实体 iPhone 17 Pro Max（Hermes）与 iPad mini 已签装 2.8.1（19）；在 App Store Connect 的 Internal Team 组勾入账号即可开放 TestFlight 推送，物理设备交互与硬件验收继续保持 unverified 并按 #775、#777 与 #668 追踪；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "2026-12-10 已在公开仓库 semantic-craft/koe 完成补丁版本 Koe v2.8.1（构建 19，https://github.com/semantic-craft/koe/releases/tag/v2.8.1，tag 指向 358bc5c）三端分发，附带 Koe-2.8.1-macos-arm64.zip（11031692 bytes，sha256 1b8ab29ca7ede7663da1ccb9ae50fdd0171e03aeb0ef5924e20827419b4a7f02）、Koe-2.8.1-android-arm64.apk（54200627 bytes，sha256 5dae2b92e3c06ce495402cdff4eeff15b08cdbb6187aa633979d2c4969da61f7）、Koe-2.8.1-release-receipt.json 与 SHA256SUMS.txt。PR #897（91b5582）落地三端昼环 App Icon 与 macOS 动态菜单栏图标；PR #899（358bc5c）将三端版本号与构建号同步锁步至 2.8.1（构建 19）并经 6/6 CI 与独立发货核验 PASS 合并；PR #901（dd01d99）同步更新发布文档；PR #903（f8c4899）在 platforms/ios/App/Info.plist 声明 ITSAppUsesNonExemptEncryption=false 并锁定单测以自动化后续 TestFlight 出口合规。macOS 产物经 Developer ID Application: Xianwei Zhang (LQAVR62TK2) 与 xw-notary 公证通过（submission_id 5e7c671d-abe0-4a9e-9634-7f008466110f，Accepted，CDHash cfd90e389df2713de48e630e5a1e804b494f0017，Timestamp Dec 10, 2026 at 12:15:01 PM），内含原生 Liquid Glass Assets.car（1.9 MB）与 AppIcon.icns（275 KB），独立解压与本机原子替换 /Applications/Koe.app 均通过 stapler validate、spctl --assess（Notarized Developer ID）、--verify-self、--smoke-test 及活体 koe-cli status（2.8.1 构建 19）。Android github 渠道 APK 经 1Password Signing｜Koe｜Android Release Keystore（RSA-4096 APK Signature Scheme v2，cert_sha256 d5a040db0e163e5a8558e6a313e98e98bbba4746d6d0d2efd0060534d1cd86ff，与 v2.7.1 同一证书）正式签名，通过 apksigner verify、zipalign -c -P 16 4、全部 4 个 arm64-v8a .so 的 ZIP_STORED 16 KB 页对齐校验，以及 aapt2 验证包名 com.semanticcraft.koe、versionCode=19、versionName=2.8.1、targetSdkVersion=36 与昼环自适应图标三层（#ff1a1b1f 底色 + 五密度 108..432px 前景与单色 PNG）。iOS com.semanticcraft.koe.ios（App Store Connect App ID 6837671016）KoeiOSApp.xcarchive（Release arm64，2.8.1 构建 19，Assets.car 456504 B 含 phone/pad 8 项 Default/Dark/Tinted 昼环图标）已通过 Helios Apple Distribution 证书上传至 TestFlight（EXPORT SUCCEEDED，Build ID caadda9f-38d6-4d1f-84b3-46356e1a1d43，processingState=VALID，已通过 ASC API 将 usesNonExemptEncryption 设为 false 并转为 READY_FOR_BETA_TESTING）；同日经局域网 devicectl 将 Release iphoneos arm64 2.8.1（19）就地升级至实体 Hermes（iPhone 17 Pro Max，iOS 27.2.1，2.7.0/16 -> 2.8.1/19，KoeWorkspace 容器完好）并新装至 Xianwei’s iPad（iPad mini A20 Pro），因设备锁屏未执行前台冷启交互。三端物理设备交互与硬件验收仍保持 unverified 并继续追踪在 #775、#777 与 #668。",
           "title": "Koe 2.8.1 公开三端补丁发行包（macOS 公证、Android 昼环签名 APK、iOS TestFlight Build 19）"
@@ -4128,10 +4223,34 @@
             }
           ],
           "id": "public-release-282",
-          "next": "三端发版、装机与四台实体机解锁冷启视觉验收均已完成；日常使用时顺手补测录音权限与 D3200 BLE 真机链路即可关闭 #775 / #777 / #668。",
+          "next": "三端发版、装机与四台实体机解锁冷启视觉验收均已完成；日常使用时顺手补测录音权限与 D3200 BLE 真机链路即可关闭 #775 / #777 / #668；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "unverified",
           "summary": "三端 v2.8.2（构建 20）全部正式交付物已发布至 GitHub Release v2.8.2 与 TestFlight，且四台实体设备均已完成解锁冷启与真机实拍目视验收：macOS 公证包 Koe-2.8.2-macos-arm64.zip（submission f4ebe7e1-a0f5-4370-89cd-718b3619b719）已原子升级至 Helios /Applications/Koe.app 并实拍 920x708 主窗口通过；Android RSA-4096 正式签名包 Koe-2.8.2-android-arm64.apk（54,249,779 B，16 KB 对齐）已在实体 Pixel 11 Pro 完成 2.7.0 (16) -> 2.8.2 (20) 就地升级、解锁冷启（PID 23287）并实拍首页与设置抽屉（状态栏避让与版本 2.8.2/20 确认）；iOS TestFlight 构建 20（build_id b7014f38-3153-4c81-b1db-1ece57fdc8f0）自动放行出口合规进入 READY_FOR_BETA_TESTING，并已在实体 Hermes（iPhone 17 Pro Max，PID 71576，1320x2868）与 Xianwei's iPad（iPad mini A20 Pro，PID 2590，1512x2316）解锁冷启与实机抓屏验收通过。三端后续仅余录音权限、D3200 BLE 真实硬件联调与后台录音验收（继续追踪在 #775 / #777 / #668）。",
           "title": "Koe v2.8.2（构建 20）三端视觉精修发版与实机升级"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "issue",
+              "note": "唯一活跃的长期滚动真机验收总单（Koe 实机滚动验收 · Soundcore-First）。",
+              "ref": 915
+            },
+            {
+              "kind": "file",
+              "note": "只读 System 1 实机验收计分卡探针（--json 与默认终端双模式）。",
+              "ref": "scripts/koe-accept.py"
+            },
+            {
+              "kind": "file",
+              "note": "向 scripts/koe-accept.py 转发的兼容薄包装层。",
+              "ref": "scripts/dji-smoke-check.py"
+            }
+          ],
+          "id": "soundcore-first-rolling-acceptance",
+          "next": "装机或日常录音后执行 python3 scripts/koe-accept.py，按单句提示补齐未点亮项并在 #915 勾选对应物理验收项。",
+          "status": "in_progress",
+          "summary": "将原分散在 #757、#775、#777、#829、#834、#850、#871、#877、#879 的 9 张历史 ready-for-human 真机工单统一关闭并收编为唯一长期滚动总单 #915（Koe 实机滚动验收 · Soundcore-First）。配套只读探针 scripts/koe-accept.py 通过 codesign、运行中 PID 磁盘二进制 SHA-256 与 txt inode 核对、workspace.db?mode=ro 只读聚合、HostDiagnostics 3 条脱敏轻诊断标记、按需 DJI IF0 HID 共存检查以及 xcrun devicectl / adb 只读手机探测，输出 6 行红黄绿计分卡与单句 30 字内下一步提示；实体 D3200 射频、双 TX 离仓及移动真机日常链路继续在 #915 滚动核验。",
+          "title": "Soundcore-First 实机滚动验收总单与 System 1 无感探针（#915）"
         }
       ],
       "title": "验收与交付"
@@ -4182,7 +4301,7 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪物理 iPhone 签装、Keychain 持久化与后续硬件适配验收。",
+              "note": "已收编至 #915，追踪物理 iPhone 签装、Keychain 持久化与后续硬件适配验收。",
               "ref": 775
             },
             {
@@ -4197,7 +4316,7 @@
             }
           ],
           "id": "ios-native-skeleton",
-          "next": "Phase 1 骨架已合并，后续原生宿主适配层已由 ios-native-adapters 承接，物理 iPhone 签装与 Keychain 验收继续由 #775 追踪。",
+          "next": "Phase 1 骨架已合并，后续原生宿主适配层已由 ios-native-adapters 承接，物理 iPhone 签装与 Keychain 验收继续由 #775 追踪；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "PR #776（de429b9）已合并主线，完成 iOS 原生 4-Tab 骨架与模拟器取证闭环。本次拆出零 UI 依赖的 KoeAppleCore（macOS UI 继续作为独立模块维护，后续在 #831 更名为 KoeMacUI），新增 XcodeGen 单源配置 platforms/ios/project.yml、18 份原生 SwiftUI 与宿主源码及 NativeCredentialsiOS，并扩展 verify-ui-principles.py 守门 KoeAppleCore 零 UI 导入与 iOS 4 Hz 叶子隔离。本地自动化与模拟器验证已通过。Release iphoneos xcodebuild 成功，iPhone 17 模拟器（iOS 27.2）跑通 verify-simulator.sh，包含 KoeiOSHostTests 4/4、活体 Rust 新建闪记跨 Tab 核验、fixture 85% 录音豆与 [S1] 来源弹层，以及 fail-probe 四件取证。本阶段仅含 SwiftUI 骨架与模拟器取证，后续轮询设置、麦克风采集、分段回放、D3200 CoreBluetooth 与文件导入导出已转入 ios-native-adapters 追踪，物理 iPhone 签装与 Keychain 验收继续由 #775 追踪。",
           "title": "iOS 原生 SwiftUI 4-Tab 骨架与模拟器取证闭环（Phase 1）"
@@ -4231,7 +4350,7 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪物理 iPhone 签装、Keychain 持久化、真实 D3200 BLE、扬声器/蓝牙路由、锁屏后台与 iCloud Drive 文件验证。",
+              "note": "已收编至 #915，追踪物理 iPhone 签装、Keychain 持久化、真实 D3200 BLE、扬声器/蓝牙路由、锁屏后台与 iCloud Drive 文件验证。",
               "ref": 775
             },
             {
@@ -4266,7 +4385,7 @@
             }
           ],
           "id": "ios-native-adapters",
-          "next": "Apple 本机语音识别、iPad 分栏、三模式齐平与后台/锁屏能力已在 ios-full-parity-and-background 合入主线并通过模拟器验证；ActivityKit 灵动岛明确延后，物理 iPhone/iPad 与实体 D3200 真机验收及签名发行继续由 #775 追踪。",
+          "next": "Apple 本机语音识别、iPad 分栏、三模式齐平与后台/锁屏能力已在 ios-full-parity-and-background 合入主线并通过模拟器验证；ActivityKit 灵动岛明确延后，物理 iPhone/iPad 与实体 D3200 真机验收及签名发行继续由 #775 追踪；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "in_progress",
           "summary": "PR #786 至 #790 已全部合并主线，完成 iOS Phase 3A–3E 核心原生宿主适配层并通过模拟器端到端验收，物理真机硬件验收与签装发行尚未完成。PR #786（eb94470）落地 4 Hz IOSHostCoordinator、前后台常亮同步与复用 KoeAppleCore 的可编辑 IOSSettingsView。PR #787（898716f）将 NativeCapture、CapturedPCM、AudioCallbackFence 与 HostAudioClock 提炼进 KoeAppleCore 共享，并落地 AVAudioSession（.playAndRecord + [.defaultToSpeaker, .allowBluetoothHFP]）与 AVAudioEngine 麦克风采集及 IOSAudioInputMonitor。PR #788（ebb7449）将 NativePlayback 与 NativePlaybackItem 提炼进 KoeAppleCore 共享，新增 IOSAudioSession 按持有者协调会话，并实现后台播放 EOF、失败与中断即时回传。PR #789（8b119e8）将 D3200 BluetoothBridge 与 BleTransportModels 提炼进 KoeAppleCore 共享，补齐 5 秒有界停录帧 ACK、背压及 Rust crates/koe-runtime/src/device.rs 扫描态连接 ID 复位修复，同时修复 IOSDeviceSheetView 的 connect_guide 主按钮与断连扫描入口。PR #790（5e14581）落地 IOSFileActions 与 IOSFilePicker，支持 .wav/.txt/.md/.koepack 安全作用域流式导入（256 MiB 上限与源 mtime 保留）、单条/全天/多选批量 Markdown 导出以及 HostSessionStore.sendReturningError 错误隔离。已实测验证包含 36/36 项 iOS XCTest、iPhone 17/17e 模拟器实录 WAV、后台播放 EOF、BLE 面板与文件导入导出界面实测、verify-ui-principles.py 全仓零违规、macOS Swift Testing 46/46、全量 ./scripts/check 与托管 macos-26 CI 全绿。后续 Apple 本机语音识别、iPad 分栏与后台/锁屏能力已转入 ios-full-parity-and-background 交付并通过模拟器九旅程验证；ActivityKit 灵动岛明确延后，物理 iPhone/iPad 与真实 D3200 硬件验收及 Developer 签装发行继续归口 #775。",
           "title": "iOS 原生宿主适配层（Phase 3A–3E：采集、回放、BLE GATT、文件导入导出与设置）"
@@ -4300,7 +4419,7 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪物理 iPhone/iPad 签装、Keychain、真实 D3200 BLE、CoreBluetooth 后台唤醒、锁屏实机媒控与 Apple 本机语音实测。",
+              "note": "已收编至 #915，追踪物理 iPhone/iPad 签装、Keychain、真实 D3200 BLE、CoreBluetooth 后台唤醒、锁屏实机媒控与 Apple 本机语音实测。",
               "ref": 775
             },
             {
@@ -4335,7 +4454,7 @@
             }
           ],
           "id": "ios-full-parity-and-background",
-          "next": "双端九旅程轻量 E2E 实测见 mobile-lightweight-e2e-verification；ActivityKit 灵动岛明确延后，物理 iPhone/iPad 与实体 D3200 真机验收及 Developer 签装发行继续由 #775 追踪。",
+          "next": "双端九旅程轻量 E2E 实测见 mobile-lightweight-e2e-verification；ActivityKit 灵动岛明确延后，物理 iPhone/iPad 与实体 D3200 真机验收及 Developer 签装发行继续由 #775 追踪；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "PR #792、#793、#795、#796、#797 已全部合并主线，完成 iOS 三模式业务齐平、iPad 分栏适配、Apple 本机语音识别、CoreBluetooth 后台状态恢复与锁屏/控制中心媒控的代码实现、单测及 iOS Simulator 验证闭环。PR #792（c3afe36）强类型化 ReviewDecision（accept/dismiss/reset），对 proposed 待办隐藏完成勾选，将 NativeLocalTranscription 上移至 KoeAppleCore 接入 iOS，并修复 NativePlayback 缺 WAV 报错。PR #793（10d7f24）落地全局 IOSMiniPlayerBar 与 navigation.notice、拆分 .playback/.playAndRecord 音频会话、新增 beginBackgroundTask(\"KoeSaveRecording\")、保证冷启动零 BLE 弹窗、补齐回收站二次确认与防误滑、设备内嵌错误条、防抖拖拽、异步 traceQueue 及 [S1] 跳转原文定位。PR #795（308822b）补齐 LiveMinutes/QuickNote/AllDay 三模式完整工作区、IOSCaptureSourceSheet 与固定 ViewInspector 0.10.5。PR #796（e63abcb）补齐记录详情全套编辑表单、共享 IOSReviewCards、IOSRecordBatchMenu、IOSItemEditorSheet、IOSAskComposer、IOSModelPresets、设备进度/存储/已同步跳转及 iPad 双栏实时纪要与底部操作栏修复。PR #797（6fe609c）落地 CoreBluetooth 后台状态恢复（BluetoothBridge+Restoration.swift、IOSAppDelegate）与锁屏/控制中心 IOSNowPlayingController.swift（MPNowPlayingInfoCenter 与 6 项 MPRemoteCommandCenter 指令）。ActivityKit 灵动岛明确延后；本项仅覆盖代码、单测与模拟器闭环，物理 iPhone/iPad 与真实 D3200 硬件验收及 Developer 签装发行仍归口 #775。",
           "title": "iOS 三模式全功能齐平、iPad 适配、本机语音与后台/锁屏能力（M1/M2/M4–M6，代码与模拟器闭环）"
@@ -4373,7 +4492,7 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪物理 Android 15/16 16 KB 页大小、Release Keystore 与后续硬件适配验收。",
+              "note": "已收编至 #915，追踪物理 Android 15/16 16 KB 页大小、Release Keystore 与后续硬件适配验收。",
               "ref": 777
             },
             {
@@ -4388,7 +4507,7 @@
             }
           ],
           "id": "android-compose-skeleton",
-          "next": "Phase 2 骨架已合并，后续原生宿主适配层已由 android-native-adapters 承接，物理 Android 15/16 16 KB 页大小与 Release Keystore 真机验收继续由 #777 追踪。",
+          "next": "Phase 2 骨架已合并，后续原生宿主适配层已由 android-native-adapters 承接，物理 Android 15/16 16 KB 页大小与 Release Keystore 真机验收继续由 #777 追踪；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "PR #778（6c139ad）已合并主线，完成 Android Gradle 8.11.1 与 Kotlin Jetpack Compose M3 4-Tab 骨架。工程配置 compileSdk 36、minSdk 29、关闭 jniLibs 压缩打包（APK 内未压缩 16 KB 对齐）、严格 NewApi/InlinedApi Release Lint 以及 github/play 双渠道。本次统一 KoeNativeBridge.java 为单一原件，新增零 Compose 依赖的 com.semanticcraft.koe.core 19 切片 StateFlow 状态层与 AndroidCredentials（Keystore AES-256-GCM）、15 份 Compose 视图，并在 verify-ui-principles.py 接入 Kotlin 门禁。本地自动化与模拟器冒烟均已通过。testGithubDebugUnitTest 12/12（含 Robolectric）与 Release Lint 全绿，APK 校验确认 3 个 arm64-v8a .so 均为 ZIP_STORED 且 16 KB 对齐，无头 koe-test-api35 跑通 smoke.sh（活体 Rust 创建 AndroidSmokeNote、fixture 85% 录音豆与 [S1] 弹层、fail-probe 四件取证与真实 host_intent_trace）。本阶段仅含 Gradle/Compose 骨架与模拟器冒烟，后续采集、回放、D3200 BLE GATT、SAF 与设置适配层已转入 android-native-adapters 追踪，物理 Android 15/16 16 KB 页大小与 Release Keystore 验收继续由 #777 追踪。",
           "title": "Android Gradle Compose M3 骨架与模拟器冒烟（Phase 2）"
@@ -4422,7 +4541,7 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪物理 Android 15/16 与 API 29-30 硬件验证（实体 D3200 BLE、真麦克风与扬声器、真实 DocumentsUI 与 Release Keystore）。",
+              "note": "已收编至 #915，追踪物理 Android 15/16 与 API 29-30 硬件验证（实体 D3200 BLE、真麦克风与扬声器、真实 DocumentsUI 与 Release Keystore）。",
               "ref": 777
             },
             {
@@ -4457,7 +4576,7 @@
             }
           ],
           "id": "android-native-adapters",
-          "next": "三模式全功能齐平、D3200 会话内暂停、宽屏适配与 Release 环境变量签名钩子已在 android-full-parity-and-adaptive 合入主线并通过仿真器九旅程验证；物理 Android 15/16 与 API 29–30 真机硬件验收及正式 Release Keystore 签名分发继续由 #777 追踪。",
+          "next": "三模式全功能齐平、D3200 会话内暂停、宽屏适配与 Release 环境变量签名钩子已在 android-full-parity-and-adaptive 合入主线并通过仿真器九旅程验证；物理 Android 15/16 与 API 29–30 真机硬件验收及正式 Release Keystore 签名分发继续由 #777 追踪；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "in_progress",
           "summary": "PR #780 至 #784 已全部合并主线，完成 Android Phase 3A–3E 原生宿主适配层，并在无头模拟器通过端到端冒烟，物理真机硬件验收与签名发行尚未完成。PR #780（1acd627）落地 4 Hz AndroidHostCoordinator、HostBridgeActions 与可编辑模型/凭据设置页。PR #781（2a15f74）落地 AudioRecord 单调时钟采集、AudioFocus、KoeCaptureForegroundService 及 Rust capture_asset.rs Android SELinux 原子写回退修复。PR #782（a820e4a）落地分段 TimelineWavReader、AudioTrack 流式回放及后台播完或失败即时回调释放 AudioFocus。PR #783（554087f）落地 Soundcore Work（D3200）BLE GATT 适配层，包含单在途写、300 ms 节流、5 s 超时恢复、停录帧串行排空、API 29-36 权限分桶、DeviceSheet 扫描入口与 connect_guide 对齐。PR #784（ea1e9aa）落地 SAF content:// 导入导出，支持 256 MiB 上限与源文档 mtime 保留、单条/当日/目录批量 Markdown 导出以及旋转与进程重建 savedInstanceState 恢复。已实测验证包含 21 个测试套件共 108/108 项 JVM/Robolectric 单测、严格 NewApi/InlinedApi Release Lint 零警告、verify-ui-principles.py 169 个文件零违规、无头 koe-test-api35 smoke.sh（live/fixture/fail-probe）通过，以及本机全量 ./scripts/check 与托管 macos-26 CI 全绿。后续三模式全功能齐平、D3200 会话内暂停、宽屏适配与 Release 环境变量签名钩子已转入 android-full-parity-and-adaptive 交付并通过仿真器九旅程验证；物理 Android 15/16 与 API 29-30 真机硬件验收（#777，涵盖实体 D3200 BLE、真麦克风与扬声器、真实 DocumentsUI 与 Release Keystore）及正式签名分发仍未完成。",
           "title": "Android 原生宿主适配层（Phase 3A–3E：采集、回放、BLE GATT、SAF 与设置）"
@@ -4486,7 +4605,7 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单，追踪物理 Android 15/16（16 KB 页大小）与 API 29-30 真机验证、实体 D3200 BLE、DocumentsUI 与 Release Keystore 签名分发。",
+              "note": "已收编至 #915，追踪物理 Android 15/16（16 KB 页大小）与 API 29-30 真机验证、实体 D3200 BLE、DocumentsUI 与 Release Keystore 签名分发。",
               "ref": 777
             },
             {
@@ -4521,7 +4640,7 @@
             }
           ],
           "id": "android-full-parity-and-adaptive",
-          "next": "双端九旅程轻量 E2E 实测见 mobile-lightweight-e2e-verification；物理 Android 15/16 与 API 29–30 真机硬件验收、实体 D3200 与 Release Keystore 签装发行继续由 #777 追踪。",
+          "next": "双端九旅程轻量 E2E 实测见 mobile-lightweight-e2e-verification；物理 Android 15/16 与 API 29–30 真机硬件验收、实体 D3200 与 Release Keystore 签装发行继续由 #777 追踪；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "PR #792、#794、#798、#799 已全部合并主线，完成 Android 三模式业务齐平、系统安全交互、D3200 会话内暂停与宽屏横屏自适应的代码实现、单测及 Android API 35 仿真器验证闭环。PR #792（c3afe36）强类型化 ReviewDecision，对 proposed 待办隐藏完成勾选，在 Rust HostPlatformProfile.supports_native_speech 将 Android 新装默认语音引擎归一至 cloud，并落地 Android sendReturningError。PR #794（ee61778）落地 BackHandler 与 tabStackSaver、全局 AndroidMiniPlayerBar 与 navigation.notice、FLAG_KEEP_SCREEN_ON、.imePadding()、回收站确认弹窗与防误滑、1-based 连接引导、Rust D3200 会话内暂停/恢复（RealtimePause）与前台通知栏控豆操作及 API 33+ POST_NOTIFICATIONS、密钥字段排除出 SaveableStateRegistry、[S1] 原文滚定位、自适应图标、DayNight 主题及 Release 环境变量签名钩子。PR #798（9a09fb0）补齐三模式完整工作区、CaptureSourceSheet、SAF WorkspaceExportOptions 跨进程重建持久化与顶部活跃采集条去重。PR #799（a10fdf0）补齐记录详情全套编辑表单、共享 ReviewCards、RecordBatchControls、SettingsExtrasCards（GitHub/Play 自更新、脱敏诊断、LifecycleResumeEffect 权限刷新）、DeviceFilesSection 及 >= 600dp 宽屏双栏与横屏输入栏避让。本项仅覆盖代码、单测与仿真器闭环，物理 Android 15/16（16 KB 页大小）与 API 29–30 硬件验收、实体 D3200 及 Release Keystore 签名发行仍归口 #777。",
           "title": "Android 三模式全功能齐平、安全交互、D3200 会话内暂停与宽屏自适应（M1/M3/M7/M8，代码与仿真器闭环）"
@@ -4540,12 +4659,12 @@
             },
             {
               "kind": "issue",
-              "note": "模拟/仿真器 E2E 不等同于物理机验收，iOS 真机与 D3200 硬件验收仍由 #775 追踪。",
+              "note": "模拟/仿真器 E2E 不等同于物理机验收，iOS 真机与 D3200 硬件验收仍由 #775 追踪（已收编至滚动总单 #915）。",
               "ref": 775
             },
             {
               "kind": "issue",
-              "note": "模拟/仿真器 E2E 不等同于物理机验收，Android 真机与 D3200 硬件验收仍由 #777 追踪。",
+              "note": "模拟/仿真器 E2E 不等同于物理机验收，Android 真机与 D3200 硬件验收仍由 #777 追踪（已收编至滚动总单 #915）。",
               "ref": 777
             },
             {
@@ -4605,7 +4724,7 @@
             }
           ],
           "id": "mobile-lightweight-e2e-verification",
-          "next": "双端轻量验证底座与模拟/仿真器九旅程 E2E 闭环已完成；后续继续按 #775 与 #777 推进物理设备与实体 D3200 真机验收。",
+          "next": "双端轻量验证底座与模拟/仿真器九旅程 E2E 闭环已完成；后续继续按 #775 与 #777 推进物理设备与实体 D3200 真机验收；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "PR #800（e3b31fa，M9）与 PR #801（b1c2e10，M10）已合并主线，完成双端轻量验证底座建设、9 旅程模拟/仿真器实测闭环与实测暴露的窄屏及交互修复。PR #800 落地 iOS simslim-koe.json 与 verify-simulator.sh --slim、Android stage-golden-avd.py（APFS 克隆与 --with-audio）与 verify-emulator.sh --slim/--with-audio、模块化 9 旅程 Maestro 用例、统一入口 scripts/run_mobile_e2e.py 及严格四维校验器 scripts/verify_mobile_e2e.py。PR #801 修复 Android 详情页头部 FlowRow 换行、iOS 窄屏采集条 ViewThatFits、iOS Toggle.labelsHidden() 命中区、iOS 编辑弹层 .large 高度、iOS 问答收起键盘工具栏、已归档滑动取消归档、回收站 .alert 与原生工具栏 Button、verify-simulator.sh 并发启动 149 竞态并更新 docs/agents/lessons.md。已在精简版 iPhone 17 Simulator（停用 119 项服务、重启耗时 29s 降至 2s，实录生成 1.2 MB WAV，人工目检 14 张 PNG 截图）与 avdslim Golden Snapshot koe-test-api35（3–4s 恢复、Metal -gpu host、1536 MB 低内存、实录生成 520 KB WAV，人工目检 14 张 PNG 截图）完整跑通 4 阶段 9 旅程，verify_mobile_e2e.py 四维校验退出码 0。本项仅覆盖模拟/仿真器自动化闭环，不等同于物理机或实体硬件验收；物理 iPhone/iPad、Android 与实体 D3200 验收继续由 #775 与 #777 追踪。",
           "title": "双端轻量验证底座、九旅程模拟/仿真器 E2E 实测与交互打磨（M9–M10）"
@@ -4624,17 +4743,17 @@
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单：iOS 物理 iPhone/iPad TestFlight Build 17 安装、Keychain 升级保留、实体 D3200 BLE、CoreBluetooth 杀进程后台唤醒、锁屏与 AirPods 媒控、Apple 本机语音与 iCloud Drive 文件验证。",
+              "note": "已收编至 #915：iOS 物理 iPhone/iPad TestFlight Build 17 安装、Keychain 升级保留、实体 D3200 BLE、CoreBluetooth 杀进程后台唤醒、锁屏与 AirPods 媒控、Apple 本机语音与 iCloud Drive 文件验证。",
               "ref": 775
             },
             {
               "kind": "issue",
-              "note": "开放真机验收单：物理 Android 15/16（16 KB 页大小）与 API 29-30 签名 Release APK（含 v2.7.1 官方自适应图标）安装与 GitHub 自更新、Keystore 持久化、实体 D3200 BLE 与前台通知栏控豆、真实 DocumentsUI 与外网云服务验证。",
+              "note": "已收编至 #915：物理 Android 15/16（16 KB 页大小）与 API 29-30 签名 Release APK（含 v2.7.1 官方自适应图标）安装与 GitHub 自更新、Keystore 持久化、实体 D3200 BLE 与前台通知栏控豆、真实 DocumentsUI 与外网云服务验证。",
               "ref": 777
             }
           ],
           "id": "mobile-physical-device-acceptance",
-          "next": "按 #775 通过 TestFlight（App ID 6837671016，Internal Team Build 17）完成物理 iPhone/iPad 硬件验收；按 #777 在物理 Android 15/16 与 API 29–30 设备（含 Pixel 11 Pro）升级安装 Koe-2.7.1-android-arm64.apk 并完成硬件验收。",
+          "next": "按 #775 通过 TestFlight（App ID 6837671016，Internal Team Build 17）完成物理 iPhone/iPad 硬件验收；按 #777 在物理 Android 15/16 与 API 29–30 设备（含 Pixel 11 Pro）升级安装 Koe-2.7.1-android-arm64.apk 并完成硬件验收；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "unverified",
           "summary": "双端功能齐平代码、单测与模拟/仿真器 9 旅程 E2E 均已通过，最新公开版 v2.7.1（构建 17）已完成 Android RSA-4096 v2 签名 APK 发布（Koe-2.7.1-android-arm64.apk，含官方自适应与 Material You 单色图标）与 iOS TestFlight 上传（App Store Connect App ID 6837671016，Build 16 与 Build 17 已推送至 Internal Team），但物理移动设备硬件验收仍未执行（保持 unverified）。iOS 侧（#775）待在物理 iPhone/iPad 验证 TestFlight Build 17 安装与 Keychain 升级保留、真实 soundcore Work（D3200）BLE 发现/实时录停/离线取回、杀进程后 CoreBluetooth willRestoreState 后台唤醒、锁屏与控制中心/AirPods 媒控按键、物理麦克风与 Apple 本机语音识别、iCloud Drive 文件提供商以及真实外网 Qwen/DeepSeek 调用；Android 侧（#777）待在物理 Android 15/16（16 KB 页大小，含构建时未 USB 连接的 Pixel 11 Pro）与 API 29–30 设备验证已发布签名 APK 安装与 GitHub 自更新、Android Keystore AES-256-GCM 凭据保留、实体 D3200 BLE 与前台通知栏暂停续录、物理麦克风/蓝牙路由与 AudioFocus 打断、真实 DocumentsUI 跨目录读写以及真实外网 Qwen/DeepSeek 调用。",
           "title": "移动端物理真机硬件验收与签装发行（iOS #775 / Android #777）"
@@ -4674,7 +4793,7 @@
             }
           ],
           "id": "host-contracts-v2",
-          "next": "物理设备上的蓝牙、音频与生命周期继续跟踪 iOS #775、Android #777。",
+          "next": "物理设备上的蓝牙、音频与生命周期继续跟踪 iOS #775、Android #777；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "Rust Runtime 按 8 个领域目录组织状态、处理与投影。macOS 渲染层为 KoeMacUI，iOS 复用无 UI 的 KoeAppleCore，Android 通过 JNI 接入同一 Host API。契约测试核对 Rust、C 头文件、Swift 和 Kotlin 的命令、事件、类型与字节上限。C ABI v2 共导出 16 个符号。",
           "title": "统一运行时目录与三端宿主契约"
@@ -4703,7 +4822,7 @@
             },
             {
               "kind": "issue",
-              "note": "三端真机诊断包导出交互与系统分享面板核验工单。",
+              "note": "三端真机诊断包导出交互与系统分享面板核验工单（已收编至滚动总单 #915）。",
               "ref": 829
             }
           ],
@@ -4766,7 +4885,7 @@
             }
           ],
           "id": "backend-hardening-perf-and-deslop-ratchet",
-          "next": "代码与自动化契约门禁已合入 main 并通过 verify-koe 全链路验证；涉及实体 D3200、macOS 权限隔离与移动端千段长会触控的步骤按 #850 独立验收。",
+          "next": "代码与自动化契约门禁已合入 main 并通过 verify-koe 全链路验证；涉及实体 D3200、macOS 权限隔离与移动端千段长会触控的步骤按 #850 独立验收；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
           "summary": "PR #851（7f17115）解耦历史持久化纪要恢复校验（RestoreMinutes）与在线词法接地规则、保留负百分比极性、阻断回收站/部分清除记录外泄至云端问答历史、擦除诊断端点路径、阻止未完成 BLE 前缀提前删除设备源文件（256 MiB Opus 上限与连续切片校验）、补齐仅系统音崩溃恢复并绑定 MCP PendingAsk(message_id, scope) 令牌。PR #852（9c8f60e）为 VersionedRecords 引入单记录 Arc<ProductRecord> 写时复制（30 万分段内存事务 p50 提速 205.6x、空事务 114.9x）、重转写 clone_audio 零缓冲克隆（192 MiB WAV 峰值 RSS 降低 98.32%）、导航快照 RawValue 预序列化片段缓存（2500 条记录切换 p50 提速 2.76x–3.14x）以及 macOS/iOS 长转写 LazyVStack 按需挂载（1200 段挂载节点从 1200 降至 9）与 C ABI 零拷贝解码。PR #853（8af2811）消除 5 处 Rust 模块环、1 处 9 节点桥接缠结与 2 处 CLI 字段泄露（deslop-please 原始诊断从 53 降至 39），净减 40 行 Rust 胶水代码，并在 scripts/verify-local.sh 接入 .deslop-please.allow 自动门禁。",
           "title": "后端稳定性硬化、大工作区性能优化与 Rust 结构解耦门禁（#851–#853）"
@@ -4786,7 +4905,7 @@
             }
           ],
           "id": "later-platforms",
-          "next": "先完成双端物理真机硬件验收（#775/#777），再按需评估明确延后的 iOS ActivityKit 灵动岛，并推进跨端直传互通、屏幕采集、Google 写回与 ACP。",
+          "next": "先完成双端物理真机硬件验收（#775/#777），再按需评估明确延后的 iOS ActivityKit 灵动岛，并推进跨端直传互通、屏幕采集、Google 写回与 ACP；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "planned",
           "summary": "iOS 与 Android 的 Phase 0 至 Phase 2 跨端底座与原生骨架、双端 Phase 3A–3E 核心适配层、M1–M8 全功能齐平与后台/自适应能力（含 iOS Apple 本机语音识别、iPad 分栏、CoreBluetooth 后台状态恢复、锁屏媒控与 Android 宽屏双栏）、M9–M10 双端轻量九旅程模拟/仿真器 E2E 闭环以及 v2.7.0/v2.7.1（构建 16/17）三端发布交付（Android 签名 APK 已发布并统一官方自适应图标、iOS TestFlight App ID 6837671016 Internal Team 已上传 Build 16 与 Build 17）均已转入对应分组追踪。移动端尚未完成项为物理真机硬件验收（#775/#777）以及明确延后的 iOS ActivityKit 灵动岛。屏幕采集、Mac 与移动端直传互通（#14/#149/#150）、Google 写回与 ACP 仍未实现（planned）。",
           "title": "移动端与尚未接入能力"
@@ -4858,7 +4977,8 @@
       863,
       871,
       877,
-      879
+      879,
+      915
     ],
     "pulls": [
       589,
@@ -5041,7 +5161,12 @@
       906,
       907,
       908,
-      909
+      909,
+      910,
+      911,
+      912,
+      913,
+      914
     ],
     "reviewed_pulls": [
       904,
