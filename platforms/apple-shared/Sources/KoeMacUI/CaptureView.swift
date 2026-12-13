@@ -2,7 +2,7 @@ import SwiftUI
 
 public struct CaptureView: View {
     let store: HostSessionStore
-    @State private var showCompatibleBean = false
+    @State private var showSecondaryDji = false
 
     public init(store: HostSessionStore) { self.store = store }
 
@@ -11,35 +11,34 @@ public struct CaptureView: View {
     private var capture: CaptureStudioSnapshot { store.captureStudio.studio }
     private var isRecordingLocked: Bool { store.captureStudio.isRecordingLocked }
 
-    static func shouldExpandCompatibleBean(
-        deviceConnected: Bool,
+    static func shouldExpandSecondaryDji(
+        djiConnected: Bool,
         selectedSource: String,
-        hasOfflineFiles: Bool
+        hasMountedVolumes: Bool
     ) -> Bool {
-        deviceConnected || selectedSource == "bean" || hasOfflineFiles
+        djiConnected || selectedSource == "dji" || hasMountedVolumes
     }
 
-    private var shouldAutoExpandBean: Bool {
-        Self.shouldExpandCompatibleBean(
-            deviceConnected: device.connected,
+    private var shouldAutoExpandDji: Bool {
+        Self.shouldExpandSecondaryDji(
+            djiConnected: dji.connected,
             selectedSource: capture.selectedSource,
-            hasOfflineFiles: !device.files.isEmpty
+            hasMountedVolumes: !dji.volumes.isEmpty
         )
     }
 
     public var body: some View {
         VStack(alignment: .leading, spacing: 24) {
+            primaryBeanSectionCard
             sourceSelectionDeck
-            compatibleBeanSectionCard
+            secondaryDjiSectionCard
             localAudioStorageCard
         }
         .onAppear {
-            showCompatibleBean = shouldAutoExpandBean
+            showSecondaryDji = shouldAutoExpandDji
         }
-        .onChange(of: shouldAutoExpandBean) { _, shouldExpand in
-            if shouldExpand {
-                showCompatibleBean = true
-            }
+        .onChange(of: shouldAutoExpandDji) { _, shouldExpand in
+            showSecondaryDji = shouldExpand
         }
     }
 
@@ -72,7 +71,7 @@ public struct CaptureView: View {
                         }
                     }
                     Spacer()
-                    Text("自动优先级：DJI Mic Mini 2S > 蓝牙与本机麦克风 > 兼容录音豆。")
+                    Text("自动优先级：Soundcore Work 录音豆 > DJI Mic Mini 2S > 蓝牙/USB 与本机麦克风。")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
                         .multilineTextAlignment(.trailing)
@@ -80,20 +79,11 @@ public struct CaptureView: View {
                 }
                 Divider().overlay(AppColors.border)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("专属硬件：DJI Mic Mini 2S").font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textMuted)
-                    djiSourceCard
-                    if dji.isVisible {
-                        DjiDeviceDetails(store: store, dji: dji, showHeader: false)
-                            .padding(AppSpacing.md)
-                            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
-                    }
-                }
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Mac 蓝牙与本机麦克风").font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textMuted)
+                    Text("Mac 蓝牙、USB 与本机麦克风").font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.textMuted)
                     if capture.inputs.isEmpty {
                         fallbackSystemDefaultCard
                     } else if macInputs.isEmpty {
-                        Text("当前未检测到其他蓝牙或本机麦克风；请取出 DJI 发射器，或接入其他麦克风。")
+                        Text("当前未检测到其他蓝牙、USB 或本机麦克风；可连接录音豆或接入其他麦克风。")
                             .font(.system(size: AppFontSizes.xs))
                             .foregroundStyle(AppColors.textMuted)
                     } else {
@@ -180,23 +170,55 @@ public struct CaptureView: View {
         }
     }
 
-    private var compatibleBeanSectionCard: some View {
+    private var primaryBeanSectionCard: some View {
+        let batteryBadge = device.connected
+            ? [device.batteryPercent.map { "\($0)%" }, device.boxBatteryPercent.map { "仓 \($0)%" }]
+                .compactMap { $0 }
+                .joined(separator: " ")
+            : ""
+        return KoeCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Label("主用硬件（Soundcore Work 录音豆）", systemImage: "waveform.badge.mic")
+                        .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .foregroundStyle(AppColors.textPrimary)
+                    KoeBadge(device.state, tint: device.connected ? AppColors.success : AppColors.textMuted)
+                    if !batteryBadge.isEmpty {
+                        KoeBadge(batteryBadge, tint: AppColors.textSecondary)
+                    }
+                    if !device.files.isEmpty {
+                        KoeBadge("\(device.files.count) 条离线文件", tint: AppColors.textMuted)
+                    }
+                    Spacer()
+                }
+                beanSourceCard
+                Divider().overlay(AppColors.border)
+                offlineFilesSection
+            }
+        }
+    }
+
+    private var secondaryDjiSectionCard: some View {
         KoeCard {
-            DisclosureGroup(isExpanded: $showCompatibleBean) {
-                VStack(alignment: .leading, spacing: 14) {
-                    beanSourceCard
-                    Divider().overlay(AppColors.border)
-                    offlineFilesSection
+            DisclosureGroup(isExpanded: $showSecondaryDji) {
+                VStack(alignment: .leading, spacing: 12) {
+                    djiSourceCard
+                    DjiDeviceDetails(store: store, dji: dji, showHeader: false)
+                        .padding(AppSpacing.md)
+                        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
                 }
                 .padding(.top, 12)
             } label: {
                 HStack(spacing: 8) {
-                    Label("兼容硬件（录音豆）", systemImage: "waveform.badge.mic")
+                    Label("桌面与双人硬件（DJI Mic Mini 2S）", systemImage: "mic.badge.plus")
                         .font(.system(size: AppFontSizes.md, weight: .medium))
                         .foregroundStyle(AppColors.textPrimary)
-                    KoeBadge(device.state, tint: device.connected ? AppColors.success : AppColors.textMuted)
-                    if !device.files.isEmpty {
-                        KoeBadge("\(device.files.count) 条离线文件", tint: AppColors.textMuted)
+                    KoeBadge(dji.displayStatus, tint: dji.statusColor)
+                    if !dji.volumes.isEmpty {
+                        let pending = dji.volumes.reduce(0) { $0 + $1.pendingCount }
+                        if pending > 0 {
+                            KoeBadge("\(pending) 段待导入", tint: AppColors.info)
+                        }
                     }
                     Spacer()
                 }
@@ -213,10 +235,10 @@ public struct CaptureView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(device.deviceName).font(.system(size: AppFontSizes.sm, weight: .medium))
-                        KoeBadge("录音豆")
+                        KoeBadge("录音豆", tint: AppColors.accent)
                         KoeBadge(device.state, tint: device.connected ? AppColors.success : AppColors.textMuted)
                     }
-                    Text("兼容硬件：手动指定录音豆后可实时收音，按侧键默认记入随心闪记。")
+                    Text("随身一等硬件：连接且空闲时默认优先使用，单按侧键静默启录，支持机载离线录音同步。")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
                 }
@@ -338,7 +360,7 @@ public struct CaptureView: View {
                 }
             } else {
                 HStack {
-                    Text("未连接录音豆。如需使用兼容硬件录音豆，可在此发起蓝牙连接。")
+                    Text("未连接录音豆。放入充电仓长按 2 秒可在此发起蓝牙连接。")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
                     Spacer()

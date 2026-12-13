@@ -62,6 +62,10 @@ data class ModePickerCardSnapshot(
 
 @Serializable
 data class ModePickerSnapshot(
+    val primaryHardwareKind: String = "system",
+    val primaryHardwareTitle: String = "Android 麦克风",
+    val primaryHardwareBadge: String = "本机",
+    val secondaryDjiReady: Boolean = false,
     val sourceLabel: String = "Android 麦克风",
     val sourceBadge: String = "本机",
     val djiState: String = "disconnected",
@@ -71,7 +75,6 @@ data class ModePickerSnapshot(
     val djiImportVolumeId: String? = null,
     val djiImporting: Boolean = false,
     val canSwitchToDji: Boolean = false,
-    val showBeanControls: Boolean = false,
     val beanBadge: String = "录音豆 未连接",
     val beanBadgeTone: String = "muted",
     val beanControlOwner: String = "android",

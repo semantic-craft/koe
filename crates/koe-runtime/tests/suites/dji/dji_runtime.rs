@@ -770,7 +770,7 @@ fn auto_switches_from_docked_dji_to_physical_mic_despite_loopback_default() {
     let ready = packet(&mut rt, &tx(false));
     assert_eq!(ready["capture"]["selectedSource"], "dji");
     let docked = packet(&mut rt, &tx(true));
-    assert_eq!(docked["capture"]["selectedSource"], "input:builtin");
+    assert_eq!(docked["capture"]["selectedSource"], "input:usb");
     assert_eq!(docked["capture"]["canStart"], true);
 }
 
@@ -779,13 +779,13 @@ fn dji_first_auto_priority_and_anti_record_air_guard() {
     let tmp = Temp::new();
     let mut rt = KoeRuntime::open(&tmp.0).unwrap();
 
-    // Sync DJI USB RX + AirPods BT + Built-in mic, connect bean and DJI RX (no TX awake yet).
     send(
         &mut rt,
         json!({
             "type": "sync_audio_inputs",
             "inputs": [
                 {"id": "2CA3:4015", "name": "Wireless Mic Rx", "transport": "usb", "isDefault": true},
+                {"id": "shure-usb", "name": "Shure MV7", "transport": "usb", "isDefault": false},
                 {"id": "builtin", "name": "MacBook Pro 麦克风", "transport": "built_in", "isDefault": false},
                 {"id": "airpods", "name": "AirPods Pro", "transport": "bluetooth", "isDefault": false}
             ]
@@ -795,12 +795,50 @@ fn dji_first_auto_priority_and_anti_record_air_guard() {
     send(&mut rt, json!({"type": "dji_usb_connected", "productId": 16405}));
     let rx_only = packet(&mut rt, &RX);
 
-    // Priority: DJI (not audio_ready -> avoided) > Bluetooth > Built-in > Bean.
-    assert_eq!(rx_only["capture"]["selectedSource"], "input:airpods");
+    assert_eq!(rx_only["capture"]["selectedSource"], "bean");
     assert_eq!(rx_only["capture"]["canStart"], true);
+    assert_eq!(rx_only["workspaces"]["picker"]["primaryHardwareKind"], "bean");
+    assert_eq!(rx_only["workspaces"]["picker"]["secondaryDjiReady"], true);
 
-    // Remove Bluetooth -> falls back to Built-in (still beats bean, still avoids DJI).
+    let both_ready = packet(&mut rt, &tx(false));
+    assert_eq!(both_ready["capture"]["selectedSource"], "bean");
+    assert_eq!(both_ready["workspaces"]["picker"]["primaryHardwareKind"], "bean");
+    assert_eq!(both_ready["workspaces"]["picker"]["secondaryDjiReady"], true);
+    assert_eq!(both_ready["workspaces"]["picker"]["canSwitchToDji"], true);
+
+    let dji_when_bean_offline = send(&mut rt, json!({"type": "device_disconnect"}));
+    assert_eq!(dji_when_bean_offline["capture"]["selectedSource"], "dji");
+    assert_eq!(dji_when_bean_offline["capture"]["selectedInputId"], "2CA3:4015");
+    assert_eq!(dji_when_bean_offline["capture"]["selectedBadge"], "DJI 专属");
+    assert_eq!(dji_when_bean_offline["capture"]["canStart"], true);
+    assert_eq!(
+        dji_when_bean_offline["workspaces"]["picker"]["primaryHardwareKind"],
+        "dji"
+    );
+    assert_eq!(
+        dji_when_bean_offline["workspaces"]["picker"]["secondaryDjiReady"],
+        false
+    );
+
+    let docked_with_bt = packet(&mut rt, &tx(true));
+    assert_eq!(docked_with_bt["capture"]["selectedSource"], "input:airpods");
+    assert_eq!(docked_with_bt["capture"]["canStart"], true);
+
     let no_bt = send(
+        &mut rt,
+        json!({
+            "type": "sync_audio_inputs",
+            "inputs": [
+                {"id": "2CA3:4015", "name": "Wireless Mic Rx", "transport": "usb", "isDefault": true},
+                {"id": "shure-usb", "name": "Shure MV7", "transport": "usb", "isDefault": false},
+                {"id": "builtin", "name": "MacBook Pro 麦克风", "transport": "built_in", "isDefault": false}
+            ]
+        }),
+    );
+    assert_eq!(no_bt["capture"]["selectedSource"], "input:shure-usb");
+    assert_eq!(no_bt["capture"]["canStart"], true);
+
+    let no_usb = send(
         &mut rt,
         json!({
             "type": "sync_audio_inputs",
@@ -810,10 +848,10 @@ fn dji_first_auto_priority_and_anti_record_air_guard() {
             ]
         }),
     );
-    assert_eq!(no_bt["capture"]["selectedSource"], "input:builtin");
-    assert_eq!(no_bt["capture"]["canStart"], true);
+    assert_eq!(no_usb["capture"]["selectedSource"], "input:builtin");
+    assert_eq!(no_usb["capture"]["canStart"], true);
 
-    // Remove Built-in so only avoided DJI RX exists while bean is connected -> falls back to bean.
+    connect_bean(&mut rt, "bean-only-dji", "soundcore Work (CC:A3)");
     let only_dji_with_bean = send(
         &mut rt,
         json!({
@@ -826,12 +864,10 @@ fn dji_first_auto_priority_and_anti_record_air_guard() {
     assert_eq!(only_dji_with_bean["capture"]["selectedSource"], "bean");
     assert_eq!(only_dji_with_bean["capture"]["canStart"], true);
 
-    // Disconnect bean while only avoided DJI RX exists -> avoid_dji blocks recording air!
     let blocked_air = send(&mut rt, json!({"type": "device_disconnect"}));
     assert_eq!(blocked_air["capture"]["selectedSource"], "system_default");
     assert_eq!(blocked_air["capture"]["canStart"], false);
 
-    // Manually selecting system_default when DJI RX is the only/default input with TX docked must NOT bypass avoid_dji!
     let manual_sys_default_blocked = send(
         &mut rt,
         json!({"type": "select_capture_source", "source": "system_default"}),
@@ -847,36 +883,17 @@ fn dji_first_auto_priority_and_anti_record_air_guard() {
     assert_eq!(manual_sys_default_blocked["capture"]["canStart"], false);
     send(&mut rt, json!({"type": "select_capture_source", "source": "auto"}));
 
-    // Re-add Built-in, AirPods, and Bean, then wake DJI TX -> DJI wins over everything!
-    send(
-        &mut rt,
-        json!({
-            "type": "sync_audio_inputs",
-            "inputs": [
-                {"id": "2CA3:4015", "name": "Wireless Mic Rx", "transport": "usb", "isDefault": true},
-                {"id": "builtin", "name": "MacBook Pro 麦克风", "transport": "built_in", "isDefault": false},
-                {"id": "airpods", "name": "AirPods Pro", "transport": "bluetooth", "isDefault": false}
-            ]
-        }),
-    );
     connect_bean(&mut rt, "bean-2", "soundcore Work (CC:A3)");
-    let dji_ready = packet(&mut rt, &tx(false));
-    assert_eq!(dji_ready["capture"]["selectedSource"], "dji");
-    assert_eq!(dji_ready["capture"]["selectedInputId"], "2CA3:4015");
-    assert_eq!(dji_ready["capture"]["selectedBadge"], "DJI 专属");
-    assert_eq!(dji_ready["capture"]["canStart"], true);
-    assert_eq!(dji_ready["capture"]["canIncludeSystemAudio"], true);
-
-    // Manual DJI selection obeys anti-record-air when TX docks into case.
+    packet(&mut rt, &tx(false));
     let manual_dji = send(&mut rt, json!({"type": "select_capture_source", "source": "dji"}));
     assert_eq!(manual_dji["capture"]["selectedSource"], "dji");
     assert_eq!(manual_dji["capture"]["selectionMode"], "manual");
     assert_eq!(manual_dji["capture"]["canStart"], true);
+    assert_eq!(manual_dji["capture"]["canIncludeSystemAudio"], true);
     let docked_manual = packet(&mut rt, &tx(true));
     assert_eq!(docked_manual["capture"]["selectedSource"], "dji");
     assert_eq!(docked_manual["capture"]["canStart"], false);
 
-    // Manual bean selection remains compatible when connected.
     let manual_bean = send(&mut rt, json!({"type": "select_capture_source", "source": "bean"}));
     assert_eq!(manual_bean["capture"]["selectedSource"], "bean");
     assert_eq!(manual_bean["capture"]["selectionMode"], "manual");
@@ -890,7 +907,6 @@ fn mode_picker_projects_dji_ready_case_mounted_and_disconnected_states() {
     let case_root = Temp::new();
     let mut rt = KoeRuntime::open(&tmp.0).unwrap();
 
-    // State (c): DJI disconnected, bean disconnected -> neutral DJI guidance, bean controls hidden.
     let disconnected = send(
         &mut rt,
         json!({
@@ -904,13 +920,15 @@ fn mode_picker_projects_dji_ready_case_mounted_and_disconnected_states() {
     assert_eq!(picker["djiState"], "disconnected");
     assert_eq!(picker["djiBadge"], "DJI 未连接");
     assert_eq!(picker["djiBadgeTone"], "muted");
-    assert_eq!(picker["showBeanControls"], false);
+    assert_eq!(picker["primaryHardwareKind"], "system");
+    assert_eq!(picker["primaryHardwareTitle"], "MacBook Pro 麦克风");
+    assert_eq!(picker["primaryHardwareBadge"], "本机内置");
+    assert_eq!(picker["secondaryDjiReady"], false);
     assert_eq!(
         picker["guidanceText"],
-        "插入 DJI 接收器实时收音，或插入充电仓导入离线录音"
+        "当前使用「MacBook Pro 麦克风」，可连接录音豆随身记录，或直接打开下方模式开关。"
     );
 
-    // State (a): DJI RX ready -> green badge, online TX battery summary, DJI-first guidance.
     send(
         &mut rt,
         json!({
@@ -941,7 +959,6 @@ fn mode_picker_projects_dji_ready_case_mounted_and_disconnected_states() {
         "DJI Mic Mini 2S 已就绪，可打开下方模式开关，或按 TX 电源键独立内录后回仓导入"
     );
 
-    // Switching manually to built-in while DJI RX is ready surfaces quick-switch back to DJI.
     let manual_builtin = send(
         &mut rt,
         json!({"type": "select_capture_source", "source": "input:builtin"}),
@@ -949,7 +966,6 @@ fn mode_picker_projects_dji_ready_case_mounted_and_disconnected_states() {
     assert_eq!(manual_builtin["workspaces"]["picker"]["canSwitchToDji"], true);
     send(&mut rt, json!({"type": "select_capture_source", "source": "auto"}));
 
-    // State (b): TX docks into charging case and case volume mounts -> blue badge + import metadata + fallback mic guidance.
     packet(&mut rt, &tx(true));
     let wav_rel = "TX_MIC001_20261206_100000/TX01_MIC001_20261206_100000_orig.wav";
     let mounted = send(
@@ -985,16 +1001,25 @@ fn mode_picker_projects_dji_ready_case_mounted_and_disconnected_states() {
         picker["guidanceText"]
     );
 
-    // Unmount case and disconnect DJI, then connect bean -> bean controls appear cleanly.
     send(&mut rt, json!({"type": "dji_volumes_changed", "volumes": []}));
     send(&mut rt, json!({"type": "dji_usb_disconnected"}));
     connect_bean(&mut rt, "bean-picker", "soundcore Work (63:9D)");
     let bean_connected = rt.snapshot(NOW);
     let picker = &bean_connected["workspaces"]["picker"];
     assert_eq!(picker["djiState"], "disconnected");
-    assert_eq!(picker["showBeanControls"], true);
-    assert_eq!(picker["canSwitchToBean"], true);
+    assert_eq!(picker["primaryHardwareKind"], "bean");
+    assert_eq!(picker["primaryHardwareTitle"], "soundcore Work (63:9D)");
+    assert_eq!(picker["primaryHardwareBadge"], "录音豆 已连接");
+    assert_eq!(picker["secondaryDjiReady"], false);
+    assert_eq!(picker["canSwitchToBean"], false);
     assert_eq!(picker["beanBadge"], "录音豆 已连接");
+
+    let manual_mac = send(
+        &mut rt,
+        json!({"type": "select_capture_source", "source": "input:builtin"}),
+    );
+    assert_eq!(manual_mac["workspaces"]["picker"]["primaryHardwareKind"], "bean");
+    assert_eq!(manual_mac["workspaces"]["picker"]["canSwitchToBean"], true);
 }
 
 #[test]

@@ -25,6 +25,12 @@ extension KoeAppDelegate {
 
     func addCaptureItems(to menu: NSMenu) {
         if let capture = store?.activeCapture {
+            if capture.actions.contains(.pause) {
+                addAction("暂停当前录音", #selector(pauseCurrentCapture), to: menu)
+            }
+            if capture.actions.contains(.resume) {
+                addAction("继续当前录音", #selector(resumeCurrentCapture), to: menu)
+            }
             if capture.actions.contains(.end) {
                 if capture.phase == "recording" {
                     addAction("标记重点", #selector(markActiveCapture), to: menu)
@@ -32,8 +38,9 @@ extension KoeAppDelegate {
                 addAction("结束当前录音", #selector(endCurrentCapture), to: menu)
             }
         } else {
-            addAction("开始会议（自动带系统音频）", #selector(startSystemAudioMeeting), to: menu)
             addAction("记一条闪记", #selector(startQuickNote), to: menu)
+            addAction("开启全天听记", #selector(startAllDay), to: menu)
+            addAction("开始会议（自动带系统音频）", #selector(startSystemAudioMeeting), to: menu)
         }
         if store?.djiSlice.volumes.contains(where: { $0.pendingCount > 0 && !$0.importing }) == true {
             addAction("导入充电仓新录音", #selector(importPendingCaseRecordings), to: menu)
@@ -41,22 +48,39 @@ extension KoeAppDelegate {
     }
 
     var hardwareStatusTitle: String {
-        if let dji = store?.djiSlice {
+        let picker = store?.today.picker
+        let djiStatus: String? = {
+            guard let dji = store?.djiSlice else { return nil }
             if !dji.volumes.isEmpty { return "DJI 充电仓已挂载" }
-            if dji.connected {
-                let picker = store?.today.picker
-                let summary = picker?.djiState == "rx_ready" ? picker?.djiSummary : picker?.djiBadge
-                let channel: String?
-                switch dji.rxChannelMode {
-                case "mono": channel = "单声道"
-                case "stereo": channel = "双人立体声"
-                case "quadraphonic": channel = "四声道"
-                default: channel = nil
-                }
-                return [dji.deviceName ?? "DJI Mic Mini 2S", summary, channel].compactMap { $0 }.joined(separator: "  |  ")
+            guard dji.connected else { return nil }
+            let summary = picker?.djiState == "rx_ready" ? picker?.djiSummary : picker?.djiBadge
+            let channel: String? = switch dji.rxChannelMode {
+            case "mono": "单声道"
+            case "stereo": "双人立体声"
+            case "quadraphonic": "四声道"
+            default: nil
             }
+            return [dji.deviceName ?? "DJI Mic Mini 2S", summary, channel].compactMap { $0 }.joined(separator: "  |  ")
+        }()
+
+        if let device = store?.device, device.connected {
+            let beanText = [
+                picker?.beanBadge ?? "录音豆 已连接",
+                device.batteryPercent.map { "\($0)%" }
+            ]
+            .compactMap { $0 }
+            .joined(separator: " ")
+            if let djiStatus {
+                return "\(beanText)  |  \(djiStatus)"
+            }
+            return beanText
         }
-        if store?.device.connected == true { return store?.today.picker?.beanBadge ?? "录音豆 已连接" }
+        if let djiStatus {
+            return djiStatus
+        }
+        if picker?.beanControlOwner == "phone" {
+            return "录音豆 已让出给手机"
+        }
         return "本机音源"
     }
 
@@ -69,6 +93,9 @@ extension KoeAppDelegate {
 
     @objc private func startSystemAudioMeeting() { store?.send(.startSystemAudioMeeting) }
     @objc private func startQuickNote() { store?.startCapture(.quickNote, stayOnPage: true) }
+    @objc private func startAllDay() { store?.startCapture(.allDay, stayOnPage: true) }
+    @objc private func pauseCurrentCapture() { store?.performCaptureAction(.pause) }
+    @objc private func resumeCurrentCapture() { store?.performCaptureAction(.resume) }
     @objc private func markActiveCapture() { store?.send(.markActiveCapture) }
     @objc private func endCurrentCapture() { store?.performCaptureAction(.end) }
     @objc private func importPendingCaseRecordings() {

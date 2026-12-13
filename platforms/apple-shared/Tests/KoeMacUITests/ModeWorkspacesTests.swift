@@ -18,10 +18,13 @@ struct ModeWorkspacesTests {
         #expect(workspaces.picker.beanBadge == "录音豆 未连接")
         #expect(workspaces.picker.canConnectBean == true)
         #expect(workspaces.picker.canSwitchToBean == false)
-        #expect(workspaces.picker.showBeanControls == false)
+        #expect(workspaces.picker.primaryHardwareKind == "system")
+        #expect(workspaces.picker.primaryHardwareTitle == "系统默认麦克风")
+        #expect(workspaces.picker.primaryHardwareBadge == "系统默认")
+        #expect(workspaces.picker.secondaryDjiReady == false)
         #expect(workspaces.picker.djiState == "disconnected")
         #expect(workspaces.picker.djiBadge == "DJI 未连接")
-        #expect(workspaces.picker.guidanceText == "插入 DJI 接收器实时收音，或插入充电仓导入离线录音")
+        #expect(workspaces.picker.guidanceText == "当前使用「系统默认麦克风」，可连接录音豆随身记录，或直接打开下方模式开关。")
         _ = TodayView(store: store).body
         #expect(!workspaces.quickNote.mcpReadNote.isEmpty)
 

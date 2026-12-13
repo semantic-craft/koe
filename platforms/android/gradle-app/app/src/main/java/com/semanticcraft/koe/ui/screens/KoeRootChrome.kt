@@ -60,31 +60,28 @@ internal fun DeviceStatusPill(
     val connected = device.connected
     val phase = device.phase
     val batteryPercent = device.batteryPercent
-    val dji = today.picker?.takeIf { it.djiState != "disconnected" }
+    val isReleased = today.beanControlState == "released"
+    val dji = today.picker?.takeIf {
+        !connected && phase == "disconnected" && !isReleased && it.djiState != "disconnected"
+    }
+    val isBeanBadge = dji == null
     val colors = KoeTheme.colors
     val label = when {
         dji != null -> if (dji.djiBadge.startsWith("DJI")) dji.djiBadge else "DJI ${dji.djiBadge}"
+        isReleased -> "录音豆 已让出"
         connected && batteryPercent != null -> "录音豆 ${batteryPercent}%"
         connected -> "录音豆 已连接"
-        else -> "本机音源"
+        phase != "disconnected" -> "录音豆 连接中"
+        else -> "录音豆"
     }
     val dotColor = when {
         dji != null -> if (dji.djiBadgeTone == "warning") colors.warning else colors.success
+        isReleased -> colors.textMuted
         connected -> colors.success
         phase == "disconnected" -> colors.textMuted
         else -> colors.warning
     }
-
-    Surface(
-        onClick = onClick,
-        shape = KoeShapes.pill,
-        color = colors.bgSubtle,
-        border = BorderStroke(0.5.dp, colors.border),
-        modifier = Modifier
-            .minimumInteractiveComponentSize()
-            .heightIn(min = 36.dp)
-            .testTag("device-status-pill"),
-    ) {
+    val content: @Composable () -> Unit = {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -100,6 +97,30 @@ internal fun DeviceStatusPill(
                 maxLines = 1,
             )
         }
+    }
+
+    if (isBeanBadge) {
+        Surface(
+            onClick = onClick,
+            shape = KoeShapes.pill,
+            color = colors.bgSubtle,
+            border = BorderStroke(0.5.dp, colors.border),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .heightIn(min = 36.dp)
+                .testTag("device-status-pill"),
+            content = content,
+        )
+    } else {
+        Surface(
+            shape = KoeShapes.pill,
+            color = colors.bgSubtle,
+            border = BorderStroke(0.5.dp, colors.border),
+            modifier = Modifier
+                .heightIn(min = 36.dp)
+                .testTag("device-status-pill"),
+            content = content,
+        )
     }
 }
 

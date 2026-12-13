@@ -192,25 +192,61 @@ class KoeComposeUiTest {
     }
 
     @Test
-    fun devicePillPrefersMountedDjiAndFallsBackToLocalInput() {
+    fun devicePillPrefersBeanPrimaryAndBlocksBeanSheetOnDjiBadge() {
         val fixture = HostJson.json.decodeFromString(HostSnapshot.serializer(), loadRichFixtureJson())
         val workspaces = requireNotNull(fixture.workspaces)
-        val mounted = fixture.copy(workspaces = workspaces.copy(
-            picker = workspaces.picker.copy(djiState = "case_mounted", djiBadge = "充电仓已挂载"),
-        ))
         val store = HostSessionStore("/tmp/koe-pill", bridge = FakeUiBridgeClient(), allowDebugFixture = true)
         fun show(snapshot: HostSnapshot) = assertTrue(store.loadDebugSnapshotFixtureJson(
             HostJson.json.encodeToString(HostSnapshot.serializer(), snapshot),
         ))
-        show(mounted)
-        composeRule.setContent { KoeTheme { DeviceStatusPill(store) {} } }
+
+        var pillClicks = 0
+        val beanAndDji = fixture.copy(workspaces = workspaces.copy(
+            picker = workspaces.picker.copy(
+                primaryHardwareKind = "bean",
+                secondaryDjiReady = true,
+                djiState = "case_mounted",
+                djiBadge = "充电仓已挂载",
+            ),
+        ))
+        show(beanAndDji)
+        composeRule.setContent { KoeTheme { DeviceStatusPill(store) { pillClicks += 1 } } }
+        composeRule.onNodeWithText("录音豆 85%").assertIsDisplayed()
+        composeRule.onNodeWithTag("device-status-pill").performClick()
+        composeRule.runOnIdle { assertEquals(1, pillClicks) }
+
+        val mountedBeanOffline = beanAndDji.copy(
+            generation = beanAndDji.generation + 1,
+            device = fixture.device.copy(connected = false, phase = "disconnected"),
+            workspaces = workspaces.copy(
+                picker = workspaces.picker.copy(
+                    primaryHardwareKind = "dji",
+                    secondaryDjiReady = false,
+                    djiState = "case_mounted",
+                    djiBadge = "充电仓已挂载",
+                ),
+            ),
+        )
+        composeRule.runOnIdle { show(mountedBeanOffline) }
         composeRule.onNodeWithText("DJI 充电仓已挂载").assertIsDisplayed()
+        composeRule.onNodeWithTag("device-status-pill").performClick()
+        composeRule.runOnIdle { assertEquals(1, pillClicks) }
+
         composeRule.runOnIdle {
-            show(fixture.copy(generation = mounted.generation + 1, workspaces = workspaces.copy(
-                picker = workspaces.picker.copy(djiState = "disconnected"),
-            ), device = fixture.device.copy(connected = false)))
+            show(fixture.copy(
+                generation = mountedBeanOffline.generation + 1,
+                workspaces = workspaces.copy(
+                    picker = workspaces.picker.copy(
+                        primaryHardwareKind = "system",
+                        djiState = "disconnected",
+                    ),
+                ),
+                device = fixture.device.copy(connected = false, phase = "disconnected"),
+            ))
         }
-        composeRule.onNodeWithText("本机音源").assertIsDisplayed()
+        composeRule.onNodeWithText("录音豆").assertIsDisplayed()
+        composeRule.onNodeWithTag("device-status-pill").performClick()
+        composeRule.runOnIdle { assertEquals(2, pillClicks) }
     }
 
     @Test

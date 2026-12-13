@@ -294,15 +294,16 @@ impl CaptureHub {
         }
     }
 
-    pub(super) fn system_default_selection(
+    pub(super) fn system_audio_capable_selection(
         &self,
         dev: &crate::device::DeviceView<'_>,
         platform: &crate::host::platform::HostPlatformProfile,
         blocked: bool,
         bean_recording: bool,
     ) -> CaptureSelection {
-        self.selection_for_preference(
-            &CaptureSourcePreference::SystemDefault,
+        self.selection_for_preference_allowing_bean(
+            &CaptureSourcePreference::Auto,
+            false,
             dev,
             platform,
             blocked,
@@ -317,8 +318,9 @@ impl CaptureHub {
         blocked: bool,
         bean_recording: bool,
     ) -> CaptureSelection {
-        self.selection_for_preference(
+        self.selection_for_preference_allowing_bean(
             &self.studio.preference,
+            true,
             dev,
             platform,
             blocked,
@@ -326,9 +328,10 @@ impl CaptureHub {
         )
     }
 
-    fn selection_for_preference(
+    fn selection_for_preference_allowing_bean(
         &self,
         preference: &CaptureSourcePreference,
+        allow_bean_auto: bool,
         dev: &crate::device::DeviceView<'_>,
         platform: &crate::host::platform::HostPlatformProfile,
         blocked: bool,
@@ -360,7 +363,14 @@ impl CaptureHub {
         let avoid_dji = dev.dji_connected && !dev.dji_audio_ready;
         let available = || inputs.iter().filter(|i| !avoid_dji || !is_dji_mic_input(i));
         let resolve_auto = || -> (String, String, String, String) {
-            if let Some(dji) = inputs
+            if allow_bean_auto && bean_ready {
+                (
+                    "bean".into(),
+                    String::new(),
+                    device_name.clone(),
+                    "录音豆".into(),
+                )
+            } else if let Some(dji) = inputs
                 .iter()
                 .find(|i| dev.dji_audio_ready && is_dji_mic_input(i))
             {
@@ -370,29 +380,23 @@ impl CaptureHub {
                     dev.dji_display_name.clone(),
                     "DJI 专属".into(),
                 )
-            } else if let Some(input) = available()
-                .min_by_key(|i| {
-                    (
-                        is_virtual_loopback_input(i),
-                        i.transport != AudioInputTransport::Bluetooth,
-                        !i.is_default,
-                        i.transport != AudioInputTransport::BuiltIn,
-                    )
-                })
-                .filter(|i| !bean_ready || !is_virtual_loopback_input(i))
-            {
+            } else if let Some(input) = available().min_by_key(|i| {
+                (
+                    is_virtual_loopback_input(i),
+                    !matches!(
+                        i.transport,
+                        AudioInputTransport::Bluetooth | AudioInputTransport::Usb
+                    ),
+                    i.transport != AudioInputTransport::Bluetooth,
+                    !i.is_default,
+                    i.transport != AudioInputTransport::BuiltIn,
+                )
+            }) {
                 (
                     format!("input:{}", input.id),
                     input.id.clone(),
                     input.name.clone(),
                     transport_badge(input.transport, platform),
-                )
-            } else if bean_ready {
-                (
-                    "bean".into(),
-                    String::new(),
-                    device_name.clone(),
-                    "录音豆".into(),
                 )
             } else {
                 (

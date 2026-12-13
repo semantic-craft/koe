@@ -26,7 +26,6 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             playback.store = store
             capture.store = store
             localTranscription.store = store
-            lastLiveRecordId = nil
             store?.onSnapshotChanged = { [weak self] snapshot in
                 self?.applyLifecycle(device: snapshot.device, lifecycle: snapshot.lifecycle)
                 self?.syncStatusItemIcon(snapshot: snapshot)
@@ -36,7 +35,15 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                 flushBleOutbound: { [weak self] in self?.bluetoothBridge.flushOutboundFrames() },
                 flushDjiOutbound: { [weak self] in self?.djiHardware.flush($0) },
                 rescanDjiVolumes: { [weak self] in self?.djiHardware.rescanVolumes(completion: $0) },
-                resumeMicrophone: { [weak self] in self?.capture.resume() },
+                resumeMicrophone: { [weak self] in
+                    guard let self else { return }
+                    if self.store?.snapshot.microphone == nil, self.store?.snapshot.capture.activeSource == "bean" {
+                        self.store?.send(.captureAction(action: .resume))
+                        self.bluetoothBridge.flushOutboundFrames()
+                    } else {
+                        self.capture.resume()
+                    }
+                },
                 openExternalURL: { url in KoeAppDelegate.openValidatedExternalURL(url) },
                 revealPathInFinder: { [weak self] path in
                     let root = self?.store?.workspacePath ?? KoeMainEntry.workspacePath ?? HostSessionStore.defaultWorkspacePath()
@@ -75,7 +82,6 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private let defaultInputsProvider: () -> [MicrophoneInput]
     let capture: NativeCapture
     let localTranscription: NativeLocalTranscription
-    private var lastLiveRecordId: String?
     private let makeDefaultStore: @MainActor () -> HostSessionStore
     private var lastSyncedInputs: [HostAudioInputDescriptor]?
     private var lastSyncedAppMetadata: (version: String, build: String)?
@@ -342,11 +348,6 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         return true
     }
     private func applyLifecycle(device: DeviceSnapshot, lifecycle current: LifecycleSnapshot?) {
-        let liveRecordId = device.liveRecordId
-        if let liveRecordId, liveRecordId != lastLiveRecordId {
-            KoeWindowPresenter.presentPrimaryWorkspaceWindow()
-        }
-        lastLiveRecordId = liveRecordId
         bluetoothBridge.syncWithRuntimeDevice(device)
         bluetoothBridge.flushOutboundFrames()
         playback.tick()
@@ -517,14 +518,14 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         menu.addItem(.separator())
         addNavigationItems(to: menu)
         menu.addItem(.separator())
-        if let device, device.connected || isPhoneOwner || device.explicitDisconnectCount > 0
-            || !device.files.isEmpty || store?.today.captureSelectedSource == "bean" {
+        if store != nil {
             let beanMenu = NSMenu(title: "录音豆")
             beanMenu.autoenablesItems = false
             if isPhoneOwner {
                 addAction("连回 Mac 录音豆", #selector(scanFromMenu), to: beanMenu)
             } else {
-                addAction("查找录音豆", #selector(scanFromMenu), to: beanMenu)
+                let scanTitle = device?.connected == true ? "重新扫描录音豆" : "查找录音豆"
+                addAction(scanTitle, #selector(scanFromMenu), to: beanMenu)
                 let release = addAction("切回手机（释放控制权）", #selector(releaseBleControl), to: beanMenu)
                 release.isEnabled = store?.canReleaseToPhone == true
             }

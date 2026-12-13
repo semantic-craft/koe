@@ -32,6 +32,10 @@ pub(super) struct ModeWorkspacesDto<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ModePickerDto {
+    primary_hardware_kind: &'static str,
+    primary_hardware_title: String,
+    primary_hardware_badge: String,
+    secondary_dji_ready: bool,
     source_label: String,
     source_badge: String,
     dji_state: &'static str,
@@ -41,7 +45,6 @@ struct ModePickerDto {
     dji_import_volume_id: Option<String>,
     dji_importing: bool,
     can_switch_to_dji: bool,
-    show_bean_controls: bool,
     bean_badge: &'static str,
     bean_badge_tone: &'static str,
     bean_control_owner: &'static str,
@@ -280,7 +283,35 @@ impl KoeRuntime {
             && dji_ready
             && capture_selection.active_source.is_none()
             && capture_selection.source != "dji";
-        let show_bean_controls = dev.ble_connected && dji_state == "disconnected";
+        let dji_present = dji_state != "disconnected";
+        let bean_display_name = dev.ble_device_name.unwrap_or("Soundcore Work");
+        let (
+            primary_hardware_kind,
+            primary_hardware_title,
+            primary_hardware_badge,
+            secondary_dji_ready,
+        ) = if dev.ble_connected || capture_selection.source == "bean" {
+            (
+                "bean",
+                bean_display_name.to_string(),
+                bean_badge.to_string(),
+                dev.ble_connected && dji_present,
+            )
+        } else if dji_present {
+            (
+                "dji",
+                dev.dji_display_name.clone(),
+                dji_badge.to_string(),
+                false,
+            )
+        } else {
+            (
+                "system",
+                capture_selection.label.clone(),
+                capture_selection.badge.clone(),
+                false,
+            )
+        };
 
         let can_switch_to_bean = can_control
             && dev.ble_connected
@@ -384,7 +415,10 @@ impl KoeRuntime {
                 )
             }
         } else if is_macos {
-            "插入 DJI 接收器实时收音，或插入充电仓导入离线录音".into()
+            format!(
+                "当前使用「{}」，可连接录音豆随身记录，或直接打开下方模式开关。",
+                capture_selection.label
+            )
         } else {
             format!(
                 "当前使用 {}，可打开下方模式开关开始记录。",
@@ -448,6 +482,10 @@ impl KoeRuntime {
         ];
 
         ModePickerDto {
+            primary_hardware_kind,
+            primary_hardware_title,
+            primary_hardware_badge,
+            secondary_dji_ready,
             source_label: capture_selection.label.clone(),
             source_badge: capture_selection.badge.clone(),
             dji_state,
@@ -457,7 +495,6 @@ impl KoeRuntime {
             dji_import_volume_id,
             dji_importing,
             can_switch_to_dji,
-            show_bean_controls,
             bean_badge,
             bean_badge_tone,
             bean_control_owner: match owner {

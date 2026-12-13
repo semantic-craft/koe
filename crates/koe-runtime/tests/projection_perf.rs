@@ -542,11 +542,35 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
             "hits": [],
         })
     );
-    let mut legacy_initial = state.clone();
-    legacy_initial.as_object_mut().unwrap().remove("recordWindow");
-    legacy_initial.as_object_mut().unwrap().remove("recordSearch");
+    let strip_post_v2_additions = |mut snap: Value| -> Value {
+        let obj = snap.as_object_mut().unwrap();
+        obj.remove("recordWindow");
+        obj.remove("recordSearch");
+        if let Some(picker) = obj
+            .get_mut("workspaces")
+            .and_then(|w| w.get_mut("picker"))
+            .and_then(Value::as_object_mut)
+        {
+            picker.remove("primaryHardwareKind");
+            picker.remove("primaryHardwareTitle");
+            picker.remove("primaryHardwareBadge");
+            picker.remove("secondaryDjiReady");
+            picker.insert("showBeanControls".into(), json!(false));
+            picker.insert(
+                "guidanceText".into(),
+                json!("插入 DJI 接收器实时收音，或插入充电仓导入离线录音"),
+            );
+        }
+        snap
+    };
+    assert_eq!(state["workspaces"]["picker"]["primaryHardwareKind"], "system");
     assert_eq!(
-        snapshot_digest(legacy_initial),
+        state["workspaces"]["picker"]["primaryHardwareTitle"],
+        "系统默认麦克风"
+    );
+    assert_eq!(state["workspaces"]["picker"]["secondaryDjiReady"], false);
+    assert_eq!(
+        snapshot_digest(strip_post_v2_additions(state.clone())),
         "66d6c268cdafaff98a75a166769f416c6e90478438f8e1792d4adcf6c41e8c35"
     );
     let digest_initial = snapshot_digest(state);
@@ -580,11 +604,8 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         json!({"type":"create_note","title":"通知","text":"已保存"}),
     );
     assert_eq!(notice["notice"], "记录已保存");
-    let mut legacy_after_trash = state.clone();
-    legacy_after_trash.as_object_mut().unwrap().remove("recordWindow");
-    legacy_after_trash.as_object_mut().unwrap().remove("recordSearch");
     assert_eq!(
-        snapshot_digest(legacy_after_trash),
+        snapshot_digest(strip_post_v2_additions(state.clone())),
         "36df42e0819bc75e395297318ea2a386ceb03bbee169cafb8ecdf761393a9208"
     );
     let digest_after_trash = snapshot_digest(state);
@@ -595,11 +616,8 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
     );
     let error_state = snapshot(&rt);
     assert!(error_state["error"].is_string());
-    let mut legacy_error = error_state.clone();
-    legacy_error.as_object_mut().unwrap().remove("recordWindow");
-    legacy_error.as_object_mut().unwrap().remove("recordSearch");
     assert_eq!(
-        snapshot_digest(legacy_error),
+        snapshot_digest(strip_post_v2_additions(error_state.clone())),
         "4b57bd4dba26d41572e5c83b603c381100377c0c19f44c4493c9fe6fd588c8fa"
     );
     let digest_error = snapshot_digest(error_state);
@@ -608,17 +626,17 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         (
             "initial",
             digest_initial.as_str(),
-            "af04f3e81e215529ff6b0fc9a61806c429723d30f806f360c5b481d0460243c3",
+            "ec7e5e7f6e451791e53234da46d5b557b01a172890f213a43f07309926113ea7",
         ),
         (
             "after_trash",
             digest_after_trash.as_str(),
-            "6d48445fd23c5034e6ba9d96ba5194cef3a9d68f8c484293966cc54be3ef57fd",
+            "4d5db8f323e7617f967130a69e732202496d7aab7b9b6f4875772e34bdd34429",
         ),
         (
             "error_state",
             digest_error.as_str(),
-            "01dd59c0751149341d1e2b5cadc45614b112a5d8da7f46062b4a2b29c0875da1",
+            "2216ba91635e3f20ee44f47196acafb32eb86d3b5adeb5b0eae1f99980e8cae3",
         ),
     ]
     .into_iter()

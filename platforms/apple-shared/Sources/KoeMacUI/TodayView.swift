@@ -25,38 +25,46 @@ struct TodayView: View {
     func sourceStrip(_ today: TodaySlice) -> some View {
         let picker = today.picker
         let dji = store.djiSlice
-        let beanOnly = today.deviceConnected && (picker?.djiState ?? "disconnected") == "disconnected"
+        let primaryKind = picker?.primaryHardwareKind
+            ?? (today.deviceConnected ? "bean" : (dji.isVisible ? "dji" : "system"))
         return VStack(alignment: .leading, spacing: AppSpacing.sm) {
             HStack(spacing: AppSpacing.sm) {
                 Circle()
-                    .fill(beanOnly ? AppColors.success : dji.statusColor)
+                    .fill(primaryStatusColor(primaryKind, today: today, dji: dji))
                     .frame(width: 8, height: 8)
                 Button {
                     store.send(.navigate(section: "capture"))
                 } label: {
-                    Text(beanOnly ? "录音豆" : dji.displayName)
+                    Text(primaryTitle(primaryKind, today: today, picker: picker, dji: dji))
                         .font(.system(size: AppFontSizes.sm, weight: .semibold))
                         .foregroundStyle(AppColors.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .help("设置音源")
-                KoeBadge(beanOnly ? today.deviceState : captureBadge(picker, dji: dji), tint: AppColors.textSecondary)
-                if beanOnly && picker?.canSwitchToBean == true {
-                    KoeInlineActionButton(title: "切换为录音豆") {
-                        store.send(.selectCaptureSource(source: "bean"))
-                    }
-                }
+                KoeBadge(
+                    primaryBadge(primaryKind, today: today, picker: picker, dji: dji),
+                    tint: primaryKind == "bean" && today.deviceConnected ? AppColors.success : AppColors.textSecondary
+                )
+                primaryInlineAction(primaryKind, today: today, picker: picker)
                 Spacer(minLength: 4)
-                KoeActionButton("开始会议", systemImage: "waveform", isPrimary: true) {
-                    store.send(.startSystemAudioMeeting)
-                }
-                KoeActionButton("记闪记", systemImage: "pencil") {
+                KoeActionButton("记闪记", systemImage: "pencil", isPrimary: true) {
                     store.startCapture(.quickNote, stayOnPage: true)
                 }
+                .fixedSize()
+                KoeActionButton("全天听记", systemImage: "clock") {
+                    store.startCapture(.allDay, stayOnPage: true)
+                }
+                .fixedSize()
+                KoeActionButton("开始会议", systemImage: "waveform") {
+                    store.send(.startSystemAudioMeeting)
+                }
+                .fixedSize()
             }
             .lineLimit(1)
-            if let hint = hardwareHint(picker, dji: dji) {
+            if let hint = hardwareHint(primaryKind: primaryKind, picker: picker, dji: dji) {
                 Button { store.send(.navigate(section: "capture")) } label: {
                     Text(hint)
                         .font(.system(size: AppFontSizes.xs))
@@ -72,20 +80,126 @@ struct TodayView: View {
         .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
     }
 
+    private func primaryStatusColor(_ kind: String, today: TodaySlice, dji: DjiSnapshot) -> Color {
+        switch kind {
+        case "bean":
+            if today.deviceConnected { return AppColors.success }
+            return today.beanControlState == "released" ? AppColors.textMuted : AppColors.warning
+        case "dji":
+            return dji.statusColor
+        default:
+            return AppColors.textSecondary
+        }
+    }
+
+    private func primaryTitle(
+        _ kind: String,
+        today: TodaySlice,
+        picker: ModePickerSnapshot?,
+        dji: DjiSnapshot
+    ) -> String {
+        switch kind {
+        case "bean":
+            if let title = picker?.primaryHardwareTitle, !title.isEmpty { return title }
+            return today.deviceName.isEmpty ? "Soundcore Work" : today.deviceName
+        case "dji":
+            return dji.displayName
+        default:
+            return picker?.primaryHardwareTitle ?? today.captureSelectedLabel
+        }
+    }
+
+    private func primaryBadge(
+        _ kind: String,
+        today: TodaySlice,
+        picker: ModePickerSnapshot?,
+        dji: DjiSnapshot
+    ) -> String {
+        switch kind {
+        case "bean":
+            if today.deviceConnected {
+                return [
+                    today.deviceState,
+                    today.batteryPercent.map { "\($0)%" },
+                    today.boxBatteryPercent.map { "仓 \($0)%" }
+                ]
+                .compactMap { $0 }
+                .joined(separator: " ")
+            }
+            return picker?.primaryHardwareBadge ?? today.deviceState
+        case "dji":
+            return captureBadge(picker, dji: dji)
+        default:
+            return picker?.primaryHardwareBadge ?? today.captureSelectedBadge
+        }
+    }
+
+    @ViewBuilder
+    private func primaryInlineAction(
+        _ kind: String,
+        today: TodaySlice,
+        picker: ModePickerSnapshot?
+    ) -> some View {
+        if kind == "bean" {
+            if !today.deviceConnected, picker?.canConnectBean ?? true {
+                KoeInlineActionButton(title: today.beanControlState == "released" ? "连回录音豆" : "连接录音豆") {
+                    store.send(.deviceOpenGuide)
+                    store.bridgeActions.requestBleScan()
+                }
+                .fixedSize()
+            } else if picker?.canSwitchToBean == true {
+                KoeInlineActionButton(title: "切换为录音豆") {
+                    store.send(.selectCaptureSource(source: "bean"))
+                }
+                .fixedSize()
+            }
+        } else if kind == "dji" {
+            if picker?.canSwitchToDji == true {
+                KoeInlineActionButton(title: "切换为 DJI") {
+                    store.send(.selectCaptureSource(source: "dji"))
+                }
+                .fixedSize()
+            }
+        } else if picker?.canConnectBean ?? !today.deviceConnected {
+            KoeInlineActionButton(title: today.beanControlState == "released" ? "连回录音豆" : "连接录音豆") {
+                store.send(.deviceOpenGuide)
+                store.bridgeActions.requestBleScan()
+            }
+            .fixedSize()
+        }
+    }
+
     private func captureBadge(_ picker: ModePickerSnapshot?, dji: DjiSnapshot) -> String {
-        guard picker?.djiState == "rx_ready" else { return picker?.djiBadge ?? "DJI 未连接" }
+        guard picker?.djiState == "rx_ready" else { return picker?.djiBadge ?? dji.displayStatus }
         let online = dji.transmitters.filter { $0.connected && !$0.charging }
         let status = online.count > 1 ? "\(online.count)TX 离仓" : picker?.djiSummary ?? "已就绪"
         return [status, dji.rxChannelMode.map(DjiHardwareSettingsSection.channelModeBadge)].compactMap { $0 }
             .joined(separator: "  ")
     }
 
-    private func hardwareHint(_ picker: ModePickerSnapshot?, dji: DjiSnapshot) -> String? {
+    private func hardwareHint(
+        primaryKind: String,
+        picker: ModePickerSnapshot?,
+        dji: DjiSnapshot
+    ) -> String? {
         if picker?.djiState == "case_mounted" {
             let pending = dji.volumes.reduce(0) { $0 + $1.pendingCount }
             let lowSpace = dji.transmitters.contains { $0.connected && ($0.recordingTimeRemainingTenths ?? .max) < 30 }
-            let summary = pending > 0 ? "\(pending) 个文件待导入" : picker?.djiSummary ?? "充电仓已连接"
+            let base = pending > 0 ? "\(pending) 个文件待导入" : picker?.djiSummary ?? "充电仓已连接"
+            let summary = primaryKind == "bean" ? "DJI 充电仓已连接  \(base)" : base
             return lowSpace ? "\(summary)  剩余空间不足 3 小时，可查看安全清理" : summary
+        }
+        if picker?.secondaryDjiReady == true {
+            if picker?.djiState == "rx_ready" {
+                let stereo2Tx = dji.rxChannelMode == "stereo"
+                    && dji.transmitters.filter({ $0.connected && !$0.charging }).count == 2
+                return stereo2Tx
+                    ? "DJI 双人分轨已就绪  开始会议将自动使用 DJI + 系统音频"
+                    : "DJI Mic Mini 2S 已就绪  开始会议将自动使用 DJI + 系统音频"
+            }
+            if picker?.djiState == "rx_waiting_tx" {
+                return "DJI 接收器已接入  \(picker?.djiBadge ?? dji.displayStatus)"
+            }
         }
         if picker?.djiState == "rx_ready", dji.rxChannelMode == "stereo",
            dji.transmitters.filter({ $0.connected && !$0.charging }).count == 2 {

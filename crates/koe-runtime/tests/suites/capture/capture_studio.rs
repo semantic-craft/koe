@@ -252,7 +252,7 @@ fn capture_page_navigation_auto_priority_and_unplug_fallback() {
     let back = dispatch_ok(&mut runtime, json!({"type": "back"}), NOW);
     assert_eq!(back["section"], "today");
 
-    let with_builtin = dispatch_ok(
+    let with_usb_and_builtin = dispatch_ok(
         &mut runtime,
         json!({
             "type": "sync_audio_inputs",
@@ -264,12 +264,12 @@ fn capture_page_navigation_auto_priority_and_unplug_fallback() {
         NOW,
     );
     assert_eq!(
-        with_builtin["capture"]["selectedSource"],
-        "input:macbook-mic"
+        with_usb_and_builtin["capture"]["selectedSource"],
+        "input:usb-rode"
     );
-    assert_eq!(with_builtin["capture"]["selectedInputId"], "macbook-mic");
-    assert_eq!(with_builtin["capture"]["selectedBadge"], "本机内置");
-    assert_eq!(with_builtin["capture"]["selectionMode"], "auto");
+    assert_eq!(with_usb_and_builtin["capture"]["selectedInputId"], "usb-rode");
+    assert_eq!(with_usb_and_builtin["capture"]["selectedBadge"], "USB 外接");
+    assert_eq!(with_usb_and_builtin["capture"]["selectionMode"], "auto");
 
     let with_bt = dispatch_ok(
         &mut runtime,
@@ -292,12 +292,15 @@ fn capture_page_navigation_auto_priority_and_unplug_fallback() {
 
     connect_bean(&mut runtime, "c1", "soundcore Work (CC:A3)", NOW + 2);
     let with_bean = runtime.snapshot(NOW + 2);
-    // Priority is DJI > system/Bluetooth mic > bean, so auto stays on AirPods when present.
-    assert_eq!(with_bean["capture"]["selectedSource"], "input:airpods-pro");
-    assert_eq!(with_bean["capture"]["selectedInputId"], "airpods-pro");
+    assert_eq!(with_bean["capture"]["selectedSource"], "bean");
+    assert_eq!(with_bean["capture"]["selectedInputId"], "");
+    assert_eq!(
+        with_bean["capture"]["selectedLabel"],
+        "soundcore Work (CC:A3)"
+    );
+    assert_eq!(with_bean["capture"]["selectedBadge"], "录音豆");
     assert_eq!(with_bean["capture"]["canStart"], true);
 
-    // Manual bean selection remains fully supported while connected.
     let manual_bean = dispatch_ok(
         &mut runtime,
         json!({"type": "select_capture_source", "source": "bean"}),
@@ -582,13 +585,17 @@ fn edge_cases_quiet_drain_hardware_coexistence_auto_skip_and_unplug_reset() {
     connect_bean(&mut runtime, "c1", "Soundcore Work", NOW + 3);
     assert_eq!(
         runtime.snapshot(NOW + 3)["capture"]["selectedSource"],
+        "bean"
+    );
+    runtime.ingest_ble_chunk(&catalog_1b0e_rx(900, 40, NOW as u32 + 4), NOW + 4);
+    assert_eq!(
+        runtime.snapshot(NOW + 4)["capture"]["selectedSource"],
         "input:airpods"
     );
 
     let dir_pull = Sandbox::new();
     let mut pull_rt = KoeRuntime::open(&dir_pull.0).unwrap();
     connect_bean(&mut pull_rt, "cp1", "Soundcore Work", NOW);
-    // Without synced system inputs, auto falls back to connected bean; during offline pull it skips bean.
     assert_eq!(pull_rt.snapshot(NOW)["capture"]["selectedSource"], "bean");
     pull_rt.ingest_ble_chunk(&catalog_1b0e_rx(901, 40, NOW as u32 + 1), NOW + 1);
     let pulling = pull_rt.snapshot(NOW + 1);
@@ -745,10 +752,20 @@ fn mode_picker_projects_bean_badge_guidance_and_one_click_switch() {
     assert_eq!(initial["workspaces"]["picker"]["beanBadge"], "录音豆 未连接");
     assert_eq!(initial["workspaces"]["picker"]["canConnectBean"], true);
     assert_eq!(initial["workspaces"]["picker"]["canSwitchToBean"], false);
-    assert_eq!(initial["workspaces"]["picker"]["showBeanControls"], false);
+    assert_eq!(initial["workspaces"]["picker"]["primaryHardwareKind"], "system");
+    assert_eq!(
+        initial["workspaces"]["picker"]["primaryHardwareTitle"],
+        "系统默认麦克风"
+    );
+    assert_eq!(
+        initial["workspaces"]["picker"]["primaryHardwareBadge"],
+        "系统默认"
+    );
+    assert_eq!(initial["workspaces"]["picker"]["secondaryDjiReady"], false);
+    assert!(initial["workspaces"]["picker"]["showBeanControls"].is_null());
     assert_eq!(
         initial["workspaces"]["picker"]["guidanceText"],
-        "插入 DJI 接收器实时收音，或插入充电仓导入离线录音"
+        "当前使用「系统默认麦克风」，可连接录音豆随身记录，或直接打开下方模式开关。"
     );
 
     dispatch_ok(
@@ -1066,4 +1083,134 @@ fn set_ble_auto_connect_false_and_device_release_rejected_during_active_or_suspe
         second_release["workspaces"]["picker"]["beanControlOwner"],
         "phone"
     );
+}
+
+#[test]
+fn cross_platform_bean_pause_resume_actions_emitted_on_macos_ios_and_android() {
+    for (platform, display_name, supports_system_audio) in [
+        ("macos", "Mac", true),
+        ("ios", "iPhone", false),
+        ("android", "Android", false),
+    ] {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        dispatch_ok(
+            &mut runtime,
+            json!({
+                "type": "sync_app_metadata",
+                "version": "2.9.0",
+                "build": "30",
+                "platform": platform,
+                "hostDisplayName": display_name,
+                "supportsSystemAudio": supports_system_audio,
+                "supportsSelfUpdate": platform == "macos",
+                "nativeSpeechLabel": format!("{display_name} 本机"),
+            }),
+            NOW,
+        );
+        let session_key =
+            connect_bean_with_session_key(&mut runtime, "c-pause", "Soundcore Work", NOW);
+        let started = dispatch_ok(
+            &mut runtime,
+            json!({"type": "start_capture_mode", "mode": "quick_note", "stayOnPage": true}),
+            NOW + 1,
+        );
+        assert_eq!(started["activeCapture"]["phase"], "starting", "{platform}");
+
+        let file_id = 4242u32;
+        runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x06, &file_id.to_le_bytes()), NOW + 1);
+        let file_key = [0x11u8; 32];
+        let file_nonce = [0x22u8; 16];
+        let session_nonce = [0x33u8; 16];
+        let mut plain_key_mat = Vec::with_capacity(44);
+        plain_key_mat.extend_from_slice(b"soundcored3200");
+        plain_key_mat.extend_from_slice(&file_key);
+        let enc_file_key =
+            DeviceCrypto::aes_ctr_decrypt(&plain_key_mat, &session_key, &session_nonce).unwrap();
+        let mut head_payload = Vec::with_capacity(87);
+        head_payload.extend_from_slice(&file_id.to_le_bytes());
+        head_payload.extend_from_slice(&u32::MAX.to_le_bytes());
+        head_payload.extend_from_slice(&file_nonce);
+        head_payload.extend_from_slice(&enc_file_key);
+        head_payload.extend_from_slice(&session_nonce);
+        head_payload.push(0);
+        runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x07, &head_payload), NOW + 1);
+
+        let dec = AesCtrStreamDecrypt::new(&file_key, &file_nonce).unwrap();
+        let mut slice_payload = Vec::with_capacity(SLICE_RECORD_BYTES);
+        slice_payload.extend_from_slice(&0u32.to_le_bytes());
+        slice_payload.push(0x00);
+        let mut opus = [0u8; OPUS_FRAME_BYTES];
+        opus[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+        dec.decrypt_contiguous_in_place(&mut opus, 0);
+        slice_payload.extend_from_slice(&opus);
+        slice_payload.push(0);
+        runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x08, &slice_payload), NOW + 1);
+
+        let recording = runtime.snapshot(NOW + 1);
+        assert_eq!(recording["activeCapture"]["phase"], "recording", "{platform}");
+        assert_eq!(
+            recording["activeCapture"]["actions"],
+            json!(["pause", "end"]),
+            "{platform}"
+        );
+
+        dispatch_ok(
+            &mut runtime,
+            json!({"type": "capture_action", "action": "pause"}),
+            NOW + 2,
+        );
+        runtime.ingest_ble_chunk(&rx_frame(0x18, 0x82, &[2]), NOW + 2);
+        let paused = runtime.snapshot(NOW + 2);
+        assert_eq!(paused["activeCapture"]["phase"], "paused", "{platform}");
+        assert_eq!(
+            paused["activeCapture"]["actions"],
+            json!(["resume", "end"]),
+            "{platform}"
+        );
+
+        dispatch_ok(
+            &mut runtime,
+            json!({"type": "capture_action", "action": "resume"}),
+            NOW + 3,
+        );
+        runtime.ingest_ble_chunk(&rx_frame(0x18, 0x82, &[1]), NOW + 3);
+        let resumed = runtime.snapshot(NOW + 3);
+        assert_eq!(resumed["activeCapture"]["phase"], "recording", "{platform}");
+        assert_eq!(
+            resumed["activeCapture"]["actions"],
+            json!(["pause", "end"]),
+            "{platform}"
+        );
+    }
+}
+
+#[test]
+fn system_audio_meeting_with_connected_bean_uses_explicit_non_bean_mic_hierarchy() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    dispatch_ok(
+        &mut runtime,
+        json!({
+            "type": "sync_audio_inputs",
+            "inputs": [
+                {"id": "macbook-mic", "name": "MacBook Pro 麦克风", "transport": "built_in", "isDefault": true},
+                {"id": "usb-rode", "name": "Rode NT-USB", "transport": "usb", "isDefault": false}
+            ]
+        }),
+        NOW,
+    );
+    connect_bean(&mut runtime, "c-sys", "Soundcore Work", NOW);
+    assert_eq!(runtime.snapshot(NOW)["capture"]["selectedSource"], "bean");
+
+    let started = dispatch_ok(
+        &mut runtime,
+        json!({"type": "start_system_audio_meeting"}),
+        NOW + 1,
+    );
+    assert_eq!(started["activeCapture"]["mode"], "meeting");
+    assert_eq!(started["activeCapture"]["sourceLabel"], "Rode NT-USB");
+    assert_eq!(started["capture"]["activeSource"], "input:usb-rode");
+    assert!(started["microphone"]["lanes"]["microphone"].is_object());
+    assert!(started["microphone"]["lanes"]["system"].is_object());
 }
