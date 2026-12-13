@@ -18,10 +18,13 @@ struct ModeWorkspacesTests {
         #expect(workspaces.picker.beanBadge == "录音豆 未连接")
         #expect(workspaces.picker.canConnectBean == true)
         #expect(workspaces.picker.canSwitchToBean == false)
-        #expect(workspaces.picker.showBeanControls == false)
+        #expect(workspaces.picker.primaryHardwareKind == "system")
+        #expect(workspaces.picker.primaryHardwareTitle == "系统默认麦克风")
+        #expect(workspaces.picker.primaryHardwareBadge == "系统默认")
+        #expect(workspaces.picker.secondaryDjiReady == false)
         #expect(workspaces.picker.djiState == "disconnected")
         #expect(workspaces.picker.djiBadge == "DJI 未连接")
-        #expect(workspaces.picker.guidanceText == "插入 DJI 接收器实时收音，或插入充电仓导入离线录音")
+        #expect(workspaces.picker.guidanceText == "当前使用「系统默认麦克风」，可连接录音豆随身记录，或直接打开下方模式开关。")
         _ = TodayView(store: store).body
         #expect(!workspaces.quickNote.mcpReadNote.isEmpty)
 
@@ -367,5 +370,54 @@ struct ModeWorkspacesTests {
         #expect(phonePicker.beanControlOwner == "phone")
         #expect(phonePicker.beanBadgeTone == "success")
         #expect(phonePicker.canReleaseToPhone == false)
+    }
+
+    @Test("performCaptureAction routes Bean resume through Rust captureAction and BLE flush on shared Apple store")
+    @MainActor
+    func performCaptureActionRoutesBeanResumeThroughRustAndBleFlush() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path, verificationTrace: true)
+        defer { store.shutdown() }
+
+        var resumeMicCalls = 0
+        var flushBleCalls = 0
+        store.bridgeActions = HostBridgeActions(
+            flushBleOutbound: { flushBleCalls += 1 },
+            resumeMicrophone: { resumeMicCalls += 1 }
+        )
+        defer { store.bridgeActions = HostBridgeActions() }
+
+        store.performCaptureAction(.resume)
+        #expect(resumeMicCalls == 1)
+        #expect(flushBleCalls == 0)
+
+        func rxFrame(group: UInt8, command: UInt8, payload: [UInt8]) -> Data {
+            var bytes: [UInt8] = [0x09, 0xFF, 0x00, 0x00, 0x01, group, command]
+            let total = UInt16(bytes.count + 2 + payload.count + 1)
+            bytes += [UInt8(total & 0xFF), UInt8(total >> 8)]
+            bytes += payload
+            bytes.append(UInt8(bytes.reduce(0) { $0 + Int($1) } & 0xFF))
+            return Data(bytes)
+        }
+
+        store.send(.deviceEvent(event: "scanning", connectionId: "c-bean-resume"))
+        store.ingestBleChunk(
+            rxFrame(group: 0x18, command: 0x81, payload: [0x93, 0x03, 0, 0]),
+            nowEpochSec: 1_800_000_000
+        )
+        store.ingestBleChunk(
+            rxFrame(group: 0x18, command: 0x82, payload: [2]),
+            nowEpochSec: 1_800_000_001
+        )
+        #expect(store.snapshot.microphone == nil)
+        #expect(store.snapshot.capture.activeSource == "bean")
+
+        let traceCountBefore = store.recentTraceEntries.count
+        store.performCaptureAction(.resume)
+        #expect(resumeMicCalls == 1)
+        #expect(flushBleCalls == 1)
+        let newTraceCommands = store.recentTraceEntries.dropFirst(traceCountBefore).map(\.name)
+        #expect(newTraceCommands.contains("capture_action"))
     }
 }

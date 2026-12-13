@@ -141,10 +141,22 @@ impl KoeRuntime {
         } = *context;
         let can_control = !self.is_quitting() && !self.store.requires_reopen();
         let cap = self.capture.view();
+        let dev = self.device.view();
+        let bean_can_toggle_pause = cap.all_day_is_bean
+            && self.is_bean_meeting_recording()
+            && !dev.ble_awaiting_stop
+            && !dev.ble_quiet_draining
+            && !cap.active_captures_empty;
         let is_active = cap.all_day_active;
-        let is_paused = is_active && cap.mic_is_paused;
-        let can_pause = can_control && is_active && cap.mic_can_pause;
-        let can_resume = can_control && is_paused;
+        let is_paused =
+            is_active && (cap.mic_is_paused || (cap.all_day_is_bean && dev.ble_realtime_paused));
+        let can_pause = can_control
+            && is_active
+            && (cap.mic_can_pause || (bean_can_toggle_pause && !dev.ble_realtime_paused));
+        let can_resume = can_control
+            && is_active
+            && ((cap.all_day_is_mic && cap.mic_is_paused)
+                || (bean_can_toggle_pause && dev.ble_realtime_paused));
         let source_label = if is_active {
             if cap.all_day_is_mic {
                 microphone.map_or_else(

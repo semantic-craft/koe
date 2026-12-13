@@ -67,7 +67,6 @@ struct DjiFirstWave1Tests {
         let store = HostSessionStore(workspacePath: directory.path)
         defer { store.shutdown() }
 
-        // 1. Disconnected state: neutral DJI guidance, bean controls and sidebar dock hidden.
         store.send(.syncAudioInputs(inputs: [
             HostAudioInputDescriptor(id: "builtin", name: "MacBook Pro 麦克风", transport: "built_in", isDefault: true),
             HostAudioInputDescriptor(id: "airpods", name: "AirPods Pro", transport: "bluetooth", isDefault: false)
@@ -76,16 +75,19 @@ struct DjiFirstWave1Tests {
         #expect(disconnectedPicker.djiState == "disconnected")
         #expect(disconnectedPicker.djiBadge == "DJI 未连接")
         #expect(disconnectedPicker.djiBadgeTone == "muted")
-        #expect(disconnectedPicker.showBeanControls == false)
-        #expect(disconnectedPicker.guidanceText == "插入 DJI 接收器实时收音，或插入充电仓导入离线录音")
-        #expect(store.sidebar.showBeanDock == false)
+        #expect(disconnectedPicker.primaryHardwareKind == "system")
+        #expect(disconnectedPicker.primaryHardwareTitle == "AirPods Pro")
+        #expect(disconnectedPicker.primaryHardwareBadge == "Mac 蓝牙")
+        #expect(disconnectedPicker.secondaryDjiReady == false)
+        #expect(disconnectedPicker.guidanceText == "当前使用「AirPods Pro」，可连接录音豆随身记录，或直接打开下方模式开关。")
+        #expect(store.sidebar.showBeanDock == true)
+        #expect(store.sidebar.showDjiDock == false)
         #expect(store.captureStudio.studio.selectedSource == "input:airpods")
         _ = TodayView(store: store).body
         _ = CaptureView(store: store).body
         _ = SidebarView(store: store).body
         _ = DjiDevicePopoverView(store: store).body
 
-        // 2. DJI RX ready state: DJI wins auto priority over AirPods & Built-in mic.
         store.send(.syncAudioInputs(inputs: [
             HostAudioInputDescriptor(id: "2CA3:4015", name: "Wireless Mic Rx", transport: "usb", isDefault: true),
             HostAudioInputDescriptor(id: "builtin", name: "MacBook Pro 麦克风", transport: "built_in", isDefault: false),
@@ -105,16 +107,17 @@ struct DjiFirstWave1Tests {
         #expect(readyPicker.djiState == "rx_ready")
         #expect(readyPicker.djiBadge == "DJI 已就绪")
         #expect(readyPicker.djiBadgeTone == "success")
+        #expect(readyPicker.primaryHardwareKind == "dji")
+        #expect(readyPicker.secondaryDjiReady == false)
+        #expect(store.sidebar.showDjiDock == true)
         #expect(readyPicker.djiSummary?.contains("TX1") == true)
         #expect(readyPicker.canSwitchToDji == false)
         #expect(readyPicker.guidanceText == "DJI Mic Mini 2S 已就绪，可打开下方模式开关，或按 TX 电源键独立内录后回仓导入")
 
-        // Manual switch to Built-in exposes one-click switch back to DJI.
         store.send(.selectCaptureSource(source: "input:builtin"))
         #expect(store.today.picker?.canSwitchToDji == true)
         store.send(.selectCaptureSource(source: "auto"))
 
-        // 3. DJI charging case mounted (TX docked): blue badge, quick-import volume id, and avoid_dji fallback.
         store.djiUsbPacket(hex: Self.makeTxPacketHex(charging: true))
         let caseDir = directory.appendingPathComponent("dji-case")
         try FileManager.default.createDirectory(at: caseDir, withIntermediateDirectories: true)
@@ -142,37 +145,32 @@ struct DjiFirstWave1Tests {
         _ = DjiDevicePopoverView(store: store).body
     }
 
-    @Test("Compatible bean section stays collapsed when unused and expands when connected, selected, or holding offline files")
+    @Test("Soundcore Bean is primary dock while secondary DJI section stays collapsed until plugged or mounted")
     @MainActor
-    func compatibleBeanCollapseAndSidebarDockPolicy() throws {
-        #expect(CaptureView.shouldExpandCompatibleBean(deviceConnected: false, selectedSource: "dji", hasOfflineFiles: false) == false)
-        #expect(CaptureView.shouldExpandCompatibleBean(deviceConnected: false, selectedSource: "system_default", hasOfflineFiles: false) == false)
-        #expect(CaptureView.shouldExpandCompatibleBean(deviceConnected: true, selectedSource: "dji", hasOfflineFiles: false) == true)
-        #expect(CaptureView.shouldExpandCompatibleBean(deviceConnected: false, selectedSource: "bean", hasOfflineFiles: false) == true)
-        #expect(CaptureView.shouldExpandCompatibleBean(deviceConnected: false, selectedSource: "dji", hasOfflineFiles: true) == true)
+    func secondaryDjiCollapseAndSidebarDockPolicy() throws {
+        #expect(CaptureView.shouldExpandSecondaryDji(djiConnected: false, selectedSource: "bean", hasMountedVolumes: false) == false)
+        #expect(CaptureView.shouldExpandSecondaryDji(djiConnected: false, selectedSource: "system_default", hasMountedVolumes: false) == false)
+        #expect(CaptureView.shouldExpandSecondaryDji(djiConnected: true, selectedSource: "bean", hasMountedVolumes: false) == true)
+        #expect(CaptureView.shouldExpandSecondaryDji(djiConnected: false, selectedSource: "dji", hasMountedVolumes: false) == true)
+        #expect(CaptureView.shouldExpandSecondaryDji(djiConnected: false, selectedSource: "bean", hasMountedVolumes: true) == true)
 
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = HostSessionStore(workspacePath: directory.path)
         defer { store.shutdown() }
 
-        #expect(store.sidebar.showBeanDock == false)
-        #expect(store.today.picker?.showBeanControls == false)
+        #expect(store.sidebar.showBeanDock == true)
+        #expect(store.sidebar.showDjiDock == false)
+        #expect(store.today.picker?.primaryHardwareKind == "system")
+        #expect(store.today.picker?.secondaryDjiReady == false)
 
-        var saved = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(HostSnapshot.empty)) as? [String: Any])
-        saved["device"] = ["connected": false, "state": "未连接", "busy": false,
-                           "files": [["id": 1, "title": "旧录音", "durationMs": 1000]]]
-        let offline = try JSONDecoder().decode(HostSnapshot.self, from: JSONSerialization.data(withJSONObject: saved))
-        #expect(SidebarSlice(snapshot: offline).showBeanDock == false)
-
-        // A saved preference alone does not make the bean active.
         store.send(.selectCaptureSource(source: "bean"))
-        #expect(store.today.picker?.showBeanControls == false)
+        #expect(store.today.picker?.primaryHardwareKind == "bean")
         #expect(store.captureStudio.studio.selectedSource == "bean")
 
-        // Active BLE scanning surfaces the sidebar bean dock pill cleanly.
-        store.send(.deviceEvent(event: "scanning", connectionId: "scan-bean"))
+        store.djiUsbConnected(productID: 0x4015)
         #expect(store.sidebar.showBeanDock == true)
+        #expect(store.sidebar.showDjiDock == true)
         _ = SidebarView(store: store).body
         _ = TodayView(store: store).body
         _ = CaptureView(store: store).body

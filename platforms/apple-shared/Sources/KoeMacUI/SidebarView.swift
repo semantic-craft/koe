@@ -4,8 +4,10 @@ public struct SidebarView: View {
     let store: HostSessionStore
     @State private var showUpdatePopover = false
     @State private var showBeanPopover = false
+    @State private var showDjiPopover = false
     @State private var hoveredSection: HostSection?
     @State private var isBeanHovered = false
+    @State private var isDjiHovered = false
 
     public init(store: HostSessionStore) { self.store = store }
 
@@ -25,9 +27,11 @@ public struct SidebarView: View {
 
             Spacer(minLength: AppSpacing.md)
             VStack(spacing: AppSpacing.sm) {
-                DjiSidebarStatusView(store: store)
                 if sidebar.showBeanDock {
                     beanDockButton(sidebar)
+                }
+                if sidebar.showDjiDock {
+                    djiDockButton
                 }
             }
         }
@@ -88,21 +92,38 @@ public struct SidebarView: View {
         .padding(.bottom, AppSpacing.md)
     }
 
+    private func beanDockStatus(_ sidebar: SidebarSlice) -> String {
+        if sidebar.deviceConnected {
+            return [sidebar.deviceState, sidebar.batteryPercent.map { "\($0)%" }]
+                .compactMap { $0 }
+                .joined(separator: " ")
+        }
+        if sidebar.beanControlState == "released" {
+            return "已让出"
+        }
+        return sidebar.deviceState
+    }
+
     private func beanDockButton(_ sidebar: SidebarSlice) -> some View {
         Button {
             showBeanPopover.toggle()
         } label: {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(sidebar.deviceConnected ? AppColors.success : AppColors.textMuted)
+                    .fill(
+                        sidebar.deviceConnected
+                            ? AppColors.success
+                            : (sidebar.devicePhase == "disconnected" ? AppColors.textMuted : AppColors.warning)
+                    )
                     .frame(width: 7, height: 7)
                 Text("录音豆")
-                    .font(.system(size: AppFontSizes.xs, weight: .medium))
+                    .font(.system(size: AppFontSizes.xs, weight: .semibold))
                     .foregroundStyle(AppColors.textPrimary)
                     .lineLimit(1)
-                Text(sidebar.deviceState)
+                Text(beanDockStatus(sidebar))
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textSecondary)
+                    .monospacedDigit()
                     .lineLimit(1)
                 Spacer(minLength: 2)
                 Image(systemName: "chevron.right")
@@ -121,8 +142,50 @@ public struct SidebarView: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering in isBeanHovered = hovering }
+        .accessibilityLabel("录音豆，\(beanDockStatus(sidebar))")
         .popover(isPresented: $showBeanPopover, arrowEdge: .trailing) {
             BeanDevicePopoverView(store: store)
+        }
+    }
+
+    private var djiDockButton: some View {
+        let dji = store.djiSlice
+        return Button {
+            showDjiPopover.toggle()
+        } label: {
+            VStack(alignment: .leading, spacing: AppSpacing.xs) {
+                HStack(spacing: 6) {
+                    Circle().fill(dji.statusColor).frame(width: 7, height: 7)
+                    Text(dji.displayName)
+                        .font(.system(size: AppFontSizes.xs, weight: .semibold))
+                        .foregroundStyle(AppColors.textPrimary)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(AppColors.textMuted)
+                }
+                Text(dji.displayStatus)
+                    .foregroundStyle(AppColors.textSecondary)
+                    .lineLimit(1)
+            }
+            .font(.system(size: AppFontSizes.xs))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isDjiHovered ? AppColors.hoverFill : AppColors.surface1,
+                in: RoundedRectangle(cornerRadius: AppRadii.cardInner)
+            )
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in isDjiHovered = hovering }
+        .accessibilityLabel("\(dji.displayName)，\(dji.displayStatus)")
+        .help("DJI 硬件控制与充电仓导入")
+        .popover(isPresented: $showDjiPopover, arrowEdge: .trailing) {
+            DjiDevicePopoverView(store: store)
         }
     }
 

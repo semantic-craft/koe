@@ -91,6 +91,7 @@ public struct SidebarSlice: Equatable, Sendable {
     public let boxBatteryPercent: Int?
     public let beanPendingFileCount: Int
     public let showBeanDock: Bool
+    public let showDjiDock: Bool
 
     public static let empty = SidebarSlice(snapshot: .empty)
 
@@ -120,10 +121,8 @@ public struct SidebarSlice: Equatable, Sendable {
         batteryPercent = snapshot.device.batteryPercent
         boxBatteryPercent = snapshot.device.boxBatteryPercent
         beanPendingFileCount = snapshot.device.files.filter { !$0.synced }.count
-        showBeanDock = snapshot.device.connected
-            || snapshot.device.phase == "scanning"
-            || snapshot.device.phase == "connecting"
-            || snapshot.device.phase == "handshaking"
+        showBeanDock = true
+        showDjiDock = snapshot.dji.connected || !snapshot.dji.volumes.isEmpty
     }
 }
 
@@ -132,8 +131,11 @@ public struct TodaySlice: Equatable, Sendable {
     public let beanControlState: String
     public let recordCount: Int
     public let proposedActionCount: Int
+    public let deviceName: String
     public let deviceConnected: Bool
     public let deviceState: String
+    public let batteryPercent: Int?
+    public let boxBatteryPercent: Int?
     public let captureSelectedSource: String
     public let captureSelectedBadge: String
     public let captureSelectedLabel: String
@@ -149,8 +151,11 @@ public struct TodaySlice: Equatable, Sendable {
         proposedActionCount = snapshot.reviewCounts?.proposedActionCount
             ?? (snapshot.tasks.reduce(0) { $0 + ($1.state == "proposed" ? 1 : 0) }
                 + snapshot.memories.reduce(0) { $0 + ($1.state == "proposed" ? 1 : 0) })
+        deviceName = snapshot.device.deviceName
         deviceConnected = snapshot.device.connected
         deviceState = snapshot.device.state
+        batteryPercent = snapshot.device.batteryPercent
+        boxBatteryPercent = snapshot.device.boxBatteryPercent
         captureSelectedSource = snapshot.capture.selectedSource
         captureSelectedBadge = snapshot.capture.selectedBadge
         captureSelectedLabel = snapshot.capture.selectedLabel

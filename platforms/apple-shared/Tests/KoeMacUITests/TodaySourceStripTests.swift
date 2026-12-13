@@ -21,28 +21,49 @@ struct TodaySourceStripTests {
         #expect(try height(535) == height(1_200))
     }
 
-    @Test("DJI, dock, stereo and bean keep capture actions on one line")
+    @Test("Bean-first, DJI coexist, DJI primary, and Mac fallback keep capture actions on one line")
     func hardwareLayouts() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = HostSessionStore(workspacePath: root.path)
         defer { store.shutdown() }
 
-        for (state, slots, bean) in [("rx_ready", 1, false), ("case_mounted", 0, true),
-                                     ("rx_ready", 2, true), ("disconnected", 0, true)] {
+        let scenarios: [(kind: String, state: String, slots: Int, bean: Bool)] = [
+            ("bean", "disconnected", 0, true),
+            ("bean", "case_mounted", 0, true),
+            ("bean", "rx_ready", 2, true),
+            ("dji", "rx_ready", 1, false),
+            ("system", "disconnected", 0, false)
+        ]
+        for (kind, state, slots, bean) in scenarios {
             let mounted = state == "case_mounted"
             let picker = ModePickerSnapshot(
-                sourceLabel: "本机音源", sourceBadge: "系统音源", djiState: state,
-                djiBadge: mounted ? "充电仓已挂载" : "DJI 已就绪",
-                djiSummary: mounted ? "充电仓录音可导入" : "TX1 电量充足（内录中）",
-                showBeanControls: state == "disconnected", canSwitchToBean: bean, cards: []
+                primaryHardwareKind: kind,
+                primaryHardwareTitle: kind == "bean" ? "Soundcore Work" : (kind == "dji" ? "DJI Mic Mini 2S" : "MacBook Pro 麦克风"),
+                primaryHardwareBadge: kind == "bean" ? "录音豆 已连接" : (kind == "dji" ? "DJI 已就绪" : "本机内置"),
+                secondaryDjiReady: bean && state != "disconnected",
+                sourceLabel: bean ? "Soundcore Work" : "MacBook Pro 麦克风",
+                sourceBadge: bean ? "录音豆" : "本机内置",
+                djiState: state,
+                djiBadge: mounted ? "充电仓已挂载" : (state == "disconnected" ? "DJI 未连接" : "DJI 已就绪"),
+                djiSummary: mounted ? "充电仓录音可导入" : (state == "rx_ready" ? "TX1 电量充足（内录中）" : nil),
+                canSwitchToBean: false,
+                canConnectBean: !bean,
+                cards: []
             )
             var snapshot = HostSnapshot.empty
             snapshot.workspaces = ModeWorkspacesSnapshot(
                 picker: picker, quickNote: .empty, allDay: .empty, liveMinutes: .empty
             )
             var data = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(snapshot)) as? [String: Any])
-            data["device"] = ["connected": bean, "state": "已连接", "busy": false]
+            data["device"] = [
+                "connected": bean,
+                "state": bean ? "已连接" : "未连接",
+                "busy": false,
+                "deviceName": "Soundcore Work",
+                "batteryPercent": bean ? 85 : NSNull(),
+                "boxBatteryPercent": bean ? 72 : NSNull()
+            ]
             data["dji"] = [
                 "connected": slots > 0, "audioReady": slots > 0,
                 "rxChannelMode": slots == 2 ? "stereo" : "mono",
@@ -64,7 +85,7 @@ struct TodaySourceStripTests {
             if let path = ProcessInfo.processInfo.environment["KOE_WAVE_B_RENDER_DIR"] {
                 store.records = [RecordSnapshot(
                     id: "1", title: "下周的访谈提纲", createdAtEpochSec: UInt64(Date().timeIntervalSince1970),
-                    durationMs: 32_000, source: "DJI Mic Mini 2S", status: "ready", segmentCount: 1,
+                    durationMs: 32_000, source: bean ? "Soundcore Work" : "MacBook Pro 麦克风", status: "ready", segmentCount: 1,
                     preview: "", archived: false, mode: "quick_note"
                 )]
                 store.tasks = [TaskSnapshot(id: "1", text: "确认访谈时间", state: "proposed", completed: false, due: nil, sources: [])]
@@ -76,7 +97,7 @@ struct TodaySourceStripTests {
                 let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                 host.cacheDisplay(in: host.bounds, to: bitmap)
                 let png = try #require(bitmap.representation(using: .png, properties: [:]))
-                try png.write(to: URL(fileURLWithPath: path).appendingPathComponent("\(state)-\(slots).png"))
+                try png.write(to: URL(fileURLWithPath: path).appendingPathComponent("\(kind)-\(state)-\(slots).png"))
             }
         }
     }

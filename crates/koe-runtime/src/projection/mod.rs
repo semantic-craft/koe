@@ -729,7 +729,12 @@ impl KoeRuntime {
             active_captures, active_targets, device_in_flight, processing_busy,
             bean_pending,
             dev.ble_device_name, dev.ble_connection_phase as u8, dev.ble_transfer_phase as u8,
-            [dev.ble_quiet_draining, dev.ble_awaiting_stop, dev.ble_recording_active],
+            [
+                dev.ble_quiet_draining,
+                dev.ble_awaiting_stop,
+                dev.ble_recording_active,
+                dev.ble_realtime_paused,
+            ],
             [dev.ble_connected, dev.ble_busy, self.can_release_to_phone()],
             [dev.dji_connected, dev.dji_audio_ready, dev.dji_has_charging_tx, dji_ready],
             dev.dji_online_tx_summary,

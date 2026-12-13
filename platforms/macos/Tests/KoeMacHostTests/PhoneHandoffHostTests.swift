@@ -40,7 +40,9 @@ struct PhoneHandoffHostTests {
         #expect(macMenu.items.first?.title == "本机音源")
         #expect(macMenu.item(withTitle: "开始会议（自动带系统音频）") != nil)
         #expect(macMenu.item(withTitle: "记一条闪记") != nil)
-        #expect(macMenu.item(withTitle: "录音豆") == nil)
+        #expect(macMenu.item(withTitle: "开启全天听记") != nil)
+        let initialBeanSubmenu = try #require(macMenu.item(withTitle: "录音豆")?.submenu)
+        #expect(initialBeanSubmenu.item(withTitle: "查找录音豆")?.isEnabled == true)
         store.djiUsbConnected(productID: 16405)
         delegate.menuNeedsUpdate(macMenu)
         #expect(macMenu.items.first?.title.contains("DJI") == true)
@@ -181,6 +183,57 @@ struct PhoneHandoffHostTests {
         #expect(delegate.bluetoothBridge.isScanRequested == true)
         store.setUISlicesActive(true)
         #expect(store.device.autoConnect == true)
+    }
+
+    @Test("Hardware Bean button recording start updates Dayring menu bar icon to recording without stealing window focus")
+    @MainActor
+    func hardwareBeanRecordingStartDoesNotStealWindowFocus() throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+
+        let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer { NSStatusBar.system.removeStatusItem(statusItem) }
+        let delegate = KoeAppDelegate()
+        delegate.statusItem = statusItem
+        delegate.store = store
+        defer { delegate.store = nil }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        KoeWindowPresenter.rememberWindow(window)
+        window.close()
+        store.setUISlicesActive(false)
+        #expect(!window.isVisible)
+        #expect(!store.isUISlicesActive)
+        #expect(delegate.renderedStatusIconState == .idle)
+
+        store.send(.deviceEvent(event: "scanning", connectionId: "c-silent-focus"))
+        store.ingestBleChunk(rxFrame(group: 0x18, command: 0x81, payload: [0x93, 0x03, 0, 0]), nowEpochSec: 1_800_000_000)
+        #expect(store.snapshot.device.recording == true)
+        #expect(delegate.renderedStatusIconState == .recording)
+        #expect(!window.isVisible)
+        #expect(!store.isUISlicesActive)
+
+        var liveDevice = store.snapshot.device
+        liveDevice.liveRecordId = "rec-bean-hardware-live"
+        var liveSnap = store.snapshot
+        var dict = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(liveSnap)) as? [String: Any])
+        var devDict = try #require(dict["device"] as? [String: Any])
+        devDict["liveRecordId"] = "rec-bean-hardware-live"
+        devDict["recording"] = true
+        dict["device"] = devDict
+        liveSnap = try JSONDecoder().decode(HostSnapshot.self, from: JSONSerialization.data(withJSONObject: dict))
+        store.onSnapshotChanged?(liveSnap)
+        #expect(!window.isVisible)
+        #expect(!store.isUISlicesActive)
+        #expect(delegate.renderedStatusIconState == .recording)
     }
 }
 }

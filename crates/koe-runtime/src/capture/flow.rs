@@ -3,7 +3,7 @@ use super::studio::CaptureSelection;
 use super::{ActiveCaptureSession, AllDayActiveSource, AllDayRun, CaptureHub, SingleShotMode};
 use crate::command::{CaptureAction, CaptureMode, Location, Page};
 use crate::device::{DeviceHub, DeviceView};
-use crate::host::platform::{HostPlatformKind, HostPlatformProfile};
+use crate::host::platform::HostPlatformProfile;
 use crate::host::selection::WorkspaceSelection;
 use crate::observability::env::RuntimeEnv;
 use crate::speech::SpeechState;
@@ -259,7 +259,8 @@ impl CaptureHub {
         let bean_recording = is_bean_meeting_recording(&dev);
         let mut selection = self.selection(&dev, deps.platform, blocked, bean_recording);
         if selection.source == "bean" {
-            selection = self.system_default_selection(&dev, deps.platform, blocked, bean_recording);
+            selection =
+                self.system_audio_capable_selection(&dev, deps.platform, blocked, bean_recording);
         }
         self.start_selected_capture(CaptureMode::Meeting, true, selection, true, deps)
     }
@@ -447,7 +448,7 @@ impl CaptureHub {
             if can_control && dev.ble_awaiting_stop {
                 actions.push(CaptureAction::RetryStop);
             } else if can_control && bean_recording && !dev.ble_quiet_draining {
-                if platform.kind == HostPlatformKind::Android && !self.captures.active.is_empty() {
+                if !self.captures.active.is_empty() {
                     actions.push(if dev.ble_realtime_paused {
                         CaptureAction::Resume
                     } else {
