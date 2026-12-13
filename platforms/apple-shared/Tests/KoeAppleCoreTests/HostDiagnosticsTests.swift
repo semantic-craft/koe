@@ -228,21 +228,27 @@ struct HostDiagnosticsTests {
 
     @Test("HostDiagnosticLog.redact strips device serial numbers, MAC addresses, BLE encryption keys, and transcript bodies")
     func redactStripsDeviceSerialsKeysAndTranscriptBodies() {
-        let raw = """
+        let rawDevice = """
         sn=D3200A9F81C22 "serialNumber":"A3200998877" device_sn: SN_776655 \
-        peer=D3200-F0192A3B mac=AA:BB:CC:11:22:33 sharedKey=deadbeef01020304 \
-        "wrap_key":"a1b2c3d4e5f6" audio_key=cafebabe99 \
-        "transcript":"今天下午三点开秘密评审会" quote="敏感原文摘录" utterance_text='绝密发言正文' \
-        cause=reclaim count=1 total=3
+        peer=D3200-F0192A3B lower=d3200native639d0 under_D3200_ABC123 \
+        mac=AA:BB:CC:11:22:33 tag_aa:bb:cc:44:55:66 cause=reclaim
         """
-        let redacted = HostDiagnosticLog.redact(raw)
+        let rawContent = """
+        sharedKey=deadbeef01020304 "wrap_key":"a1b2c3d4e5f6" audio_key=cafebabe99 \
+        "transcript":"今天下午三点开秘密评审会" quote="敏感原文摘录" utterance_text='绝密发言正文' \
+        count=1 total=3
+        """
+        let redacted = HostDiagnosticLog.redact(rawDevice) + " " + HostDiagnosticLog.redact(rawContent)
 
         for secret in [
             "D3200A9F81C22",
             "A3200998877",
             "SN_776655",
             "D3200-F0192A3B",
+            "d3200native639d0",
+            "D3200_ABC123",
             "AA:BB:CC:11:22:33",
+            "aa:bb:cc:44:55:66",
             "deadbeef01020304",
             "a1b2c3d4e5f6",
             "cafebabe99",
@@ -298,6 +304,34 @@ struct HostDiagnosticsTests {
             workspacePath: directory.path
         )
         #expect(try String(contentsOf: decoyURL, encoding: .utf8) == "untouched")
+        try FileManager.default.removeItem(at: jsonlURL)
+
+        let symDirURL = directory.appendingPathComponent("sym-workspace")
+        try FileManager.default.createSymbolicLink(at: symDirURL, withDestinationURL: directory)
+        _ = log.recordAcceptanceMarker(
+            .bleYieldClean60s,
+            category: "ble",
+            detail: "reason=phone_handoff",
+            workspacePath: symDirURL.path + "/"
+        )
+        #expect(!FileManager.default.fileExists(atPath: jsonlURL.path))
+
+        let seedLine = #"{"detail":"\#(String(repeating: "x", count: 200))","event":"ble_auto_reconnected","pid":1,"timestampEpochMs":1000}"# + "\n"
+        let largeSeed = String(repeating: seedLine, count: (140 * 1024) / seedLine.utf8.count)
+        try Data(largeSeed.utf8).write(to: jsonlURL)
+        _ = log.recordAcceptanceMarker(
+            .inboxPackIngested,
+            category: "inbox",
+            detail: "count=1 total=99",
+            workspacePath: directory.path
+        )
+        let compactedText = try String(contentsOf: jsonlURL, encoding: .utf8)
+        let compactedLines = compactedText.split(separator: "\n").map(String.init)
+        #expect(compactedLines.count == 64)
+        #expect(compactedText.contains("count=1 total=99"))
+        for line in compactedLines {
+            #expect((try? JSONSerialization.jsonObject(with: Data(line.utf8))) is [String: Any])
+        }
     }
 
     @Test("BluetoothBridge and TextInboxSyncBridge emit ble_auto_reconnected, ble_yield_clean_60s, and inbox_pack_ingested without PII")

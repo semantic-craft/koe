@@ -59,7 +59,7 @@ def host_running_pids(name):
     return [int(x) for x in res.stdout.decode().splitlines() if x.strip().isdigit()] if res.returncode == 0 else []
 
 def host_pid_binary(pid):
-    path_str, inode, cur_ino = '', None, None
+    path_str, inode, cur_ino, first_pair = '', None, None, None
     try:
         lib, buf = ctypes.CDLL('/usr/lib/libSystem.B.dylib'), ctypes.create_string_buffer(4096)
         path_str = buf.value.decode('utf-8', errors='replace') if lib.proc_pidpath(int(pid), buf, 4096) > 0 else ''
@@ -69,13 +69,18 @@ def host_pid_binary(pid):
     for line in (lsof.stdout.decode('utf-8', errors='replace').splitlines() if lsof.returncode == 0 else ()):
         if line.startswith('i') and line[1:].isdigit():
             cur_ino = int(line[1:])
-        elif line.startswith('n'):
-            path_str = path_str or line[1:]
-            inode = cur_ino if (line[1:] == path_str and inode is None) else inode
-    if not path_str:
+        elif line.startswith('n') and cur_ino is not None:
+            first_pair = first_pair or (line[1:], cur_ino)
+            inode = cur_ino if (path_str and line[1:] == path_str and inode is None) else inode
+    if inode is None and first_pair is not None:
+        path_str, inode = path_str or first_pair[0], first_pair[1]
+    if not path_str or inode is None:
         raise ValueError('无法定位进程二进制')
-    digest, disk_ino = sha256_file(Path(path_str))
-    return Path(path_str), digest, (inode if inode is not None else disk_ino)
+    try:
+        digest, _ = sha256_file(Path(path_str))
+    except FileNotFoundError:
+        digest = ''
+    return Path(path_str), digest, inode
 
 def nodes(tree):
     for node in tree:
@@ -156,29 +161,22 @@ def app_pid_check(app, env):
     exec_path = app / 'Contents/MacOS/Koe'
     installed_sec, (disk_sha, disk_ino) = int(exec_path.lstat().st_mtime), sha256_file(exec_path)
     if not env.codesign_ok(app):
-        return row('app_pid', '签名与进程', 'red', f'{version}（{build}） · 签名校验失败', '重新安装签名版 Koe。',
-                   version=version, build=build, signature_valid=False, pid_match=False), installed_sec, build
+        return row('app_pid', '签名与进程', 'red', f'{version}（{build}） · 签名校验失败', '重新安装签名版 Koe。', version=version, build=build, signature_valid=False, pid_match=False), installed_sec, build
     pids = env.running_pids('Koe')
     if not pids:
-        return row('app_pid', '签名与进程', 'yellow', f'{version}（{build}） · 签名有效 · Koe 未启动', '打开已安装的 Koe 应用。',
-                   version=version, build=build, signature_valid=True, pid_match=False), installed_sec, build
-    if not all(env.pid_binary(pid)[1:] == (disk_sha, disk_ino) for pid in pids):
-        return row('app_pid', '签名与进程', 'red', f'{version}（{build}） · 运行进程与磁盘二进制不一致', '重启 Koe 或重跑 install-macos.sh。',
-                   version=version, build=build, executable_sha256=disk_sha, signature_valid=True, pid_match=False), installed_sec, build
-    return row('app_pid', '签名与进程', 'green', f'{version}（{build}） · 签名有效 · 进程哈希一致', '',
-               version=version, build=build, executable_sha256=disk_sha, signature_valid=True, pid_match=True), installed_sec, build
-
+        return row('app_pid', '签名与进程', 'yellow', f'{version}（{build}） · 签名有效 · Koe 未启动', '打开已安装的 Koe 应用。', version=version, build=build, signature_valid=True, pid_match=False), installed_sec, build
+    matched = all(env.pid_binary(pid)[1:] == (disk_sha, disk_ino) for pid in pids)
+    status, detail, cue = ('green', f'{version}（{build}） · 签名有效 · 进程哈希一致', '') if matched else ('red', f'{version}（{build}） · 运行进程与磁盘二进制不一致', '重启 Koe 或重跑 install-macos.sh。')
+    return row('app_pid', '签名与进程', status, detail, cue, version=version, build=build, executable_sha256=disk_sha, signature_valid=True, pid_match=matched), installed_sec, build
 def audio_mtime(root, rec_id):
     audio_dir = root / 'audio'
     if not isinstance(rec_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', rec_id) or audio_dir.is_symlink():
         return None
     for ext in ('.opus', '.wav'):
-        try:
-            st = (audio_dir / (rec_id + ext)).lstat()
-            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
-                return int(st.st_mtime)
-        except FileNotFoundError:
-            pass
+        cand = audio_dir / (rec_id + ext)
+        st = cand.lstat() if (cand.exists() or cand.is_symlink()) else None
+        if st is not None and stat.S_ISREG(st.st_mode) and st.st_size > 0:
+            return int(st.st_mtime)
     return None
 
 def workspace_checks(root, since_sec):
@@ -191,9 +189,17 @@ def workspace_checks(root, since_sec):
         raise ValueError('数据库类型不符')
     retention, inbox = read_optional_dict(root / 'retention-settings.json'), read_optional_dict(root / 'inbox-bridge.json')
     evicted_ids = {int(x) for x in retention.get('evictedBeanFileIds', []) if isinstance(x, int)}
-    ret_days, inbox_synced_sec = retention.get('configuredRetentionDays', 30), int(inbox.get('lastSyncedAtEpochSec') or 0)
+    raw_days, inbox_synced_sec = retention.get('configuredRetentionDays'), int(inbox.get('lastSyncedAtEpochSec') or 0)
+    ret_days = raw_days if isinstance(raw_days, int) and not isinstance(raw_days, bool) else 30
     ingested_ids = set((inbox.get('ingestedKeys') or {}).values()) if isinstance(inbox.get('ingestedKeys'), dict) else set()
-    conn = sqlite3.connect(f'file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro', uri=True, timeout=5.0)
+    wal_path, base_uri = Path(f'{db_path}-wal'), f'file:{urllib.parse.quote(str(db_path.resolve()))}?mode=ro'
+    use_wal = wal_path.is_file() and wal_path.lstat().st_size > 0
+    try:
+        conn = sqlite3.connect(base_uri if use_wal else base_uri + '&immutable=1', uri=True, timeout=5.0)
+        if not use_wal:
+            conn.execute('SELECT 1').fetchone()
+    except sqlite3.OperationalError:
+        conn = sqlite3.connect(base_uri + '&immutable=1', uri=True, timeout=5.0)
     try:
         if conn.execute('SELECT schema_version, migration_state FROM workspace_meta WHERE id = 1').fetchone() != (1, 'complete'):
             raise ValueError('无法识别工作区版本')
@@ -219,23 +225,21 @@ def workspace_checks(root, since_sec):
     if diag_path.exists():
         with binary_file(diag_path) as stream:
             for raw in stream.read().decode('utf-8', errors='replace').splitlines():
-                item = json.loads(raw) if raw.strip() else {}
-                if item.get('event') in DIAG_EVENTS and int(item.get('timestampEpochMs', 0)) // 1000 >= since_sec:
+                try:
+                    item = json.loads(raw) if raw.strip() else {}
+                except ValueError:
+                    continue
+                if isinstance(item, dict) and item.get('event') in DIAG_EVENTS and int(item.get('timestampEpochMs') or 0) // 1000 >= since_sec:
                     diag_seen.add(item['event'])
-    r_bean = (row('bean_routing', '录音豆与分流', 'red', f'发现 {missing_audio} 条当前构建录音缺失音频', '在 Koe 检查录音豆音频文件是否可播。',
-                  bean=bean_total, missing=missing_audio) if missing_audio else
-              row('bean_routing', '录音豆与分流', 'green' if (quick and all_day) else 'yellow', f'当前构建 {bean_total} 条（闪记 {quick} · 全天 {all_day}）',
-                  '用录音豆录一段短闪记与一段三分钟长录音。', bean=bean_total, quick_note=quick, all_day=all_day))
+    r_bean = (row('bean_routing', '录音豆与分流', 'red', f'发现 {missing_audio} 条当前构建录音缺失音频', '在 Koe 检查录音豆音频文件是否可播。', bean=bean_total, missing=missing_audio) if missing_audio else
+              row('bean_routing', '录音豆与分流', 'green' if (quick and all_day) else 'yellow', f'当前构建 {bean_total} 条（闪记 {quick} · 全天 {all_day}）', '用录音豆录一段短闪记与一段三分钟长录音。', bean=bean_total, quick_note=quick, all_day=all_day))
     r_mark = row('marks_minutes', '重点与纪要', 'green' if marked_minutes else 'yellow', f'双击重点 {marked} 条 · 有据纪要 {minutes} 条',
-                 '录一段录音豆并双击机身标记重点。' if not marked else '为带重点标记的录音生成一次有据纪要。',
-                 marked=marked, minutes=minutes, marked_with_minutes=marked_minutes)
+                 '录一段录音豆并双击机身标记重点。' if not marked else '为带重点标记的录音生成一次有据纪要。', marked=marked, minutes=minutes, marked_with_minutes=marked_minutes)
     ingested_cnt, last_err = int(inbox.get('ingestedCount') or 0), inbox.get('lastError')
     r_diag = (row('retention_diagnostics', '收件箱与轻诊断', 'red', f'收件箱错误：{str(last_err)[:24]}', '检查收件箱同步目录权限与错误提示。') if last_err else
               row('retention_diagnostics', '收件箱与轻诊断', 'green' if (diag_seen or (ingested_cnt > 0 and inbox_synced_sec >= since_sec)) else 'yellow',
-                  f'保留 {ret_days} 天 · 收件箱 {ingested_cnt} 包 · 轻诊断 {len(diag_seen)}/3', '完成一次录音豆自动回连或手机收件箱同步。',
-                  retention_days=ret_days, inbox_ingested=ingested_cnt, markers=sorted(diag_seen)))
+                  f'保留 {ret_days} 天 · 收件箱 {ingested_cnt} 包 · 轻诊断 {len(diag_seen)}/3', '完成一次录音豆自动回连或手机收件箱同步。', retention_days=ret_days, inbox_ingested=ingested_cnt, markers=sorted(diag_seen)))
     return [r_bean, r_mark, r_diag]
-
 def dji_check(env, koe_running):
     rxs = [n for n in nodes(env.usb_tree(False)) if n.get('idVendor') == 0x2CA3 and n.get('idProduct') in (0x4015, 0x4115)]
     case_vols = [v.name for v in sorted(env.mount_root.iterdir())
@@ -265,7 +269,6 @@ def mobile_check(env, mac_build):
     ok = all(d.get('build') and (not mac_build or d['build'] == mac_build) for d in devices)
     summary = ' · '.join(f"{d['platform']} {d.get('version') or '?'}({d.get('build') or '未装'})" for d in devices)
     return row('mobile', '移动端构建', 'green' if ok else 'yellow', summary, '' if ok else '升级已连接手机上的 Koe 构建。', devices=devices)
-
 def collect(root, app=APP, env=None):
     active_env, rows, since_sec, mac_build = env or ProbeEnv(), [], 0, ''
     try:
@@ -283,7 +286,6 @@ def collect(root, app=APP, env=None):
         except ERRORS:
             rows.extend(fallback)
     return scorecard(rows)
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--workspace', type=Path, default=WORKSPACE, help='指定 Koe 工作区目录')
@@ -293,6 +295,5 @@ def main(argv=None):
     report = collect(args.workspace.expanduser(), app=args.app.expanduser())
     print(json.dumps(report, ensure_ascii=False) if args.json else render(report))
     return exit_code(report)
-
 if __name__ == '__main__':
     raise SystemExit(main())

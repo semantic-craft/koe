@@ -405,6 +405,63 @@ class KoeAcceptContractTests(unittest.TestCase):
             self.assertIn(payload['status'], ('green', 'yellow', 'red'))
             self.assertTrue(any(c['id'] == 'bean_routing' for c in payload['checks']), payload)
 
+    def test_readonly_0555_directory_partial_jsonl_null_retention_and_lsof_failure(self) -> None:
+        mod = load_accept_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, sha, ino = build_fake_app(root)
+            ws, _ = build_workspace(root)
+            (ws / 'retention-settings.json').write_text(
+                json.dumps({'configuredRetentionDays': None, 'evictedBeanFileIds': []}),
+                encoding='utf-8',
+            )
+            with (ws / 'host-diagnostics.jsonl').open('a', encoding='utf-8') as fp:
+                fp.write('{"timestampEpochMs":1800000100\n[]\n')
+
+            db_path = ws / 'workspace.db'
+            past_ns = 1_750_000_000_000_000_000
+            os.utime(db_path, ns=(past_ns, past_ns))
+            os.chmod(db_path, 0o444)
+            os.chmod(ws, 0o555)
+            try:
+                os.utime(ws, ns=(past_ns, past_ns))
+            except OSError:
+                pass
+            try:
+                env = mod.ProbeEnv(
+                    codesign_ok=lambda p: True,
+                    running_pids=lambda name: [4242] if name == 'Koe' else [],
+                    pid_binary=lambda pid: (app / 'Contents/MacOS/Koe', sha, ino),
+                    usb_tree=lambda full=False: [],
+                    mount_root=root / 'empty-volumes',
+                    mobile_devices=lambda: [],
+                )
+                rep = mod.collect(ws, app=app, env=env)
+                self.assertEqual(rep['status'], 'green', rep)
+                diag_row = next(c for c in rep['checks'] if c['id'] == 'retention_diagnostics')
+                self.assertEqual(diag_row['evidence']['retention_days'], 30)
+                self.assertIn('保留 30 天', diag_row['detail'])
+                self.assertEqual(db_path.lstat().st_mtime_ns, past_ns)
+            finally:
+                os.chmod(ws, 0o755)
+                os.chmod(db_path, 0o644)
+
+            orig_cmd = mod.command
+            try:
+                mod.command = lambda *a, **kw: subprocess.CompletedProcess(a, 1, b'', b'')
+                env_lsof_fail = mod.ProbeEnv(
+                    codesign_ok=lambda p: True,
+                    running_pids=lambda name: [os.getpid()] if name == 'Koe' else [],
+                    pid_binary=mod.host_pid_binary,
+                    usb_tree=lambda full=False: [],
+                    mount_root=root / 'empty-volumes',
+                    mobile_devices=lambda: [],
+                )
+                rep_fail = mod.collect(ws, app=app, env=env_lsof_fail)
+                self.assertEqual(rep_fail['status'], 'red')
+            finally:
+                mod.command = orig_cmd
+
 
 if __name__ == '__main__':
     unittest.main()

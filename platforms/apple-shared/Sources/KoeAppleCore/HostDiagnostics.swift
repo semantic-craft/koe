@@ -70,13 +70,13 @@ public final class HostDiagnosticLog: Sendable {
         pattern: #"(?i)"((?:device[_-]?)?(?:sn|serial(?:[_-]?number)?)|peripheral[_-]?(?:id|uuid)|mac(?:[_-]?addr(?:ess)?)?|(?:transcript|utterance|quote)(?:[_-]?(?:text|body))?)"\s*:\s*"[^"]*(?:"|$)"#
     )
     private static let kvSerialOrTranscriptRegex = try? NSRegularExpression(
-        pattern: #"(?i)(?<![A-Za-z0-9_.-])(["']?)((?:device[_-]?)?(?:sn|serial(?:[_-]?number)?)|peripheral[_-]?(?:id|uuid)|mac(?:[_-]?addr(?:ess)?)?|(?:transcript|utterance|quote)(?:[_-]?(?:text|body))?)\1\s*([:=])\s*(?:"(?!\[REDACTED\]")[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s,;&}\]]+)"#
+        pattern: #"(?i)(?<![A-Za-z0-9_.-])(["']?)((?:device[_-]?)?(?:sn|serial(?:[_-]?number)?)|peripheral[_-]?(?:id|uuid)|mac(?:[_-]?addr(?:ess)?)?|(?:transcript|utterance|quote)(?:[_-]?(?:text|body))?)\1\s*([:=])\s*(?!"\[REDACTED\]")(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|[^\s,;&}\]]+)"#
     )
     private static let hardwareSerialRegex = try? NSRegularExpression(
-        pattern: #"\bD3200[-_A-Za-z0-9]{3,}\b"#
+        pattern: #"(?i)(?<![A-Za-z0-9])D3200[-_A-Za-z0-9]{3,}"#
     )
     private static let macAddressRegex = try? NSRegularExpression(
-        pattern: #"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b"#
+        pattern: #"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])"#
     )
 
     private struct State: Sendable {
@@ -338,12 +338,16 @@ public final class HostDiagnosticLog: Sendable {
     }
 
     private static func persistAcceptanceMarker(_ entry: HostDiagnosticEntry, workspacePath: String) {
+        var cleanRoot = workspacePath
+        while cleanRoot.count > 1 && cleanRoot.hasSuffix("/") {
+            cleanRoot.removeLast()
+        }
         var dirStat = Darwin.stat()
-        guard Darwin.lstat(workspacePath, &dirStat) == 0,
+        guard Darwin.lstat(cleanRoot, &dirStat) == 0,
               (dirStat.st_mode & S_IFMT) == S_IFDIR else {
             return
         }
-        let targetURL = URL(fileURLWithPath: workspacePath, isDirectory: true)
+        let targetURL = URL(fileURLWithPath: cleanRoot, isDirectory: true)
             .appendingPathComponent(acceptanceMarkersFilename, isDirectory: false)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -377,7 +381,7 @@ public final class HostDiagnosticLog: Sendable {
         let resultingSize = Int(fileStat.st_size) + lineData.count
         _ = Darwin.close(fd)
         if wroteAll && resultingSize > maxMarkerFileBytes {
-            compactAcceptanceMarkers(at: targetURL, workspacePath: workspacePath)
+            compactAcceptanceMarkers(at: targetURL, workspacePath: cleanRoot)
         }
     }
 
@@ -385,20 +389,42 @@ public final class HostDiagnosticLog: Sendable {
         let readFD = Darwin.open(targetURL.path, O_RDONLY | O_NOFOLLOW)
         guard readFD >= 0 else { return }
         var st = Darwin.stat()
-        guard Darwin.fstat(readFD, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0 else {
+        guard Darwin.fstat(readFD, &st) == 0, fileIsRegular(st.st_mode), st.st_size > 0 else {
             _ = Darwin.close(readFD)
             return
         }
-        let cap = min(Int(st.st_size), maxMarkerFileBytes * 4)
+        let cap = min(Int(st.st_size), maxMarkerFileBytes)
+        let startOffset = max(off_t(0), st.st_size - off_t(cap))
+        if startOffset > 0, Darwin.lseek(readFD, startOffset, SEEK_SET) != startOffset {
+            _ = Darwin.close(readFD)
+            return
+        }
         var buf = Data(count: cap)
         let readCount = buf.withUnsafeMutableBytes { ptr -> Int in
             guard let base = ptr.baseAddress else { return 0 }
-            return Darwin.read(readFD, base, cap)
+            var total = 0
+            while total < cap {
+                let n = Darwin.read(readFD, base.advanced(by: total), cap - total)
+                if n <= 0 { break }
+                total += n
+            }
+            return total
         }
         _ = Darwin.close(readFD)
-        guard readCount > 0, let text = String(data: buf.prefix(readCount), encoding: .utf8) else { return }
-        let kept = Array(text.split(separator: "\n").suffix(maxMarkerLines))
-        let compacted = Data((kept.joined(separator: "\n") + "\n").utf8)
+        guard readCount > 0 else { return }
+        var slice = buf.prefix(readCount)
+        if startOffset > 0 {
+            guard let firstNewline = slice.firstIndex(of: 0x0A) else { return }
+            slice = slice.suffix(from: slice.index(after: firstNewline))
+        }
+        let rawLines = slice.split(separator: 0x0A)
+        let keptStrings = rawLines.suffix(maxMarkerLines).compactMap { lineBytes -> String? in
+            let data = Data(lineBytes)
+            guard (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else { return nil }
+            return String(data: data, encoding: .utf8)
+        }
+        guard !keptStrings.isEmpty else { return }
+        let compacted = Data((keptStrings.joined(separator: "\n") + "\n").utf8)
 
         let tmpPath = URL(fileURLWithPath: workspacePath, isDirectory: true)
             .appendingPathComponent(".\(acceptanceMarkersFilename).\(UUID().uuidString).tmp", isDirectory: false)
@@ -418,5 +444,9 @@ public final class HostDiagnosticLog: Sendable {
         } else {
             _ = Darwin.unlink(tmpPath)
         }
+    }
+
+    private static func fileIsRegular(_ mode: mode_t) -> Bool {
+        (mode & S_IFMT) == S_IFREG
     }
 }
