@@ -220,6 +220,8 @@ impl KoeRuntime {
             let dev = self.device.view();
             if dev.ble_awaiting_stop || dev.ble_quiet_draining {
                 "finishing"
+            } else if dev.ble_realtime_paused {
+                "paused"
             } else if cap.active_captures_empty {
                 "starting"
             } else {

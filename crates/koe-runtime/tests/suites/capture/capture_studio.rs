@@ -1092,7 +1092,7 @@ fn cross_platform_bean_pause_resume_actions_emitted_on_macos_ios_and_android() {
         ("ios", "iPhone", false),
         ("android", "Android", false),
     ] {
-        for mode in ["quick_note", "all_day"] {
+        for mode in ["quick_note", "all_day", "meeting"] {
             let dir = Sandbox::new();
             let mut runtime = KoeRuntime::open(&dir.0).unwrap();
             dispatch_ok(
@@ -1187,6 +1187,9 @@ fn cross_platform_bean_pause_resume_actions_emitted_on_macos_ios_and_android() {
                     "{platform}"
                 );
             }
+            if mode == "meeting" {
+                assert_eq!(paused["workspaces"]["liveMinutes"]["phase"], "paused", "{platform}");
+            }
 
             dispatch_ok(
                 &mut runtime,
@@ -1205,6 +1208,9 @@ fn cross_platform_bean_pause_resume_actions_emitted_on_macos_ios_and_android() {
                 assert_eq!(resumed["workspaces"]["allDay"]["isPaused"], false, "{platform}");
                 assert_eq!(resumed["workspaces"]["allDay"]["canPause"], true, "{platform}");
                 assert_eq!(resumed["workspaces"]["allDay"]["canResume"], false, "{platform}");
+            }
+            if mode == "meeting" {
+                assert_eq!(resumed["workspaces"]["liveMinutes"]["phase"], "recording", "{platform}");
             }
         }
     }
