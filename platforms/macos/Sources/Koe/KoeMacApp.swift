@@ -35,15 +35,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                 flushBleOutbound: { [weak self] in self?.bluetoothBridge.flushOutboundFrames() },
                 flushDjiOutbound: { [weak self] in self?.djiHardware.flush($0) },
                 rescanDjiVolumes: { [weak self] in self?.djiHardware.rescanVolumes(completion: $0) },
-                resumeMicrophone: { [weak self] in
-                    guard let self else { return }
-                    if self.store?.snapshot.microphone == nil, self.store?.snapshot.capture.activeSource == "bean" {
-                        self.store?.send(.captureAction(action: .resume))
-                        self.bluetoothBridge.flushOutboundFrames()
-                    } else {
-                        self.capture.resume()
-                    }
-                },
+                resumeMicrophone: { [weak self] in self?.capture.resume() },
                 openExternalURL: { url in KoeAppDelegate.openValidatedExternalURL(url) },
                 revealPathInFinder: { [weak self] path in
                     let root = self?.store?.workspacePath ?? KoeMainEntry.workspacePath ?? HostSessionStore.defaultWorkspacePath()

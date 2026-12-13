@@ -391,7 +391,7 @@ extension HostSessionStore {
     }
 
     public func performCaptureAction(_ action: CaptureAction) {
-        if action == .resume {
+        if action == .resume && (snapshot.microphone != nil || snapshot.capture.activeSource != "bean") {
             bridgeActions.resumeMicrophone()
         } else {
             send(.captureAction(action: action))
