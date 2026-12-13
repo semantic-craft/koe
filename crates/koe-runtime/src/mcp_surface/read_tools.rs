@@ -501,6 +501,8 @@ pub(in crate::mcp_surface) fn call_read_tool(
                     "include_archived",
                     "include_trashed",
                     "origin",
+                    "has_highlights",
+                    "hasHighlights",
                     "limit",
                     "offset",
                 ],
@@ -518,6 +520,18 @@ pub(in crate::mcp_surface) fn call_read_tool(
                     return Err(McpToolError::invalid_params("无效的 origin 过滤条件"));
                 }
             };
+            let has_highlights_filter = match (
+                optional_bool(obj, "has_highlights")?,
+                optional_bool(obj, "hasHighlights")?,
+            ) {
+                (Some(a), Some(b)) if a != b => {
+                    return Err(McpToolError::invalid_params(
+                        "has_highlights 与 hasHighlights 参数值冲突",
+                    ));
+                }
+                (Some(v), _) | (None, Some(v)) => Some(v),
+                (None, None) => None,
+            };
             let limit = optional_limit(obj, 20)?;
             let offset = optional_u64(obj, "offset")?.unwrap_or(0) as usize;
 
@@ -532,6 +546,7 @@ pub(in crate::mcp_surface) fn call_read_tool(
                         return false;
                     }
                     origin_filter.is_none_or(|wanted| r.origin() == wanted)
+                        && has_highlights_filter.is_none_or(|wanted| r.has_highlights() == wanted)
                 })
                 .collect();
             let total = filtered.len();
@@ -556,7 +571,8 @@ pub(in crate::mcp_surface) fn call_read_tool(
                         "segmentCount": record.segment_count(),
                         "preview": preview,
                         "archived": record.is_archived(),
-                        "trashed": record.is_trashed()
+                        "trashed": record.is_trashed(),
+                        "hasHighlights": record.has_highlights()
                     })
                 })
                 .collect();
@@ -579,7 +595,11 @@ pub(in crate::mcp_surface) fn call_read_tool(
             )?;
             let id = required_str(obj, "record_id")?;
             let page = parse_record_segment_page(obj)?;
-            let result = rt.record_detail_json(id).map(|detail| {
+            let has_highlights = rt.record_has_highlights(id);
+            let result = rt.record_detail_json(id).map(|mut detail| {
+                if let Some(detail_obj) = detail.as_object_mut() {
+                    detail_obj.insert("hasHighlights".into(), Value::Bool(has_highlights));
+                }
                 paginate_record_detail(detail, page, MCP_RESPONSE_BYTE_BUDGET)
             });
             Ok(McpToolCallState::Completed(result))
@@ -637,7 +657,9 @@ pub(in crate::mcp_surface) fn call_read_tool(
         }
         "device_status" => {
             ensure_allowed_keys(obj, &[])?;
-            Ok(McpToolCallState::Completed(Ok(rt.device_json())))
+            Ok(McpToolCallState::Completed(Ok(
+                rt.device_status_mcp_json(now),
+            )))
         }
         "poll_updates" => {
             ensure_allowed_keys(obj, &["since_generation", "since_revision"])?;

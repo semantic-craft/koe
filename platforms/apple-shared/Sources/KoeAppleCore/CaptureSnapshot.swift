@@ -356,6 +356,7 @@ extension HostSnapshot {
             microphone: nextMicrophone,
             capture: capture,
             dji: dji,
+            inboxSync: inboxSync,
             lifecycle: lifecycle,
             activeCapture: nextActiveCapture,
             workspaces: nextWorkspaces,

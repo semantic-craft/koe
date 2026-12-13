@@ -83,6 +83,36 @@ pub fn read_private_regular_file(path: &Path, max_bytes: usize) -> io::Result<Ve
     Ok(bytes)
 }
 
+/// Reads at most `max_bytes` from a regular file opened with `O_NOFOLLOW | O_NONBLOCK` on Unix
+/// without requiring `0600` owner-only permissions (suitable for cloud/shared transit files).
+pub fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid regular file type or size",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    Ok(bytes)
+}
+
 struct TempFileCleanupGuard {
     path: PathBuf,
     armed: bool,

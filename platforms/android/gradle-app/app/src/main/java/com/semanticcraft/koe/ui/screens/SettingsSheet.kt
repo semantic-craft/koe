@@ -1,5 +1,9 @@
 package com.semanticcraft.koe.ui.screens
 
+import android.content.ActivityNotFoundException
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,8 +19,11 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -31,6 +38,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -40,8 +49,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.semanticcraft.koe.BuildConfig
 import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
+import com.semanticcraft.koe.core.KoeLogger
 import com.semanticcraft.koe.core.ModelSettingsDraft
 import com.semanticcraft.koe.core.ProviderSnapshot
+import com.semanticcraft.koe.platform.TextInboxSyncBridge
 import com.semanticcraft.koe.ui.components.KoeBadge
 import com.semanticcraft.koe.ui.components.KoeCard
 import com.semanticcraft.koe.ui.components.KoeFilterChip
@@ -119,8 +130,16 @@ fun SettingsSheet(
     val navigation by store.navigation.collectAsStateWithLifecycle()
     val provider = settings.provider
     val speech = settings.speech
+    val inboxSync = settings.inboxSync
+    val context = LocalContext.current
     val colors = KoeTheme.colors
     val scope = rememberCoroutineScope()
+    val pickInboxFolderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            val persisted = TextInboxSyncBridge.persistSafTreePermission(context, uri)
+            store.send(HostCommand.ConfigureInboxSync(enabled = true, inboxDir = persisted))
+        }
+    }
 
     var draft by rememberSaveable(stateSaver = settingsDraftSaver) { mutableStateOf(ModelSettingsDraft.from(provider)) }
     val modelSyncKey = provider.modelSyncKey()
@@ -284,21 +303,82 @@ fun SettingsSheet(
 
             KoeCard {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "快捷组合",
-                            color = colors.textPrimary,
-                            fontSize = KoeFontSizes.md,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("本地原声与收件箱同步", color = colors.textPrimary, fontSize = KoeFontSizes.md, fontWeight = FontWeight.SemiBold)
                         Spacer(modifier = Modifier.weight(1f))
-                        KoeBadge(
-                            text = if (provider.configured) "已配置" else "未配置",
-                            tint = if (provider.configured) colors.success else colors.textMuted,
+                        KoeBadge(if (inboxSync.enabled) "同步已开启" else "仅本机", tint = if (inboxSync.enabled) colors.success else colors.textMuted)
+                    }
+                    Text("本地原声保留天数", color = colors.textSecondary, fontSize = KoeFontSizes.xs, fontWeight = FontWeight.Medium)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        RETENTION_DAY_OPTIONS.forEach { (days, label) ->
+                            KoeFilterChip(
+                                label = label,
+                                selected = inboxSync.localAudioRetentionDays == days,
+                                onClick = { store.send(HostCommand.SetLocalAudioRetentionDays(days)) },
+                                modifier = Modifier.testTag("settings-retention-days-$days"),
+                            )
+                        }
+                    }
+                    Text(
+                        "仅清理已完成转写的过期本机音频（高亮、已归档、回收站及未完成转写记录自动豁免）；转写原文与纪要永久保留，绝不触碰录音豆 58.2 GB 闪存。",
+                        color = colors.textMuted,
+                        fontSize = KoeFontSizes.xs,
+                    )
+                    HorizontalDivider(color = colors.border)
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("纯文字收件箱同步", color = colors.textPrimary, fontSize = KoeFontSizes.sm, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = inboxSync.enabled,
+                            onCheckedChange = { enabled ->
+                                val dir = inboxSync.inboxDir ?: TextInboxSyncBridge.readSavedTreeUri(context)
+                                store.send(HostCommand.ConfigureInboxSync(enabled = enabled, inboxDir = dir))
+                            },
+                            modifier = Modifier.testTag("settings-inbox-sync-toggle"),
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = colors.brand,
+                                uncheckedThumbColor = colors.textMuted,
+                                uncheckedTrackColor = colors.bgSubtle,
+                                uncheckedBorderColor = colors.border,
+                            ),
                         )
+                    }
+                    val configuredDir = inboxSync.inboxDir?.takeIf { it.isNotBlank() }
+                    if (configuredDir == null) {
+                        Text("未选同步目录（适配 Syncthing / 网盘）；无同步目录时回 Mac 仍可蓝牙直拉录音豆原声。", color = colors.textMuted, fontSize = KoeFontSizes.xs)
+                    } else {
+                        Text(
+                            "同步目录：${summarizeInboxDir(configuredDir)} · 已投递 ${inboxSync.exportedCount} 条",
+                            color = colors.textSecondary,
+                            fontSize = KoeFontSizes.xs,
+                            style = TextStyle(fontFeatureSettings = KoeTabularDigits),
+                        )
+                    }
+                    inboxSync.lastError?.takeIf { it.isNotBlank() }?.let { syncError ->
+                        Text(syncError, color = colors.danger, fontSize = KoeFontSizes.xs)
+                    }
+                    KoePrimaryButton(
+                        title = "选择同步目录",
+                        isPrimary = false,
+                        onClick = {
+                            try {
+                                pickInboxFolderLauncher.launch(null)
+                            } catch (error: ActivityNotFoundException) {
+                                KoeLogger.w("KoeInboxSync", "launch_tree_picker", "no SAF picker", "activity_not_found", error)
+                                store.reportNativeError("系统未找到可用的目录选择器。")
+                            }
+                        },
+                        modifier = Modifier.testTag("settings-inbox-pick-folder"),
+                    )
+                }
+            }
+
+            KoeCard {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("快捷组合", color = colors.textPrimary, fontSize = KoeFontSizes.md, fontWeight = FontWeight.SemiBold)
+                        Spacer(modifier = Modifier.weight(1f))
+                        KoeBadge(if (provider.configured) "已配置" else "未配置", tint = if (provider.configured) colors.success else colors.textMuted)
                     }
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -406,4 +486,11 @@ internal fun SettingsKeyValueRow(label: String, value: String) {
             textAlign = TextAlign.End,
         )
     }
+}
+
+private val RETENTION_DAY_OPTIONS = listOf(7 to "7 天", 14 to "14 天", 30 to "30 天", 90 to "90 天", 0 to "永久保留")
+
+private fun summarizeInboxDir(rawDir: String): String {
+    val decoded = Uri.decode(rawDir)
+    return decoded.substringAfterLast("/tree/", decoded).ifBlank { rawDir }
 }

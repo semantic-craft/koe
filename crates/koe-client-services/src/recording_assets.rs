@@ -37,6 +37,17 @@ pub struct AudioReclaimSummary {
     pub reclaimed_bytes: u64,
 }
 
+/// Summary of expired local audio files evicted under `local_audio_retention_days`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AudioRetentionEvictSummary {
+    /// Number of expired recordings whose local audio files were unlinked.
+    pub evicted_records: usize,
+    /// Total number of `.opus` / `.wav` files unlinked.
+    pub removed_files: usize,
+    /// Total disk bytes reclaimed across unlinked audio files.
+    pub reclaimed_bytes: u64,
+}
+
 /// Content prepared for one atomic product transaction.
 pub struct ImportedRecording {
     /// Content-derived stable identity makes repeated imports idempotent.
@@ -142,8 +153,18 @@ pub fn import_recording_checked(
         "koepack" => {
             let pack = decode_koepack(&bytes).map_err(|e| e.to_string())?;
             imported.title = pack.material.title;
+            imported.duration_ms = pack
+                .material
+                .duration_ms
+                .unwrap_or_else(|| pack.segments.iter().map(|s| s.end_ms).max().unwrap_or(0));
             if let Some(minutes) = pack.minutes {
-                imported.paragraphs = minutes.current.sources;
+                imported.paragraphs = if !pack.segments.is_empty()
+                    && pack.segments.len() == minutes.current.sources.len()
+                {
+                    pack.segments.into_iter().map(|s| s.text).collect()
+                } else {
+                    minutes.current.sources
+                };
                 let mut spine = UtteranceSpine::new(&imported.id);
                 for text in &imported.paragraphs {
                     spine.append_segment(text, 0, 0, "zh", "import");
@@ -152,6 +173,8 @@ pub fn import_recording_checked(
                     parse_meeting_minutes_json(&minutes.current.text, &spine)
                         .map_err(|e| format!("资料包纪要无效：{e:?}"))?,
                 );
+            } else if !pack.segments.is_empty() {
+                imported.paragraphs = pack.segments.into_iter().map(|s| s.text).collect();
             }
             if imported.paragraphs.is_empty() {
                 return Err("资料包没有可用的文字内容".into());
@@ -1043,4 +1066,61 @@ pub fn reconcile_audio_directory(
             .map_err(|e| format!("音频目录落盘失败：{e}"))?;
     }
     Ok(removed)
+}
+
+/// Evicts local `.opus`, `.wav`, and extra lane `.wav`/`.opus` files for `record_id` while
+/// leaving the workspace database, transcripts, and structured minutes completely intact.
+pub fn evict_local_record_audio(
+    root: &Path,
+    record_id: &str,
+    extra_lane_asset_ids: &[String],
+) -> Result<(usize, u64), String> {
+    let mut candidate_paths = BTreeSet::new();
+    candidate_paths.insert(opus_path(root, record_id)?);
+    candidate_paths.insert(audio_path(root, record_id)?);
+    for lane_id in extra_lane_asset_ids {
+        candidate_paths.insert(opus_path(root, lane_id)?);
+        candidate_paths.insert(audio_path(root, lane_id)?);
+    }
+
+    let audio_dir = root.join("audio");
+    reject_symlink_path(&audio_dir).map_err(|e| format!("音频目录路径无效：{e}"))?;
+    let dir_meta = match fs::symlink_metadata(&audio_dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(e) => return Err(format!("无法读取音频目录：{e}")),
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err("音频目录路径无效或为符号链接".into());
+    }
+
+    let mut removed_files = 0usize;
+    let mut reclaimed_bytes = 0u64;
+    for path in candidate_paths {
+        reject_symlink_path(&path).map_err(|e| format!("音频文件路径无效：{e}"))?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("无法读取音频文件属性：{e}")),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err("音频路径不是常规文件".into());
+        }
+        let len = meta.len();
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                removed_files += 1;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(len);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("无法清理过期本机音频：{e}")),
+        }
+    }
+
+    if removed_files > 0 {
+        fs::File::open(&audio_dir)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| format!("音频目录落盘失败：{e}"))?;
+    }
+    Ok((removed_files, reclaimed_bytes))
 }

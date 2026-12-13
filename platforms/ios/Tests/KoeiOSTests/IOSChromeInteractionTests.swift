@@ -63,6 +63,40 @@ final class IOSChromeInteractionTests: XCTestCase {
         }
     }
 
+    func testSettingsRetentionAndInboxSyncDispatchesLiveIntents() throws {
+        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = IOSLaunchSession(
+            bridgeActions: HostBridgeActions(),
+            arguments: ["Koe", "-koe-workspace", directory.path],
+            environment: [:],
+            allowsCoreBluetooth: false
+        )
+        defer { session.shutdown() }
+        let store = session.store
+
+        XCTAssertEqual(store.platform.id, "ios")
+        XCTAssertEqual(store.settings.inboxSync.localAudioRetentionDays, 7)
+        XCTAssertFalse(store.settings.inboxSync.enabled)
+
+        let inboxDir = directory.appendingPathComponent("KoeInbox", isDirectory: true).path
+        store.send(.setLocalAudioRetentionDays(days: 14))
+        store.send(.configureInboxSync(enabled: true, inboxDir: inboxDir))
+
+        XCTAssertEqual(store.settings.inboxSync.localAudioRetentionDays, 14)
+        XCTAssertTrue(store.settings.inboxSync.enabled)
+        XCTAssertEqual(store.settings.inboxSync.inboxDir, inboxDir)
+
+        let host = UIHostingController(rootView: IOSSettingsView(store: store))
+        let fitted = host.sizeThatFits(in: CGSize(width: 393, height: 1200))
+        XCTAssertGreaterThan(fitted.height, 300)
+
+        store.send(.createNote(title: "现场随心录", text: "手机端纯文字投递 Mac 收件箱验证。", stayOnPage: true))
+        XCTAssertEqual(store.settings.inboxSync.exportedCount, 1)
+        let exportedPacks = (try? FileManager.default.contentsOfDirectory(atPath: inboxDir))?.filter { $0.hasSuffix(".koepack") } ?? []
+        XCTAssertEqual(exportedPacks.count, 1)
+    }
+
     private func withStore(_ body: (HostSessionStore) throws -> Void) throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

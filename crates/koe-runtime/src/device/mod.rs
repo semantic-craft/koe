@@ -945,6 +945,55 @@ impl DeviceHub {
         self.dji_case.verified_local_count()
     }
 
+    pub(crate) fn secondary_hardware_mcp_json(&self) -> serde_json::Value {
+        let dji_val = serde_json::to_value(self.dji.snapshot(self.dji_case.snapshot()))
+            .unwrap_or(serde_json::Value::Null);
+        let online_tx = dji_val
+            .get("transmitters")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, |arr| {
+                arr.iter()
+                    .filter(|tx| {
+                        tx.get("connected").and_then(serde_json::Value::as_bool) == Some(true)
+                    })
+                    .count()
+            });
+        let mounted_volumes = dji_val
+            .get("volumes")
+            .and_then(serde_json::Value::as_array)
+            .map_or(0, Vec::len);
+        serde_json::json!({
+            "kind": "dji_mic_mini_2s",
+            "connected": dji_val
+                .get("connected")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            "audioReady": dji_val
+                .get("audioReady")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            "deviceName": dji_val
+                .get("deviceName")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            "firmwareVersion": dji_val
+                .get("firmwareVersion")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            "rxBatteryLevel": dji_val
+                .get("rxBatteryLevel")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            "rxChannelMode": dji_val
+                .get("rxChannelMode")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+            "onlineTransmitters": online_tx,
+            "mountedCaseVolumes": mounted_volumes,
+            "caseImporting": self.dji_case.importing(),
+        })
+    }
+
     pub(crate) fn projection_in_flight_key(&self) -> DeviceInFlightKey {
         let status = self.session.status();
         let finalized = self

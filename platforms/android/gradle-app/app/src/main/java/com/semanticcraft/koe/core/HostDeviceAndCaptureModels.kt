@@ -333,3 +333,20 @@ data class PlaybackSnapshot(
         val empty = PlaybackSnapshot()
     }
 }
+
+@Serializable
+data class InboxSyncSnapshot(
+    val localAudioRetentionDays: Int = 7,
+    val enabled: Boolean = false,
+    val inboxDir: String? = null,
+    val pendingTransitCount: Long = 0L,
+    val ingestedCount: Long = 0L,
+    val exportedCount: Long = 0L,
+    val outboxPendingFiles: List<String> = emptyList(),
+    val lastSyncedAtEpochSec: Long? = null,
+    val lastError: String? = null,
+) {
+    companion object {
+        val empty = InboxSyncSnapshot()
+    }
+}

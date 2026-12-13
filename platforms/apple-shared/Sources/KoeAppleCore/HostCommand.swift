@@ -158,6 +158,10 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case retryProviderCredentials(authorize: Bool = false)
     case clearProviderCredential(provider: String? = nil)
     case checkAppUpdate
+    case setLocalAudioRetentionDays(days: UInt32)
+    case configureInboxSync(enabled: Bool, inboxDir: String? = nil)
+    case pollInboxSync
+    case ackInboxOutboxExport(fileName: String, error: String? = nil)
 
     private enum CodingKeys: String, CodingKey {
         case autoStereoOnDualTx, autoImport, txQuickNoteSync, primaryTxSlot, txSlot, txFloat32
@@ -171,6 +175,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case enabled, mode, action, clockNs, source, fileId
         case engine, modelId, policy, apiKey, deepseekApiKey, asrProvider, asrModel, llmProvider
         case model, enableThinking, qwenWorkspaceId, asrEndpoint, chatEndpoint, authorize, provider
+        case days, inboxDir, fileName, error
     }
 
     public var commandType: String {
@@ -242,6 +247,10 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .retryProviderCredentials: "retry_provider_credentials"
         case .clearProviderCredential: "clear_provider_credential"
         case .checkAppUpdate: "check_app_update"
+        case .setLocalAudioRetentionDays: "set_local_audio_retention_days"
+        case .configureInboxSync: "configure_inbox_sync"
+        case .pollInboxSync: "poll_inbox_sync"
+        case .ackInboxOutboxExport: "ack_inbox_outbox_export"
         }
     }
 
@@ -251,7 +260,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         switch self {
         case .startSystemAudioMeeting, .markActiveCapture, .back, .clearError, .emptyTrash, .dismissUndoTrash,
              .deviceOpenGuide, .deviceOnboardingNext, .deviceCloseGuide, .deviceRefresh, .deviceRelease,
-             .deviceDownloadAll, .cancelSpeechModel, .checkAppUpdate:
+             .deviceDownloadAll, .cancelSpeechModel, .checkAppUpdate, .pollInboxSync:
             break
         case let .navigate(section):
             try c.encode(section, forKey: .section)
@@ -407,6 +416,14 @@ public enum HostCommand: Encodable, Equatable, Sendable {
             try c.encodeIfPresent(provider, forKey: .provider)
         case let .retryProviderCredentials(authorize):
             try c.encode(authorize, forKey: .authorize)
+        case let .setLocalAudioRetentionDays(days):
+            try c.encode(days, forKey: .days)
+        case let .configureInboxSync(enabled, inboxDir):
+            try c.encode(enabled, forKey: .enabled)
+            try c.encodeIfPresent(inboxDir, forKey: .inboxDir)
+        case let .ackInboxOutboxExport(fileName, error):
+            try c.encode(fileName, forKey: .fileName)
+            try c.encodeIfPresent(error, forKey: .error)
         }
     }
 }

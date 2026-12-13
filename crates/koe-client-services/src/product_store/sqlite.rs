@@ -1302,8 +1302,14 @@ fn load_headers(conn: &Connection) -> Result<(BTreeMap<String, RecordHeader>, u6
         let project = project
             .map(|p| p.trim().to_owned())
             .filter(|trimmed| !trimmed.is_empty());
-        let (analysis, live_summary, speech_engine, capture_lanes, completed_request) =
-            codec::decode_record_header_metadata(&metadata_json, &analysis_kind)?;
+        let (
+            analysis,
+            live_summary,
+            speech_engine,
+            capture_lanes,
+            completed_request,
+            has_highlights,
+        ) = codec::decode_record_header_metadata(&metadata_json, &analysis_kind)?;
         let (header, record_max_attempt) = RecordHeader::from_persisted(PersistedRecordHeader {
             id: id.clone(),
             file_id,
@@ -1325,6 +1331,7 @@ fn load_headers(conn: &Connection) -> Result<(BTreeMap<String, RecordHeader>, u6
             last_segment_preview,
             capture_lanes,
             completed_request,
+            has_highlights,
             record_version: ProductWorkspace::alloc_record_version(),
         })
         .map_err(|e| invalid(e.to_string()))?;

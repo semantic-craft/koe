@@ -278,6 +278,17 @@
     "assetSizeBytes": null,
     "message": null
   },
+  "inboxSync": {
+    "localAudioRetentionDays": 7,
+    "enabled": true,
+    "inboxDir": "/tmp/koe-ios-fixture-inbox",
+    "pendingTransitCount": 0,
+    "ingestedCount": 0,
+    "exportedCount": 2,
+    "outboxPendingFiles": [],
+    "lastSyncedAtEpochSec": 1763596842,
+    "lastError": null
+  },
   "capture": {
     "selectedSource": "bean",
     "selectedInputId": "bean-d3200",

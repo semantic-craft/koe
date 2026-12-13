@@ -107,6 +107,39 @@ struct HostCommandTests {
         #expect(clearDsObj["type"] as? String == "clear_provider_credential")
         #expect(clearDsObj["provider"] as? String == "deepseek")
         #expect(try encodeObject(.deviceDownloadAll)["type"] as? String == "device_download_all")
+
+        let retentionObj = try encodeObject(.setLocalAudioRetentionDays(days: 30))
+        #expect(retentionObj["type"] as? String == "set_local_audio_retention_days")
+        #expect((retentionObj["days"] as? NSNumber)?.uint32Value == 30)
+        #expect(retentionObj.count == 2)
+
+        let inboxEnableObj = try encodeObject(.configureInboxSync(enabled: true, inboxDir: "/tmp/KoeInbox"))
+        #expect(inboxEnableObj["type"] as? String == "configure_inbox_sync")
+        #expect(inboxEnableObj["enabled"] as? Bool == true)
+        #expect(inboxEnableObj["inboxDir"] as? String == "/tmp/KoeInbox")
+        #expect(inboxEnableObj.count == 3)
+
+        let inboxDisableObj = try encodeObject(.configureInboxSync(enabled: false))
+        #expect(inboxDisableObj["type"] as? String == "configure_inbox_sync")
+        #expect(inboxDisableObj["enabled"] as? Bool == false)
+        #expect(inboxDisableObj["inboxDir"] == nil)
+        #expect(inboxDisableObj.count == 2)
+
+        let pollInboxObj = try encodeObject(.pollInboxSync)
+        #expect(pollInboxObj["type"] as? String == "poll_inbox_sync")
+        #expect(pollInboxObj.count == 1)
+
+        let ackSuccessObj = try encodeObject(.ackInboxOutboxExport(fileName: "memo-1.koepack"))
+        #expect(ackSuccessObj["type"] as? String == "ack_inbox_outbox_export")
+        #expect(ackSuccessObj["fileName"] as? String == "memo-1.koepack")
+        #expect(ackSuccessObj["error"] == nil)
+        #expect(ackSuccessObj.count == 2)
+
+        let ackErrorObj = try encodeObject(.ackInboxOutboxExport(fileName: "memo-1.koepack", error: "permission denied"))
+        #expect(ackErrorObj["type"] as? String == "ack_inbox_outbox_export")
+        #expect(ackErrorObj["fileName"] as? String == "memo-1.koepack")
+        #expect(ackErrorObj["error"] as? String == "permission denied")
+        #expect(ackErrorObj.count == 3)
     }
 
     @Test("HostSessionStore.send(HostCommand) roundtrips optional and capture commands through KoeRuntime")
@@ -163,6 +196,7 @@ struct HostCommandTests {
         _ = SidebarView(store: store).body
         _ = BeanDevicePopoverView(store: store).body
         _ = CaptureView(store: store).body
+        _ = RetentionAndInboxSyncSettingsCard(store: store).body
         _ = SettingsDoctorView(store: store).body
         #expect(store.nativeError == nil)
         #expect(store.snapshot.error == nil)

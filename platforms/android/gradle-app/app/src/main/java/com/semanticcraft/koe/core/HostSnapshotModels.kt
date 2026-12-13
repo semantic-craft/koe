@@ -387,6 +387,7 @@ data class HostSnapshot(
     val provider: ProviderSnapshot = ProviderSnapshot.empty,
     val speech: SpeechSnapshot = SpeechSnapshot.empty,
     val appUpdate: AppUpdateSnapshot = AppUpdateSnapshot.empty,
+    val inboxSync: InboxSyncSnapshot = InboxSyncSnapshot.empty,
     val capture: CaptureStudioSnapshot = CaptureStudioSnapshot.empty,
     val microphone: MicrophoneSnapshot? = null,
     val lifecycle: LifecycleSnapshot? = null,

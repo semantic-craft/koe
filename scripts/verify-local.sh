@@ -67,7 +67,7 @@ if [[ -d "$root/platforms/macos" && -f "$root/platforms/macos/Package.swift" && 
   swift scripts/generate-app-icons.swift --check
   cargo build --package koe-host-api ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --quiet
   cargo build --release --package koe-host-api ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --quiet
-  swift test --package-path "$root/platforms/apple-shared"
+  swift test --package-path "$root/platforms/apple-shared" --no-parallel
   swift test --package-path "$root/platforms/macos"
 fi
 

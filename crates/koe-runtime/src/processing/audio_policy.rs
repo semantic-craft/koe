@@ -1,6 +1,7 @@
-use super::is_free_local_speech_engine;
-use crate::KoeRuntime;
-use koe_engine::product::MeetingAudioPolicy;
+use super::{is_free_local_speech_engine, StartError, TRANSCRIPTION_WINDOW_MS};
+use crate::{KoeRuntime, SpeechEngine};
+use koe_client_services::product_store::RecordHeader;
+use koe_engine::product::{AnalysisStage, MeetingAudioPolicy};
 
 const LOCAL_ASR_UNAVAILABLE: &str = "音频只留本机；请在语音设置选择 Apple 或已下载的本机模型。文字纪要与问答仍可使用已配置的文字服务。";
 
@@ -75,5 +76,141 @@ impl KoeRuntime {
             }
         });
         Ok(())
+    }
+
+    pub(super) fn start_next_local_opus_window(
+        &mut self,
+        id: &str,
+        mut win_start: u64,
+        skip_to_ms: u64,
+    ) -> Result<bool, StartError> {
+        loop {
+            let (mut pcm, has_more) = self.device.decode_transcription_opus_window(
+                &self.root,
+                id,
+                win_start,
+                TRANSCRIPTION_WINDOW_MS,
+            )?;
+            if pcm.is_empty() {
+                self.processing.clear_local_opus_window(id);
+                return Ok(false);
+            }
+            let mut track_offset_ms = win_start;
+            if skip_to_ms > win_start {
+                let skip_ms = skip_to_ms - win_start;
+                let skip_bytes = ((skip_ms as usize).saturating_mul(32)).min(pcm.len());
+                pcm.drain(..skip_bytes);
+                track_offset_ms = skip_to_ms;
+            }
+            let next_start = win_start.saturating_add(TRANSCRIPTION_WINDOW_MS);
+            if pcm.is_empty() {
+                if !has_more {
+                    self.processing.clear_local_opus_window(id);
+                    return Ok(false);
+                }
+                win_start = next_start;
+                continue;
+            }
+            if has_more {
+                self.processing.set_local_opus_window(id.to_owned(), next_start);
+            } else {
+                self.processing.clear_local_opus_window(id);
+            }
+            let tracks = vec![
+                crate::speech::FileSpeechTrack {
+                    pcm,
+                    offset_ms: track_offset_ms,
+                    speaker: None,
+                },
+                crate::speech::FileSpeechTrack {
+                    pcm: Vec::new(),
+                    offset_ms: next_start,
+                    speaker: None,
+                },
+            ];
+            if let Err(err) = self.start_file_speech_tracks(id, tracks) {
+                self.processing.clear_local_opus_window(id);
+                return Err(err.into());
+            }
+            return Ok(true);
+        }
+    }
+
+    pub(super) fn drive_local_opus_windows(&mut self) -> bool {
+        let ids = self.processing.local_opus_window_ids();
+        if ids.is_empty() {
+            return false;
+        }
+        let mut progressed = false;
+        for id in ids {
+            let Some(next_start) = self.processing.local_opus_window_offset(&id) else {
+                continue;
+            };
+            let Some(record) = self.store.record_header(&id) else {
+                self.processing.clear_local_opus_window(&id);
+                continue;
+            };
+            if !record.is_live() {
+                self.processing.clear_local_opus_window(&id);
+                continue;
+            }
+            if record.is_analysis_pending() {
+                continue;
+            }
+            if record.is_transcription_interrupted_or_failed()
+                && record.latest_failure_message() != Some("未识别到语音，原始录音已保留")
+            {
+                self.processing.clear_local_opus_window(&id);
+                continue;
+            }
+            let engine = self.record_speech_engine(&id);
+            if engine == SpeechEngine::Cloud {
+                self.processing.clear_local_opus_window(&id);
+                if !record.is_transcription_interrupted_or_failed() {
+                    let _ = self.store.transact_record(&id, |w| {
+                        let _ = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
+                        w.interrupt_pending();
+                        Ok(())
+                    });
+                }
+                continue;
+            }
+            if !self.can_admit_local_file_speech(&engine) {
+                if !record.is_transcription_interrupted_or_failed() {
+                    let _ = self.store.transact_record(&id, |w| {
+                        let _ = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
+                        w.interrupt_pending();
+                        Ok(())
+                    });
+                }
+                continue;
+            }
+            match self.start_next_local_opus_window(&id, next_start, next_start) {
+                Ok(started) => {
+                    progressed = true;
+                    if started {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    self.processing.clear_local_opus_window(&id);
+                    let msg = error.message();
+                    if !self
+                        .store
+                        .record_header(&id)
+                        .is_some_and(RecordHeader::is_transcription_interrupted_or_failed)
+                    {
+                        let _ = self.store.transact_record(&id, |w| {
+                            let key = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
+                            w.fail_analysis(&key, &msg)?;
+                            Ok(())
+                        });
+                    }
+                    self.set_error(msg);
+                    progressed = true;
+                }
+            }
+        }
+        progressed
     }
 }

@@ -410,6 +410,7 @@ public struct HostSnapshot: Codable, Equatable, Sendable {
     public var microphone: MicrophoneSnapshot?
     public var capture: CaptureStudioSnapshot = .empty
     public var dji: DjiSnapshot = .empty
+    public var inboxSync: InboxSyncSnapshot = .empty
     public var lifecycle: LifecycleSnapshot?
     public var activeCapture: ActiveCaptureSnapshot?
     public var workspaces: ModeWorkspacesSnapshot?
@@ -437,7 +438,7 @@ public struct HostSnapshot: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case platform, liveCaption, speech, appUpdate
-        case activeCapture, workspaces, reviewCounts, recordWindow, recordSearch, dji
+        case activeCapture, workspaces, reviewCounts, recordWindow, recordSearch, dji, inboxSync
         case microphone, capture, lifecycle, version, generation, section, canGoBack
         case selectedRecordId, focusSegmentId, records
         case trashRecords, undoTrash, detail, tasks, memories, ask
@@ -466,6 +467,7 @@ extension HostSnapshot {
         microphone = try c.decodeIfPresent(MicrophoneSnapshot.self, forKey: .microphone)
         capture = try c.decodeIfPresent(CaptureStudioSnapshot.self, forKey: .capture) ?? .empty
         dji = try c.decodeIfPresent(DjiSnapshot.self, forKey: .dji) ?? .empty
+        inboxSync = try c.decodeIfPresent(InboxSyncSnapshot.self, forKey: .inboxSync) ?? .empty
         lifecycle = try c.decodeIfPresent(LifecycleSnapshot.self, forKey: .lifecycle)
         activeCapture = try c.decodeIfPresent(ActiveCaptureSnapshot.self, forKey: .activeCapture)
         workspaces = try c.decodeIfPresent(ModeWorkspacesSnapshot.self, forKey: .workspaces)

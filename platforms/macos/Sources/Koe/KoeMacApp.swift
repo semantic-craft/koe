@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor
 public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let sessionHolder = KoeSessionHolder()
+    let inboxSyncBridge = TextInboxSyncBridge()
     public var store: HostSessionStore? {
         didSet {
             sessionHolder.store = store
@@ -14,6 +15,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             oldValue?.onBeforeDestroySession = nil
             oldValue?.bridgeActions = HostBridgeActions()
             if let oldValue, oldValue !== store {
+                inboxSyncBridge.stop()
                 wakeupScheduler.detach(handle: oldValue.handle)
                 oldValue.shutdown()
             }
@@ -27,8 +29,12 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             capture.store = store
             localTranscription.store = store
             store?.onSnapshotChanged = { [weak self] snapshot in
-                self?.applyLifecycle(device: snapshot.device, lifecycle: snapshot.lifecycle)
-                self?.syncStatusItemIcon(snapshot: snapshot)
+                guard let self else { return }
+                self.applyLifecycle(device: snapshot.device, lifecycle: snapshot.lifecycle)
+                self.syncStatusItemIcon(snapshot: snapshot)
+                if let store = self.store {
+                    self.inboxSyncBridge.syncDirectoryWatcher(snapshot: snapshot.inboxSync, store: store)
+                }
             }
             store?.bridgeActions = HostBridgeActions(
                 requestBleScan: { [weak self] in self?.handleBleScanRequest() },
@@ -54,12 +60,14 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                 }
                 syncAudioInputsIfNeeded(force: true)
                 store.reconcileMenuSlicesIfNeeded()
+                inboxSyncBridge.syncDirectoryWatcher(snapshot: store.settings.inboxSync, store: store)
                 applyLifecycle(device: store.device, lifecycle: store.lifecycle)
                 syncStatusItemIconFromStore()
                 if isWakeupSchedulerActive {
                     attachWakeupScheduler(to: store)
                 }
             } else {
+                inboxSyncBridge.stop()
                 KoeWindowPresenter.unbind(store: oldValue)
                 audioInputMonitor.stop()
                 syncStatusItemIcon(snapshot: nil)
@@ -374,6 +382,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         djiHardware.stop()
         lifecycle.shutdown()
         localTranscription.shutdown()
+        inboxSyncBridge.stop()
         store?.shutdown()
     }
 
@@ -417,6 +426,9 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         }
         pendingUnlockSystemWake = false
         handleHostWake()
+        if let store {
+            inboxSyncBridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store, forcePoll: true)
+        }
     }
 
     private func handleScreenLocked() {
@@ -444,9 +456,14 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         if pendingUnlockSystemWake {
             pendingUnlockSystemWake = false
             djiHardware.didWake()
+            if let store {
+                inboxSyncBridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store, forcePoll: true)
+            }
             if isWakeupSchedulerActive {
                 tick()
             }
+        } else if let store {
+            inboxSyncBridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store)
         }
     }
 
