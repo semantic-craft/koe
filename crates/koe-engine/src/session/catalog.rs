@@ -30,6 +30,25 @@ impl TransportSession {
             .filter(|f| f.has_duration())
             .cloned()
             .collect();
+        let telemetry_paused = self
+            .telemetry
+            .as_ref()
+            .is_some_and(|t| t.recording_status == 2);
+        if !telemetry_paused {
+            let sealed_fids: Vec<u32> = self
+                .raw_catalog
+                .iter()
+                .filter(|f| {
+                    f.file_id > 0
+                        && f.end_time.is_some_and(|et| et > 0)
+                        && self.active_file_id != Some(f.file_id)
+                })
+                .map(|f| f.file_id)
+                .collect();
+            for sealed_fid in sealed_fids {
+                self.clear_paused_on_device(sealed_fid);
+            }
+        }
         outcome.catalog_updated = true;
 
         if self.pending_realtime_subscribe
@@ -102,8 +121,9 @@ impl TransportSession {
             self.catalog_refresh_queued = false;
 
             if let Some(fid) = candidate_fid {
+                let resume_slices = self.paused_slices_for(fid);
                 if let Some(tx) =
-                    self.enter_or_resume_realtime_stream_at(fid, 0, now_epoch_sec)
+                    self.enter_or_resume_realtime_stream_at(fid, resume_slices, now_epoch_sec)
                 {
                     outcome.outbound_tx_frames.push(tx);
                     outcome.transfer_updated = true;

@@ -88,6 +88,7 @@ impl TransportSession {
         self.reassembler.reset();
         self.ecdh_private_key = None;
         self.session_key = None;
+        self.sync_telemetry_recording_status(0);
         self.clear_file_decryption();
         self.realtime_pause = RealtimePause::Running;
         self.device_recording_active = false;
@@ -276,7 +277,9 @@ impl TransportSession {
             } => {
                 *waited = waited.saturating_add(elapsed_ms);
                 if *waited >= REALTIME_QUIET_DRAIN_MS {
-                    if let Some(file_id) = self.finalize_active_transfer(now_epoch_sec) {
+                    let is_complete =
+                        matches!(self.realtime_stop_kind, RealtimeStopKind::Sealed);
+                    if let Some(file_id) = self.finalize_transfer(now_epoch_sec, is_complete) {
                         outcome.finalized_file_id = Some(file_id);
                     }
                     outcome.transfer_updated = true;
@@ -357,6 +360,9 @@ impl TransportSession {
     ) {
             let info = DeviceInfoModel::parse_packet(&pkt.raw);
             let continuing = self.observe_realtime_pause(info.recording_status, None, now_epoch_sec, outcome);
+            if !continuing && info.recording_status == 2 {
+                self.note_realtime_stop_state(2, self.active_file_id);
+            }
             let is_rec = info.recording() || continuing;
             self.device_recording_active = is_rec;
             if is_rec {

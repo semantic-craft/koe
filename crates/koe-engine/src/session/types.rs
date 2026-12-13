@@ -157,6 +157,34 @@ pub struct RecordingEntry {
     pub marks_ms: Vec<u64>,
 }
 
+/// Half-open `[start, end)` range of 20 ms D3200 slices.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SliceRange {
+    /// Inclusive start slice index.
+    pub start: u32,
+    /// Exclusive end slice index.
+    pub end: u32,
+}
+
+impl SliceRange {
+    /// Constructs `[start, end)`.
+    #[must_use]
+    pub const fn new(start: u32, end: u32) -> Self {
+        Self { start, end }
+    }
+}
+
+/// Unclosed D3200 file cursor (`18/82 [02]` / `recording_status == 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PausedOnDevice {
+    /// Open D3200 file ID.
+    pub file_id: u32,
+    /// Captured slice count (`next_offset = captured_slices * 166`).
+    pub captured_slices: u32,
+    /// Range of the latest paused segment.
+    pub slice_range: SliceRange,
+}
+
 /// Complete finalized recording artifacts produced when `1A/0A` or explicit
 /// finalization completes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +201,18 @@ pub struct FinalizedRecording {
     pub is_complete: bool,
     /// Base slice offset when resuming an open stream mid-file.
     pub base_slice_offset: u32,
+}
+
+impl FinalizedRecording {
+    /// Slice range covered by this recording.
+    #[must_use]
+    pub fn slice_range(&self) -> SliceRange {
+        let count = (self.raw_opus_frames.len() / crate::transport::OPUS_FRAME_BYTES) as u32;
+        SliceRange::new(
+            self.base_slice_offset,
+            self.base_slice_offset.saturating_add(count),
+        )
+    }
 }
 
 /// Coarse batch outcome of ingesting a BLE notification chunk into `TransportSession`.

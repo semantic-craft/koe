@@ -13,6 +13,7 @@ impl TransportSession {
         self.active_nonce = None;
         self.clear_active_file_decryptor();
         self.active_is_realtime = false;
+        self.realtime_stop_kind = RealtimeStopKind::None;
         self.stream_base_slices = 0;
         self.opus_buffer.clear();
         self.marks_ms.clear();
@@ -90,9 +91,10 @@ impl TransportSession {
         }
         let is_new_stream = self.active_file_id != Some(file_id) || !self.active_is_realtime;
         if self.active_file_id != Some(file_id) {
+            let prev_complete = matches!(self.realtime_stop_kind, RealtimeStopKind::Sealed);
             self.realtime_pause = RealtimePause::Running;
             if self.active_is_realtime && self.active_file_id.is_some() {
-                let _ = self.finalize_active_transfer(now_epoch_sec);
+                let _ = self.finalize_transfer(now_epoch_sec, prev_complete);
             }
             self.bind_file_decryption(file_id);
             self.opus_buffer.clear();
@@ -104,6 +106,7 @@ impl TransportSession {
         } else if self.opus_buffer.is_empty() && base_slices > self.stream_base_slices {
             self.stream_base_slices = base_slices;
         }
+        self.realtime_stop_kind = RealtimeStopKind::None;
         if is_new_stream {
             self.capture_events
                 .push_back(CaptureEvent::Started { file_id });
@@ -154,6 +157,7 @@ impl TransportSession {
             .outbound_tx_frames
             .push(DeviceCommands::start_app_recording());
         if let Some(fid) = file_id.filter(|&id| id > 0) {
+            self.clear_paused_on_device(fid);
             if let Some(tx) =
                 self.enter_or_resume_realtime_stream_at(fid, 0, now_epoch_sec)
             {
@@ -161,6 +165,9 @@ impl TransportSession {
                 outcome.transfer_updated = true;
             }
         } else {
+            if !self.active_is_realtime {
+                self.realtime_stop_kind = RealtimeStopKind::None;
+            }
             self.pre_start_entries = self
                 .raw_catalog
                 .iter()
@@ -221,15 +228,19 @@ impl TransportSession {
         }
         if state == 2 {
             self.realtime_pause = RealtimePause::Paused;
+            self.sync_telemetry_recording_status(2);
+            if let Some(fid) = file_id.filter(|&id| id > 0).or(self.active_file_id) {
+                self.record_paused_on_device(fid, self.stream_base_slices, self.total_slice_offset());
+            }
             outcome.transfer_updated = true;
             return true;
         }
         if state == 1 && self.realtime_paused() {
             self.realtime_pause = RealtimePause::Running;
-            if let Some(frame) = self
-                .active_file_id
-                .and_then(|id| self.enter_or_resume_realtime_stream_at(id, 0, now))
-            {
+            self.sync_telemetry_recording_status(1);
+            if let Some(frame) = self.active_file_id.and_then(|id| {
+                self.enter_or_resume_realtime_stream_at(id, self.paused_slices_for(id), now)
+            }) {
                 outcome.outbound_tx_frames.push(frame);
                 outcome.transfer_updated = true;
                 return true;
@@ -246,6 +257,9 @@ impl TransportSession {
         self.device_recording_active = false;
         self.pending_realtime_subscribe = false;
         self.pre_start_entries.clear();
+        if self.realtime_stop_kind != RealtimeStopKind::Sealed {
+            self.note_realtime_stop_state(2, self.active_file_id);
+        }
         outcome
             .outbound_tx_frames
             .push(DeviceCommands::pause_record());
@@ -262,6 +276,53 @@ impl TransportSession {
         outcome
     }
 
+    pub(in crate::session) fn sync_telemetry_recording_status(&mut self, state: u8) {
+        if state <= 2 {
+            if let Some(t) = self.telemetry.as_mut() {
+                t.recording_status = state;
+            }
+        }
+    }
+
+    pub(in crate::session) fn note_realtime_stop_state(
+        &mut self,
+        state: u8,
+        explicit_fid: Option<u32>,
+    ) {
+        self.sync_telemetry_recording_status(state);
+        match state {
+            0 => {
+                if self.active_file_id.is_some() {
+                    self.realtime_stop_kind = RealtimeStopKind::Sealed;
+                } else {
+                    self.realtime_stop_kind = RealtimeStopKind::None;
+                }
+                if !self.active_is_realtime {
+                    if let Some(fid) = explicit_fid.filter(|&id| id > 0) {
+                        self.clear_paused_on_device(fid);
+                    }
+                }
+            }
+            2 => {
+                self.realtime_stop_kind = RealtimeStopKind::Paused;
+                if let Some(fid) = explicit_fid.filter(|&id| id > 0).or(self.active_file_id) {
+                    let captured = if self.active_file_id == Some(fid) {
+                        self.total_slice_offset()
+                    } else {
+                        self.paused_slices_for(fid)
+                    };
+                    let start = if self.active_file_id == Some(fid) {
+                        self.stream_base_slices
+                    } else {
+                        captured
+                    };
+                    self.record_paused_on_device(fid, start, captured);
+                }
+            }
+            _ => {}
+        }
+    }
+
 
     /// Prepares an offline file pull for `file_id` and returns the encoded `1A/07` TX frame.
     pub fn begin_offline_pull(&mut self, file_id: u32, duration_ms: u32) -> Vec<u8> {
@@ -269,6 +330,7 @@ impl TransportSession {
         self.active_file_id = Some(file_id);
         self.bind_file_decryption(file_id);
         self.active_is_realtime = false;
+        self.realtime_stop_kind = RealtimeStopKind::None;
         self.stream_base_slices = 0;
         self.opus_buffer.clear();
         self.marks_ms.clear();
@@ -372,6 +434,14 @@ impl TransportSession {
     pub(super) fn finalize_transfer(&mut self, now_epoch_sec: u64, is_complete: bool) -> Option<u32> {
         let fid = self.active_file_id?;
         self.clear_active_file_decryptor();
+        let slice_count = self.received_slice_count();
+        let base_slice_offset = self.stream_base_slices;
+        if self.active_is_realtime && !is_complete {
+            let end_slice = base_slice_offset.saturating_add(slice_count);
+            self.record_paused_on_device(fid, base_slice_offset, end_slice);
+        } else if is_complete {
+            self.clear_paused_on_device(fid);
+        }
         if self.opus_buffer.is_empty() {
             self.capture_events.push_back(CaptureEvent::Finished {
                 file_id: fid,
@@ -382,8 +452,7 @@ impl TransportSession {
         }
         let raw_opus_frames = std::mem::take(&mut self.opus_buffer);
         let ogg_opus_bytes = OggOpus::mux_raw_frames(&raw_opus_frames);
-        let slice_count = (raw_opus_frames.len() / OPUS_FRAME_BYTES) as u64;
-        let pcm_duration_ms = slice_count * 20;
+        let pcm_duration_ms = u64::from(slice_count) * 20;
         let duration_ms = pcm_duration_ms.max(400);
         let mut marks_ms: Vec<u64> = self
             .marks_ms
