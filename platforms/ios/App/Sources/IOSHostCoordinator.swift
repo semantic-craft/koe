@@ -1,5 +1,6 @@
 import AVFoundation
 import KoeAppleCore
+import os
 import SwiftUI
 import UIKit
 
@@ -22,6 +23,7 @@ final class IOSHostCoordinator {
     let wakeupScheduler = HostWakeupScheduler()
     private var interruptionObserver: NotificationToken?
     private var dayChangedObserver: NotificationToken?
+    private let explicitBluetoothInputID = OSAllocatedUnfairLock<String?>(initialState: nil)
     private static let shortTimerThresholdMs: UInt64 = 60_000
     private var scenePhase: ScenePhase = .background
     private var lastTick: TimeInterval?
@@ -51,7 +53,15 @@ final class IOSHostCoordinator {
         let bridge = bluetoothBridge ?? BluetoothBridge(store: store)
         bridge.store = store
         self.bluetoothBridge = bridge
-        let microphone = source ?? IOSAudioSource(audioSession: audioSession) { [weak store] message in
+        let explicitBluetoothInputID = self.explicitBluetoothInputID
+        let initialBluetoothInputID = Self.explicitBluetoothInputID(for: store.snapshot.capture)
+        explicitBluetoothInputID.withLock { $0 = initialBluetoothInputID }
+        let microphone = source ?? IOSAudioSource(
+            audioSession: audioSession,
+            allowsBluetoothHFP: { inputID in
+                !inputID.isEmpty && explicitBluetoothInputID.withLock { $0 == inputID }
+            }
+        ) { [weak store] message in
             Task { @MainActor in store?.reportNativeError(message) }
         }
         capture = NativeCapture(source: microphone, logger: IOSAudioSource.logger,
@@ -95,6 +105,10 @@ final class IOSHostCoordinator {
         }
         store.onSnapshotChanged = { [weak self] snapshot in
             guard let self else { return }
+            if snapshot.capture.selectionMode != "active" {
+                let nextBluetoothInputID = Self.explicitBluetoothInputID(for: snapshot.capture)
+                self.explicitBluetoothInputID.withLock { $0 = nextBluetoothInputID }
+            }
             nowPlaying.sync(snapshot)
             self.bluetoothBridge.syncWithRuntimeDevice(snapshot.device)
             self.bluetoothBridge.flushOutboundFrames()
@@ -123,6 +137,14 @@ final class IOSHostCoordinator {
         store.setUISlicesActive(phase == .active)
         playback.tick()
         rescheduleWakeup()
+    }
+
+    nonisolated static func explicitBluetoothInputID(for studio: CaptureStudioSnapshot) -> String? {
+        guard studio.selectionMode == "manual", !studio.selectedInputId.isEmpty else { return nil }
+        guard studio.inputs.first(where: { $0.id == studio.selectedInputId })?.transport == "bluetooth" else {
+            return nil
+        }
+        return studio.selectedInputId
     }
 
     private var isHostStreamingActive: Bool {

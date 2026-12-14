@@ -25,9 +25,10 @@ class AndroidBleCoordinator(
         val wasTeardown: Boolean,
         val wasScanOnly: Boolean,
         val shouldEmitDisconnected: Boolean,
+        val shouldScheduleReconnect: Boolean,
         val previousConnId: String,
         val previousName: String?,
-        val timers: Pair<AutoCloseable?, AutoCloseable?>,
+        val timers: List<AutoCloseable>,
     )
 
     private class SyncState(
@@ -52,10 +53,14 @@ class AndroidBleCoordinator(
     private var teardownPending: Boolean = false
     private var teardownEpoch: Long = 0L
     private var permissionRequestInFlight: Boolean = false
+    private var pendingScanMode: BleScanMode = BleScanMode.FOREGROUND
     private var lastObservedAutoConnect: Boolean? = null
     private var lastForegroundActivity = BleForegroundActivity.IDLE
     private var scheduledPump: AutoCloseable? = null
     private var teardownDeadline: AutoCloseable? = null
+    private var reconnectTimer: AutoCloseable? = null
+    private var reconnectEpoch: Long = 0L
+    private var reconnectAttempts: Int = 0
     private var pumping: Boolean = false
     private var repumpRequested: Boolean = false
 
@@ -77,7 +82,7 @@ class AndroidBleCoordinator(
             addressStore.read() != null &&
             transport.adapterState() == BleAdapterState.SUPPORTED_READY
         ) {
-            requestScan()
+            requestScan(BleScanMode.BACKGROUND_RECONNECT)
         }
     }
 
@@ -87,6 +92,7 @@ class AndroidBleCoordinator(
             boundStore = null
             lastObservedAutoConnect = null
             permissionRequestInFlight = false
+            reconnectAttempts = 0
             frames to payloadMtu
         }
         beginTeardown(stopFrames, mtu)
@@ -103,20 +109,32 @@ class AndroidBleCoordinator(
         flushOutboundFrames()
     }
 
-    fun requestScan() {
+    fun requestScan(scanMode: BleScanMode = BleScanMode.FOREGROUND) {
         val store = synchronized(lock) { boundStore } ?: return
         if (synchronized(lock) { reportedReady }) {
             store.send(HostCommand.DeviceRefresh) { flushOutboundFrames() }
             return
         }
-        val shouldRequest = synchronized(lock) {
+        val (shouldRequest, cancelledReconnect) = synchronized(lock) {
+            if (isScanRequested && activeAddress == null) {
+                return@synchronized false to null
+            }
+            val prevReconnect = cancelReconnectLocked()
+            if (scanMode == BleScanMode.FOREGROUND) {
+                reconnectAttempts = 0
+            }
             if (permissionRequestInFlight) {
-                false
+                if (scanMode == BleScanMode.FOREGROUND) {
+                    pendingScanMode = BleScanMode.FOREGROUND
+                }
+                false to prevReconnect
             } else {
                 permissionRequestInFlight = true
-                true
+                pendingScanMode = scanMode
+                true to prevReconnect
             }
         }
+        cancelledReconnect?.close()
         if (!shouldRequest) return
         requestBlePermission { granted ->
             handleScanPermissionResult(store, granted)
@@ -126,6 +144,7 @@ class AndroidBleCoordinator(
     fun disconnect() {
         val (store, stopFrames, mtu) = synchronized(lock) {
             val current = boundStore
+            reconnectAttempts = 0
             Triple(current, decodeReadyStopFramesLocked(current), payloadMtu)
         }
         beginTeardown(stopFrames, mtu)
@@ -161,18 +180,20 @@ class AndroidBleCoordinator(
     }
 
     override fun onLinkReady(address: String, displayName: String, payloadMtu: Int) {
-        val readyContext = synchronized(lock) {
+        val (readyContext, cancelledReconnect) = synchronized(lock) {
             val store = boundStore ?: return
             if (activeAddress != address || reportedReady || teardownPending) return
             if (!store.device.value.autoConnect) {
-                Triple<HostSessionStore, String, String?>(store, "", null)
+                Triple<HostSessionStore, String, String?>(store, "", null) to cancelReconnectLocked()
             } else {
                 this.payloadMtu = payloadMtu.coerceAtLeast(1)
                 discoveredName = displayName
                 reportedReady = true
-                Triple(store, connectionId, displayName)
+                reconnectAttempts = 0
+                Triple(store, connectionId, displayName) to cancelReconnectLocked()
             }
         }
+        cancelledReconnect?.close()
         if (readyContext.third == null) {
             teardownLocalBleLink()
             return
@@ -222,10 +243,19 @@ class AndroidBleCoordinator(
             val wasTeardown = teardownPending
             val wasScanOnly = !wasTeardown && activeAddress == null && !reportedReady && isScanRequested
             val emitDisconnected = !wasTeardown && (activeAddress != null || reportedReady) && connectionId.isNotEmpty()
-            DisconnectState(boundStore, wasTeardown, wasScanOnly, emitDisconnected, connectionId, discoveredName, resetLinkStateLocked())
+            val shouldScheduleReconnect = emitDisconnected && boundStore?.device?.value?.autoConnect == true
+            DisconnectState(
+                store = boundStore,
+                wasTeardown = wasTeardown,
+                wasScanOnly = wasScanOnly,
+                shouldEmitDisconnected = emitDisconnected,
+                shouldScheduleReconnect = shouldScheduleReconnect,
+                previousConnId = connectionId,
+                previousName = discoveredName,
+                timers = resetLinkStateLocked(),
+            )
         }
-        state.timers.first?.close()
-        state.timers.second?.close()
+        state.timers.forEach { it.close() }
         if (state.shouldEmitDisconnected) {
             state.store?.send(HostAdapterEvent.DeviceEvent("disconnected", state.previousConnId, state.previousName))
         } else if (state.wasScanOnly) {
@@ -234,6 +264,9 @@ class AndroidBleCoordinator(
         if (!state.wasTeardown && errorMessage != null) {
             KoeLogger.w("KoeBle", "disconnected", errorMessage, "ble_disconnected")
             state.store?.reportNativeError(errorMessage)
+        }
+        if (state.shouldScheduleReconnect) {
+            scheduleBackgroundReconnectIfEligible(state.store)
         }
     }
 
@@ -263,6 +296,11 @@ class AndroidBleCoordinator(
         }
         if (!device.autoConnect) {
             addressStore.clear()
+            val cancelledReconnect = synchronized(lock) {
+                reconnectAttempts = 0
+                cancelReconnectLocked()
+            }
+            cancelledReconnect?.close()
             if (!state.wasAutoConnectDisabled && state.hasActiveLink) {
                 beginTeardown(state.stopFrames, state.mtu)
                 if (device.phase != "disconnected") state.store?.send(HostAdapterEvent.DeviceDisconnect)
@@ -281,9 +319,11 @@ class AndroidBleCoordinator(
     }
 
     private fun handleScanPermissionResult(targetStore: HostSessionStore, granted: Boolean) {
-        val stillBound = synchronized(lock) {
+        val (stillBound, scanMode) = synchronized(lock) {
             permissionRequestInFlight = false
-            boundStore === targetStore
+            val mode = pendingScanMode
+            pendingScanMode = BleScanMode.FOREGROUND
+            (boundStore === targetStore) to mode
         }
         if (!stillBound) return
         if (!granted) {
@@ -320,34 +360,104 @@ class AndroidBleCoordinator(
             payloadMtu = DEFAULT_PAYLOAD_MTU
         }
         targetStore.send(HostAdapterEvent.DeviceEvent("scanning", scanConnectionId, null))
-        transport.startScan(addressStore.read())
+        transport.startScan(addressStore.read(), scanMode)
+    }
+
+    private fun scheduleBackgroundReconnectIfEligible(targetStore: HostSessionStore?) {
+        if (targetStore == null) return
+        if (!targetStore.device.value.autoConnect) return
+        if (addressStore.read() == null) return
+        if (transport.adapterState() != BleAdapterState.SUPPORTED_READY) return
+        val (epoch, delayMs, previousTimer) = synchronized(lock) {
+            if (boundStore !== targetStore || !isLinkIdleLocked()) {
+                return
+            }
+            val prev = cancelReconnectLocked()
+            val attempt = reconnectAttempts
+            reconnectAttempts += 1
+            val delay = (RECONNECT_INITIAL_DELAY_MS shl attempt.coerceAtMost(4))
+                .coerceAtMost(RECONNECT_MAX_DELAY_MS)
+            Triple(reconnectEpoch, delay, prev)
+        }
+        previousTimer?.close()
+        val handle = scheduleDelayed(delayMs) {
+            triggerScheduledBackgroundReconnect(targetStore, epoch)
+        }
+        val obsolete = synchronized(lock) {
+            if (boundStore === targetStore && reconnectEpoch == epoch && isLinkIdleLocked()) {
+                reconnectTimer = handle
+                false
+            } else {
+                true
+            }
+        }
+        if (obsolete) handle.close()
+    }
+
+    private fun triggerScheduledBackgroundReconnect(targetStore: HostSessionStore, expectedEpoch: Long) {
+        val shouldProceed = synchronized(lock) {
+            if (boundStore !== targetStore ||
+                reconnectEpoch != expectedEpoch ||
+                !isLinkIdleLocked() ||
+                permissionRequestInFlight
+            ) {
+                false
+            } else {
+                reconnectTimer = null
+                true
+            }
+        }
+        if (!shouldProceed) return
+        val device = targetStore.device.value
+        if (!device.autoConnect ||
+            device.connected ||
+            device.phase != "disconnected" ||
+            addressStore.read() == null ||
+            transport.adapterState() != BleAdapterState.SUPPORTED_READY
+        ) {
+            return
+        }
+        requestScan(BleScanMode.BACKGROUND_RECONNECT)
+    }
+
+    private fun isLinkIdleLocked(): Boolean =
+        !teardownPending && !reportedReady && !isScanRequested && activeAddress == null
+
+    private fun cancelReconnectLocked(): AutoCloseable? {
+        reconnectEpoch += 1L
+        val timer = reconnectTimer
+        reconnectTimer = null
+        return timer
     }
 
     private fun beginTeardown(stopFrames: List<ByteArray>, mtu: Int) {
         if (stopFrames.isEmpty()) {
+            val cancelledReconnect = synchronized(lock) { cancelReconnectLocked() }
+            cancelledReconnect?.close()
             if (synchronized(lock) { teardownPending }) return
             teardownLocalBleLink()
             return
         }
-        val (shouldStart, epoch, previousDeadline) = synchronized(lock) {
+        val (shouldStart, epoch, previousTimers) = synchronized(lock) {
+            val prevReconnect = cancelReconnectLocked()
             if (!reportedReady && !teardownPending) {
-                Triple(false, 0L, null)
+                Triple(false, 0L, listOfNotNull(prevReconnect))
             } else {
                 reportedReady = false
                 isScanRequested = false
                 teardownPending = true
                 teardownEpoch += 1L
                 outboundQueue.replacePendingWithFragmented(stopFrames, mtu)
-                val prev = teardownDeadline
+                val prevDeadline = teardownDeadline
                 teardownDeadline = null
-                Triple(true, teardownEpoch, prev)
+                Triple(true, teardownEpoch, listOfNotNull(prevReconnect, prevDeadline))
             }
         }
+        previousTimers.forEach { it.close() }
         if (!shouldStart) {
             teardownLocalBleLink()
             return
         }
-        previousDeadline?.close()
         transport.stopScan()
         val deadline = scheduleDelayed(TEARDOWN_WRITE_TIMEOUT_MS) {
             if (synchronized(lock) { teardownPending && teardownEpoch == epoch }) {
@@ -440,15 +550,14 @@ class AndroidBleCoordinator(
     }
 
     private fun teardownLocalBleLink() {
-        val (pumpTimer, deadlineTimer) = synchronized(lock) { resetLinkStateLocked() }
-        pumpTimer?.close()
-        deadlineTimer?.close()
+        val timers = synchronized(lock) { resetLinkStateLocked() }
+        timers.forEach { it.close() }
         transport.stopScan()
         transport.disconnect()
     }
 
-    private fun resetLinkStateLocked(): Pair<AutoCloseable?, AutoCloseable?> {
-        val timers = scheduledPump to teardownDeadline
+    private fun resetLinkStateLocked(): List<AutoCloseable> {
+        val timers = listOfNotNull(scheduledPump, teardownDeadline, cancelReconnectLocked())
         scheduledPump = null
         teardownDeadline = null
         outboundQueue.reset()
@@ -484,6 +593,8 @@ class AndroidBleCoordinator(
 
     companion object {
         const val TEARDOWN_WRITE_TIMEOUT_MS = 1_500L
+        const val RECONNECT_INITIAL_DELAY_MS = 2_000L
+        const val RECONNECT_MAX_DELAY_MS = 30_000L
         const val ERROR_UNAUTHORIZED = "请在系统设置中允许 Koe 使用蓝牙。"
         const val ERROR_POWERED_OFF = "蓝牙已关闭，请在系统设置中打开。"
         const val ERROR_UNSUPPORTED = "这台设备不支持蓝牙连接。"

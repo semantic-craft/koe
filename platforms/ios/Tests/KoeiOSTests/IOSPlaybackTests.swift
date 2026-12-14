@@ -22,11 +22,20 @@ final class IOSPlaybackTests: XCTestCase {
         XCTAssertEqual(session.category, .playback)
         try owners.setActive(true, for: .microphone)
         XCTAssertEqual(session.category, .playAndRecord)
-        XCTAssertTrue(session.categoryOptions.isSuperset(of: [.defaultToSpeaker, .allowBluetoothHFP]))
+        XCTAssertTrue(session.categoryOptions.isSuperset(of: [.defaultToSpeaker, .allowBluetoothA2DP]))
+        XCTAssertFalse(session.categoryOptions.contains(.allowBluetoothHFP))
+        try owners.setActive(true, for: .microphone, allowBluetoothHFP: true)
+        XCTAssertEqual(session.category, .playAndRecord)
+        XCTAssertTrue(session.categoryOptions.isSuperset(of: [.defaultToSpeaker, .allowBluetoothA2DP, .allowBluetoothHFP]))
         try owners.setActive(false, for: .microphone)
         XCTAssertEqual(session.category, .playback)
         XCTAssertEqual(session.mode, .default)
         XCTAssertEqual(session.categoryOptions, [])
+        try owners.setActive(false, for: .playback)
+        XCTAssertTrue(try owners.prepareInputDiscovery())
+        XCTAssertEqual(session.category, .playAndRecord)
+        XCTAssertTrue(session.categoryOptions.isSuperset(of: [.defaultToSpeaker, .allowBluetoothA2DP]))
+        XCTAssertFalse(session.categoryOptions.contains(.allowBluetoothHFP))
     }
 
     private func fixture(audioSession: IOSAudioSession = IOSAudioSession(), mediaCenter: (any IOSMediaCenter)? = nil,
