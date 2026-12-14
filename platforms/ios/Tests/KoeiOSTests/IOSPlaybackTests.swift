@@ -22,11 +22,51 @@ final class IOSPlaybackTests: XCTestCase {
         XCTAssertEqual(session.category, .playback)
         try owners.setActive(true, for: .microphone)
         XCTAssertEqual(session.category, .playAndRecord)
-        XCTAssertTrue(session.categoryOptions.isSuperset(of: [.defaultToSpeaker, .allowBluetoothHFP]))
+        XCTAssertTrue(session.categoryOptions.isSuperset(of: [.defaultToSpeaker, .allowBluetoothA2DP]))
+        XCTAssertFalse(session.categoryOptions.contains(.allowBluetoothHFP))
+        try owners.setActive(true, for: .microphone, allowBluetoothHFP: true)
+        XCTAssertEqual(session.category, .playAndRecord)
+        XCTAssertTrue(session.categoryOptions.isSuperset(of: [.defaultToSpeaker, .allowBluetoothA2DP, .allowBluetoothHFP]))
         try owners.setActive(false, for: .microphone)
         XCTAssertEqual(session.category, .playback)
         XCTAssertEqual(session.mode, .default)
         XCTAssertEqual(session.categoryOptions, [])
+        try owners.setActive(false, for: .playback)
+        XCTAssertTrue(try owners.prepareInputDiscovery())
+        XCTAssertEqual(session.category, .playAndRecord)
+        XCTAssertTrue(session.categoryOptions.isSuperset(of: [.defaultToSpeaker, .allowBluetoothA2DP, .allowBluetoothHFP]))
+    }
+
+    func testPrepareInputDiscoveryKeepsBluetoothHFPDiscoverableWithoutActivatingSession() throws {
+        let recordedCategories = OSAllocatedUnfairLock<[(AVAudioSession.Category, AVAudioSession.CategoryOptions)]>(initialState: [])
+        let recordedActivations = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        let audioSession = IOSAudioSession(
+            setCategory: { category, _, options in
+                recordedCategories.withLock { $0.append((category, options)) }
+            },
+            setActive: { active in
+                recordedActivations.withLock { $0.append(active) }
+            }
+        )
+
+        XCTAssertTrue(try audioSession.prepareInputDiscovery())
+        XCTAssertTrue(recordedActivations.withLock { $0.isEmpty }, "idle discovery must not activate AVAudioSession")
+        let discovery = try XCTUnwrap(recordedCategories.withLock { $0.last })
+        XCTAssertEqual(discovery.0, .playAndRecord)
+        XCTAssertTrue(discovery.1.contains(.allowBluetoothHFP))
+        XCTAssertTrue(discovery.1.contains(.allowBluetoothA2DP))
+
+        try audioSession.setActive(true, for: .microphone, allowBluetoothHFP: false)
+        let activeBuiltIn = try XCTUnwrap(recordedCategories.withLock { $0.last })
+        XCTAssertEqual(activeBuiltIn.0, .playAndRecord)
+        XCTAssertTrue(activeBuiltIn.1.contains(.allowBluetoothA2DP))
+        XCTAssertFalse(activeBuiltIn.1.contains(.allowBluetoothHFP))
+        XCTAssertEqual(recordedActivations.withLock { $0 }, [true])
+
+        XCTAssertTrue(try audioSession.prepareInputDiscovery())
+        let afterDiscoveryWhileActive = try XCTUnwrap(recordedCategories.withLock { $0.last })
+        XCTAssertFalse(afterDiscoveryWhileActive.1.contains(.allowBluetoothHFP),
+                       "prepareInputDiscovery must not re-enable HFP during active built-in mic recording")
     }
 
     private func fixture(audioSession: IOSAudioSession = IOSAudioSession(), mediaCenter: (any IOSMediaCenter)? = nil,

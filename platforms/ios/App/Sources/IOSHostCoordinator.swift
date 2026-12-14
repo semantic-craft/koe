@@ -1,5 +1,6 @@
 import AVFoundation
 import KoeAppleCore
+import os
 import SwiftUI
 import UIKit
 
@@ -22,6 +23,7 @@ final class IOSHostCoordinator {
     let wakeupScheduler = HostWakeupScheduler()
     private var interruptionObserver: NotificationToken?
     private var dayChangedObserver: NotificationToken?
+    private let idleCaptureStudio = OSAllocatedUnfairLock<CaptureStudioSnapshot>(initialState: .empty)
     private static let shortTimerThresholdMs: UInt64 = 60_000
     private var scenePhase: ScenePhase = .background
     private var lastTick: TimeInterval?
@@ -51,7 +53,15 @@ final class IOSHostCoordinator {
         let bridge = bluetoothBridge ?? BluetoothBridge(store: store)
         bridge.store = store
         self.bluetoothBridge = bridge
-        let microphone = source ?? IOSAudioSource(audioSession: audioSession) { [weak store] message in
+        let idleCaptureStudio = self.idleCaptureStudio
+        let initialStudio = store.snapshot.capture
+        idleCaptureStudio.withLock { $0 = initialStudio }
+        let microphone = source ?? IOSAudioSource(
+            audioSession: audioSession,
+            resolveRoute: { inputID in
+                Self.resolveMicrophoneRoute(inputID: inputID, studio: idleCaptureStudio.withLock { $0 })
+            }
+        ) { [weak store] message in
             Task { @MainActor in store?.reportNativeError(message) }
         }
         capture = NativeCapture(source: microphone, logger: IOSAudioSource.logger,
@@ -95,6 +105,10 @@ final class IOSHostCoordinator {
         }
         store.onSnapshotChanged = { [weak self] snapshot in
             guard let self else { return }
+            if snapshot.capture.selectionMode != "active" {
+                let nextStudio = snapshot.capture
+                self.idleCaptureStudio.withLock { $0 = nextStudio }
+            }
             nowPlaying.sync(snapshot)
             self.bluetoothBridge.syncWithRuntimeDevice(snapshot.device)
             self.bluetoothBridge.flushOutboundFrames()
@@ -123,6 +137,20 @@ final class IOSHostCoordinator {
         store.setUISlicesActive(phase == .active)
         playback.tick()
         rescheduleWakeup()
+    }
+
+    nonisolated static func resolveMicrophoneRoute(
+        inputID: String,
+        studio: CaptureStudioSnapshot
+    ) -> IOSMicrophoneRoutePreference {
+        guard !inputID.isEmpty else { return .builtInDefault }
+        if studio.inputs.first(where: { $0.id == inputID })?.transport == "bluetooth" {
+            if studio.selectionMode == "manual", studio.selectedInputId == inputID {
+                return .explicitBluetoothHFP(uid: inputID)
+            }
+            return .builtInDefault
+        }
+        return .explicitNonBluetooth(uid: inputID)
     }
 
     private var isHostStreamingActive: Bool {

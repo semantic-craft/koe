@@ -11,17 +11,23 @@ import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.ParcelUuid
+import android.os.PowerManager
 import androidx.core.content.edit
 import androidx.core.util.size
 import com.semanticcraft.koe.core.KoeLogger
+import java.util.Locale
 import java.util.UUID
 
 enum class BleAdapterState { SUPPORTED_READY, POWERED_OFF, UNAUTHORIZED, UNSUPPORTED }
+
+enum class BleScanMode { FOREGROUND, BACKGROUND_RECONNECT }
 
 interface BleTransportListener {
     fun onCandidateDiscovered(address: String, displayName: String)
@@ -41,6 +47,9 @@ interface AndroidBleTransport {
     fun setListener(listener: BleTransportListener?)
     fun adapterState(): BleAdapterState
     fun startScan(savedAddress: String?)
+    fun startScan(savedAddress: String?, scanMode: BleScanMode) {
+        startScan(savedAddress)
+    }
     fun stopScan()
     fun connect(address: String, displayName: String)
     fun writeCharacteristic(data: ByteArray): Boolean
@@ -63,6 +72,9 @@ class SharedPreferencesBleAddressStore(context: Context) : BleAddressStore {
 class SystemAndroidBleTransport(
     context: Context,
     private val hasPermissions: () -> Boolean,
+    private val isScreenInteractive: () -> Boolean = {
+        context.applicationContext.getSystemService(PowerManager::class.java)?.isInteractive != false
+    },
 ) : AndroidBleTransport {
     private val appContext = context.applicationContext
     private val bluetoothManager = appContext.getSystemService(BluetoothManager::class.java)
@@ -94,6 +106,11 @@ class SystemAndroidBleTransport(
     }
 
     override fun startScan(savedAddress: String?) {
+        val defaultMode = if (isScreenInteractive()) BleScanMode.FOREGROUND else BleScanMode.BACKGROUND_RECONNECT
+        startScan(savedAddress, defaultMode)
+    }
+
+    override fun startScan(savedAddress: String?, scanMode: BleScanMode) {
         if (!hasPermissions()) {
             transportListener?.onDisconnected(ERR_UNAUTHORIZED)
             return
@@ -126,9 +143,10 @@ class SystemAndroidBleTransport(
             activeScanner = scanner
             activeScanCallback = callback
         }
-        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        val filters = resolveScanFilters(savedAddress, scanMode)
+        val settings = buildScanSettings(scanMode)
         try {
-            scanner.startScan(null, settings, callback)
+            scanner.startScan(filters, settings, callback)
         } catch (error: SecurityException) {
             logBleWarning("start_scan", error)
             stopScan()
@@ -138,6 +156,46 @@ class SystemAndroidBleTransport(
             stopScan()
             transportListener?.onDisconnected(ERR_POWERED_OFF)
         }
+    }
+
+    // Android 8.1+ blocks unfiltered BLE scans while the screen is off; keep foreground unpaired discovery unfiltered for name/manufacturer-data pairing.
+    internal fun resolveScanFilters(savedAddress: String?, scanMode: BleScanMode): List<ScanFilter>? {
+        if (scanMode == BleScanMode.FOREGROUND && isScreenInteractive() && savedAddress.isNullOrBlank()) {
+            return null
+        }
+        return buildScanFilters(savedAddress)
+    }
+
+    internal fun buildScanFilters(savedAddress: String?): List<ScanFilter> = buildList {
+        add(
+            ScanFilter.Builder()
+                .setServiceUuid(ParcelUuid.fromString(D3200_SERVICE_UUID))
+                .build(),
+        )
+        add(
+            ScanFilter.Builder()
+                .setServiceUuid(ParcelUuid.fromString(D3200_SHORT_SERVICE_UUID))
+                .build(),
+        )
+        val normalizedAddress = savedAddress?.trim()?.uppercase(Locale.ROOT)
+        if (normalizedAddress != null && BluetoothAdapter.checkBluetoothAddress(normalizedAddress)) {
+            add(
+                ScanFilter.Builder()
+                    .setDeviceAddress(normalizedAddress)
+                    .build(),
+            )
+        }
+    }
+
+    internal fun buildScanSettings(scanMode: BleScanMode): ScanSettings {
+        val resolvedMode = if (scanMode == BleScanMode.BACKGROUND_RECONNECT || !isScreenInteractive()) {
+            ScanSettings.SCAN_MODE_BALANCED
+        } else {
+            ScanSettings.SCAN_MODE_LOW_LATENCY
+        }
+        return ScanSettings.Builder()
+            .setScanMode(resolvedMode)
+            .build()
     }
 
     override fun stopScan() {
@@ -484,6 +542,7 @@ class SystemAndroidBleTransport(
     }
 
     companion object {
+        internal const val D3200_SHORT_SERVICE_UUID = "0000f5da-0000-1000-8000-00805f9b34fb"
         private const val DEFAULT_NAME = "soundcore Work"
         private const val ERR_UNAUTHORIZED = "请在系统设置中允许 Koe 使用蓝牙。"
         private const val ERR_POWERED_OFF = "蓝牙已关闭，请在系统设置中打开。"
