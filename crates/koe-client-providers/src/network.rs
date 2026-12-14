@@ -554,16 +554,39 @@ fn validate_endpoint_inner(
 }
 
 const QWEN_ASR_HOTWORD_WEIGHT: u64 = 4;
+const QWEN_AUDIO_3_PREFIX: &str = "qwen-audio-3.";
+const QWEN_ASYNC_FUN_ASR_MODEL: &str = "fun-asr";
+const QWEN_HOTWORD_MAX_NON_ASCII_CHARS: usize = 15;
+const QWEN_HOTWORD_MAX_ASCII_WORDS: usize = 7;
 
-pub(super) fn qwen_vocabulary_object(terms: &[String]) -> Option<Map<String, Value>> {
-    if terms.is_empty() {
+fn qwen_model_supports_inline_vocabulary(model: &str) -> bool {
+    let model = model.trim();
+    model
+        .get(..QWEN_AUDIO_3_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(QWEN_AUDIO_3_PREFIX))
+        || model.eq_ignore_ascii_case(QWEN_ASYNC_FUN_ASR_MODEL)
+}
+
+fn is_valid_qwen_hotword(term: &str) -> bool {
+    if term.is_empty() {
+        return false;
+    }
+    if term.is_ascii() {
+        term.split_whitespace().count() <= QWEN_HOTWORD_MAX_ASCII_WORDS
+    } else {
+        term.chars().count() <= QWEN_HOTWORD_MAX_NON_ASCII_CHARS
+    }
+}
+
+pub(super) fn qwen_vocabulary_object(model: &str, terms: &[String]) -> Option<Map<String, Value>> {
+    if terms.is_empty() || !qwen_model_supports_inline_vocabulary(model) {
         return None;
     }
-    let mut map = Map::with_capacity(terms.len());
-    for term in terms {
+    let mut map = Map::new();
+    for term in terms.iter().filter(|term| is_valid_qwen_hotword(term)) {
         map.insert(term.clone(), Value::from(QWEN_ASR_HOTWORD_WEIGHT));
     }
-    Some(map)
+    (!map.is_empty()).then_some(map)
 }
 
 struct PreparedCloudAudio {

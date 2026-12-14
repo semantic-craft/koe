@@ -379,7 +379,7 @@ fn qwen_flash_request_body(config: &ProviderConfig, data_uri: &str) -> Value {
         "format": "wav",
         "speaker_diarization_enabled": true
     });
-    if let Some(vocab) = super::qwen_vocabulary_object(&config.vocabulary) {
+    if let Some(vocab) = super::qwen_vocabulary_object(&config.model, &config.vocabulary) {
         parameters["vocabulary"] = Value::Object(vocab);
     }
     json!({
@@ -578,7 +578,7 @@ fn qwen_filetrans_request_body(config: &ProviderConfig, oss_url: &str) -> Value 
     let mut parameters = json!({
         "diarization_enabled": true
     });
-    if let Some(vocab) = super::qwen_vocabulary_object(&config.vocabulary) {
+    if let Some(vocab) = super::qwen_vocabulary_object(&config.model, &config.vocabulary) {
         parameters["vocabulary"] = Value::Object(vocab);
     }
     json!({
@@ -1058,6 +1058,74 @@ mod tests {
         assert!(flash["parameters"].get("vocabulary").is_none());
         let filetrans = qwen_filetrans_request_body(&cfg, "oss://bucket/a.wav");
         assert!(filetrans["parameters"].get("vocabulary").is_none());
+    }
+
+    #[test]
+    fn qwen_http_request_builders_filter_dashscope_hotword_limits_and_gate_by_model() {
+        let valid_cjk_15 = "语音识别模型词表测试十五字极限".to_owned();
+        let invalid_cjk_16 = "十六个中文字符超出了千问热词长度".to_owned();
+        let valid_ascii_7 = "one two three four five six seven".to_owned();
+        let invalid_ascii_8 = "one two three four five six seven eight".to_owned();
+        let terms = vec![
+            valid_cjk_15.clone(),
+            invalid_cjk_16.clone(),
+            valid_ascii_7.clone(),
+            invalid_ascii_8.clone(),
+        ];
+
+        for model in [
+            "qwen-audio-3.1-asr-flash",
+            "qwen-audio-3.1-asr-flash-filetrans",
+            "fun-asr",
+        ] {
+            let cfg = ProviderConfig::new(
+                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+                    .into(),
+                model.into(),
+                "key".into(),
+            )
+            .with_vocabulary(&terms);
+            for body in [
+                qwen_flash_request_body(&cfg, "data:audio/wav;base64,AA=="),
+                qwen_filetrans_request_body(&cfg, "oss://bucket/a.wav"),
+            ] {
+                let vocab = body["parameters"]["vocabulary"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("expected vocabulary for {model}"));
+                assert_eq!(vocab.len(), 2);
+                assert_eq!(vocab.get(&valid_cjk_15), Some(&json!(4)));
+                assert_eq!(vocab.get(&valid_ascii_7), Some(&json!(4)));
+                assert!(!vocab.contains_key(&invalid_cjk_16));
+                assert!(!vocab.contains_key(&invalid_ascii_8));
+            }
+        }
+
+        for unsupported in [
+            "qwen3-asr-flash",
+            "paraformer-v2",
+            "fun-asr-realtime",
+            "fun-asr-flash",
+        ] {
+            let cfg = ProviderConfig::new(
+                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+                    .into(),
+                unsupported.into(),
+                "key".into(),
+            )
+            .with_vocabulary(&terms);
+            assert!(
+                qwen_flash_request_body(&cfg, "data:audio/wav;base64,AA==")["parameters"]
+                    .get("vocabulary")
+                    .is_none(),
+                "flash body must omit vocabulary for {unsupported}"
+            );
+            assert!(
+                qwen_filetrans_request_body(&cfg, "oss://bucket/a.wav")["parameters"]
+                    .get("vocabulary")
+                    .is_none(),
+                "filetrans body must omit vocabulary for {unsupported}"
+            );
+        }
     }
 
     #[test]

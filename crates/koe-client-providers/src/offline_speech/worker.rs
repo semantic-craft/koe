@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 
 use tokio::sync::watch;
@@ -145,7 +145,7 @@ impl OfflineSpeechWorker {
                     exited: worker_exited,
                     wakeup: wakeup.clone(),
                 };
-                let mut loaded: Option<Session> = None;
+                let mut loaded: Option<LoadedSession> = None;
                 while let Ok(command) = receiver.recv() {
                     if worker_control.stopped.load(Ordering::Acquire) {
                         break;
@@ -173,7 +173,7 @@ impl OfflineSpeechWorker {
                         ),
                         Task::Transcribe(operation_id, pcm16, vocabulary) => {
                             match transcribe(
-                                loaded.as_mut(),
+                                &mut loaded,
                                 &pcm16,
                                 &vocabulary,
                                 &worker_control,
@@ -368,6 +368,15 @@ fn fetch_artifact(
     ))
 }
 
+struct LoadedSession<S = Session> {
+    model_id: String,
+    path: PathBuf,
+    backend: Backend,
+    session: S,
+}
+
+static PROCESS_BACKENDS_INIT: OnceLock<Result<bool, String>> = OnceLock::new();
+
 const fn preferred_backends() -> &'static [Backend] {
     #[cfg(target_os = "macos")]
     {
@@ -390,29 +399,37 @@ const fn initial_backend_mask() -> BackendMask {
     }
 }
 
-fn select_and_load_session<S>(
-    model_id: &str,
-    candidates: &[Backend],
+fn initialize_backend_selection(
+    primary: Backend,
     init_mask: BackendMask,
     mut init_backends: impl FnMut(BackendMask) -> Result<(), String>,
+    mut is_available: impl FnMut(Backend) -> bool,
+    mut on_fallback: impl FnMut(Backend, &str),
+) -> Result<bool, String> {
+    let cpu_mask = BackendMask::for_backend(Backend::Cpu);
+    match init_backends(init_mask) {
+        Ok(()) => Ok(true),
+        Err(error) if init_mask != cpu_mask => {
+            on_fallback(primary, &format!("backend init failed: {error}"));
+            match init_backends(cpu_mask) {
+                Ok(()) => Ok(false),
+                Err(_) if is_available(Backend::Cpu) => Ok(false),
+                Err(cpu_err) => Err(format!("initialize CPU speech backend: {cpu_err}")),
+            }
+        }
+        Err(_) if is_available(Backend::Cpu) => Ok(false),
+        Err(error) => Err(format!("initialize CPU speech backend: {error}")),
+    }
+}
+
+fn load_session_from_candidates<S>(
+    model_id: &str,
+    candidates: &[Backend],
+    allow_non_cpu: bool,
     mut is_available: impl FnMut(Backend) -> bool,
     mut load_for_backend: impl FnMut(Backend) -> Result<S, String>,
     mut on_fallback: impl FnMut(Backend, &str),
 ) -> Result<(Backend, S), String> {
-    let cpu_mask = BackendMask::for_backend(Backend::Cpu);
-    let mut allow_non_cpu = true;
-    if let Err(error) = init_backends(init_mask) {
-        if init_mask != cpu_mask {
-            let primary = candidates.first().copied().unwrap_or(Backend::Cpu);
-            on_fallback(primary, &format!("backend init failed: {error}"));
-            init_backends(cpu_mask)
-                .map_err(|cpu_err| format!("initialize CPU speech backend: {cpu_err}"))?;
-            allow_non_cpu = false;
-        } else {
-            return Err(format!("initialize CPU speech backend: {error}"));
-        }
-    }
-
     let mut last_error: Option<String> = None;
     for &backend in candidates {
         if backend != Backend::Cpu && !allow_non_cpu {
@@ -436,36 +453,90 @@ fn select_and_load_session<S>(
     Err(last_error.unwrap_or_else(|| format!("load {model_id}: no speech backend available")))
 }
 
-fn load_session(model_id: &str, path: PathBuf) -> Result<Session, String> {
-    let (_, session) = select_and_load_session(
+#[cfg(test)]
+fn select_and_load_session<S>(
+    model_id: &str,
+    candidates: &[Backend],
+    init_mask: BackendMask,
+    init_backends: impl FnMut(BackendMask) -> Result<(), String>,
+    mut is_available: impl FnMut(Backend) -> bool,
+    load_for_backend: impl FnMut(Backend) -> Result<S, String>,
+    mut on_fallback: impl FnMut(Backend, &str),
+) -> Result<(Backend, S), String> {
+    let primary = candidates.first().copied().unwrap_or(Backend::Cpu);
+    let allow_non_cpu = initialize_backend_selection(
+        primary,
+        init_mask,
+        init_backends,
+        &mut is_available,
+        &mut on_fallback,
+    )?;
+    load_session_from_candidates(
         model_id,
-        preferred_backends(),
-        initial_backend_mask(),
-        |mask| {
-            transcribe_cpp::init_backends_with(None::<&std::path::Path>, mask)
-                .map_err(|error| error.to_string())
-        },
-        transcribe_cpp::backend_available,
-        |backend| {
-            let model = Model::load_with(
-                &path,
-                &ModelOptions {
-                    backend,
-                    ..Default::default()
+        candidates,
+        allow_non_cpu,
+        is_available,
+        load_for_backend,
+        on_fallback,
+    )
+}
+
+fn ensure_process_backends_initialized(model_id: &str) -> Result<bool, String> {
+    PROCESS_BACKENDS_INIT
+        .get_or_init(|| {
+            let primary = preferred_backends().first().copied().unwrap_or(Backend::Cpu);
+            initialize_backend_selection(
+                primary,
+                initial_backend_mask(),
+                |mask| {
+                    transcribe_cpp::init_backends_with(None::<&Path>, mask)
+                        .map_err(|error| error.to_string())
+                },
+                transcribe_cpp::backend_available,
+                |backend, reason| {
+                    eprintln!(
+                        "koe-offline-speech: {backend:?} unavailable for {model_id} ({reason}); falling back to Cpu"
+                    );
                 },
             )
-            .map_err(|error| format!("load {model_id}: {error}"))?;
-            model
-                .session()
-                .map_err(|error| format!("create {model_id} session: {error}"))
+        })
+        .clone()
+}
+
+fn open_session(model_id: &str, path: &Path, backend: Backend) -> Result<Session, String> {
+    let model = Model::load_with(
+        path,
+        &ModelOptions {
+            backend,
+            ..Default::default()
         },
+    )
+    .map_err(|error| format!("load {model_id}: {error}"))?;
+    model
+        .session()
+        .map_err(|error| format!("create {model_id} session: {error}"))
+}
+
+fn load_session(model_id: &str, path: PathBuf) -> Result<LoadedSession, String> {
+    let allow_non_cpu = ensure_process_backends_initialized(model_id)?;
+    let (backend, session) = load_session_from_candidates(
+        model_id,
+        preferred_backends(),
+        allow_non_cpu,
+        transcribe_cpp::backend_available,
+        |backend| open_session(model_id, &path, backend),
         |backend, reason| {
             eprintln!(
                 "koe-offline-speech: {backend:?} unavailable for {model_id} ({reason}); falling back to Cpu"
             );
         },
     )?;
-    Ok(session)
+    Ok(LoadedSession {
+        model_id: model_id.to_owned(),
+        path,
+        backend,
+        session,
+    })
 }
 
 fn build_run_options(vocabulary: &[String], supports_vocabulary: bool) -> RunOptions {
@@ -478,40 +549,126 @@ fn build_run_options(vocabulary: &[String], supports_vocabulary: bool) -> RunOpt
     }
 }
 
+fn is_metal_fallback_error(error: &transcribe_cpp::Error) -> bool {
+    matches!(
+        error,
+        transcribe_cpp::Error::Backend(_) | transcribe_cpp::Error::OutOfMemory(_)
+    )
+}
+
+fn run_with_vocab_retry<S, T>(
+    session: &mut S,
+    run_options: &RunOptions,
+    run_once: &mut impl FnMut(&mut S, &RunOptions) -> Result<T, transcribe_cpp::Error>,
+) -> Result<T, transcribe_cpp::Error> {
+    match run_once(session, run_options) {
+        Ok(transcript) => Ok(transcript),
+        // A term matching a model-specific control token triggers InvalidArgument;
+        // retry without vocabulary hints so offline transcription still completes.
+        Err(transcribe_cpp::Error::InvalidArgument(_)) if !run_options.vocabulary.is_empty() => {
+            run_once(session, &RunOptions::default())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn run_chunk_with_fallback<S, T>(
+    loaded: &mut Option<LoadedSession<S>>,
+    run_options: &RunOptions,
+    control: &Control,
+    epoch: u64,
+    mut run_once: impl FnMut(&mut S, &RunOptions) -> Result<T, transcribe_cpp::Error>,
+    mut reload_cpu: impl FnMut(&str, &Path) -> Result<S, String>,
+    mut on_fallback: impl FnMut(&str, &transcribe_cpp::Error),
+) -> Result<T, String> {
+    let first_attempt = {
+        let entry = loaded
+            .as_mut()
+            .ok_or("offline speech model is not ready; prepare a model first")?;
+        run_with_vocab_retry(&mut entry.session, run_options, &mut run_once)
+    };
+    match first_attempt {
+        Ok(transcript) => Ok(transcript),
+        Err(error)
+            if loaded
+                .as_ref()
+                .is_some_and(|entry| entry.backend == Backend::Metal)
+                && is_metal_fallback_error(&error) =>
+        {
+            control.check(epoch)?;
+            let entry = loaded
+                .take()
+                .ok_or("offline speech model is not ready; prepare a model first")?;
+            on_fallback(&entry.model_id, &error);
+            let LoadedSession {
+                model_id,
+                path,
+                session,
+                ..
+            } = entry;
+            // Free Metal GPU/unified memory before reloading the CPU model on OOM.
+            drop(session);
+            let cpu_session = reload_cpu(&model_id, &path)?;
+            let entry = loaded.insert(LoadedSession {
+                model_id,
+                path,
+                backend: Backend::Cpu,
+                session: cpu_session,
+            });
+            run_with_vocab_retry(&mut entry.session, run_options, &mut run_once)
+                .map_err(|cpu_err| format!("offline transcription failed: {cpu_err}"))
+        }
+        Err(error) => Err(format!("offline transcription failed: {error}")),
+    }
+}
+
 fn transcribe(
-    session: Option<&mut Session>,
+    loaded: &mut Option<LoadedSession>,
     pcm16: &[i16],
     vocabulary: &[String],
     control: &Control,
     epoch: u64,
 ) -> Result<(String, Vec<OfflineSpeechSegment>), String> {
     control.check(epoch)?;
-    let session = session.ok_or("offline speech model is not ready; prepare a model first")?;
     let token = CancelToken::new();
-    session.set_cancel_token(&token);
-    *lock_unpoisoned(&control.inference) = Some(token);
-    let result = recognize(session, pcm16, vocabulary, control, epoch);
+    {
+        let entry = loaded
+            .as_mut()
+            .ok_or("offline speech model is not ready; prepare a model first")?;
+        entry.session.set_cancel_token(&token);
+    }
+    *lock_unpoisoned(&control.inference) = Some(token.clone());
+    let result = recognize(loaded, pcm16, vocabulary, control, epoch, &token);
     *lock_unpoisoned(&control.inference) = None;
-    session.clear_cancel_token();
+    if let Some(entry) = loaded.as_mut() {
+        entry.session.clear_cancel_token();
+    }
     result
 }
 
 fn recognize(
-    session: &mut Session,
+    loaded: &mut Option<LoadedSession>,
     pcm16: &[i16],
     vocabulary: &[String],
     control: &Control,
     epoch: u64,
+    token: &CancelToken,
 ) -> Result<(String, Vec<OfflineSpeechSegment>), String> {
-    let limits = session
-        .limits()
-        .map_err(|error| format!("read model audio limits: {error}"))?;
-    let mut chunk_samples = 30 * 16_000;
-    if limits.effective_max_audio_ms > 0 {
-        chunk_samples =
-            chunk_samples.min((limits.effective_max_audio_ms as usize).saturating_mul(16));
-    }
-    let supports_vocabulary = session.model().supports(Feature::Vocabulary);
+    let (chunk_samples, supports_vocabulary) = {
+        let entry = loaded
+            .as_ref()
+            .ok_or("offline speech model is not ready; prepare a model first")?;
+        let limits = entry
+            .session
+            .limits()
+            .map_err(|error| format!("read model audio limits: {error}"))?;
+        let mut chunk_samples = 30 * 16_000;
+        if limits.effective_max_audio_ms > 0 {
+            chunk_samples =
+                chunk_samples.min((limits.effective_max_audio_ms as usize).saturating_mul(16));
+        }
+        (chunk_samples, entry.session.model().supports(Feature::Vocabulary))
+    };
     let run_options = build_run_options(vocabulary, supports_vocabulary);
     let mut texts = Vec::new();
     let mut segments = Vec::new();
@@ -521,17 +678,23 @@ fn recognize(
             .iter()
             .map(|sample| f32::from(*sample) / 32768.0)
             .collect();
-        let transcript = match session.run(&samples, &run_options) {
-            Ok(transcript) => transcript,
-            // A term matching a model-specific control token triggers InvalidArgument;
-            // retry without vocabulary hints so offline transcription still completes.
-            Err(transcribe_cpp::Error::InvalidArgument(_)) if !run_options.vocabulary.is_empty() => {
-                session
-                    .run(&samples, &RunOptions::default())
-                    .map_err(|error| format!("offline transcription failed: {error}"))?
-            }
-            Err(error) => return Err(format!("offline transcription failed: {error}")),
-        };
+        let transcript = run_chunk_with_fallback(
+            loaded,
+            &run_options,
+            control,
+            epoch,
+            |session, opts| session.run(&samples, opts),
+            |model_id, path| {
+                let mut cpu_session = open_session(model_id, path, Backend::Cpu)?;
+                cpu_session.set_cancel_token(token);
+                Ok(cpu_session)
+            },
+            |model_id, error| {
+                eprintln!(
+                    "koe-offline-speech: Metal inference failed for {model_id} ({error}); reloading on Cpu"
+                );
+            },
+        )?;
         control.check(epoch)?;
         let text = transcript.text.trim();
         if !text.is_empty() {

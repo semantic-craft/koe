@@ -807,3 +807,71 @@ fn single_file_local_transcription_squeezes_five_minute_wav_with_zero_drift_and_
         "on-disk WAV hash must remain unchanged after local squeeze"
     );
 }
+
+#[test]
+fn resuming_interrupted_single_file_local_record_at_audio_end_finalizes_without_error() {
+    let dir = TempDir::new("single-file-resume-at-end");
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime.configure_speech("apple_speech", None).unwrap();
+    runtime
+        .local_asr_readiness(crate::command::Readiness::Ready, "ready".into())
+        .unwrap();
+
+    let pcm = vec![0u8; 4_000 * 32];
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(&koe_engine::wav::OpusWave::wav_header_with_rate(
+        pcm.len() as u32,
+        16_000,
+    ));
+    wav.extend_from_slice(&pcm);
+
+    let rec_id = "rec-resume-end";
+    recording_assets::save_audio(&dir.0, rec_id, &wav).unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                rec_id.into(),
+                "Resume At End".into(),
+                RecordOrigin::ImportedAudio,
+                0,
+                1_800_000_000,
+                4_000,
+            )?;
+            let _ = w.begin_analysis(rec_id, AnalysisStage::Transcribing)?;
+            w.append_transcript(rec_id, "already transcribed", 0, 4_500, "apple_speech")?;
+            w.interrupt_pending();
+            Ok(())
+        })
+        .unwrap();
+
+    runtime
+        .start_transcription(rec_id)
+        .expect("resuming interrupted single-file record at audio end must finalize");
+
+    for _ in 0..32 {
+        let _ = runtime.drain_local_asr_effects();
+        runtime.poll_timers(10, 1_800_000_010);
+        if runtime
+            .store
+            .record_header(rec_id)
+            .is_some_and(|h| !h.is_analysis_pending())
+        {
+            break;
+        }
+    }
+
+    let header = runtime.store.record_header(rec_id).unwrap();
+    assert!(
+        !header.is_analysis_pending(),
+        "record must finish transcription"
+    );
+    assert!(
+        !header.is_transcription_interrupted_or_failed(),
+        "record must finalize cleanly without failing: {:?}",
+        header.latest_failure_message()
+    );
+    let record = runtime.store.record(rec_id).unwrap();
+    let segs: Vec<_> = record.aggregate.spine.iter().collect();
+    assert_eq!(segs.len(), 1);
+    assert_eq!(segs[0].text, "already transcribed");
+}

@@ -101,12 +101,12 @@ impl KoeRuntime {
         id: &str,
         mut pcm: Vec<u8>,
     ) -> Result<(), StartError> {
-        let mut base_offset_ms = 0u64;
-        if self
+        let had_prior_segments = self
             .store
             .record_header(id)
-            .is_some_and(|h| h.segment_count() > 0)
-        {
+            .is_some_and(|h| h.segment_count() > 0);
+        let mut base_offset_ms = 0u64;
+        if had_prior_segments {
             let resume_ms = self
                 .store
                 .try_record(id)?
@@ -121,6 +121,10 @@ impl KoeRuntime {
             }
         }
         if pcm.is_empty() {
+            if had_prior_segments {
+                self.start_file_speech(id, Vec::new())?;
+                return Ok(());
+            }
             return Err("没有可转写的音频轨".into());
         }
         let plan = SilenceSqueezePlan::analyze_pcm16_le(&pcm);

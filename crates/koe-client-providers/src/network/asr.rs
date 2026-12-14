@@ -89,7 +89,7 @@ fn run_task_payload(config: &ProviderConfig, task_id: &str, heartbeat: bool) -> 
     if heartbeat {
         parameters["heartbeat"] = Value::Bool(true);
     }
-    if let Some(vocab) = super::qwen_vocabulary_object(&config.vocabulary) {
+    if let Some(vocab) = super::qwen_vocabulary_object(&config.model, &config.vocabulary) {
         parameters["vocabulary"] = Value::Object(vocab);
     }
     json!({
@@ -388,6 +388,81 @@ mod tests {
         let payload = run_task_payload(&empty, "task-1", true);
         assert_eq!(payload["payload"]["parameters"]["heartbeat"], json!(true));
         assert!(payload["payload"]["parameters"].get("vocabulary").is_none());
+    }
+
+    #[test]
+    fn run_task_payload_enforces_dashscope_hotword_limits_and_model_gate() {
+        let valid_cjk_15 = "语音识别模型词表测试十五字极限".to_owned();
+        assert_eq!(valid_cjk_15.chars().count(), 15);
+        let invalid_cjk_16 = "十六个中文字符超出了千问热词长度".to_owned();
+        assert_eq!(invalid_cjk_16.chars().count(), 16);
+        let valid_mixed_15 = "测试 Qwen Audio 3".to_owned();
+        assert_eq!(valid_mixed_15.chars().count(), 15);
+        let invalid_mixed_16 = "测试 Qwen Audio 31".to_owned();
+        assert_eq!(invalid_mixed_16.chars().count(), 16);
+        let valid_ascii_7 = "one two three four five six seven".to_owned();
+        let invalid_ascii_8 = "one two three four five six seven eight".to_owned();
+
+        let mixed_vocab = vec![
+            valid_cjk_15.clone(),
+            invalid_cjk_16.clone(),
+            valid_mixed_15.clone(),
+            invalid_mixed_16.clone(),
+            valid_ascii_7.clone(),
+            invalid_ascii_8.clone(),
+        ];
+
+        for model in [
+            "qwen-audio-3.1-asr-flash-streaming",
+            "qwen-audio-3.1-asr-flash-message",
+            "fun-asr",
+        ] {
+            let cfg = ProviderConfig::new(
+                "wss://dashscope.aliyuncs.com/api-ws/v1/inference".into(),
+                model.into(),
+                "key".into(),
+            )
+            .with_vocabulary(&mixed_vocab);
+            let payload = run_task_payload(&cfg, "task-2", true);
+            let vocab = payload["payload"]["parameters"]["vocabulary"]
+                .as_object()
+                .unwrap_or_else(|| panic!("expected parameters.vocabulary for {model}"));
+            assert_eq!(vocab.len(), 3, "unexpected vocab for {model}: {vocab:?}");
+            assert_eq!(vocab.get(&valid_cjk_15), Some(&json!(4)));
+            assert_eq!(vocab.get(&valid_mixed_15), Some(&json!(4)));
+            assert_eq!(vocab.get(&valid_ascii_7), Some(&json!(4)));
+            assert!(!vocab.contains_key(&invalid_cjk_16));
+            assert!(!vocab.contains_key(&invalid_mixed_16));
+            assert!(!vocab.contains_key(&invalid_ascii_8));
+        }
+
+        let only_invalid = ProviderConfig::new(
+            "wss://dashscope.aliyuncs.com/api-ws/v1/inference".into(),
+            "qwen-audio-3.1-asr-flash-streaming".into(),
+            "key".into(),
+        )
+        .with_vocabulary(&[invalid_cjk_16, invalid_ascii_8]);
+        let omitted = run_task_payload(&only_invalid, "task-3", false);
+        assert!(omitted["payload"]["parameters"].get("vocabulary").is_none());
+
+        for unsupported in [
+            "paraformer-realtime-v2",
+            "fun-asr-realtime",
+            "fun-asr-flash",
+            "qwen3-asr-flash",
+        ] {
+            let cfg = ProviderConfig::new(
+                "wss://dashscope.aliyuncs.com/api-ws/v1/inference".into(),
+                unsupported.into(),
+                "key".into(),
+            )
+            .with_vocabulary(&mixed_vocab);
+            let payload = run_task_payload(&cfg, "task-4", true);
+            assert!(
+                payload["payload"]["parameters"].get("vocabulary").is_none(),
+                "model {unsupported} must omit parameters.vocabulary"
+            );
+        }
     }
 
     #[test]

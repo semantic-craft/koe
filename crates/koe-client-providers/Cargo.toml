@@ -9,8 +9,7 @@ workspace = true
 
 [features]
 default = ["offline-speech"]
-offline-speech = ["dep:transcribe-cpp", "metal"]
-metal = ["transcribe-cpp?/metal"]
+offline-speech = ["dep:transcribe-cpp"]
 
 [dependencies]
 koe-engine = { path = "../koe-engine" }
@@ -19,10 +18,15 @@ reqwest = { version = "0.12.28", default-features = false, features = ["json", "
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 serde_json = "1"
-transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "bcb639faa4c74a2300ba19e30360cb2355b1663a", default-features = false, optional = true }
 tokio = { version = "1", features = ["rt", "net", "sync", "time", "macros"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "bcb639faa4c74a2300ba19e30360cb2355b1663a", default-features = false, features = ["metal"], optional = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "bcb639faa4c74a2300ba19e30360cb2355b1663a", default-features = false, optional = true }
 
 [dev-dependencies]
 hound = "3.5"
