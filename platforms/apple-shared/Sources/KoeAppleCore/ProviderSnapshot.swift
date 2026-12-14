@@ -204,10 +204,33 @@ public struct LifecycleSnapshot: Codable, Equatable, Sendable {
     public let keepAwake: Bool
     public let quitPhase: String
     public let message: String?
+    public let windowRequestSeq: UInt64
+    public let windowRequestAction: String?
 
-    public init(keepAwake: Bool, quitPhase: String, message: String? = nil) {
+    private enum CodingKeys: String, CodingKey {
+        case keepAwake, quitPhase, message, windowRequestSeq, windowRequestAction
+    }
+
+    public init(
+        keepAwake: Bool,
+        quitPhase: String,
+        message: String? = nil,
+        windowRequestSeq: UInt64 = 0,
+        windowRequestAction: String? = nil
+    ) {
         self.keepAwake = keepAwake
         self.quitPhase = quitPhase
         self.message = message
+        self.windowRequestSeq = windowRequestSeq
+        self.windowRequestAction = windowRequestAction
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        keepAwake = try values.decode(Bool.self, forKey: .keepAwake)
+        quitPhase = try values.decode(String.self, forKey: .quitPhase)
+        message = try values.decodeIfPresent(String.self, forKey: .message)
+        windowRequestSeq = try values.decodeIfPresent(UInt64.self, forKey: .windowRequestSeq) ?? 0
+        windowRequestAction = try values.decodeIfPresent(String.self, forKey: .windowRequestAction)
     }
 }

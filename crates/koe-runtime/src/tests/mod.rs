@@ -6,5 +6,6 @@ mod capture_tests;
 mod device_bridge_tests;
 mod lifecycle_tests;
 mod mcp_surface_tests;
+mod mcp_surface_v2_tests;
 mod navigation_tests;
 mod projection_contract_tests;

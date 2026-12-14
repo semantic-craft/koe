@@ -56,7 +56,7 @@ fn host_session_binds_0600_socket_serves_rpc_and_unlinks_on_destroy() {
     let mut resp_line = String::new();
     reader.read_line(&mut resp_line).unwrap();
     let resp: Value = serde_json::from_str(&resp_line).unwrap();
-    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 17);
+    assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 28);
 
     drop(client);
     drop(reader);
@@ -691,7 +691,7 @@ fn local_bridge_mcp_mutation_fires_wakeup_and_readonly_does_not() {
     };
 
     let tools = send_rpc(json!({"jsonrpc": "2.0", "id": 1, "method": "koe/mcp_tools_list"}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 17);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 28);
     let vocab_get = send_rpc(json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -732,6 +732,177 @@ fn local_bridge_mcp_mutation_fires_wakeup_and_readonly_does_not() {
         latency
     );
     drop(guard);
+
+    // SAFETY: Clearing callback with null pointer is always safe.
+    #[allow(unsafe_code)]
+    let cleared = unsafe {
+        koe_host_session_set_wakeup_callback(session.handle(), None, std::ptr::null_mut())
+    };
+    assert!(cleared);
+    drop(reader);
+    drop(client);
+    drop(session);
+    drop(counter);
+    let _ = fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn local_bridge_serves_new_tools_projects_window_requests_and_triggers_wakeup() {
+    use std::ffi::c_void;
+    use std::sync::Condvar;
+
+    struct WakeupCounter {
+        count: Mutex<usize>,
+        cvar: Condvar,
+    }
+
+    #[allow(unsafe_code)]
+    unsafe extern "C" fn on_wakeup(context: *mut c_void) {
+        // SAFETY: `context` points to a pinned `WakeupCounter` that outlives callback registration.
+        let counter = unsafe { &*(context.cast::<WakeupCounter>()) };
+        if let Ok(mut guard) = counter.count.lock() {
+            *guard += 1;
+            counter.cvar.notify_all();
+        }
+    }
+
+    let ws = temp_workspace();
+    let _ = fs::remove_dir_all(&ws);
+    let sock_path = resolve_bridge_socket_path(&ws).unwrap();
+    let session = HostSessionGuard::open(&ws).expect("host session should open");
+    let counter = Box::new(WakeupCounter {
+        count: Mutex::new(0),
+        cvar: Condvar::new(),
+    });
+    let ctx_ptr = (&raw const *counter).cast_mut().cast::<c_void>();
+
+    // SAFETY: `counter` outlives the registration which is explicitly cleared before drop.
+    #[allow(unsafe_code)]
+    let armed = unsafe {
+        koe_host_session_set_wakeup_callback(session.handle(), Some(on_wakeup), ctx_ptr)
+    };
+    assert!(armed);
+
+    let mut client = UnixStream::connect(&sock_path).unwrap();
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    let mut send_rpc = |payload: Value| -> Value {
+        writeln!(client, "{payload}").unwrap();
+        client.flush().unwrap();
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let view = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "koe/mcp_tool_call",
+        "params": {"name": "get_workspace_view", "arguments": {"view": "overview"}}
+    }));
+    assert_eq!(view["result"]["isError"], false, "{view}");
+    let win_status = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "koe/mcp_tool_call",
+        "params": {"name": "ui_control", "arguments": {"action": "window", "window_action": "status"}}
+    }));
+    assert_eq!(win_status["result"]["isError"], false, "{win_status}");
+    assert_eq!(win_status["result"]["value"]["windowRequestSeq"], 0);
+    assert_eq!(*counter.count.lock().unwrap(), 0);
+
+    let win_focus = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "koe/mcp_tool_call",
+        "params": {"name": "ui_control", "arguments": {"action": "window", "window_action": "focus"}}
+    }));
+    assert_eq!(win_focus["result"]["isError"], false, "{win_focus}");
+    assert_eq!(win_focus["result"]["value"]["windowRequestSeq"], 1);
+    {
+        let (guard, timeout) = counter
+            .cvar
+            .wait_timeout_while(
+                counter.count.lock().unwrap(),
+                Duration::from_millis(50),
+                |&mut n| n < 1,
+            )
+            .unwrap();
+        assert!(!timeout.timed_out() && *guard >= 1);
+    }
+
+    let status = send_rpc(json!({"jsonrpc": "2.0", "id": 4, "method": "koe/status"}));
+    assert_eq!(status["result"]["lifecycle"]["windowRequestSeq"], 1);
+    assert_eq!(status["result"]["lifecycle"]["windowRequestAction"], "focus");
+
+    let created = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "koe/mcp_tool_call",
+        "params": {"name": "create_note", "arguments": {"title": "待清理", "text": "桥接清除测试"}}
+    }));
+    let record_id = created["result"]["value"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let trashed = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "koe/mcp_tool_call",
+        "params": {"name": "manage_record", "arguments": {"record_id": record_id, "action": "trash"}}
+    }));
+    assert_eq!(trashed["result"]["isError"], false, "{trashed}");
+
+    let count_before_prep = *counter.count.lock().unwrap();
+    let prepared = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "koe/mcp_tool_call",
+        "params": {
+            "name": "prepare_destructive_action",
+            "arguments": {"operation": "purge_record", "record_id": record_id}
+        }
+    }));
+    assert_eq!(prepared["result"]["isError"], false, "{prepared}");
+    assert_eq!(
+        *counter.count.lock().unwrap(),
+        count_before_prep,
+        "prepare_destructive_action must not fire wakeup"
+    );
+    let token = prepared["result"]["value"]["confirmToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let purged = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "koe/mcp_tool_call",
+        "params": {
+            "name": "manage_trash",
+            "arguments": {"action": "purge_record", "record_id": record_id, "confirm_token": token}
+        }
+    }));
+    assert_eq!(purged["result"]["isError"], false, "{purged}");
+    {
+        let (guard, timeout) = counter
+            .cvar
+            .wait_timeout_while(
+                counter.count.lock().unwrap(),
+                Duration::from_millis(50),
+                |&mut n| n <= count_before_prep,
+            )
+            .unwrap();
+        assert!(!timeout.timed_out() && *guard > count_before_prep);
+    }
+
+    let trash_after = send_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "koe/mcp_tool_call",
+        "params": {"name": "manage_trash", "arguments": {"action": "list"}}
+    }));
+    assert_eq!(trash_after["result"]["value"]["count"], 0);
+    assert_eq!(trash_after["result"]["value"]["records"], json!([]));
 
     // SAFETY: Clearing callback with null pointer is always safe.
     #[allow(unsafe_code)]

@@ -9,7 +9,7 @@ use koe_host_api::HostSessionGuard;
 use koe_runtime::KoeRuntime;
 use serde_json::{json, Value};
 
-const EXPECTED_MCP_TOOLS: [&str; 17] = [
+const EXPECTED_MCP_TOOLS: [&str; 28] = [
     "search",
     "get_today_brief",
     "list_records",
@@ -27,6 +27,17 @@ const EXPECTED_MCP_TOOLS: [&str; 17] = [
     "device_control",
     "poll_updates",
     "manage_vocabulary",
+    "get_workspace_view",
+    "prepare_destructive_action",
+    "capture_control",
+    "playback_control",
+    "batch_manage_records",
+    "manage_trash",
+    "daily_rollup_control",
+    "import_export",
+    "configure_settings",
+    "dji_control",
+    "ui_control",
 ];
 
 struct Workspace(PathBuf);

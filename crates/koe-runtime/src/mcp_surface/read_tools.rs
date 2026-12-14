@@ -13,7 +13,7 @@ use koe_engine::product::{
     ItemKind, RecordMode, RecordOrigin, ReviewState, SearchScope, SourcedItem, SpeakerName,
 };
 
-const MCP_RESPONSE_BYTE_BUDGET: usize = 1_200_000;
+pub(in crate::mcp_surface) const MCP_RESPONSE_BYTE_BUDGET: usize = 1_200_000;
 const QUOTE_EXCERPT_MAX_JSON_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +66,7 @@ fn set_pagination_fields(
     }
 }
 
-fn json_byte_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+pub(in crate::mcp_surface) fn json_byte_len<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
 }
 
@@ -78,7 +78,10 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     idx
 }
 
-fn truncate_str_to_json_budget(text: &str, max_json_bytes: usize) -> Option<String> {
+pub(in crate::mcp_surface) fn truncate_str_to_json_budget(
+    text: &str,
+    max_json_bytes: usize,
+) -> Option<String> {
     if text.is_empty() || json_byte_len(text) <= max_json_bytes {
         return None;
     }
@@ -628,6 +631,10 @@ pub(in crate::mcp_surface) fn call_read_tool(
                     "include_archived",
                     "include_trashed",
                     "origin",
+                    "mode",
+                    "project",
+                    "date_from",
+                    "date_to",
                     "has_highlights",
                     "hasHighlights",
                     "limit",
@@ -647,6 +654,36 @@ pub(in crate::mcp_surface) fn call_read_tool(
                     return Err(McpToolError::invalid_params("无效的 origin 过滤条件"));
                 }
             };
+            let mode_filter = match optional_str(obj, "mode")? {
+                None => None,
+                Some(raw) => Some(RecordMode::parse(raw).ok_or_else(|| {
+                    McpToolError::invalid_params(
+                        "无效的 mode 过滤条件，应为 quick_note、all_day 或 meeting",
+                    )
+                })?),
+            };
+            let project_filter = match optional_str(obj, "project")? {
+                None => None,
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(McpToolError::invalid_params("project 过滤条件不能为空"));
+                    }
+                    Some(trimmed)
+                }
+            };
+            let tz_offset = rt.mcp_search_tz_offset_secs();
+            let date_from = match optional_str(obj, "date_from")? {
+                None => None,
+                Some(raw) => Some(parse_mcp_date_bound(raw, "date_from", tz_offset, false)?),
+            };
+            let date_to = match optional_str(obj, "date_to")? {
+                None => None,
+                Some(raw) => Some(parse_mcp_date_bound(raw, "date_to", tz_offset, true)?),
+            };
+            if matches!((date_from, date_to), (Some(from), Some(to)) if from > to) {
+                return Err(McpToolError::invalid_params("date_from 不能晚于 date_to"));
+            }
             let has_highlights_filter = match (
                 optional_bool(obj, "has_highlights")?,
                 optional_bool(obj, "hasHighlights")?,
@@ -661,6 +698,7 @@ pub(in crate::mcp_surface) fn call_read_tool(
             };
             let limit = optional_limit(obj, 20)?;
             let offset = optional_u64(obj, "offset")?.unwrap_or(0) as usize;
+            let eff_now = rt.effective_now_sec(now);
 
             let records = rt.sorted_records();
             let filtered: Vec<_> = records
@@ -672,7 +710,12 @@ pub(in crate::mcp_surface) fn call_read_tool(
                     if r.is_archived() && !include_archived {
                         return false;
                     }
+                    let ts = r.created_at_epoch_sec();
                     origin_filter.is_none_or(|wanted| r.origin() == wanted)
+                        && mode_filter.is_none_or(|wanted| r.mode() == wanted)
+                        && project_filter.is_none_or(|wanted| r.project() == Some(wanted))
+                        && date_from.is_none_or(|from| ts >= from)
+                        && date_to.is_none_or(|to| ts <= to)
                         && has_highlights_filter.is_none_or(|wanted| r.has_highlights() == wanted)
                 })
                 .collect();
@@ -694,12 +737,21 @@ pub(in crate::mcp_surface) fn call_read_tool(
                         "durationMs": record.duration_ms(),
                         "origin": projection::origin_slug(record.origin()),
                         "source": rt.record_source_label(record),
+                        "mode": record.mode().as_str(),
+                        "project": record.project(),
+                        "runId": record.all_day_run_id(),
+                        "ordinal": record.all_day_ordinal(),
                         "status": rt.record_status(record),
                         "segmentCount": record.segment_count(),
                         "preview": preview,
                         "archived": record.is_archived(),
                         "trashed": record.is_trashed(),
-                        "hasHighlights": record.has_highlights()
+                        "hasHighlights": record.has_highlights(),
+                        "isTranscribing": record.is_transcribing(),
+                        "hasMinutes": record.has_minutes(),
+                        "trashedAtMs": record.retention().trashed_at_ms(),
+                        "expiresAtMs": record.retention().expires_at_ms(),
+                        "remainingDays": projection::trash_remaining_days(record, eff_now)
                     })
                 })
                 .collect();
