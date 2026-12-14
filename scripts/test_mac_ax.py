@@ -43,6 +43,7 @@ class MacAxStaticContractTests(unittest.TestCase):
         self.assertIn('com.anker.ankerRecorder', text)
         self.assertIn('/Applications/Koe.app', text)
         self.assertIn('kAXIdentifierAttribute', text)
+        self.assertIn('AXUIElementIsAttributeSettable', text)
         self.assertIn('CGWindowListCopyWindowInfo', text)
         self.assertIn('/usr/sbin/screencapture', text)
 
@@ -275,20 +276,66 @@ class MacAxBinaryBehaviorTests(unittest.TestCase):
 
             real_dir = root / 'real_dir'
             real_dir.mkdir()
+            real_sub = real_dir / 'sub'
+            real_sub.mkdir()
             link_dir = root / 'link_dir'
             link_dir.symlink_to(real_dir)
-            payload_dir_link = self.assert_json_error(
-                self.run_ax('screenshot', str(link_dir / 'out.png'), '--json'),
+
+            for bad_path in (
+                str(link_dir / 'out.png'),
+                str(link_dir / 'sub' / 'out.png'),
+                f'{link_dir}/./out.png',
+                f'{link_dir}/../real_dir/out.png',
+            ):
+                payload_bad = self.assert_json_error(
+                    self.run_ax(
+                        'screenshot',
+                        bad_path,
+                        '--bundle-id',
+                        'com.example.nonexistent.koe.test',
+                        '--json',
+                    ),
+                    expected_code=1,
+                    expected_command='screenshot',
+                )
+                err_lower = str(payload_bad['error']).lower()
+                self.assertTrue(
+                    'symlink' in err_lower or '..' in err_lower,
+                    f'expected symlink/traversal error for {bad_path}: {payload_bad}',
+                )
+            self.assertFalse((real_dir / 'out.png').exists())
+            self.assertFalse((real_sub / 'out.png').exists())
+
+            payload_tmp_target = self.assert_json_error(
+                self.run_ax('screenshot', '/tmp', '--json'),
+                expected_code=1,
                 expected_command='screenshot',
             )
-            self.assertIn('symlink', str(payload_dir_link['error']).lower())
+            self.assertIn('symlink', str(payload_tmp_target['error']).lower())
+
+            tmp_valid = f'/tmp/mac-ax-test-never-created-{os.getpid()}.png'
+            payload_tmp_ok = self.assert_json_error(
+                self.run_ax(
+                    'screenshot',
+                    tmp_valid,
+                    '--bundle-id',
+                    'com.example.nonexistent.koe.test',
+                    '--json',
+                ),
+                expected_code=1,
+                expected_command='screenshot',
+            )
+            self.assertIn('com.example.nonexistent.koe.test', str(payload_tmp_ok['error']))
+            self.assertFalse(Path(tmp_valid).exists())
 
             self.assert_json_error(
                 self.run_ax('screenshot', str(root / 'missing_parent' / 'out.png'), '--json'),
+                expected_code=1,
                 expected_command='screenshot',
             )
             self.assert_json_error(
                 self.run_ax('screenshot', str(root), '--json'),
+                expected_code=1,
                 expected_command='screenshot',
             )
 

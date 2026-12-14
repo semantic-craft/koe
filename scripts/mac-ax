@@ -191,8 +191,11 @@ private func writeLine(_ text: String, to handle: FileHandle) {
 private func emitJSON<T: Encodable>(_ value: T, to handle: FileHandle = .standardOutput) {
   let encoder = JSONEncoder()
   encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-  let text = (try? encoder.encode(value)).flatMap { String(data: $0, encoding: .utf8) }
-    ?? "{\"ok\":false,\"error\":\"failed to encode JSON\"}"
+  guard let data = try? encoder.encode(value),
+        let text = String(data: data, encoding: .utf8) else {
+    writeLine("{\"ok\":false,\"error\":\"failed to encode JSON\"}", to: .standardError)
+    exit(1)
+  }
   writeLine(text, to: handle)
 }
 
@@ -358,16 +361,70 @@ private func parseOptions(_ rawArgs: [String]) throws -> Options? {
   return opts
 }
 
+private func readLinkTarget(_ path: String) -> String? {
+  var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+  let count = readlink(path, &buf, buf.count - 1)
+  guard count > 0 else { return nil }
+  buf[count] = 0
+  let bytes = buf.prefix(count).map { UInt8(bitPattern: $0) }
+  return String(decoding: bytes, as: UTF8.self)
+}
+
+private func allowedSystemRootSymlink(_ path: String) -> String? {
+  // macOS maps /tmp -> private/tmp and /var -> private/var; reject all other symlinks.
+  guard path == "/tmp" || path == "/var", let target = readLinkTarget(path) else { return nil }
+  let expected = path == "/tmp" ? "private/tmp" : "private/var"
+  guard target == expected || target == "/" + expected else { return nil }
+  return "/" + expected
+}
+
 private func validateScreenshotPath(_ rawPath: String) throws -> String {
   if rawPath.isEmpty || rawPath.hasSuffix("/") {
-    throw usageErr("invalid screenshot output path: \(rawPath)", Command.screenshot.rawValue)
+    throw runtimeErr("invalid screenshot output path: \(rawPath)", .screenshot)
   }
-  let candidate = rawPath.hasPrefix("/")
+  if rawPath.split(separator: "/").contains("..") {
+    throw runtimeErr("refusing to write screenshot with '..' path component: \(rawPath)", .screenshot)
+  }
+
+  let combined = rawPath.hasPrefix("/")
     ? rawPath
     : FileManager.default.currentDirectoryPath + "/" + rawPath
+  let rawParts = combined.split(separator: "/").map(String.init)
+  if rawParts.contains("..") {
+    throw runtimeErr("refusing to write screenshot with '..' path component: \(rawPath)", .screenshot)
+  }
+  let parts = rawParts.filter { !$0.isEmpty && $0 != "." }
+  guard let leaf = parts.last, !leaf.isEmpty, leaf != ".", leaf != ".." else {
+    throw runtimeErr("invalid screenshot output path: \(rawPath)", .screenshot)
+  }
 
+  var canonicalParent = ""
+  for part in parts.dropLast() {
+    canonicalParent += "/" + part
+    var st = stat()
+    guard lstat(canonicalParent, &st) == 0 else {
+      throw runtimeErr("screenshot parent directory does not exist: \(canonicalParent)", .screenshot)
+    }
+    let kind = st.st_mode & S_IFMT
+    if kind == S_IFLNK {
+      guard let systemTarget = allowedSystemRootSymlink(canonicalParent) else {
+        throw runtimeErr("refusing to write screenshot through symlink directory: \(canonicalParent)", .screenshot)
+      }
+      canonicalParent = systemTarget
+      var targetStat = stat()
+      guard lstat(canonicalParent, &targetStat) == 0, (targetStat.st_mode & S_IFMT) == S_IFDIR else {
+        throw runtimeErr("screenshot parent path is not a directory: \(canonicalParent)", .screenshot)
+      }
+      continue
+    }
+    guard kind == S_IFDIR else {
+      throw runtimeErr("screenshot parent path is not a directory: \(canonicalParent)", .screenshot)
+    }
+  }
+
+  let canonicalTarget = (canonicalParent.isEmpty ? "" : canonicalParent) + "/" + leaf
   var targetStat = stat()
-  if lstat(candidate, &targetStat) == 0 {
+  if lstat(canonicalTarget, &targetStat) == 0 {
     let kind = targetStat.st_mode & S_IFMT
     if kind == S_IFLNK { throw runtimeErr("refusing to write screenshot to symlink target: \(rawPath)", .screenshot) }
     if kind == S_IFDIR { throw runtimeErr("screenshot output path is a directory: \(rawPath)", .screenshot) }
@@ -375,22 +432,7 @@ private func validateScreenshotPath(_ rawPath: String) throws -> String {
   } else if errno != ENOENT {
     throw runtimeErr("cannot access screenshot output path '\(rawPath)': \(String(cString: strerror(errno)))", .screenshot)
   }
-
-  let parentPath = (candidate as NSString).deletingLastPathComponent
-  var parentLstat = stat()
-  guard !parentPath.isEmpty, lstat(parentPath, &parentLstat) == 0 else {
-    throw runtimeErr("screenshot parent directory does not exist: \(parentPath)", .screenshot)
-  }
-  // macOS maps /tmp -> private/tmp; reject all other symlink parent directories.
-  if (parentLstat.st_mode & S_IFMT) == S_IFLNK && parentPath != "/tmp" {
-    throw runtimeErr("refusing to write screenshot into symlink directory: \(parentPath)", .screenshot)
-  }
-
-  var parentStat = stat()
-  guard stat(parentPath, &parentStat) == 0, (parentStat.st_mode & S_IFMT) == S_IFDIR else {
-    throw runtimeErr("screenshot parent path is not a directory: \(parentPath)", .screenshot)
-  }
-  return candidate
+  return canonicalTarget
 }
 
 private func resolveTargetApp(_ options: Options) throws -> TargetApp {
@@ -445,7 +487,17 @@ private func copyElement(_ element: AXUIElement, _ name: String) -> AXUIElement?
 }
 
 private func copyElements(_ element: AXUIElement, _ name: String) -> [AXUIElement] {
-  copyAttribute(element, name) as? [AXUIElement] ?? []
+  guard let rawList = copyAttribute(element, name) as? [AnyObject] else { return [] }
+  let axTypeId = AXUIElementGetTypeID()
+  return rawList.compactMap { item in
+    CFGetTypeID(item) == axTypeId ? unsafeBitCast(item, to: AXUIElement.self) : nil
+  }
+}
+
+private func isValueSettable(_ element: AXUIElement) -> Bool {
+  var settable = DarwinBoolean(false)
+  return AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success
+    && settable.boolValue
 }
 
 private func copyRole(_ element: AXUIElement) -> String {
@@ -474,7 +526,8 @@ private func copyFrame(_ element: AXUIElement) -> ElementFrame? {
   var point = CGPoint.zero
   var size = CGSize.zero
   guard AXValueGetValue(unsafeBitCast(posObj, to: AXValue.self), .cgPoint, &point),
-        AXValueGetValue(unsafeBitCast(sizeObj, to: AXValue.self), .cgSize, &size) else { return nil }
+        AXValueGetValue(unsafeBitCast(sizeObj, to: AXValue.self), .cgSize, &size),
+        point.x.isFinite, point.y.isFinite, size.width.isFinite, size.height.isFinite else { return nil }
   return ElementFrame(x: Double(point.x), y: Double(point.y), width: Double(size.width), height: Double(size.height))
 }
 
@@ -582,6 +635,30 @@ private func collectEntries(app: AXUIElement, scope: Scope, maxDepth: Int) -> [A
   return entries
 }
 
+private func matchingEntries(
+  in entries: [AXEntry],
+  id: String?,
+  label: String?,
+  role: String?,
+  editableOnly: Bool = false
+) -> [AXEntry] {
+  let filtered = entries.filter { entry in
+    let currentRole = copyRole(entry.element)
+    if let role, currentRole != role { return false }
+    if editableOnly && role == nil && !editableRoles.contains(currentRole) { return false }
+    if let id, copyNonEmptyString(entry.element, kAXIdentifierAttribute) != id { return false }
+    if let label {
+      let current = copyLabel(entry.element)
+      if current != label && !current.hasPrefix(label) { return false }
+    }
+    return true
+  }
+  guard let label else { return filtered }
+  let exact = filtered.filter { copyLabel($0.element) == label }
+  let prefix = filtered.filter { copyLabel($0.element) != label }
+  return exact + prefix
+}
+
 private func findMatch(
   in entries: [AXEntry],
   id: String?,
@@ -589,26 +666,7 @@ private func findMatch(
   role: String?,
   editableOnly: Bool = false
 ) -> AXEntry? {
-  let candidates = entries.filter { entry in
-    let currentRole = copyRole(entry.element)
-    if let role, currentRole != role { return false }
-    if editableOnly && role == nil && !editableRoles.contains(currentRole) { return false }
-    return true
-  }
-  if let id {
-    let byId = candidates.filter { copyNonEmptyString($0.element, kAXIdentifierAttribute) == id }
-    if let label, !byId.isEmpty {
-      return byId.first(where: { copyLabel($0.element) == label })
-        ?? byId.first(where: { copyLabel($0.element).hasPrefix(label) })
-        ?? byId.first
-    }
-    return byId.first
-  }
-  if let label {
-    return candidates.first(where: { copyLabel($0.element) == label })
-      ?? candidates.first(where: { copyLabel($0.element).hasPrefix(label) })
-  }
-  return candidates.first
+  matchingEntries(in: entries, id: id, label: label, role: role, editableOnly: editableOnly).first
 }
 
 private func targetDescription(_ options: Options) -> String {
@@ -672,24 +730,60 @@ private func runPress(app: AXUIElement, target: TargetApp, options: Options) thr
   }
 }
 
-private func runType(app: AXUIElement, target: TargetApp, options: Options) throws {
-  let text = options.text ?? ""
-  let entries = collectEntries(app: app, scope: options.scope, maxDepth: options.maxDepth)
-  guard var hit = findMatch(in: entries, id: options.id, label: options.label, role: options.role, editableOnly: options.id == nil) else {
+private func resolveTypeTarget(in entries: [AXEntry], options: Options) throws -> AXEntry {
+  let matched = matchingEntries(
+    in: entries,
+    id: options.id,
+    label: options.label,
+    role: options.role,
+    editableOnly: options.id == nil
+  )
+  guard let first = matched.first else {
     throw runtimeErr("no editable element matching \(targetDescription(options)) in scope '\(options.scope.rawValue)'", .type)
   }
 
-  if options.id != nil && options.role == nil && !editableRoles.contains(copyRole(hit.element)) {
-    var visited = Set<AXUIElement>()
-    var subtree: [AXEntry] = []
-    traverse(hit.element, window: hit.window, depth: hit.depth, maxDepth: options.maxDepth, visited: &visited, into: &subtree)
-    let nested = subtree.dropFirst().filter { editableRoles.contains(copyRole($0.element)) }
-    if nested.count == 1 {
-      hit = nested[0]
-    } else if nested.count > 1 {
-      throw runtimeErr("id '\(options.id ?? "")' matched a container with \(nested.count) editable descendants; specify --role or a narrower --id", .type)
+  var resolved = first
+  if options.id != nil {
+    if let direct = matched.first(where: { editableRoles.contains(copyRole($0.element)) }) {
+      resolved = direct
+    } else if options.role == nil {
+      var ambiguousCount: Int?
+      var singleNested: AXEntry?
+      for candidate in matched {
+        var visited = Set<AXUIElement>()
+        var subtree: [AXEntry] = []
+        traverse(candidate.element, window: candidate.window, depth: candidate.depth, maxDepth: options.maxDepth, visited: &visited, into: &subtree)
+        let nested = subtree.dropFirst().filter { editableRoles.contains(copyRole($0.element)) }
+        if nested.count == 1 {
+          singleNested = nested[0]
+          break
+        }
+        if nested.count > 1 && ambiguousCount == nil {
+          ambiguousCount = nested.count
+        }
+      }
+      if let singleNested {
+        resolved = singleNested
+      } else if let ambiguousCount {
+        throw runtimeErr(
+          "id '\(options.id ?? "")' matched a container with \(ambiguousCount) editable descendants; specify --role or a narrower --id",
+          .type
+        )
+      }
     }
   }
+
+  let role = copyRole(resolved.element)
+  guard editableRoles.contains(role), isValueSettable(resolved.element) else {
+    throw runtimeErr("target element is not editable (role='\(role)')", .type)
+  }
+  return resolved
+}
+
+private func runType(app: AXUIElement, target: TargetApp, options: Options) throws {
+  let text = options.text ?? ""
+  let entries = collectEntries(app: app, scope: options.scope, maxDepth: options.maxDepth)
+  let hit = try resolveTypeTarget(in: entries, options: options)
 
   AXUIElementSetAttributeValue(hit.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
 
@@ -795,8 +889,9 @@ private func resolveWindow(pid: pid_t, titleFilter: String?) throws -> WindowCan
   return best
 }
 
-private func runScreenshot(target: TargetApp, outputPath: String, options: Options) throws {
+private func runScreenshot(target: TargetApp, rawOutputPath: String, options: Options) throws {
   let window = try resolveWindow(pid: target.pid, titleFilter: options.windowTitle)
+  let outputPath = try validateScreenshotPath(rawOutputPath)
 
   let process = Process()
   process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
@@ -842,7 +937,9 @@ private func main() {
       exit(0)
     }
 
-    let validatedPath = options.command == .screenshot ? try validateScreenshotPath(options.outputPath ?? "") : nil
+    if options.command == .screenshot {
+      _ = try validateScreenshotPath(options.outputPath ?? "")
+    }
     let target = try resolveTargetApp(options)
     if options.activate, let app = target.runningApp {
       app.activate()
@@ -850,7 +947,7 @@ private func main() {
     }
 
     if options.command == .screenshot {
-      try runScreenshot(target: target, outputPath: validatedPath ?? "", options: options)
+      try runScreenshot(target: target, rawOutputPath: options.outputPath ?? "", options: options)
       return
     }
 
