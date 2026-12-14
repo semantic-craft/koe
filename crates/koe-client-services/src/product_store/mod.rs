@@ -881,12 +881,21 @@ impl ProductStore {
                         Vec::new()
                     };
                     let mut candidate = self.meta.fork_with_records([(id.clone(), arc, ver)]);
-                    let request = candidate.begin_ask_with_hits(
+                    let filtered_query = SearchQuery::with_filter(question, filter.clone());
+                    let request = candidate.begin_ask_with_hits_filtered(
                         scope,
-                        question,
+                        &filtered_query,
                         now,
                         stats,
-                        |rid| self.headers.get(rid).is_some_and(RecordHeader::is_live),
+                        |rid| {
+                            self.headers.get(rid).is_some_and(|h| {
+                                h.is_live()
+                                    && filter.matches_record(
+                                        h.created_at_epoch_sec(),
+                                        Some(h.mode().as_str()),
+                                    )
+                            })
+                        },
                         hits,
                     )?;
                     (candidate, request)
@@ -919,12 +928,21 @@ impl ProductStore {
                     }
                 }
                 let mut candidate = self.meta.fork_with_records(subset);
-                let request = candidate.begin_ask_with_hits(
+                let filtered_query = SearchQuery::with_filter(question, filter.clone());
+                let request = candidate.begin_ask_with_hits_filtered(
                     scope,
-                    question,
+                    &filtered_query,
                     now,
                     stats,
-                    |id| self.headers.get(id).is_some_and(RecordHeader::is_live),
+                    |id| {
+                        self.headers.get(id).is_some_and(|h| {
+                            h.is_live()
+                                && filter.matches_record(
+                                    h.created_at_epoch_sec(),
+                                    Some(h.mode().as_str()),
+                                )
+                        })
+                    },
                     hits,
                 )?;
                 (candidate, request)
@@ -1857,5 +1875,90 @@ mod tests {
             .unwrap();
         let upgraded = legacy.maybe_optimize_fts_idle(t0 + 100_000).unwrap();
         assert!(upgraded.optimized && upgraded.optimize_count == 1);
+    }
+
+    #[test]
+    fn begin_ask_filtered_blocks_neighbor_speaker_leak_and_matches_colon_and_mode_case_parity() {
+        let dir = TempDir::new();
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        let t0 = 1_760_000_000u64;
+        store
+            .transact(|w| {
+                w.insert_record("rec-ask".into(), "评审会".into(), RecordOrigin::Microphone, 0, t0, 30_000)?;
+                w.set_record_mode("rec-ask", koe_engine::product::RecordMode::Meeting)?;
+                let s1 = w.append_transcript("rec-ask", "星河预算最终评审通过", 0, 2_000, "qwen")?;
+                let s2 = w.append_transcript("rec-ask", "私密报价细节不要外传给客户", 2_000, 4_000, "qwen")?;
+                let s3 = w.append_transcript("rec-ask", "星河预算执行节奏下周一启动", 4_000, 6_000, "qwen")?;
+                w.set_segment_speaker(&SourceRef { record_id: "rec-ask".into(), segment_id: s1 }, Some("Alice"))?;
+                w.set_segment_speaker(&SourceRef { record_id: "rec-ask".into(), segment_id: s2 }, Some("Bob"))?;
+                w.set_segment_speaker(&SourceRef { record_id: "rec-ask".into(), segment_id: s3 }, Some("Alice"))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let alice_filter = SearchFilter {
+            speaker: Some("Alice".into()),
+            ..SearchFilter::default()
+        };
+        for scope in [SearchScope::All, SearchScope::Record("rec-ask".into())] {
+            let req = store
+                .begin_ask_filtered(scope, "星河预算怎么安排", &alice_filter, t0 + 100, false)
+                .unwrap()
+                .expect("Alice ask should produce request");
+            assert!(
+                !req.source_text.contains("Bob") && !req.source_text.contains("私密报价"),
+                "repro 5: neighbor expansion leaked Bob segment: {}",
+                req.source_text
+            );
+            assert!(
+                req.evidence.iter().all(|e| e.source.segment_id != koe_engine::domain::SegmentId::new(2).unwrap()),
+                "repro 5: Bob S2 leaked into ask evidence: {:?}",
+                req.evidence
+            );
+            store
+                .transact(|w| w.fail_ask(req.operation, "reset for next scope"))
+                .unwrap();
+        }
+        drop(store);
+
+        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute(
+            "UPDATE record_segments SET speaker = 'Alice：' WHERE record_id = 'rec-ask' AND segment_id = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE record_segments SET speaker = 'Alice:' WHERE record_id = 'rec-ask' AND segment_id = 3",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = ProductStore::open(&dir.0).unwrap();
+        let colon_all = store
+            .search_filtered(&SearchScope::All, "星河预算", &alice_filter, 10)
+            .unwrap();
+        let colon_rec = store
+            .search_filtered(&SearchScope::Record("rec-ask".into()), "星河预算", &alice_filter, 10)
+            .unwrap();
+        assert_eq!(
+            colon_all.iter().map(|e| e.source.segment_id).collect::<Vec<_>>(),
+            colon_rec.iter().map(|e| e.source.segment_id).collect::<Vec<_>>(),
+            "repro 6: SQLite SearchScope::All must strip trailing speaker colons identically to SearchScope::Record"
+        );
+        assert_eq!(colon_all.len(), 2, "repro 6: expected both colon-suffixed Alice segments");
+
+        let mixed_mode_filter = SearchFilter {
+            mode: Some("Meeting".into()),
+            ..SearchFilter::default()
+        };
+        let mode_all = store
+            .search_filtered(&SearchScope::All, "星河预算", &mixed_mode_filter, 10)
+            .unwrap();
+        let mode_rec = store
+            .search_filtered(&SearchScope::Record("rec-ask".into()), "星河预算", &mixed_mode_filter, 10)
+            .unwrap();
+        assert_eq!(mode_all.len(), mode_rec.len(), "mixed-case mode must match identically across scopes");
+        assert_eq!(mode_all.len(), 2);
     }
 }

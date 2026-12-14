@@ -1,7 +1,7 @@
 use super::*;
 use crate::context::{
-    cited_labels, AskRole, AskScope, AskStatus, AskStepOutcome, SourceLine, SourcePointer,
-    WorkspaceSearchHit, ASK_TOP_K_LIMIT,
+    cited_labels, AskRole, AskScope, AskStatus, AskStepOutcome, SearchFilter, SearchQuery,
+    SourceLine, SourcePointer, WorkspaceSearchHit, ASK_TOP_K_LIMIT,
 };
 use crate::domain::UtteranceSegment;
 
@@ -91,7 +91,31 @@ impl ProductWorkspace {
             now,
             stats,
             Some(&is_record_live),
-            AskRetrieval::Hits(hits),
+            AskRetrieval::Hits { hits, filter: None },
+        )
+    }
+
+    /// Prepares a filtered Ask using pre-ranked search hits while enforcing `query.filter`
+    /// on both neighbor segment expansion and follow-up source carryover.
+    pub fn begin_ask_with_hits_filtered(
+        &mut self,
+        scope: SearchScope,
+        query: &SearchQuery,
+        now: u64,
+        stats: AskScope,
+        is_record_live: impl Fn(&str) -> bool,
+        hits: Vec<WorkspaceSearchHit>,
+    ) -> Result<Option<AskRequest>, ProductError> {
+        self.begin_ask_inner(
+            scope,
+            &query.text,
+            now,
+            stats,
+            Some(&is_record_live),
+            AskRetrieval::Hits {
+                hits,
+                filter: (!query.filter.is_empty()).then_some(&query.filter),
+            },
         )
     }
 
@@ -142,7 +166,7 @@ impl ProductWorkspace {
         now: u64,
         stats: AskScope,
         is_record_live: Option<&dyn Fn(&str) -> bool>,
-        retrieval: AskRetrieval,
+        retrieval: AskRetrieval<'_>,
     ) -> Result<Option<AskRequest>, ProductError> {
         self.validate_scope(&scope)?;
         let question = nonempty(question)?;
@@ -153,9 +177,9 @@ impl ProductWorkspace {
             SearchScope::All => None,
             SearchScope::Record(id) => Some(id.as_str()),
         };
-        let (index, mut precomputed) = match retrieval {
-            AskRetrieval::Rebuild => (Some(self.build_search_index(record_id)), None),
-            AskRetrieval::Hits(hits) => (None, Some(hits)),
+        let (index, mut precomputed, active_filter) = match retrieval {
+            AskRetrieval::Rebuild => (Some(self.build_search_index(record_id)), None, None),
+            AskRetrieval::Hits { hits, filter } => (None, Some(hits), filter),
         };
         self.ask_scope = scope.clone();
         let records = &self.records;
@@ -164,11 +188,32 @@ impl ProductWorkspace {
             false,
             now,
             stats,
-            (record_id, |line: &SourceLine| match is_record_live {
-                Some(check) => check(&line.source.recording_key),
-                None => records
-                    .get(&line.source.recording_key)
-                    .is_some_and(|record| record.is_live()),
+            (record_id, |line: &SourceLine| {
+                let live = match is_record_live {
+                    Some(check) => check(&line.source.recording_key),
+                    None => records
+                        .get(&line.source.recording_key)
+                        .is_some_and(|record| record.is_live()),
+                };
+                if !live {
+                    return false;
+                }
+                if let Some(filter) = active_filter {
+                    if !filter.matches_timestamp(line.at_epoch_sec) {
+                        return false;
+                    }
+                    if filter.normalized_speaker().is_some() {
+                        let speaker_prefix = line
+                            .text
+                            .split_once('：')
+                            .or_else(|| line.text.split_once(':'))
+                            .map(|(speaker, _)| speaker);
+                        if !filter.matches_speaker(speaker_prefix) {
+                            return false;
+                        }
+                    }
+                }
+                true
             }),
             |question, previous| {
                 AskSession::pack_ranked_sources(
@@ -197,11 +242,17 @@ impl ProductWorkspace {
                     },
                     |id, segment| {
                         let record = records.get(id).filter(|record| record.is_live())?;
-                        Some(source_line(
-                            id,
-                            record,
-                            record.aggregate.spine.get(segment)?,
-                        ))
+                        let seg = record.aggregate.spine.get(segment)?;
+                        if let Some(filter) = active_filter {
+                            if !filter.matches_record(
+                                record.aggregate.created_at_epoch_sec,
+                                Some(record.mode.as_str()),
+                            ) || !filter.matches_speaker(seg.speaker.as_deref())
+                            {
+                                return None;
+                            }
+                        }
+                        Some(source_line(id, record, seg))
                     },
                 )
             },
@@ -341,9 +392,12 @@ impl ProductWorkspace {
     }
 }
 
-enum AskRetrieval {
+enum AskRetrieval<'a> {
     Rebuild,
-    Hits(Vec<WorkspaceSearchHit>),
+    Hits {
+        hits: Vec<WorkspaceSearchHit>,
+        filter: Option<&'a SearchFilter>,
+    },
 }
 
 pub(super) fn source_ref(line: &SourceLine) -> SourceRef {

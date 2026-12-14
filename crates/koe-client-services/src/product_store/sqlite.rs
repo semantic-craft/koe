@@ -103,6 +103,10 @@ CREATE TABLE IF NOT EXISTS record_segments (
     PRIMARY KEY (record_id, segment_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_record_segments_speaker
+    ON record_segments(LOWER(RTRIM(TRIM(speaker), ':： ')), record_id, segment_id)
+    WHERE speaker != '';
+
 CREATE TABLE IF NOT EXISTS record_minutes (
     record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
     minutes_json TEXT NOT NULL

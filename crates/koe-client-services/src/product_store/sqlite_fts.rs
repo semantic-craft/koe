@@ -18,17 +18,28 @@ pub const FTS_OPTIMIZE_WRITE_THRESHOLD: u64 = 128;
 /// Minimum cooldown interval in seconds between idle `FTS5('optimize')` passes (6 hours).
 pub const FTS_OPTIMIZE_COOLDOWN_SEC: u64 = 6 * 3_600;
 
-const EXACT_BM25_PROBE_CAP: usize = 2_048;
-const EXACT_BM25_GROUPED_PROBE_CAP: usize = 2_048;
+const EXACT_BM25_PROBE_CAP: usize = 4_096;
+const EXACT_BM25_FILTERED_PROBE_CAP: usize = 4_096;
 const EXACT_BM25_TITLE_CAP: usize = 4_096;
-const FILTERED_DIRECT_RECORD_CAP: usize = 256;
+const FILTERED_DIRECT_RECORD_CAP: usize = 512;
 const FILTERED_DIRECT_SEGMENT_CAP: usize = 4_096;
 const BROAD_RERANK_CAP: usize = 320;
-const STRATA_BUCKETS: usize = 16;
+const STRATA_UNFILTERED_BUCKETS: usize = 32;
+const STRATA_UNFILTERED_PER_BUCKET: usize = 8;
+const STRATA_REDISTRIBUTE_LIMIT: usize = 4;
+const STRATA_FILTERED_BUCKETS: usize = 16;
 const STRATA_TITLE_BUCKETS: usize = 16;
 const STRATA_PER_BUCKET: usize = 16;
 const STRATA_TAIL_CAP: usize = 32;
+const STRATA_CROWD_MAX_SKIPS: usize = 2;
+const STRATA_CROWD_STEP_LIMIT: usize = 4;
 const TITLE_BODY_SCAN_CAP: usize = 512;
+
+const CREATE_SPEAKER_INDEX_SQL: &str = "
+CREATE INDEX IF NOT EXISTS idx_record_segments_speaker
+    ON record_segments(LOWER(RTRIM(TRIM(speaker), ':： ')), record_id, segment_id)
+    WHERE speaker != '';
+";
 
 const AUTHORITATIVE_TABLES: [&str; 5] = [
     "workspace_meta",
@@ -173,6 +184,7 @@ pub(super) fn maybe_optimize_fts_idle(
     let run_opt = || -> rusqlite::Result<()> {
         conn.execute_batch("SAVEPOINT fts_idle_optimize;")?;
         let step = (|| -> rusqlite::Result<()> {
+            conn.execute_batch(CREATE_SPEAKER_INDEX_SQL)?;
             conn.execute_batch(
                 "INSERT INTO record_search_fts(record_search_fts) VALUES('optimize');
                  INSERT INTO record_title_fts(record_title_fts) VALUES('optimize');",
@@ -492,16 +504,15 @@ fn is_fts_corrupt_error(err: &rusqlite::Error) -> bool {
     false
 }
 
-struct SqlFilter<'a> {
+struct SqlFilter {
     date_from: Option<i64>,
     date_to: Option<i64>,
-    speaker: Option<&'a str>,
-    speaker_fts: Option<String>,
-    mode: Option<&'a str>,
+    speaker_lower: Option<String>,
+    mode_lower: Option<String>,
 }
 
-impl<'a> SqlFilter<'a> {
-    fn from_search_filter(filter: &'a SearchFilter) -> Option<Self> {
+impl SqlFilter {
+    fn from_search_filter(filter: &SearchFilter) -> Option<Self> {
         let date_from = match filter.date_from {
             None => None,
             Some(v) => Some(i64::try_from(v).ok()?),
@@ -512,38 +523,34 @@ impl<'a> SqlFilter<'a> {
         if matches!((date_from, date_to), (Some(from), Some(to)) if from > to) {
             return None;
         }
-        let speaker = filter.normalized_speaker();
-        let speaker_fts = speaker
-            .and_then(build_two_stage_fts_queries)
-            .map(|plan| plan.stage1_and);
-        let mode = filter.normalized_mode();
+        let speaker_lower = filter.normalized_speaker().map(str::to_ascii_lowercase);
+        let mode_lower = filter.normalized_mode().map(str::to_ascii_lowercase);
         Some(Self {
             date_from,
             date_to,
-            speaker,
-            speaker_fts,
-            mode,
+            speaker_lower,
+            mode_lower,
         })
     }
 
-    fn has_record_filter(&self) -> bool {
-        self.date_from.is_some() || self.date_to.is_some() || self.mode.is_some()
+    fn is_empty(&self) -> bool {
+        !self.has_record_filter() && !self.has_speaker()
     }
 
-    fn speaker(&self) -> Option<&str> {
-        self.speaker
+    fn has_record_filter(&self) -> bool {
+        self.date_from.is_some() || self.date_to.is_some() || self.mode_lower.is_some()
+    }
+
+    fn speaker_lower(&self) -> Option<&str> {
+        self.speaker_lower.as_deref()
     }
 
     fn has_speaker(&self) -> bool {
-        self.speaker.is_some()
-    }
-
-    fn has_speaker_fts(&self) -> bool {
-        self.speaker_fts.is_some()
+        self.speaker_lower.is_some()
     }
 
     fn push_record_predicates(&self, alias: &str, sql: &mut String, args: &mut Vec<SqlValue>) {
-        if let Some(mode) = self.mode {
+        if let Some(mode) = self.mode_lower.as_deref() {
             sql.push_str(&format!(" AND {alias}.mode = ?"));
             args.push(SqlValue::Text(mode.to_owned()));
         }
@@ -561,16 +568,28 @@ impl<'a> SqlFilter<'a> {
     }
 
     fn push_speaker_predicate(&self, alias: &str, sql: &mut String, args: &mut Vec<SqlValue>) {
-        if let Some(speaker) = self.speaker {
-            sql.push_str(&format!(" AND LOWER({alias}.speaker) = LOWER(?)"));
+        if let Some(speaker) = self.speaker_lower.as_deref() {
+            sql.push_str(&format!(
+                " AND {alias}.speaker != '' AND LOWER(RTRIM(TRIM({alias}.speaker), ':： ')) = ?"
+            ));
             args.push(SqlValue::Text(speaker.to_owned()));
         }
     }
 
-    fn conjoin_speaker_fts<'b>(&self, expr: &'b str) -> Cow<'b, str> {
-        match self.speaker_fts.as_deref() {
-            Some(spk) => Cow::Owned(format!("({expr}) AND ({spk})")),
-            None => Cow::Borrowed(expr),
+    fn push_title_speaker_exists(
+        &self,
+        title_alias: &str,
+        sql: &mut String,
+        args: &mut Vec<SqlValue>,
+    ) {
+        if let Some(speaker) = self.speaker_lower.as_deref() {
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM record_segments s \
+                  WHERE s.record_id = {title_alias}.record_id \
+                    AND s.speaker != '' \
+                    AND LOWER(RTRIM(TRIM(s.speaker), ':： ')) = ?)"
+            ));
+            args.push(SqlValue::Text(speaker.to_owned()));
         }
     }
 }
@@ -670,16 +689,70 @@ fn build_two_stage_fts_queries(query: &str) -> Option<TwoStageQuery> {
     })
 }
 
-struct FilteredRecordRow {
-    id: String,
-    title: String,
-    segment_count: usize,
+type DirectRecordGroup = (String, String, Vec<(SegmentId, String, String)>);
+
+fn has_speaker_index(conn: &Connection) -> rusqlite::Result<bool> {
+    let exists: i64 = conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_record_segments_speaker')",
+        )?
+        .query_row([], |row| row.get(0))?;
+    Ok(exists != 0)
+}
+
+fn probe_filtered_speaker_groups(
+    conn: &Connection,
+    filter: &SqlFilter,
+) -> rusqlite::Result<Option<Vec<DirectRecordGroup>>> {
+    let mut sql = String::from(
+        "SELECT s.record_id, r.title, s.segment_id, s.speaker, s.text \
+         FROM record_segments s \
+         JOIN records r ON r.id = s.record_id \
+         WHERE 1=1",
+    );
+    let mut args = Vec::new();
+    filter.push_speaker_predicate("s", &mut sql, &mut args);
+    filter.push_record_predicates("r", &mut sql, &mut args);
+    sql.push_str(" ORDER BY s.record_id ASC, s.segment_id ASC LIMIT ?");
+    args.push(SqlValue::Integer(
+        i64::try_from(FILTERED_DIRECT_SEGMENT_CAP + 1).unwrap_or(i64::MAX),
+    ));
+
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+
+    let mut groups: Vec<DirectRecordGroup> = Vec::new();
+    let mut total_segments = 0usize;
+    for row in rows {
+        let (rec_id, title, raw_seg, speaker, text) = row?;
+        total_segments += 1;
+        if total_segments > FILTERED_DIRECT_SEGMENT_CAP {
+            return Ok(None);
+        }
+        let Some(seg_id) = u32::try_from(raw_seg).ok().and_then(SegmentId::new) else {
+            continue;
+        };
+        if let Some(last) = groups.last_mut().filter(|(id, _, _)| id == &rec_id) {
+            last.2.push((seg_id, speaker, text));
+        } else {
+            groups.push((rec_id, title, vec![(seg_id, speaker, text)]));
+        }
+    }
+    Ok(Some(groups))
 }
 
 fn probe_filtered_records(
     conn: &Connection,
-    filter: &SqlFilter<'_>,
-) -> rusqlite::Result<Option<Vec<FilteredRecordRow>>> {
+    filter: &SqlFilter,
+) -> rusqlite::Result<Option<Vec<(String, String)>>> {
     let mut sql = String::from("SELECT r.id, r.title, r.segment_count FROM records r WHERE 1=1");
     let mut args = Vec::new();
     filter.push_record_predicates("r", &mut sql, &mut args);
@@ -689,18 +762,18 @@ fn probe_filtered_records(
     ));
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |row| {
-        Ok(FilteredRecordRow {
-            id: row.get(0)?,
-            title: row.get(1)?,
-            segment_count: usize::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0),
-        })
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            usize::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0),
+        ))
     })?;
     let mut out = Vec::new();
     let mut total_segments = 0usize;
     for row in rows {
-        let rec = row?;
-        total_segments = total_segments.saturating_add(rec.segment_count);
-        out.push(rec);
+        let (id, title, seg_count) = row?;
+        total_segments = total_segments.saturating_add(seg_count);
+        out.push((id, title));
         if out.len() > FILTERED_DIRECT_RECORD_CAP || total_segments > FILTERED_DIRECT_SEGMENT_CAP {
             return Ok(None);
         }
@@ -708,36 +781,23 @@ fn probe_filtered_records(
     Ok(Some(out))
 }
 
-fn matches_all_clause_groups(tokens: &HashSet<&str>, groups: &[Vec<String>]) -> bool {
-    groups
-        .iter()
-        .all(|group| group.iter().any(|tok| tokens.contains(tok.as_str())))
-}
-
-fn execute_direct_filtered_search(
+fn load_filtered_record_groups(
     conn: &Connection,
-    plan: &TwoStageQuery,
-    filter: &SqlFilter<'_>,
-    records: &[FilteredRecordRow],
-    limit: usize,
-    grouped_by_record: bool,
-) -> rusqlite::Result<Vec<WorkspaceSearchHit>> {
+    records: &[(String, String)],
+    filter: &SqlFilter,
+) -> rusqlite::Result<Vec<DirectRecordGroup>> {
     let mut seg_sql = String::from(
-        "SELECT segment_id, speaker, text FROM record_segments WHERE record_id = ?",
+        "SELECT s.segment_id, s.speaker, s.text FROM record_segments s WHERE s.record_id = ?",
     );
-    if filter.has_speaker() {
-        seg_sql.push_str(" AND LOWER(speaker) = LOWER(?)");
-    }
-    seg_sql.push_str(" ORDER BY segment_id ASC");
+    let mut dummy_args = Vec::new();
+    filter.push_speaker_predicate("s", &mut seg_sql, &mut dummy_args);
+    seg_sql.push_str(" ORDER BY s.segment_id ASC");
     let mut seg_stmt = conn.prepare_cached(&seg_sql)?;
 
-    let mut stage1_scores = BTreeMap::<(String, SegmentId), f64>::new();
-    let mut stage2_scores = BTreeMap::<(String, SegmentId), f64>::new();
-    let allow_stage2 = plan.stage2_or.is_some();
-
-    for rec in records {
-        let mut args = vec![SqlValue::Text(rec.id.clone())];
-        if let Some(speaker) = filter.speaker() {
+    let mut groups = Vec::with_capacity(records.len());
+    for (rec_id, title) in records {
+        let mut args = vec![SqlValue::Text(rec_id.clone())];
+        if let Some(speaker) = filter.speaker_lower() {
             args.push(SqlValue::Text(speaker.to_owned()));
         }
         let segments: Vec<(SegmentId, String, String)> = seg_stmt
@@ -756,6 +816,30 @@ fn execute_direct_filtered_search(
                 Err(err) => Some(Err(err)),
             })
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !segments.is_empty() {
+            groups.push((rec_id.clone(), title.clone(), segments));
+        }
+    }
+    Ok(groups)
+}
+
+fn matches_all_clause_groups(tokens: &HashSet<&str>, groups: &[Vec<String>]) -> bool {
+    groups
+        .iter()
+        .all(|group| group.iter().any(|tok| tokens.contains(tok.as_str())))
+}
+
+fn score_direct_filtered_groups(
+    plan: &TwoStageQuery,
+    groups: &[DirectRecordGroup],
+    limit: usize,
+    grouped_by_record: bool,
+) -> Vec<WorkspaceSearchHit> {
+    let mut stage1_scores = BTreeMap::<(String, SegmentId), f64>::new();
+    let mut stage2_scores = BTreeMap::<(String, SegmentId), f64>::new();
+    let allow_stage2 = plan.stage2_or.is_some();
+
+    for (rec_id, title, segments) in groups {
         if segments.is_empty() {
             continue;
         }
@@ -766,7 +850,7 @@ fn execute_direct_filtered_search(
         let mut rec_s1_hits: Vec<(SegmentId, f64)> = Vec::new();
         let mut rec_s2_hits: Vec<(SegmentId, f64)> = Vec::new();
 
-        for (seg_id, speaker, text) in &segments {
+        for (seg_id, speaker, text) in segments {
             let combined = searchable_speaker_text(speaker, text);
             let indexed = tokenize_for_index(&combined);
             let token_set: HashSet<&str> = indexed.split_ascii_whitespace().collect();
@@ -790,12 +874,11 @@ fn execute_direct_filtered_search(
             }
         }
 
-        let title_end = rec
-            .title
+        let title_end = title
             .char_indices()
             .nth(MAX_INDEXED_TITLE_CHARS)
-            .map_or(rec.title.len(), |(offset, _)| offset);
-        let title_indexed = tokenize_for_index(&rec.title[..title_end]);
+            .map_or(title.len(), |(offset, _)| offset);
+        let title_indexed = tokenize_for_index(&title[..title_end]);
         let title_tokens: HashSet<&str> = title_indexed.split_ascii_whitespace().collect();
         let title_score = score_tokenized_text(&title_indexed, &plan.terms);
         let title_is_s1 = title_score.is_some()
@@ -808,78 +891,85 @@ fn execute_direct_filtered_search(
                 } else {
                     0.0
                 };
-                stage1_scores.insert((rec.id.clone(), seg), sc + boost);
+                stage1_scores.insert((rec_id.clone(), seg), sc + boost);
             } else if title_is_s1 {
                 let (seg, body_sc) = best_s2.unwrap_or((first_seg, 0.0));
                 stage1_scores.insert(
-                    (rec.id.clone(), seg),
+                    (rec_id.clone(), seg),
                     body_sc + title_score.unwrap_or(0.0),
                 );
             } else if allow_stage2 {
                 if let Some((seg, sc)) = best_s2 {
                     stage2_scores.insert(
-                        (rec.id.clone(), seg),
+                        (rec_id.clone(), seg),
                         sc + title_score.unwrap_or(0.0),
                     );
                 } else if let Some(tsc) = title_score {
-                    stage2_scores.insert((rec.id.clone(), first_seg), tsc);
+                    stage2_scores.insert((rec_id.clone(), first_seg), tsc);
                 }
             }
         } else {
             for (seg, sc) in rec_s1_hits {
-                stage1_scores.insert((rec.id.clone(), seg), sc);
+                stage1_scores.insert((rec_id.clone(), seg), sc);
             }
             if title_is_s1 {
                 let tsc = title_score.unwrap_or(0.0);
                 if let Some((seg, _)) = best_s1 {
-                    *stage1_scores.entry((rec.id.clone(), seg)).or_default() += tsc;
+                    *stage1_scores.entry((rec_id.clone(), seg)).or_default() += tsc;
                 } else {
                     let (seg, body_sc) = best_s2.unwrap_or((first_seg, 0.0));
-                    *stage1_scores.entry((rec.id.clone(), seg)).or_default() += body_sc + tsc;
+                    *stage1_scores.entry((rec_id.clone(), seg)).or_default() += body_sc + tsc;
                 }
             }
             if allow_stage2 {
                 for (seg, sc) in rec_s2_hits {
-                    stage2_scores.insert((rec.id.clone(), seg), sc);
+                    stage2_scores.insert((rec_id.clone(), seg), sc);
                 }
                 if !title_is_s1 {
                     if let Some(tsc) = title_score {
                         let target = best_s2.map_or(first_seg, |(s, _)| s);
-                        *stage2_scores.entry((rec.id.clone(), target)).or_default() += tsc;
+                        *stage2_scores.entry((rec_id.clone(), target)).or_default() += tsc;
                     }
                 }
             }
         }
     }
 
-    Ok(finalize_ranked_hits(
-        stage1_scores,
-        stage2_scores,
-        limit,
-        grouped_by_record,
-    ))
+    finalize_ranked_hits(stage1_scores, stage2_scores, limit, grouped_by_record)
 }
 
 fn execute_two_stage_search(
     conn: &Connection,
     plan: &TwoStageQuery,
-    filter: &SqlFilter<'_>,
+    filter: &SqlFilter,
     limit: usize,
     grouped_by_record: bool,
 ) -> rusqlite::Result<Vec<WorkspaceSearchHit>> {
+    if filter.has_speaker() && has_speaker_index(conn)? {
+        if let Some(groups) = probe_filtered_speaker_groups(conn, filter)? {
+            if groups.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Ok(score_direct_filtered_groups(
+                plan,
+                &groups,
+                limit,
+                grouped_by_record,
+            ));
+        }
+    }
     if filter.has_record_filter() {
         if let Some(direct_records) = probe_filtered_records(conn, filter)? {
             if direct_records.is_empty() {
                 return Ok(Vec::new());
             }
-            return execute_direct_filtered_search(
-                conn,
+            let groups = load_filtered_record_groups(conn, &direct_records, filter)?;
+            return Ok(score_direct_filtered_groups(
                 plan,
-                filter,
-                &direct_records,
+                &groups,
                 limit,
                 grouped_by_record,
-            );
+            ));
         }
     }
 
@@ -998,7 +1088,7 @@ fn run_search_stage(
     match_expr: &str,
     title_body_fallback_expr: Option<&str>,
     terms: &[String],
-    filter: &SqlFilter<'_>,
+    filter: &SqlFilter,
     limit: usize,
     fetch_limit: usize,
     grouped_by_record: bool,
@@ -1030,7 +1120,7 @@ fn run_search_stage(
                 match_expr,
                 title_body_fallback_expr,
                 terms,
-                filter.speaker(),
+                filter.speaker_lower(),
                 body_is_broad,
             )?;
             if let Some((seg_id, body_score)) = resolved {
@@ -1092,15 +1182,15 @@ fn query_body_stage(
     conn: &Connection,
     match_expr: &str,
     terms: &[String],
-    filter: &SqlFilter<'_>,
+    filter: &SqlFilter,
     limit: usize,
     fetch_limit: usize,
     grouped_by_record: bool,
 ) -> rusqlite::Result<BodyStageOutput> {
-    let probe_cap = if grouped_by_record {
-        fetch_limit.max(EXACT_BM25_GROUPED_PROBE_CAP)
-    } else {
+    let probe_cap = if filter.is_empty() {
         fetch_limit.max(EXACT_BM25_PROBE_CAP)
+    } else {
+        fetch_limit.max(EXACT_BM25_FILTERED_PROBE_CAP)
     };
     let raw_count = probe_fts_count(conn, "record_search_fts", match_expr, probe_cap + 1)?;
     if raw_count == 0 {
@@ -1116,27 +1206,16 @@ fn query_body_stage(
 
     if raw_count <= probe_cap {
         return Ok((
-            query_exact_body_bm25(conn, match_expr, filter, fetch_limit, grouped_by_record)?,
+            query_exact_body_bm25(
+                conn,
+                match_expr,
+                filter,
+                limit,
+                fetch_limit,
+                grouped_by_record,
+            )?,
             false,
         ));
-    }
-
-    if filter.has_speaker_fts() {
-        let combined = filter.conjoin_speaker_fts(match_expr);
-        let spk_count = probe_fts_count(conn, "record_search_fts", &combined, probe_cap + 1)?;
-        if spk_count == 0 {
-            return Ok((Vec::new(), false));
-        }
-        if spk_count <= probe_cap {
-            let rows = query_prefiltered_speaker_candidates(
-                conn,
-                &combined,
-                terms,
-                filter,
-                grouped_by_record,
-            )?;
-            return Ok((rows, false));
-        }
     }
 
     let rows =
@@ -1148,16 +1227,16 @@ fn query_single_body_hit(
     conn: &Connection,
     match_expr: &str,
     terms: &[String],
-    filter: &SqlFilter<'_>,
-) -> rusqlite::Result<Vec<(String, SegmentId, f64)>> {
+    filter: &SqlFilter,
+) -> rusqlite::Result<Vec<ScoredBodyRow>> {
     let mut sql = String::from(
-        "SELECT f.record_id, f.segment_id, s.speaker, s.text \
+        "SELECT s.record_id, s.segment_id, s.speaker, s.text \
          FROM record_search_fts f \
-         JOIN record_segments s ON s.rowid = f.rowid",
+         CROSS JOIN record_segments s ON s.rowid = f.rowid",
     );
     let mut args = vec![SqlValue::Text(match_expr.to_owned())];
     if filter.has_record_filter() {
-        sql.push_str(" JOIN records r ON r.id = f.record_id");
+        sql.push_str(" CROSS JOIN records r ON r.id = s.record_id");
     }
     sql.push_str(" WHERE f.record_search_fts MATCH ?");
     if filter.has_record_filter() {
@@ -1181,25 +1260,96 @@ fn query_single_body_hit(
     Ok(vec![(record_id, seg_id, score)])
 }
 
+fn query_exact_body_bm25_deferred(
+    conn: &Connection,
+    match_expr: &str,
+    row_limit: usize,
+) -> rusqlite::Result<Vec<ScoredBodyRow>> {
+    let sql_limit = i64::try_from(row_limit).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.record_id, s.segment_id, cand.score \
+         FROM ( \
+             SELECT rowid, -rank AS score \
+             FROM record_search_fts \
+             WHERE record_search_fts MATCH ?1 \
+             ORDER BY rank \
+             LIMIT ?2 \
+         ) cand \
+         JOIN record_segments s ON s.rowid = cand.rowid",
+    )?;
+    let rows = stmt.query_map(params![match_expr, sql_limit], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, f64>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (record_id, raw_seg, score) = row?;
+        if let Some(seg_id) = u32::try_from(raw_seg).ok().and_then(SegmentId::new) {
+            if score.is_finite() && score > 0.0 {
+                out.push((record_id, seg_id, score));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn query_exact_body_bm25(
     conn: &Connection,
     match_expr: &str,
-    filter: &SqlFilter<'_>,
+    filter: &SqlFilter,
+    limit: usize,
     fetch_limit: usize,
     grouped_by_record: bool,
-) -> rusqlite::Result<Vec<(String, SegmentId, f64)>> {
+) -> rusqlite::Result<Vec<ScoredBodyRow>> {
+    if filter.is_empty() {
+        if !grouped_by_record {
+            return query_exact_body_bm25_deferred(conn, match_expr, fetch_limit);
+        }
+        let deferred_limit = fetch_limit.max(limit.saturating_mul(8));
+        let raw = query_exact_body_bm25_deferred(conn, match_expr, deferred_limit)?;
+        let raw_len = raw.len();
+        let mut best = HashMap::<String, (SegmentId, f64)>::new();
+        for (record_id, seg_id, score) in raw {
+            match best.get_mut(&record_id) {
+                Some((best_seg, best_score)) => {
+                    if score > *best_score || (score == *best_score && seg_id < *best_seg) {
+                        *best_seg = seg_id;
+                        *best_score = score;
+                    }
+                }
+                None => {
+                    best.insert(record_id, (seg_id, score));
+                }
+            }
+        }
+        if best.len() >= limit || raw_len < deferred_limit {
+            return Ok(best
+                .into_iter()
+                .map(|(record_id, (seg_id, score))| (record_id, seg_id, score))
+                .collect());
+        }
+    }
+
     let sql_limit = i64::try_from(fetch_limit).unwrap_or(i64::MAX);
     let mut sql = if grouped_by_record {
-        String::from("SELECT f.record_id, f.segment_id, -MIN(f.rank) FROM record_search_fts f")
+        String::from(
+            "SELECT s.record_id, s.segment_id, -MIN(f.rank) \
+             FROM record_search_fts f \
+             CROSS JOIN record_segments s ON s.rowid = f.rowid",
+        )
     } else {
-        String::from("SELECT f.record_id, f.segment_id, -f.rank FROM record_search_fts f")
+        String::from(
+            "SELECT s.record_id, s.segment_id, -f.rank \
+             FROM record_search_fts f \
+             CROSS JOIN record_segments s ON s.rowid = f.rowid",
+        )
     };
     let mut args = Vec::new();
-    if filter.has_speaker() {
-        sql.push_str(" JOIN record_segments s ON s.rowid = f.rowid");
-    }
     if filter.has_record_filter() {
-        sql.push_str(" JOIN records r ON r.id = f.record_id");
+        sql.push_str(" CROSS JOIN records r ON r.id = s.record_id");
     }
     sql.push_str(" WHERE f.record_search_fts MATCH ?");
     args.push(SqlValue::Text(match_expr.to_owned()));
@@ -1208,9 +1358,9 @@ fn query_exact_body_bm25(
     }
     filter.push_speaker_predicate("s", &mut sql, &mut args);
     if grouped_by_record {
-        sql.push_str(" GROUP BY f.record_id ORDER BY MIN(f.rank), f.record_id ASC, f.segment_id ASC LIMIT ?");
+        sql.push_str(" GROUP BY s.record_id ORDER BY MIN(f.rank), s.record_id ASC, s.segment_id ASC LIMIT ?");
     } else {
-        sql.push_str(" ORDER BY f.rank, f.record_id ASC, f.segment_id ASC LIMIT ?");
+        sql.push_str(" ORDER BY f.rank, s.record_id ASC, s.segment_id ASC LIMIT ?");
     }
     args.push(SqlValue::Integer(sql_limit));
 
@@ -1234,40 +1384,6 @@ fn query_exact_body_bm25(
     Ok(out)
 }
 
-fn query_prefiltered_speaker_candidates(
-    conn: &Connection,
-    combined_expr: &str,
-    terms: &[String],
-    filter: &SqlFilter<'_>,
-    grouped_by_record: bool,
-) -> rusqlite::Result<Vec<(String, SegmentId, f64)>> {
-    let mut sql = String::from(
-        "SELECT f.record_id, f.segment_id, s.speaker, s.text \
-         FROM record_search_fts f \
-         JOIN record_segments s ON s.rowid = f.rowid",
-    );
-    let mut args = vec![SqlValue::Text(combined_expr.to_owned())];
-    if filter.has_record_filter() {
-        sql.push_str(" JOIN records r ON r.id = f.record_id");
-    }
-    sql.push_str(" WHERE f.record_search_fts MATCH ?");
-    if filter.has_record_filter() {
-        filter.push_record_predicates("r", &mut sql, &mut args);
-    }
-    filter.push_speaker_predicate("s", &mut sql, &mut args);
-
-    let mut stmt = conn.prepare_cached(&sql)?;
-    let rows = stmt.query_map(params_from_iter(args), |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
-        ))
-    })?;
-    score_candidate_rows(rows, terms, grouped_by_record)
-}
-
 type BodyCandidateRow = (i64, String, SegmentId, String, String);
 
 struct BodyCandidateBuffer {
@@ -1285,10 +1401,6 @@ impl BodyCandidateBuffer {
 
     fn contains(&self, rowid: i64) -> bool {
         self.seen.contains(&rowid)
-    }
-
-    fn len(&self) -> usize {
-        self.rows.len()
     }
 
     fn push_unique(
@@ -1309,45 +1421,41 @@ impl BodyCandidateBuffer {
     }
 }
 
+type SliceSummary = (usize, usize, Option<String>, Option<i64>);
+
 fn collect_bounded_fts_slice(
     conn: &Connection,
     match_expr: &str,
     range: Option<(i64, i64)>,
     ascending: bool,
     slice_limit: usize,
-    filter: &SqlFilter<'_>,
+    filter: &SqlFilter,
     buf: &mut BodyCandidateBuffer,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<SliceSummary> {
     let order = if ascending { "ASC" } else { "DESC" };
     let mut sql = String::from(
-        "SELECT cand.rowid, cand.record_id, cand.segment_id, s.speaker, s.text \
-         FROM ( \
-             SELECT rowid, record_id, segment_id \
-             FROM record_search_fts \
-             WHERE record_search_fts MATCH ?",
+        "SELECT f.rowid, s.record_id, s.segment_id, s.speaker, s.text \
+         FROM record_search_fts f \
+         CROSS JOIN record_segments s ON s.rowid = f.rowid",
     );
     let mut args = vec![SqlValue::Text(match_expr.to_owned())];
+    if filter.has_record_filter() {
+        sql.push_str(" CROSS JOIN records r ON r.id = s.record_id");
+    }
+    sql.push_str(" WHERE f.record_search_fts MATCH ?");
     if let Some((lo, hi)) = range {
-        sql.push_str(" AND rowid BETWEEN ? AND ?");
+        sql.push_str(" AND f.rowid BETWEEN ? AND ?");
         args.push(SqlValue::Integer(lo));
         args.push(SqlValue::Integer(hi));
     }
-    sql.push_str(&format!(
-        " ORDER BY rowid {order} LIMIT ? \
-         ) cand \
-         JOIN record_segments s ON s.rowid = cand.rowid"
-    ));
-    args.push(SqlValue::Integer(
-        i64::try_from(slice_limit).unwrap_or(i64::MAX),
-    ));
-    if filter.has_record_filter() {
-        sql.push_str(" JOIN records r ON r.id = cand.record_id");
-    }
-    sql.push_str(" WHERE 1=1");
     if filter.has_record_filter() {
         filter.push_record_predicates("r", &mut sql, &mut args);
     }
     filter.push_speaker_predicate("s", &mut sql, &mut args);
+    sql.push_str(&format!(" ORDER BY f.rowid {order} LIMIT ?"));
+    args.push(SqlValue::Integer(
+        i64::try_from(slice_limit).unwrap_or(i64::MAX),
+    ));
 
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map(params_from_iter(args), |row| {
@@ -1359,8 +1467,16 @@ fn collect_bounded_fts_slice(
             row.get::<_, String>(4)?,
         ))
     })?;
+    let mut fetched = 0usize;
+    let mut slice_records = HashSet::<String>::new();
+    let mut last_record_id = None;
+    let mut last_rowid = None;
     for row in rows {
         let (rowid, record_id, raw_seg, speaker, text) = row?;
+        fetched += 1;
+        slice_records.insert(record_id.clone());
+        last_record_id = Some(record_id.clone());
+        last_rowid = Some(rowid);
         if buf.contains(rowid) {
             continue;
         }
@@ -1368,37 +1484,46 @@ fn collect_bounded_fts_slice(
             buf.push_unique(rowid, record_id, seg_id, speaker, text);
         }
     }
-    Ok(())
+    Ok((fetched, slice_records.len(), last_record_id, last_rowid))
+}
+
+fn max_rowid_for_record(conn: &Connection, record_id: &str) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached("SELECT MAX(rowid) FROM record_segments WHERE record_id = ?1")?
+        .query_row([record_id], |row| row.get(0))
+        .optional()
+        .map(Option::flatten)
 }
 
 fn query_broad_body_stratified(
     conn: &Connection,
     match_expr: &str,
     terms: &[String],
-    filter: &SqlFilter<'_>,
+    filter: &SqlFilter,
     limit: usize,
     grouped_by_record: bool,
 ) -> rusqlite::Result<Vec<ScoredBodyRow>> {
-    let active_expr = filter.conjoin_speaker_fts(match_expr);
-    let Some((min_rowid, max_rowid)) = fts_rowid_bounds(conn, "record_search_fts", &active_expr)?
+    let Some((min_rowid, max_rowid)) = fts_rowid_bounds(conn, "record_search_fts", match_expr)?
     else {
         return Ok(Vec::new());
     };
 
     let mut candidates = BodyCandidateBuffer::with_capacity(BROAD_RERANK_CAP);
 
-    let buckets = if grouped_by_record {
-        limit.clamp(STRATA_BUCKETS, 24)
+    let buckets = if filter.is_empty() {
+        STRATA_UNFILTERED_BUCKETS
     } else {
-        STRATA_BUCKETS
+        STRATA_FILTERED_BUCKETS
     };
-    let per_bucket = if filter.has_record_filter() {
-        (BROAD_RERANK_CAP / buckets).clamp(12, 24)
+    let per_bucket = if filter.is_empty() {
+        STRATA_UNFILTERED_PER_BUCKET
     } else {
-        (BROAD_RERANK_CAP / buckets).clamp(8, STRATA_PER_BUCKET)
+        limit.clamp(STRATA_PER_BUCKET, 64)
     };
     let span = u128::try_from(max_rowid.saturating_sub(min_rowid)).unwrap_or(0) + 1;
     let bucket_count = buckets as u128;
+    let mut seen_records = HashSet::<String>::with_capacity(buckets);
+    let mut empty_buckets = 0usize;
+    let mut overflow_ranges: Vec<(i64, i64)> = Vec::new();
 
     for b in 0..buckets {
         let b_u = b as u128;
@@ -1408,35 +1533,99 @@ fn query_broad_body_stratified(
         } else {
             i64::try_from(((span * (b_u + 1)) / bucket_count).saturating_sub(1)).unwrap_or(0)
         };
-        let lo = min_rowid.saturating_add(lo_offset);
+        let mut cursor = min_rowid.saturating_add(lo_offset);
         let hi = min_rowid.saturating_add(hi_offset).min(max_rowid);
-        if lo > hi {
-            continue;
+        let mut skips = 0usize;
+        let mut bucket_fetched = 0usize;
+        let mut bucket_last_rowid = None;
+        while cursor <= hi {
+            let step_limit = if skips == 0 {
+                per_bucket
+            } else {
+                STRATA_CROWD_STEP_LIMIT
+            };
+            let (fetched, distinct_recs, last_rec, last_rowid) = collect_bounded_fts_slice(
+                conn,
+                match_expr,
+                Some((cursor, hi)),
+                true,
+                step_limit,
+                filter,
+                &mut candidates,
+            )?;
+            bucket_fetched += fetched;
+            if last_rowid.is_some() {
+                bucket_last_rowid = last_rowid;
+            }
+            let is_new_record = last_rec
+                .as_ref()
+                .is_some_and(|rec_id| seen_records.insert(rec_id.clone()));
+            let should_skip_crowding = grouped_by_record
+                && fetched >= step_limit
+                && distinct_recs == 1
+                && (b == 0 || !is_new_record)
+                && skips < STRATA_CROWD_MAX_SKIPS;
+            if !should_skip_crowding {
+                break;
+            }
+            let Some(crowding_rec) = last_rec else {
+                break;
+            };
+            let Some(max_rec_rowid) = max_rowid_for_record(conn, &crowding_rec)? else {
+                break;
+            };
+            let next_cursor = max_rec_rowid.saturating_add(1);
+            if next_cursor <= cursor {
+                break;
+            }
+            cursor = next_cursor;
+            skips += 1;
         }
-        collect_bounded_fts_slice(
-            conn,
-            &active_expr,
-            Some((lo, hi)),
-            true,
-            per_bucket,
-            filter,
-            &mut candidates,
-        )?;
+        if bucket_fetched == 0 {
+            empty_buckets += 1;
+        } else if bucket_fetched >= per_bucket {
+            if let Some(last_id) = bucket_last_rowid {
+                let rem_lo = last_id.saturating_add(1);
+                if rem_lo <= hi {
+                    overflow_ranges.push((rem_lo, hi));
+                }
+            }
+        }
+    }
+
+    if filter.is_empty() && empty_buckets > 0 && !overflow_ranges.is_empty() {
+        let mut extra_budget = empty_buckets.min(16);
+        'redistribute: for quarter in 1u128..=3 {
+            for &(rem_lo, rem_hi) in &overflow_ranges {
+                if extra_budget == 0 {
+                    break 'redistribute;
+                }
+                let rem_span = u128::try_from(rem_hi.saturating_sub(rem_lo)).unwrap_or(0) + 1;
+                let offset = i64::try_from((rem_span * quarter) / 4).unwrap_or(0);
+                let probe_lo = rem_lo.saturating_add(offset).min(rem_hi);
+                collect_bounded_fts_slice(
+                    conn,
+                    match_expr,
+                    Some((probe_lo, rem_hi)),
+                    true,
+                    STRATA_REDISTRIBUTE_LIMIT,
+                    filter,
+                    &mut candidates,
+                )?;
+                extra_budget -= 1;
+            }
+        }
     }
 
     collect_bounded_fts_slice(
         conn,
-        &active_expr,
+        match_expr,
         None,
         false,
         STRATA_TAIL_CAP,
         filter,
         &mut candidates,
     )?;
-
-    if filter.has_record_filter() && candidates.len() < limit {
-        supplement_filtered_records(conn, terms, filter, limit, &mut candidates)?;
-    }
 
     let scored_iter = candidates
         .into_rows()
@@ -1445,64 +1634,6 @@ fn query_broad_body_stratified(
             Ok((record_id, i64::from(seg_id.ordinal()), speaker, text))
         });
     score_candidate_rows(scored_iter, terms, grouped_by_record)
-}
-
-fn supplement_filtered_records(
-    conn: &Connection,
-    terms: &[String],
-    filter: &SqlFilter<'_>,
-    limit: usize,
-    buf: &mut BodyCandidateBuffer,
-) -> rusqlite::Result<()> {
-    let mut rec_sql = String::from("SELECT r.id FROM records r WHERE 1=1");
-    let mut rec_args = Vec::new();
-    filter.push_record_predicates("r", &mut rec_sql, &mut rec_args);
-    rec_sql.push_str(" AND r.segment_count > 0 ORDER BY r.created_at DESC LIMIT 64");
-    let mut rec_stmt = conn.prepare_cached(&rec_sql)?;
-    let rec_ids: Vec<String> = rec_stmt
-        .query_map(params_from_iter(rec_args), |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    let mut seg_sql = String::from(
-        "SELECT rowid, segment_id, speaker, text FROM record_segments WHERE record_id = ?",
-    );
-    if filter.has_speaker() {
-        seg_sql.push_str(" AND LOWER(speaker) = LOWER(?)");
-    }
-    seg_sql.push_str(" ORDER BY segment_id ASC LIMIT 64");
-    let mut seg_stmt = conn.prepare_cached(&seg_sql)?;
-
-    for rec_id in rec_ids {
-        let mut args = vec![SqlValue::Text(rec_id.clone())];
-        if let Some(speaker) = filter.speaker() {
-            args.push(SqlValue::Text(speaker.to_owned()));
-        }
-        let rows = seg_stmt.query_map(params_from_iter(args), |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (rowid, raw_seg, speaker, text) = row?;
-            if buf.contains(rowid) {
-                continue;
-            }
-            let combined = searchable_speaker_text(&speaker, &text);
-            if score_candidate_text_opt(&combined, terms).is_none() {
-                continue;
-            }
-            if let Some(seg_id) = u32::try_from(raw_seg).ok().and_then(SegmentId::new) {
-                buf.push_unique(rowid, rec_id.clone(), seg_id, speaker, text);
-                if buf.len() >= limit.saturating_mul(4).max(64) {
-                    return Ok(());
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 fn score_candidate_rows(
@@ -1552,7 +1683,7 @@ fn query_title_stage(
     conn: &Connection,
     match_expr: &str,
     terms: &[String],
-    filter: &SqlFilter<'_>,
+    filter: &SqlFilter,
     fetch_limit: usize,
 ) -> rusqlite::Result<Vec<(String, f64)>> {
     let probe_cap = fetch_limit.max(EXACT_BM25_TITLE_CAP);
@@ -1565,13 +1696,14 @@ fn query_title_stage(
         let mut sql = String::from(
             "SELECT t.record_id, r.title \
              FROM record_title_fts t \
-             JOIN records r ON r.rowid = t.rowid \
+             CROSS JOIN records r ON r.rowid = t.rowid \
              WHERE t.record_title_fts MATCH ?",
         );
         let mut args = vec![SqlValue::Text(match_expr.to_owned())];
         if filter.has_record_filter() {
             filter.push_record_predicates("r", &mut sql, &mut args);
         }
+        filter.push_title_speaker_exists("t", &mut sql, &mut args);
         sql.push_str(" LIMIT 1");
         let hit: Option<(String, String)> = conn
             .prepare_cached(&sql)?
@@ -1587,12 +1719,13 @@ fn query_title_stage(
         let mut sql = String::from("SELECT t.record_id, -t.rank FROM record_title_fts t");
         let mut args = vec![SqlValue::Text(match_expr.to_owned())];
         if filter.has_record_filter() {
-            sql.push_str(" JOIN records r ON r.rowid = t.rowid");
+            sql.push_str(" CROSS JOIN records r ON r.rowid = t.rowid");
         }
         sql.push_str(" WHERE t.record_title_fts MATCH ?");
         if filter.has_record_filter() {
             filter.push_record_predicates("r", &mut sql, &mut args);
         }
+        filter.push_title_speaker_exists("t", &mut sql, &mut args);
         sql.push_str(" ORDER BY t.rank, t.record_id ASC LIMIT ?");
         args.push(SqlValue::Integer(sql_limit));
         let mut stmt = conn.prepare_cached(&sql)?;
@@ -1615,26 +1748,23 @@ fn query_title_stage(
     let mut collect_titles = |range: Option<(i64, i64)>, asc: bool, cap: usize| -> rusqlite::Result<()> {
         let order = if asc { "ASC" } else { "DESC" };
         let mut sql = String::from(
-            "SELECT cand.rowid, cand.record_id, r.title \
-             FROM ( \
-                 SELECT rowid, record_id FROM record_title_fts \
-                 WHERE record_title_fts MATCH ?",
+            "SELECT t.rowid, t.record_id, r.title \
+             FROM record_title_fts t \
+             CROSS JOIN records r ON r.rowid = t.rowid \
+             WHERE t.record_title_fts MATCH ?",
         );
         let mut args = vec![SqlValue::Text(match_expr.to_owned())];
         if let Some((lo, hi)) = range {
-            sql.push_str(" AND rowid BETWEEN ? AND ?");
+            sql.push_str(" AND t.rowid BETWEEN ? AND ?");
             args.push(SqlValue::Integer(lo));
             args.push(SqlValue::Integer(hi));
         }
-        sql.push_str(&format!(
-            " ORDER BY rowid {order} LIMIT ? \
-             ) cand \
-             JOIN records r ON r.rowid = cand.rowid WHERE 1=1"
-        ));
-        args.push(SqlValue::Integer(i64::try_from(cap).unwrap_or(i64::MAX)));
         if filter.has_record_filter() {
             filter.push_record_predicates("r", &mut sql, &mut args);
         }
+        filter.push_title_speaker_exists("t", &mut sql, &mut args);
+        sql.push_str(&format!(" ORDER BY t.rowid {order} LIMIT ?"));
+        args.push(SqlValue::Integer(i64::try_from(cap).unwrap_or(i64::MAX)));
         let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params_from_iter(args), |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
@@ -1676,10 +1806,10 @@ fn resolve_title_hit_segment(
     match_expr: &str,
     fallback_expr: Option<&str>,
     terms: &[String],
-    speaker: Option<&str>,
+    speaker_lower: Option<&str>,
     body_is_broad: bool,
 ) -> rusqlite::Result<Option<(SegmentId, f64)>> {
-    if !body_is_broad && speaker.is_none() {
+    if !body_is_broad && speaker_lower.is_none() {
         let best_body = find_best_body_segment_fts(conn, match_expr, record_id)?.or(
             match fallback_expr {
                 Some(fallback) => find_best_body_segment_fts(conn, fallback, record_id)?,
@@ -1704,8 +1834,8 @@ fn resolve_title_hit_segment(
         "SELECT segment_id, speaker, text FROM record_segments WHERE record_id = ?",
     );
     let mut args = vec![SqlValue::Text(record_id.to_owned())];
-    if let Some(spk) = speaker {
-        sql.push_str(" AND LOWER(speaker) = LOWER(?)");
+    if let Some(spk) = speaker_lower {
+        sql.push_str(" AND speaker != '' AND LOWER(RTRIM(TRIM(speaker), ':： ')) = ?");
         args.push(SqlValue::Text(spk.to_owned()));
     }
     sql.push_str(" ORDER BY segment_id ASC LIMIT ?");
