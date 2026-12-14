@@ -435,13 +435,13 @@ impl KoeRuntime {
                     "reset" => ReviewDecision::Reset,
                     _ => return Err("无效的确认操作".into()),
                 };
-                self.commit(|w| w.review_item(&item_id, decision))?;
+                self.commit_item(&item_id, |w| w.review_item(&item_id, decision))?;
             }
             HostIntent::CompleteTask { item_id, completed } => {
-                self.commit(|w| w.complete_task(&item_id, completed))?
+                self.commit_item(&item_id, |w| w.complete_task(&item_id, completed))?
             }
             HostIntent::EditItem { item_id, text, due } => {
-                self.commit(|w| w.edit_item(&item_id, &text, due))?
+                self.commit_item(&item_id, |w| w.edit_item(&item_id, &text, due))?
             }
             HostIntent::SaveMemory {
                 record_id,
@@ -489,7 +489,13 @@ impl KoeRuntime {
             }
             HostIntent::SetAskScope { scope, record_id } => {
                 let scope = search_scope(&scope, record_id)?;
-                self.commit(|w| w.set_ask_scope(scope))?;
+                match &scope {
+                    SearchScope::All => self.commit_meta_and_items(|w| w.set_ask_scope(scope))?,
+                    SearchScope::Record(id) => {
+                        let id = id.clone();
+                        self.commit_record(&id, |w| w.set_ask_scope(scope))?;
+                    }
+                }
             }
             HostIntent::ConfigureSpeech { engine, model_id } => {
                 self.configure_speech(&engine, model_id)?
@@ -557,7 +563,7 @@ impl KoeRuntime {
             HostIntent::SelectPlaybackLane { lane } => self.select_playback_lane(lane)?,
             HostIntent::DeviceOpenGuide => {
                 if !self.store.state().ble_auto_connect {
-                    self.commit(|w| {
+                    self.commit_meta_and_items(|w| {
                         w.set_ble_auto_connect(true);
                         Ok(())
                     })?;
@@ -583,7 +589,7 @@ impl KoeRuntime {
                     return Err(reason.into());
                 }
                 if self.bean_control_owner() != BeanControlOwner::Released {
-                    self.commit(|w| {
+                    self.commit_meta_and_items(|w| {
                         w.set_ble_auto_connect(false);
                         Ok(())
                     })?;
@@ -598,7 +604,7 @@ impl KoeRuntime {
                         return Err(reason.into());
                     }
                 }
-                self.commit(|w| {
+                self.commit_meta_and_items(|w| {
                     w.set_ble_auto_connect(enabled);
                     Ok(())
                 })?;
@@ -616,7 +622,7 @@ impl KoeRuntime {
                 self.device.download_ble_file(file_id, quitting, |fid| {
                     if store.state().is_bean_file_purged(fid) {
                         store
-                            .transact(|w| {
+                            .transact_meta_and_items(|w| {
                                 w.clear_purged_bean_file_id(fid);
                                 Ok(())
                             })
@@ -1244,7 +1250,7 @@ impl KoeRuntime {
             let (id, position) = self.live_bean_capture_progress();
             (id.ok_or("当前录音尚未就绪")?.to_owned(), position)
         };
-        self.commit(|w| w.finish_capture(&id, position, &[position]))?;
+        self.commit_record(&id, |w| w.finish_capture(&id, position, &[position]))?;
         self.notice = Some("已标记重点".into());
         Ok(())
     }

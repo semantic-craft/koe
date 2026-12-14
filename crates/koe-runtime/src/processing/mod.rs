@@ -1019,9 +1019,9 @@ impl ProcessingHub {
                         PendingWork::LiveSummary { key, .. } => ctx
                             .store
                             .transact_record(&key.record_id, |w| w.fail_live_summary(key, &error)),
-                        PendingWork::Ask(operation) => {
-                            ctx.store.transact(|w| w.fail_ask(*operation, &error))
-                        }
+                        PendingWork::Ask(operation) => ctx
+                            .store
+                            .transact_meta_and_items(|w| w.fail_ask(*operation, &error)),
                     };
                     match recorded {
                         Err(StoreError::Domain(
@@ -1288,7 +1288,7 @@ impl ProcessingHub {
                 *ctx.notice = Some("实时纪要已更新".into());
             }
             (PendingWork::Ask(operation), ProviderOutput::Chat { text }) if id == "ask" => {
-                ctx.store.transact(|w| w.complete_ask(*operation, &text))?
+                ctx.store.complete_ask(*operation, &text)?
             }
             _ => return Err(CompletionError::Invalid("处理结果与原始请求不匹配".into())),
         }

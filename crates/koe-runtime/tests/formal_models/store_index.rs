@@ -458,3 +458,163 @@ fn product_store_refines_index_model_through_failures_and_restart() {
         state = next;
     }
 }
+
+#[test]
+fn narrow_transactions_refine_index_model_with_zero_full_hydration_when_healthy() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "koe-sqlite-narrow-refine-{}-{nanos}",
+        std::process::id()
+    ));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(path.clone());
+    {
+        let mut store = ProductStore::open(&path).unwrap();
+        store
+            .transact(|workspace| {
+                for idx in 0..80 {
+                    append(workspace, &format!("filler-{idx:02}"), "background")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let mut store = ProductStore::open(&path).unwrap();
+    assert_eq!(store.hydrated_cache_len(), 0);
+    assert_eq!(store.full_hydration_count(), 0);
+    store
+        .transact_records(&["a", "stable"], |workspace| {
+            append(workspace, "a", "alpha")?;
+            append(workspace, "stable", "anchor")
+        })
+        .unwrap();
+    assert_eq!(store.full_hydration_count(), 0);
+    assert_eq!(store.hydrated_cache_len(), 2);
+
+    let model = SqliteStoreModel(Mutant::Clean);
+    let mut state = model.init()[0];
+    for action in [
+        Action::Transact(Change::Edit, Commit::Reject),
+        Action::Transact(Change::Edit, Commit::PreCommitIo),
+        Action::Transact(Change::Edit, Commit::Success),
+        Action::Reopen,
+        Action::Transact(Change::Trash, Commit::Success),
+        Action::Reopen,
+        Action::Transact(Change::Restore, Commit::Uncertain),
+        Action::Reopen,
+        Action::Transact(Change::Trash, Commit::Success),
+        Action::Transact(Change::Purge, Commit::Success),
+        Action::Transact(Change::Insert, Commit::Success),
+        Action::Reopen,
+        Action::Transact(Change::Preference, Commit::Success),
+        Action::Transact(Change::Edit, Commit::Uncertain),
+        Action::Reopen,
+    ] {
+        assert!(model.actions(&state).contains(&action), "{action:?}");
+        if let Action::Transact(change, commit) = action {
+            let hydrations_before = store.full_hydration_count();
+            let fault = match commit {
+                Commit::PreCommitIo => Some(FsFaultPoint::AtomicRename),
+                Commit::Uncertain => Some(FsFaultPoint::StoreDirSync),
+                Commit::Success | Commit::Reject => None,
+            };
+            let _guard = fault.map(|point| arm_fs_fault(point, 0, "modeled narrow transaction"));
+            let target = state.published.next(change).record;
+            let mutate = |workspace: &mut ProductWorkspace| {
+                apply_change(workspace, change, target)?;
+                if commit == Commit::Reject {
+                    return Err(ProductError::UnknownRecord);
+                }
+                Ok(())
+            };
+            let result = match change {
+                Change::Preference => store.transact_meta_and_items(mutate),
+                Change::Purge => store.transact_purge(&["a"], mutate),
+                Change::Insert | Change::Edit | Change::Trash | Change::Restore => {
+                    store.transact_records(&["a"], mutate)
+                }
+            };
+            assert_eq!(
+                store.full_hydration_count(),
+                hydrations_before,
+                "narrow transaction must never trigger full hydration: {action:?}"
+            );
+            match commit {
+                Commit::Success => result.unwrap(),
+                Commit::Reject => assert!(matches!(result, Err(StoreError::Domain(_)))),
+                Commit::PreCommitIo => assert!(matches!(result, Err(StoreError::Io(_)))),
+                Commit::Uncertain => {
+                    assert!(matches!(result, Err(StoreError::CommitUncertain(_))));
+                    assert!(matches!(
+                        store.transact_meta_and_items(|w| {
+                            w.set_ble_auto_connect(!w.ble_auto_connect());
+                            Ok(())
+                        }),
+                        Err(StoreError::Unavailable)
+                    ));
+                }
+            }
+        } else {
+            drop(store);
+            store = ProductStore::open(&path).unwrap();
+            assert_eq!(store.full_hydration_count(), 0);
+        }
+
+        let next = model.step(&state, &action)[0];
+        model
+            .check_invariants(Some(&state), Some(&action), &next)
+            .unwrap();
+        assert_eq!(store.requires_reopen(), next.uncertain, "{action:?}");
+        assert_eq!(
+            store.last_record_write_count(),
+            usize::from(next.last_record_writes),
+            "{action:?}"
+        );
+        let hydrations_before_reads = store.full_hydration_count();
+        assert_eq!(
+            store
+                .record("a")
+                .map(|record| {
+                    let text = &record.aggregate.spine.first().unwrap().text;
+                    let text = if text == "alpha" {
+                        Text::Alpha
+                    } else {
+                        assert_eq!(text, "bravo");
+                        Text::Bravo
+                    };
+                    if record.is_live() {
+                        Record::Live(text)
+                    } else {
+                        Record::Trashed(text)
+                    }
+                })
+                .unwrap_or(Record::Absent),
+            next.published.record,
+            "{action:?}"
+        );
+        for text in [Text::Alpha, Text::Bravo] {
+            let hits = store.search(&SearchScope::All, text.word(), 10).unwrap();
+            assert_eq!(
+                !hits.is_empty(),
+                next.published_search == Some(text),
+                "{action:?}"
+            );
+        }
+        assert_eq!(
+            store.search(&SearchScope::All, "anchor", 10).unwrap().len(),
+            1
+        );
+        if !next.uncertain {
+            assert_eq!(store.full_hydration_count(), hydrations_before_reads);
+        }
+        state = next;
+    }
+}

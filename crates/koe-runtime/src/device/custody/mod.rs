@@ -659,14 +659,15 @@ impl DeviceHub {
         }
     }
 
-    fn transact_store_batch<T>(
+    fn transact_store_batch<T, S: AsRef<str>>(
         store: &mut ProductStore,
+        record_ids: &[S],
         reopen_required: &mut bool,
         change: impl FnOnce(
             &mut koe_engine::product::ProductWorkspace,
         ) -> Result<T, koe_engine::product::ProductError>,
     ) -> Result<T, String> {
-        store.transact(change).map_err(|e| {
+        store.transact_records(record_ids, change).map_err(|e| {
             if matches!(
                 e,
                 koe_client_services::product_store::StoreError::CommitUncertain(_)
@@ -1531,7 +1532,12 @@ impl DeviceHub {
                     return Err(err);
                 }
 
-                if let Err(err) = Self::transact_store_batch(ctx.store, &mut reopen_required, |w| {
+                let record_ids: Vec<&str> = prepared.iter().map(|seg| seg.id.as_str()).collect();
+                if let Err(err) = Self::transact_store_batch(
+                    ctx.store,
+                    &record_ids,
+                    &mut reopen_required,
+                    |w| {
                     for seg in &prepared {
                         let group = AllDaySegment {
                             run_id: run_id.clone(),

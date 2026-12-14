@@ -22,6 +22,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 chrono = "0.4"
 
 [dev-dependencies]
+koe-client-services = { path = "../koe-client-services", features = ["test-support"] }
 libc = "0.2"
 futures-util = { version = "0.3", features = ["sink"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }

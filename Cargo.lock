@@ -631,6 +631,7 @@ version = "2.8.3"
 dependencies = [
  "fs2",
  "koe-client-base",
+ "koe-client-services",
  "koe-engine",
  "koe-opus",
  "rusqlite",

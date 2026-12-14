@@ -138,7 +138,7 @@ impl ProcessingHub {
         store: &mut ProductStore,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, StoreError> {
-        store.transact(change).inspect_err(|e| {
+        store.transact_meta_and_items(change).inspect_err(|e| {
             if matches!(
                 e,
                 StoreError::CommitUncertain(_) | StoreError::Unavailable
@@ -609,7 +609,7 @@ impl ProcessingHub {
             .filter(|r| **r != candidate)
             .cloned()
             .collect();
-        if let Err(error) = store.transact(|w| w.configure_provider(configuration)) {
+        if let Err(error) = store.transact_meta_and_items(|w| w.configure_provider(configuration)) {
             if matches!(
                 error,
                 StoreError::CommitUncertain(_) | StoreError::Unavailable

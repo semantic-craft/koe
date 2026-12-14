@@ -1160,7 +1160,7 @@ impl CaptureHub {
                     if committed {
                         finish_speech_id = Some(id.clone());
                     } else if store.record_header(id).is_some() {
-                        super::transact_capture_store(store, reopen_required, |w| {
+                        super::transact_capture_purge(store, id, reopen_required, |w| {
                             if let Some(record) = w.record(id).filter(|r| r.is_live()) {
                                 let analysis_key = match &record.analysis {
                                     AnalysisState::Pending { key, .. } => Some(key.clone()),
