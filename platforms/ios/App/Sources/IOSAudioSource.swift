@@ -9,6 +9,24 @@ enum IOSCaptureState: Equatable, Sendable {
     case stopped
 }
 
+enum IOSMicrophoneRoutePreference: Equatable, Sendable {
+    case builtInDefault
+    case explicitNonBluetooth(uid: String)
+    case explicitBluetoothHFP(uid: String)
+
+    var allowBluetoothHFP: Bool {
+        if case .explicitBluetoothHFP = self { return true }
+        return false
+    }
+
+    var preferredInputUID: String? {
+        switch self {
+        case .builtInDefault: nil
+        case .explicitNonBluetooth(let uid), .explicitBluetoothHFP(let uid): uid
+        }
+    }
+}
+
 protocol IOSCaptureAudioSessionProxy: Sendable {
     var notificationObject: AnyObject? { get }
     func currentInputUID() -> String?
@@ -150,7 +168,7 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
     static let logger = Logger(subsystem: "com.semanticcraft.koe.ios", category: "capture")
 
     private struct ActiveSession {
-        let inputID: String
+        let preferredInputUID: String?
         let sampleRate: UInt32
         var currentInputUID: String
         let rebaser: CaptureTimestampRebaser
@@ -158,16 +176,24 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
         let failed: @Sendable (String) -> Void
     }
 
+    private struct DetachedResources {
+        let fence: AudioCallbackFence?
+        let engine: (any IOSCaptureEngine)?
+    }
+
     private let audioSession: IOSAudioSession
     private let sessionProxy: any IOSCaptureAudioSessionProxy
     private let center: NotificationCenter
     private let makeEngine: @Sendable () -> any IOSCaptureEngine
-    private let allowsBluetoothHFP: @Sendable (String) -> Bool
+    private let resolveRoute: @Sendable (String) -> IOSMicrophoneRoutePreference
     private let nowNanoseconds: @Sendable () throws -> UInt64
     private let reportError: @Sendable (String) -> Void
 
+    // Never hold lifecycleLock across AVAudioSession/AVAudioEngine/callback calls to prevent synchronous notification deadlocks.
     private let lifecycleLock = NSLock()
     private var state: IOSCaptureState = .idle
+    private var lifecycleGeneration: UInt64 = 0
+    private var isResuming = false
     private var engine: (any IOSCaptureEngine)?
     private var fence: AudioCallbackFence?
     private var activeSession: ActiveSession?
@@ -186,7 +212,9 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
         sessionProxy: any IOSCaptureAudioSessionProxy = SystemIOSCaptureAudioSessionProxy(),
         center: NotificationCenter = .default,
         makeEngine: @escaping @Sendable () -> any IOSCaptureEngine = { SystemIOSCaptureEngine() },
-        allowsBluetoothHFP: @escaping @Sendable (String) -> Bool = { _ in false },
+        resolveRoute: @escaping @Sendable (String) -> IOSMicrophoneRoutePreference = { inputID in
+            inputID.isEmpty ? .builtInDefault : .explicitNonBluetooth(uid: inputID)
+        },
         nowNanoseconds: @escaping @Sendable () throws -> UInt64 = { try HostAudioClock.nowNanoseconds() },
         reportError: @escaping @Sendable (String) -> Void
     ) {
@@ -194,7 +222,7 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
         self.sessionProxy = sessionProxy
         self.center = center
         self.makeEngine = makeEngine
-        self.allowsBluetoothHFP = allowsBluetoothHFP
+        self.resolveRoute = resolveRoute
         self.nowNanoseconds = nowNanoseconds
         self.reportError = reportError
     }
@@ -210,45 +238,48 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
         failed: @escaping @Sendable (String) -> Void
     ) throws -> UInt32 {
         stop()
-        let allowHFP = !inputID.isEmpty && allowsBluetoothHFP(inputID)
-        try audioSession.setActive(true, for: .microphone, allowBluetoothHFP: allowHFP)
+        let route = resolveRoute(inputID)
+        try audioSession.setActive(true, for: .microphone, allowBluetoothHFP: route.allowBluetoothHFP)
+        var startedEngine: (any IOSCaptureEngine)?
+        var startedFence: AudioCallbackFence?
         do {
-            try sessionProxy.setPreferredInput(uid: inputID.isEmpty ? nil : inputID)
+            try sessionProxy.setPreferredInput(uid: route.preferredInputUID)
             guard let inputUID = sessionProxy.currentInputUID(),
-                  inputID.isEmpty || inputUID == inputID else {
+                  route.preferredInputUID == nil || inputUID == route.preferredInputUID else {
                 throw CaptureError("所选输入设备未接通，请检查麦克风。")
             }
 
+            let newEngine = makeEngine()
+            startedEngine = newEngine
+            let rate = try newEngine.prepareSampleRate(expectedSampleRate: expectedSampleRate)
+            let session = ActiveSession(
+                preferredInputUID: route.preferredInputUID,
+                sampleRate: rate,
+                currentInputUID: inputUID,
+                rebaser: CaptureTimestampRebaser(rate: rate),
+                receive: receive,
+                failed: failed
+            )
+            let newFence = try startEngine(newEngine, active: session)
+            startedFence = newFence
+
             lifecycleLock.lock()
-            let startedRate: UInt32
-            do {
-                let newEngine = makeEngine()
-                let rate = try newEngine.prepareSampleRate(expectedSampleRate: expectedSampleRate)
-                let session = ActiveSession(
-                    inputID: inputID,
-                    sampleRate: rate,
-                    currentInputUID: inputUID,
-                    rebaser: CaptureTimestampRebaser(rate: rate),
-                    receive: receive,
-                    failed: failed
-                )
-                engine = newEngine
-                activeSession = session
-                needsEngineReconfigure = false
-                try startEngineLocked(newEngine, active: session)
-                installSessionObserversLocked()
-                observeConfigurationLocked(of: newEngine)
-                state = .running
-                startedRate = rate
-            } catch {
-                teardownLocked(nextState: .stopped)
-                lifecycleLock.unlock()
-                throw error
-            }
+            lifecycleGeneration &+= 1
+            engine = newEngine
+            fence = newFence
+            activeSession = session
+            isResuming = false
+            needsEngineReconfigure = false
+            installSessionObserversLocked()
+            observeConfigurationLocked(of: newEngine)
+            state = .running
             lifecycleLock.unlock()
-            return startedRate
+            return rate
         } catch {
             HostDiagnosticLog.shared.error(category: "ios_capture", event: "engine_start_failed", error: error)
+            startedFence?.closeAndWait()
+            startedEngine?.stop()
+            startedEngine?.removeTap()
             stop()
             throw error
         }
@@ -256,8 +287,9 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
 
     func stop() {
         lifecycleLock.lock()
-        teardownLocked(nextState: .stopped)
+        let resources = detachStateLocked(nextState: .stopped)
         lifecycleLock.unlock()
+        finishTeardown(resources)
         deactivateMicrophoneSession()
     }
 
@@ -316,46 +348,98 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
 
     private func handleInterruptionBegan() {
         lifecycleLock.lock()
+        if isResuming {
+            lifecycleGeneration &+= 1
+            isResuming = false
+            needsEngineReconfigure = false
+            activeSession?.rebaser.markInterrupted(at: try? nowNanoseconds())
+            lifecycleLock.unlock()
+            return
+        }
         guard state == .running, let active = activeSession else {
             lifecycleLock.unlock()
             return
         }
         state = .interruptedPaused
+        lifecycleGeneration &+= 1
         needsEngineReconfigure = false
         active.rebaser.markInterrupted(at: try? nowNanoseconds())
-        fence?.closeAndWait()
+        let fenceToClose = fence
         fence = nil
-        engine?.pause()
+        let engineToPause = engine
         lifecycleLock.unlock()
+
+        fenceToClose?.closeAndWait()
+        engineToPause?.pause()
         Self.logger.info("Microphone capture paused for audio session interruption")
     }
 
     private func handleInterruptionEnded(shouldResume: Bool) {
         lifecycleLock.lock()
-        guard state == .interruptedPaused, var active = activeSession else {
+        guard state == .interruptedPaused, !isResuming, let active = activeSession else {
             lifecycleLock.unlock()
             return
         }
         guard shouldResume else {
             let failed = active.failed
-            teardownLocked(nextState: .stopped)
+            let resources = detachStateLocked(nextState: .stopped)
             lifecycleLock.unlock()
+            finishTeardown(resources)
             deactivateMicrophoneSession()
             failed("麦克风采集被系统中断，已停止并保留此前收到的音频。")
             return
         }
+        isResuming = true
+        lifecycleGeneration &+= 1
+        let resumeGen = lifecycleGeneration
+        let existingEngine = needsEngineReconfigure ? nil : engine
+        needsEngineReconfigure = false
+        lifecycleLock.unlock()
+
         do {
             try audioSession.reactivate(for: .microphone)
-            try sessionProxy.setPreferredInput(uid: active.inputID.isEmpty ? nil : active.inputID)
+            try sessionProxy.setPreferredInput(uid: active.preferredInputUID)
             guard let resumedUID = sessionProxy.currentInputUID(),
-                  active.inputID.isEmpty || resumedUID == active.inputID else {
+                  active.preferredInputUID == nil || resumedUID == active.preferredInputUID else {
                 throw CaptureError("所选输入设备未接通，请检查麦克风。")
             }
-            active.currentInputUID = resumedUID
-            activeSession = active
-            try restartEngineLocked(for: active)
+
+            let (startedEngine, startedFence, didRebuild) = try startResumedEngine(
+                existingEngine: existingEngine,
+                active: active
+            )
+
+            lifecycleLock.lock()
+            guard lifecycleGeneration == resumeGen, state == .interruptedPaused, isResuming else {
+                let keepPaused = (state == .interruptedPaused)
+                lifecycleLock.unlock()
+                startedFence.closeAndWait()
+                if keepPaused {
+                    startedEngine.pause()
+                } else {
+                    startedEngine.stop()
+                    startedEngine.removeTap()
+                }
+                return
+            }
+            var updatedActive = active
+            updatedActive.currentInputUID = resumedUID
+            activeSession = updatedActive
+            fence = startedFence
+            let replacedEngine = didRebuild ? engine : nil
+            if didRebuild {
+                engine = startedEngine
+                observeConfigurationLocked(of: startedEngine)
+            }
             state = .running
+            isResuming = false
+            needsEngineReconfigure = false
             lifecycleLock.unlock()
+
+            if let replacedEngine, replacedEngine !== startedEngine {
+                replacedEngine.stop()
+                replacedEngine.removeTap()
+            }
             Self.logger.info("Microphone capture resumed after audio session interruption")
         } catch {
             HostDiagnosticLog.shared.error(
@@ -363,25 +447,35 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
                 event: "interruption_resume_failed",
                 error: error
             )
+            lifecycleLock.lock()
+            guard lifecycleGeneration == resumeGen, state == .interruptedPaused, isResuming else {
+                lifecycleLock.unlock()
+                return
+            }
             let failed = active.failed
-            teardownLocked(nextState: .stopped)
+            let resources = detachStateLocked(nextState: .stopped)
             lifecycleLock.unlock()
+            finishTeardown(resources)
             deactivateMicrophoneSession()
             failed("音频中断结束后恢复采集失败：\(error.localizedDescription)")
         }
     }
 
     private func handleRouteChange() {
+        let currentUID = sessionProxy.currentInputUID()
         var failure: (@Sendable (String) -> Void, String)?
+        var resources: DetachedResources?
 
         lifecycleLock.lock()
         switch state {
         case .interruptedPaused:
-            needsEngineReconfigure = true
+            if !isResuming {
+                needsEngineReconfigure = true
+            }
         case .running:
-            if let active = activeSession, sessionProxy.currentInputUID() != active.currentInputUID {
+            if let active = activeSession, currentUID != active.currentInputUID {
                 let failed = active.failed
-                teardownLocked(nextState: .stopped)
+                resources = detachStateLocked(nextState: .stopped)
                 failure = (failed, "麦克风输入设备发生变化，已停止并保留此前收到的音频。")
             }
         case .idle, .stopped:
@@ -389,6 +483,7 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
         }
         lifecycleLock.unlock()
 
+        if let resources { finishTeardown(resources) }
         if let (notify, message) = failure {
             deactivateMicrophoneSession()
             notify(message)
@@ -396,7 +491,9 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
     }
 
     private func handleConfigurationChange(for observedEngine: any IOSCaptureEngine) {
+        let running = observedEngine.isRunning
         var failure: (@Sendable (String) -> Void, String)?
+        var resources: DetachedResources?
 
         lifecycleLock.lock()
         guard engine === observedEngine else {
@@ -405,11 +502,13 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
         }
         switch state {
         case .interruptedPaused:
-            needsEngineReconfigure = true
+            if !isResuming {
+                needsEngineReconfigure = true
+            }
         case .running:
-            if !observedEngine.isRunning, let active = activeSession {
+            if !running, let active = activeSession {
                 let failed = active.failed
-                teardownLocked(nextState: .stopped)
+                resources = detachStateLocked(nextState: .stopped)
                 failure = (failed, "音频硬件配置改变，已停止采集并保留此前收到的音频。")
             }
         case .idle, .stopped:
@@ -417,19 +516,22 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
         }
         lifecycleLock.unlock()
 
+        if let resources { finishTeardown(resources) }
         if let (notify, message) = failure {
             deactivateMicrophoneSession()
             notify(message)
         }
     }
 
-    private func restartEngineLocked(for active: ActiveSession) throws {
+    private func startResumedEngine(
+        existingEngine: (any IOSCaptureEngine)?,
+        active: ActiveSession
+    ) throws -> (any IOSCaptureEngine, AudioCallbackFence, Bool) {
         active.rebaser.markResumed()
-        if !needsEngineReconfigure, let existing = engine {
+        if let existingEngine {
             do {
-                try startEngineLocked(existing, active: active)
-                needsEngineReconfigure = false
-                return
+                let resumedFence = try startEngine(existingEngine, active: active)
+                return (existingEngine, resumedFence, false)
             } catch {
                 HostDiagnosticLog.shared.warning(
                     category: "ios_capture",
@@ -438,27 +540,21 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
                 )
             }
         }
-        let rebuilt = replaceEngineLocked()
-        try startEngineLocked(rebuilt, active: active)
-        needsEngineReconfigure = false
-    }
-
-    private func replaceEngineLocked() -> any IOSCaptureEngine {
-        if let token = engineToken {
-            center.removeObserver(token)
-            engineToken = nil
+        let rebuilt = makeEngine()
+        do {
+            let rebuiltFence = try startEngine(rebuilt, active: active)
+            return (rebuilt, rebuiltFence, true)
+        } catch {
+            rebuilt.stop()
+            rebuilt.removeTap()
+            throw error
         }
-        fence?.closeAndWait()
-        fence = nil
-        engine?.stop()
-        engine?.removeTap()
-        let replacement = makeEngine()
-        engine = replacement
-        observeConfigurationLocked(of: replacement)
-        return replacement
     }
 
-    private func startEngineLocked(_ target: any IOSCaptureEngine, active: ActiveSession) throws {
+    private func startEngine(
+        _ target: any IOSCaptureEngine,
+        active: ActiveSession
+    ) throws -> AudioCallbackFence {
         let rate = try target.prepareSampleRate(expectedSampleRate: active.sampleRate)
         let newFence = AudioCallbackFence()
         target.installTap(
@@ -474,13 +570,20 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
                 failed(message)
             }
         )
-        fence = newFence
-        try target.start()
-        guard target.isRunning else { throw CaptureError("麦克风采集引擎未能保持运行。") }
+        do {
+            try target.start()
+            guard target.isRunning else { throw CaptureError("麦克风采集引擎未能保持运行。") }
+            return newFence
+        } catch {
+            newFence.closeAndWait()
+            throw error
+        }
     }
 
-    private func teardownLocked(nextState: IOSCaptureState) {
+    private func detachStateLocked(nextState: IOSCaptureState) -> DetachedResources {
         state = nextState
+        lifecycleGeneration &+= 1
+        isResuming = false
         activeSession = nil
         needsEngineReconfigure = false
         sessionTokens.forEach(center.removeObserver)
@@ -489,11 +592,16 @@ final class IOSAudioSource: MicrophoneSource, @unchecked Sendable {
             center.removeObserver(token)
             engineToken = nil
         }
-        fence?.closeAndWait()
+        let detached = DetachedResources(fence: fence, engine: engine)
         fence = nil
-        engine?.stop()
-        engine?.removeTap()
         engine = nil
+        return detached
+    }
+
+    private func finishTeardown(_ resources: DetachedResources) {
+        resources.fence?.closeAndWait()
+        resources.engine?.stop()
+        resources.engine?.removeTap()
     }
 
     private func deactivateMicrophoneSession() {

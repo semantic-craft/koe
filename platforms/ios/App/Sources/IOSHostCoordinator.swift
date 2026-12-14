@@ -23,7 +23,7 @@ final class IOSHostCoordinator {
     let wakeupScheduler = HostWakeupScheduler()
     private var interruptionObserver: NotificationToken?
     private var dayChangedObserver: NotificationToken?
-    private let explicitBluetoothInputID = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private let idleCaptureStudio = OSAllocatedUnfairLock<CaptureStudioSnapshot>(initialState: .empty)
     private static let shortTimerThresholdMs: UInt64 = 60_000
     private var scenePhase: ScenePhase = .background
     private var lastTick: TimeInterval?
@@ -53,13 +53,13 @@ final class IOSHostCoordinator {
         let bridge = bluetoothBridge ?? BluetoothBridge(store: store)
         bridge.store = store
         self.bluetoothBridge = bridge
-        let explicitBluetoothInputID = self.explicitBluetoothInputID
-        let initialBluetoothInputID = Self.explicitBluetoothInputID(for: store.snapshot.capture)
-        explicitBluetoothInputID.withLock { $0 = initialBluetoothInputID }
+        let idleCaptureStudio = self.idleCaptureStudio
+        let initialStudio = store.snapshot.capture
+        idleCaptureStudio.withLock { $0 = initialStudio }
         let microphone = source ?? IOSAudioSource(
             audioSession: audioSession,
-            allowsBluetoothHFP: { inputID in
-                !inputID.isEmpty && explicitBluetoothInputID.withLock { $0 == inputID }
+            resolveRoute: { inputID in
+                Self.resolveMicrophoneRoute(inputID: inputID, studio: idleCaptureStudio.withLock { $0 })
             }
         ) { [weak store] message in
             Task { @MainActor in store?.reportNativeError(message) }
@@ -106,8 +106,8 @@ final class IOSHostCoordinator {
         store.onSnapshotChanged = { [weak self] snapshot in
             guard let self else { return }
             if snapshot.capture.selectionMode != "active" {
-                let nextBluetoothInputID = Self.explicitBluetoothInputID(for: snapshot.capture)
-                self.explicitBluetoothInputID.withLock { $0 = nextBluetoothInputID }
+                let nextStudio = snapshot.capture
+                self.idleCaptureStudio.withLock { $0 = nextStudio }
             }
             nowPlaying.sync(snapshot)
             self.bluetoothBridge.syncWithRuntimeDevice(snapshot.device)
@@ -139,12 +139,18 @@ final class IOSHostCoordinator {
         rescheduleWakeup()
     }
 
-    nonisolated static func explicitBluetoothInputID(for studio: CaptureStudioSnapshot) -> String? {
-        guard studio.selectionMode == "manual", !studio.selectedInputId.isEmpty else { return nil }
-        guard studio.inputs.first(where: { $0.id == studio.selectedInputId })?.transport == "bluetooth" else {
-            return nil
+    nonisolated static func resolveMicrophoneRoute(
+        inputID: String,
+        studio: CaptureStudioSnapshot
+    ) -> IOSMicrophoneRoutePreference {
+        guard !inputID.isEmpty else { return .builtInDefault }
+        if studio.inputs.first(where: { $0.id == inputID })?.transport == "bluetooth" {
+            if studio.selectionMode == "manual", studio.selectedInputId == inputID {
+                return .explicitBluetoothHFP(uid: inputID)
+            }
+            return .builtInDefault
         }
-        return studio.selectedInputId
+        return .explicitNonBluetooth(uid: inputID)
     }
 
     private var isHostStreamingActive: Bool {

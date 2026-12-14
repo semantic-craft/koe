@@ -25,7 +25,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -76,6 +75,7 @@ class CapturingBluetoothLeScannerShadow : ShadowBluetoothLeScanner() {
 @Config(sdk = [35], shadows = [CapturingBluetoothLeScannerShadow::class])
 class AndroidBleScanFilterAndReconnectTest {
     private val expectedServiceUuid = ParcelUuid.fromString("020CF5DA-0000-1000-8000-00805F9B34FB")
+    private val expectedShortServiceUuid = ParcelUuid.fromString("0000F5DA-0000-1000-8000-00805F9B34FB")
 
     private class VirtualScheduler(var nowMs: Long = 1_000L) {
         data class Entry(
@@ -229,7 +229,7 @@ class AndroidBleScanFilterAndReconnectTest {
     }
 
     @Test
-    fun startScanAttachesNonEmptyD3200HardwareFilterAndOptionalSavedAddress() {
+    fun foregroundUnpairedDiscoveryStaysUnfilteredWhilePairedScanAttachesDualUuidHardwareFilters() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val manager = context.getSystemService(BluetoothManager::class.java)
         Shadows.shadowOf(manager.adapter).setState(BluetoothAdapter.STATE_ON)
@@ -239,49 +239,63 @@ class AndroidBleScanFilterAndReconnectTest {
         transport.startScan(null)
 
         assertEquals(1, CapturingBluetoothLeScannerShadow.startedScans.size)
-        val initialCall = CapturingBluetoothLeScannerShadow.startedScans.last()
-        val filters = initialCall.filters
-        assertNotNull("hardware ScanFilter list must never be null", filters)
-        assertFalse("hardware ScanFilter list must never be empty", filters.orEmpty().isEmpty())
-        assertTrue(
-            "ScanFilter must target D3200 service UUID $expectedServiceUuid",
-            filters.orEmpty().any { it.serviceUuid == expectedServiceUuid },
-        )
-        assertEquals(ScanSettings.SCAN_MODE_LOW_LATENCY, initialCall.settings?.scanMode)
+        val unpairedForeground = CapturingBluetoothLeScannerShadow.startedScans.last()
+        assertEquals(null, unpairedForeground.filters)
+        assertEquals(ScanSettings.SCAN_MODE_LOW_LATENCY, unpairedForeground.settings?.scanMode)
 
         transport.startScan("aa:bb:cc:dd:ee:ff", BleScanMode.FOREGROUND)
         assertEquals(2, CapturingBluetoothLeScannerShadow.startedScans.size)
-        val savedFilters = CapturingBluetoothLeScannerShadow.startedScans.last().filters.orEmpty()
+        val pairedCall = CapturingBluetoothLeScannerShadow.startedScans.last()
+        val savedFilters = pairedCall.filters.orEmpty()
         assertTrue(savedFilters.any { it.serviceUuid == expectedServiceUuid })
+        assertTrue(savedFilters.any { it.serviceUuid == expectedShortServiceUuid })
         assertTrue(savedFilters.any { it.deviceAddress == "AA:BB:CC:DD:EE:FF" })
+        assertEquals(ScanSettings.SCAN_MODE_LOW_LATENCY, pairedCall.settings?.scanMode)
 
         transport.startScan("not-a-mac", BleScanMode.FOREGROUND)
         val invalidAddressFilters = CapturingBluetoothLeScannerShadow.startedScans.last().filters.orEmpty()
-        assertEquals(1, invalidAddressFilters.size)
-        assertEquals(expectedServiceUuid, invalidAddressFilters.single().serviceUuid)
+        assertEquals(2, invalidAddressFilters.size)
+        assertTrue(invalidAddressFilters.any { it.serviceUuid == expectedServiceUuid })
+        assertTrue(invalidAddressFilters.any { it.serviceUuid == expectedShortServiceUuid })
     }
 
     @Test
-    fun screenOffAndBackgroundReconnectScansUseCompliantBalancedModeWithHardwareFilter() {
+    fun screenOffAndBackgroundReconnectScansUseCompliantBalancedModeWithDualUuidHardwareFilters() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val manager = context.getSystemService(BluetoothManager::class.java)
         Shadows.shadowOf(manager.adapter).setState(BluetoothAdapter.STATE_ON)
         Shadows.shadowOf(context.getSystemService(PowerManager::class.java)).turnScreenOn(false)
 
         val transport = SystemAndroidBleTransport(context, hasPermissions = { true })
-        transport.startScan("AA:BB:CC:DD:EE:FF")
+        transport.startScan(null)
 
         assertEquals(1, CapturingBluetoothLeScannerShadow.startedScans.size)
-        val screenOffScan = CapturingBluetoothLeScannerShadow.startedScans.single()
-        assertFalse(screenOffScan.filters.orEmpty().isEmpty())
-        assertTrue(screenOffScan.filters.orEmpty().any { it.serviceUuid == expectedServiceUuid })
-        assertEquals(ScanSettings.SCAN_MODE_BALANCED, screenOffScan.settings?.scanMode)
+        val screenOffUnpaired = CapturingBluetoothLeScannerShadow.startedScans.last()
+        assertFalse(screenOffUnpaired.filters.orEmpty().isEmpty())
+        assertTrue(screenOffUnpaired.filters.orEmpty().any { it.serviceUuid == expectedServiceUuid })
+        assertTrue(screenOffUnpaired.filters.orEmpty().any { it.serviceUuid == expectedShortServiceUuid })
+        assertEquals(ScanSettings.SCAN_MODE_BALANCED, screenOffUnpaired.settings?.scanMode)
+
+        transport.startScan("AA:BB:CC:DD:EE:FF")
+        val screenOffPaired = CapturingBluetoothLeScannerShadow.startedScans.last()
+        assertTrue(screenOffPaired.filters.orEmpty().any { it.serviceUuid == expectedServiceUuid })
+        assertTrue(screenOffPaired.filters.orEmpty().any { it.serviceUuid == expectedShortServiceUuid })
+        assertTrue(screenOffPaired.filters.orEmpty().any { it.deviceAddress == "AA:BB:CC:DD:EE:FF" })
+        assertEquals(ScanSettings.SCAN_MODE_BALANCED, screenOffPaired.settings?.scanMode)
 
         Shadows.shadowOf(context.getSystemService(PowerManager::class.java)).turnScreenOn(true)
+        transport.startScan(null, BleScanMode.BACKGROUND_RECONNECT)
+        val backgroundReconnectUnpaired = CapturingBluetoothLeScannerShadow.startedScans.last()
+        assertTrue(backgroundReconnectUnpaired.filters.orEmpty().any { it.serviceUuid == expectedServiceUuid })
+        assertTrue(backgroundReconnectUnpaired.filters.orEmpty().any { it.serviceUuid == expectedShortServiceUuid })
+        assertEquals(ScanSettings.SCAN_MODE_BALANCED, backgroundReconnectUnpaired.settings?.scanMode)
+
         transport.startScan("AA:BB:CC:DD:EE:FF", BleScanMode.BACKGROUND_RECONNECT)
-        val backgroundReconnectScan = CapturingBluetoothLeScannerShadow.startedScans.last()
-        assertTrue(backgroundReconnectScan.filters.orEmpty().any { it.serviceUuid == expectedServiceUuid })
-        assertEquals(ScanSettings.SCAN_MODE_BALANCED, backgroundReconnectScan.settings?.scanMode)
+        val backgroundReconnectPaired = CapturingBluetoothLeScannerShadow.startedScans.last()
+        assertTrue(backgroundReconnectPaired.filters.orEmpty().any { it.serviceUuid == expectedServiceUuid })
+        assertTrue(backgroundReconnectPaired.filters.orEmpty().any { it.serviceUuid == expectedShortServiceUuid })
+        assertTrue(backgroundReconnectPaired.filters.orEmpty().any { it.deviceAddress == "AA:BB:CC:DD:EE:FF" })
+        assertEquals(ScanSettings.SCAN_MODE_BALANCED, backgroundReconnectPaired.settings?.scanMode)
     }
 
     @Test

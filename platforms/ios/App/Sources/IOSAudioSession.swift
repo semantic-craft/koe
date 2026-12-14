@@ -45,13 +45,13 @@ final class IOSAudioSession: Sendable {
         setSystemActive = setActive
     }
 
-    // Input discovery needs a recording category when idle. Never change an owned route.
+    // Idle discovery enables HFP without activating the session so Bluetooth headsets stay listed in availableInputs without altering an owned route.
     func prepareInputDiscovery() throws -> Bool {
         transitionLock.lock()
         defer { transitionLock.unlock() }
         let current = state.withLock { $0 }
         guard current.owners != [.playback] else { return false }
-        if current.owners.isEmpty { try configure(microphone: true, allowBluetoothHFP: false) }
+        if current.owners.isEmpty { try configure(microphone: true, allowBluetoothHFP: true) }
         return true
     }
 

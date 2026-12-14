@@ -143,7 +143,7 @@ class SystemAndroidBleTransport(
             activeScanner = scanner
             activeScanCallback = callback
         }
-        val filters = buildScanFilters(savedAddress)
+        val filters = resolveScanFilters(savedAddress, scanMode)
         val settings = buildScanSettings(scanMode)
         try {
             scanner.startScan(filters, settings, callback)
@@ -158,11 +158,23 @@ class SystemAndroidBleTransport(
         }
     }
 
-    // Android 8.1+ blocks unfiltered BLE scans while the screen is off.
+    // Android 8.1+ blocks unfiltered BLE scans while the screen is off; keep foreground unpaired discovery unfiltered for name/manufacturer-data pairing.
+    internal fun resolveScanFilters(savedAddress: String?, scanMode: BleScanMode): List<ScanFilter>? {
+        if (scanMode == BleScanMode.FOREGROUND && isScreenInteractive() && savedAddress.isNullOrBlank()) {
+            return null
+        }
+        return buildScanFilters(savedAddress)
+    }
+
     internal fun buildScanFilters(savedAddress: String?): List<ScanFilter> = buildList {
         add(
             ScanFilter.Builder()
                 .setServiceUuid(ParcelUuid.fromString(D3200_SERVICE_UUID))
+                .build(),
+        )
+        add(
+            ScanFilter.Builder()
+                .setServiceUuid(ParcelUuid.fromString(D3200_SHORT_SERVICE_UUID))
                 .build(),
         )
         val normalizedAddress = savedAddress?.trim()?.uppercase(Locale.ROOT)
@@ -530,6 +542,7 @@ class SystemAndroidBleTransport(
     }
 
     companion object {
+        internal const val D3200_SHORT_SERVICE_UUID = "0000f5da-0000-1000-8000-00805f9b34fb"
         private const val DEFAULT_NAME = "soundcore Work"
         private const val ERR_UNAUTHORIZED = "请在系统设置中允许 Koe 使用蓝牙。"
         private const val ERR_POWERED_OFF = "蓝牙已关闭，请在系统设置中打开。"

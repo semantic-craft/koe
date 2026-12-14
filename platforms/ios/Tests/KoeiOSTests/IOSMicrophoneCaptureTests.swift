@@ -10,6 +10,7 @@ final class FakeCaptureEngine: IOSCaptureEngine, @unchecked Sendable {
     var notificationObject: AnyObject? { notificationToken }
     var sampleRate: UInt32 = 16_000
     var failStartError: Error?
+    var onStartHook: (@Sendable (FakeCaptureEngine) -> Void)?
     private var _isRunning = false
     private var _startCount = 0
     private var _pauseCount = 0
@@ -84,14 +85,18 @@ final class FakeCaptureEngine: IOSCaptureEngine, @unchecked Sendable {
     }
 
     func start() throws {
+        let hook: (@Sendable (FakeCaptureEngine) -> Void)?
         lock.lock()
-        defer { lock.unlock() }
         _startCount += 1
         if let error = failStartError {
             _isRunning = false
+            lock.unlock()
             throw error
         }
         _isRunning = true
+        hook = onStartHook
+        lock.unlock()
+        hook?(self)
     }
 
     func pause() {
@@ -114,8 +119,22 @@ final class FakeCaptureAudioSessionProxy: IOSCaptureAudioSessionProxy, @unchecke
     private var _currentUID: String? = "phone"
     private var _availableUIDs: Set<String> = ["phone"]
     private var _preferredUIDs: [String?] = []
+    private var _onSetPreferredInput: (@Sendable (String?) -> Void)?
 
     var notificationObject: AnyObject? { AVAudioSession.sharedInstance() }
+
+    var onSetPreferredInput: (@Sendable (String?) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onSetPreferredInput
+        }
+        set {
+            lock.lock()
+            _onSetPreferredInput = newValue
+            lock.unlock()
+        }
+    }
 
     var currentUID: String? {
         get {
@@ -153,15 +172,21 @@ final class FakeCaptureAudioSessionProxy: IOSCaptureAudioSessionProxy, @unchecke
     func currentInputUID() -> String? { currentUID }
 
     func setPreferredInput(uid: String?) throws {
+        let hook: (@Sendable (String?) -> Void)?
         lock.lock()
-        defer { lock.unlock() }
         if let uid, !uid.isEmpty, !_availableUIDs.contains(uid) {
+            lock.unlock()
             throw CaptureError("所选输入设备已不可用，请重新选择。")
         }
         _preferredUIDs.append(uid)
         if let uid, !uid.isEmpty {
             _currentUID = uid
+        } else {
+            _currentUID = "phone"
         }
+        hook = _onSetPreferredInput
+        lock.unlock()
+        hook?(uid)
     }
 }
 
@@ -178,7 +203,7 @@ final class TestMicrophone: MicrophoneSource, @unchecked Sendable {
     let recordedActivations = OSAllocatedUnfairLock<[Bool]>(initialState: [])
     let createdEngines = OSAllocatedUnfairLock<[FakeCaptureEngine]>(initialState: [])
     let failAllStarts = OSAllocatedUnfairLock<Error?>(initialState: nil)
-    private let allowsBluetoothHFP: @Sendable (String) -> Bool
+    private let resolveRoute: @Sendable (String) -> IOSMicrophoneRoutePreference
     private var audioSource: IOSAudioSource?
 
     var activeEngine: FakeCaptureEngine? { createdEngines.withLock { $0.last } }
@@ -186,8 +211,12 @@ final class TestMicrophone: MicrophoneSource, @unchecked Sendable {
     var captureState: IOSCaptureState { audioSource?.captureState ?? .idle }
     var receive: (@Sendable (CapturedPCM) -> Void)? { activeEngine?.onBuffer }
 
-    init(allowsBluetoothHFP: @escaping @Sendable (String) -> Bool = { _ in false }) {
-        self.allowsBluetoothHFP = allowsBluetoothHFP
+    init(
+        resolveRoute: @escaping @Sendable (String) -> IOSMicrophoneRoutePreference = { inputID in
+            inputID.isEmpty ? .builtInDefault : .explicitNonBluetooth(uid: inputID)
+        }
+    ) {
+        self.resolveRoute = resolveRoute
     }
 
     func requestPermission(_ completion: @escaping @Sendable (Bool) -> Void) {
@@ -214,7 +243,7 @@ final class TestMicrophone: MicrophoneSource, @unchecked Sendable {
                 createdEngines.withLock { $0.append(engine) }
                 return engine
             },
-            allowsBluetoothHFP: allowsBluetoothHFP,
+            resolveRoute: resolveRoute,
             nowNanoseconds: { [weak self] in self?.clockNs ?? 0 },
             reportError: { _ in }
         )
@@ -561,43 +590,126 @@ final class IOSMicrophoneCaptureTests: XCTestCase {
             canStart: true,
             inputs: studioWithBuiltIn.inputs
         )
-        XCTAssertNil(IOSHostCoordinator.explicitBluetoothInputID(for: studioWithBuiltIn))
-        XCTAssertNil(IOSHostCoordinator.explicitBluetoothInputID(for: studioAutoBluetooth))
-        XCTAssertEqual(IOSHostCoordinator.explicitBluetoothInputID(for: studioManualBluetooth), "airpods-hfp")
+        XCTAssertEqual(
+            IOSHostCoordinator.resolveMicrophoneRoute(inputID: "phone", studio: studioWithBuiltIn),
+            .explicitNonBluetooth(uid: "phone")
+        )
+        XCTAssertEqual(
+            IOSHostCoordinator.resolveMicrophoneRoute(inputID: studioAutoBluetooth.selectedInputId, studio: studioAutoBluetooth),
+            .builtInDefault
+        )
+        XCTAssertEqual(
+            IOSHostCoordinator.resolveMicrophoneRoute(inputID: studioManualBluetooth.selectedInputId, studio: studioManualBluetooth),
+            .explicitBluetoothHFP(uid: "airpods-hfp")
+        )
 
-        let explicitBluetoothID = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let activeStudio = OSAllocatedUnfairLock<CaptureStudioSnapshot>(initialState: studioAutoBluetooth)
         let source = IOSAudioSource(
             audioSession: audioSession,
             sessionProxy: proxy,
             center: center,
             makeEngine: { FakeCaptureEngine() },
-            allowsBluetoothHFP: { inputID in
-                !inputID.isEmpty && explicitBluetoothID.withLock { $0 == inputID }
+            resolveRoute: { inputID in
+                IOSHostCoordinator.resolveMicrophoneRoute(inputID: inputID, studio: activeStudio.withLock { $0 })
             },
             reportError: { _ in }
         )
 
-        _ = try source.start(inputID: "", expectedSampleRate: nil, receive: { _ in }, failed: { _ in })
+        proxy.availableUIDs = ["phone"]
+        proxy.currentUID = "phone"
+        _ = try source.start(inputID: studioAutoBluetooth.selectedInputId, expectedSampleRate: nil, receive: { _ in }, failed: { _ in })
         let builtInOptions = try XCTUnwrap(recordedOptions.withLock { $0.last })
         XCTAssertTrue(builtInOptions.contains(.defaultToSpeaker))
         XCTAssertTrue(builtInOptions.contains(.allowBluetoothA2DP))
         XCTAssertFalse(builtInOptions.contains(.allowBluetoothHFP))
+        XCTAssertNil(proxy.preferredUIDs.last ?? nil)
         source.stop()
 
-        explicitBluetoothID.withLock { $0 = IOSHostCoordinator.explicitBluetoothInputID(for: studioManualBluetooth) }
-        _ = try source.start(inputID: "airpods-hfp", expectedSampleRate: nil, receive: { _ in }, failed: { _ in })
+        proxy.availableUIDs = ["phone", "airpods-hfp"]
+        activeStudio.withLock { $0 = studioManualBluetooth }
+        _ = try source.start(inputID: studioManualBluetooth.selectedInputId, expectedSampleRate: nil, receive: { _ in }, failed: { _ in })
         let bluetoothOptions = try XCTUnwrap(recordedOptions.withLock { $0.last })
         XCTAssertTrue(bluetoothOptions.contains(.defaultToSpeaker))
         XCTAssertTrue(bluetoothOptions.contains(.allowBluetoothA2DP))
         XCTAssertTrue(bluetoothOptions.contains(.allowBluetoothHFP))
+        XCTAssertEqual(proxy.preferredUIDs.last ?? nil, "airpods-hfp")
         source.stop()
 
-        explicitBluetoothID.withLock { $0 = nil }
+        activeStudio.withLock { $0 = studioWithBuiltIn }
+        proxy.availableUIDs = ["phone"]
         proxy.currentUID = "phone"
         _ = try source.start(inputID: "phone", expectedSampleRate: nil, receive: { _ in }, failed: { _ in })
         let revertedOptions = try XCTUnwrap(recordedOptions.withLock { $0.last })
         XCTAssertFalse(revertedOptions.contains(.allowBluetoothHFP))
         XCTAssertTrue(revertedOptions.contains(.allowBluetoothA2DP))
+        XCTAssertEqual(proxy.preferredUIDs.last ?? nil, "phone")
+        source.stop()
+    }
+
+    func testInterruptionResumeHandlesSynchronousRouteAndConfigurationNotificationsWithoutDeadlocking() async throws {
+        let recordedActivations = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+        let audioSession = IOSAudioSession(
+            setCategory: { _, _, _ in },
+            setActive: { active in recordedActivations.withLock { $0.append(active) } }
+        )
+        let proxy = FakeCaptureAudioSessionProxy()
+        let center = NotificationCenter()
+        let engineBox = OSAllocatedUnfairLock<FakeCaptureEngine?>(initialState: nil)
+        let received = OSAllocatedUnfairLock<[CapturedPCM]>(initialState: [])
+        let failures = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+        let source = IOSAudioSource(
+            audioSession: audioSession,
+            sessionProxy: proxy,
+            center: center,
+            makeEngine: {
+                let engine = FakeCaptureEngine()
+                engineBox.withLock { $0 = engine }
+                return engine
+            },
+            nowNanoseconds: { 1_000_000_000 },
+            reportError: { _ in }
+        )
+
+        _ = try source.start(
+            inputID: "",
+            expectedSampleRate: nil,
+            receive: { pcm in received.withLock { $0.append(pcm) } },
+            failed: { message in failures.withLock { $0.append(message) } }
+        )
+        let engine = try XCTUnwrap(engineBox.withLock { $0 })
+        engine.onBuffer?(CapturedPCM(samples: [1, 2], capturedStartNs: 1_000_000_000))
+
+        let session = AVAudioSession.sharedInstance()
+        center.post(name: AVAudioSession.interruptionNotification, object: session, userInfo: [
+            AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue,
+        ])
+        XCTAssertEqual(source.captureState, .interruptedPaused)
+
+        proxy.onSetPreferredInput = { _ in
+            center.post(name: AVAudioSession.routeChangeNotification, object: session)
+        }
+        engine.onStartHook = { startedEngine in
+            center.post(name: .AVAudioEngineConfigurationChange, object: startedEngine.notificationObject)
+        }
+
+        let completed = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            center.post(name: AVAudioSession.interruptionNotification, object: session, userInfo: [
+                AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.ended.rawValue,
+                AVAudioSessionInterruptionOptionKey: AVAudioSession.InterruptionOptions.shouldResume.rawValue,
+            ])
+            completed.signal()
+        }
+
+        let waitResult = completed.wait(timeout: .now() + .seconds(2))
+        XCTAssertEqual(waitResult, .success, "synchronous route/config notifications during resume must not deadlock")
+        guard waitResult == .success else { return }
+
+        XCTAssertEqual(source.captureState, .running)
+        XCTAssertTrue(failures.withLock { $0.isEmpty })
+        engine.onBuffer?(CapturedPCM(samples: [3, 4], capturedStartNs: 10_000_000_000))
+        XCTAssertEqual(received.withLock { $0.map(\.samples) }, [[1, 2], [3, 4]])
         source.stop()
     }
 
