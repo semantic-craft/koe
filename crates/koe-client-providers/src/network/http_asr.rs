@@ -374,13 +374,15 @@ pub(super) async fn transcribe_deepseek(
     Ok(ProviderOutput::Transcript { segments })
 }
 
-pub(super) async fn transcribe_qwen_flash(
-    config: &ProviderConfig,
-    pcm16: Vec<u8>,
-) -> Result<ProviderOutput, String> {
-    let (duration_ms, data_uri) = prepare_qwen_flash_data_uri(pcm16).await?;
-    let client = build_http_client()?;
-    let mut req = client.post(&config.endpoint).json(&json!({
+fn qwen_flash_request_body(config: &ProviderConfig, data_uri: &str) -> Value {
+    let mut parameters = json!({
+        "format": "wav",
+        "speaker_diarization_enabled": true
+    });
+    if let Some(vocab) = super::qwen_vocabulary_object(&config.vocabulary) {
+        parameters["vocabulary"] = Value::Object(vocab);
+    }
+    json!({
         "model": config.model,
         "input": {
             "messages": [
@@ -390,11 +392,19 @@ pub(super) async fn transcribe_qwen_flash(
                 }
             ]
         },
-        "parameters": {
-            "format": "wav",
-            "speaker_diarization_enabled": true
-        }
-    }));
+        "parameters": parameters
+    })
+}
+
+pub(super) async fn transcribe_qwen_flash(
+    config: &ProviderConfig,
+    pcm16: Vec<u8>,
+) -> Result<ProviderOutput, String> {
+    let (duration_ms, data_uri) = prepare_qwen_flash_data_uri(pcm16).await?;
+    let client = build_http_client()?;
+    let mut req = client
+        .post(&config.endpoint)
+        .json(&qwen_flash_request_body(config, &data_uri));
     if !config.api_key.trim().is_empty() {
         req = req.bearer_auth(&config.api_key);
     }
@@ -564,6 +574,20 @@ async fn upload_wav_to_oss(
     Ok(format!("oss://{}", prepared.obj_key))
 }
 
+fn qwen_filetrans_request_body(config: &ProviderConfig, oss_url: &str) -> Value {
+    let mut parameters = json!({
+        "diarization_enabled": true
+    });
+    if let Some(vocab) = super::qwen_vocabulary_object(&config.vocabulary) {
+        parameters["vocabulary"] = Value::Object(vocab);
+    }
+    json!({
+        "model": config.model,
+        "input": { "file_url": oss_url },
+        "parameters": parameters
+    })
+}
+
 async fn submit_filetrans_task(
     client: &reqwest::Client,
     config: &ProviderConfig,
@@ -573,13 +597,7 @@ async fn submit_filetrans_task(
         .post(&config.endpoint)
         .header("X-DashScope-Async", "enable")
         .header("X-DashScope-OssResourceResolve", "enable")
-        .json(&json!({
-            "model": config.model,
-            "input": { "file_url": oss_url },
-            "parameters": {
-                "diarization_enabled": true
-            }
-        }));
+        .json(&qwen_filetrans_request_body(config, oss_url));
     if !config.api_key.trim().is_empty() {
         submit_req = submit_req.bearer_auth(&config.api_key);
     }
@@ -956,5 +974,349 @@ mod tests {
                 .expect_err("cancelled blocking task must return structured error");
             assert!(err.contains("取消"));
         });
+    }
+
+    fn five_minute_35_percent_speech_pcm16() -> (Vec<u8>, Vec<(u64, u64)>) {
+        use std::f64::consts::PI;
+        let speech_ms = 10_500u64;
+        let pause_ms = 19_500u64;
+        let speech_samples = (speech_ms as usize) * 16;
+        let mut speech = Vec::with_capacity(speech_samples * 2);
+        for i in 0..speech_samples {
+            let t = i as f64 / 16_000.0;
+            let sample = (9_000.0 * (2.0 * PI * 440.0 * t).sin()).round() as i16;
+            speech.extend_from_slice(&sample.to_le_bytes());
+        }
+        let silence = vec![0u8; (pause_ms as usize) * 32];
+        let mut pcm = Vec::with_capacity(300_000 * 32);
+        let mut spans = Vec::with_capacity(10);
+        for i in 0..10u64 {
+            let orig_start = i * (speech_ms + pause_ms);
+            spans.push((orig_start, orig_start + speech_ms));
+            pcm.extend_from_slice(&speech);
+            pcm.extend_from_slice(&silence);
+        }
+        (pcm, spans)
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        use std::io::Read;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 8192];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        loop {
+            let n = stream.read(&mut buf).expect("read http");
+            assert!(n > 0, "unexpected EOF");
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
+                    content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    header_end = Some(pos + 4);
+                }
+            }
+            if let Some(start) = header_end {
+                if raw.len() >= start + content_length {
+                    let head = String::from_utf8_lossy(&raw[..start - 4]).into_owned();
+                    let body = raw[start..start + content_length].to_vec();
+                    return (head, body);
+                }
+            }
+        }
+    }
+
+    fn wait_http_pool(pool: &mut crate::network::ProviderPool) -> crate::network::ProviderEvent {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(event) = pool.poll().pop() {
+                return event;
+            }
+            assert!(std::time::Instant::now() < deadline, "http pool timeout");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn qwen_http_request_builders_omit_vocabulary_when_empty() {
+        let cfg = ProviderConfig::new(
+            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+                .into(),
+            "qwen-audio-3.1-asr-flash".into(),
+            "key".into(),
+        )
+        .with_vocabulary(&[]);
+        let flash = qwen_flash_request_body(&cfg, "data:audio/wav;base64,AA==");
+        assert!(flash["parameters"].get("vocabulary").is_none());
+        let filetrans = qwen_filetrans_request_body(&cfg, "oss://bucket/a.wav");
+        assert!(filetrans["parameters"].get("vocabulary").is_none());
+    }
+
+    #[test]
+    fn qwen_flash_http_squeezes_five_minute_audio_injects_vocab_and_remaps_zero_drift() {
+        use std::io::Write;
+        let (pcm16, expected_spans) = five_minute_35_percent_speech_pcm16();
+        let orig_wav = pcm16_to_wav(&pcm16).expect("orig wav");
+        let wav_path =
+            std::env::temp_dir().join(format!("koe-flash-squeeze-{}.wav", uuid::Uuid::new_v4()));
+        std::fs::write(&wav_path, &orig_wav).expect("write wav");
+        let orig_b64_len = encode_base64(&orig_wav).len();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let endpoint = format!(
+            "http://{}/api/v1/services/aigc/multimodal-generation/generation",
+            listener.local_addr().expect("addr")
+        );
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let (_head, body) = read_http_request(&mut stream);
+            let req: Value = serde_json::from_slice(&body).expect("json");
+            let vocab = req["parameters"]["vocabulary"]
+                .as_object()
+                .expect("parameters.vocabulary object");
+            assert_eq!(vocab.len(), 200, "oversized vocabulary must cap at 200 terms");
+            assert_eq!(vocab.get("Koe"), Some(&json!(4)));
+
+            let data_uri = req["input"]["messages"][0]["content"][0]["audio"]
+                .as_str()
+                .expect("audio data uri");
+            let sent_b64_len = data_uri
+                .strip_prefix("data:audio/wav;base64,")
+                .expect("data uri prefix")
+                .len();
+
+            let sentences: Vec<Value> = (0..10u64)
+                .map(|i| {
+                    let sq_start = i * 11_000;
+                    let sq_end = sq_start + 10_500;
+                    json!({
+                        "begin_time": sq_start,
+                        "end_time": sq_end,
+                        "text": format!("flash-utterance-{i}"),
+                        "speaker_id": 0
+                    })
+                })
+                .collect();
+            let resp = json!({ "output": { "sentences": sentences } }).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            )
+            .expect("write resp");
+            sent_b64_len
+        });
+
+        let mut oversized_vocab: Vec<String> = vec![" Koe ".into(), "Koe".into(), String::new()];
+        oversized_vocab.extend((0..240).map(|i| format!("Term-{i:03}")));
+        let mut pool = crate::network::ProviderPool::new().expect("pool");
+        pool.submit(
+            crate::network::ProviderLane::Audio,
+            crate::network::ProviderRequest {
+                operation_id: 902,
+                record_id: "rec-flash-squeeze".into(),
+                config: ProviderConfig::new(
+                    endpoint,
+                    "qwen-audio-3.1-asr-flash".into(),
+                    "unit-key".into(),
+                )
+                .with_asr_mode(crate::network::AsrTransportMode::DashScopeFlashHttp)
+                .with_vocabulary(&oversized_vocab),
+                task: crate::network::ProviderTask::TranscribePcm16 { pcm16 },
+                timeout: Duration::from_secs(15),
+            },
+        )
+        .expect("submit");
+
+        let event = wait_http_pool(&mut pool);
+        let sent_b64_len = server.join().expect("server");
+        let reduction = 1.0 - (sent_b64_len as f64 / orig_b64_len as f64);
+        assert!(
+            reduction >= 0.55,
+            "expected >= 55% HTTP Flash payload reduction, got {:.2}% (sent_b64={sent_b64_len}, orig_b64={orig_b64_len})",
+            reduction * 100.0
+        );
+
+        let ProviderOutput::Transcript { segments } = event.result.expect("transcript") else {
+            panic!("expected transcript");
+        };
+        assert_eq!(segments.len(), 10);
+        for (idx, (seg, &(expected_start, expected_end))) in
+            segments.iter().zip(expected_spans.iter()).enumerate()
+        {
+            assert_eq!(seg.start_ms, expected_start, "utterance {idx} start drifted");
+            assert_eq!(seg.end_ms, expected_end, "utterance {idx} end drifted");
+        }
+
+        assert_eq!(
+            std::fs::read(&wav_path).expect("read after"),
+            orig_wav,
+            "on-disk WAV file must not be modified"
+        );
+        let _ = std::fs::remove_file(wav_path);
+    }
+
+    #[test]
+    fn qwen_filetrans_http_squeezes_five_minute_audio_injects_vocab_and_remaps_zero_drift() {
+        use std::io::Write;
+        let (pcm16, expected_spans) = five_minute_35_percent_speech_pcm16();
+        let orig_wav_bytes = pcm16.len() + 44;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        let endpoint = format!("{origin}/api/v1/services/audio/asr/transcription");
+        let origin_srv = origin.clone();
+
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().expect("policy");
+            let (_h1, _) = read_http_request(&mut s1);
+            let pol = json!({
+                "data": {
+                    "upload_host": format!("{origin_srv}/oss"),
+                    "oss_access_key_id": "ak",
+                    "signature": "sig",
+                    "policy": "pol",
+                    "upload_dir": "dashscope-instant/test",
+                    "x_oss_object_acl": "private",
+                    "x_oss_forbid_overwrite": "true"
+                }
+            })
+            .to_string();
+            write!(
+                s1,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                pol.len(),
+                pol
+            )
+            .expect("write policy");
+
+            let (mut s2, _) = listener.accept().expect("oss");
+            let (_h2, body2) = read_http_request(&mut s2);
+            let riff_pos = body2
+                .windows(4)
+                .position(|w| w == b"RIFF")
+                .expect("RIFF header in OSS upload");
+            let uploaded_wav_len =
+                u32::from_le_bytes(body2[riff_pos + 4..riff_pos + 8].try_into().expect("riff size"))
+                    as usize
+                    + 8;
+            write!(
+                s2,
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .expect("write oss");
+
+            let (mut s3, _) = listener.accept().expect("submit");
+            let (_h3, body3) = read_http_request(&mut s3);
+            let req3: Value = serde_json::from_slice(&body3).expect("submit json");
+            let vocab = req3["parameters"]["vocabulary"]
+                .as_object()
+                .expect("filetrans parameters.vocabulary");
+            assert_eq!(vocab.get("Kido Kantai"), Some(&json!(4)));
+            assert_eq!(vocab.get("Kotone"), Some(&json!(4)));
+            let sub = json!({"output": {"task_id": "task-sq-1", "task_status": "PENDING"}})
+                .to_string();
+            write!(
+                s3,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sub.len(),
+                sub
+            )
+            .expect("write submit");
+
+            let (mut s4, _) = listener.accept().expect("poll");
+            let (_h4, _) = read_http_request(&mut s4);
+            let poll_resp = json!({
+                "output": {
+                    "task_status": "SUCCEEDED",
+                    "results": [{"transcription_url": format!("{origin_srv}/result.json")}]
+                }
+            })
+            .to_string();
+            write!(
+                s4,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                poll_resp.len(),
+                poll_resp
+            )
+            .expect("write poll");
+
+            let (mut s5, _) = listener.accept().expect("result");
+            let (_h5, _) = read_http_request(&mut s5);
+            let sentences: Vec<Value> = (0..10u64)
+                .map(|i| {
+                    let sq_start = i * 11_000;
+                    let sq_end = sq_start + 10_500;
+                    json!({
+                        "begin_time": sq_start,
+                        "end_time": sq_end,
+                        "text": format!("ft-utterance-{i}"),
+                        "speaker_id": 1
+                    })
+                })
+                .collect();
+            let res = json!({
+                "transcripts": [{ "channel_id": 0, "sentences": sentences }]
+            })
+            .to_string();
+            write!(
+                s5,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                res.len(),
+                res
+            )
+            .expect("write result");
+            uploaded_wav_len
+        });
+
+        let vocab = vec!["Kido Kantai".into(), "Kotone".into()];
+        let mut pool = crate::network::ProviderPool::new().expect("pool");
+        pool.submit(
+            crate::network::ProviderLane::Audio,
+            crate::network::ProviderRequest {
+                operation_id: 903,
+                record_id: "rec-ft-squeeze".into(),
+                config: ProviderConfig::new(
+                    endpoint,
+                    "qwen-audio-3.1-asr-flash-filetrans".into(),
+                    "unit-key".into(),
+                )
+                .with_asr_mode(crate::network::AsrTransportMode::DashScopeFiletransHttp)
+                .with_vocabulary(&vocab),
+                task: crate::network::ProviderTask::TranscribePcm16 { pcm16 },
+                timeout: Duration::from_secs(15),
+            },
+        )
+        .expect("submit");
+
+        let event = wait_http_pool(&mut pool);
+        let uploaded_wav_len = server.join().expect("server");
+        let reduction = 1.0 - (uploaded_wav_len as f64 / orig_wav_bytes as f64);
+        assert!(
+            reduction >= 0.55,
+            "expected >= 55% Filetrans WAV reduction, got {:.2}% (uploaded={uploaded_wav_len}, orig={orig_wav_bytes})",
+            reduction * 100.0
+        );
+
+        let ProviderOutput::Transcript { segments } = event.result.expect("transcript") else {
+            panic!("expected transcript");
+        };
+        assert_eq!(segments.len(), 10);
+        for (idx, (seg, &(expected_start, expected_end))) in
+            segments.iter().zip(expected_spans.iter()).enumerate()
+        {
+            assert_eq!(seg.start_ms, expected_start, "utterance {idx} start drifted");
+            assert_eq!(seg.end_ms, expected_end, "utterance {idx} end drifted");
+        }
     }
 }

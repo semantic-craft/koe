@@ -322,3 +322,92 @@ async fn stream(
     let _ = sink.into_inner().close().now_or_never();
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn live_transcription_sends_sanitized_qwen_vocabulary_in_run_task() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let endpoint = format!("ws://{}", listener.local_addr().expect("addr"));
+
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
+                let run_text = ws
+                    .next()
+                    .await
+                    .expect("run frame")
+                    .expect("ok")
+                    .into_text()
+                    .expect("text");
+                let run: Value = serde_json::from_str(&run_text).expect("json");
+                let id = run["header"]["task_id"].as_str().expect("id").to_owned();
+                let vocab = run["payload"]["parameters"]["vocabulary"]
+                    .as_object()
+                    .expect("parameters.vocabulary object");
+                assert_eq!(vocab.get("Antigravity"), Some(&json!(4)));
+                assert_eq!(vocab.get("DashScope"), Some(&json!(4)));
+                assert_eq!(vocab.len(), 2);
+                ws.send(Message::Text(
+                    json!({"header":{"event":"task-started","task_id":id},"payload":{}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .expect("started");
+                let finish_text = ws
+                    .next()
+                    .await
+                    .expect("finish")
+                    .expect("ok")
+                    .into_text()
+                    .expect("text");
+                let finish: Value = serde_json::from_str(&finish_text).expect("finish json");
+                assert_eq!(finish["header"]["action"], "finish-task");
+                ws.send(Message::Text(
+                    json!({"header":{"event":"task-finished","task_id":id},"payload":{}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .expect("finished");
+            })
+        });
+
+        let vocab = vec![
+            " Antigravity ".to_owned(),
+            "DashScope".to_owned(),
+            "Antigravity".to_owned(),
+        ];
+        let mut live = LiveTranscription::start(
+            ProviderConfig::new(
+                endpoint,
+                "qwen-audio-3.1-asr-flash-streaming".into(),
+                "unit-key".into(),
+            )
+            .with_vocabulary(&vocab),
+        )
+        .expect("start live");
+        live.finish().expect("finish");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let events = live.poll();
+            if events.contains(&LiveEvent::Finished) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "live finish timeout");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.join().expect("server");
+    }
+}

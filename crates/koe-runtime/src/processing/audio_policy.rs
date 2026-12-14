@@ -96,6 +96,45 @@ impl KoeRuntime {
         Ok(())
     }
 
+    pub(super) fn start_squeezed_single_file_speech(
+        &mut self,
+        id: &str,
+        mut pcm: Vec<u8>,
+    ) -> Result<(), StartError> {
+        let mut base_offset_ms = 0u64;
+        if self
+            .store
+            .record_header(id)
+            .is_some_and(|h| h.segment_count() > 0)
+        {
+            let resume_ms = self
+                .store
+                .try_record(id)?
+                .ok_or("记录不存在")?
+                .aggregate
+                .spine
+                .max_end_ms();
+            if resume_ms > 0 {
+                let skip_bytes = ((resume_ms as usize).saturating_mul(32)).min(pcm.len());
+                pcm.drain(..skip_bytes);
+                base_offset_ms = resume_ms;
+            }
+        }
+        if pcm.is_empty() {
+            return Err("没有可转写的音频轨".into());
+        }
+        let plan = SilenceSqueezePlan::analyze_pcm16_le(&pcm);
+        if !plan.was_squeezed() && base_offset_ms == 0 {
+            self.start_file_speech(id, pcm)?;
+            return Ok(());
+        }
+        let end_offset_ms = base_offset_ms.saturating_add((pcm.len() as u64) / 32);
+        let tracks =
+            build_squeezed_local_tracks_with_plan(pcm, &plan, base_offset_ms, end_offset_ms);
+        self.start_file_speech_tracks(id, tracks)?;
+        Ok(())
+    }
+
     pub(super) fn start_next_local_opus_window(
         &mut self,
         id: &str,
@@ -228,6 +267,15 @@ fn build_squeezed_local_tracks(
     next_window_start_ms: u64,
 ) -> Vec<crate::speech::FileSpeechTrack> {
     let plan = SilenceSqueezePlan::analyze_pcm16_le(&pcm);
+    build_squeezed_local_tracks_with_plan(pcm, &plan, base_offset_ms, next_window_start_ms)
+}
+
+fn build_squeezed_local_tracks_with_plan(
+    pcm: Vec<u8>,
+    plan: &SilenceSqueezePlan,
+    base_offset_ms: u64,
+    next_window_start_ms: u64,
+) -> Vec<crate::speech::FileSpeechTrack> {
     if !plan.was_squeezed() {
         return vec![
             crate::speech::FileSpeechTrack {
@@ -307,8 +355,8 @@ mod tests {
         let sent_bytes: usize = tracks.iter().map(|t| t.pcm.len()).sum();
         let reduction = 1.0 - (sent_bytes as f64 / orig_bytes as f64);
         assert!(
-            reduction >= 0.45,
-            "expected >= 45% ASR payload reduction, got {:.1}%",
+            reduction >= 0.55,
+            "expected >= 55% ASR payload reduction, got {:.1}%",
             reduction * 100.0
         );
 
@@ -318,9 +366,9 @@ mod tests {
         for (idx, track) in non_empty.iter().enumerate().take(10).skip(1) {
             let expected_speech_start = base_offset_ms + (idx as u64) * (speech_ms + pause_ms);
             let actual_speech_start = track.offset_ms + 250;
-            assert!(
-                actual_speech_start.abs_diff(expected_speech_start) <= 20,
-                "track {idx} remapped speech start drifted: actual={actual_speech_start} expected={expected_speech_start}"
+            assert_eq!(
+                actual_speech_start, expected_speech_start,
+                "track {idx} remapped speech start drifted"
             );
         }
     }

@@ -416,3 +416,394 @@ fn file_speech_resume_and_markdown_export_surface_record_read_error() {
         );
     }
 }
+
+fn synthetic_five_minute_35_percent_speech_wav() -> (Vec<u8>, Vec<(u64, u64)>, usize) {
+    use std::f64::consts::PI;
+
+    let speech_ms = 10_500u64;
+    let pause_ms = 19_500u64;
+    let speech_samples = (speech_ms as usize) * 16;
+    let mut speech = Vec::with_capacity(speech_samples * 2);
+    for i in 0..speech_samples {
+        let t = i as f64 / 16_000.0;
+        let sample = (9_000.0 * (2.0 * PI * 440.0 * t).sin()).round() as i16;
+        speech.extend_from_slice(&sample.to_le_bytes());
+    }
+    let silence = vec![0u8; (pause_ms as usize) * 32];
+    let mut pcm = Vec::with_capacity(300_000 * 32);
+    let mut spans = Vec::with_capacity(10);
+    for i in 0..10u64 {
+        let orig_start = i * (speech_ms + pause_ms);
+        spans.push((orig_start, orig_start + speech_ms));
+        pcm.extend_from_slice(&speech);
+        pcm.extend_from_slice(&silence);
+    }
+    let pcm_len = pcm.len();
+    let mut wav = koe_engine::wav::OpusWave::wav_header_with_rate(pcm_len as u32, 16_000).to_vec();
+    wav.extend_from_slice(&pcm);
+    (wav, spans, pcm_len)
+}
+
+fn read_test_http_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read;
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut header_end = None;
+    let mut content_length = 0usize;
+    loop {
+        let n = stream.read(&mut buf).unwrap();
+        assert!(n > 0);
+        raw.extend_from_slice(&buf[..n]);
+        if header_end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..pos]);
+                content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                header_end = Some(pos + 4);
+            }
+        }
+        if let Some(start) = header_end {
+            if raw.len() >= start + content_length {
+                return raw[start..start + content_length].to_vec();
+            }
+        }
+    }
+}
+
+#[test]
+fn runtime_cloud_batch_and_live_asr_thread_minutes_vocabulary_and_squeeze_without_mutating_wav() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::io::Write;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let dir = TempDir::new("vocab-squeeze-cloud");
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let (wav, expected_spans, orig_pcm_bytes) = synthetic_five_minute_35_percent_speech_wav();
+    let orig_wav_sha256 = ring::digest::digest(&ring::digest::SHA256, &wav);
+    let rec_id = "rec-cloud-5m";
+    recording_assets::save_audio(&dir.0, rec_id, &wav).unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                rec_id.into(),
+                "Cloud 5m".into(),
+                RecordOrigin::ImportedAudio,
+                0,
+                1_800_000_000,
+                300_000,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let flash_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let flash_endpoint = format!(
+        "http://{}/api/v1/services/aigc/multimodal-generation/generation",
+        flash_listener.local_addr().unwrap()
+    );
+    let flash_srv = std::thread::spawn(move || {
+        let (mut stream, _) = flash_listener.accept().unwrap();
+        let body = read_test_http_request(&mut stream);
+        let req: Value = serde_json::from_slice(&body).unwrap();
+        let vocab = req["parameters"]["vocabulary"]
+            .as_object()
+            .expect("cloud batch ASR request must carry minutes_vocabulary");
+        assert_eq!(vocab.get("Koe"), Some(&json!(4)));
+        assert_eq!(vocab.get("Soundcore"), Some(&json!(4)));
+        assert_eq!(vocab.get("Qwen3"), Some(&json!(4)));
+        assert_eq!(vocab.len(), 3);
+
+        let audio = req["input"]["messages"][0]["content"][0]["audio"]
+            .as_str()
+            .unwrap();
+        let b64_len = audio.strip_prefix("data:audio/wav;base64,").unwrap().len();
+        let sentences: Vec<Value> = (0..10u64)
+            .map(|i| {
+                let sq_start = i * 11_000;
+                json!({
+                    "begin_time": sq_start,
+                    "end_time": sq_start + 10_500,
+                    "text": format!("cloud-seg-{i}"),
+                    "speaker_id": 0
+                })
+            })
+            .collect();
+        let resp = json!({ "output": { "sentences": sentences } }).to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            resp.len(),
+            resp
+        )
+        .unwrap();
+        b64_len
+    });
+
+    let configured: Value = serde_json::from_str(&runtime.dispatch_json(
+        &json!({
+            "type": "configure_provider",
+            "apiKey": "runtime-vocab-key",
+            "asrProvider": "qwen",
+            "asrModel": "qwen-audio-3.1-asr-flash",
+            "asrEndpoint": flash_endpoint,
+            "model": "deepseek-flash",
+            "minutesVocabulary": ["Koe", "Soundcore", "Qwen3"]
+        })
+        .to_string(),
+        1_800_000_000,
+    ))
+    .unwrap();
+    assert!(configured["error"].is_null(), "{configured}");
+    runtime.configure_speech("cloud", None).unwrap();
+    runtime.set_meeting_audio_policy("cloud_allowed").unwrap();
+    runtime.start_transcription(rec_id).unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        runtime.poll_timers(10, 1_800_000_001);
+        if runtime
+            .store
+            .record_header(rec_id)
+            .is_some_and(|h| !h.is_analysis_pending() && h.segment_count() == 10)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cloud batch transcription did not finish"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let sent_b64_len = flash_srv.join().unwrap();
+    let orig_b64_len = (orig_pcm_bytes + 44).div_ceil(3) * 4;
+    let reduction = 1.0 - (sent_b64_len as f64 / orig_b64_len as f64);
+    assert!(
+        reduction >= 0.55,
+        "expected >= 55% cloud batch payload reduction, got {:.2}%",
+        reduction * 100.0
+    );
+
+    let record = runtime.store.record(rec_id).unwrap();
+    let segs: Vec<_> = record.aggregate.spine.iter().collect();
+    assert_eq!(segs.len(), 10);
+    for (idx, (seg, &(expected_start, expected_end))) in
+        segs.iter().zip(expected_spans.iter()).enumerate()
+    {
+        assert_eq!(seg.start_ms, expected_start, "segment {idx} start drifted");
+        assert_eq!(seg.end_ms, expected_end, "segment {idx} end drifted");
+    }
+
+    let disk_wav = std::fs::read(recording_assets::audio_path(&dir.0, rec_id).unwrap()).unwrap();
+    assert_eq!(
+        ring::digest::digest(&ring::digest::SHA256, &disk_wav).as_ref(),
+        orig_wav_sha256.as_ref(),
+        "on-disk WAV hash must remain unchanged after cloud squeeze"
+    );
+
+    let ws_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    ws_listener.set_nonblocking(true).unwrap();
+    let ws_endpoint = format!("ws://{}", ws_listener.local_addr().unwrap());
+    let ws_srv = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::from_std(ws_listener).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let run_text = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let run: Value = serde_json::from_str(&run_text).unwrap();
+            let task_id = run["header"]["task_id"].as_str().unwrap().to_owned();
+            let vocab = run["payload"]["parameters"]["vocabulary"]
+                .as_object()
+                .expect("live Qwen WSS run-task must carry minutes_vocabulary");
+            assert_eq!(vocab.get("Koe"), Some(&json!(4)));
+            assert_eq!(vocab.get("Soundcore"), Some(&json!(4)));
+            assert_eq!(vocab.get("Qwen3"), Some(&json!(4)));
+            ws.send(Message::Text(
+                json!({"header":{"event":"task-started","task_id":task_id},"payload":{}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            loop {
+                match ws.next().await.unwrap().unwrap() {
+                    Message::Binary(_) => {}
+                    Message::Text(txt) => {
+                        let msg: Value = serde_json::from_str(&txt).unwrap();
+                        if msg["header"]["action"] == "finish-task" {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ws.send(Message::Text(
+                json!({"header":{"event":"task-finished","task_id":task_id},"payload":{}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        });
+    });
+
+    let live_cfg: Value = serde_json::from_str(&runtime.dispatch_json(
+        &json!({
+            "type": "configure_provider",
+            "asrProvider": "qwen",
+            "asrModel": "qwen-audio-3.1-asr-flash-streaming",
+            "asrEndpoint": ws_endpoint,
+            "model": "deepseek-flash"
+        })
+        .to_string(),
+        1_800_000_005,
+    ))
+    .unwrap();
+    assert!(live_cfg["error"].is_null(), "{live_cfg}");
+    let live_id = "rec-live-vocab";
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                live_id.into(),
+                "Live Vocab".into(),
+                RecordOrigin::Note,
+                0,
+                1_800_000_006,
+                0,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    runtime.feed_speech(live_id, &vec![2u8; 3_200], None).unwrap();
+    runtime.finish_speech(live_id);
+    ws_srv.join().unwrap();
+}
+
+#[test]
+fn single_file_local_transcription_squeezes_five_minute_wav_with_zero_drift_and_untouched_disk_file()
+{
+    use crate::speech::local_asr::LocalAsrEffect;
+
+    let dir = TempDir::new("single-file-local-squeeze");
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime.configure_speech("apple_speech", None).unwrap();
+    runtime
+        .local_asr_readiness(crate::command::Readiness::Ready, "ready".into())
+        .unwrap();
+
+    let (wav, expected_spans, orig_pcm_bytes) = synthetic_five_minute_35_percent_speech_wav();
+    let orig_wav_sha256 = ring::digest::digest(&ring::digest::SHA256, &wav);
+    let rec_id = "rec-local-5m";
+    recording_assets::save_audio(&dir.0, rec_id, &wav).unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                rec_id.into(),
+                "Local 5m".into(),
+                RecordOrigin::ImportedAudio,
+                0,
+                1_800_000_000,
+                300_000,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    runtime.start_transcription(rec_id).unwrap();
+
+    let mut total_fed_bytes = 0usize;
+    let mut active_op: Option<u64> = None;
+    let mut op_audio: Vec<u8> = Vec::new();
+    let mut utterance_idx = 0usize;
+
+    for _ in 0..512 {
+        let effects = runtime.drain_local_asr_effects();
+        if effects.is_empty() {
+            runtime.poll_timers(10, 1_800_000_001);
+            if runtime
+                .store
+                .record_header(rec_id)
+                .is_some_and(|h| !h.is_analysis_pending())
+            {
+                break;
+            }
+            continue;
+        }
+        for effect in effects {
+            match effect {
+                LocalAsrEffect::Start { operation_id, .. } => {
+                    active_op = Some(operation_id);
+                    op_audio.clear();
+                }
+                LocalAsrEffect::Audio { pcm16_le, .. } => {
+                    total_fed_bytes += pcm16_le.len();
+                    op_audio.extend_from_slice(&pcm16_le);
+                }
+                LocalAsrEffect::Finish { operation_id } => {
+                    assert_eq!(active_op, Some(operation_id));
+                    let samples = op_audio.as_chunks::<2>().0;
+                    let first_loud = samples
+                        .iter()
+                        .position(|b| i16::from_le_bytes(*b).abs() > 100);
+                    let last_loud = samples
+                        .iter()
+                        .rposition(|b| i16::from_le_bytes(*b).abs() > 100);
+                    if let (Some(first), Some(last)) = (first_loud, last_loud) {
+                        let rel_start_ms = ((first as u64) + 8) / 16;
+                        let rel_end_ms = (((last + 1) as u64) + 8) / 16;
+                        runtime
+                            .local_asr_result(
+                                operation_id,
+                                format!("local-seg-{utterance_idx}"),
+                                rel_start_ms,
+                                rel_end_ms,
+                                true,
+                            )
+                            .unwrap();
+                        utterance_idx += 1;
+                    }
+                    runtime.local_asr_finished(operation_id);
+                    active_op = None;
+                    op_audio.clear();
+                }
+                LocalAsrEffect::Cancel { .. } => panic!("unexpected local ASR cancel"),
+            }
+        }
+        runtime.poll_timers(10, 1_800_000_002);
+    }
+
+    let reduction = 1.0 - (total_fed_bytes as f64 / orig_pcm_bytes as f64);
+    assert!(
+        reduction >= 0.55,
+        "expected >= 55% single-file local PCM reduction, got {:.2}% (fed={total_fed_bytes}, orig={orig_pcm_bytes})",
+        reduction * 100.0
+    );
+
+    let record = runtime.store.record(rec_id).unwrap();
+    let segs: Vec<_> = record.aggregate.spine.iter().collect();
+    assert_eq!(segs.len(), 10);
+    for (idx, (seg, &(expected_start, expected_end))) in
+        segs.iter().zip(expected_spans.iter()).enumerate()
+    {
+        assert_eq!(seg.start_ms, expected_start, "local segment {idx} start drifted");
+        assert_eq!(seg.end_ms, expected_end, "local segment {idx} end drifted");
+    }
+
+    let disk_wav = std::fs::read(recording_assets::audio_path(&dir.0, rec_id).unwrap()).unwrap();
+    assert_eq!(
+        ring::digest::digest(&ring::digest::SHA256, &disk_wav).as_ref(),
+        orig_wav_sha256.as_ref(),
+        "on-disk WAV hash must remain unchanged after local squeeze"
+    );
+}

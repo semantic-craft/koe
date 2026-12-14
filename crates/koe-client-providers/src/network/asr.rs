@@ -51,20 +51,11 @@ pub(super) async fn connect(config: &ProviderConfig, heartbeat: bool) -> Result<
                 _ => "无法建立语音服务连接".into(),
             })?;
     let task_id = uuid::Uuid::new_v4().to_string();
-    let mut parameters = json!({"format": "pcm", "sample_rate": 16000});
-    if heartbeat {
-        parameters["heartbeat"] = Value::Bool(true);
-    }
     socket
         .send(Message::Text(
-            json!({
-                "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
-                "payload": {"task_group": "audio", "task": "asr", "function": "recognition",
-                            "model": config.model, "parameters": parameters,
-                            "input": {}}
-            })
-            .to_string()
-            .into(),
+            run_task_payload(config, &task_id, heartbeat)
+                .to_string()
+                .into(),
         ))
         .await
         .map_err(|_| "语音任务启动发送失败")?;
@@ -90,6 +81,27 @@ pub(super) async fn connect(config: &ProviderConfig, heartbeat: bool) -> Result<
         socket,
         task_id,
         received_bytes,
+    })
+}
+
+fn run_task_payload(config: &ProviderConfig, task_id: &str, heartbeat: bool) -> Value {
+    let mut parameters = json!({"format": "pcm", "sample_rate": 16000});
+    if heartbeat {
+        parameters["heartbeat"] = Value::Bool(true);
+    }
+    if let Some(vocab) = super::qwen_vocabulary_object(&config.vocabulary) {
+        parameters["vocabulary"] = Value::Object(vocab);
+    }
+    json!({
+        "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
+        "payload": {
+            "task_group": "audio",
+            "task": "asr",
+            "function": "recognition",
+            "model": config.model,
+            "parameters": parameters,
+            "input": {}
+        }
     })
 }
 
@@ -308,4 +320,224 @@ fn parse_sentence(value: &Value) -> Result<Event, String> {
             speaker: None,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::network::{ProviderLane, ProviderPool, ProviderRequest, ProviderTask};
+
+    fn synthetic_speech_and_silence_pcm16(
+        cycles: u64,
+        speech_ms: u64,
+        pause_ms: u64,
+    ) -> (Vec<u8>, Vec<(u64, u64)>) {
+        let speech_samples = (speech_ms as usize) * 16;
+        let mut speech = Vec::with_capacity(speech_samples * 2);
+        for i in 0..speech_samples {
+            let t = i as f64 / 16_000.0;
+            let sample = (9_000.0 * (2.0 * PI * 440.0 * t).sin()).round() as i16;
+            speech.extend_from_slice(&sample.to_le_bytes());
+        }
+        let silence = vec![0u8; (pause_ms as usize) * 32];
+        let mut pcm = Vec::with_capacity(((cycles * (speech_ms + pause_ms)) as usize) * 32);
+        let mut spans = Vec::with_capacity(cycles as usize);
+        for i in 0..cycles {
+            let orig_start = i * (speech_ms + pause_ms);
+            spans.push((orig_start, orig_start + speech_ms));
+            pcm.extend_from_slice(&speech);
+            pcm.extend_from_slice(&silence);
+        }
+        (pcm, spans)
+    }
+
+    fn write_temp_wav(pcm16: &[u8]) -> (std::path::PathBuf, Vec<u8>) {
+        let path = std::env::temp_dir().join(format!("koe-wss-squeeze-{}.wav", uuid::Uuid::new_v4()));
+        let mut wav = Vec::with_capacity(44 + pcm16.len());
+        wav.extend_from_slice(&koe_engine::wav::OpusWave::wav_header_with_rate(
+            pcm16.len() as u32,
+            16_000,
+        ));
+        wav.extend_from_slice(pcm16);
+        std::fs::write(&path, &wav).expect("write temp wav");
+        (path, wav)
+    }
+
+    fn wait_pool(pool: &mut ProviderPool) -> crate::network::ProviderEvent {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(event) = pool.poll().pop() {
+                return event;
+            }
+            assert!(Instant::now() < deadline, "provider pool result timeout");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn run_task_payload_omits_vocabulary_when_empty_or_invalid() {
+        let empty = ProviderConfig::new(
+            "wss://dashscope.aliyuncs.com/api-ws/v1/inference".into(),
+            "qwen-audio-3.1-asr-flash-streaming".into(),
+            "key".into(),
+        )
+        .with_vocabulary(&["   ".into(), "bad\nline".into()]);
+        let payload = run_task_payload(&empty, "task-1", true);
+        assert_eq!(payload["payload"]["parameters"]["heartbeat"], json!(true));
+        assert!(payload["payload"]["parameters"].get("vocabulary").is_none());
+    }
+
+    #[test]
+    fn batch_wss_injects_vocabulary_squeezes_audio_and_remaps_zero_drift() {
+        // Two 10s cycles (3.5s speech + 6.5s silence each = 35% speech, 20s total) keeps
+        // paced loopback WSS execution under 3s while proving >= 55% reduction and 0 ms drift.
+        let speech_ms = 3_500u64;
+        let pause_ms = 6_500u64;
+        let (pcm16, expected_spans) = synthetic_speech_and_silence_pcm16(2, speech_ms, pause_ms);
+        let orig_bytes = pcm16.len();
+        let (wav_path, orig_wav_bytes) = write_temp_wav(&pcm16);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let endpoint = format!("ws://{}", listener.local_addr().expect("addr"));
+
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("tokio listener");
+                let (stream, _) = listener.accept().await.expect("accept");
+                let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
+                let run_text = ws
+                    .next()
+                    .await
+                    .expect("run frame")
+                    .expect("ws ok")
+                    .into_text()
+                    .expect("text");
+                let run: Value = serde_json::from_str(&run_text).expect("json");
+                let task_id = run["header"]["task_id"]
+                    .as_str()
+                    .expect("task_id")
+                    .to_owned();
+                let vocab = run["payload"]["parameters"]["vocabulary"]
+                    .as_object()
+                    .expect("parameters.vocabulary object");
+                assert_eq!(vocab.get("Koe"), Some(&json!(4)));
+                assert_eq!(vocab.get("Soundcore"), Some(&json!(4)));
+                assert_eq!(vocab.len(), 2);
+
+                ws.send(Message::Text(
+                    json!({"header":{"event":"task-started","task_id":task_id},"payload":{}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .expect("send started");
+
+                let mut wire_bytes = 0usize;
+                loop {
+                    match ws.next().await.expect("frame").expect("ok") {
+                        Message::Binary(audio) => wire_bytes += audio.len(),
+                        Message::Text(text) => {
+                            let msg: Value = serde_json::from_str(&text).expect("finish json");
+                            assert_eq!(msg["header"]["action"], "finish-task");
+                            break;
+                        }
+                        other => panic!("unexpected frame: {other:?}"),
+                    }
+                }
+
+                for i in 0..2u64 {
+                    let sq_start = i * (speech_ms + 500);
+                    let sq_end = sq_start + speech_ms;
+                    ws.send(Message::Text(
+                        json!({
+                            "header": {"event": "result-generated", "task_id": task_id},
+                            "payload": {"output": {"sentence": {
+                                "sentence_id": i + 1,
+                                "sentence_end": true,
+                                "begin_time": sq_start,
+                                "end_time": sq_end,
+                                "text": format!("utterance-{i}")
+                            }}}
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .expect("send sentence");
+                }
+                ws.send(Message::Text(
+                    json!({"header":{"event":"task-finished","task_id":task_id},"payload":{}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .expect("send finished");
+                let _ = ws.close(None).await;
+                wire_bytes
+            })
+        });
+
+        let raw_vocab = vec![
+            "  Koe  ".to_owned(),
+            String::new(),
+            "Koe".to_owned(),
+            "Soundcore".to_owned(),
+            "bad\ncontrol".to_owned(),
+        ];
+        let mut pool = ProviderPool::new().expect("pool");
+        pool.submit(
+            ProviderLane::Audio,
+            ProviderRequest {
+                operation_id: 901,
+                record_id: "rec-wss-squeeze".into(),
+                config: ProviderConfig::new(
+                    endpoint,
+                    "qwen-audio-3.1-asr-flash-streaming".into(),
+                    "unit-key".into(),
+                )
+                .with_vocabulary(&raw_vocab),
+                task: ProviderTask::TranscribePcm16 { pcm16 },
+                timeout: Duration::from_secs(15),
+            },
+        )
+        .expect("submit");
+
+        let event = wait_pool(&mut pool);
+        let wire_bytes = server.join().expect("server");
+        let reduction = 1.0 - (wire_bytes as f64 / orig_bytes as f64);
+        assert!(
+            reduction >= 0.55,
+            "expected >= 55% WSS payload reduction, got {:.2}% (wire={wire_bytes}, orig={orig_bytes})",
+            reduction * 100.0
+        );
+
+        let ProviderOutput::Transcript { segments } = event.result.expect("transcript ok") else {
+            panic!("expected transcript output");
+        };
+        assert_eq!(segments.len(), 2);
+        for (idx, (seg, &(expected_start, expected_end))) in
+            segments.iter().zip(expected_spans.iter()).enumerate()
+        {
+            assert_eq!(
+                seg.start_ms, expected_start,
+                "utterance {idx} start drifted from original timeline"
+            );
+            assert_eq!(
+                seg.end_ms, expected_end,
+                "utterance {idx} end drifted from original timeline"
+            );
+        }
+
+        let after_wav_bytes = std::fs::read(&wav_path).expect("read wav after");
+        assert_eq!(after_wav_bytes, orig_wav_bytes, "on-disk WAV must stay untouched");
+        let _ = std::fs::remove_file(wav_path);
+    }
 }

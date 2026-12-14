@@ -9,7 +9,8 @@ workspace = true
 
 [features]
 default = ["offline-speech"]
-offline-speech = ["dep:transcribe-cpp"]
+offline-speech = ["dep:transcribe-cpp", "metal"]
+metal = ["transcribe-cpp?/metal"]
 
 [dependencies]
 koe-engine = { path = "../koe-engine" }
