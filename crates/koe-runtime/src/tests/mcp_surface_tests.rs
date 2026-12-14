@@ -42,6 +42,17 @@ fn mcp_seventeen_tools_cover_full_workspace_and_reject_unknown_or_destructive_ac
             "device_control",
             "poll_updates",
             "manage_vocabulary",
+            "get_workspace_view",
+            "prepare_destructive_action",
+            "capture_control",
+            "playback_control",
+            "batch_manage_records",
+            "manage_trash",
+            "daily_rollup_control",
+            "import_export",
+            "configure_settings",
+            "dji_control",
+            "ui_control",
         ]
     );
     assert!(!names.contains(&"purge_record"));

@@ -158,16 +158,7 @@ fn handle(
 }
 
 fn is_retryable_read_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "search"
-            | "get_today_brief"
-            | "list_records"
-            | "get_record"
-            | "list_review_items"
-            | "device_status"
-            | "poll_updates"
-    )
+    KoeRuntime::is_mcp_read_only_tool(name)
 }
 
 fn ensure_connected(client: &mut BridgeClient, workspace: &Path) -> Result<(), McpToolError> {
@@ -283,7 +274,7 @@ mod tests {
     #[test]
     fn retryable_read_tool_classification_matches_runtime_read_only_hints() {
         let defs = KoeRuntime::mcp_tool_definitions();
-        assert_eq!(defs.len(), 17);
+        assert_eq!(defs.len(), 28);
         for def in defs {
             let name = def["name"].as_str().unwrap();
             let read_only = def["annotations"]["readOnlyHint"].as_bool().unwrap_or(false);
@@ -509,7 +500,7 @@ mod tests {
             &mut ready,
         )
         .unwrap();
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 28);
         assert!(!lock_path.exists());
 
         let offline = handle(

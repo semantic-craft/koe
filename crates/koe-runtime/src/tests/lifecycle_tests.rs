@@ -699,7 +699,9 @@ fn idle_poll_timers_does_not_bump_generation_while_lifecycle_transitions_do() {
         json!({
             "keepAwake": false,
             "quitPhase": "running",
-            "message": Value::Null
+            "message": Value::Null,
+            "windowRequestSeq": 0,
+            "windowRequestAction": Value::Null
         }),
         initial_lifecycle
     );

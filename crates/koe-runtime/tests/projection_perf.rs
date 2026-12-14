@@ -600,8 +600,14 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
                 review.remove("statusNote");
             }
         }
+        if let Some(lifecycle) = obj.get_mut("lifecycle").and_then(Value::as_object_mut) {
+            lifecycle.remove("windowRequestSeq");
+            lifecycle.remove("windowRequestAction");
+        }
         snap
     };
+    assert_eq!(state["lifecycle"]["windowRequestSeq"], 0);
+    assert!(state["lifecycle"]["windowRequestAction"].is_null());
     assert_eq!(state["workspaces"]["allDay"]["canGenerateDailyRollup"], true);
     assert_eq!(state["workspaces"]["allDay"]["dailyRollupGenerating"], false);
     assert_eq!(
@@ -674,17 +680,17 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         (
             "initial",
             digest_initial.as_str(),
-            "c40a791f848703c322f23cb4a19a8dff7da6a4bb9d04429704526d18dadf1c8a",
+            "d568c8acca702ef03f2fd7d44b4ae6fbcf32db2d156c1b490f085c1d3f6b321a",
         ),
         (
             "after_trash",
             digest_after_trash.as_str(),
-            "347bf78e6440e3fc5b0676fa73454f0da758ab3c03a399c799223de1496d9ce6",
+            "5c5d76b39acb7a183cd4e5933abe1f34b557da56221660d9bcc5d5ccd0988788",
         ),
         (
             "error_state",
             digest_error.as_str(),
-            "0b2c3e1589d2935e2c5eb1812f82a37a0a42c69a2892737ccaf85c769ea75bbd",
+            "9cf132b22d2e2b7cc1d1598ef856b8a10b70af8463142e0b537b6fe19f43ff84",
         ),
     ]
     .into_iter()

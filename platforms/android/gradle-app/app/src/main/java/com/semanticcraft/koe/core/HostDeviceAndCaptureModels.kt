@@ -214,6 +214,8 @@ data class LifecycleSnapshot(
     val keepAwake: Boolean = false,
     val quitPhase: String = "running",
     val message: String? = null,
+    val windowRequestSeq: Long = 0L,
+    val windowRequestAction: String? = null,
 )
 
 @Serializable

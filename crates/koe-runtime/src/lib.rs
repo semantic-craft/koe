@@ -9,7 +9,7 @@ mod diagnostics;
 mod dispatch;
 mod host;
 mod inbox_bridge;
-/// Centralized 17-tool MCP registry and step/poll dispatcher shared by native host and CLI.
+/// Centralized 28-tool MCP registry and step/poll dispatcher shared by native host and CLI.
 pub mod mcp_surface;
 mod observability;
 mod processing;
@@ -183,6 +183,9 @@ pub struct KoeRuntime {
     last_now_sec: u64,
     env: observability::env::RuntimeEnv,
     flight_recorder: observability::flight_recorder::FlightRecorder,
+    confirm_tokens: mcp_surface::ConfirmTokenStore,
+    window_request_seq: u64,
+    window_request_action: Option<String>,
     wakeup: WakeupSignal,
 }
 
@@ -238,6 +241,9 @@ impl KoeRuntime {
             last_now_sec: 0,
             env,
             flight_recorder: observability::flight_recorder::FlightRecorder::default(),
+            confirm_tokens: mcp_surface::ConfirmTokenStore::default(),
+            window_request_seq: 0,
+            window_request_action: None,
             wakeup,
         };
         runtime.recover_local_captures()?;
@@ -416,6 +422,8 @@ impl KoeRuntime {
             } else {
                 None
             },
+            self.window_request_seq,
+            self.window_request_action.clone(),
         )
     }
 
@@ -1705,7 +1713,7 @@ impl KoeRuntime {
     ) -> Option<Result<Value, String>> {
         mcp_surface::poll_ask_for(self, message_id, scope, elapsed_ms, now)
     }
-    /// Returns the canonical 17-tool MCP schema array exposed by Koe.
+    /// Returns the canonical 28-tool MCP schema array exposed by Koe.
     #[must_use]
     pub fn mcp_tool_definitions() -> Vec<Value> {
         mcp_surface::tool_definitions()
@@ -1714,6 +1722,22 @@ impl KoeRuntime {
     #[must_use]
     pub fn mcp_tools_list() -> Value {
         mcp_surface::tools_list()
+    }
+    /// Returns whether an MCP tool is strictly read-only and safe to retry on disconnect.
+    #[must_use]
+    pub fn is_mcp_read_only_tool(name: &str) -> bool {
+        mcp_surface::is_read_only_tool(name)
+    }
+
+    pub(crate) fn window_request_state(&self) -> (u64, Option<&str>) {
+        (self.window_request_seq, self.window_request_action.as_deref())
+    }
+
+    pub(crate) fn request_window_action(&mut self, action: &str) -> (u64, u64) {
+        self.window_request_seq = self.window_request_seq.saturating_add(1);
+        self.window_request_action = Some(action.to_owned());
+        self.generation = self.generation.saturating_add(1);
+        (self.window_request_seq, self.generation)
     }
 
     pub(crate) fn live_bean_capture_progress(&self) -> (Option<&str>, u64) {
