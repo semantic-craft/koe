@@ -372,10 +372,10 @@
         "number": 915,
         "reason": null,
         "state": "open",
-        "updated_at": "2026-12-13T23:07:30Z"
+        "updated_at": "2026-12-14T00:44:36Z"
       }
     ],
-    "main": "778cd7ca1c09c6c6f9da2858699507be7e5fdd64",
+    "main": "989e7dabb740e8495f9f500054caa2c3b0a54d82",
     "open_pulls": [],
     "pulls": [
       {
@@ -1873,9 +1873,32 @@
         "merged": true,
         "number": 916,
         "state": "closed"
+      },
+      {
+        "base": "778cd7ca1c09c6c6f9da2858699507be7e5fdd64",
+        "head": "df681f88524a2077b379bb4aeedf55a428ef6ec4",
+        "merge_commit": "db3464dec6301fa97ace572cc5c974e7181ad4a6",
+        "merged": true,
+        "number": 917,
+        "state": "closed"
+      },
+      {
+        "base": "db3464dec6301fa97ace572cc5c974e7181ad4a6",
+        "head": "f152ddcb4b33034e72492a5838f16ecb023af5ed",
+        "merge_commit": "989e7dabb740e8495f9f500054caa2c3b0a54d82",
+        "merged": true,
+        "number": 918,
+        "state": "closed"
       }
     ],
     "releases": [
+      {
+        "draft": false,
+        "id": 480956440,
+        "prerelease": false,
+        "published_at": "2026-12-14T00:43:01Z",
+        "tag": "v2.8.3"
+      },
       {
         "draft": false,
         "id": 477600871,
@@ -1938,18 +1961,11 @@
         "prerelease": false,
         "published_at": "2026-11-18T18:16:20Z",
         "tag": "v2.3.0"
-      },
-      {
-        "draft": false,
-        "id": 447432521,
-        "prerelease": false,
-        "published_at": "2026-11-16T18:33:56Z",
-        "tag": "v2.2.0"
       }
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-13T23:11:11.509318Z",
+  "observed_at": "2026-12-14T00:53:20.840352Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -3303,7 +3319,7 @@
               "ref": "v2.1.0"
             },
             {
-              "kind": "release",
+              "kind": "note",
               "note": "基于 b043f3a 签名加时间戳并经 xw-notary 完成 Apple 公证（提交 61f297ad-1554-49a6-9612-4e670ddab3da Accepted）与票据装订，升级 /Applications/Koe.app 2.2.0 构建 11（CDHash a736534cb1b51bc94e8464eddb3bcca50a3ecea0，PID 43309），Designated Requirement 逐字节一致，xcrun stapler validate 与 spctl 返回 Notarized Developer ID，mac-ax 验证 70 条记录、21 条待办与模式切换四卡正常。",
               "ref": "v2.2.0"
             }
@@ -3628,7 +3644,7 @@
         {
           "evidence": [
             {
-              "kind": "release",
+              "kind": "note",
               "note": "私有 GitHub Release v2.2.0（tag 指向 b043f3a）已刷新为经 xw-notary 公证（61f297ad-1554-49a6-9612-4e670ddab3da Accepted）并装订票据的发行包、SHA256SUMS.txt 与 Koe-2.2.0-release-receipt.json，下载回读 SHA-256（06a3039fdf20cf4a3356103f413bea2b641f3796d19661836eca6c1852d9c018）一致，spctl 为 Notarized Developer ID。",
               "ref": "v2.2.0"
             },
@@ -4234,14 +4250,48 @@
         {
           "evidence": [
             {
+              "kind": "release",
+              "note": "GitHub Release v2.8.3 全四件交付物齐备（macOS 公证包 + Android RSA-4096 签名 16 KB 对齐 APK + SHA256SUMS + receipt），iOS TestFlight 构建 21 已 READY_FOR_BETA_TESTING。",
+              "ref": "v2.8.3"
+            },
+            {
+              "kind": "pull",
+              "note": "squash 989e7da 合并主线，三端 2.8.3（构建 21）版本锁步、6/6 CI 全绿与独立发货审查 PASS+NOTES。",
+              "ref": 918
+            },
+            {
+              "kind": "file",
+              "note": "v2.8.3 发行说明与下载边界。",
+              "ref": "docs/releases/v2.8.3.md"
+            },
+            {
               "kind": "issue",
-              "note": "全仓唯一开放的长期滚动真机验收总单（含 2026-12-14 本机签名安装与双硬件共存实测回执）。",
+              "note": "滚动真机验收总单记录 v2.8.3 三端发版、本机与 iPad 签装及 koe-accept.py 三绿计分卡回执。",
+              "ref": 915
+            }
+          ],
+          "id": "public-release-283",
+          "next": "新主力机 Hermes Pro（iPhone 18 Pro Max）经 TestFlight 构建 21 或唤醒后 devicectl 升级，Android 真机按需安装 Koe-2.8.3-android-arm64.apk；日常使用中执行 python3 scripts/koe-accept.py 在 #915 滚动核验录音豆闪记/全天分流、双击重点纪要与收件箱投递。",
+          "status": "unverified",
+          "summary": "2026-12-14 完成 Soundcore-First 五波能力（#911–#914、#916、#917）的三端同步正式版本 Koe v2.8.3（构建 21，tag 指向 989e7da）：macOS 公证包 Koe-2.8.3-macos-arm64.zip（11,488,799 B，sha256 0283d71b0e62d013674a5241c2a5544e39e1ee7991a6e70afbbe8768821be6ef，xw-notary submission da852c32-8f85-4c0b-a28e-5c4133d0dc66 Accepted，CDHash 81424a5264d785e5c6946978f20335445f6291a8）已在 Helios 本机经 install-macos.sh 验证 AppleEvent 优雅重启与 Keychain 免重授后升级至 /Applications/Koe.app（executable_sha256 67c6a78bda90...），实机窗口目视确认左上角 v2.8.3 徽章、soundcore Work（100% / 仓 50%）主力与 DJI Mic Mini 2S 次席共存及 32 条记录完好；Android github 渠道包 Koe-2.8.3-android-arm64.apk（54,642,995 B，sha256 697300ec1563aeacb6ce04046a58b84247bd08ea19a551881e5ed3d0f26890bb，versionCode 21）经 1Password RSA-4096 正式证书（cert_sha256 d5a040db0e163e5a...）签名并通过 apksigner v2、zipalign -c -P 16 4 与全部 4 个 arm64-v8a .so 16 KB 对齐校验后随 GitHub Release 发布；iOS TestFlight 构建 21（build_id 738048e5-9de1-4ad1-8fe2-3610a2e3bf96）自动确认 usesNonExemptEncryption=false 进入 VALID / READY_FOR_BETA_TESTING（可供新主力机 Hermes Pro iPhone 18 Pro Max 直接安装），并已通过 devicectl 将 2.8.3（21）就地签装至在线实体 Xianwei's iPad（iPad mini A20 Pro）。三端日常物理硬件链路继续归口 #915 滚动验收。",
+          "title": "Koe v2.8.3（构建 21）Soundcore-First 三端同步发版与实机升级"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "issue",
+              "note": "全仓唯一开放的长期滚动真机验收总单（含 v2.8.3 三端正式发版、本机与 iPad 升级及 koe-accept.py 三绿回执）。",
               "ref": 915
             },
             {
               "kind": "pull",
               "note": "PR-5（778cd7c）落地 scripts/koe-accept.py、HostDiagnostics 脱敏事件与进度页同步。",
               "ref": 916
+            },
+            {
+              "kind": "release",
+              "note": "v2.8.3（构建 21）三端正式分发与装机验收回执。",
+              "ref": "v2.8.3"
             },
             {
               "kind": "file",
@@ -4257,7 +4307,7 @@
           "id": "soundcore-first-rolling-acceptance",
           "next": "装机或日常录音后执行 python3 scripts/koe-accept.py，按单句提示补齐未点亮项并在 #915 勾选对应物理验收项。",
           "status": "in_progress",
-          "summary": "已关闭并统一收编全部 13 张历史分散 ready-for-human 真机工单（#757、#775、#777、#819、#821、#823、#827、#829、#834、#850、#871、#877、#879），全仓仅保留唯一滚动总单 #915（Koe 实机滚动验收 · Soundcore-First）。本机已完成 main@778cd7c 签名安装至 /Applications/Koe.app（LQAVR62TK2，AppleEvent 优雅重启且 Keychain 凭据免重授），并经生产 koe.sock 实测实体 soundcore Work（固件 04.92，78 条目录）与 DJI Mic Mini 2S（10.00.03.02）双硬件共存、Responsay 按键零冲突及 MCP 新字段输出；scripts/koe-accept.py 实时计分卡当前 3 绿（签名与进程、DJI 备选兼容、移动端构建 iOS 2.8.2(20)），剩余录音豆当前构建闪记/全天分流、双击重点纪要与收件箱投递待日常使用补齐。",
+          "summary": "已关闭并统一收编全部 13 张历史分散 ready-for-human 真机工单（#757、#775、#777、#819、#821、#823、#827、#829、#834、#850、#871、#877、#879），全仓仅保留唯一滚动总单 #915（Koe 实机滚动验收 · Soundcore-First）。本机已升级至正式公证版 /Applications/Koe.app 2.8.3（构建 21，LQAVR62TK2，AppleEvent 优雅重启且 Keychain 凭据免重授），实体 Xianwei's iPad 已签装 2.8.3（21），TestFlight 构建 21 已就绪供新主力机 Hermes Pro（iPhone 18 Pro Max）升级；scripts/koe-accept.py 实时计分卡当前 3 绿（签名与进程 2.8.3(21)、DJI 备选兼容、移动端构建 iOS 2.8.3(21)），剩余当前构建录音豆闪记/全天分流、双击重点纪要与收件箱投递待日常使用补齐。",
           "title": "Soundcore-First 实机滚动验收总单与 System 1 无感探针（#915）"
         }
       ],
@@ -5175,7 +5225,9 @@
       912,
       913,
       914,
-      916
+      916,
+      917,
+      918
     ],
     "reviewed_pulls": [
       904,
@@ -5189,7 +5241,9 @@
       912,
       913,
       914,
-      916
+      916,
+      917,
+      918
     ]
   },
   "visibility": "PUBLIC"
