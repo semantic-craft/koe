@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use koe_client_services::product_store::{ProductStore, RecordQuery, WORKSPACE_DB_FILE};
-use koe_engine::product::{RecordOrigin, SearchScope};
+use koe_engine::domain::SegmentId;
+use koe_engine::product::{ItemKind, RecordOrigin, ReviewDecision, SearchScope, SourceRef};
 
 struct TempWorkspace(PathBuf);
 
@@ -36,7 +37,7 @@ fn percentile(sorted: &[f64], pct: usize) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn summarize(label: &str, mut samples_ms: Vec<f64>) {
+fn summarize(label: &str, mut samples_ms: Vec<f64>) -> (f64, f64) {
     samples_ms.sort_by(f64::total_cmp);
     let p50 = percentile(&samples_ms, 50);
     let p95 = percentile(&samples_ms, 95);
@@ -47,6 +48,7 @@ fn summarize(label: &str, mut samples_ms: Vec<f64>) {
         "{label}: n={} p50={p50:.3}ms p95={p95:.3}ms p99={p99:.3}ms min={min:.3}ms max={max:.3}ms",
         samples_ms.len()
     );
+    (p50, p95)
 }
 
 #[test]
@@ -263,4 +265,191 @@ fn sqlite_wal_fts5_3000_records_120000_segments_benchmark() {
         to_mib(post_shm_bytes),
     );
     assert_eq!(errors, 0, "benchmark encountered {errors} errors");
+}
+
+#[test]
+#[ignore = "run in release mode with --ignored --nocapture"]
+fn cold_lru_10000_records_400000_segments_zero_full_hydration() {
+    const RECORDS: usize = 10_000;
+    const SEGMENTS_PER_RECORD: usize = 40;
+    const TOTAL_SEGMENTS: usize = RECORDS * SEGMENTS_PER_RECORD;
+    const ITEMS: usize = 1_000;
+    const ITERATIONS: usize = 15;
+
+    let dir = TempWorkspace::new("10k-400k-zero-hydration");
+    let seed_start = Instant::now();
+    let item_ids: Vec<String> = {
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        let seg1 = SegmentId::new(1).unwrap();
+        store
+            .transact(|w| {
+                let mut created_items = Vec::with_capacity(ITEMS);
+                for r in 0..RECORDS {
+                    let id = format!("record-{r:05}");
+                    w.insert_record(
+                        id.clone(),
+                        format!("第{r}场会议 季度复盘"),
+                        RecordOrigin::Note,
+                        0,
+                        1_800_000_000 + r as u64 * 60,
+                        (SEGMENTS_PER_RECORD as u64) * 5_000,
+                    )?;
+                    for s in 0..SEGMENTS_PER_RECORD {
+                        let text = if s == 0 && r < 200 {
+                            format!(
+                                "唯一锚点 asktoken{r:05}：第{r}场会议确认交付排期与里程碑。"
+                            )
+                        } else {
+                            format!(
+                                "第{r}场会议第{s}段记录：常规进度同步与研发排期讨论 record{r} seg{s}."
+                            )
+                        };
+                        let start_ms = (s as u64) * 5_000;
+                        w.append_transcript(&id, &text, start_ms, start_ms + 4_500, "qwen")?;
+                    }
+                    if r < ITEMS {
+                        let item_id = w.propose_item(
+                            ItemKind::Task,
+                            &format!("跟进事项 #{r}"),
+                            vec![SourceRef {
+                                record_id: id,
+                                segment_id: seg1,
+                            }],
+                        )?;
+                        created_items.push(item_id);
+                    }
+                }
+                Ok(created_items)
+            })
+            .unwrap()
+    };
+    let seed_ms = seed_start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(item_ids.len(), ITEMS);
+
+    {
+        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO record_search_fts(record_search_fts) VALUES('optimize');
+             INSERT INTO record_title_fts(record_title_fts) VALUES('optimize');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(store.hydrated_cache_len(), 0);
+    assert_eq!(store.full_hydration_count(), 0);
+    let headers = store.query_headers(RecordQuery::All);
+    assert_eq!(headers.len(), RECORDS);
+    assert_eq!(
+        headers.iter().map(|h| h.segment_count()).sum::<usize>(),
+        TOTAL_SEGMENTS
+    );
+    assert_eq!(store.state().items.len(), ITEMS);
+    println!(
+        "seeded {RECORDS} records / {TOTAL_SEGMENTS} segments / {ITEMS} items in {seed_ms:.1}ms | cold_cache={} full_hydration_count={}",
+        store.hydrated_cache_len(),
+        store.full_hydration_count()
+    );
+
+    let mut errors = 0usize;
+
+    let mut review_samples = Vec::with_capacity(ITERATIONS);
+    for iter in 0..ITERATIONS {
+        let item_id = &item_ids[500 + iter];
+        let start = Instant::now();
+        let res = store.transact_item(item_id, |w| {
+            w.review_item(item_id, ReviewDecision::Accept)
+        });
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if res.is_err() || store.last_record_write_count() != 0 {
+            errors += 1;
+        }
+        review_samples.push(elapsed_ms);
+    }
+    let (review_p50, review_p95) = summarize("review_item_cold", review_samples);
+
+    let mut trash_samples = Vec::with_capacity(ITERATIONS);
+    let mut restore_samples = Vec::with_capacity(ITERATIONS);
+    for iter in 0..ITERATIONS {
+        let rec_id = format!("record-{:05}", 2_000 + iter);
+        let now_ms = 1_900_000_000_000 + iter as u64 * 1_000;
+        let trash_start = Instant::now();
+        let trash_res = store.transact_records(&[rec_id.as_str()], |w| {
+            w.trash_record(&rec_id, now_ms)
+        });
+        let trash_ms = trash_start.elapsed().as_secs_f64() * 1000.0;
+        if trash_res.is_err() || store.last_record_write_count() != 1 {
+            errors += 1;
+        }
+        trash_samples.push(trash_ms);
+
+        let restore_start = Instant::now();
+        let restore_res = store.transact_records(&[rec_id.as_str()], |w| {
+            w.restore_record(&rec_id)
+        });
+        let restore_ms = restore_start.elapsed().as_secs_f64() * 1000.0;
+        if restore_res.is_err() || store.last_record_write_count() != 1 {
+            errors += 1;
+        }
+        restore_samples.push(restore_ms);
+    }
+    let (trash_p50, trash_p95) = summarize("trash_record_cold", trash_samples);
+    let (restore_p50, restore_p95) = summarize("restore_record_cold", restore_samples);
+
+    let mut complete_ask_samples = Vec::with_capacity(ITERATIONS);
+    for iter in 0..ITERATIONS {
+        let query = format!("asktoken{:05}", 50 + iter);
+        let now = 1_910_000_000 + iter as u64 * 10;
+        let req = store
+            .begin_ask(SearchScope::All, &query, now, false)
+            .unwrap()
+            .unwrap();
+        let start = Instant::now();
+        let res = store.complete_ask(req.operation, "已确认交付排期 [S1]。");
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if res.is_err() || store.last_record_write_count() != 0 {
+            errors += 1;
+        }
+        complete_ask_samples.push(elapsed_ms);
+    }
+    let (ask_p50, ask_p95) = summarize("complete_ask", complete_ask_samples);
+
+    let mut provider_samples = Vec::with_capacity(ITERATIONS);
+    for iter in 0..ITERATIONS {
+        let model = format!("qwen-plus-iter-{iter}");
+        let start = Instant::now();
+        let res = store.transact_meta_and_items(|w| {
+            let mut config = w.provider_configuration().clone();
+            config.model = model;
+            w.configure_provider(config)
+        });
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if res.is_err() || store.last_record_write_count() != 0 {
+            errors += 1;
+        }
+        provider_samples.push(elapsed_ms);
+    }
+    let (provider_p50, provider_p95) = summarize("configure_provider", provider_samples);
+
+    let full_hydrations = store.full_hydration_count();
+    println!(
+        "summary: full_hydration_count={full_hydrations} hydrated_cache_len={} errors={errors}",
+        store.hydrated_cache_len()
+    );
+    assert_eq!(errors, 0, "benchmark encountered {errors} errors");
+    assert_eq!(
+        full_hydrations, 0,
+        "zero full-DB hydrations permitted across narrow transactions"
+    );
+    for (label, p50, p95) in [
+        ("review_item_cold", review_p50, review_p95),
+        ("trash_record_cold", trash_p50, trash_p95),
+        ("restore_record_cold", restore_p50, restore_p95),
+        ("complete_ask", ask_p50, ask_p95),
+        ("configure_provider", provider_p50, provider_p95),
+    ] {
+        assert!(p50 < 2.0, "{label} p50 {p50:.3}ms exceeded 2.0ms budget");
+        assert!(p95 < 10.0, "{label} p95 {p95:.3}ms exceeded 10.0ms budget");
+    }
 }

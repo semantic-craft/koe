@@ -812,6 +812,12 @@ impl KoeRuntime {
         self.store.query_records(query)
     }
 
+    /// Returns how many times the underlying store hydrated the full recording corpus.
+    #[must_use]
+    pub fn store_full_hydration_count(&self) -> u64 {
+        self.store.full_hydration_count()
+    }
+
     fn trash_countdown_dirty(&self, eff_now: u64, last_projected_now_sec: u64) -> bool {
         self.store.state().has_trashed_records
             && self
@@ -1111,11 +1117,11 @@ impl KoeRuntime {
         }
     }
 
-    fn commit<T>(
+    fn finish_store_commit<T>(
         &mut self,
-        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+        result: Result<T, koe_client_services::product_store::StoreError>,
     ) -> Result<T, String> {
-        let result = self.store.transact(change).map_err(|e| {
+        let mapped = result.map_err(|e| {
             if matches!(
                 e,
                 koe_client_services::product_store::StoreError::CommitUncertain(_)
@@ -1125,10 +1131,36 @@ impl KoeRuntime {
             }
             e.to_string()
         });
-        if result.is_ok() {
+        if mapped.is_ok() {
             self.reset_poll_retry_backoff();
         }
-        result
+        mapped
+    }
+
+    #[cfg(test)]
+    fn commit<T>(
+        &mut self,
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, String> {
+        let result = self.store.transact(change);
+        self.finish_store_commit(result)
+    }
+
+    fn commit_meta_and_items<T>(
+        &mut self,
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, String> {
+        let result = self.store.transact_meta_and_items(change);
+        self.finish_store_commit(result)
+    }
+
+    fn commit_item<T>(
+        &mut self,
+        item_id: &str,
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, String> {
+        let result = self.store.transact_item(item_id, change);
+        self.finish_store_commit(result)
     }
 
     fn commit_record<T>(
@@ -1136,20 +1168,26 @@ impl KoeRuntime {
         record_id: &str,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, String> {
-        let result = self.store.transact_record(record_id, change).map_err(|e| {
-            if matches!(
-                e,
-                koe_client_services::product_store::StoreError::CommitUncertain(_)
-                    | koe_client_services::product_store::StoreError::Unavailable
-            ) {
-                self.processing.mark_reopen_required();
-            }
-            e.to_string()
-        });
-        if result.is_ok() {
-            self.reset_poll_retry_backoff();
-        }
-        result
+        let result = self.store.transact_record(record_id, change);
+        self.finish_store_commit(result)
+    }
+
+    fn commit_records<T, S: AsRef<str>>(
+        &mut self,
+        record_ids: &[S],
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, String> {
+        let result = self.store.transact_records(record_ids, change);
+        self.finish_store_commit(result)
+    }
+
+    fn commit_purge<T, S: AsRef<str>>(
+        &mut self,
+        target_ids: &[S],
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, String> {
+        let result = self.store.transact_purge(target_ids, change);
+        self.finish_store_commit(result)
     }
 
 

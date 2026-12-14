@@ -379,8 +379,9 @@ fn mcp_set_minutes_vocabulary(
     normalized: &[String],
     now: u64,
 ) -> Result<Value, String> {
-    let (terms, generation) =
-        rt.run_mcp_write(now, |rt| rt.commit(|w| w.set_minutes_vocabulary(normalized)))?;
+    let (terms, generation) = rt.run_mcp_write(now, |rt| {
+        rt.commit_meta_and_items(|w| w.set_minutes_vocabulary(normalized))
+    })?;
     Ok(json!({
         "ok": true,
         "action": "set",

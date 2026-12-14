@@ -44,7 +44,19 @@ impl KoeRuntime {
             })?;
         }
         let local_records = self.local_capture_record_ids();
-        self.commit(|workspace| {
+        let pending_ids: Vec<String> = if revoke {
+            self.store
+                .query_headers(koe_client_services::product_store::RecordQuery::All)
+                .into_iter()
+                .filter(|record| {
+                    record.has_pending_analysis() && !local_records.contains(record.id())
+                })
+                .map(|record| record.id().to_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let apply = |workspace: &mut koe_engine::product::ProductWorkspace| {
             let mut config = workspace.provider_configuration().clone();
             config.meeting_audio_policy = policy;
             workspace.configure_provider(config)?;
@@ -65,7 +77,12 @@ impl KoeRuntime {
                 }
             }
             Ok(())
-        })?;
+        };
+        if pending_ids.is_empty() {
+            self.commit_meta_and_items(apply)?;
+        } else {
+            self.commit_records(&pending_ids, apply)?;
+        }
         self.processing.clear_audio_policy_error();
         self.notice = Some(match policy {
             MeetingAudioPolicy::LocalOnly => {

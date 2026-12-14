@@ -71,7 +71,7 @@ impl SpeechState {
             _ => return Err("无法识别语音引擎".into()),
         };
         store
-            .transact(|w| {
+            .transact_meta_and_items(|w| {
                 let mut c = w.provider_configuration().clone();
                 c.speech_engine = engine.clone();
                 w.configure_provider(c)
