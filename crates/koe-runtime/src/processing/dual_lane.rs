@@ -1389,4 +1389,152 @@ mod tests {
             koe_engine::product::AnalysisState::Idle
         ));
     }
+
+    #[test]
+    fn dual_lane_complete_retains_plan_across_transient_save_error_and_retry() {
+        use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
+
+        let sb = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&sb.0).unwrap();
+        let now = 1_800_000_000u64;
+        let hold_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hold_addr = hold_listener.local_addr().unwrap();
+        let configured: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({
+                "type": "configure_provider",
+                "apiKey": "sk-qwen-test",
+                "asrProvider": "qwen",
+                "asrModel": "qwen-audio-3.1-asr-flash",
+                "asrEndpoint": format!("http://{hold_addr}/asr"),
+                "model": "deepseek-flash"
+            })
+            .to_string(),
+            now,
+        ))
+        .unwrap();
+        assert!(configured["error"].is_null(), "{configured}");
+
+        let id = "rec-dual-transient-save";
+        let mic_pcm: Vec<u8> = vec![6000i16; 16_000]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        let sys_wav = wav_pcm16_segments(&vec![5000i16; 16_000]);
+        recording_assets::save_audio(&sb.0, &format!("{id}-system"), &sys_wav).unwrap();
+
+        let key = runtime
+            .commit(|w| {
+                w.insert_record(
+                    id.into(),
+                    "双路瞬时保存失败重试".into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    now,
+                    2_000,
+                )?;
+                w.begin_analysis(id, AnalysisStage::Transcribing)
+            })
+            .unwrap();
+        let op1 = runtime.job_seq.alloc();
+        runtime.processing.test_setup_fixed_track_plan(
+            key,
+            op1,
+            vec![
+                TrackTranscriptionSpec {
+                    asset_id: id.into(),
+                    offset_ms: 0,
+                    speaker: MIC_SPEAKER_LABEL.into(),
+                },
+                TrackTranscriptionSpec {
+                    asset_id: format!("{id}-system"),
+                    offset_ms: 1_000,
+                    speaker: SYSTEM_SPEAKER_LABEL.into(),
+                },
+            ],
+            true,
+            &mic_pcm,
+        );
+        runtime.processing.test_push_completed(ProviderEvent {
+            operation_id: op1,
+            record_id: id.into(),
+            result: Ok(ProviderOutput::Transcript {
+                segments: vec![TranscriptSegment {
+                    start_ms: 100,
+                    end_ms: 900,
+                    text: "第一轨麦克风原话".into(),
+                    speaker: None,
+                }],
+            }),
+        });
+        assert!(runtime.poll_provider());
+        let op2 = runtime
+            .processing
+            .pending_mcp_jobs()
+            .into_iter()
+            .find(|j| j["recordId"] == id)
+            .and_then(|j| j["operationId"].as_u64())
+            .expect("track 2 pending op");
+        runtime.processing.test_push_completed(ProviderEvent {
+            operation_id: op2,
+            record_id: id.into(),
+            result: Ok(ProviderOutput::Transcript {
+                segments: vec![TranscriptSegment {
+                    start_ms: 100,
+                    end_ms: 900,
+                    text: "第二轨系统音原话".into(),
+                    speaker: None,
+                }],
+            }),
+        });
+
+        {
+            let _fault = arm_fs_fault(
+                FsFaultPoint::AtomicWrite,
+                0,
+                "transient sqlite write fault",
+            );
+            runtime.poll_provider();
+        }
+        assert!(
+            runtime
+                .drain_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("结果等待保存")),
+            "expected transient drain_error, got {:?}",
+            runtime.drain_error
+        );
+        assert!(!runtime.processing.test_pending_is_empty());
+
+        runtime.drain_error = None;
+        assert!(runtime.poll_provider());
+        drop(hold_listener);
+        assert!(runtime.drain_error.is_none());
+        assert!(runtime.processing.test_pending_is_empty());
+
+        let rec = runtime.record(id).unwrap();
+        let got: Vec<_> = rec
+            .aggregate
+            .spine
+            .iter()
+            .map(|s| {
+                (
+                    s.speaker.as_deref().unwrap_or(""),
+                    s.start_ms,
+                    s.end_ms,
+                    s.text.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("我", 100, 900, "第一轨麦克风原话"),
+                ("对方", 1_100, 1_900, "第二轨系统音原话"),
+            ]
+        );
+        assert!(matches!(
+            rec.analysis,
+            koe_engine::product::AnalysisState::Idle
+        ));
+    }
 }

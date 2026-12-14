@@ -1199,7 +1199,7 @@ impl ProcessingHub {
                 if id == key.record_id =>
             {
                 let dual_key = (key.record_id.clone(), key.attempt);
-                if let Some(mut plan) = self.dual_transcriptions.remove(&dual_key) {
+                if let Some(mut plan) = self.dual_transcriptions.get(&dual_key).cloned() {
                     match plan
                         .advance(ctx.device, ctx.root, segments)
                         .map_err(CompletionError::Invalid)?
@@ -1208,7 +1208,6 @@ impl ProcessingHub {
                             let timeout =
                                 Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
                             let config = self.asr_config(ctx.store);
-                            self.dual_transcriptions.insert(dual_key.clone(), plan);
                             if let Err(error) = self.submit(
                                 ctx.job_seq,
                                 ctx.replay_mode,
@@ -1220,11 +1219,7 @@ impl ProcessingHub {
                                     pending: PendingWork::Transcription(key.clone()),
                                 },
                             ) {
-                                if let Some(fallback) = self
-                                    .dual_transcriptions
-                                    .get(&dual_key)
-                                    .and_then(DualTranscriptionPlan::completed_fallback)
-                                {
+                                if let Some(fallback) = plan.completed_fallback() {
                                     Self::persist_cloud_transcript(
                                         ctx,
                                         key,
@@ -1239,10 +1234,13 @@ impl ProcessingHub {
                                 self.dual_transcriptions.remove(&dual_key);
                                 return Err(CompletionError::Invalid(error));
                             }
+                            self.dual_transcriptions.insert(dual_key, plan);
                             return Ok(());
                         }
                         MultiStepOutcome::Complete { segments, notice } => {
-                            return Self::persist_cloud_transcript(ctx, key, &segments, notice);
+                            Self::persist_cloud_transcript(ctx, key, &segments, notice)?;
+                            self.dual_transcriptions.remove(&dual_key);
+                            return Ok(());
                         }
                     }
                 }

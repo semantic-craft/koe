@@ -952,20 +952,24 @@ impl SpeechState {
                             let primary_offset = primary_base_offset_ms.unwrap_or(0);
                             let peer_offset = peer_base_offset_ms.unwrap_or(0);
                             if let Some(active) = stream.as_mut() {
-                                for ev in active.poll() {
-                                    let _ = live::push_cloud_live_event(
-                                        ev,
-                                        false,
-                                        is_dual,
-                                        primary_offset,
-                                        live_draft,
-                                        primary_finished,
-                                        *peer_finished,
-                                        *peer_started,
-                                        &mut s.results,
-                                    );
+                                if !*primary_finished {
+                                    for ev in active.poll() {
+                                        let _ = live::push_cloud_live_event(
+                                            ev,
+                                            false,
+                                            is_dual,
+                                            primary_offset,
+                                            live_draft,
+                                            primary_finished,
+                                            *peer_finished,
+                                            *peer_started,
+                                            &mut s.results,
+                                        );
+                                    }
                                 }
-                                if let Err(error) = active.finish() {
+                                if *primary_finished {
+                                    *stream = None;
+                                } else if let Err(error) = active.finish() {
                                     for ev in active.poll() {
                                         let _ = live::push_cloud_live_event(
                                             ev,
@@ -1029,6 +1033,15 @@ impl SpeechState {
                                 }
                             } else {
                                 *peer_finished = true;
+                            }
+                            if *primary_finished && *peer_finished {
+                                *stream = None;
+                                *peer_stream = None;
+                                if !s.results.iter().any(|event| {
+                                    matches!(event, LiveEvent::Finished | LiveEvent::Failed(_))
+                                }) {
+                                    s.results.push_back(LiveEvent::Finished);
+                                }
                             }
                         }
                         _ => {
