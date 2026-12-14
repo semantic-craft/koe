@@ -1,13 +1,13 @@
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use koe_client_base::atomic_fs::reject_symlink_path;
 use koe_client_base::fault_injection::{check, FsFaultPoint};
-use koe_engine::context::{tokenize_for_index, tokenize_for_query, WorkspaceSearchHit};
+use koe_engine::context::{tokenize_for_index, WorkspaceSearchHit};
 use koe_engine::domain::{
     MeetingMinutes, RecordingAggregate, SegmentId, UtteranceSegment, UtteranceSpine,
 };
@@ -25,11 +25,11 @@ use serde::{Deserialize, Serialize};
 
 use super::codec;
 use super::header::{preview_text, PersistedRecordHeader, RecordHeader, RecordMinutesSummary};
+use super::sqlite_fts;
 use super::StoreError;
 
 pub(super) const SCHEMA_VERSION: i64 = 1;
 pub(super) const MIGRATION_COMPLETE: &str = "complete";
-const MAX_INDEXED_TITLE_CHARS: usize = 4_096;
 
 pub(super) struct RecordChange<'a> {
     pub(super) id: &'a str,
@@ -155,6 +155,7 @@ struct MinutesSummaryJson {
 #[derive(Debug)]
 pub(super) struct SqliteBackend {
     conn: Connection,
+    fts_self_heal_count: AtomicU64,
 }
 
 impl SqliteBackend {
@@ -190,7 +191,10 @@ impl SqliteBackend {
             check(FsFaultPoint::AtomicWrite)?;
             tx.commit().map_err(map_write_error)?;
         }
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            fts_self_heal_count: AtomicU64::new(0),
+        })
     }
 
     pub(super) fn open_existing(path: &Path) -> Result<Self, StoreError> {
@@ -208,7 +212,10 @@ impl SqliteBackend {
             "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
         )
         .map_err(map_open_error)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            fts_self_heal_count: AtomicU64::new(0),
+        })
     }
 
     pub(super) fn enable_wal(&self, path: &Path) -> Result<(), StoreError> {
@@ -229,7 +236,14 @@ impl SqliteBackend {
             "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
         )
         .map_err(map_open_error)?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            fts_self_heal_count: AtomicU64::new(0),
+        })
+    }
+
+    pub(super) fn fts_self_heal_count(&self) -> u64 {
+        self.fts_self_heal_count.load(AtomicOrdering::Relaxed)
     }
 
     pub(super) fn read_migration_header(&self) -> Result<(i64, String), StoreError> {
@@ -328,7 +342,7 @@ impl SqliteBackend {
             .filter(|r| r.is_live())
             .map(|r| r.aggregate.spine.len())
             .sum();
-        verify_fts_counts(&self.conn, expected_titles, expected_segments)?;
+        sqlite_fts::verify_fts_counts(&self.conn, expected_titles, expected_segments)?;
         Ok(workspace)
     }
 
@@ -367,7 +381,15 @@ impl SqliteBackend {
             .filter(|h| h.is_live())
             .map(RecordHeader::segment_count)
             .sum();
-        verify_fts_counts(&self.conn, expected_titles, expected_segments)?;
+        if !sqlite_fts::check_fts_health(&self.conn, expected_titles, expected_segments)? {
+            sqlite_fts::rebuild_fts_indexes_savepoint(
+                &self.conn,
+                expected_titles,
+                expected_segments,
+            )?;
+            self.fts_self_heal_count
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        }
         Ok((meta, headers))
     }
 
@@ -581,140 +603,10 @@ impl SqliteBackend {
         limit: usize,
         grouped_by_record: bool,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let terms = tokenize_for_query(query);
-        if terms.is_empty() {
-            return Ok(Vec::new());
-        }
-        let match_expr = build_fts_query(&terms);
-        let fetch_limit = i64::try_from(limit.saturating_mul(4).max(256)).unwrap_or(i64::MAX);
-
-        let mut scores = BTreeMap::<(String, SegmentId), f64>::new();
-        let mut best_per_record = HashMap::<String, (SegmentId, f64)>::new();
-
-        {
-            let sql = if grouped_by_record {
-                "SELECT record_id, segment_id, -MIN(rank) \
-                 FROM record_search_fts \
-                 WHERE record_search_fts MATCH ?1 \
-                 GROUP BY record_id \
-                 ORDER BY MIN(rank), record_id ASC, segment_id ASC \
-                 LIMIT ?2"
-            } else {
-                "SELECT record_id, segment_id, -rank \
-                 FROM record_search_fts \
-                 WHERE record_search_fts MATCH ?1 \
-                 ORDER BY rank, record_id ASC, segment_id ASC \
-                 LIMIT ?2"
-            };
-            let mut stmt = self.conn.prepare_cached(sql).map_err(map_open_error)?;
-            let rows = stmt
-                .query_map(params![&match_expr, fetch_limit], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, f64>(2)?,
-                    ))
-                })
-                .map_err(map_open_error)?;
-            collect_body_rows(rows, &mut scores, &mut best_per_record)?;
-        }
-
-        let title_hits: Vec<(String, f64)> = {
-            let mut stmt = self
-                .conn
-                .prepare_cached(
-                    "SELECT record_id, -rank \
-                     FROM record_title_fts \
-                     WHERE record_title_fts MATCH ?1 \
-                     ORDER BY rank, record_id ASC \
-                     LIMIT ?2",
-                )
-                .map_err(map_open_error)?;
-            let rows = stmt
-                .query_map(params![&match_expr, fetch_limit], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-                })
-                .map_err(map_open_error)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_open_error)?;
-            rows
-        };
-
-        for (record_id, title_score) in title_hits {
-            if !title_score.is_finite() || title_score <= 0.0 {
-                continue;
-            }
-            if let Some(&(best_seg, _)) = best_per_record.get(&record_id) {
-                *scores.entry((record_id, best_seg)).or_default() += title_score;
-            } else {
-                let mut best_body_stmt = self
-                    .conn
-                    .prepare_cached(
-                        "SELECT segment_id, -rank \
-                         FROM record_search_fts \
-                         WHERE record_search_fts MATCH ?1 \
-                           AND rowid IN (SELECT rowid FROM record_segments WHERE record_id = ?2) \
-                         ORDER BY rank, segment_id ASC \
-                         LIMIT 1",
-                    )
-                    .map_err(map_open_error)?;
-                let best_body: Option<(i64, f64)> = best_body_stmt
-                    .query_row(params![&match_expr, record_id.as_str()], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })
-                    .optional()
-                    .map_err(map_open_error)?;
-                if let Some((seg_id, body_score)) = best_body.and_then(|(raw_seg, body_score)| {
-                    let seg_id = u32::try_from(raw_seg).ok().and_then(SegmentId::new)?;
-                    (body_score.is_finite() && body_score > 0.0).then_some((seg_id, body_score))
-                }) {
-                    *scores.entry((record_id, seg_id)).or_default() += body_score + title_score;
-                } else {
-                    let mut first_stmt = self
-                        .conn
-                        .prepare_cached(
-                            "SELECT MIN(segment_id) FROM record_segments WHERE record_id = ?1",
-                        )
-                        .map_err(map_open_error)?;
-                    let first_seg: Option<i64> = first_stmt
-                        .query_row([record_id.as_str()], |row| row.get(0))
-                        .optional()
-                        .map_err(map_open_error)?
-                        .flatten();
-                    if let Some(seg) = first_seg
-                        .and_then(|v| u32::try_from(v).ok())
-                        .and_then(SegmentId::new)
-                    {
-                        *scores.entry((record_id, seg)).or_default() += title_score;
-                    }
-                }
-            }
-        }
-
-        let mut hits: Vec<WorkspaceSearchHit> = scores
-            .into_iter()
-            .filter_map(|((record_id, segment_id), score)| {
-                (score > 0.0).then_some(WorkspaceSearchHit {
-                    record_id,
-                    segment_id,
-                    score,
-                })
-            })
-            .collect();
-        hits.sort_unstable_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(Ordering::Equal)
-                .then_with(|| a.record_id.cmp(&b.record_id))
-                .then_with(|| a.segment_id.cmp(&b.segment_id))
-        });
-        if hits.len() > limit {
-            hits.truncate(limit);
-        }
-        Ok(hits)
+        sqlite_fts::search_hits_two_stage(&self.conn, query, limit, grouped_by_record, || {
+            self.fts_self_heal_count
+                .fetch_add(1, AtomicOrdering::Relaxed);
+        })
     }
 }
 
@@ -726,48 +618,6 @@ fn apply_rw_pragmas(conn: &Connection) -> rusqlite::Result<()> {
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;",
     )
-}
-
-fn collect_body_rows(
-    rows: impl Iterator<Item = rusqlite::Result<(String, i64, f64)>>,
-    scores: &mut BTreeMap<(String, SegmentId), f64>,
-    best_per_record: &mut HashMap<String, (SegmentId, f64)>,
-) -> Result<(), StoreError> {
-    for row in rows {
-        let (record_id, raw_seg, score) = row.map_err(map_open_error)?;
-        let Some(seg_id) = u32::try_from(raw_seg).ok().and_then(SegmentId::new) else {
-            continue;
-        };
-        if !score.is_finite() || score <= 0.0 {
-            continue;
-        }
-        match best_per_record.get_mut(&record_id) {
-            Some((best_seg, best_score)) => {
-                if score > *best_score || (score == *best_score && seg_id < *best_seg) {
-                    *best_seg = seg_id;
-                    *best_score = score;
-                }
-            }
-            None => {
-                best_per_record.insert(record_id.clone(), (seg_id, score));
-            }
-        }
-        scores.insert((record_id, seg_id), score);
-    }
-    Ok(())
-}
-
-fn build_fts_query(terms: &[String]) -> String {
-    let mut query = String::with_capacity(terms.len() * 12);
-    for (i, term) in terms.iter().enumerate() {
-        if i != 0 {
-            query.push_str(" OR ");
-        }
-        query.push('"');
-        query.push_str(term);
-        query.push('"');
-    }
-    query
 }
 
 fn write_workspace_meta(
@@ -1006,7 +856,7 @@ fn insert_segment_fts(
 fn insert_title_fts(tx: &Transaction<'_>, record_id: &str, title: &str) -> Result<(), StoreError> {
     let end = title
         .char_indices()
-        .nth(MAX_INDEXED_TITLE_CHARS)
+        .nth(sqlite_fts::MAX_INDEXED_TITLE_CHARS)
         .map_or(title.len(), |(offset, _)| offset);
     let tokens = tokenize_for_index(&title[..end]);
     let rec_rowid: i64 = tx
@@ -1627,7 +1477,9 @@ fn verify_structural_counts(
         .try_fold(0usize, |acc, h| acc.checked_add(h.segment_count()))
         .ok_or_else(|| invalid("record_segments count mismatch"))?;
     let actual_segments: i64 = conn
-        .query_row("SELECT COUNT(*) FROM record_segments", [], |row| row.get(0))
+        .query_row("SELECT COUNT(*) FROM record_segments NOT INDEXED", [], |row| {
+            row.get(0)
+        })
         .map_err(map_open_error)?;
     if usize::try_from(actual_segments).ok() != Some(expected_segments) {
         return Err(invalid("record_segments count mismatch"));
@@ -1635,33 +1487,9 @@ fn verify_structural_counts(
     Ok(())
 }
 
-fn verify_fts_counts(
-    conn: &Connection,
-    expected_titles: usize,
-    expected_segments: usize,
-) -> Result<(), StoreError> {
-    let title_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM record_title_fts", [], |row| row.get(0))
-        .map_err(map_open_error)?;
-    if usize::try_from(title_count).ok() != Some(expected_titles) {
-        return Err(invalid("FTS5 title index out of sync with live records"));
-    }
-    let seg_count: i64 = conn
-        .query_row("SELECT COUNT(*) FROM record_search_fts", [], |row| row.get(0))
-        .map_err(map_open_error)?;
-    if usize::try_from(seg_count).ok() != Some(expected_segments) {
-        return Err(invalid("FTS5 segment index out of sync with live records"));
-    }
-    Ok(())
-}
-
 fn segment_searchable_text(segment: &UtteranceSegment) -> Cow<'_, str> {
     let speaker = segment.speaker.as_deref().unwrap_or_default();
-    if speaker.is_empty() {
-        Cow::Borrowed(segment.text.as_str())
-    } else {
-        Cow::Owned(format!("{speaker} {}", segment.text))
-    }
+    sqlite_fts::searchable_speaker_text(speaker, segment.text.as_str())
 }
 
 const fn origin_str(origin: RecordOrigin) -> &'static str {

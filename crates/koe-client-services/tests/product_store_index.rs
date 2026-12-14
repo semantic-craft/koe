@@ -1714,3 +1714,173 @@ fn minutes_summary_reads_without_hydrating_and_invalidates_on_update_delete_and_
         .unwrap();
     assert!(reopened.minutes_summary("ms-rec").is_none());
 }
+
+#[test]
+fn two_stage_and_first_fts5_ranks_conjunction_above_partial_or_and_preserves_fallback() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+    store
+        .transact(|w| {
+            w.insert_record("partial-short".into(), "短片段".into(), RecordOrigin::Note, 0, 100, 0)?;
+            w.append_transcript("partial-short", "预算 预算 预算", 0, 100, "manual")?;
+
+            w.insert_record("exact-both".into(), "综合评审".into(), RecordOrigin::Note, 0, 200, 0)?;
+            let filler = (0..30).map(|i| format!("背景说明词{i}")).collect::<Vec<_>>().join(" ");
+            w.append_transcript(
+                "exact-both",
+                &format!("本次讨论涵盖季度预算以及架构规划 {filler}"),
+                0,
+                100,
+                "manual",
+            )?;
+
+            for i in 0..20 {
+                let id = format!("arch-only-{i:02}");
+                w.insert_record(id.clone(), id.clone(), RecordOrigin::Note, 0, 210 + i, 0)?;
+                w.append_transcript(&id, "架构规划说明文档", 0, 100, "manual")?;
+            }
+
+            w.insert_record("unrelated-unigram".into(), "其他记录".into(), RecordOrigin::Note, 0, 300, 0)?;
+            w.append_transcript("unrelated-unigram", "预习与算盘和架子与规律", 0, 100, "manual")?;
+
+            w.insert_record("single-han".into(), "税务专项".into(), RecordOrigin::Note, 0, 400, 0)?;
+            w.append_transcript("single-han", "确认税率变更细节", 0, 100, "manual")?;
+            Ok(())
+        })
+        .unwrap();
+
+    let hits = store.search(&SearchScope::All, "预算 架构", 10).unwrap();
+    let ids: Vec<&str> = hits.iter().map(|h| h.source.record_id.as_str()).collect();
+    assert_eq!(ids.first().copied(), Some("exact-both"), "Stage 1 AND hit must rank first: {ids:?}");
+    assert!(ids.contains(&"partial-short"), "Stage 2 OR fallback must fill remaining slots: {ids:?}");
+    assert!(!ids.contains(&"unrelated-unigram"), "multi-char CJK query must not match unigrams: {ids:?}");
+    assert_eq!(
+        ids.iter().filter(|&&id| id == "exact-both").count(),
+        1,
+        "Stage 1 hit must not be duplicated by Stage 2: {ids:?}"
+    );
+    assert_eq!(ids.len(), 10, "Stage 2 OR fallback should fill up to limit: {ids:?}");
+
+    let grouped = store.search_records_grouped("预算 架构", 10).unwrap();
+    let grouped_ids: Vec<&str> = grouped.iter().map(|h| h.source.record_id.as_str()).collect();
+    assert_eq!(grouped_ids.first().copied(), Some("exact-both"));
+    assert!(grouped_ids.contains(&"partial-short"));
+    assert_eq!(grouped_ids.iter().filter(|&&id| id == "exact-both").count(), 1);
+
+    let single = store.search(&SearchScope::All, "税", 10).unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].source.record_id, "single-han");
+}
+
+#[test]
+fn corrupt_fts5_shadow_data_and_count_drift_self_heal_via_savepoint() {
+    let dir = Directory::new();
+    {
+        let mut store = dir.open();
+        store
+            .transact(|w| {
+                w.insert_record("r-live".into(), "架构规划评审".into(), RecordOrigin::Note, 0, 100, 0)?;
+                w.append_transcript("r-live", "量子加密网关压力测试通过", 0, 1_000, "manual")?;
+                w.insert_record("r-trashed".into(), "已删草稿".into(), RecordOrigin::Note, 0, 200, 0)?;
+                w.append_transcript("r-trashed", "不应出现在检索中", 0, 1_000, "manual")?;
+                w.trash_record("r-trashed", 5_000)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    {
+        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute(
+            "UPDATE record_search_fts_data SET block = X'deadbeefcafebabe' WHERE id > 1",
+            [],
+        )
+        .unwrap();
+    }
+
+    let healed = dir.open();
+    assert_eq!(healed.fts_self_heal_count(), 1);
+    let hits = healed.search(&SearchScope::All, "量子加密", 10).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].source.record_id, "r-live");
+    assert!(healed.search(&SearchScope::All, "不应出现", 10).unwrap().is_empty());
+    assert_eq!(healed.search(&SearchScope::All, "架构规划", 10).unwrap().len(), 1);
+    drop(healed);
+
+    let clean_reopen = dir.open();
+    assert_eq!(clean_reopen.fts_self_heal_count(), 0);
+    drop(clean_reopen);
+
+    {
+        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute("DELETE FROM record_search_fts", []).unwrap();
+    }
+
+    let healed_drift = dir.open();
+    assert_eq!(healed_drift.fts_self_heal_count(), 1);
+    let drift_hits = healed_drift.search(&SearchScope::All, "压力测试", 10).unwrap();
+    assert_eq!(drift_hits.len(), 1);
+    assert_eq!(drift_hits[0].source.record_id, "r-live");
+}
+
+#[test]
+fn corrupt_authoritative_record_segments_page_fails_closed_preserving_bytes() {
+    let dir = Directory::new();
+    {
+        let mut store = dir.open();
+        store
+            .transact(|w| {
+                w.insert_record("auth-1".into(), "Authoritative".into(), RecordOrigin::Note, 0, 100, 0)?;
+                for i in 0..80u64 {
+                    w.append_transcript(
+                        "auth-1",
+                        &format!("authoritative segment payload number {i} with enough text to span pages"),
+                        i * 100,
+                        (i + 1) * 100,
+                        "manual",
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let db_path = dir.0.join(WORKSPACE_DB_FILE);
+    let (rootpage, page_size): (usize, usize) = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+            .unwrap();
+        let rp: i64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'record_segments'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let ps: i64 = conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        (rp as usize, ps as usize)
+    };
+    let _ = fs::remove_file(dir.0.join("workspace.db-wal"));
+    let _ = fs::remove_file(dir.0.join("workspace.db-shm"));
+
+    let mut bytes = fs::read(&db_path).unwrap();
+    let page_offset = (rootpage - 1) * page_size;
+    for b in &mut bytes[page_offset..page_offset + 32] {
+        *b = 0xFF;
+    }
+    fs::write(&db_path, &bytes).unwrap();
+    let expected_corrupt_bytes = bytes;
+
+    let err = ProductStore::open(&dir.0).unwrap_err();
+    assert!(
+        matches!(err, StoreError::InvalidData(_)),
+        "corrupted authoritative record_segments must fail closed with InvalidData, got {err:?}"
+    );
+    assert_eq!(
+        fs::read(&db_path).unwrap(),
+        expected_corrupt_bytes,
+        "corrupted authoritative DB bytes must remain untouched"
+    );
+}

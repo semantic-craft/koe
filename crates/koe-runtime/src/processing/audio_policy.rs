@@ -1,6 +1,7 @@
 use super::{is_free_local_speech_engine, StartError, TRANSCRIPTION_WINDOW_MS};
 use crate::{KoeRuntime, SpeechEngine};
 use koe_client_services::product_store::RecordHeader;
+use koe_engine::audio::silence_squeeze::SilenceSqueezePlan;
 use koe_engine::product::{AnalysisStage, MeetingAudioPolicy};
 
 const LOCAL_ASR_UNAVAILABLE: &str = "音频只留本机；请在语音设置选择 Apple 或已下载的本机模型。文字纪要与问答仍可使用已配置的文字服务。";
@@ -133,18 +134,7 @@ impl KoeRuntime {
             } else {
                 self.processing.clear_local_opus_window(id);
             }
-            let tracks = vec![
-                crate::speech::FileSpeechTrack {
-                    pcm,
-                    offset_ms: track_offset_ms,
-                    speaker: None,
-                },
-                crate::speech::FileSpeechTrack {
-                    pcm: Vec::new(),
-                    offset_ms: next_start,
-                    speaker: None,
-                },
-            ];
+            let tracks = build_squeezed_local_tracks(pcm, track_offset_ms, next_start);
             if let Err(err) = self.start_file_speech_tracks(id, tracks) {
                 self.processing.clear_local_opus_window(id);
                 return Err(err.into());
@@ -229,5 +219,120 @@ impl KoeRuntime {
             }
         }
         progressed
+    }
+}
+
+fn build_squeezed_local_tracks(
+    pcm: Vec<u8>,
+    base_offset_ms: u64,
+    next_window_start_ms: u64,
+) -> Vec<crate::speech::FileSpeechTrack> {
+    let plan = SilenceSqueezePlan::analyze_pcm16_le(&pcm);
+    if !plan.was_squeezed() {
+        return vec![
+            crate::speech::FileSpeechTrack {
+                pcm,
+                offset_ms: base_offset_ms,
+                speaker: None,
+            },
+            crate::speech::FileSpeechTrack {
+                pcm: Vec::new(),
+                offset_ms: next_window_start_ms,
+                speaker: None,
+            },
+        ];
+    }
+
+    let mut tracks: Vec<crate::speech::FileSpeechTrack> = plan
+        .split_squeezed_segments_le(&pcm)
+        .into_iter()
+        .map(|(orig_start_ms, span_pcm)| crate::speech::FileSpeechTrack {
+            pcm: span_pcm,
+            offset_ms: base_offset_ms.saturating_add(orig_start_ms),
+            speaker: None,
+        })
+        .collect();
+    if tracks.is_empty() {
+        tracks.push(crate::speech::FileSpeechTrack {
+            pcm,
+            offset_ms: base_offset_ms,
+            speaker: None,
+        });
+    }
+    if tracks.len() == 1 {
+        tracks.push(crate::speech::FileSpeechTrack {
+            pcm: Vec::new(),
+            offset_ms: next_window_start_ms,
+            speaker: None,
+        });
+    }
+    tracks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    fn tone_le(duration_ms: u64, amp: f64) -> Vec<u8> {
+        let count = (duration_ms as usize) * 16;
+        let mut out = Vec::with_capacity(count * 2);
+        for i in 0..count {
+            let t = i as f64 / 16_000.0;
+            let sample = (amp * (2.0 * PI * 440.0 * t).sin()).round() as i16;
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn squeezed_local_window_tracks_shrink_five_minute_35_percent_speech_and_preserve_offsets() {
+        let speech_ms = 10_500u64;
+        let pause_ms = 19_500u64;
+        let speech = tone_le(speech_ms, 9_000.0);
+        let silence = vec![0u8; (pause_ms as usize) * 32];
+        let mut window_pcm = Vec::with_capacity(300_000 * 32);
+        for _ in 0..10 {
+            window_pcm.extend_from_slice(&speech);
+            window_pcm.extend_from_slice(&silence);
+        }
+        let orig_bytes = window_pcm.len();
+        let base_offset_ms = 900_000u64;
+        let tracks = build_squeezed_local_tracks(
+            window_pcm,
+            base_offset_ms,
+            base_offset_ms + TRANSCRIPTION_WINDOW_MS,
+        );
+
+        let sent_bytes: usize = tracks.iter().map(|t| t.pcm.len()).sum();
+        let reduction = 1.0 - (sent_bytes as f64 / orig_bytes as f64);
+        assert!(
+            reduction >= 0.45,
+            "expected >= 45% ASR payload reduction, got {:.1}%",
+            reduction * 100.0
+        );
+
+        let non_empty: Vec<_> = tracks.iter().filter(|t| !t.pcm.is_empty()).collect();
+        assert_eq!(non_empty.len(), 11);
+        assert_eq!(non_empty[0].offset_ms, base_offset_ms);
+        for (idx, track) in non_empty.iter().enumerate().take(10).skip(1) {
+            let expected_speech_start = base_offset_ms + (idx as u64) * (speech_ms + pause_ms);
+            let actual_speech_start = track.offset_ms + 250;
+            assert!(
+                actual_speech_start.abs_diff(expected_speech_start) <= 20,
+                "track {idx} remapped speech start drifted: actual={actual_speech_start} expected={expected_speech_start}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsqueezed_speech_passes_through_without_altering_bytes_or_offset() {
+        let pcm = tone_le(4_000, 10_000.0);
+        let expected = pcm.clone();
+        let tracks = build_squeezed_local_tracks(pcm, 120_000, 1_020_000);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].offset_ms, 120_000);
+        assert_eq!(tracks[0].pcm, expected);
+        assert!(tracks[1].pcm.is_empty());
     }
 }

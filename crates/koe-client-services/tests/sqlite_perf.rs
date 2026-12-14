@@ -193,7 +193,7 @@ fn sqlite_wal_fts5_3000_records_120000_segments_benchmark() {
             search_samples.push(elapsed_ms);
         }
     }
-    summarize("fts5_search", search_samples);
+    let (search_p50, _) = summarize("fts5_search", search_samples);
 
     let mut broad_samples = Vec::with_capacity(14);
     for _ in 0..7 {
@@ -212,7 +212,7 @@ fn sqlite_wal_fts5_3000_records_120000_segments_benchmark() {
             broad_samples.push(elapsed_ms);
         }
     }
-    summarize("fts5_broad_search", broad_samples);
+    let (broad_p50, _) = summarize("fts5_broad_search", broad_samples);
 
     let mut record_scope_samples = Vec::with_capacity(28);
     let scoped = SearchScope::Record("record-1500".into());
@@ -265,6 +265,14 @@ fn sqlite_wal_fts5_3000_records_120000_segments_benchmark() {
         to_mib(post_shm_bytes),
     );
     assert_eq!(errors, 0, "benchmark encountered {errors} errors");
+    assert!(
+        search_p50 < 5.0,
+        "120k fts5_search p50 {search_p50:.3}ms exceeded 5.0ms budget"
+    );
+    assert!(
+        broad_p50 < 5.0,
+        "120k fts5_broad_search p50 {broad_p50:.3}ms exceeded 5.0ms budget"
+    );
 }
 
 #[test]
@@ -452,4 +460,149 @@ fn cold_lru_10000_records_400000_segments_zero_full_hydration() {
         assert!(p50 < 2.0, "{label} p50 {p50:.3}ms exceeded 2.0ms budget");
         assert!(p95 < 10.0, "{label} p95 {p95:.3}ms exceeded 10.0ms budget");
     }
+}
+
+#[test]
+#[ignore = "run in release mode with --ignored --nocapture"]
+fn fts5_two_stage_10000_records_400000_segments_benchmark() {
+    const RECORDS: usize = 10_000;
+    const SEGMENTS_PER_RECORD: usize = 40;
+    const TOTAL_SEGMENTS: usize = RECORDS * SEGMENTS_PER_RECORD;
+
+    let dir = TempWorkspace::new("10k-400k-fts5");
+    let seed_start = Instant::now();
+    {
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        store
+            .transact(|w| {
+                for r in 0..RECORDS {
+                    let id = format!("record-{r:05}");
+                    let title = if r == 4_321 {
+                        format!("第{r}场架构评审 OrionQueries A股专项")
+                    } else {
+                        format!("第{r}场例会 季度项目规划")
+                    };
+                    w.insert_record(
+                        id.clone(),
+                        title,
+                        RecordOrigin::Note,
+                        0,
+                        1_800_000_000 + r as u64 * 60,
+                        (SEGMENTS_PER_RECORD as u64) * 5_000,
+                    )?;
+                    for s in 0..SEGMENTS_PER_RECORD {
+                        let text = if r == 2_777 && s == 19 {
+                            "核心结论：量子加密网关方案在灰度环境通过压力测试并准备上线，确认交付节奏与关键里程碑。"
+                                .to_string()
+                        } else if r == 7_048 && s == 31 {
+                            "Quarterly budget roadmap review confirmed milestone deliverables for team7048 meeting transcript."
+                                .to_string()
+                        } else {
+                            format!(
+                                "第{r}场会议第{s}段记录：讨论产品交付节奏与研发排期，确认关键里程碑与预算对齐，record{r} segment{s} meeting transcript."
+                            )
+                        };
+                        let start_ms = (s as u64) * 5_000;
+                        w.append_transcript(&id, &text, start_ms, start_ms + 4_500, "qwen")?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let seed_ms = seed_start.elapsed().as_secs_f64() * 1000.0;
+
+    {
+        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO record_search_fts(record_search_fts) VALUES('optimize');
+             INSERT INTO record_title_fts(record_title_fts) VALUES('optimize');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    }
+
+    let store = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(store.hydrated_cache_len(), 0);
+    assert_eq!(store.full_hydration_count(), 0);
+    println!("seeded {RECORDS} records / {TOTAL_SEGMENTS} segments in {seed_ms:.1}ms");
+
+    let mut errors = 0usize;
+
+    let selective_queries = [
+        ("量子加密网关", "record-02777"),
+        ("OrionQueries A股", "record-04321"),
+        ("Quarterly budget roadmap", "record-07048"),
+        ("交付节奏 量子加密", "record-02777"),
+    ];
+    let mut selective_samples = Vec::with_capacity(28);
+    for _ in 0..7 {
+        for &(query, expected_id) in &selective_queries {
+            let start = Instant::now();
+            let res = store.search(&SearchScope::All, query, 20);
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            match res {
+                Ok(hits) if hits.first().is_some_and(|h| h.source.record_id == expected_id) => {
+                    black_box(hits);
+                }
+                _ => {
+                    errors += 1;
+                }
+            }
+            selective_samples.push(elapsed_ms);
+        }
+    }
+    let (selective_p50, _) = summarize("fts5_400k_selective_search", selective_samples);
+
+    let mut broad_samples = Vec::with_capacity(14);
+    for _ in 0..7 {
+        for query in ["交付节奏 里程碑", "meeting transcript"] {
+            let start = Instant::now();
+            let res = store.search(&SearchScope::All, query, 20);
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            match res {
+                Ok(hits) if hits.len() == 20 => {
+                    black_box(hits);
+                }
+                _ => {
+                    errors += 1;
+                }
+            }
+            broad_samples.push(elapsed_ms);
+        }
+    }
+    let (broad_p50, _) = summarize("fts5_400k_broad_search", broad_samples);
+
+    let mut grouped_broad_samples = Vec::with_capacity(14);
+    for _ in 0..7 {
+        for query in ["交付节奏 里程碑", "meeting transcript"] {
+            let start = Instant::now();
+            let res = store.search_records_grouped(query, 20);
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            match res {
+                Ok(hits) if hits.len() == 20 => {
+                    black_box(hits);
+                }
+                _ => {
+                    errors += 1;
+                }
+            }
+            grouped_broad_samples.push(elapsed_ms);
+        }
+    }
+    let (grouped_p50, _) = summarize("fts5_400k_grouped_broad_search", grouped_broad_samples);
+
+    assert_eq!(errors, 0, "400k FTS5 benchmark encountered {errors} errors");
+    assert!(
+        selective_p50 < 5.0,
+        "400k selective search p50 {selective_p50:.3}ms exceeded 5.0ms budget"
+    );
+    assert!(
+        broad_p50 < 15.0,
+        "400k broad search p50 {broad_p50:.3}ms exceeded 15.0ms budget"
+    );
+    assert!(
+        grouped_p50 < 15.0,
+        "400k grouped broad search p50 {grouped_p50:.3}ms exceeded 15.0ms budget"
+    );
 }

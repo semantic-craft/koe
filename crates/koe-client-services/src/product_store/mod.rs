@@ -4,6 +4,7 @@ mod codec;
 mod header;
 mod migrate;
 mod sqlite;
+mod sqlite_fts;
 
 pub use header::{RecordHeader, RecordMinutesSummary};
 
@@ -359,6 +360,12 @@ impl ProductStore {
     #[must_use]
     pub fn full_hydration_count(&self) -> u64 {
         self.full_hydration_count.load(Ordering::Relaxed)
+    }
+
+    /// Returns how many times derived FTS5 virtual tables were self-healed from authoritative data.
+    #[must_use]
+    pub fn fts_self_heal_count(&self) -> u64 {
+        self.backend.fts_self_heal_count()
     }
 
     /// Returns a zero-copy view of committed scalar, configuration, item, and Ask state.
