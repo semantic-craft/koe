@@ -1,7 +1,13 @@
-//! Safe `OpusStreamDecoder` adapter over `libopus` (`opus_decoder_create`,
-//! `opus_decode`, `opus_decoder_ctl`, `opus_decoder_destroy`).
+//! Safe `OpusStreamDecoder` and `OpusStreamEncoder` adapters over `libopus`.
 
 #![deny(missing_docs)]
+
+mod encoder;
+
+pub use encoder::{
+    create_libopus_encoder, LibOpusEncoder, DEFAULT_VOICE_BITRATE_BPS, MAX_VOICE_BITRATE_BPS,
+    MIN_VOICE_BITRATE_BPS,
+};
 
 use std::ffi::c_int;
 use std::fmt;
@@ -33,6 +39,28 @@ pub enum OpusError {
         /// Allocated scratch capacity in samples.
         capacity: usize,
     },
+    /// Bitrate is outside the supported mono voice range (`24_000..=64_000` bps).
+    InvalidBitrate(u32),
+    /// `opus_encoder_create` returned a null pointer or non-`OPUS_OK` error code.
+    EncoderInitFailed(c_int),
+    /// `opus_encoder_ctl` returned a non-`OPUS_OK` error code.
+    EncoderCtlFailed(c_int),
+    /// PCM input slice length did not match the encoder's 20 ms mono frame length.
+    InvalidFrameSize {
+        /// Expected sample count (`sample_rate / 50`).
+        expected: usize,
+        /// Actual sample count passed by caller.
+        actual: usize,
+    },
+    /// `opus_encode` returned zero or a negative `libopus` error code.
+    EncodeFailed(c_int),
+    /// `opus_encode` reported more bytes than the output scratch buffer capacity.
+    InvalidEncodedPacketLength {
+        /// Byte count reported by `libopus`.
+        encoded: usize,
+        /// Allocated scratch capacity in bytes.
+        capacity: usize,
+    },
 }
 
 impl fmt::Display for OpusError {
@@ -49,13 +77,29 @@ impl fmt::Display for OpusError {
                     "libopus decoded {decoded} samples exceeding scratch capacity {capacity}"
                 )
             }
+            Self::InvalidBitrate(bps) => write!(f, "unsupported Opus voice bitrate: {bps} bps"),
+            Self::EncoderInitFailed(code) => write!(f, "libopus encoder init failed ({code})"),
+            Self::EncoderCtlFailed(code) => write!(f, "libopus encoder ctl failed ({code})"),
+            Self::InvalidFrameSize { expected, actual } => {
+                write!(
+                    f,
+                    "invalid Opus frame size: expected {expected} samples, got {actual}"
+                )
+            }
+            Self::EncodeFailed(code) => write!(f, "libopus encode failed ({code})"),
+            Self::InvalidEncodedPacketLength { encoded, capacity } => {
+                write!(
+                    f,
+                    "libopus encoded {encoded} bytes exceeding scratch capacity {capacity}"
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for OpusError {}
 
-fn checked_sample_rate_ffi(sample_rate: u32) -> Result<i32, OpusError> {
+pub(crate) fn checked_sample_rate_ffi(sample_rate: u32) -> Result<i32, OpusError> {
     i32::try_from(sample_rate).map_err(|_| OpusError::IntegerOverflow)
 }
 

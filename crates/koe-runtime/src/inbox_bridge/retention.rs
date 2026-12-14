@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::Path;
 
 use koe_client_base::atomic_fs::{read_checked_string, reject_symlink_path, write_atomic_private};
@@ -14,6 +15,15 @@ use serde::{Deserialize, Serialize};
 use crate::host::platform::HostPlatformKind;
 
 const RETENTION_SETTINGS_FILE: &str = "retention-settings.json";
+
+/// Soft local audio capacity ceiling on macOS (`4 GiB`).
+pub(crate) const DEFAULT_LOCAL_AUDIO_CAP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Soft local audio capacity ceiling on mobile (`1 GiB`).
+pub(crate) const DEFAULT_MOBILE_LOCAL_AUDIO_CAP_BYTES: u64 = 1024 * 1024 * 1024;
+
+const IDLE_COMPACTION_MIN_AGE_SEC: u64 = 10 * 60;
+const MAX_COMPACTIONS_PER_SWEEP: usize = 32;
 
 pub(crate) enum RetentionGuardUpdate<'a> {
     ManualBeanRestore { file_id: u32, now_sec: u64 },
@@ -35,6 +45,9 @@ struct RetentionDiskState {
 pub(crate) struct RetentionState {
     disk: RetentionDiskState,
     last_sweep_key: Option<(u32, u64, u64)>,
+    last_compaction_key: Option<(u64, u64)>,
+    local_audio_cap_override: Option<u64>,
+    hot_wav_budget_override: Option<u64>,
 }
 
 fn platform_default_days(platform_kind: HostPlatformKind) -> u32 {
@@ -64,6 +77,47 @@ fn strip_audio_stem(filename: &str) -> &str {
         .or_else(|| filename.strip_suffix(".opus"))
         .or_else(|| filename.strip_suffix(".capture"))
         .unwrap_or(filename)
+}
+
+fn platform_default_cap_bytes(platform_kind: HostPlatformKind) -> u64 {
+    match platform_kind {
+        HostPlatformKind::Macos => DEFAULT_LOCAL_AUDIO_CAP_BYTES,
+        HostPlatformKind::Ios | HostPlatformKind::Android => DEFAULT_MOBILE_LOCAL_AUDIO_CAP_BYTES,
+    }
+}
+
+fn audio_directory_total_bytes(audio_dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(audio_dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.ends_with(".wav") || name.ends_with(".opus") {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
+fn collect_header_stems(header: &RecordHeader) -> BTreeSet<String> {
+    let mut stems = BTreeSet::new();
+    for filename in header.owned_audio_filenames() {
+        let stem = strip_audio_stem(&filename);
+        if !stem.is_empty() {
+            stems.insert(stem.to_owned());
+        }
+    }
+    stems
 }
 
 fn header_has_local_audio_file(audio_dir: &Path, header: &RecordHeader) -> bool {
@@ -99,7 +153,22 @@ impl RetentionState {
         Ok(Self {
             disk,
             last_sweep_key: None,
+            last_compaction_key: None,
+            local_audio_cap_override: None,
+            hot_wav_budget_override: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_local_audio_cap_for_test(&mut self, cap_bytes: u64) {
+        self.local_audio_cap_override = Some(cap_bytes);
+        self.last_sweep_key = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hot_wav_budget_for_test(&mut self, budget_bytes: u64) {
+        self.hot_wav_budget_override = Some(budget_bytes);
+        self.last_compaction_key = None;
     }
 
     pub(crate) fn effective_days(&self, platform_kind: HostPlatformKind) -> u32 {
@@ -171,6 +240,109 @@ impl RetentionState {
         }
     }
 
+    fn effective_cap_bytes(&self, platform_kind: HostPlatformKind) -> u64 {
+        self.local_audio_cap_override
+            .unwrap_or_else(|| platform_default_cap_bytes(platform_kind))
+    }
+
+    fn effective_hot_wav_budget(&self) -> u64 {
+        self.hot_wav_budget_override
+            .unwrap_or(recording_assets::OPUS_WAV_HOT_BUDGET_BYTES)
+    }
+
+    fn compact_idle_wavs(
+        &mut self,
+        root: &Path,
+        store: &ProductStore,
+        now: u64,
+        revision: u64,
+        protected_ids: &BTreeSet<String>,
+        trashed_ids: &BTreeSet<String>,
+    ) -> bool {
+        let compact_key = (revision, now / 600);
+        if self.last_compaction_key == Some(compact_key) {
+            return false;
+        }
+        let audio_dir = root.join("audio");
+        if !audio_dir.is_dir() {
+            self.last_compaction_key = Some(compact_key);
+            return false;
+        }
+
+        let mut seen_stems = BTreeSet::new();
+        let mut compacted_count = 0usize;
+        let mut mutated = false;
+        let mut has_more = false;
+        let mut had_error = false;
+
+        'records: for header in store.query_headers(RecordQuery::Live) {
+            if header.has_pending_analysis() {
+                continue;
+            }
+            let transcribed = header.segment_count() > 0
+                && !header.is_transcription_interrupted_or_failed()
+                && !header.has_recoverable_partial_transcription()
+                && !self.disk.incomplete_transcription_ids.contains(header.id());
+            let idle_aged = header.created_at_epoch_sec() > 0
+                && now >= header.created_at_epoch_sec().saturating_add(IDLE_COMPACTION_MIN_AGE_SEC);
+            if !transcribed && !idle_aged {
+                continue;
+            }
+            for stem in collect_header_stems(header) {
+                if !seen_stems.insert(stem.clone()) || protected_ids.contains(&stem) {
+                    continue;
+                }
+                let wav_path = audio_dir.join(format!("{stem}.wav"));
+                let opus_path = audio_dir.join(format!("{stem}.opus"));
+                let capture_path = audio_dir.join(format!("{stem}.capture"));
+                if !wav_path.is_file() || opus_path.exists() || capture_path.exists() {
+                    continue;
+                }
+                if compacted_count >= MAX_COMPACTIONS_PER_SWEEP {
+                    has_more = true;
+                    break 'records;
+                }
+                match recording_assets::compact_wav_lane_to_opus(
+                    root,
+                    &stem,
+                    Some(koe_opus::create_libopus_encoder),
+                    Some(koe_opus::create_libopus_decoder),
+                ) {
+                    Ok(recording_assets::OpusCompactionOutcome::Compacted { .. }) => {
+                        compacted_count += 1;
+                        mutated = true;
+                    }
+                    Ok(recording_assets::OpusCompactionOutcome::Skipped) => {}
+                    Err(_) => {
+                        had_error = true;
+                    }
+                }
+            }
+        }
+
+        if mutated {
+            match recording_assets::reclaim_redundant_opus_wavs(
+                root,
+                protected_ids,
+                trashed_ids,
+                self.effective_hot_wav_budget(),
+                Some(koe_opus::create_libopus_decoder),
+            ) {
+                Ok(reclaim) if reclaim.removed_files > 0 => {
+                    mutated = true;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    had_error = true;
+                }
+            }
+        }
+        if !has_more && !had_error {
+            self.last_compaction_key = Some(compact_key);
+        }
+        mutated
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sweep_expired(
         &mut self,
@@ -189,16 +361,50 @@ impl RetentionState {
                 false,
             );
         }
+
+        let mut protected_ids = BTreeSet::new();
+        for filename in active_audio_filenames {
+            let stem = strip_audio_stem(&filename);
+            if !stem.is_empty() {
+                protected_ids.insert(stem.to_owned());
+            }
+        }
+        for id in active_selected_ids {
+            if let Some(header) = store.record_header(&id) {
+                protected_ids.extend(collect_header_stems(header));
+            }
+            protected_ids.insert(id);
+        }
+        let mut trashed_ids = BTreeSet::new();
+        for header in store.query_headers(RecordQuery::All) {
+            if header.has_pending_analysis() {
+                protected_ids.extend(collect_header_stems(header));
+            }
+            if header.is_trashed() {
+                trashed_ids.extend(collect_header_stems(header));
+            }
+        }
+
+        let revision = store.state().revision;
+        let compacted_mutated = self.compact_idle_wavs(
+            root,
+            store,
+            now,
+            revision,
+            &protected_ids,
+            &trashed_ids,
+        );
+
         let policy = platform_policy_for_days(self.effective_days(platform_kind), platform_kind);
         let Some(window_sec) = policy.retention_seconds() else {
             return (
                 recording_assets::AudioRetentionEvictSummary::default(),
                 BTreeSet::new(),
-                false,
+                compacted_mutated,
             );
         };
-        let revision = store.state().revision;
-        if self.last_sweep_key == Some((policy.days(), revision, now / 3_600)) {
+        if !compacted_mutated && self.last_sweep_key == Some((policy.days(), revision, now / 3_600))
+        {
             return (
                 recording_assets::AudioRetentionEvictSummary::default(),
                 BTreeSet::new(),
@@ -211,12 +417,14 @@ impl RetentionState {
             return (
                 recording_assets::AudioRetentionEvictSummary::default(),
                 BTreeSet::new(),
-                false,
+                compacted_mutated,
             );
         }
 
         let audio_dir = root.join("audio");
-        let mut candidate_ids = Vec::new();
+        let cap_bytes = self.effective_cap_bytes(platform_kind);
+        let mut expired_candidates = Vec::new();
+        let mut cap_candidates: Vec<(u64, String)> = Vec::new();
         for header in live_headers {
             if header.is_archived()
                 || header.has_highlights()
@@ -228,6 +436,9 @@ impl RetentionState {
             {
                 continue;
             }
+            if !header_has_local_audio_file(&audio_dir, header) {
+                continue;
+            }
             let manual_anchor = self
                 .disk
                 .manually_restored_bean_at
@@ -235,45 +446,57 @@ impl RetentionState {
                 .copied()
                 .unwrap_or(0);
             let created = header.created_at_epoch_sec().max(manual_anchor);
-            if created == 0 || now < created.saturating_add(window_sec) {
-                continue;
-            }
-            if header_has_local_audio_file(&audio_dir, header) {
-                candidate_ids.push(header.id().to_owned());
+            if created > 0 && now >= created.saturating_add(window_sec) {
+                expired_candidates.push(header.id().to_owned());
+            } else {
+                cap_candidates.push((created, header.id().to_owned()));
             }
         }
 
-        if candidate_ids.is_empty() {
-            let _ = self.finalize_sweep(root, policy.days(), revision, now, false, 0, 0, &BTreeSet::new());
+        let mut total_audio_bytes = audio_directory_total_bytes(&audio_dir);
+        let needs_cap_eviction = total_audio_bytes > cap_bytes;
+
+        if expired_candidates.is_empty() && !needs_cap_eviction {
+            let _ = self.finalize_sweep(
+                root,
+                policy.days(),
+                revision,
+                now,
+                false,
+                0,
+                0,
+                &BTreeSet::new(),
+            );
             return (
                 recording_assets::AudioRetentionEvictSummary::default(),
                 BTreeSet::new(),
-                false,
+                compacted_mutated,
             );
         }
 
-        let mut protected_ids = BTreeSet::new();
-        for filename in active_audio_filenames {
-            let stem = strip_audio_stem(&filename);
-            if !stem.is_empty() {
-                protected_ids.insert(stem.to_owned());
-            }
-        }
-        for id in active_selected_ids {
-            protected_ids.insert(id);
-        }
-
-        let mut eligible_ids = Vec::new();
+        let mut eligible_expired = Vec::new();
         let mut deferred_or_failed = false;
-        for id in candidate_ids {
+        for id in expired_candidates {
             if protected_ids.contains(&id) || !can_evict_record(&id) {
                 deferred_or_failed = true;
                 continue;
             }
-            eligible_ids.push(id);
+            eligible_expired.push(id);
         }
 
-        if eligible_ids.is_empty() {
+        cap_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut eligible_cap = Vec::new();
+        if needs_cap_eviction {
+            for (_, id) in cap_candidates {
+                if protected_ids.contains(&id) || !can_evict_record(&id) {
+                    deferred_or_failed = true;
+                    continue;
+                }
+                eligible_cap.push(id);
+            }
+        }
+
+        if eligible_expired.is_empty() && eligible_cap.is_empty() {
             let _ = self.finalize_sweep(
                 root,
                 policy.days(),
@@ -287,34 +510,30 @@ impl RetentionState {
             return (
                 recording_assets::AudioRetentionEvictSummary::default(),
                 BTreeSet::new(),
-                false,
+                compacted_mutated,
             );
         }
 
-        let evicting_set: BTreeSet<&str> = eligible_ids.iter().map(String::as_str).collect();
-        let mut retained_stems = protected_ids;
+        let mut stem_refs: BTreeMap<String, usize> = BTreeMap::new();
         for header in store.query_headers(RecordQuery::All) {
-            if evicting_set.contains(header.id()) {
-                continue;
+            for stem in collect_header_stems(header) {
+                *stem_refs.entry(stem).or_insert(0) += 1;
             }
-            for filename in header.owned_audio_filenames() {
-                let stem = strip_audio_stem(&filename);
-                if !stem.is_empty() {
-                    retained_stems.insert(stem.to_owned());
-                }
-            }
+        }
+        for stem in &protected_ids {
+            stem_refs.insert(stem.clone(), usize::MAX);
         }
 
         let mut summary = recording_assets::AudioRetentionEvictSummary::default();
         let mut newly_evicted_bean_ids = BTreeSet::new();
 
-        for id in eligible_ids {
-            if retained_stems.contains(&id) {
+        let mut evict_one = |id: &str, require_expired: bool| -> u64 {
+            if stem_refs.get(id).copied().unwrap_or(0) > 1 {
                 deferred_or_failed = true;
-                continue;
+                return 0;
             }
-            let Some(record) = store.record(&id) else {
-                continue;
+            let Some(record) = store.record(id) else {
+                return 0;
             };
             if record.aggregate.file_id > 0 {
                 let manual_anchor = self
@@ -326,20 +545,38 @@ impl RetentionState {
                 if manual_anchor > record.aggregate.created_at_epoch_sec
                     && now < manual_anchor.saturating_add(window_sec)
                 {
-                    continue;
+                    return 0;
                 }
             }
-            if !record.is_local_audio_expired_at(policy, now) {
-                continue;
+            if require_expired {
+                if !record.is_local_audio_expired_at(policy, now) {
+                    return 0;
+                }
+            } else if record.is_exempt_from_audio_retention() {
+                return 0;
             }
             let lane_ids: Vec<String> = record
                 .capture_lanes
                 .iter()
                 .filter_map(|lane| lane.asset_id.clone())
-                .filter(|asset_id| !retained_stems.contains(asset_id))
+                .filter(|asset_id| stem_refs.get(asset_id).copied().unwrap_or(0) <= 1)
                 .collect();
-            match recording_assets::evict_local_record_audio(root, &id, &lane_ids) {
+            match recording_assets::evict_local_record_audio(root, id, &lane_ids) {
                 Ok((removed, bytes)) => {
+                    if let Some(count) = stem_refs.get_mut(id) {
+                        if *count != usize::MAX {
+                            *count = count.saturating_sub(1);
+                        }
+                    }
+                    for lane in &record.capture_lanes {
+                        if let Some(asset_id) = lane.asset_id.as_deref() {
+                            if let Some(count) = stem_refs.get_mut(asset_id) {
+                                if *count != usize::MAX {
+                                    *count = count.saturating_sub(1);
+                                }
+                            }
+                        }
+                    }
                     if removed > 0 {
                         summary.evicted_records += 1;
                         summary.removed_files += removed;
@@ -353,14 +590,30 @@ impl RetentionState {
                             newly_evicted_bean_ids.insert(record.aggregate.file_id);
                         }
                     }
+                    bytes
                 }
                 Err(_) => {
                     deferred_or_failed = true;
+                    0
                 }
+            }
+        };
+
+        for id in &eligible_expired {
+            let reclaimed = evict_one(id, true);
+            total_audio_bytes = total_audio_bytes.saturating_sub(reclaimed);
+        }
+        if total_audio_bytes > cap_bytes {
+            for id in &eligible_cap {
+                if total_audio_bytes <= cap_bytes {
+                    break;
+                }
+                let reclaimed = evict_one(id, false);
+                total_audio_bytes = total_audio_bytes.saturating_sub(reclaimed);
             }
         }
 
-        let mutated = self.finalize_sweep(
+        let eviction_mutated = self.finalize_sweep(
             root,
             policy.days(),
             revision,
@@ -370,7 +623,11 @@ impl RetentionState {
             summary.reclaimed_bytes,
             &newly_evicted_bean_ids,
         );
-        (summary, newly_evicted_bean_ids, mutated)
+        (
+            summary,
+            newly_evicted_bean_ids,
+            eviction_mutated || compacted_mutated,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -841,5 +1098,294 @@ mod tests {
             !runtime.retention.evicted_bean_file_ids().contains(&88),
             "text-only Bean record with no local audio must never be tombstoned before its first BLE pull"
         );
+    }
+
+    fn write_real_wav(root: &Path, asset_id: &str, seconds: usize) -> u64 {
+        let rate = 16_000u32;
+        let total = (rate as usize) * seconds;
+        let mut wav = OpusWave::wav_header_with_rate((total * 2) as u32, rate).to_vec();
+        wav.reserve(total * 2);
+        for i in 0..total {
+            let t = (i as f64) / f64::from(rate);
+            let sample = if (t % 2.0) < 0.7 {
+                ((2.0 * std::f64::consts::PI * 220.0 * t).sin() * 10_000.0) as i16
+            } else {
+                0i16
+            };
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        recording_assets::save_audio(root, asset_id, &wav).expect("save real wav");
+        wav.len() as u64
+    }
+
+    #[test]
+    fn idle_compaction_compacts_sealed_dual_track_and_dji_lanes_skips_active_and_trashed() {
+        use koe_engine::product::CaptureLaneRecord;
+
+        let sandbox = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&sandbox.0).expect("open runtime");
+        let now = 1_800_200_000u64;
+        let one_hour_ago = now - 3_600;
+        let recent = now - 60;
+
+        runtime.retention.set_hot_wav_budget_for_test(64 * 1024);
+
+        for idx in 0..18usize {
+            let id = format!("mic-hist-{idx:02}");
+            write_real_wav(&sandbox.0, &id, 2);
+        }
+        write_real_wav(&sandbox.0, "mic-dual", 2);
+        write_real_wav(&sandbox.0, "mic-dual-system", 2);
+        write_real_wav(&sandbox.0, "dji-session", 2);
+        write_real_wav(&sandbox.0, "dji-session-dji-tx1", 2);
+        write_real_wav(&sandbox.0, "dji-session-dji-tx2", 2);
+        write_real_wav(&sandbox.0, "mic-old-untranscribed", 2);
+        write_real_wav(&sandbox.0, "mic-fresh-untranscribed", 2);
+        write_real_wav(&sandbox.0, "mic-trashed", 2);
+        write_real_wav(&sandbox.0, "mic-staging-active", 2);
+        fs::write(
+            recording_assets::audio_path(&sandbox.0, "mic-staging-active")
+                .unwrap()
+                .with_extension("capture"),
+            b"active-capture",
+        )
+        .unwrap();
+
+        runtime
+            .commit(|w| {
+                for idx in 0..18usize {
+                    let id = format!("mic-hist-{idx:02}");
+                    w.insert_record(
+                        id.clone(),
+                        format!("历史记录 {idx}"),
+                        RecordOrigin::Microphone,
+                        0,
+                        one_hour_ago + idx as u64,
+                        2_000,
+                    )?;
+                    w.append_transcript(&id, "已转写内容", 0, 2_000, "qwen")?;
+                }
+                w.insert_record(
+                    "mic-dual".into(),
+                    "双轨会议".into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    one_hour_ago,
+                    2_000,
+                )?;
+                w.append_transcript("mic-dual", "双轨转写", 0, 2_000, "qwen")?;
+                w.set_capture_lanes(
+                    "mic-dual",
+                    vec![
+                        CaptureLaneRecord {
+                            lane: "microphone".into(),
+                            asset_id: Some("mic-dual".into()),
+                            sample_rate: Some(16_000),
+                            duration_ms: 2_000,
+                            interruption: None,
+                            timeline: Vec::new(),
+                        },
+                        CaptureLaneRecord {
+                            lane: "system".into(),
+                            asset_id: Some("mic-dual-system".into()),
+                            sample_rate: Some(16_000),
+                            duration_ms: 2_000,
+                            interruption: None,
+                            timeline: Vec::new(),
+                        },
+                    ],
+                )?;
+
+                w.insert_record(
+                    "dji-session".into(),
+                    "DJI 双发射器".into(),
+                    RecordOrigin::ImportedAudio,
+                    0,
+                    one_hour_ago,
+                    2_000,
+                )?;
+                w.append_transcript("dji-session", "DJI 转写", 0, 2_000, "qwen")?;
+                w.set_capture_lanes(
+                    "dji-session",
+                    vec![
+                        CaptureLaneRecord {
+                            lane: "dji_tx1".into(),
+                            asset_id: Some("dji-session-dji-tx1".into()),
+                            sample_rate: Some(16_000),
+                            duration_ms: 2_000,
+                            interruption: None,
+                            timeline: Vec::new(),
+                        },
+                        CaptureLaneRecord {
+                            lane: "dji_tx2".into(),
+                            asset_id: Some("dji-session-dji-tx2".into()),
+                            sample_rate: Some(16_000),
+                            duration_ms: 2_000,
+                            interruption: None,
+                            timeline: Vec::new(),
+                        },
+                    ],
+                )?;
+
+                w.insert_record(
+                    "mic-old-untranscribed".into(),
+                    "超10分钟未转写".into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    now - 900,
+                    2_000,
+                )?;
+                w.insert_record(
+                    "mic-fresh-untranscribed".into(),
+                    "1分钟前未转写".into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    recent,
+                    2_000,
+                )?;
+                w.insert_record(
+                    "mic-trashed".into(),
+                    "回收站记录".into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    one_hour_ago,
+                    2_000,
+                )?;
+                w.append_transcript("mic-trashed", "回收站转写", 0, 2_000, "qwen")?;
+                w.trash_record("mic-trashed", now * 1_000)?;
+                w.insert_record(
+                    "mic-staging-active".into(),
+                    "活跃录制轨".into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    one_hour_ago,
+                    2_000,
+                )?;
+                w.append_transcript("mic-staging-active", "活跃轨转写", 0, 2_000, "qwen")?;
+                Ok(())
+            })
+            .unwrap();
+
+        runtime.poll_timers(1_000, now);
+
+        for idx in 0..18usize {
+            let id = format!("mic-hist-{idx:02}");
+            assert!(
+                recording_assets::opus_path(&sandbox.0, &id).unwrap().is_file(),
+                "{id} must compact to .opus"
+            );
+        }
+        for lane in [
+            "mic-dual",
+            "mic-dual-system",
+            "dji-session",
+            "dji-session-dji-tx1",
+            "dji-session-dji-tx2",
+            "mic-old-untranscribed",
+        ] {
+            assert!(
+                recording_assets::opus_path(&sandbox.0, lane).unwrap().is_file(),
+                "{lane} must compact to .opus"
+            );
+        }
+        for skipped in ["mic-fresh-untranscribed", "mic-trashed", "mic-staging-active"] {
+            assert!(
+                !recording_assets::opus_path(&sandbox.0, skipped).unwrap().exists(),
+                "{skipped} must not compact"
+            );
+        }
+
+        let mut paired_wav_bytes = 0u64;
+        for entry in fs::read_dir(sandbox.0.join("audio")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("wav")
+                && path.with_extension("opus").is_file()
+            {
+                paired_wav_bytes += path.metadata().unwrap().len();
+            }
+        }
+        assert!(
+            paired_wav_bytes <= 64 * 1024,
+            "hot paired WAV bytes {paired_wav_bytes} must stay at or below 64 KiB budget"
+        );
+    }
+
+    #[test]
+    fn local_audio_capacity_cap_evicts_oldest_eligible_and_preserves_exempt_records() {
+        let sandbox = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&sandbox.0).expect("open runtime");
+        let now = 1_800_300_000u64;
+
+        let ids_and_age_days = [
+            ("cap-oldest", 5u64),
+            ("cap-mid", 3u64),
+            ("cap-newest", 1u64),
+            ("cap-highlighted", 6u64),
+            ("cap-archived", 6u64),
+            ("cap-trashed", 6u64),
+            ("cap-untranscribed", 6u64),
+        ];
+        for (id, _) in ids_and_age_days {
+            write_dummy_audio_pair(&sandbox.0, id);
+        }
+        let pair_size = recording_assets::audio_path(&sandbox.0, "cap-oldest")
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len()
+            + recording_assets::opus_path(&sandbox.0, "cap-oldest")
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .len();
+        runtime.retention.set_local_audio_cap_for_test(pair_size * 5);
+
+        runtime
+            .commit(|w| {
+                for (id, age_days) in ids_and_age_days {
+                    w.insert_record(
+                        id.into(),
+                        format!("容量测试 {id}"),
+                        RecordOrigin::Microphone,
+                        0,
+                        now - age_days * 86_400,
+                        5_000,
+                    )?;
+                    if id != "cap-untranscribed" {
+                        let seg = w.append_transcript(id, "已转写文本", 0, 5_000, "qwen")?;
+                        if id == "cap-highlighted" {
+                            w.add_highlight(SourceRef {
+                                record_id: id.into(),
+                                segment_id: seg,
+                            })?;
+                        }
+                    }
+                    if id == "cap-archived" {
+                        w.set_record_archived(id, true)?;
+                    }
+                    if id == "cap-trashed" {
+                        w.trash_record(id, now * 1_000)?;
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        runtime.poll_timers(1_000, now);
+
+        assert!(!has_any_audio_on_disk(&sandbox.0, "cap-oldest"));
+        assert!(!has_any_audio_on_disk(&sandbox.0, "cap-mid"));
+        for kept in [
+            "cap-newest",
+            "cap-highlighted",
+            "cap-archived",
+            "cap-trashed",
+            "cap-untranscribed",
+        ] {
+            assert!(
+                has_any_audio_on_disk(&sandbox.0, kept),
+                "{kept} must retain local audio under cap"
+            );
+        }
     }
 }
