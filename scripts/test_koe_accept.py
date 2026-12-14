@@ -72,6 +72,12 @@ CREATE TABLE record_minutes (
     record_id TEXT PRIMARY KEY,
     minutes_json TEXT NOT NULL
 );
+CREATE VIRTUAL TABLE record_search_fts USING fts5(
+    record_id UNINDEXED,
+    segment_id UNINDEXED,
+    body,
+    tokenize='unicode61'
+);
 """
 
 
@@ -157,6 +163,10 @@ def build_workspace(
             'INSERT INTO record_segments VALUES (?,?,?,?,?,?,?,?,?,?,?)',
             (rec_id, 1, 0, 5000, 'Speaker 1', 'Segment body', None, 'zh', 'qwen', None, None),
         )
+        conn.execute(
+            'INSERT INTO record_search_fts(record_id, segment_id, body) VALUES (?,?,?)',
+            (rec_id, 1, 'speaker segment body'),
+        )
         if include_minutes:
             conn.execute(
                 'INSERT INTO record_minutes VALUES (?,?)',
@@ -228,11 +238,13 @@ class KoeAcceptContractTests(unittest.TestCase):
             self.assertGreaterEqual(len(report['checks']), 6)
             self.assertLessEqual(len(report['checks']), 8)
             by_id = {c['id']: c for c in report['checks']}
+            self.assertEqual(by_id['storage_efficiency']['status'], 'green')
+            self.assertEqual(by_id['index_scaling']['status'], 'green')
             self.assertEqual(by_id['dji']['status'], 'neutral')
             self.assertEqual(by_id['mobile']['status'], 'neutral')
             rendered = mod.render(report)
             self.assertIn('[-]', rendered)
-            self.assertLessEqual(len(rendered.splitlines()), 8)
+            self.assertLessEqual(len(rendered.splitlines()), 9)
 
     def test_stale_prebuild_records_do_not_fake_green(self) -> None:
         mod = load_accept_module()
@@ -461,6 +473,130 @@ class KoeAcceptContractTests(unittest.TestCase):
                 self.assertEqual(rep_fail['status'], 'red')
             finally:
                 mod.command = orig_cmd
+
+    def test_storage_efficiency_green_neutral_yellow_and_red_branches(self) -> None:
+        mod = load_accept_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, sha, ino = build_fake_app(root)
+            ws, _ = build_workspace(root)
+            now = 1_800_010_000
+            make_env = lambda free_b: mod.ProbeEnv(
+                codesign_ok=lambda p: True,
+                running_pids=lambda name: [4242] if name == 'Koe' else [],
+                pid_binary=lambda pid: (app / 'Contents/MacOS/Koe', sha, ino),
+                usb_tree=lambda full=False: [],
+                mount_root=root / 'empty-volumes',
+                mobile_devices=lambda: [],
+                free_bytes=lambda _r: free_b,
+                now_sec=lambda: now,
+            )
+
+            audio = ws / 'audio'
+            (audio / 'bean-quick-1.wav').write_bytes(b'RIFFpaired-preview')
+            os.utime(audio / 'bean-quick-1.wav', (now - 3600, now - 3600))
+            (audio / 'active-rec.wav').write_bytes(b'RIFFactive')
+            (audio / 'active-rec.capture').write_bytes(b'staging')
+            os.utime(audio / 'active-rec.wav', (now - 3600, now - 3600))
+            rep_green = mod.collect(ws, app=app, env=make_env(10 * 1024 ** 3))
+            self.assertEqual(rep_green['status'], 'green', rep_green)
+            st_green = next(c for c in rep_green['checks'] if c['id'] == 'storage_efficiency')
+            self.assertEqual(st_green['status'], 'green')
+            self.assertEqual(st_green['evidence']['stuck_wav_count'], 0)
+
+            stuck_wav = audio / 'old-uncompacted.wav'
+            stuck_wav.write_bytes(b'RIFFold-wav')
+            os.utime(stuck_wav, (now - 700, now - 700))
+            rep_yellow = mod.collect(ws, app=app, env=make_env(10 * 1024 ** 3))
+            self.assertEqual(rep_yellow['status'], 'yellow')
+            self.assertEqual(mod.exit_code(rep_yellow), 2)
+            st_yellow = next(c for c in rep_yellow['checks'] if c['id'] == 'storage_efficiency')
+            self.assertEqual(st_yellow['status'], 'yellow')
+            self.assertEqual(st_yellow['evidence']['stuck_wav_count'], 1)
+            self.assertLess(len(re.findall(r'[\u4e00-\u9fff]', rep_yellow['next_action'])), 30)
+
+            rep_red = mod.collect(ws, app=app, env=make_env(256 * 1024 * 1024))
+            self.assertEqual(rep_red['status'], 'red')
+            self.assertEqual(mod.exit_code(rep_red), 1)
+            st_red = next(c for c in rep_red['checks'] if c['id'] == 'storage_efficiency')
+            self.assertEqual(st_red['status'], 'red')
+
+            stuck_wav.unlink()
+            for f in list(audio.iterdir()):
+                f.unlink()
+            st_neutral = mod.storage_efficiency_check(ws, make_env(10 * 1024 ** 3))
+            self.assertEqual(st_neutral['status'], 'neutral')
+
+            decoy = root / 'decoy.wav'
+            decoy.write_bytes(b'x')
+            (audio / 'sneaky.wav').symlink_to(decoy)
+            st_link = mod.storage_efficiency_check(ws, make_env(10 * 1024 ** 3))
+            self.assertEqual(st_link['status'], 'red')
+
+    def test_index_scaling_detects_fts_drift_corruption_diag_error_and_slow_probe(self) -> None:
+        mod = load_accept_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, sha, ino = build_fake_app(root)
+            ws, _ = build_workspace(root)
+            env = mod.ProbeEnv(
+                codesign_ok=lambda p: True,
+                running_pids=lambda name: [4242] if name == 'Koe' else [],
+                pid_binary=lambda pid: (app / 'Contents/MacOS/Koe', sha, ino),
+                usb_tree=lambda full=False: [],
+                mount_root=root / 'empty-volumes',
+                mobile_devices=lambda: [],
+                free_bytes=lambda _r: 10 * 1024 ** 3,
+                now_sec=lambda: 1_800_010_000,
+            )
+
+            rep_ok = mod.collect(ws, app=app, env=env)
+            idx_ok = next(c for c in rep_ok['checks'] if c['id'] == 'index_scaling')
+            self.assertEqual(idx_ok['status'], 'green')
+            self.assertEqual(idx_ok['evidence']['fts_segments'], 2)
+            self.assertEqual(idx_ok['evidence']['live_segments'], 2)
+
+            orig_perf = mod.time.perf_counter
+            ticks = iter([1.0, 1.075])
+            try:
+                mod.time.perf_counter = lambda: next(ticks)
+                rep_slow = mod.collect(ws, app=app, env=env)
+                self.assertEqual(rep_slow['status'], 'yellow')
+                self.assertEqual(mod.exit_code(rep_slow), 2)
+                idx_slow = next(c for c in rep_slow['checks'] if c['id'] == 'index_scaling')
+                self.assertEqual(idx_slow['status'], 'yellow')
+                self.assertGreaterEqual(idx_slow['evidence']['probe_ms'], 50.0)
+            finally:
+                mod.time.perf_counter = orig_perf
+
+            with (ws / 'host-diagnostics.jsonl').open('a', encoding='utf-8') as fp:
+                fp.write(json.dumps({'timestampEpochMs': 1_800_000_200_000, 'event': 'fts_corrupt'}) + '\n')
+            rep_diag = mod.collect(ws, app=app, env=env)
+            self.assertEqual(rep_diag['status'], 'red')
+            idx_diag = next(c for c in rep_diag['checks'] if c['id'] == 'index_scaling')
+            self.assertEqual(idx_diag['status'], 'red')
+            self.assertEqual(idx_diag['evidence']['fts_errors'], 1)
+
+            (ws / 'host-diagnostics.jsonl').write_text('', encoding='utf-8')
+            conn = sqlite3.connect(ws / 'workspace.db')
+            conn.execute('DELETE FROM record_search_fts')
+            conn.commit()
+            conn.close()
+            rep_drift = mod.collect(ws, app=app, env=env)
+            self.assertEqual(rep_drift['status'], 'red')
+            self.assertEqual(mod.exit_code(rep_drift), 1)
+            idx_drift = next(c for c in rep_drift['checks'] if c['id'] == 'index_scaling')
+            self.assertEqual(idx_drift['status'], 'red')
+
+            ws_corrupt, _ = build_workspace(root / 'corrupt-sub')
+            conn = sqlite3.connect(ws_corrupt / 'workspace.db')
+            conn.execute("UPDATE record_search_fts_data SET block = X'deadbeefcafebabe' WHERE id > 1")
+            conn.commit()
+            conn.close()
+            rep_corrupt = mod.collect(ws_corrupt, app=app, env=env)
+            self.assertEqual(rep_corrupt['status'], 'red')
+            idx_corrupt = next(c for c in rep_corrupt['checks'] if c['id'] == 'index_scaling')
+            self.assertEqual(idx_corrupt['status'], 'red')
 
 
 if __name__ == '__main__':
