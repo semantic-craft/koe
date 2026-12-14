@@ -456,6 +456,61 @@ impl TrackEnergy {
         }
     }
 
+    /// Exclusive end timestamp in milliseconds covered by complete frames.
+    #[must_use]
+    pub fn end_ms(&self) -> u64 {
+        self.offset_ms
+            .saturating_add(self.prefix.len().saturating_sub(1) as u64)
+    }
+
+    /// Number of complete milliseconds currently retained in the prefix buffer.
+    #[must_use]
+    pub fn retained_ms(&self) -> usize {
+        self.prefix.len().saturating_sub(1)
+    }
+
+    /// Advances the tracker across a genuine capture gap so subsequent PCM stays
+    /// aligned on the session clock, resetting if the gap exceeds `max_window_ms`.
+    pub fn advance_to_ms(&mut self, target_ms: u64, max_window_ms: u64) {
+        let end = self.end_ms();
+        let gap = target_ms.saturating_sub(end);
+        if gap <= 50 {
+            return;
+        }
+        self.partial.clear();
+        if gap >= max_window_ms {
+            self.offset_ms = target_ms;
+            self.prefix.clear();
+            self.prefix.push(0.0);
+            return;
+        }
+        let last = self.prefix.last().copied().unwrap_or(0.0);
+        let pad = usize::try_from(gap).unwrap_or(0);
+        self.prefix.reserve(pad);
+        self.prefix.extend(std::iter::repeat_n(last, pad));
+    }
+
+    /// Drops cumulative energy history earlier than `cutoff_ms` and re-bases the
+    /// remaining prefix sums to bound memory and prevent precision drift.
+    pub fn trim_before_ms(&mut self, cutoff_ms: u64) {
+        if cutoff_ms <= self.offset_ms {
+            return;
+        }
+        let drop_ms = usize::try_from(cutoff_ms - self.offset_ms).unwrap_or(usize::MAX);
+        if drop_ms >= self.prefix.len().saturating_sub(1) {
+            self.offset_ms = self.end_ms().max(cutoff_ms);
+            self.prefix.clear();
+            self.prefix.push(0.0);
+            return;
+        }
+        let base = self.prefix[drop_ms];
+        self.prefix.drain(0..drop_ms);
+        for value in &mut self.prefix {
+            *value -= base;
+        }
+        self.offset_ms = cutoff_ms;
+    }
+
     fn window(&self, start: u64, end: u64) -> Option<&[f64]> {
         let start = usize::try_from(start.checked_sub(self.offset_ms)?).ok()?;
         let end = usize::try_from(end.checked_sub(self.offset_ms)?).ok()?;
@@ -550,5 +605,27 @@ mod dominance_tests {
             streaming.window_energy(350, 450),
             batch.window_energy(350, 450)
         );
+    }
+
+    #[test]
+    fn trim_before_ms_and_advance_preserve_recent_window_energy() {
+        let mut tracker = TrackEnergy::new(0);
+        let chunk = |lvl: i16, ms: usize| -> Vec<u8> {
+            std::iter::repeat_n(lvl.to_le_bytes(), 16 * ms)
+                .flatten()
+                .collect()
+        };
+        tracker.append_pcm16(&chunk(1000, 300));
+        tracker.append_pcm16(&chunk(4000, 300));
+        let before = tracker.window_energy(350, 550);
+        tracker.trim_before_ms(300);
+        assert_eq!(tracker.retained_ms(), 300);
+        assert_eq!(tracker.window_energy(100, 250), None);
+        assert_eq!(tracker.window_energy(350, 550), before);
+
+        tracker.advance_to_ms(1000, 5000);
+        tracker.append_pcm16(&chunk(2000, 200));
+        assert_eq!(tracker.window_energy(650, 950), Some(0.0));
+        assert!(tracker.window_energy(1000, 1200).unwrap_or(0.0) > 0.0);
     }
 }

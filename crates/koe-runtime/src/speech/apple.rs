@@ -248,26 +248,59 @@ impl SpeechState {
             self.apple_owner = None;
         }
         let local_asr = &mut self.local_asr;
+        let apple_unavailable = self.local_asr_state == Readiness::Unavailable;
         if let Some(s) = self.sessions.values_mut().find(|s| {
             s.local_operations()
                 .is_some_and(|ops| ops.contains_key(&operation_id))
         }) {
-            match &mut s.backend {
+            let is_downloaded = s.is_downloaded();
+            let removed = match &mut s.backend {
                 SpeechBackend::AppleLocal {
                     operations,
                     active_operation,
                     ..
                 } => {
-                    operations.remove(&operation_id);
+                    let op = operations.remove(&operation_id);
                     if *active_operation == Some(operation_id) {
                         *active_operation = None;
                     }
                     local_asr.cancel(operation_id);
+                    op
                 }
-                SpeechBackend::DownloadedLocal { operations, .. } => {
-                    operations.remove(&operation_id);
+                SpeechBackend::DownloadedLocal { operations, .. } => operations.remove(&operation_id),
+                SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => None,
+            };
+            let is_live_peer = s.live_dual.is_some()
+                && removed
+                    .as_ref()
+                    .is_some_and(|op| op.speaker.as_deref() == Some(super::SYSTEM_SPEAKER_LABEL));
+            if is_live_peer && (is_downloaded || !apple_unavailable) {
+                match &mut s.backend {
+                    SpeechBackend::AppleLocal {
+                        peer_pcm,
+                        peer_disabled,
+                        ..
+                    }
+                    | SpeechBackend::DownloadedLocal {
+                        peer_pcm,
+                        peer_disabled,
+                        ..
+                    } => {
+                        *peer_disabled = true;
+                        peer_pcm.clear();
+                    }
+                    SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
                 }
-                SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
+                if s.phase == SpeechPhase::Draining
+                    && !s.has_inflight_work()
+                    && !s
+                        .results
+                        .iter()
+                        .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+                {
+                    s.results.push_back(LiveEvent::Finished);
+                }
+                return;
             }
             s.results.push_back(LiveEvent::Failed(
                 message.chars().take(MAX_MESSAGE_BYTES).collect(),

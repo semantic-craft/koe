@@ -989,7 +989,7 @@ impl ProcessingHub {
             };
             let result = match &event.result {
                 Ok(output) => self.apply_output(&mut ctx, &work, &event.record_id, output.clone()),
-                Err(error) => Err(CompletionError::Invalid(error.clone())),
+                Err(error) => self.apply_work_error(&mut ctx, &work, error),
             };
             let succeeded = result.is_ok();
             match result {
@@ -1135,6 +1135,58 @@ impl ProcessingHub {
         changed
     }
 
+    fn persist_cloud_transcript(
+        ctx: &mut PollContext<'_>,
+        key: &RequestKey,
+        segments: &[koe_client_providers::TranscriptSegment],
+        notice: Option<String>,
+    ) -> Result<(), CompletionError> {
+        if segments.is_empty() {
+            return Err(CompletionError::Invalid(
+                "未识别到语音，录音仍已保留".into(),
+            ));
+        }
+        let provider_tag = match ctx.store.state().provider.asr_provider {
+            CloudAsrProvider::DeepSeek => "deepseek",
+            CloudAsrProvider::Qwen => "dashscope",
+        };
+        for (index, segment) in segments.iter().enumerate() {
+            accept_transcript_segment(ctx.store, key, &index.to_string(), segment, provider_tag)?;
+        }
+        ctx.store
+            .transact_record(&key.record_id, |w| w.finish_transcription(key))?;
+        *ctx.notice = Some(notice.unwrap_or_else(|| "转写完成".into()));
+        Ok(())
+    }
+
+    fn apply_work_error(
+        &mut self,
+        ctx: &mut PollContext<'_>,
+        work: &PendingWork,
+        error: &str,
+    ) -> Result<(), CompletionError> {
+        if let PendingWork::Transcription(key) = work {
+            let dual_key = (key.record_id.clone(), key.attempt);
+            if let Some(fallback) = self
+                .dual_transcriptions
+                .get(&dual_key)
+                .and_then(DualTranscriptionPlan::completed_fallback)
+            {
+                Self::persist_cloud_transcript(
+                    ctx,
+                    key,
+                    &fallback,
+                    Some(format!(
+                        "另一路音轨云端转写失败（{error}），已保留已完成音轨的转写结果"
+                    )),
+                )?;
+                self.dual_transcriptions.remove(&dual_key);
+                return Ok(());
+            }
+        }
+        Err(CompletionError::Invalid(error.to_owned()))
+    }
+
     fn apply_output(
         &mut self,
         ctx: &mut PollContext<'_>,
@@ -1146,10 +1198,6 @@ impl ProcessingHub {
             (PendingWork::Transcription(key), ProviderOutput::Transcript { segments })
                 if id == key.record_id =>
             {
-                let provider_tag = match ctx.store.state().provider.asr_provider {
-                    CloudAsrProvider::DeepSeek => "deepseek",
-                    CloudAsrProvider::Qwen => "dashscope",
-                };
                 let dual_key = (key.record_id.clone(), key.attempt);
                 if let Some(mut plan) = self.dual_transcriptions.remove(&dual_key) {
                     match plan
@@ -1172,51 +1220,33 @@ impl ProcessingHub {
                                     pending: PendingWork::Transcription(key.clone()),
                                 },
                             ) {
+                                if let Some(fallback) = self
+                                    .dual_transcriptions
+                                    .get(&dual_key)
+                                    .and_then(DualTranscriptionPlan::completed_fallback)
+                                {
+                                    Self::persist_cloud_transcript(
+                                        ctx,
+                                        key,
+                                        &fallback,
+                                        Some(format!(
+                                            "另一路音轨提交转写失败（{error}），已保留已完成音轨的转写结果"
+                                        )),
+                                    )?;
+                                    self.dual_transcriptions.remove(&dual_key);
+                                    return Ok(());
+                                }
                                 self.dual_transcriptions.remove(&dual_key);
                                 return Err(CompletionError::Invalid(error));
                             }
                             return Ok(());
                         }
-                        MultiStepOutcome::Complete(collected) => {
-                            if collected.is_empty() {
-                                return Err(CompletionError::Invalid(
-                                    "未识别到语音，录音仍已保留".into(),
-                                ));
-                            }
-                            for (index, segment) in collected.iter().enumerate() {
-                                accept_transcript_segment(
-                                    ctx.store,
-                                    key,
-                                    &index.to_string(),
-                                    segment,
-                                    provider_tag,
-                                )?;
-                            }
-                            ctx.store.transact_record(&key.record_id, |w| {
-                                w.finish_transcription(key)
-                            })?;
-                            *ctx.notice = Some("转写完成".into());
-                            return Ok(());
+                        MultiStepOutcome::Complete { segments, notice } => {
+                            return Self::persist_cloud_transcript(ctx, key, &segments, notice);
                         }
                     }
                 }
-                if segments.is_empty() {
-                    return Err(CompletionError::Invalid(
-                        "未识别到语音，录音仍已保留".into(),
-                    ));
-                }
-                for (index, segment) in segments.iter().enumerate() {
-                    accept_transcript_segment(
-                        ctx.store,
-                        key,
-                        &index.to_string(),
-                        segment,
-                        provider_tag,
-                    )?;
-                }
-                ctx.store
-                    .transact_record(&key.record_id, |w| w.finish_transcription(key))?;
-                *ctx.notice = Some("转写完成".into());
+                Self::persist_cloud_transcript(ctx, key, &segments, None)?;
             }
             (PendingWork::Summary(key), ProviderOutput::Chat { text }) if id == key.record_id => {
                 let record = ctx
@@ -1261,10 +1291,15 @@ impl ProcessingHub {
                     grounding,
                 },
                 ProviderOutput::Chat { text },
-            ) if id == format!("daily-rollup:{date}") => {
+            ) if id == format!("daily-rollup:{date}")
+                || daily_rollup::canonical_date(date)
+                    .is_ok_and(|canon| id == format!("daily-rollup:{canon}")) =>
+            {
+                let canon_date = daily_rollup::canonical_date(date)
+                    .unwrap_or_else(|_| date.trim().to_owned());
                 let verified = daily_rollup::parse_and_verify_daily_rollup(
                     &text,
-                    date,
+                    &canon_date,
                     request_key,
                     model,
                     ctx.eff_now,
@@ -1655,21 +1690,22 @@ impl KoeRuntime {
     }
 
     pub(crate) fn start_daily_rollup(&mut self, date: &str, _now: u64) -> Result<(), String> {
+        let date = daily_rollup::canonical_date(date)?;
         let day_hydrated =
-            daily_rollup::collect_day_records(&self.store, date, |ts| self.local_date(ts))?;
+            daily_rollup::collect_day_records(&self.store, &date, |ts| self.local_date(ts))?;
         let day_records: Vec<&koe_engine::product::ProductRecord> =
             day_hydrated.iter().map(std::sync::Arc::as_ref).collect();
         let model = self.store.state().provider.model.clone();
-        let Some(input) = daily_rollup::build_daily_rollup_input(date, &day_records, &model) else {
+        let Some(input) = daily_rollup::build_daily_rollup_input(&date, &day_records, &model) else {
             return Err("当日暂无已完成转写的切片，无法生成 AI 回顾".into());
         };
-        if let Some(cached) = self.processing.cached_daily_rollup(date) {
+        if let Some(cached) = self.processing.cached_daily_rollup(&date) {
             if cached.request_key == input.request_key {
                 self.notice = Some("当日 AI 回顾已是最新，无需重复生成".into());
                 return Ok(());
             }
         }
-        if self.processing.has_pending_daily_rollup(date) {
+        if self.processing.has_pending_daily_rollup(&date) {
             self.notice = Some("当日 AI 回顾正在生成中…".into());
             return Ok(());
         }
@@ -1677,7 +1713,7 @@ impl KoeRuntime {
             &self.store,
             &mut self.job_seq,
             self.env.is_replay_mode(),
-            date,
+            &date,
             model,
             input,
         )?;

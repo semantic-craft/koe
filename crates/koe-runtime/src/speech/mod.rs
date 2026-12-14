@@ -119,6 +119,8 @@ pub(in crate::speech) enum SpeechBackend {
         peer_started: bool,
         primary_finished: bool,
         peer_finished: bool,
+        primary_base_offset_ms: Option<u64>,
+        peer_base_offset_ms: Option<u64>,
     },
     CloudDeferredBatch,
     AppleLocal {
@@ -129,6 +131,9 @@ pub(in crate::speech) enum SpeechBackend {
         consumed_samples: u64,
         peer_pcm: Vec<i16>,
         peer_consumed_samples: u64,
+        primary_offset_initialized: bool,
+        peer_offset_initialized: bool,
+        peer_disabled: bool,
     },
     DownloadedLocal {
         operations: BTreeMap<u64, LocalSession>,
@@ -136,6 +141,9 @@ pub(in crate::speech) enum SpeechBackend {
         consumed_samples: u64,
         peer_pcm: Vec<i16>,
         peer_consumed_samples: u64,
+        primary_offset_initialized: bool,
+        peer_offset_initialized: bool,
+        peer_disabled: bool,
     },
 }
 
@@ -687,7 +695,7 @@ impl SpeechState {
         pcm16: &[u8],
         source: Option<CaptureOrigin>,
     ) -> Result<(), String> {
-        self.feed_speech_lane(host, id, None, pcm16, source)
+        self.feed_speech_lane(host, id, None, 0, pcm16, source)
     }
 
     pub(crate) fn feed_dual_lane_speech(
@@ -695,10 +703,11 @@ impl SpeechState {
         host: &mut SpeechHost<'_>,
         id: &str,
         lane: &str,
+        offset_ms: u64,
         pcm16: &[u8],
         source: Option<CaptureOrigin>,
     ) -> Result<(), String> {
-        self.feed_speech_lane(host, id, Some(lane), pcm16, source)
+        self.feed_speech_lane(host, id, Some(lane), offset_ms, pcm16, source)
     }
 
     fn feed_speech_lane(
@@ -706,6 +715,7 @@ impl SpeechState {
         host: &mut SpeechHost<'_>,
         id: &str,
         dual_lane: Option<&str>,
+        lane_offset_ms: u64,
         pcm16: &[u8],
         source: Option<CaptureOrigin>,
     ) -> Result<(), String> {
@@ -721,7 +731,7 @@ impl SpeechState {
             session
                 .live_dual
                 .get_or_insert_with(LiveDualLaneBleed::new)
-                .append_lane_pcm(lane, pcm16);
+                .append_lane_pcm(lane, lane_offset_ms, pcm16);
             session
                 .active_speaker
                 .get_or_insert_with(|| MIC_SPEAKER_LABEL.to_owned());
@@ -744,6 +754,8 @@ impl SpeechState {
                     peer_started,
                     primary_finished,
                     peer_finished,
+                    primary_base_offset_ms,
+                    peer_base_offset_ms,
                 } => {
                     if is_system_lane {
                         if peer_stream.is_none()
@@ -753,23 +765,26 @@ impl SpeechState {
                             && host.upload_blocked.is_none()
                         {
                             *peer_started = true;
+                            *peer_base_offset_ms = Some(lane_offset_ms);
                             *peer_finished = false;
                             match self.start_cloud_live_stream(host) {
                                 Ok(live) => *peer_stream = Some(live),
-                                Err(e) => {
+                                Err(_) => {
+                                    peer_draft.clear();
                                     *peer_finished = true;
-                                    session.results.push_back(LiveEvent::Failed(e));
                                 }
                             }
                         }
                         if let Some(active) = peer_stream.as_mut() {
+                            let peer_offset = peer_base_offset_ms.unwrap_or(0);
                             for chunk in pcm16.chunks(64 * 1024) {
-                                if let Err(error) = active.push_audio(chunk.to_vec()) {
+                                if active.push_audio(chunk.to_vec()).is_err() {
                                     for ev in active.poll() {
-                                        live::push_cloud_live_event(
+                                        let _ = live::push_cloud_live_event(
                                             ev,
                                             true,
                                             is_dual,
+                                            peer_offset,
                                             peer_draft,
                                             peer_finished,
                                             *primary_finished,
@@ -777,21 +792,33 @@ impl SpeechState {
                                             &mut session.results,
                                         );
                                     }
-                                    session.results.push_back(LiveEvent::Failed(error));
+                                    peer_draft.clear();
                                     *peer_stream = None;
                                     *peer_finished = true;
+                                    if *primary_finished
+                                        && !session.results.iter().any(|e| {
+                                            matches!(e, LiveEvent::Finished | LiveEvent::Failed(_))
+                                        })
+                                    {
+                                        session.results.push_back(LiveEvent::Finished);
+                                    }
                                     break;
                                 }
                             }
                         }
                     } else if let Some(active) = stream.as_mut() {
+                        if dual_lane.is_some() {
+                            primary_base_offset_ms.get_or_insert(lane_offset_ms);
+                        }
+                        let primary_offset = primary_base_offset_ms.unwrap_or(0);
                         for chunk in pcm16.chunks(64 * 1024) {
                             if let Err(error) = active.push_audio(chunk.to_vec()) {
                                 for ev in active.poll() {
-                                    live::push_cloud_live_event(
+                                    let _ = live::push_cloud_live_event(
                                         ev,
                                         false,
                                         is_dual,
+                                        primary_offset,
                                         live_draft,
                                         primary_finished,
                                         *peer_finished,
@@ -808,12 +835,31 @@ impl SpeechState {
                     }
                 }
                 SpeechBackend::CloudDeferredBatch => {}
-                SpeechBackend::AppleLocal { pcm, peer_pcm, .. }
-                | SpeechBackend::DownloadedLocal { pcm, peer_pcm, .. } => {
-                    if !session
-                        .results
-                        .iter()
-                        .any(|e| matches!(e, LiveEvent::Failed(_)))
+                SpeechBackend::AppleLocal {
+                    pcm,
+                    consumed_samples,
+                    peer_pcm,
+                    peer_consumed_samples,
+                    primary_offset_initialized,
+                    peer_offset_initialized,
+                    peer_disabled,
+                    ..
+                }
+                | SpeechBackend::DownloadedLocal {
+                    pcm,
+                    consumed_samples,
+                    peer_pcm,
+                    peer_consumed_samples,
+                    primary_offset_initialized,
+                    peer_offset_initialized,
+                    peer_disabled,
+                    ..
+                } => {
+                    if !(is_system_lane && *peer_disabled)
+                        && !session
+                            .results
+                            .iter()
+                            .any(|e| matches!(e, LiveEvent::Failed(_)))
                     {
                         let queued_other = self.queued_downloaded_samples();
                         let session_samples = pcm.len().saturating_add(peer_pcm.len());
@@ -823,10 +869,24 @@ impl SpeechState {
                                 .saturating_add(pcm16.len() / 2)
                                 > MAX_PENDING_WINDOWS * WINDOW_SAMPLES
                         {
-                            session
-                                .results
-                                .push_back(LiveEvent::Failed(LOCAL_PCM_BACKLOG_FULL.into()));
+                            if is_system_lane {
+                                *peer_disabled = true;
+                                peer_pcm.clear();
+                            } else {
+                                session
+                                    .results
+                                    .push_back(LiveEvent::Failed(LOCAL_PCM_BACKLOG_FULL.into()));
+                            }
                         } else {
+                            if dual_lane.is_some() {
+                                if is_system_lane && !*peer_offset_initialized {
+                                    *peer_consumed_samples = lane_offset_ms.saturating_mul(16);
+                                    *peer_offset_initialized = true;
+                                } else if !is_system_lane && !*primary_offset_initialized {
+                                    *consumed_samples = lane_offset_ms.saturating_mul(16);
+                                    *primary_offset_initialized = true;
+                                }
+                            }
                             let target = if is_system_lane { peer_pcm } else { pcm };
                             target.extend(
                                 pcm16
@@ -886,13 +946,18 @@ impl SpeechState {
                             peer_started,
                             primary_finished,
                             peer_finished,
+                            primary_base_offset_ms,
+                            peer_base_offset_ms,
                         } => {
+                            let primary_offset = primary_base_offset_ms.unwrap_or(0);
+                            let peer_offset = peer_base_offset_ms.unwrap_or(0);
                             if let Some(active) = stream.as_mut() {
                                 for ev in active.poll() {
-                                    live::push_cloud_live_event(
+                                    let _ = live::push_cloud_live_event(
                                         ev,
                                         false,
                                         is_dual,
+                                        primary_offset,
                                         live_draft,
                                         primary_finished,
                                         *peer_finished,
@@ -902,10 +967,11 @@ impl SpeechState {
                                 }
                                 if let Err(error) = active.finish() {
                                     for ev in active.poll() {
-                                        live::push_cloud_live_event(
+                                        let _ = live::push_cloud_live_event(
                                             ev,
                                             false,
                                             is_dual,
+                                            primary_offset,
                                             live_draft,
                                             primary_finished,
                                             *peer_finished,
@@ -923,24 +989,33 @@ impl SpeechState {
                                 *primary_finished = true;
                             }
                             if let Some(peer) = peer_stream.as_mut() {
+                                let mut drop_peer = false;
                                 for ev in peer.poll() {
-                                    live::push_cloud_live_event(
+                                    let (_, peer_failed) = live::push_cloud_live_event(
                                         ev,
                                         true,
                                         is_dual,
+                                        peer_offset,
                                         peer_draft,
                                         peer_finished,
                                         *primary_finished,
                                         *peer_started,
                                         &mut s.results,
                                     );
+                                    if peer_failed {
+                                        drop_peer = true;
+                                        break;
+                                    }
                                 }
-                                if let Err(error) = peer.finish() {
+                                if drop_peer || *peer_finished {
+                                    *peer_stream = None;
+                                } else if peer.finish().is_err() {
                                     for ev in peer.poll() {
-                                        live::push_cloud_live_event(
+                                        let _ = live::push_cloud_live_event(
                                             ev,
                                             true,
                                             is_dual,
+                                            peer_offset,
                                             peer_draft,
                                             peer_finished,
                                             *primary_finished,
@@ -948,11 +1023,9 @@ impl SpeechState {
                                             &mut s.results,
                                         );
                                     }
-                                    if !s.results.iter().any(|event| {
-                                        matches!(event, LiveEvent::Finished | LiveEvent::Failed(_))
-                                    }) {
-                                        s.results.push_back(LiveEvent::Failed(error));
-                                    }
+                                    peer_draft.clear();
+                                    *peer_stream = None;
+                                    *peer_finished = true;
                                 }
                             } else {
                                 *peer_finished = true;
@@ -1161,6 +1234,8 @@ impl SpeechState {
                     peer_started: false,
                     primary_finished: false,
                     peer_finished: true,
+                    primary_base_offset_ms: None,
+                    peer_base_offset_ms: None,
                 }
             }
             SpeechEngine::AppleSpeech => SpeechBackend::AppleLocal {
@@ -1171,6 +1246,9 @@ impl SpeechState {
                 consumed_samples: 0,
                 peer_pcm: Vec::new(),
                 peer_consumed_samples: 0,
+                primary_offset_initialized: false,
+                peer_offset_initialized: false,
+                peer_disabled: false,
             },
             SpeechEngine::Downloaded(_) => SpeechBackend::DownloadedLocal {
                 operations: BTreeMap::new(),
@@ -1178,6 +1256,9 @@ impl SpeechState {
                 consumed_samples: 0,
                 peer_pcm: Vec::new(),
                 peer_consumed_samples: 0,
+                primary_offset_initialized: false,
+                peer_offset_initialized: false,
+                peer_disabled: false,
             },
         };
         let session = SpeechSession {
@@ -1293,7 +1374,12 @@ impl SpeechState {
                 consumed_samples,
                 peer_pcm,
                 peer_consumed_samples,
+                peer_disabled,
+                ..
             } => {
+                if *peer_disabled {
+                    peer_pcm.clear();
+                }
                 if pcm.len().saturating_add(peer_pcm.len()) > WINDOW_SAMPLES * MAX_PENDING_WINDOWS {
                     return Err(LOCAL_PCM_BACKLOG_FULL.into());
                 }
@@ -1301,8 +1387,9 @@ impl SpeechState {
                     return Ok(());
                 }
                 if active_operation.is_none() && (!pcm.is_empty() || !peer_pcm.is_empty()) {
-                    let use_peer = pcm.is_empty()
-                        || (!peer_pcm.is_empty() && *peer_consumed_samples < *consumed_samples);
+                    let use_peer = !*peer_disabled
+                        && (pcm.is_empty()
+                            || (!peer_pcm.is_empty() && *peer_consumed_samples < *consumed_samples));
                     let consumed = if use_peer {
                         *peer_consumed_samples
                     } else {
@@ -1344,7 +1431,20 @@ impl SpeechState {
                     let current = (*consumed / 16 - offset) as usize * 16;
                     let n = buf.len().min(WINDOW_SAMPLES.saturating_sub(current));
                     let bytes: Vec<u8> = buf.drain(..n).flat_map(i16::to_le_bytes).collect();
-                    self.local_asr.audio(op, &bytes)?;
+                    if let Err(error) = self.local_asr.audio(op, &bytes) {
+                        if *active_is_peer {
+                            operations.remove(&op);
+                            if self.apple_owner == Some(op) {
+                                self.apple_owner = None;
+                            }
+                            self.local_asr.cancel(op);
+                            *active_operation = None;
+                            *peer_disabled = true;
+                            buf.clear();
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
                     *consumed += bytes.len() as u64 / 2;
                     if let Some(entry) = operations.get_mut(&op) {
                         entry.duration_ms = *consumed / 16 - offset;
@@ -1364,7 +1464,12 @@ impl SpeechState {
                 consumed_samples,
                 peer_pcm,
                 peer_consumed_samples,
+                peer_disabled,
+                ..
             } => {
+                if *peer_disabled {
+                    peer_pcm.clear();
+                }
                 let other_tracked_ops = self.tracked_downloaded_operation_count();
                 let worker = self.worker.as_ref().ok_or("本机识别不可用")?;
                 let vocab = &self.active_vocabulary;
@@ -1406,11 +1511,17 @@ impl SpeechState {
                     Ok(())
                 };
                 flush_lane(pcm, consumed_samples, primary_speaker)?;
-                flush_lane(
-                    peer_pcm,
-                    peer_consumed_samples,
-                    Some(SYSTEM_SPEAKER_LABEL.to_owned()),
-                )?;
+                if !*peer_disabled
+                    && flush_lane(
+                        peer_pcm,
+                        peer_consumed_samples,
+                        Some(SYSTEM_SPEAKER_LABEL.to_owned()),
+                    )
+                    .is_err()
+                {
+                    *peer_disabled = true;
+                    peer_pcm.clear();
+                }
             }
             SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
         }

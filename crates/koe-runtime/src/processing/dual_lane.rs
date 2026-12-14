@@ -37,7 +37,10 @@ pub(super) struct DualTranscriptionPlan {
 
 pub(super) enum MultiStepOutcome {
     NextPcm(Vec<u8>),
-    Complete(Vec<TranscriptSegment>),
+    Complete {
+        segments: Vec<TranscriptSegment>,
+        notice: Option<String>,
+    },
 }
 
 impl DualTranscriptionPlan {
@@ -61,6 +64,17 @@ impl DualTranscriptionPlan {
         }
     }
 
+    pub(super) fn completed_fallback(&self) -> Option<Vec<TranscriptSegment>> {
+        if self.collected.is_empty() {
+            return None;
+        }
+        let mut segments = self.collected.clone();
+        if matches!(self.mode, MultiStepTranscriptionMode::FixedTracks { .. }) {
+            merge_segments(&self.energy, &mut segments);
+        }
+        Some(segments)
+    }
+
     pub(super) fn advance(
         &mut self,
         device: &DeviceHub,
@@ -68,6 +82,7 @@ impl DualTranscriptionPlan {
         segments: Vec<TranscriptSegment>,
     ) -> Result<MultiStepOutcome, String> {
         let mut should_merge_speakers = false;
+        let mut notice = None;
         match &mut self.mode {
             MultiStepTranscriptionMode::FixedTracks {
                 tracks,
@@ -84,15 +99,24 @@ impl DualTranscriptionPlan {
                 }
                 self.current_index += 1;
                 if let Some(next_track) = tracks.get(self.current_index).cloned() {
-                    let pcm16 = device.decode_transcription_pcm(root, &next_track.asset_id)?;
-                    if *diarize_dual_speakers {
-                        self.energy.push(SpeakerEnergy::new(
-                            &next_track.speaker,
-                            next_track.offset_ms,
-                            &pcm16,
-                        ));
+                    match device.decode_transcription_pcm(root, &next_track.asset_id) {
+                        Ok(pcm16) => {
+                            if *diarize_dual_speakers {
+                                self.energy.push(SpeakerEnergy::new(
+                                    &next_track.speaker,
+                                    next_track.offset_ms,
+                                    &pcm16,
+                                ));
+                            }
+                            return Ok(MultiStepOutcome::NextPcm(pcm16));
+                        }
+                        Err(error) if !self.collected.is_empty() => {
+                            notice = Some(format!(
+                                "另一路音轨读取失败（{error}），已保留已完成音轨的转写结果"
+                            ));
+                        }
+                        Err(error) => return Err(error),
                     }
-                    return Ok(MultiStepOutcome::NextPcm(pcm16));
                 }
             }
             MultiStepTranscriptionMode::OpusWindows {
@@ -112,21 +136,33 @@ impl DualTranscriptionPlan {
                 if *has_more {
                     let next_offset = step_offset.saturating_add(*window_duration_ms);
                     let win_ms = *window_duration_ms;
-                    let (pcm16, next_has_more) = device
-                        .decode_transcription_opus_window(root, asset_id, next_offset, win_ms)?;
-                    if !pcm16.is_empty() {
-                        *current_offset_ms = next_offset;
-                        *has_more = next_has_more;
-                        return Ok(MultiStepOutcome::NextPcm(pcm16));
+                    match device.decode_transcription_opus_window(root, asset_id, next_offset, win_ms) {
+                        Ok((pcm16, next_has_more)) => {
+                            if !pcm16.is_empty() {
+                                *current_offset_ms = next_offset;
+                                *has_more = next_has_more;
+                                return Ok(MultiStepOutcome::NextPcm(pcm16));
+                            }
+                            *has_more = false;
+                        }
+                        Err(error) if !self.collected.is_empty() => {
+                            *has_more = false;
+                            notice = Some(format!(
+                                "后续分段读取失败（{error}），已保留已完成分段的转写结果"
+                            ));
+                        }
+                        Err(error) => return Err(error),
                     }
-                    *has_more = false;
                 }
             }
         }
         if should_merge_speakers {
             merge_segments(&self.energy, &mut self.collected);
         }
-        Ok(MultiStepOutcome::Complete(std::mem::take(&mut self.collected)))
+        Ok(MultiStepOutcome::Complete {
+            segments: std::mem::take(&mut self.collected),
+            notice,
+        })
     }
 }
 
@@ -199,6 +235,37 @@ pub(super) fn snapshot_capture_lanes(record: &RecordHeader) -> Vec<CaptureLaneRe
     record.system_audio_lanes()
 }
 
+fn clone_single_audio_asset(
+    root: &Path,
+    src_asset: &str,
+    dst_asset: &str,
+    ensure_preview: &mut impl FnMut(&str) -> Result<bool, String>,
+) -> Result<(), String> {
+    let _ = ensure_preview(src_asset)?;
+    if recording_assets::audio_path(root, src_asset)?.is_file() {
+        recording_assets::clone_audio(root, src_asset, dst_asset)?;
+        return Ok(());
+    }
+    let src_opus = recording_assets::opus_path(root, src_asset)?;
+    if !src_opus.is_file() {
+        recording_assets::clone_audio(root, src_asset, dst_asset)?;
+        return Ok(());
+    }
+    let dst_opus = recording_assets::opus_path(root, dst_asset)?;
+    koe_client_base::atomic_fs::reject_symlink_path(&src_opus)
+        .map_err(|e| format!("无法读取原始音频：{e}"))?;
+    koe_client_base::atomic_fs::reject_symlink_path(&dst_opus)
+        .map_err(|e| format!("录音保存失败：{e}"))?;
+    if let Some(parent) = dst_opus.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("录音保存失败：{e}"))?;
+    }
+    std::fs::copy(&src_opus, &dst_opus).map_err(|e| format!("录音保存失败：{e}"))?;
+    std::fs::File::open(&dst_opus)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("录音落盘未完成：{e}"))?;
+    Ok(())
+}
+
 pub(super) fn clone_lanes_for_retry(
     root: &Path,
     id: &str,
@@ -216,76 +283,55 @@ pub(super) fn clone_lanes_for_retry(
 
     if is_dji {
         let mut cloned_lanes = Vec::with_capacity(source_lanes.len());
-        let mut cloned_primary = false;
+        let mut cloned_any = false;
         for mut lane in source_lanes
             .into_iter()
             .filter(|lane| matches!(lane.lane.as_str(), "dji_tx1" | "dji_tx2"))
         {
             if let Some(src_asset) = lane.asset_id.as_deref() {
                 let dst_asset = if lane.lane == "dji_tx1" {
-                    cloned_primary = true;
                     new_id.to_owned()
                 } else {
                     format!("{new_id}-dji-tx2")
                 };
-                let _ = ensure_preview(src_asset)?;
-                recording_assets::clone_audio(root, src_asset, &dst_asset)?;
+                clone_single_audio_asset(root, src_asset, &dst_asset, &mut ensure_preview)?;
                 lane.asset_id = Some(dst_asset);
+                cloned_any = true;
             }
             cloned_lanes.push(lane);
         }
-        if !cloned_primary {
-            let _ = ensure_preview(id)?;
-            recording_assets::clone_audio(root, id, new_id)?;
+        if !cloned_any {
+            clone_single_audio_asset(root, id, new_id, &mut ensure_preview)?;
         }
         return Ok(cloned_lanes);
     }
 
     if is_system_dual {
         let mut cloned_lanes = Vec::with_capacity(source_lanes.len());
-        let mut cloned_primary = false;
+        let mut cloned_any = false;
         for mut lane in source_lanes
             .into_iter()
             .filter(|lane| matches!(lane.lane.as_str(), "microphone" | "system"))
         {
             if let Some(src_asset) = lane.asset_id.as_deref() {
                 let dst_asset = if lane.lane == "microphone" {
-                    cloned_primary = true;
                     new_id.to_owned()
                 } else {
                     format!("{new_id}-system")
                 };
-                let _ = ensure_preview(src_asset)?;
-                recording_assets::clone_audio(root, src_asset, &dst_asset)?;
+                clone_single_audio_asset(root, src_asset, &dst_asset, &mut ensure_preview)?;
                 lane.asset_id = Some(dst_asset);
+                cloned_any = true;
             }
             cloned_lanes.push(lane);
         }
-        if !cloned_primary {
-            let _ = ensure_preview(id)?;
-            recording_assets::clone_audio(root, id, new_id)?;
+        if !cloned_any {
+            clone_single_audio_asset(root, id, new_id, &mut ensure_preview)?;
         }
         return Ok(cloned_lanes);
     }
 
-    let _ = ensure_preview(id)?;
-    if recording_assets::audio_path(root, id)?.is_file() {
-        recording_assets::clone_audio(root, id, new_id)?;
-    } else {
-        let src_opus = recording_assets::opus_path(root, id)?;
-        let dst_opus = recording_assets::opus_path(root, new_id)?;
-        koe_client_base::atomic_fs::reject_symlink_path(&src_opus)
-            .map_err(|e| format!("无法读取原始音频：{e}"))?;
-        koe_client_base::atomic_fs::reject_symlink_path(&dst_opus)
-            .map_err(|e| format!("录音保存失败：{e}"))?;
-        if let Some(parent) = dst_opus.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("录音保存失败：{e}"))?;
-        }
-        std::fs::copy(&src_opus, &dst_opus).map_err(|e| format!("录音保存失败：{e}"))?;
-        std::fs::File::open(&dst_opus)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| format!("录音落盘未完成：{e}"))?;
-    }
+    clone_single_audio_asset(root, id, new_id, &mut ensure_preview)?;
     Ok(Vec::new())
 }
 
@@ -357,10 +403,17 @@ impl KoeRuntime {
                 .query_headers(RecordQuery::Live)
                 .into_iter()
                 .filter(|record| {
-                    let has_audio = recording_assets::audio_path(&self.root, record.id())
-                        .is_ok_and(|path| path.is_file())
-                        || recording_assets::opus_path(&self.root, record.id())
-                            .is_ok_and(|path| path.is_file());
+                    let has_asset = |asset_id: &str| {
+                        recording_assets::audio_path(&self.root, asset_id)
+                            .is_ok_and(|path| path.is_file())
+                            || recording_assets::opus_path(&self.root, asset_id)
+                                .is_ok_and(|path| path.is_file())
+                    };
+                    let has_audio = has_asset(record.id())
+                        || snapshot_capture_lanes(record)
+                            .iter()
+                            .filter_map(|lane| lane.asset_id.as_deref())
+                            .any(has_asset);
                     should_recover_local_transcription(record, &configured_engine, has_audio)
                         || (self.device.dji_recording_source(record.id())
                             == Some(DjiRecordingSource::LocalImport)
@@ -838,5 +891,502 @@ mod tests {
             got,
             vec![("我", "我刚才说了真实发言"), ("对方", "对方在会议里发言")]
         );
+    }
+
+    #[test]
+    fn live_dual_lane_late_system_start_aligns_timestamps_and_bleed_suppression() {
+        let sb = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&sb.0).unwrap();
+        let now = 1_800_000_000u64;
+        runtime.dispatch_json(
+            &json!({"type": "configure_speech", "engine": "apple_speech"}).to_string(),
+            now,
+        );
+        runtime.dispatch_json(
+            &json!({"type": "local_asr_readiness", "state": "ready", "message": "ok"}).to_string(),
+            now,
+        );
+        let start_snap: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({
+                "type": "start_microphone",
+                "inputId": "built-in-mic",
+                "includeSystem": true,
+                "clockNs": 0u64
+            })
+            .to_string(),
+            now,
+        ))
+        .unwrap();
+        let mic = &start_snap["microphone"];
+        let record_id = mic["recordId"].as_str().unwrap().to_owned();
+        let session_id = mic["sessionId"].as_str().unwrap().to_owned();
+
+        runtime.dispatch_json(
+            &json!({"type": "microphone_started", "recordId": record_id, "sessionId": session_id, "lane": "microphone", "sampleRate": 16000}).to_string(),
+            now,
+        );
+        runtime.dispatch_json(
+            &json!({"type": "microphone_started", "recordId": record_id, "sessionId": session_id, "lane": "system", "sampleRate": 16000}).to_string(),
+            now,
+        );
+
+        let solo_mic = vec![2500i16; 8000];
+        let bleed_mic = vec![1800i16; 8000];
+        let loud_sys = vec![9000i16; 8000];
+
+        for (seq, ns) in [(0, 0u64), (1, 500_000_000u64)] {
+            assert_eq!(
+                runtime
+                    .ingest_microphone_pcm(MicrophonePcmChunk {
+                        record_id: &record_id,
+                        session_id: &session_id,
+                        lane: "microphone",
+                        sequence: seq,
+                        samples: &solo_mic,
+                        timing: Some((0, ns)),
+                        last_projected_now_sec: now,
+                        now,
+                    })
+                    .status,
+                PcmIngestStatus::Accepted
+            );
+        }
+        for (idx, ns) in [(0u64, 1_000_000_000u64), (1, 1_500_000_000u64)] {
+            assert_eq!(
+                runtime
+                    .ingest_microphone_pcm(MicrophonePcmChunk {
+                        record_id: &record_id,
+                        session_id: &session_id,
+                        lane: "microphone",
+                        sequence: 2 + idx,
+                        samples: &bleed_mic,
+                        timing: Some((0, ns)),
+                        last_projected_now_sec: now,
+                        now,
+                    })
+                    .status,
+                PcmIngestStatus::Accepted
+            );
+            assert_eq!(
+                runtime
+                    .ingest_microphone_pcm(MicrophonePcmChunk {
+                        record_id: &record_id,
+                        session_id: &session_id,
+                        lane: "system",
+                        sequence: idx,
+                        samples: &loud_sys,
+                        timing: Some((0, ns)),
+                        last_projected_now_sec: now,
+                        now,
+                    })
+                    .status,
+                PcmIngestStatus::Accepted
+            );
+        }
+
+        runtime.dispatch_json(&json!({"type": "stop_microphone"}).to_string(), now + 2);
+        runtime.dispatch_json(
+            &json!({"type": "microphone_stopped", "recordId": record_id, "sessionId": session_id, "lane": "microphone", "sequence": 4, "epoch": 0}).to_string(),
+            now + 2,
+        );
+        runtime.dispatch_json(
+            &json!({"type": "microphone_stopped", "recordId": record_id, "sessionId": session_id, "lane": "system", "sequence": 2, "epoch": 0}).to_string(),
+            now + 2,
+        );
+
+        let effects_mic = runtime.drain_local_asr_effects();
+        let op_mic = effects_mic
+            .iter()
+            .find_map(|e| match e {
+                LocalAsrEffect::Start { operation_id, .. } => Some(*operation_id),
+                _ => None,
+            })
+            .expect("live mic op");
+        runtime
+            .local_asr_result(op_mic, "我独自先说第一句".into(), 50, 950, true)
+            .unwrap();
+        runtime
+            .local_asr_result(op_mic, "麦克风漏进来的回声".into(), 1050, 1950, true)
+            .unwrap();
+        runtime.local_asr_finished(op_mic);
+
+        let effects_sys = runtime.drain_local_asr_effects();
+        let op_sys = effects_sys
+            .iter()
+            .find_map(|e| match e {
+                LocalAsrEffect::Start { operation_id, .. } => Some(*operation_id),
+                _ => None,
+            })
+            .expect("live system op");
+        runtime
+            .local_asr_result(op_sys, "对方一秒后加入发言".into(), 50, 950, true)
+            .unwrap();
+        runtime.local_asr_finished(op_sys);
+        runtime.poll_captures();
+
+        let rec = runtime.record(&record_id).unwrap();
+        let got: Vec<_> = rec
+            .aggregate
+            .spine
+            .iter()
+            .map(|s| {
+                (
+                    s.speaker.as_deref().unwrap_or(""),
+                    s.start_ms,
+                    s.end_ms,
+                    s.text.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("我", 50, 950, "我独自先说第一句"),
+                ("对方", 1050, 1950, "对方一秒后加入发言"),
+            ]
+        );
+    }
+
+    #[test]
+    fn system_only_record_retry_succeeds_without_primary_mic_wav() {
+        let sb = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&sb.0).unwrap();
+        let now = 1_800_000_000u64;
+        let configured: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({
+                "type": "configure_provider",
+                "apiKey": "sk-qwen-test",
+                "asrProvider": "qwen",
+                "asrModel": "qwen-audio-3.1-asr-flash",
+                "asrEndpoint": "http://127.0.0.1:1/asr",
+                "model": "deepseek-flash"
+            })
+            .to_string(),
+            now,
+        ))
+        .unwrap();
+        assert!(configured["error"].is_null(), "{configured}");
+        runtime.dispatch_json(
+            &json!({"type": "configure_speech", "engine": "cloud"}).to_string(),
+            now,
+        );
+        runtime.dispatch_json(
+            &json!({"type": "set_meeting_audio_policy", "policy": "cloud_allowed"}).to_string(),
+            now,
+        );
+
+        let id = "rec-sysonly";
+        let sys_asset = format!("{id}-system");
+        let sys_wav = wav_pcm16_segments(&vec![6000i16; 16_000]);
+        recording_assets::save_audio(&sb.0, &sys_asset, &sys_wav).unwrap();
+
+        runtime
+            .commit(|w| {
+                w.insert_record(
+                    id.into(),
+                    "仅系统音录音".into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    now,
+                    1_000,
+                )?;
+                w.set_capture_lanes(
+                    id,
+                    vec![
+                        CaptureLaneRecord {
+                            lane: "microphone".into(),
+                            asset_id: None,
+                            sample_rate: None,
+                            duration_ms: 0,
+                            interruption: Some("麦克风未启动".into()),
+                            timeline: Vec::new(),
+                        },
+                        CaptureLaneRecord {
+                            lane: "system".into(),
+                            asset_id: Some(sys_asset.clone()),
+                            sample_rate: Some(16_000),
+                            duration_ms: 1_000,
+                            interruption: None,
+                            timeline: vec![CaptureSpan {
+                                epoch: 0,
+                                start_ns: 0,
+                                sample_offset: 0,
+                                sample_count: 16_000,
+                            }],
+                        },
+                    ],
+                )?;
+                let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
+                w.accept_transcript_with_speaker(
+                    &key,
+                    koe_engine::product::TranscriptFinal {
+                        final_id: "1",
+                        text: "旧的系统音草稿",
+                        start_ms: 0,
+                        end_ms: 900,
+                        provider: "manual",
+                        speaker: Some("对方"),
+                    },
+                )?;
+                w.finish_transcription(&key)?;
+                Ok(())
+            })
+            .unwrap();
+
+        runtime
+            .start_transcription(id)
+            .expect("system-only retry must succeed without <id>.wav");
+        let retry_id = runtime.snapshot(now)["selectedRecordId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(retry_id, id);
+        assert!(recording_assets::audio_path(&sb.0, &format!("{retry_id}-system"))
+            .unwrap()
+            .is_file());
+
+        let rec_recover = "rec-sysonly-recover";
+        let recover_sys = format!("{rec_recover}-system");
+        recording_assets::save_audio(&sb.0, &recover_sys, &sys_wav).unwrap();
+        runtime
+            .commit(|w| {
+                w.insert_record(
+                    rec_recover.into(),
+                    "恢复仅系统音".into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    now + 1,
+                    1_000,
+                )?;
+                w.bind_speech_engine(rec_recover, SpeechEngine::AppleSpeech)?;
+                w.set_capture_lanes(
+                    rec_recover,
+                    vec![
+                        CaptureLaneRecord {
+                            lane: "microphone".into(),
+                            asset_id: None,
+                            sample_rate: None,
+                            duration_ms: 0,
+                            interruption: Some("麦克风未启动".into()),
+                            timeline: Vec::new(),
+                        },
+                        CaptureLaneRecord {
+                            lane: "system".into(),
+                            asset_id: Some(recover_sys.clone()),
+                            sample_rate: Some(16_000),
+                            duration_ms: 1_000,
+                            interruption: None,
+                            timeline: Vec::new(),
+                        },
+                    ],
+                )?;
+                let _ = w.begin_analysis(rec_recover, AnalysisStage::Transcribing)?;
+                Ok(())
+            })
+            .unwrap();
+        runtime.dispatch_json(
+            &json!({"type": "configure_speech", "engine": "apple_speech"}).to_string(),
+            now + 2,
+        );
+        drop(runtime);
+        let reopened = KoeRuntime::open(&sb.0).unwrap();
+        assert!(reopened
+            .processing
+            .test_auto_transcribe_snapshot()
+            .contains(rec_recover));
+
+        let opus_id = "rec-dual-opus";
+        let opus_sys = format!("{opus_id}-system");
+        let opus_bytes = b"OggS-fake-opus-payload";
+        std::fs::write(recording_assets::opus_path(&sb.0, opus_id).unwrap(), opus_bytes).unwrap();
+        std::fs::write(recording_assets::opus_path(&sb.0, &opus_sys).unwrap(), opus_bytes).unwrap();
+        let cloned = clone_lanes_for_retry(
+            &sb.0,
+            opus_id,
+            "rec-dual-opus-retry",
+            vec![
+                CaptureLaneRecord {
+                    lane: "microphone".into(),
+                    asset_id: Some(opus_id.into()),
+                    sample_rate: Some(16_000),
+                    duration_ms: 1_000,
+                    interruption: None,
+                    timeline: Vec::new(),
+                },
+                CaptureLaneRecord {
+                    lane: "system".into(),
+                    asset_id: Some(opus_sys),
+                    sample_rate: Some(16_000),
+                    duration_ms: 1_000,
+                    interruption: None,
+                    timeline: Vec::new(),
+                },
+            ],
+            |_| Ok(false),
+        )
+        .expect("opus-only dual-lane retry clone must succeed");
+        assert_eq!(cloned.len(), 2);
+        assert!(recording_assets::opus_path(&sb.0, "rec-dual-opus-retry")
+            .unwrap()
+            .is_file());
+        assert!(recording_assets::opus_path(&sb.0, "rec-dual-opus-retry-system")
+            .unwrap()
+            .is_file());
+    }
+
+    #[test]
+    fn dual_lane_cloud_track2_failures_preserve_completed_track1_segments() {
+        let sb = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&sb.0).unwrap();
+        let now = 1_800_000_000u64;
+        let hold_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hold_addr = hold_listener.local_addr().unwrap();
+        let configured: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({
+                "type": "configure_provider",
+                "apiKey": "sk-qwen-test",
+                "asrProvider": "qwen",
+                "asrModel": "qwen-audio-3.1-asr-flash",
+                "asrEndpoint": format!("http://{hold_addr}/asr"),
+                "model": "deepseek-flash"
+            })
+            .to_string(),
+            now,
+        ))
+        .unwrap();
+        assert!(configured["error"].is_null(), "{configured}");
+
+        let mic_pcm: Vec<u8> = vec![6000i16; 16_000]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect();
+
+        let id_missing = "rec-dual-t2-missing";
+        let key_missing = runtime
+            .commit(|w| {
+                w.insert_record(
+                    id_missing.into(),
+                    "双路缺第二轨".into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    now,
+                    1_000,
+                )?;
+                w.begin_analysis(id_missing, AnalysisStage::Transcribing)
+            })
+            .unwrap();
+        let op_missing = runtime.job_seq.alloc();
+        runtime.processing.test_setup_fixed_track_plan(
+            key_missing,
+            op_missing,
+            vec![
+                TrackTranscriptionSpec {
+                    asset_id: id_missing.into(),
+                    offset_ms: 0,
+                    speaker: MIC_SPEAKER_LABEL.into(),
+                },
+                TrackTranscriptionSpec {
+                    asset_id: format!("{id_missing}-system"),
+                    offset_ms: 0,
+                    speaker: SYSTEM_SPEAKER_LABEL.into(),
+                },
+            ],
+            true,
+            &mic_pcm,
+        );
+        runtime.processing.test_push_completed(ProviderEvent {
+            operation_id: op_missing,
+            record_id: id_missing.into(),
+            result: Ok(ProviderOutput::Transcript {
+                segments: vec![TranscriptSegment {
+                    start_ms: 100,
+                    end_ms: 900,
+                    text: "已支付转写出的麦克风段落".into(),
+                    speaker: None,
+                }],
+            }),
+        });
+        assert!(runtime.poll_provider());
+        let rec_missing = runtime.record(id_missing).unwrap();
+        let seg_missing = rec_missing.aggregate.spine.first().expect("track 1 segment preserved");
+        assert_eq!(rec_missing.aggregate.spine.len(), 1);
+        assert_eq!(seg_missing.text, "已支付转写出的麦克风段落");
+        assert_eq!(seg_missing.speaker.as_deref(), Some("我"));
+        assert!(matches!(
+            rec_missing.analysis,
+            koe_engine::product::AnalysisState::Idle
+        ));
+
+        let id_err = "rec-dual-t2-err";
+        let sys_wav = wav_pcm16_segments(&vec![4000i16; 16_000]);
+        recording_assets::save_audio(&sb.0, &format!("{id_err}-system"), &sys_wav).unwrap();
+        let key_err = runtime
+            .commit(|w| {
+                w.insert_record(
+                    id_err.into(),
+                    "双路第二轨云端失败".into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    now + 10,
+                    1_000,
+                )?;
+                w.begin_analysis(id_err, AnalysisStage::Transcribing)
+            })
+            .unwrap();
+        let op1 = runtime.job_seq.alloc();
+        runtime.processing.test_setup_fixed_track_plan(
+            key_err.clone(),
+            op1,
+            vec![
+                TrackTranscriptionSpec {
+                    asset_id: id_err.into(),
+                    offset_ms: 0,
+                    speaker: MIC_SPEAKER_LABEL.into(),
+                },
+                TrackTranscriptionSpec {
+                    asset_id: format!("{id_err}-system"),
+                    offset_ms: 0,
+                    speaker: SYSTEM_SPEAKER_LABEL.into(),
+                },
+            ],
+            true,
+            &mic_pcm,
+        );
+        runtime.processing.test_push_completed(ProviderEvent {
+            operation_id: op1,
+            record_id: id_err.into(),
+            result: Ok(ProviderOutput::Transcript {
+                segments: vec![TranscriptSegment {
+                    start_ms: 120,
+                    end_ms: 880,
+                    text: "第一轨已完成文案".into(),
+                    speaker: None,
+                }],
+            }),
+        });
+        assert!(runtime.poll_provider());
+        let op2 = runtime
+            .processing
+            .pending_mcp_jobs()
+            .into_iter()
+            .find(|j| j["recordId"] == id_err)
+            .and_then(|j| j["operationId"].as_u64())
+            .expect("track 2 pending op");
+        runtime.processing.test_push_completed(ProviderEvent {
+            operation_id: op2,
+            record_id: id_err.into(),
+            result: Err("dashscope 503".into()),
+        });
+        assert!(runtime.poll_provider());
+        drop(hold_listener);
+        let rec_err = runtime.record(id_err).unwrap();
+        let seg_err = rec_err.aggregate.spine.first().expect("track 1 segment preserved");
+        assert_eq!(rec_err.aggregate.spine.len(), 1);
+        assert_eq!(seg_err.text, "第一轨已完成文案");
+        assert_eq!(seg_err.speaker.as_deref(), Some("我"));
+        assert!(matches!(
+            rec_err.analysis,
+            koe_engine::product::AnalysisState::Idle
+        ));
     }
 }

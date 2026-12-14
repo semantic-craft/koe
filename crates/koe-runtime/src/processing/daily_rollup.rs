@@ -66,6 +66,12 @@ pub(crate) struct DailyRollupStore {
     revision: u64,
 }
 
+pub(crate) fn canonical_date(date: &str) -> Result<String, String> {
+    NaiveDate::parse_from_str(date.trim(), "%Y-%m-%d")
+        .map(|parsed| parsed.format("%Y-%m-%d").to_string())
+        .map_err(|_| "日期格式无效（应为 YYYY-MM-DD）".to_owned())
+}
+
 impl DailyRollupStore {
     pub(crate) fn open(root: &Path) -> Result<Self, String> {
         let path = root.join(DAILY_ROLLUP_FILE);
@@ -73,23 +79,46 @@ impl DailyRollupStore {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = read_checked_string(&path).map_err(|e| format!("无法读取当日回顾缓存：{e}"))?;
-        let disk: DailyRollupDiskState =
-            serde_json::from_str(&raw).map_err(|e| format!("当日回顾缓存格式无效：{e}"))?;
-        Ok(Self { disk, revision: 0 })
+        let raw = match read_checked_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                return Ok(Self::default());
+            }
+            Err(err) => return Err(format!("无法读取当日回顾缓存：{err}")),
+        };
+        let parsed: DailyRollupDiskState = match serde_json::from_str(&raw) {
+            Ok(disk) => disk,
+            Err(_) => return Ok(Self::default()),
+        };
+        let mut rollups = BTreeMap::new();
+        for (key, mut value) in parsed.rollups {
+            let canon = canonical_date(&value.date)
+                .or_else(|_| canonical_date(&key))
+                .unwrap_or_else(|_| key.trim().to_owned());
+            value.date.clone_from(&canon);
+            rollups.insert(canon, value);
+        }
+        Ok(Self {
+            disk: DailyRollupDiskState { rollups },
+            revision: 0,
+        })
     }
 
     pub(crate) fn get(&self, date: &str) -> Option<&CachedDailyRollup> {
-        self.disk.rollups.get(date)
+        let canon = canonical_date(date).ok();
+        let key = canon.as_deref().unwrap_or_else(|| date.trim());
+        self.disk.rollups.get(key)
     }
 
     pub(crate) fn revision(&self) -> u64 {
         self.revision
     }
 
-    pub(crate) fn save(&mut self, root: &Path, rollup: CachedDailyRollup) -> Result<(), String> {
+    pub(crate) fn save(&mut self, root: &Path, mut rollup: CachedDailyRollup) -> Result<(), String> {
+        let canon = canonical_date(&rollup.date).unwrap_or_else(|_| rollup.date.trim().to_owned());
+        rollup.date.clone_from(&canon);
         let mut next = self.disk.clone();
-        next.rollups.insert(rollup.date.clone(), rollup);
+        next.rollups.insert(canon, rollup);
         while next.rollups.len() > MAX_STORED_DAILY_ROLLUPS {
             if let Some(oldest) = next.rollups.keys().next().cloned() {
                 next.rollups.remove(&oldest);
@@ -171,10 +200,11 @@ pub(crate) fn compute_daily_rollup_key(
     if slices.is_empty() {
         return None;
     }
+    let canon_date = canonical_date(date).unwrap_or_else(|_| date.trim().to_owned());
     let mut payload = String::new();
     payload.push_str(DAILY_ROLLUP_PROMPT_VERSION);
     payload.push('|');
-    payload.push_str(date.trim());
+    payload.push_str(&canon_date);
     payload.push('|');
     payload.push_str(model.trim());
     for rec in slices {
@@ -211,9 +241,10 @@ pub(crate) fn build_daily_rollup_input(
     model: &str,
 ) -> Option<DailyRollupInput> {
     let slices = completed_slices(day_records);
-    let request_key = compute_daily_rollup_key(date, &slices, model)?;
+    let canon_date = canonical_date(date).unwrap_or_else(|_| date.trim().to_owned());
+    let request_key = compute_daily_rollup_key(&canon_date, &slices, model)?;
     let mut valid_segments: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
-    let mut user_prompt = format!("日期：{date}\n\n以下是当日已完成录音切片的浓缩纪要与带编号原话（所有引用必须严格使用 `[record_id + S#]` 格式）：\n");
+    let mut user_prompt = format!("日期：{canon_date}\n\n以下是当日已完成录音切片的浓缩纪要与带编号原话（所有引用必须严格使用 `[record_id + S#]` 格式）：\n");
 
     for rec in &slices {
         let rec_id = rec.aggregate.recording_id.as_str();
@@ -797,5 +828,87 @@ mod tests {
             offline_snap["error"]
         );
         assert!(reopened.processing.test_pending_is_empty());
+    }
+
+    #[test]
+    fn corrupt_daily_rollups_file_recovers_cleanly_on_open_and_canonicalizes_dates() {
+        let sb = Sandbox::new();
+        std::fs::write(sb.0.join(DAILY_ROLLUP_FILE), "{corrupt").unwrap();
+        let mut runtime = KoeRuntime::open(&sb.0).expect("corrupt rollup cache must not block open");
+
+        let base_now = 1_775_376_000u64;
+        let canonical = runtime
+            .local_date(base_now)
+            .unwrap()
+            .format("%Y-%m-%d")
+            .to_string();
+        let parsed = NaiveDate::parse_from_str(&canonical, "%Y-%m-%d").unwrap();
+        let uncanonical = format!(" {}-{}-{} ", parsed.format("%Y"), parsed.format("%-m"), parsed.format("%-d"));
+
+        runtime.dispatch_json(
+            &json!({
+                "type": "configure_provider",
+                "deepseekApiKey": "sk-test-rollup",
+                "llmProvider": "deepseek",
+                "model": "deepseek-flash"
+            })
+            .to_string(),
+            base_now,
+        );
+        seed_all_day_slice(
+            &mut runtime,
+            "ad-corrupt-1",
+            1,
+            base_now,
+            "确认损坏缓存恢复后仍可正常生成每日回顾。",
+            "确认缓存恢复",
+        );
+
+        let rec = runtime.record("ad-corrupt-1").unwrap();
+        let input = build_daily_rollup_input(&canonical, &[rec.as_ref()], "deepseek-flash").unwrap();
+        let op = runtime.job_seq.alloc();
+        runtime.processing.test_queue_pending_daily_rollup(
+            op,
+            uncanonical.clone(),
+            input.request_key.clone(),
+            "deepseek-flash".into(),
+            input.grounding.clone(),
+        );
+        runtime.processing.test_push_completed(ProviderEvent {
+            operation_id: op,
+            record_id: format!("daily-rollup:{canonical}"),
+            result: Ok(ProviderOutput::Chat {
+                text: json!({
+                    "schemaVersion": 1,
+                    "overview": "今天验证了缓存损坏后的自愈恢复。",
+                    "highlights": [
+                        {"text": "损坏缓存可自动恢复并重建", "citations": ["[ad-corrupt-1 + S1]"]}
+                    ]
+                })
+                .to_string(),
+            }),
+        });
+        runtime.poll_timers(0, base_now + 10);
+
+        let repeat: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({"type": "generate_daily_rollup", "date": uncanonical}).to_string(),
+            base_now + 20,
+        ))
+        .unwrap();
+        assert!(repeat["error"].is_null(), "{repeat}");
+        assert!(runtime.processing.test_pending_is_empty());
+
+        drop(runtime);
+        let reopened = KoeRuntime::open(&sb.0).unwrap();
+        let cached = reopened
+            .processing
+            .cached_daily_rollup(&canonical)
+            .expect("canonical date cache entry");
+        assert_eq!(cached.date, canonical);
+        assert_eq!(cached.overview, "今天验证了缓存损坏后的自愈恢复。");
+
+        drop(reopened);
+        std::fs::write(sb.0.join(DAILY_ROLLUP_FILE), [0xffu8, 0xfe, 0x00]).unwrap();
+        assert!(KoeRuntime::open(&sb.0).is_ok());
     }
 }

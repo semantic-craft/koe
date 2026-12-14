@@ -684,11 +684,12 @@ impl KoeRuntime {
         &mut self,
         id: &str,
         lane: &str,
+        offset_ms: u64,
         pcm16: &[u8],
         source: Option<command::CaptureOrigin>,
     ) -> Result<(), String> {
         self.with_speech(true, |speech, host| {
-            speech.feed_dual_lane_speech(host, id, lane, pcm16, source)
+            speech.feed_dual_lane_speech(host, id, lane, offset_ms, pcm16, source)
         })
     }
 

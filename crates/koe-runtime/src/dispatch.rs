@@ -1134,7 +1134,13 @@ impl KoeRuntime {
                 .collect()
         };
         if delivery.include_system {
-            self.feed_dual_lane_speech(&id, lane, &pcm, Some(CaptureOrigin::Microphone))?;
+            self.feed_dual_lane_speech(
+                &id,
+                lane,
+                delivery.offset_ms,
+                &pcm,
+                Some(CaptureOrigin::Microphone),
+            )?;
         } else if lane == "microphone" {
             self.feed_speech(&id, &pcm, Some(CaptureOrigin::Microphone))?;
         }

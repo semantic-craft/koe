@@ -167,6 +167,7 @@ pub(crate) struct MicDelivery {
     pub start: usize,
     pub end: usize,
     pub rate: u32,
+    pub offset_ms: u64,
 }
 
 pub(crate) enum MicChunkStep {
@@ -769,6 +770,26 @@ impl CaptureHub {
                     let dji_stereo_split = m_mut.dji_stereo_split;
                     let dji_tx_slot = m_mut.dji_tx_slot;
                     let uses_dji_input = m_mut.uses_dji_input();
+                    let offset_ms = match (m_mut.clock_ns, timing.map(|t| t.captured_start_ns)) {
+                        (Some(base), Some(at)) => {
+                            let slice_ns = start as u64 * 1_000_000_000 / u64::from(driver.rate);
+                            at.saturating_add(slice_ns)
+                                .saturating_sub(base)
+                                .saturating_add(m_mut.epoch_offset_ns)
+                                .saturating_sub(m_mut.segment_offset_ns)
+                                / 1_000_000
+                        }
+                        _ => {
+                            let written_ms = m_mut
+                                .lanes
+                                .get(lane)
+                                .and_then(|l| l.asset.as_ref())
+                                .map_or(0, CaptureAsset::duration_ms);
+                            let slice_ms = (end.saturating_sub(start) as u64 * 1_000)
+                                / u64::from(driver.rate);
+                            written_ms.saturating_sub(slice_ms)
+                        }
+                    };
                     let mic_mode = self
                         .active
                         .single_shot_mic_mode()
@@ -786,6 +807,7 @@ impl CaptureHub {
                         start,
                         end,
                         rate: driver.rate,
+                        offset_ms,
                     }));
                 }
                 driver.progress.delivered_samples = driver.progress.written_samples;

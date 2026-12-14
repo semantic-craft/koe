@@ -18,24 +18,27 @@ pub(in crate::speech) fn push_cloud_live_event(
     event: LiveEvent,
     is_peer: bool,
     is_dual: bool,
+    base_offset_ms: u64,
     draft: &mut String,
     own_finished: &mut bool,
     other_finished: bool,
     peer_started: bool,
     results: &mut VecDeque<LiveEvent>,
-) -> bool {
+) -> (bool, bool) {
     match event {
         LiveEvent::Interim { segment, .. } => {
             if *draft != segment.text {
                 draft.clone_from(&segment.text);
-                return true;
+                return (true, false);
             }
-            false
+            (false, false)
         }
         LiveEvent::Final {
             sequence,
             mut segment,
         } => {
+            segment.start_ms = segment.start_ms.saturating_add(base_offset_ms);
+            segment.end_ms = segment.end_ms.saturating_add(base_offset_ms);
             let seq = if is_peer {
                 segment.speaker = Some(SYSTEM_SPEAKER_LABEL.to_owned());
                 sequence.saturating_mul(2).saturating_add(1)
@@ -49,18 +52,35 @@ pub(in crate::speech) fn push_cloud_live_event(
                 sequence: seq,
                 segment,
             });
-            false
+            (false, false)
         }
         LiveEvent::Finished => {
             *own_finished = true;
-            if !peer_started || other_finished {
+            if (!peer_started || other_finished)
+                && !results
+                    .iter()
+                    .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+            {
                 results.push_back(LiveEvent::Finished);
             }
-            false
+            (false, false)
         }
         LiveEvent::Failed(error) => {
+            if is_peer {
+                let had_draft = !draft.is_empty();
+                draft.clear();
+                *own_finished = true;
+                if other_finished
+                    && !results
+                        .iter()
+                        .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+                {
+                    results.push_back(LiveEvent::Finished);
+                }
+                return (had_draft, true);
+            }
             results.push_back(LiveEvent::Failed(error));
-            false
+            (false, false)
         }
     }
 }
@@ -132,6 +152,8 @@ impl SpeechState {
                 peer_started,
                 primary_finished,
                 peer_finished,
+                primary_base_offset_ms,
+                peer_base_offset_ms,
             } = &mut s.backend
             {
                 if let Some(active) = stream.as_mut() {
@@ -142,36 +164,48 @@ impl SpeechState {
                         .into_iter()
                         .filter(|event| !backed_up || !matches!(event, LiveEvent::Interim { .. }))
                     {
-                        changed |= push_cloud_live_event(
+                        let (ev_changed, _) = push_cloud_live_event(
                             ev,
                             false,
                             is_dual,
+                            primary_base_offset_ms.unwrap_or(0),
                             live_draft,
                             primary_finished,
                             *peer_finished,
                             *peer_started,
                             &mut s.results,
                         );
+                        changed |= ev_changed;
                     }
                 }
                 if let Some(peer) = peer_stream.as_mut() {
                     let backed_up = !s.results.is_empty();
                     let available = MAX_PENDING_CLOUD_RESULTS.saturating_sub(s.results.len());
+                    let mut drop_peer = false;
                     for ev in peer
                         .poll_up_to(available)
                         .into_iter()
                         .filter(|event| !backed_up || !matches!(event, LiveEvent::Interim { .. }))
                     {
-                        changed |= push_cloud_live_event(
+                        let (ev_changed, peer_failed) = push_cloud_live_event(
                             ev,
                             true,
                             is_dual,
+                            peer_base_offset_ms.unwrap_or(0),
                             peer_draft,
                             peer_finished,
                             *primary_finished,
                             *peer_started,
                             &mut s.results,
                         );
+                        changed |= ev_changed;
+                        if peer_failed {
+                            drop_peer = true;
+                            break;
+                        }
+                    }
+                    if drop_peer || *peer_finished {
+                        *peer_stream = None;
                     }
                 }
             }
