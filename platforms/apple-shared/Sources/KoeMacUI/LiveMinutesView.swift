@@ -60,7 +60,8 @@ public struct LiveMinutesView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
             }
         }
-        .accessibilityIdentifier("live-minutes-page")
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.page)
     }
 
     private var headerAndControlStrip: some View {
@@ -107,11 +108,14 @@ public struct LiveMinutesView: View {
                         store.startCapture(.meeting, stayOnPage: true)
                     }
                     .disabled(!lm.canStart)
+                    .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.startButton)
+                    .accessibilityValue("idle")
                 } else {
                     if store.activeCapture?.phase == "recording" {
                         KoeActionButton("标记重点", systemImage: "bookmark") {
                             store.send(.markActiveCapture)
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.markHighlightButton)
                     }
                     ForEach(activeActions, id: \.self) { action in
                         KoeActionButton(
@@ -121,6 +125,8 @@ public struct LiveMinutesView: View {
                         ) {
                             store.performCaptureAction(action)
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.actionButton(action.rawValue))
+                        .accessibilityValue(store.activeCapture?.phase ?? "recording")
                     }
                 }
             }
@@ -149,21 +155,25 @@ public struct LiveMinutesView: View {
                         store.send(.summarize(recordId: recordId))
                     }
                     .disabled(!lm.canSummarize)
+                    .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.summarizeButton)
 
                     KoeActionButton("问本场会议", systemImage: "bubble.left.and.text.bubble.right") {
                         store.send(.setAskScope(scope: "record", recordId: recordId))
                         store.send(.navigate(section: "ask"))
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.askButton)
 
                     KoeActionButton("完整校对与播放", systemImage: "slider.horizontal.below.rectangle") {
                         store.send(.selectRecord(recordId: recordId))
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.openDetailButton)
 
                     Spacer(minLength: AppSpacing.sm)
 
                     KoeActionButton("导出纪要", systemImage: "square.and.arrow.up") {
                         showExportPopover.toggle()
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.exportButton)
                     .popover(isPresented: $showExportPopover, arrowEdge: .bottom) {
                         VStack(alignment: .leading, spacing: AppSpacing.md) {
                             Text("导出会议纪要")
@@ -172,9 +182,13 @@ public struct LiveMinutesView: View {
                             Toggle("附带 AI 整理", isOn: $includeAnalysis)
                                 .font(.system(size: AppFontSizes.xs))
                                 .toggleStyle(.checkbox)
+                                .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.exportIncludeAnalysisToggle)
+                                .accessibilityValue(includeAnalysis ? "enabled" : "disabled")
                             Toggle("附带来源标签", isOn: $includeSources)
                                 .font(.system(size: AppFontSizes.xs))
                                 .toggleStyle(.checkbox)
+                                .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.exportIncludeSourcesToggle)
+                                .accessibilityValue(includeSources ? "enabled" : "disabled")
                             HStack {
                                 Spacer()
                                 KoeActionButton("导出 Markdown", systemImage: "square.and.arrow.up", isPrimary: true) {
@@ -188,6 +202,7 @@ public struct LiveMinutesView: View {
                                         )
                                     )
                                 }
+                                .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.exportConfirmButton)
                             }
                         }
                         .padding(AppSpacing.lg)
@@ -245,6 +260,8 @@ public struct LiveMinutesView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.pastMeetingCard(meeting.id))
+                        .accessibilityValue(selected ? "selected" : "unselected")
                     }
                 }
             }

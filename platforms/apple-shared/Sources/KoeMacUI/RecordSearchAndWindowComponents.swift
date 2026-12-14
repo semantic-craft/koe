@@ -33,6 +33,8 @@ struct RecordSearchHitRow: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(isSelected ? "取消选择 \(record.title)" : "选择 \(record.title)")
+                .accessibilityIdentifier(KoeAccessibilityID.Records.searchHitSelectCheckbox(record.id))
+                .accessibilityValue(isSelected ? "selected" : "unselected")
             }
 
             Button {
@@ -91,6 +93,8 @@ struct RecordSearchHitRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier(KoeAccessibilityID.Records.searchHitRow(record.id))
+            .accessibilityValue(isManaging ? (isSelected ? "selected" : "unselected") : record.status)
 
             HStack(spacing: 8) {
                 KoeBadge(record.effectiveMode == "meeting" ? "会议纪要" : record.modeLabel, tint: AppColors.accent)
@@ -142,6 +146,7 @@ struct RecordWindowFooter: View {
                 .monospacedDigit()
             Spacer(minLength: 8)
             KoeActionButton("加载更早记录", systemImage: "clock.arrow.circlepath", action: onLoadOlder)
+                .accessibilityIdentifier(KoeAccessibilityID.Records.loadOlderButton)
         }
         .padding(.horizontal, AppSpacing.lg)
         .padding(.vertical, AppSpacing.md)
@@ -180,6 +185,8 @@ struct RecordProjectFilterMenu: View {
         .frame(minHeight: 32)
         .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control))
         .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+        .accessibilityIdentifier(KoeAccessibilityID.Records.projectFilterMenu)
+        .accessibilityValue(selectedProjectFilter.title)
     }
 }
 
@@ -214,6 +221,8 @@ struct RecordSortOrderMenu: View {
         .frame(minHeight: 32)
         .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control))
         .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+        .accessibilityIdentifier(KoeAccessibilityID.Records.sortOrderMenu)
+        .accessibilityValue(sortOrder.rawValue)
     }
 }
 
@@ -231,6 +240,8 @@ struct RecordSelectionControlStrip: View {
                 systemImage: allVisibleSelected ? "checkmark.square.fill" : "square",
                 action: onToggleSelectAll
             )
+            .accessibilityIdentifier(KoeAccessibilityID.Records.selectAllButton)
+            .accessibilityValue(allVisibleSelected ? "selected" : "unselected")
             Text("已选 \(selectedCount) 条")
                 .font(.system(size: AppFontSizes.xs))
                 .foregroundStyle(AppColors.textSecondary)
@@ -246,16 +257,21 @@ struct RecordSelectionControlStrip: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier(KoeAccessibilityID.Records.clearSelectionButton)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(AppColors.bgPanel, in: RoundedRectangle(cornerRadius: AppRadii.control))
         .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Records.selectionStrip)
+        .accessibilityValue("\(selectedCount)")
     }
 }
 
 struct RecordFilterPill: View {
+    let category: RecordFilterCategory
     let title: String
     let count: Int?
     let isSelected: Bool
@@ -284,5 +300,7 @@ struct RecordFilterPill: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(KoeAccessibilityID.Records.filterPill(category.rawValue))
+        .accessibilityValue(isSelected ? "selected" : "unselected")
     }
 }

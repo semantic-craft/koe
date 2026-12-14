@@ -52,6 +52,8 @@ public struct AppUpdateSettingsCard: View {
                         store.send(.checkAppUpdate)
                     }
                     .disabled(update.isChecking)
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.appUpdateCheckButton)
+                    .accessibilityValue(update.isChecking ? "checking" : update.phase)
 
                     if update.isUpdateAvailable,
                        let downloadRaw = update.downloadUrl,
@@ -59,16 +61,21 @@ public struct AppUpdateSettingsCard: View {
                         KoeActionButton("下载新版本", systemImage: "arrow.down.circle", isPrimary: true) {
                             store.bridgeActions.openExternalURL(downloadURL)
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.Settings.appUpdateDownloadButton)
                     }
 
                     if let releaseURL = URL(string: update.releaseUrl) {
                         KoeActionButton("查看发行页面", systemImage: "safari") {
                             store.bridgeActions.openExternalURL(releaseURL)
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.Settings.appUpdateReleaseNotesButton)
                     }
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Settings.appUpdateCard)
+        .accessibilityValue(update.phase)
     }
 
     private func availableReleaseDetails(_ update: AppUpdateSnapshot) -> some View {

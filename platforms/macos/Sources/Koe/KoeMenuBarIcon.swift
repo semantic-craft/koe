@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import KoeAppleCore
+import KoeMacUI
 
 public enum KoeMenuBarIconState: Equatable, Sendable {
     case idle
@@ -71,6 +72,16 @@ public enum KoeMenuBarIconState: Equatable, Sendable {
         }
     }
 
+    public var accessibilityStateValue: String {
+        switch self {
+        case .idle: "idle"
+        case .allDay: "all_day"
+        case .recording: "recording"
+        case .syncing: "syncing"
+        case .paused: "paused"
+        }
+    }
+
     public var toolTip: String {
         switch self {
         case .idle: "Koe — 待命"
@@ -112,7 +123,9 @@ public enum KoeMenuBarIconRenderer {
         button.image = makeImage(for: state)
         button.imagePosition = .imageOnly
         button.toolTip = state.toolTip
+        button.setAccessibilityIdentifier(KoeAccessibilityID.MenuBar.statusButton)
         button.setAccessibilityTitle(state.accessibilityTitle)
+        button.setAccessibilityValue(state.accessibilityStateValue)
     }
 
     private static func drawGlyph(for state: KoeMenuBarIconState, in context: CGContext) {

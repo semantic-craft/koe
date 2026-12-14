@@ -58,6 +58,8 @@ public struct BeanDevicePopoverView: View {
             .toggleStyle(.switch)
             .disabled(isPhoneOwner ? device.busy : !store.canReleaseToPhone)
             .accessibilityLabel("Mac 使用录音豆")
+            .accessibilityIdentifier(KoeAccessibilityID.Device.beanMacUseToggle)
+            .accessibilityValue(!isPhoneOwner ? "enabled" : "disabled")
 
             Divider().overlay(AppColors.border)
 
@@ -74,6 +76,8 @@ public struct BeanDevicePopoverView: View {
                 .toggleStyle(.switch)
                 .disabled(device.autoConnect && !store.canReleaseToPhone)
                 .accessibilityLabel("启动时自动重连录音豆")
+                .accessibilityIdentifier(KoeAccessibilityID.Device.beanAutoConnectToggle)
+                .accessibilityValue(device.autoConnect ? "enabled" : "disabled")
             }
         }
         .padding(AppSpacing.lg)
@@ -81,6 +85,9 @@ public struct BeanDevicePopoverView: View {
         .background(AppColors.surfaceElevated)
         .foregroundStyle(AppColors.textPrimary)
         .tint(AppColors.brandAccent)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Device.beanPopover)
+        .accessibilityValue(isPhoneOwner ? "phone" : device.phase)
     }
 
     private func telemetryTile(label: String, value: String) -> some View {

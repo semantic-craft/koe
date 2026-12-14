@@ -51,6 +51,8 @@ public struct AllDayWorkspaceView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.AllDay.page)
     }
 
     private var headerAndControlStrip: some View {
@@ -80,20 +82,28 @@ public struct AllDayWorkspaceView: View {
                         store.startCapture(.allDay, stayOnPage: true)
                     }
                     .disabled(!allDay.canStart)
+                    .accessibilityIdentifier(KoeAccessibilityID.AllDay.startButton)
+                    .accessibilityValue("idle")
                 } else {
                     if allDay.canPause {
                         KoeActionButton("暂停", systemImage: "pause.fill") {
                             store.performCaptureAction(.pause)
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.AllDay.pauseButton)
+                        .accessibilityValue("recording")
                     }
                     if allDay.canResume {
                         KoeActionButton("继续", systemImage: "play.fill", isPrimary: true) {
                             store.performCaptureAction(.resume)
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.AllDay.resumeButton)
+                        .accessibilityValue("paused")
                     }
                     KoeActionButton("结束全天听记", systemImage: "stop.fill", isPrimary: !allDay.canResume) {
                         store.performCaptureAction(.end)
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.AllDay.endButton)
+                    .accessibilityValue(allDay.isPaused ? "paused" : "recording")
                 }
             }
         }
@@ -131,6 +141,8 @@ public struct AllDayWorkspaceView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityIdentifier(KoeAccessibilityID.AllDay.datePill(date))
+                            .accessibilityValue(selected ? "selected" : "unselected")
                         }
                     }
                 }
@@ -140,6 +152,7 @@ public struct AllDayWorkspaceView: View {
                 KoeActionButton("导出当日记录", systemImage: "square.and.arrow.up") {
                     showExportPopover.toggle()
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.AllDay.exportButton)
                 .popover(isPresented: $showExportPopover, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: AppSpacing.md) {
                         Text("导出当日全天听记")
@@ -148,9 +161,13 @@ public struct AllDayWorkspaceView: View {
                         Toggle("附带 AI 整理", isOn: $includeAnalysis)
                             .font(.system(size: AppFontSizes.xs))
                             .toggleStyle(.checkbox)
+                            .accessibilityIdentifier(KoeAccessibilityID.AllDay.exportIncludeAnalysisToggle)
+                            .accessibilityValue(includeAnalysis ? "enabled" : "disabled")
                         Toggle("附带来源标签", isOn: $includeSources)
                             .font(.system(size: AppFontSizes.xs))
                             .toggleStyle(.checkbox)
+                            .accessibilityIdentifier(KoeAccessibilityID.AllDay.exportIncludeSourcesToggle)
+                            .accessibilityValue(includeSources ? "enabled" : "disabled")
                         HStack {
                             Spacer()
                             KoeActionButton("导出 Markdown", systemImage: "square.and.arrow.up", isPrimary: true) {
@@ -163,6 +180,7 @@ public struct AllDayWorkspaceView: View {
                                     )
                                 )
                             }
+                            .accessibilityIdentifier(KoeAccessibilityID.AllDay.exportConfirmButton)
                         }
                     }
                     .padding(AppSpacing.lg)
@@ -212,5 +230,8 @@ public struct AllDayWorkspaceView: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.AllDay.timelineSection)
+        .accessibilityValue("\(allDay.spans.count)")
     }
 }

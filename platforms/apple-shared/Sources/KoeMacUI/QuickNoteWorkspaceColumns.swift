@@ -34,6 +34,8 @@ struct QuickNoteCardInspectorView: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.QuickNote.inspector)
         .onAppear { projectDraft = card.project ?? "" }
         .onChange(of: card.id) { _, _ in projectDraft = card.project ?? "" }
     }
@@ -56,9 +58,11 @@ struct QuickNoteCardInspectorView: View {
                         store.send(.setAskScope(scope: "record", recordId: card.id))
                         store.send(.navigate(section: "ask"))
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.QuickNote.askButton)
                     KoeActionButton("完整校对与播放", systemImage: "slider.horizontal.below.rectangle") {
                         store.send(.selectRecord(recordId: card.id))
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.QuickNote.openDetailButton)
                 }
 
                 HStack(spacing: AppSpacing.sm) {
@@ -85,23 +89,27 @@ struct QuickNoteCardInspectorView: View {
                         .frame(minHeight: 32)
                         .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
                         .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+                        .accessibilityIdentifier(KoeAccessibilityID.QuickNote.existingProjectsMenu)
                     }
 
                     TextField("归入项目名称", text: $projectDraft)
                         .textFieldStyle(.roundedBorder)
                         .frame(maxWidth: 190)
                         .onSubmit { assignTypedProject() }
+                        .accessibilityIdentifier(KoeAccessibilityID.QuickNote.projectField)
 
                     KoeActionButton("归入项目", systemImage: "folder.badge.plus") {
                         assignTypedProject()
                     }
                     .disabled(projectDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier(KoeAccessibilityID.QuickNote.assignProjectButton)
 
                     if card.project != nil {
                         KoeActionButton("移回收件箱", systemImage: "tray.and.arrow.down") {
                             projectDraft = ""
                             store.send(.setRecordProject(recordId: card.id))
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.QuickNote.moveToInboxButton)
                     }
 
                     Spacer(minLength: AppSpacing.sm)
@@ -109,6 +117,7 @@ struct QuickNoteCardInspectorView: View {
                     KoeActionButton("导出 Markdown", systemImage: "square.and.arrow.up") {
                         showExportPopover.toggle()
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.QuickNote.exportButton)
                     .popover(isPresented: $showExportPopover, arrowEdge: .bottom) {
                         VStack(alignment: .leading, spacing: AppSpacing.md) {
                             Text("导出闪记")
@@ -117,9 +126,13 @@ struct QuickNoteCardInspectorView: View {
                             Toggle("附带 AI 整理", isOn: $includeAnalysis)
                                 .font(.system(size: AppFontSizes.xs))
                                 .toggleStyle(.checkbox)
+                                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.exportIncludeAnalysisToggle)
+                                .accessibilityValue(includeAnalysis ? "enabled" : "disabled")
                             Toggle("附带来源标签", isOn: $includeSources)
                                 .font(.system(size: AppFontSizes.xs))
                                 .toggleStyle(.checkbox)
+                                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.exportIncludeSourcesToggle)
+                                .accessibilityValue(includeSources ? "enabled" : "disabled")
                             HStack {
                                 Spacer()
                                 KoeActionButton("导出", systemImage: "square.and.arrow.up", isPrimary: true) {
@@ -132,6 +145,7 @@ struct QuickNoteCardInspectorView: View {
                                         )
                                     )
                                 }
+                                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.exportConfirmButton)
                             }
                         }
                         .padding(AppSpacing.lg)
@@ -211,6 +225,7 @@ struct QuickNoteCardInspectorView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(KoeAccessibilityID.QuickNote.segmentRow(segment.id))
     }
 
     private var analysisAndNextStepsColumn: some View {
@@ -232,6 +247,7 @@ struct QuickNoteCardInspectorView: View {
                             ) {
                                 store.send(.summarize(recordId: card.id))
                             }
+                            .accessibilityIdentifier(KoeAccessibilityID.QuickNote.summarizeButton)
                         }
                     }
 
@@ -286,9 +302,11 @@ struct QuickNoteCardInspectorView: View {
                                 KoeActionButton("从首段建待办", systemImage: "checklist") {
                                     store.send(.createTask(recordId: card.id, segmentId: firstSegment.id))
                                 }
+                                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.createTaskFromFirstSegmentButton)
                                 KoeActionButton("从首段存记忆", systemImage: "bookmark") {
                                     store.send(.saveMemory(recordId: card.id, segmentId: firstSegment.id))
                                 }
+                                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.saveMemoryFromFirstSegmentButton)
                             }
                         }
                     } else {
@@ -326,6 +344,9 @@ struct WorkspaceReviewItemRow: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(item.completed ? "恢复待办" : "完成待办")
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.workspaceItemCompleteButton(item.id))
+                    .accessibilityValue(item.completed ? "completed" : "pending")
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
@@ -355,9 +376,11 @@ struct WorkspaceReviewItemRow: View {
                     KoeActionButton("采纳", isPrimary: true) {
                         store.send(.reviewItem(itemId: item.id, decision: .accept))
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.workspaceItemAcceptButton(item.id))
                     KoeActionButton("忽略") {
                         store.send(.reviewItem(itemId: item.id, decision: .dismiss))
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.workspaceItemDismissButton(item.id))
                     Spacer()
                 }
             }
@@ -369,5 +392,8 @@ struct WorkspaceReviewItemRow: View {
         .padding(AppSpacing.md)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Review.workspaceItemRow(item.id))
+        .accessibilityValue(item.completed ? "completed" : item.state)
     }
 }

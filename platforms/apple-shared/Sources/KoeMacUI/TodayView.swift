@@ -20,6 +20,8 @@ struct TodayView: View {
             .frame(maxWidth: 960, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Today.page)
     }
 
     func sourceStrip(_ today: TodaySlice) -> some View {
@@ -44,6 +46,7 @@ struct TodayView: View {
                 }
                 .buttonStyle(.plain)
                 .help("设置音源")
+                .accessibilityIdentifier(KoeAccessibilityID.Today.sourceTitleButton)
                 KoeBadge(
                     primaryBadge(primaryKind, today: today, picker: picker, dji: dji),
                     tint: primaryKind == "bean" && today.deviceConnected ? AppColors.success : AppColors.textSecondary
@@ -54,14 +57,17 @@ struct TodayView: View {
                     store.startCapture(.quickNote, stayOnPage: true)
                 }
                 .fixedSize()
+                .accessibilityIdentifier(KoeAccessibilityID.Today.startQuickNoteButton)
                 KoeActionButton("全天听记", systemImage: "clock") {
                     store.startCapture(.allDay, stayOnPage: true)
                 }
                 .fixedSize()
+                .accessibilityIdentifier(KoeAccessibilityID.Today.startAllDayButton)
                 KoeActionButton("开始会议", systemImage: "waveform") {
                     store.send(.startSystemAudioMeeting)
                 }
                 .fixedSize()
+                .accessibilityIdentifier(KoeAccessibilityID.Today.startMeetingButton)
             }
             .lineLimit(1)
             if let hint = hardwareHint(primaryKind: primaryKind, picker: picker, dji: dji) {
@@ -73,11 +79,14 @@ struct TodayView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier(KoeAccessibilityID.Today.sourceHintButton)
             }
         }
         .padding(AppSpacing.lg)
         .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
         .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Today.sourceStrip)
     }
 
     private func primaryStatusColor(_ kind: String, today: TodaySlice, dji: DjiSnapshot) -> Color {
@@ -147,11 +156,13 @@ struct TodayView: View {
                     store.bridgeActions.requestBleScan()
                 }
                 .fixedSize()
+                .accessibilityIdentifier(KoeAccessibilityID.Today.sourceInlineActionButton)
             } else if picker?.canSwitchToBean == true {
                 KoeInlineActionButton(title: "切换为录音豆") {
                     store.send(.selectCaptureSource(source: "bean"))
                 }
                 .fixedSize()
+                .accessibilityIdentifier(KoeAccessibilityID.Today.sourceInlineActionButton)
             }
         } else if kind == "dji" {
             if picker?.canSwitchToDji == true {
@@ -159,6 +170,7 @@ struct TodayView: View {
                     store.send(.selectCaptureSource(source: "dji"))
                 }
                 .fixedSize()
+                .accessibilityIdentifier(KoeAccessibilityID.Today.sourceInlineActionButton)
             }
         } else if picker?.canConnectBean ?? !today.deviceConnected {
             KoeInlineActionButton(title: today.beanControlState == "released" ? "连回录音豆" : "连接录音豆") {
@@ -166,6 +178,7 @@ struct TodayView: View {
                 store.bridgeActions.requestBleScan()
             }
             .fixedSize()
+            .accessibilityIdentifier(KoeAccessibilityID.Today.sourceInlineActionButton)
         }
     }
 
@@ -223,6 +236,7 @@ struct TodayView: View {
                 KoeInlineActionButton(title: "查看全部与记忆", trailingIcon: "chevron.right", tint: AppColors.textSecondary) {
                     store.send(.navigate(section: "tasks"))
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Today.viewAllTasksButton)
             }
             if pending.isEmpty {
                 KoeCard {
@@ -241,8 +255,12 @@ struct TodayView: View {
                             Spacer(minLength: AppSpacing.sm)
                             if item.state == "proposed" {
                                 KoeActionButton("确认") { store.send(.reviewItem(itemId: item.id, decision: .accept)) }
+                                    .accessibilityIdentifier(KoeAccessibilityID.Today.pendingTaskAction(item.id))
+                                    .accessibilityValue("proposed")
                             } else {
                                 KoeActionButton("完成") { store.send(.completeTask(itemId: item.id, completed: true)) }
+                                    .accessibilityIdentifier(KoeAccessibilityID.Today.pendingTaskAction(item.id))
+                                    .accessibilityValue("pending")
                             }
                         }
                         .padding(.horizontal, AppSpacing.lg)
@@ -256,6 +274,9 @@ struct TodayView: View {
                 .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Today.pendingActionsSection)
+        .accessibilityValue("\(pending.count)")
     }
 }
 
@@ -288,10 +309,12 @@ struct TodayTimeline: View {
                             KoeInlineActionButton(title: "最近记录  " + latest.title) {
                                 store.send(.selectRecord(recordId: latest.id))
                             }
+                            .accessibilityIdentifier(KoeAccessibilityID.Today.timelineLatestButton)
                         } else {
                             KoeInlineActionButton(title: "查看记录") {
                                 store.send(.navigate(section: "records"))
                             }
+                            .accessibilityIdentifier(KoeAccessibilityID.Today.timelineViewRecordsButton)
                         }
                     }
                 }
@@ -308,6 +331,9 @@ struct TodayTimeline: View {
                 .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Today.timelineSection)
+        .accessibilityValue("\(today.count)")
     }
 
     private func timelineRow(_ record: RecordSnapshot) -> some View {
@@ -343,8 +369,10 @@ struct TodayTimeline: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier(KoeAccessibilityID.Today.timelineRow(record.id))
             if record.effectiveMode != "meeting" {
                 KoeActionButton("转为会议纪要") { store.promoteRecordToMeeting(recordID: record.id) }
+                    .accessibilityIdentifier(KoeAccessibilityID.Today.timelinePromoteButton(record.id))
             }
         }
         .padding(.horizontal, AppSpacing.lg)

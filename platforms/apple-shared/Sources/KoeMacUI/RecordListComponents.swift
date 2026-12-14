@@ -120,6 +120,8 @@ struct RecordRow: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(isSelected ? "取消选择 \(record.title)" : "选择 \(record.title)")
+        .accessibilityIdentifier(KoeAccessibilityID.Records.rowSelectCheckbox(record.id))
+        .accessibilityValue(isSelected ? "selected" : "unselected")
     }
 
     @ViewBuilder
@@ -132,13 +134,16 @@ struct RecordRow: View {
                     .font(.system(size: AppFontSizes.sm))
                     .focused($isRenameFocused)
                     .onSubmit { onCommitRename() }
+                    .accessibilityIdentifier(KoeAccessibilityID.Records.rowRenameField(record.id))
                 KoeActionButton("保存", isPrimary: true) {
                     onCommitRename()
                 }
                 .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier(KoeAccessibilityID.Records.rowRenameSaveButton(record.id))
                 KoeActionButton("取消") {
                     onCancelRename()
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Records.rowRenameCancelButton(record.id))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
@@ -171,6 +176,8 @@ struct RecordRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier(KoeAccessibilityID.Records.row(record.id))
+            .accessibilityValue(isManaging ? (isSelected ? "selected" : "unselected") : record.status)
         }
     }
 
@@ -208,9 +215,11 @@ struct RecordRow: View {
             rowIconButton(systemImage: "pencil", label: "重命名", tint: AppColors.textSecondary) {
                 onBeginRename()
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Records.rowActionRename(record.id))
             rowIconButton(systemImage: "folder", label: "归类项目", tint: AppColors.textSecondary) {
                 showProjectPopover = true
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Records.rowActionProject(record.id))
             .popover(isPresented: $showProjectPopover, arrowEdge: .bottom) {
                 RecordProjectPickerPopover(
                     title: "归类到项目",
@@ -229,6 +238,8 @@ struct RecordRow: View {
             ) {
                 store.send(.setRecordArchived(recordId: record.id, archived: !record.archived))
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Records.rowActionArchive(record.id))
+            .accessibilityValue(record.archived ? "archived" : "active")
             rowIconButton(
                 systemImage: "trash",
                 label: record.archived ? "已开启归档保护，取消归档后可移入回收站" : "移到回收站",
@@ -237,6 +248,7 @@ struct RecordRow: View {
                 store.send(.trashRecord(recordId: record.id))
             }
             .disabled(!record.canTrash)
+            .accessibilityIdentifier(KoeAccessibilityID.Records.rowActionTrash(record.id))
         }
     }
 
@@ -280,10 +292,12 @@ struct RecordProjectPickerPopover: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: AppFontSizes.xs))
                     .onSubmit { submitDraft() }
+                    .accessibilityIdentifier(KoeAccessibilityID.Records.projectPickerField)
                 KoeActionButton("归类", isPrimary: true) {
                     submitDraft()
                 }
                 .disabled(draftProject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier(KoeAccessibilityID.Records.projectPickerSubmitButton)
             }
 
             if !existingProjects.isEmpty {
@@ -316,6 +330,8 @@ struct RecordProjectPickerPopover: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityIdentifier(KoeAccessibilityID.Records.projectPickerOption(name))
+                            .accessibilityValue(selected ? "selected" : "unselected")
                         }
                     }
                 }
@@ -338,12 +354,15 @@ struct RecordProjectPickerPopover: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier(KoeAccessibilityID.Records.projectPickerClearButton)
         }
         .padding(AppSpacing.md)
         .frame(width: 264)
         .background(AppColors.surfaceElevated)
         .foregroundStyle(AppColors.textPrimary)
         .tint(AppColors.brandAccent)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Records.projectPickerPopover)
     }
 
     private func submitDraft() {
@@ -385,6 +404,7 @@ struct BatchRecordActionBar: View {
                 showProjectPopover = true
             }
             .disabled(selectedCount == 0)
+            .accessibilityIdentifier(KoeAccessibilityID.Records.batchAssignProjectButton)
             .popover(isPresented: $showProjectPopover, arrowEdge: .top) {
                 RecordProjectPickerPopover(
                     title: "批量归类到项目",
@@ -404,11 +424,14 @@ struct BatchRecordActionBar: View {
                 onSetArchived(!allArchived)
             }
             .disabled(selectedCount == 0)
+            .accessibilityIdentifier(KoeAccessibilityID.Records.batchArchiveButton)
+            .accessibilityValue(allArchived ? "archived" : "active")
 
             KoeActionButton("导出 Markdown", systemImage: "square.and.arrow.up") {
                 onExportMarkdown()
             }
             .disabled(selectedCount == 0)
+            .accessibilityIdentifier(KoeAccessibilityID.Records.batchExportButton)
 
             KoeActionButton(
                 deletableCount > 0 ? "移到回收站 (\(deletableCount))" : "移到回收站",
@@ -417,10 +440,14 @@ struct BatchRecordActionBar: View {
                 action: onTrash
             )
             .disabled(deletableCount == 0)
+            .accessibilityIdentifier(KoeAccessibilityID.Records.batchTrashButton)
         }
         .padding(.horizontal, AppSpacing.page)
         .padding(.vertical, AppSpacing.md)
         .background(AppColors.surface1)
         .overlay(alignment: .top) { Rectangle().fill(AppColors.border).frame(height: 1) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Records.batchBar)
+        .accessibilityValue("\(selectedCount)")
     }
 }

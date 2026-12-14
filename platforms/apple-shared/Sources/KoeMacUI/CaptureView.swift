@@ -34,6 +34,8 @@ public struct CaptureView: View {
             secondaryDjiSectionCard
             localAudioStorageCard
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Capture.settingsContainer)
         .onAppear {
             showSecondaryDji = shouldAutoExpandDji
         }
@@ -64,6 +66,8 @@ public struct CaptureView: View {
                                 .contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             .disabled(isRecordingLocked)
+                            .accessibilityIdentifier(KoeAccessibilityID.Capture.autoPriorityButton)
+                            .accessibilityValue(isAuto ? "selected" : "unselected")
                         }
                         HStack(spacing: 8) {
                             Text(capture.selectedLabel).font(.system(size: AppFontSizes.md, weight: .semibold))
@@ -132,6 +136,8 @@ public struct CaptureView: View {
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
         .disabled(isRecordingLocked)
+        .accessibilityIdentifier(KoeAccessibilityID.Capture.djiSourceCard)
+        .accessibilityValue(selected ? "selected" : "unselected")
     }
 
     private var systemAudioToggle: some View {
@@ -165,7 +171,8 @@ public struct CaptureView: View {
             }.buttonStyle(.plain)
             .disabled(isRecordingLocked || !available)
             .accessibilityLabel("同时采集系统音频")
-            .accessibilityValue(on ? "已开启" : "已关闭")
+            .accessibilityIdentifier(KoeAccessibilityID.Capture.systemAudioToggle)
+            .accessibilityValue(on ? "enabled" : "disabled")
             InfoTip("全天听记和录音豆只录麦克风。DJI 接收器与 Mac 麦克风均支持双路采集系统音频；任一路失败会标记采集不完整并保留另一路。")
         }
     }
@@ -224,6 +231,8 @@ public struct CaptureView: View {
                 }
                 .contentShape(Rectangle())
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Capture.djiDisclosure)
+            .accessibilityValue(showSecondaryDji ? "expanded" : "collapsed")
         }
     }
 
@@ -252,6 +261,8 @@ public struct CaptureView: View {
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
         .disabled(isRecordingLocked)
+        .accessibilityIdentifier(KoeAccessibilityID.Capture.beanSourceCard)
+        .accessibilityValue(selected ? "selected" : "unselected")
     }
 
     private func macInputCard(_ input: AudioInputSnapshot) -> some View {
@@ -286,6 +297,8 @@ public struct CaptureView: View {
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
         .disabled(isRecordingLocked)
+        .accessibilityIdentifier(KoeAccessibilityID.Capture.macInputCard(input.sourceKey))
+        .accessibilityValue(selected ? "selected" : "unselected")
     }
 
     private var fallbackSystemDefaultCard: some View {
@@ -305,6 +318,8 @@ public struct CaptureView: View {
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
         .disabled(isRecordingLocked)
+        .accessibilityIdentifier(KoeAccessibilityID.Capture.systemDefaultSourceCard)
+        .accessibilityValue(selected ? "selected" : "unselected")
     }
 
     private var offlineFilesSection: some View {
@@ -314,16 +329,22 @@ public struct CaptureView: View {
                 Label("录音豆离线文件", systemImage: "folder")
                     .font(.system(size: AppFontSizes.sm, weight: .medium))
                 KoeBadge("\(device.files.count) 条文件", tint: AppColors.textMuted)
+                    .accessibilityIdentifier(KoeAccessibilityID.Capture.offlineFilesCountBadge)
+                    .accessibilityValue("\(device.files.count)")
                 Spacer()
                 if device.connected {
                     KoeActionButton("刷新列表", systemImage: "arrow.clockwise") {
                         store.send(.deviceRefresh)
                         store.bridgeActions.flushBleOutbound()
-                    }.disabled(device.busy)
+                    }
+                    .disabled(device.busy)
+                    .accessibilityIdentifier(KoeAccessibilityID.Capture.offlineFilesRefreshButton)
                     KoeActionButton("全部取回", isPrimary: true) {
                         store.send(.deviceDownloadAll)
                         store.bridgeActions.flushBleOutbound()
-                    }.disabled(device.busy || pendingCount == 0)
+                    }
+                    .disabled(device.busy || pendingCount == 0)
+                    .accessibilityIdentifier(KoeAccessibilityID.Capture.offlineFilesDownloadAllButton)
                 }
             }
 
@@ -367,7 +388,9 @@ public struct CaptureView: View {
                     KoeActionButton("连接录音豆", systemImage: "antenna.radiowaves.left.and.right") {
                         store.send(.deviceOpenGuide)
                         store.bridgeActions.requestBleScan()
-                    }.disabled(device.busy)
+                    }
+                    .disabled(device.busy)
+                    .accessibilityIdentifier(KoeAccessibilityID.Capture.connectBeanButton)
                 }
             }
         }
@@ -393,25 +416,35 @@ public struct CaptureView: View {
                         .foregroundStyle(AppColors.textSecondary)
                         .monospacedDigit()
                 }
-                KoeActionButton("传输中") {}.disabled(true)
+                KoeActionButton("传输中") {}
+                    .disabled(true)
+                    .accessibilityIdentifier(KoeAccessibilityID.Capture.offlineFileAction(file.id))
+                    .accessibilityValue("downloading")
             } else if file.synced {
                 KoeBadge("已入库", tint: AppColors.success)
                 if let recordId = file.recordId {
                     KoeActionButton("查看记录") {
                         store.send(.selectRecord(recordId: recordId))
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.Capture.offlineFileAction(file.id))
+                    .accessibilityValue("synced")
                 }
             } else {
                 KoeBadge("待取回", tint: AppColors.textMuted)
                 KoeActionButton("取回", isPrimary: true) {
                     store.send(.deviceDownload(fileId: file.id))
                     store.bridgeActions.flushBleOutbound()
-                }.disabled(device.busy)
+                }
+                .disabled(device.busy)
+                .accessibilityIdentifier(KoeAccessibilityID.Capture.offlineFileAction(file.id))
+                .accessibilityValue("pending")
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Capture.offlineFileRow(file.id))
     }
 
     private var localAudioStorageCard: some View {
@@ -432,6 +465,7 @@ public struct CaptureView: View {
                         KoeActionButton("在访达中显示", systemImage: "folder") {
                             store.bridgeActions.revealPathInFinder(path)
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.Capture.revealAudioFolderButton)
                     }
                 }
                 if let path = storage?.path, !path.isEmpty {

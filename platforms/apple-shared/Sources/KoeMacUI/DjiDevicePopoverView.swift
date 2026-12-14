@@ -85,6 +85,8 @@ struct DjiSidebarStatusView: View {
         .buttonStyle(.plain)
         .onHover { hovering in isHovered = hovering }
         .accessibilityLabel("\(dji.displayName)，\(dji.displayStatus)")
+        .accessibilityIdentifier(KoeAccessibilityID.Dji.sidebarStatusButton)
+        .accessibilityValue(dji.audioReady ? "ready" : (dji.connected ? "connected" : "disconnected"))
         .help("设置，硬件与音频")
     }
 }
@@ -104,6 +106,8 @@ public struct DjiDevicePopoverView: View {
         .background(AppColors.surfaceElevated)
         .foregroundStyle(AppColors.textPrimary)
         .tint(AppColors.brandAccent)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Dji.popover)
     }
 }
 
@@ -135,14 +139,17 @@ private struct DjiSafeCleanConfirmSheet: View {
                 Spacer()
                 KoeActionButton("取消", action: onCancel)
                     .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier(KoeAccessibilityID.Dji.cleanConfirmCancelButton)
                 if step == 1 {
                     KoeActionButton("继续核验并确认", isPrimary: true) { step = 2 }
+                        .accessibilityIdentifier(KoeAccessibilityID.Dji.cleanConfirmNextButton)
                 } else {
                     KoeActionButton("确认永久清理", isDestructive: true) {
                         if let token = volume.cleanConfirmToken {
                             onConfirm(token)
                         }
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.Dji.cleanConfirmExecuteButton)
                 }
             }
         }
@@ -151,6 +158,9 @@ private struct DjiSafeCleanConfirmSheet: View {
         .background(AppColors.surfaceElevated)
         .foregroundStyle(AppColors.textPrimary)
         .tint(AppColors.brandAccent)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Dji.cleanConfirmSheet)
+        .accessibilityValue("step_\(step)")
     }
 }
 
@@ -184,6 +194,7 @@ struct DjiDeviceDetails: View {
                 KoeActionButton("打开录音管理", systemImage: "slider.horizontal.3") {
                     store.send(.navigate(section: "capture"))
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Dji.openCaptureButton)
             }
             if dji.connected {
                 Toggle(isOn: Binding(
@@ -194,6 +205,8 @@ struct DjiDeviceDetails: View {
                         .font(.system(size: AppFontSizes.sm, weight: .medium))
                         .foregroundStyle(AppColors.textPrimary)
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Dji.txQuickNoteSyncToggle)
+                .accessibilityValue(dji.txQuickNoteSyncEnabled ? "enabled" : "disabled")
                 Text("桌面空闲且接收器就绪时，短按 TX 内录键启停随心闪记；不打断进行中的会议或全天听记。")
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textMuted)
@@ -265,6 +278,9 @@ struct DjiDeviceDetails: View {
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Dji.transmitterCard(tx.slot))
+        .accessibilityValue(tx.internalRecording ? "recording" : (tx.charging ? "charging" : "ready"))
     }
 
     private func volumeRow(_ volume: DjiVolumeSnapshot) -> some View {
@@ -299,6 +315,8 @@ struct DjiDeviceDetails: View {
                     store.importDjiVolume(volumeID: volume.volumeId)
                 }
                 .disabled(volume.importing || volume.wavCount == 0)
+                .accessibilityIdentifier(KoeAccessibilityID.Dji.volumeImportButton(volume.volumeId))
+                .accessibilityValue(volume.importing ? "importing" : "idle")
                 if !showHeader || dji.transmitters.contains(where: {
                     $0.connected && ($0.recordingTimeRemainingTenths.map { $0 < 30 } ?? false)
                 }) {
@@ -306,10 +324,14 @@ struct DjiDeviceDetails: View {
                         cleanTarget = CleanConfirmTarget(volume: volume)
                     }
                     .disabled(volume.importing || volume.cleanConfirmToken == nil)
+                    .accessibilityIdentifier(KoeAccessibilityID.Dji.volumeCleanButton(volume.volumeId))
                 }
             }
         }
         .font(.system(size: AppFontSizes.xs))
         .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Dji.volumeRow(volume.volumeId))
+        .accessibilityValue("\(volume.wavCount)")
     }
 }

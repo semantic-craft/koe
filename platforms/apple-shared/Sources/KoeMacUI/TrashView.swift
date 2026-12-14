@@ -16,6 +16,7 @@ struct TrashView: View {
                         KoeActionButton("清空回收站", systemImage: "trash.slash") {
                             confirmEmptyTrash = true
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.Trash.emptyTrashButton)
                     }
                 }
                 if trashRecords.isEmpty {
@@ -34,6 +35,9 @@ struct TrashView: View {
             }
             .padding(AppSpacing.page)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Trash.page)
+        .accessibilityValue("\(trashRecords.count)")
         .onChange(of: trashRecords) { _, items in
             if let target = purgeTarget, !items.contains(where: { $0.id == target.id }) {
                 purgeTarget = nil
@@ -55,6 +59,7 @@ struct TrashView: View {
                 store.send(.purgeRecord(recordId: target.id))
                 purgeTarget = nil
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Trash.confirmPurgeButton)
             Button("取消", role: .cancel) {
                 purgeTarget = nil
             }
@@ -69,6 +74,7 @@ struct TrashView: View {
             Button("清空回收站", role: .destructive) {
                 store.send(.emptyTrash)
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Trash.confirmEmptyTrashButton)
             Button("取消", role: .cancel) {}
         } message: {
             Text("回收站中的 \(trashRecords.count) 条记录及其本地录音文件将被永久清除，无法恢复。")
@@ -108,14 +114,18 @@ struct TrashView: View {
                 KoeActionButton("恢复", systemImage: "arrow.uturn.backward") {
                     store.send(.restoreRecord(recordId: item.id))
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Trash.restoreButton(item.id))
                 KoeActionButton("彻底删除", isDestructive: true) {
                     purgeTarget = item
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Trash.purgeButton(item.id))
             }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
         .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Trash.row(item.id))
     }
 }

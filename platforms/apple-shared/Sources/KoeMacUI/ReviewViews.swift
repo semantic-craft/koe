@@ -22,12 +22,16 @@ struct TasksView: View {
             .fixedSize()
             .padding(.horizontal, AppSpacing.page)
             .padding(.top, AppSpacing.xl)
+            .accessibilityIdentifier(KoeAccessibilityID.Review.tabPicker)
+            .accessibilityValue(initialTab == .memory ? "memory" : "actions")
 
             switch initialTab {
             case .actions: ActionsView(store: store)
             case .memory: MemoryView(store: store)
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Review.page)
     }
 }
 
@@ -56,6 +60,8 @@ private struct ActionsView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .fixedSize()
+                .accessibilityIdentifier(KoeAccessibilityID.Review.taskFilterPicker)
+                .accessibilityValue(filter)
 
                 if items.isEmpty {
                     EmptyState(icon: "checkmark.circle", title: "这里暂时没有待办", detail: "在记录原文中选择“设为待办”，或整理纪要后确认提取的行动。")
@@ -63,6 +69,9 @@ private struct ActionsView: View {
                 LazyVStack(spacing: AppSpacing.md) {
                     ForEach(items) { item in TaskRow(item: item, store: store) }
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(KoeAccessibilityID.Review.taskList)
+                .accessibilityValue("\(items.count)")
             }
             .padding(AppSpacing.page)
             .frame(maxWidth: 960, alignment: .leading)
@@ -88,6 +97,9 @@ struct TaskRow: View {
                 }
                 .buttonStyle(.plain)
                 .help(item.completed ? "恢复待办" : "完成待办")
+                .accessibilityLabel(item.completed ? "恢复待办" : "完成待办")
+                .accessibilityIdentifier(KoeAccessibilityID.Review.taskCompleteButton(item.id))
+                .accessibilityValue(item.completed ? "completed" : "pending")
             } else {
                 Image(systemName: "checklist")
                     .font(.system(size: AppFontSizes.sm))
@@ -113,17 +125,24 @@ struct TaskRow: View {
             if item.state == "proposed" {
                 HStack(spacing: AppSpacing.sm) {
                     KoeActionButton("确认待办", isPrimary: true) { review(.accept) }
+                        .accessibilityIdentifier(KoeAccessibilityID.Review.taskAcceptButton(item.id))
                     KoeActionButton("忽略") { review(.dismiss) }
+                        .accessibilityIdentifier(KoeAccessibilityID.Review.taskDismissButton(item.id))
                 }
             } else if item.state == "dismissed" {
                 KoeActionButton("恢复") { review(.reset) }
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.taskRestoreButton(item.id))
             } else {
                 KoeInlineActionButton(title: "编辑", icon: "pencil") { editing = true }
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.taskEditButton(item.id))
             }
         }
         .padding(AppSpacing.lg)
         .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
         .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Review.taskRow(item.id))
+        .accessibilityValue(item.completed ? "completed" : item.state)
         .sheet(isPresented: $editing) {
             ItemEditor(store: store, id: item.id, initialText: item.text, initialDue: item.due, isTask: true)
         }
@@ -148,6 +167,8 @@ struct MemoryView: View {
                     Toggle("显示已忽略", isOn: $showDismissed)
                         .toggleStyle(.checkbox)
                         .font(.system(size: AppFontSizes.xs))
+                        .accessibilityIdentifier(KoeAccessibilityID.Review.memoryShowDismissedToggle)
+                        .accessibilityValue(showDismissed ? "enabled" : "disabled")
                 }
                 if items.isEmpty {
                     EmptyState(icon: "square.stack.3d.up", title: "让值得记住的内容留在这里", detail: "在记录中点击“记住”，或确认整理出的记忆。随时可以修改或移除。")
@@ -155,6 +176,9 @@ struct MemoryView: View {
                 LazyVStack(spacing: AppSpacing.md) {
                     ForEach(items) { item in MemoryRow(item: item, store: store) }
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(KoeAccessibilityID.Review.memoryList)
+                .accessibilityValue("\(items.count)")
             }
             .padding(AppSpacing.page)
             .frame(maxWidth: 960, alignment: .leading)
@@ -187,10 +211,13 @@ struct MemoryRow: View {
             if item.state == "proposed" {
                 HStack(spacing: AppSpacing.sm) {
                     KoeActionButton("记住这条", isPrimary: true) { review(.accept) }
+                        .accessibilityIdentifier(KoeAccessibilityID.Review.memoryAcceptButton(item.id))
                     KoeActionButton("忽略") { review(.dismiss) }
+                        .accessibilityIdentifier(KoeAccessibilityID.Review.memoryDismissButton(item.id))
                 }
             } else if item.state == "dismissed" {
                 KoeActionButton("恢复") { review(.reset) }
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.memoryRestoreButton(item.id))
             } else {
                 Menu {
                     Button("编辑") { editing = true }
@@ -204,11 +231,16 @@ struct MemoryRow: View {
                 .menuIndicator(.hidden)
                 .tint(AppColors.textSecondary)
                 .frame(width: 30)
+                .accessibilityLabel("更多记忆操作")
+                .accessibilityIdentifier(KoeAccessibilityID.Review.memoryMenu(item.id))
             }
         }
         .padding(AppSpacing.lg)
         .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
         .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Review.memoryRow(item.id))
+        .accessibilityValue(item.state)
         .sheet(isPresented: $editing) {
             ItemEditor(store: store, id: item.id, initialText: item.text, initialDue: nil, isTask: false)
         }
@@ -246,10 +278,12 @@ public struct ItemEditor: View {
                 .frame(height: 120)
                 .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
                 .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
+                .accessibilityIdentifier(KoeAccessibilityID.Review.itemEditorTextField)
             if isTask {
                 TextField("截止日期，例如 2026-11-20（可留空）", text: $due)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { save() }
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.itemEditorDueField)
             }
             if let error = store.navigation.effectiveError {
                 Text(error).font(.system(size: AppFontSizes.xs)).foregroundStyle(AppColors.danger)
@@ -257,8 +291,10 @@ public struct ItemEditor: View {
             HStack(spacing: AppSpacing.sm) {
                 Spacer()
                 KoeActionButton("取消") { dismiss() }
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.itemEditorCancelButton)
                 KoeActionButton("保存", isPrimary: true) { save() }
                     .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityIdentifier(KoeAccessibilityID.Review.itemEditorSaveButton)
             }
         }
         .padding(AppSpacing.page)
@@ -266,6 +302,8 @@ public struct ItemEditor: View {
         .background(AppColors.surfaceElevated)
         .foregroundStyle(AppColors.textPrimary)
         .tint(AppColors.brandAccent)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Review.itemEditor)
     }
 
     private func save() {

@@ -37,6 +37,7 @@ struct ModelSettingsCredentialsCard: View {
                         KoeActionButton("重试读取安全配置") {
                             store.send(.retryProviderCredentials(authorize: true))
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsRetryButton)
                     }
                     .padding(10)
                     .background(AppColors.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadii.control))
@@ -53,6 +54,7 @@ struct ModelSettingsCredentialsCard: View {
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: AppFontSizes.xs, design: .monospaced))
                                     .onSubmit { onSave() }
+                                    .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsCustomChatEndpointField)
                             }
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("语音识别 WebSocket / HTTP 地址")
@@ -62,6 +64,7 @@ struct ModelSettingsCredentialsCard: View {
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: AppFontSizes.xs, design: .monospaced))
                                     .onSubmit { onSave() }
+                                    .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsCustomAsrEndpointField)
                             }
                         }
                         Text("本机 http://127.0.0.1 服务免填密钥；远程自定义 HTTPS 服务复用上方已保存的 API Key。")
@@ -72,8 +75,12 @@ struct ModelSettingsCredentialsCard: View {
                 }
                 .font(.system(size: AppFontSizes.xs))
                 .foregroundStyle(AppColors.textSecondary)
+                .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsAdvancedDisclosure)
+                .accessibilityValue(showAdvancedEndpoints ? "expanded" : "collapsed")
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsCard)
     }
 
     private func qwenCredentialBox(_ provider: ProviderSnapshot) -> some View {
@@ -102,11 +109,13 @@ struct ModelSettingsCredentialsCard: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: AppFontSizes.xs, design: .monospaced))
                     .onSubmit { onSave() }
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsQwenApiKeyField)
                     KoeActionButton("清除") {
                         draft.qwenApiKey = ""
                         store.send(.clearProviderCredential(provider: "qwen"))
                     }
                     .disabled(!provider.qwenConfigured && draft.qwenApiKey.isEmpty)
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsQwenClearButton)
                 }
             }
             VStack(alignment: .leading, spacing: 4) {
@@ -119,6 +128,7 @@ struct ModelSettingsCredentialsCard: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: AppFontSizes.xs, design: .monospaced))
                     .onSubmit { onSave() }
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsQwenWorkspaceField)
             }
             Spacer(minLength: 0)
             HStack(spacing: 6) {
@@ -161,11 +171,13 @@ struct ModelSettingsCredentialsCard: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: AppFontSizes.xs, design: .monospaced))
                     .onSubmit { onSave() }
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsDeepseekApiKeyField)
                     KoeActionButton("清除") {
                         draft.deepseekApiKey = ""
                         store.send(.clearProviderCredential(provider: "deepseek"))
                     }
                     .disabled(!provider.deepseekConfigured && draft.deepseekApiKey.isEmpty)
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsDeepseekClearButton)
                 }
             }
             VStack(alignment: .leading, spacing: 4) {

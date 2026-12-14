@@ -64,6 +64,8 @@ struct AskView: View {
                                         .font(.system(size: AppFontSizes.xs))
                                         .foregroundStyle(AppColors.textMuted)
                                 }
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier(KoeAccessibilityID.Ask.pendingIndicator)
                                 .id("pending")
                             }
                         }
@@ -82,8 +84,11 @@ struct AskView: View {
                         .foregroundStyle(AppColors.textPrimary)
                         .padding(.vertical, 7)
                         .onSubmit { submit() }
+                        .accessibilityIdentifier(KoeAccessibilityID.Ask.inputField)
                     KoeActionButton("发送", systemImage: "arrow.up", isPrimary: true) { submit() }
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ask.phase == "pending")
+                        .accessibilityIdentifier(KoeAccessibilityID.Ask.sendButton)
+                        .accessibilityValue(ask.phase == "pending" ? "pending" : "idle")
                 }
                 .padding(.horizontal, AppSpacing.md)
                 .padding(.vertical, AppSpacing.sm)
@@ -119,13 +124,20 @@ struct AskView: View {
                 }
                 .frame(width: 264)
                 .background(AppColors.bgPanel)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier(KoeAccessibilityID.Ask.sourcesPanel)
+                .accessibilityValue("\(latestSources.count)")
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Ask.page)
     }
 
     private func scopeButton(_ scope: String, title: String, recordId: String? = nil, ask: AskSnapshot) -> some View {
         let isSelected = ask.scope == scope
             && (scope != "record" || ask.recordId == recordId)
+        let accessibilityID = recordId.map { KoeAccessibilityID.Ask.scopeRecordButton($0) }
+            ?? KoeAccessibilityID.Ask.scopeAllButton
         return Button {
             store.send(.setAskScope(scope: scope, recordId: recordId))
         } label: {
@@ -147,6 +159,8 @@ struct AskView: View {
         }
         .buttonStyle(.plain)
         .disabled(ask.phase == "pending")
+        .accessibilityIdentifier(accessibilityID)
+        .accessibilityValue(isSelected ? "selected" : "unselected")
     }
 
     private func messageView(_ message: AskMessageSnapshot) -> some View {
@@ -188,6 +202,9 @@ struct AskView: View {
             RoundedRectangle(cornerRadius: AppRadii.cardOuter)
                 .stroke(AppColors.border)
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Ask.message(message.id))
+        .accessibilityValue(message.role)
     }
 
     private func submit() {

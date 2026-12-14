@@ -21,8 +21,11 @@ struct StaleMinutesBanner: View {
                     store.send(.summarize(recordId: recordId))
                 }
                 .disabled(isProcessing)
+                .accessibilityIdentifier(KoeAccessibilityID.Transcript.resummarizeButton)
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Transcript.staleBanner)
     }
 }
 
@@ -50,6 +53,7 @@ struct TranscriptDetailView: View {
                         store.send(.transcribe(recordId: detail.id))
                     }
                     .disabled(detail.isProcessing)
+                    .accessibilityIdentifier(KoeAccessibilityID.Transcript.transcribeEmptyButton)
                 }
             } else {
                 if detail.minutesStale {
@@ -68,6 +72,9 @@ struct TranscriptDetailView: View {
                 ForEach(detail.segments) { segment in segmentCard(segment) }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Transcript.container)
+        .accessibilityValue("\(detail.segments.count)")
         .onChange(of: detail.id) { _, _ in resetDrafts() }
         .onChange(of: detail.canEditTranscript) { _, editable in
             if !editable { resetDrafts() }
@@ -96,6 +103,7 @@ struct TranscriptDetailView: View {
                         }
                         .disabled(detail.isProcessing)
                         .help("保留原记录和来源，在新副本中重新转写完整录音")
+                        .accessibilityIdentifier(KoeAccessibilityID.Transcript.retranscribeButton)
                     }
                 }
 
@@ -107,9 +115,12 @@ struct TranscriptDetailView: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: AppFontSizes.sm))
                             .onSubmit { submitBatchRename(from: targetSpeaker) }
+                            .accessibilityIdentifier(KoeAccessibilityID.Transcript.batchSpeakerField)
                         KoeActionButton("批量改名", isPrimary: true) { submitBatchRename(from: targetSpeaker) }
                             .disabled(batchSpeakerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .accessibilityIdentifier(KoeAccessibilityID.Transcript.batchSpeakerSaveButton)
                         KoeActionButton("取消") { renamingBatchSpeaker = nil }
+                            .accessibilityIdentifier(KoeAccessibilityID.Transcript.batchSpeakerCancelButton)
                     }
                     let others = detail.speakers.filter { $0.name != targetSpeaker }
                     if !others.isEmpty {
@@ -123,6 +134,7 @@ struct TranscriptDetailView: View {
                                         KoeActionButton("合并到 \(other.name)") {
                                             mergeSpeaker(from: targetSpeaker, to: other.name)
                                         }
+                                        .accessibilityIdentifier(KoeAccessibilityID.Transcript.mergeSpeakerButton(other.name))
                                     }
                                 }
                             }
@@ -163,6 +175,8 @@ struct TranscriptDetailView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(KoeAccessibilityID.Transcript.speakerChip(sp.name))
+        .accessibilityValue(isSelected ? "selected" : "unselected")
     }
 
     private func segmentCard(_ segment: SegmentSnapshot) -> some View {
@@ -178,12 +192,15 @@ struct TranscriptDetailView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: AppFontSizes.sm))
                         .onSubmit { applySegmentText(segment.id, text: segmentTextDraft) }
+                        .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentTextField(segment.id))
                     HStack(spacing: AppSpacing.sm) {
                         KoeActionButton("保存修改", isPrimary: true) {
                             applySegmentText(segment.id, text: segmentTextDraft)
                         }
                         .disabled(segmentTextDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentTextSaveButton(segment.id))
                         KoeActionButton("取消") { editingSegmentId = nil }
+                            .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentTextCancelButton(segment.id))
                     }
                 }
             } else {
@@ -203,6 +220,7 @@ struct TranscriptDetailView: View {
                         KoeInlineActionButton(title: "恢复识别原文", tint: AppColors.textSecondary) {
                             applySegmentText(segment.id, text: orig)
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentRestoreOriginalButton(segment.id))
                     }
                 }
             }
@@ -220,6 +238,9 @@ struct TranscriptDetailView: View {
             RoundedRectangle(cornerRadius: AppRadii.cardInner)
                 .stroke(isFocused ? AppColors.brandAccent.opacity(0.45) : AppColors.border)
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentCard(segment.id))
+        .accessibilityValue(isFocused ? "focused" : "unfocused")
         .id(segment.id)
     }
 
@@ -235,6 +256,7 @@ struct TranscriptDetailView: View {
             }
             .buttonStyle(.plain)
             .disabled(segment.timed == false)
+            .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentTimestampButton(segment.id))
 
             if detail.canEditTranscript {
                 Button(segment.speaker ?? "设置说话人") {
@@ -245,6 +267,7 @@ struct TranscriptDetailView: View {
                 .buttonStyle(.plain)
                 .font(.system(size: AppFontSizes.xs, weight: .medium))
                 .foregroundStyle(segment.speaker == nil ? AppColors.textMuted : AppColors.textPrimary)
+                .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentSpeakerButton(segment.id))
             } else {
                 Text(segment.speaker ?? "原文")
                     .font(.system(size: AppFontSizes.xs))
@@ -272,6 +295,8 @@ struct TranscriptDetailView: View {
             .tint(AppColors.textSecondary)
             .frame(width: 28)
             .help("更多段落操作")
+            .accessibilityLabel("更多段落操作")
+            .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentMenu(segment.id))
         }
     }
 
@@ -282,13 +307,17 @@ struct TranscriptDetailView: View {
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: AppFontSizes.xs))
                     .onSubmit { submitSegmentSpeaker(segment.id) }
+                    .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentSpeakerField(segment.id))
                 KoeActionButton("保存说话人", isPrimary: true) { submitSegmentSpeaker(segment.id) }
+                    .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentSpeakerSaveButton(segment.id))
                 KoeInlineActionButton(title: "清除", tint: AppColors.textSecondary) {
                     applySegmentSpeaker(segment.id, speaker: "")
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentSpeakerClearButton(segment.id))
                 KoeInlineActionButton(title: "取消", tint: AppColors.textSecondary) {
                     namingSegmentId = nil
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentSpeakerCancelButton(segment.id))
             }
             if !detail.speakers.isEmpty {
                 HStack(spacing: AppSpacing.sm) {
@@ -301,6 +330,9 @@ struct TranscriptDetailView: View {
                                 KoeInlineActionButton(title: sp.name) {
                                     applySegmentSpeaker(segment.id, speaker: sp.name)
                                 }
+                                .accessibilityIdentifier(
+                                    KoeAccessibilityID.Transcript.segmentSpeakerQuickPick(segment.id, speaker: sp.name)
+                                )
                             }
                         }
                     }
@@ -316,6 +348,7 @@ struct TranscriptDetailView: View {
                 editingSegmentId = segment.id
                 namingSegmentId = nil
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentEditButton(segment.id))
             KoeInlineActionButton(
                 title: segment.speaker == nil ? "标注说话人" : "改说话人",
                 icon: "person",
@@ -325,6 +358,7 @@ struct TranscriptDetailView: View {
                 namingSegmentId = segment.id
                 editingSegmentId = nil
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentAnnotateSpeakerButton(segment.id))
             Spacer()
         }
     }

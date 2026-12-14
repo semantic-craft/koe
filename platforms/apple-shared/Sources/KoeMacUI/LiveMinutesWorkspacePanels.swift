@@ -47,10 +47,18 @@ struct LiveMinutesSplitBody: View {
             } else {
                 VStack(alignment: .leading, spacing: AppSpacing.md) {
                     HStack(spacing: AppSpacing.sm) {
-                        pillButton("实时原文", isSelected: selectedNarrowPane == .transcript) {
+                        pillButton(
+                            "实时原文",
+                            id: KoeAccessibilityID.LiveMinutes.narrowPaneTab(NarrowPaneTab.transcript.rawValue),
+                            isSelected: selectedNarrowPane == .transcript
+                        ) {
                             selectedNarrowPane = .transcript
                         }
-                        pillButton("纪要与行动", isSelected: selectedNarrowPane == .minutes) {
+                        pillButton(
+                            "纪要与行动",
+                            id: KoeAccessibilityID.LiveMinutes.narrowPaneTab(NarrowPaneTab.minutes.rawValue),
+                            isSelected: selectedNarrowPane == .minutes
+                        ) {
                             selectedNarrowPane = .minutes
                         }
                         Spacer()
@@ -152,6 +160,7 @@ struct LiveMinutesSplitBody: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.segmentRow(segment.id))
     }
 
     private var minutesAndActionsCard: some View {
@@ -163,10 +172,18 @@ struct LiveMinutesSplitBody: View {
                         .foregroundStyle(AppColors.textPrimary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    pillButton("实时整理", isSelected: selectedStage == .live) {
+                    pillButton(
+                        "实时整理",
+                        id: KoeAccessibilityID.LiveMinutes.stageTab(MinutesStageTab.live.rawValue),
+                        isSelected: selectedStage == .live
+                    ) {
                         selectedStage = .live
                     }
-                    pillButton("会后完整纪要", isSelected: selectedStage == .consolidated) {
+                    pillButton(
+                        "会后完整纪要",
+                        id: KoeAccessibilityID.LiveMinutes.stageTab(MinutesStageTab.consolidated.rawValue),
+                        isSelected: selectedStage == .consolidated
+                    ) {
                         selectedStage = .consolidated
                     }
                 }
@@ -186,6 +203,7 @@ struct LiveMinutesSplitBody: View {
                         KoeActionButton("打开模型设置", systemImage: "slider.horizontal.3") {
                             store.send(.navigate(section: "settings"))
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.openSettingsButton)
                     }
                 }
 
@@ -253,7 +271,12 @@ struct LiveMinutesSplitBody: View {
         }
     }
 
-    private func pillButton(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+    private func pillButton(
+        _ title: String,
+        id: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: AppFontSizes.xs, weight: isSelected ? .semibold : .regular))
@@ -273,5 +296,7 @@ struct LiveMinutesSplitBody: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+        .accessibilityValue(isSelected ? "selected" : "unselected")
     }
 }

@@ -52,15 +52,19 @@ struct ActiveCaptureBar: View {
                     KoeActionButton("查看实时纪要", systemImage: "doc.text") {
                         store.send(.navigate(section: "live_minutes"))
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.Capture.activeBarLiveMinutesButton)
                 }
                 if isLive && capture.actions.contains(.end) {
                     KoeActionButton("标记重点", systemImage: "bookmark") { store.send(.markActiveCapture) }
+                        .accessibilityIdentifier(KoeAccessibilityID.Capture.activeBarMarkButton)
                 }
                 let collapseExtras = compact && capture.actions.contains(.end)
                 ForEach(collapseExtras ? [.end] : capture.actions, id: \.self) { action in
                     KoeActionButton(actionTitle(action), isPrimary: action == .end) {
                         store.performCaptureAction(action)
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.Capture.activeBarAction(action.rawValue))
+                    .accessibilityValue(capture.phase)
                 }
                 if compact && (hasMinutes || (collapseExtras && capture.actions.count > 1)) {
                     Menu {
@@ -78,6 +82,7 @@ struct ActiveCaptureBar: View {
                     }
                     .fixedSize()
                     .accessibilityLabel("更多录音操作")
+                    .accessibilityIdentifier(KoeAccessibilityID.Capture.activeBarMoreMenu)
                 }
             }
             .padding(.horizontal, compact ? AppSpacing.lg : AppSpacing.page)
@@ -98,7 +103,8 @@ struct ActiveCaptureBar: View {
                 }
             }
             .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("active-capture-bar")
+            .accessibilityIdentifier(KoeAccessibilityID.Capture.activeBar)
+            .accessibilityValue(capture.phase)
         }
     }
 
