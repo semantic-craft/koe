@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::domain::SegmentId;
 
 use super::citations::{cited_labels, render_source_lines, SourceLine};
-use super::index::{ScoringMode, WorkspaceSearchIndex};
+use super::index::{ScoringMode, SearchFilter, WorkspaceSearchIndex};
 
 /// System prompt for Koe personal-context Q&A (`#141`).
 pub const ASK_SYSTEM_PROMPT: &str =
@@ -235,13 +235,36 @@ impl AskSession {
         corpus_candidates: &[SourceLine],
         scope: AskScope,
     ) -> AskStepOutcome {
+        self.submit_question_filtered(
+            question,
+            &SearchFilter::default(),
+            via_voice,
+            now_epoch_sec,
+            corpus_candidates,
+            scope,
+        )
+    }
+
+    /// Submits a user `question` against `corpus_candidates` narrowed by `filter` (`date_from`,
+    /// `date_to`, and `speaker` prefix) and `scope`.
+    pub fn submit_question_filtered(
+        &mut self,
+        question: &str,
+        filter: &SearchFilter,
+        via_voice: bool,
+        now_epoch_sec: u64,
+        corpus_candidates: &[SourceLine],
+        scope: AskScope,
+    ) -> AskStepOutcome {
         self.submit_question_with_retrieval(
             question,
             via_voice,
             now_epoch_sec,
             scope,
             (None, |_: &SourceLine| false),
-            |question, previous| Self::retrieve_from_corpus(corpus_candidates, question, previous),
+            |question, previous| {
+                Self::retrieve_from_corpus_filtered(corpus_candidates, question, previous, filter)
+            },
         )
     }
 
@@ -333,9 +356,34 @@ impl AskSession {
         question: &str,
         previous: Option<&str>,
     ) -> Vec<SourceLine> {
+        Self::retrieve_from_corpus_filtered(corpus, question, previous, &SearchFilter::default())
+    }
+
+    fn retrieve_from_corpus_filtered(
+        corpus: &[SourceLine],
+        question: &str,
+        previous: Option<&str>,
+        filter: &SearchFilter,
+    ) -> Vec<SourceLine> {
+        if filter.is_unsatisfiable() {
+            return Vec::new();
+        }
         let mut records = BTreeMap::new();
         let mut by_source = BTreeMap::new();
         for line in corpus {
+            if !filter.matches_timestamp(line.at_epoch_sec) {
+                continue;
+            }
+            if filter.normalized_speaker().is_some() {
+                let speaker_prefix = line
+                    .text
+                    .split_once('：')
+                    .or_else(|| line.text.split_once(':'))
+                    .map(|(speaker, _)| speaker);
+                if !filter.matches_speaker(speaker_prefix) {
+                    continue;
+                }
+            }
             let record = line.source.recording_key.as_str();
             let segment = line.source.segment_id;
             let (_, segments) = records
@@ -343,6 +391,9 @@ impl AskSession {
                 .or_insert_with(|| (line.title.as_str(), Vec::new()));
             segments.push((segment, line.text.as_str()));
             by_source.insert((record, segment), line);
+        }
+        if records.is_empty() {
+            return Vec::new();
         }
         let mut index = WorkspaceSearchIndex::default();
         for (record, (title, segments)) in records {

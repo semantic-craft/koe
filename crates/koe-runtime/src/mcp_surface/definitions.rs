@@ -4,13 +4,20 @@ pub(in crate::mcp_surface) fn tool_definitions() -> Vec<Value> {
         vec![
             json!({
                 "name": "search",
-                "description": "全库或单条记录 BM25 检索，返回原文引用与时间戳。",
+                "description": "全库或单条记录 BM25 检索，支持按日期范围、说话人与模式过滤，返回原文引用与时间戳。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string" },
                         "record_id": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                        "date_from": { "type": "string" },
+                        "date_to": { "type": "string" },
+                        "speaker": { "type": "string" },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["quick_note", "all_day", "meeting"]
+                        }
                     },
                     "required": ["query"],
                     "additionalProperties": false

@@ -582,3 +582,124 @@ fn sync_transcript_ignores_empty_spines() {
         .search_scoped(None, "Empty", 10, ScoringMode::default())
         .is_empty());
 }
+
+#[test]
+fn workspace_index_and_ask_session_enforce_structured_filters_and_title_speaker_bounds() {
+    let mut index = WorkspaceSearchIndex::default();
+    let mut s1 = crate::UtteranceSpine::new("rec-old");
+    let id1 = s1
+        .append_segment("季度预算评审通过", 0, 1_000, "zh", "qwen")
+        .unwrap();
+    s1.set_speaker(id1, Some("Alice".into()));
+    let id2 = s1
+        .append_segment("补充说明时间表", 1_000, 2_000, "zh", "qwen")
+        .unwrap();
+    s1.set_speaker(id2, Some("Bob".into()));
+    index.upsert_spine_with_metadata("rec-old", "架构评审", &s1, 1_700_000_000, "meeting");
+
+    let mut s2 = crate::UtteranceSpine::new("rec-new");
+    let n1 = s2
+        .append_segment("季度预算追加讨论", 0, 1_000, "zh", "qwen")
+        .unwrap();
+    s2.set_speaker(n1, Some("Alice".into()));
+    index.upsert_spine_with_metadata("rec-new", "日常随记", &s2, 1_710_000_000, "quick_note");
+
+    let mode_filter = SearchFilter {
+        mode: Some("meeting".into()),
+        ..SearchFilter::default()
+    };
+    let mode_hits = index.search_scoped_filtered(None, "季度预算", &mode_filter, 10, ScoringMode::default());
+    assert_eq!(mode_hits.len(), 1);
+    assert_eq!(mode_hits[0].record_id, "rec-old");
+
+    let date_filter = SearchFilter {
+        date_from: Some(1_705_000_000),
+        date_to: Some(1_715_000_000),
+        ..SearchFilter::default()
+    };
+    let date_hits = index.search_scoped_filtered(None, "季度预算", &date_filter, 10, ScoringMode::default());
+    assert_eq!(date_hits.len(), 1);
+    assert_eq!(date_hits[0].record_id, "rec-new");
+
+    let title_bob = SearchFilter {
+        speaker: Some("bob".into()),
+        ..SearchFilter::default()
+    };
+    let bob_hits = index.search_scoped_filtered(None, "架构评审", &title_bob, 10, ScoringMode::default());
+    assert_eq!(bob_hits.len(), 1);
+    assert_eq!(bob_hits[0].record_id, "rec-old");
+    assert_eq!(bob_hits[0].segment_id, id2);
+
+    let title_carol = SearchFilter {
+        speaker: Some("Carol".into()),
+        ..SearchFilter::default()
+    };
+    assert!(index
+        .search_scoped_filtered(None, "架构评审", &title_carol, 10, ScoringMode::default())
+        .is_empty());
+
+    let inverted = SearchFilter {
+        date_from: Some(1_720_000_000),
+        date_to: Some(1_700_000_000),
+        ..SearchFilter::default()
+    };
+    assert!(index
+        .search_scoped_filtered(None, "季度预算", &inverted, 10, ScoringMode::default())
+        .is_empty());
+
+    let corpus = vec![
+        SourceLine {
+            label: "S1".into(),
+            title: "架构评审".into(),
+            text: "Alice：季度预算评审通过".into(),
+            source: SourcePointer {
+                recording_key: "rec-old".into(),
+                path: None,
+                start_ms: 0,
+                end_ms: Some(1_000),
+                segment_id: id1,
+            },
+            at_epoch_sec: Some(1_700_000_000),
+        },
+        SourceLine {
+            label: "S2".into(),
+            title: "架构评审".into(),
+            text: "Bob：季度预算延后评估".into(),
+            source: SourcePointer {
+                recording_key: "rec-old".into(),
+                path: None,
+                start_ms: 1_000,
+                end_ms: Some(2_000),
+                segment_id: id2,
+            },
+            at_epoch_sec: Some(1_700_000_001),
+        },
+    ];
+    let scope = AskScope {
+        with_text: 1,
+        without_text: 0,
+        processing: 0,
+    };
+    let mut session = AskSession::new("ask-filtered", 1_720_000_000);
+    let out = session.submit_question_filtered(
+        "季度预算怎么决定？",
+        &SearchFilter {
+            date_from: Some(1_699_000_000),
+            date_to: Some(1_701_000_000),
+            speaker: Some("Bob".into()),
+            mode: None,
+        },
+        false,
+        1_720_000_001,
+        &corpus,
+        scope,
+    );
+    match out {
+        AskStepOutcome::DispatchLlm(plan) => {
+            assert_eq!(plan.candidate_sources.len(), 1);
+            assert!(plan.candidate_sources[0].text.contains("Bob：季度预算延后评估"));
+            assert!(!plan.source_text.contains("Alice"));
+        }
+        other => panic!("expected DispatchLlm, got {other:?}"),
+    }
+}

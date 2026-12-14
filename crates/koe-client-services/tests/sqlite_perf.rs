@@ -6,9 +6,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use koe_client_services::product_store::{ProductStore, RecordQuery, WORKSPACE_DB_FILE};
+use koe_client_services::product_store::{
+    ProductStore, RecordQuery, SearchFilter, WORKSPACE_DB_FILE,
+};
 use koe_engine::domain::SegmentId;
-use koe_engine::product::{ItemKind, RecordOrigin, ReviewDecision, SearchScope, SourceRef};
+use koe_engine::product::{
+    ItemKind, RecordMode, RecordOrigin, ReviewDecision, SearchScope, SourceRef,
+};
 
 struct TempWorkspace(PathBuf);
 
@@ -604,5 +608,562 @@ fn fts5_two_stage_10000_records_400000_segments_benchmark() {
     assert!(
         grouped_p50 < 15.0,
         "400k grouped broad search p50 {grouped_p50:.3}ms exceeded 15.0ms budget"
+    );
+}
+
+#[test]
+#[ignore = "run in release mode with --ignored --nocapture"]
+fn fts5_400k_historical_recall_and_filter_pushdown_benchmark() {
+    const RECORDS: usize = 10_000;
+    const SEGMENTS_PER_RECORD: usize = 40;
+    const TOTAL_SEGMENTS: usize = RECORDS * SEGMENTS_PER_RECORD;
+
+    let dir = TempWorkspace::new("10k-400k-history-recall");
+    let seed_start = Instant::now();
+    {
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        store
+            .transact(|w| {
+                for r in 0..RECORDS {
+                    let id = format!("record-{r:05}");
+                    let mode = if r % 10 == 0 {
+                        RecordMode::Meeting
+                    } else if r % 5 == 0 {
+                        RecordMode::AllDay
+                    } else {
+                        RecordMode::QuickNote
+                    };
+                    let created_at = 1_750_000_000 + (r as u64) * 300;
+                    w.insert_record(
+                        id.clone(),
+                        format!("第{r}场例会 季度项目规划"),
+                        RecordOrigin::Note,
+                        0,
+                        created_at,
+                        (SEGMENTS_PER_RECORD as u64) * 5_000,
+                    )?;
+                    w.set_record_mode(&id, mode)?;
+                    for s in 0..SEGMENTS_PER_RECORD {
+                        let text = if r == 100 && s == 5 {
+                            "凤凰计划核心决议：凤凰计划灰度窗口锁定，凤凰计划预算审批全部通过，确认交付节奏。"
+                                .to_string()
+                        } else if !(50..4_500).contains(&r) && s == 0 {
+                            format!(
+                                "第{r}场会议例行进度同步，背景提及凤凰计划排期，讨论常规研发事项 record{r} seg{s}."
+                            )
+                        } else if r == 100 && s == 12 {
+                            "北极星方案最终结论：北极星方案架构定型，北极星方案性能验收通过。".to_string()
+                        } else if r >= 6_000 && s < 3 {
+                            format!(
+                                "第{r}场会议第{s}段常规沟通，顺带提及北极星方案与一般研发进度 record{r} seg{s}."
+                            )
+                        } else {
+                            format!(
+                                "第{r}场会议第{s}段记录：常规进度同步与研发排期讨论 record{r} segment{s} meeting transcript."
+                            )
+                        };
+                        let start_ms = (s as u64) * 5_000;
+                        let seg_id =
+                            w.append_transcript(&id, &text, start_ms, start_ms + 4_500, "qwen")?;
+                        if r == 100 && (s == 5 || s == 12) {
+                            w.set_segment_speaker(
+                                &SourceRef {
+                                    record_id: id.clone(),
+                                    segment_id: seg_id,
+                                },
+                                Some("Alice"),
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let opt = store.maybe_optimize_fts_idle(1_800_000_000).unwrap();
+        assert!(opt.optimized, "idle FTS optimize should run after 400k seed");
+    }
+    let seed_ms = seed_start.elapsed().as_secs_f64() * 1000.0;
+
+    let store = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(store.hydrated_cache_len(), 0);
+    assert_eq!(store.full_hydration_count(), 0);
+    assert_eq!(store.fts_optimize_count(), 1);
+    println!("seeded {RECORDS} records / {TOTAL_SEGMENTS} segments in {seed_ms:.1}ms");
+
+    let mut recall_5k_samples = Vec::with_capacity(21);
+    let mut recall_5k_rank = None;
+    for _ in 0..21 {
+        let start = Instant::now();
+        let hits = store.search(&SearchScope::All, "凤凰计划", 20).unwrap();
+        recall_5k_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        let rank = hits
+            .iter()
+            .position(|h| h.source.record_id == "record-00100")
+            .map(|i| i + 1);
+        assert!(
+            rank.is_some_and(|r| r <= 5),
+            "record-00100 must rank in Top 5 among 5,501 hits, got rank={rank:?}"
+        );
+        recall_5k_rank = rank;
+    }
+    let (recall_5k_p50, _) = summarize("fts5_400k_historical_recall_5500hits", recall_5k_samples);
+
+    let mut grouped_5k_samples = Vec::with_capacity(21);
+    let mut grouped_5k_rank = None;
+    for _ in 0..21 {
+        let start = Instant::now();
+        let hits = store.search_records_grouped("凤凰计划", 20).unwrap();
+        grouped_5k_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        let rank = hits
+            .iter()
+            .position(|h| h.source.record_id == "record-00100")
+            .map(|i| i + 1);
+        assert!(
+            rank.is_some_and(|r| r <= 5),
+            "grouped record-00100 must rank in Top 5 among 5,501 hits, got rank={rank:?}"
+        );
+        grouped_5k_rank = rank;
+    }
+    let (grouped_5k_p50, _) = summarize(
+        "fts5_400k_historical_recall_5500hits_grouped",
+        grouped_5k_samples,
+    );
+
+    let mut recall_12k_samples = Vec::with_capacity(21);
+    let mut recall_12k_rank = None;
+    for _ in 0..21 {
+        let start = Instant::now();
+        let hits = store.search(&SearchScope::All, "北极星方案", 20).unwrap();
+        recall_12k_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        let rank = hits
+            .iter()
+            .position(|h| h.source.record_id == "record-00100")
+            .map(|i| i + 1);
+        assert!(
+            rank.is_some_and(|r| r <= 5),
+            "stratified record-00100 must rank in Top 5 among 12,001 hits, got rank={rank:?}"
+        );
+        recall_12k_rank = rank;
+    }
+    let (recall_12k_p50, _) = summarize(
+        "fts5_400k_stratified_recall_12000hits",
+        recall_12k_samples,
+    );
+
+    let filter = SearchFilter {
+        date_from: Some(1_750_000_000),
+        date_to: Some(1_750_060_000),
+        speaker: Some("Alice".into()),
+        mode: Some("meeting".into()),
+    };
+    let mut filtered_samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let start = Instant::now();
+        let hits = store
+            .search_filtered(&SearchScope::All, "凤凰计划", &filter, 20)
+            .unwrap();
+        filtered_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source.record_id, "record-00100");
+    }
+    let (filtered_p50, _) = summarize("fts5_400k_filtered_date_mode_speaker", filtered_samples);
+
+    let mut broad_400k_samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let start = Instant::now();
+        let hits = store
+            .search(&SearchScope::All, "meeting transcript", 20)
+            .unwrap();
+        broad_400k_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(hits.len(), 20);
+    }
+    let (broad_400k_p50, _) = summarize("fts5_400k_broad_stratified", broad_400k_samples);
+
+    println!(
+        "historical_recall_ranks: exact_5500={recall_5k_rank:?} grouped_5500={grouped_5k_rank:?} stratified_12000={recall_12k_rank:?}"
+    );
+    assert!(
+        recall_5k_p50 < 5.0,
+        "400k 5500-hit historical recall p50 {recall_5k_p50:.3}ms exceeded 5.0ms budget"
+    );
+    assert!(
+        grouped_5k_p50 < 5.0,
+        "400k 5500-hit grouped historical recall p50 {grouped_5k_p50:.3}ms exceeded 5.0ms budget"
+    );
+    assert!(
+        recall_12k_p50 < 5.0,
+        "400k 12000-hit stratified recall p50 {recall_12k_p50:.3}ms exceeded 5.0ms budget"
+    );
+    assert!(
+        filtered_p50 < 5.0,
+        "400k filtered search p50 {filtered_p50:.3}ms exceeded 5.0ms budget"
+    );
+    assert!(
+        broad_400k_p50 < 5.0,
+        "400k broad stratified search p50 {broad_400k_p50:.3}ms exceeded 5.0ms budget"
+    );
+}
+
+type SeedSegmentSpec = (Option<String>, String);
+type SeedRecordSpec = (String, String, RecordMode, u64, Vec<SeedSegmentSpec>);
+
+fn seed_bulk_records(store: &mut ProductStore, records: Vec<SeedRecordSpec>) {
+    let mut chunk = Vec::with_capacity(256);
+    for rec in records {
+        chunk.push(rec);
+        if chunk.len() >= 256 {
+            let batch = std::mem::take(&mut chunk);
+            store
+                .transact(|w| {
+                    for (id, title, mode, created_at, segs) in batch {
+                        w.insert_record(id.clone(), title, RecordOrigin::Microphone, 0, created_at, 10_000)?;
+                        w.set_record_mode(&id, mode)?;
+                        for (idx, (spk, text)) in segs.into_iter().enumerate() {
+                            let seg_id = w.append_transcript(
+                                &id,
+                                &text,
+                                (idx as u64) * 1_000,
+                                (idx as u64 + 1) * 1_000,
+                                "qwen",
+                            )?;
+                            if let Some(speaker) = spk {
+                                w.set_segment_speaker(
+                                    &SourceRef {
+                                        record_id: id.clone(),
+                                        segment_id: seg_id,
+                                    },
+                                    Some(&speaker),
+                                )?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+    if !chunk.is_empty() {
+        store
+            .transact(|w| {
+                for (id, title, mode, created_at, segs) in chunk {
+                    w.insert_record(id.clone(), title, RecordOrigin::Microphone, 0, created_at, 10_000)?;
+                    w.set_record_mode(&id, mode)?;
+                    for (idx, (spk, text)) in segs.into_iter().enumerate() {
+                        let seg_id = w.append_transcript(
+                            &id,
+                            &text,
+                            (idx as u64) * 1_000,
+                            (idx as u64 + 1) * 1_000,
+                            "qwen",
+                        )?;
+                        if let Some(speaker) = spk {
+                            w.set_segment_speaker(
+                                &SourceRef {
+                                    record_id: id.clone(),
+                                    segment_id: seg_id,
+                                },
+                                Some(&speaker),
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn mid_bucket_historical_record_ranks_top5_in_search_and_grouped_above_2048_hits() {
+    let dir = TempWorkspace::new("repro1_mid_bucket");
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let records = (0..2_500usize)
+        .map(|i| {
+            let text = if i == 50 {
+                "凤凰计划核心架构确认，凤凰计划关键里程碑对齐，凤凰计划下周正式封板".to_string()
+            } else {
+                format!("第{i}次例会背景纪要，顺带提了一下凤凰计划后续再看，其余均为日常杂项安排和待办确认")
+            };
+            (
+                format!("rec-{i:05}"),
+                format!("记录 {i}"),
+                RecordMode::Meeting,
+                1_750_000_000 + i as u64 * 60,
+                vec![(Some("Alice".to_string()), text)],
+            )
+        })
+        .collect();
+    seed_bulk_records(&mut store, records);
+
+    let ungrouped = store.search(&SearchScope::All, "凤凰计划", 10).unwrap();
+    let ungrouped_top5: Vec<&str> = ungrouped
+        .iter()
+        .take(5)
+        .map(|h| h.source.record_id.as_str())
+        .collect();
+    assert!(
+        ungrouped_top5.contains(&"rec-00050"),
+        "repro 1 ungrouped: mid-bucket rec-00050 must rank in Top 5, got {ungrouped_top5:?}"
+    );
+
+    let grouped = store.search_records_grouped("凤凰计划", 10).unwrap();
+    let grouped_top5: Vec<&str> = grouped
+        .iter()
+        .take(5)
+        .map(|h| h.source.record_id.as_str())
+        .collect();
+    assert!(
+        grouped_top5.contains(&"rec-00050"),
+        "repro 1 grouped: mid-bucket rec-00050 must rank in Top 5, got {grouped_top5:?}"
+    );
+}
+
+#[test]
+fn single_record_weak_segment_crowding_does_not_starve_high_relevance_neighbor_in_grouped_search() {
+    for total_records in [2_500usize, 7_000usize] {
+        let dir = TempWorkspace::new(&format!("repro2_crowding_{total_records}"));
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        let records = (0..total_records)
+            .map(|i| {
+                let segs = if i == 0 {
+                    (0..25)
+                        .map(|s| {
+                            (
+                                Some("Bob".to_string()),
+                                format!("杂项闲聊第{s}段，末尾顺口提了一句北极星方案待定，无实质结论和细节"),
+                            )
+                        })
+                        .collect()
+                } else if i == 1 {
+                    vec![(
+                        Some("Alice".to_string()),
+                        "北极星方案核心结论：北极星方案正式定稿，北极星方案本月落地验收".to_string(),
+                    )]
+                } else {
+                    vec![(
+                        Some("Carol".to_string()),
+                        format!("第{i}条日常同步，顺带提到北极星方案后续再议"),
+                    )]
+                };
+                (
+                    format!("rec-{i:05}"),
+                    format!("记录 {i}"),
+                    RecordMode::Meeting,
+                    1_750_000_000 + i as u64 * 60,
+                    segs,
+                )
+            })
+            .collect();
+        seed_bulk_records(&mut store, records);
+
+        let grouped = store.search_records_grouped("北极星方案", 10).unwrap();
+        let top5: Vec<&str> = grouped
+            .iter()
+            .take(5)
+            .map(|h| h.source.record_id.as_str())
+            .collect();
+        assert!(
+            top5.contains(&"rec-00001"),
+            "repro 2 ({total_records} recs): rec-00000 25-segment crowding starved rec-00001; got {top5:?}"
+        );
+    }
+}
+
+#[test]
+fn broad_speaker_filter_ignores_body_mentions_and_handles_single_char_speakers() {
+    let dir_3b = TempWorkspace::new("repro3b_speaker_mentions");
+    let mut store_3b = ProductStore::open(&dir_3b.0).unwrap();
+    let records_3b = (0..2_600usize)
+        .map(|i| {
+            let is_alice = (500..532).contains(&i);
+            let (spk, text) = if is_alice {
+                ("Alice".to_string(), format!("第{i}条预算审批通过"))
+            } else {
+                ("Bob".to_string(), format!("第{i}条记录提到Alice之前说过预算要控制"))
+            };
+            (
+                format!("rec-{i:05}"),
+                format!("记录 {i}"),
+                RecordMode::Meeting,
+                1_750_000_000 + i as u64 * 60,
+                vec![(Some(spk), text)],
+            )
+        })
+        .collect();
+    seed_bulk_records(&mut store_3b, records_3b);
+
+    let alice_filter = SearchFilter {
+        speaker: Some("Alice".into()),
+        ..SearchFilter::default()
+    };
+    let alice_hits = store_3b
+        .search_filtered(&SearchScope::All, "预算", &alice_filter, 50)
+        .unwrap();
+    assert_eq!(
+        alice_hits.len(),
+        32,
+        "repro 3b: expected all 32 Alice segments despite 2,568 Bob mentions of Alice"
+    );
+    drop(store_3b);
+    let conn_3b = rusqlite::Connection::open(dir_3b.0.join(WORKSPACE_DB_FILE)).unwrap();
+    conn_3b.execute("DROP INDEX idx_record_segments_speaker", []).unwrap();
+    drop(conn_3b);
+    let legacy_3b = ProductStore::open(&dir_3b.0).unwrap();
+    assert_eq!(
+        legacy_3b
+            .search_filtered(&SearchScope::All, "预算", &alice_filter, 50)
+            .unwrap()
+            .len(),
+        32,
+        "repro 3b legacy DB without speaker index must still return all 32 Alice segments"
+    );
+
+    let dir_3c = TempWorkspace::new("repro3c_single_char_speaker");
+    let mut store_3c = ProductStore::open(&dir_3c.0).unwrap();
+    let records_3c = (0..2_500usize)
+        .map(|i| {
+            let spk = if i == 50 { "A" } else { "Bob" };
+            (
+                format!("rec-{i:05}"),
+                format!("记录 {i}"),
+                RecordMode::Meeting,
+                1_750_000_000 + i as u64 * 60,
+                vec![(Some(spk.to_string()), format!("第{i}条年度预算同步"))],
+            )
+        })
+        .collect();
+    seed_bulk_records(&mut store_3c, records_3c);
+
+    let a_filter = SearchFilter {
+        speaker: Some("A".into()),
+        ..SearchFilter::default()
+    };
+    let a_hits = store_3c
+        .search_filtered(&SearchScope::All, "预算", &a_filter, 10)
+        .unwrap();
+    assert_eq!(a_hits.len(), 1, "repro 3c: 1-char speaker 'A' must not be dropped");
+    assert_eq!(a_hits[0].source.record_id, "rec-00050");
+}
+
+#[test]
+fn broad_mode_filter_and_stage1_and_precedence_survive_beyond_direct_record_cap() {
+    for (qn_count, mtg_count) in [(2_200usize, 301usize), (4_600usize, 600usize)] {
+        let dir = TempWorkspace::new(&format!("repro4_8_mode_{mtg_count}"));
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        let mut records = Vec::with_capacity(qn_count + mtg_count);
+        for i in 0..qn_count {
+            records.push((
+                format!("qn-{i:05}"),
+                format!("闪记 {i}"),
+                RecordMode::QuickNote,
+                1_750_000_000 + i as u64 * 60,
+                vec![(Some("Bob".to_string()), format!("闪记{i}提到星河预算与星河项目预算安排"))],
+            ));
+        }
+        for i in 0..mtg_count {
+            let text = if i == 30 {
+                "星河预算最终锁定，星河项目预算全面审批通过".to_string()
+            } else {
+                format!("第{i}次例会只讨论了常规预算，未涉及目标代号")
+            };
+            records.push((
+                format!("mtg-{i:05}"),
+                format!("会议 {i}"),
+                RecordMode::Meeting,
+                1_750_400_000 + i as u64 * 60,
+                vec![(Some("Alice".to_string()), text)],
+            ));
+        }
+        seed_bulk_records(&mut store, records);
+
+        let mtg_filter = SearchFilter {
+            mode: Some("meeting".into()),
+            ..SearchFilter::default()
+        };
+        let exact_hits = store
+            .search_filtered(&SearchScope::All, "星河预算", &mtg_filter, 10)
+            .unwrap();
+        assert_eq!(
+            exact_hits.first().map(|h| h.source.record_id.as_str()),
+            Some("mtg-00030"),
+            "repro 4 ({mtg_count} meetings): early mtg-00030 must be found under mode=meeting"
+        );
+
+        let two_term_hits = store
+            .search_filtered(&SearchScope::All, "星河 预算", &mtg_filter, 5)
+            .unwrap();
+        assert_eq!(
+            two_term_hits.first().map(|h| h.source.record_id.as_str()),
+            Some("mtg-00030"),
+            "repro 8 ({mtg_count} meetings): Stage-1 AND mtg-00030 must outrank partial-OR recent meetings; got {:?}",
+            two_term_hits
+                .iter()
+                .map(|h| h.source.record_id.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn filtered_title_only_match_beyond_256_ranks_is_not_truncated() {
+    let dir = TempWorkspace::new("repro7_title_filter");
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let records = (0..300usize)
+        .map(|i| {
+            let (spk, mode) = if i == 299 {
+                ("Alice", RecordMode::Meeting)
+            } else {
+                ("Bob", RecordMode::QuickNote)
+            };
+            (
+                format!("rec-{i:05}"),
+                "星河例会".to_string(),
+                mode,
+                1_750_000_000 + i as u64 * 60,
+                vec![(Some(spk.to_string()), format!("正文内容第{i}条完全不含标题词"))],
+            )
+        })
+        .collect();
+    seed_bulk_records(&mut store, records);
+
+    let spk_filter = SearchFilter {
+        speaker: Some("Alice".into()),
+        ..SearchFilter::default()
+    };
+    let spk_hits = store
+        .search_filtered(&SearchScope::All, "星河例会", &spk_filter, 10)
+        .unwrap();
+    assert_eq!(
+        spk_hits.iter().map(|h| h.source.record_id.as_str()).collect::<Vec<_>>(),
+        vec!["rec-00299"],
+        "repro 7 speaker: title-only match rec-00299 past LIMIT 256 must not be dropped"
+    );
+
+    let mode_filter = SearchFilter {
+        mode: Some("meeting".into()),
+        ..SearchFilter::default()
+    };
+    let mode_hits = store
+        .search_filtered(&SearchScope::All, "星河例会", &mode_filter, 10)
+        .unwrap();
+    assert_eq!(
+        mode_hits.iter().map(|h| h.source.record_id.as_str()).collect::<Vec<_>>(),
+        vec!["rec-00299"],
+        "repro 7 mode: title-only match rec-00299 past LIMIT 256 must not be dropped"
+    );
+    drop(store);
+    let conn_7 = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    conn_7.execute("DROP INDEX idx_record_segments_speaker", []).unwrap();
+    drop(conn_7);
+    let legacy_7 = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(
+        legacy_7
+            .search_filtered(&SearchScope::All, "星河例会", &spk_filter, 10)
+            .unwrap()
+            .iter()
+            .map(|h| h.source.record_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["rec-00299"],
+        "repro 7 legacy DB without speaker index must still push speaker EXISTS before title LIMIT"
     );
 }

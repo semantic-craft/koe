@@ -1884,3 +1884,62 @@ fn corrupt_authoritative_record_segments_page_fails_closed_preserving_bytes() {
         "corrupted authoritative DB bytes must remain untouched"
     );
 }
+
+#[test]
+fn early_high_relevance_record_ranks_in_top5_beyond_5000_recent_broad_matches() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+    store
+        .transact(|w| {
+            for r in 0..5_200usize {
+                let id = format!("rec-{r:05}");
+                let created_at = 1_750_000_000 + (r as u64) * 3_600;
+                w.insert_record(id.clone(), format!("第{r}场例会"), RecordOrigin::Note, 0, created_at, 20_000)?;
+                let text = if r == 100 {
+                    "凤凰计划核心结论：凤凰计划上线排期锁定，凤凰计划预算审批全部通过。".to_string()
+                } else if r >= 200 {
+                    format!("第{r}场例会常规纪要：同步日常研发进展，顺带提及凤凰计划背景说明 filler{r}.")
+                } else {
+                    format!("第{r}场例会常规纪要：讨论日常运维巡检与环境维护 filler{r}.")
+                };
+                w.append_transcript(&id, &text, 0, 5_000, "manual")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let top5: Vec<_> = store.search(&SearchScope::All, "凤凰计划", 10).unwrap().into_iter().take(5).map(|h| h.source.record_id).collect();
+    assert!(top5.iter().any(|id| id == "rec-00100"), "rec-00100 must rank in top 5; got {top5:?}");
+    let grouped_top5: Vec<_> = store.search_records_grouped("凤凰计划", 10).unwrap().into_iter().take(5).map(|h| h.source.record_id).collect();
+    assert!(grouped_top5.iter().any(|id| id == "rec-00100"), "grouped search must rank rec-00100 in top 5; got {grouped_top5:?}");
+}
+
+#[test]
+fn stratified_broad_recall_surfaces_early_record_beyond_exact_bm25_cap() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+    store
+        .transact(|w| {
+            for r in 0..3_200usize {
+                let id = format!("rec-{r:05}");
+                let created_at = 1_750_000_000 + (r as u64) * 1_800;
+                w.insert_record(id.clone(), format!("例会 #{r}"), RecordOrigin::Note, 0, created_at, 25_000)?;
+                if r == 100 {
+                    w.append_transcript(&id, "北极星方案核心决议：北极星方案上线窗口锁定，北极星方案验收通过。", 0, 4_000, "manual")?;
+                } else if r >= 200 {
+                    for s in 0..4u64 {
+                        w.append_transcript(&id, &format!("第{r}场例会第{s}段常规同步，提及北极星方案背景对齐 filler{r}_{s}."), s * 5_000, s * 5_000 + 4_000, "manual")?;
+                    }
+                } else {
+                    w.append_transcript(&id, "常规例会无关键词", 0, 4_000, "manual")?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let top5: Vec<_> = store.search(&SearchScope::All, "北极星方案", 10).unwrap().into_iter().take(5).map(|h| h.source.record_id).collect();
+    assert!(top5.iter().any(|id| id == "rec-00100"), "stratified broad recall (>12k hits) must surface rec-00100 in top 5; got {top5:?}");
+    let grouped_top5: Vec<_> = store.search_records_grouped("北极星方案", 10).unwrap().into_iter().take(5).map(|h| h.source.record_id).collect();
+    assert!(grouped_top5.iter().any(|id| id == "rec-00100"), "grouped stratified recall must surface rec-00100 in top 5; got {grouped_top5:?}");
+}

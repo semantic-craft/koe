@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 
 use koe_client_base::atomic_fs::reject_symlink_path;
 use koe_client_base::fault_injection::{check, FsFaultPoint};
-use koe_engine::context::{tokenize_for_index, WorkspaceSearchHit};
+use koe_engine::context::{tokenize_for_index, SearchFilter, WorkspaceSearchHit};
 use koe_engine::domain::{
     MeetingMinutes, RecordingAggregate, SegmentId, UtteranceSegment, UtteranceSpine,
 };
@@ -103,6 +103,10 @@ CREATE TABLE IF NOT EXISTS record_segments (
     PRIMARY KEY (record_id, segment_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_record_segments_speaker
+    ON record_segments(LOWER(RTRIM(TRIM(speaker), ':： ')), record_id, segment_id)
+    WHERE speaker != '';
+
 CREATE TABLE IF NOT EXISTS record_minutes (
     record_id TEXT PRIMARY KEY REFERENCES records(id) ON DELETE CASCADE,
     minutes_json TEXT NOT NULL
@@ -136,6 +140,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS record_title_fts USING fts5(
     contentless_delete=1,
     contentless_unindexed=1
 );
+
+CREATE TABLE IF NOT EXISTS fts_maintenance_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    pending_fts_writes INTEGER NOT NULL,
+    last_optimized_at_sec INTEGER NOT NULL,
+    optimize_count INTEGER NOT NULL
+);
 ";
 
 #[derive(Serialize, Deserialize)]
@@ -156,6 +167,7 @@ struct MinutesSummaryJson {
 pub(super) struct SqliteBackend {
     conn: Connection,
     fts_self_heal_count: AtomicU64,
+    fts_maintenance_ready: AtomicBool,
 }
 
 impl SqliteBackend {
@@ -194,6 +206,7 @@ impl SqliteBackend {
         Ok(Self {
             conn,
             fts_self_heal_count: AtomicU64::new(0),
+            fts_maintenance_ready: AtomicBool::new(true),
         })
     }
 
@@ -215,6 +228,7 @@ impl SqliteBackend {
         Ok(Self {
             conn,
             fts_self_heal_count: AtomicU64::new(0),
+            fts_maintenance_ready: AtomicBool::new(false),
         })
     }
 
@@ -239,11 +253,32 @@ impl SqliteBackend {
         Ok(Self {
             conn,
             fts_self_heal_count: AtomicU64::new(0),
+            fts_maintenance_ready: AtomicBool::new(false),
         })
     }
 
     pub(super) fn fts_self_heal_count(&self) -> u64 {
         self.fts_self_heal_count.load(AtomicOrdering::Relaxed)
+    }
+
+    pub(super) fn fts_optimize_count(&self) -> u64 {
+        sqlite_fts::read_fts_optimize_count(&self.conn).unwrap_or(0)
+    }
+
+    pub(super) fn maybe_optimize_fts_idle(
+        &self,
+        now_epoch_sec: u64,
+    ) -> Result<sqlite_fts::FtsOptimizeReceipt, StoreError> {
+        sqlite_fts::maybe_optimize_fts_idle(
+            &self.conn,
+            now_epoch_sec,
+            sqlite_fts::FTS_OPTIMIZE_WRITE_THRESHOLD,
+            sqlite_fts::FTS_OPTIMIZE_COOLDOWN_SEC,
+            || {
+                self.fts_self_heal_count
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+            },
+        )
     }
 
     pub(super) fn read_migration_header(&self) -> Result<(i64, String), StoreError> {
@@ -537,11 +572,12 @@ impl SqliteBackend {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_write_error)?;
         let mut written_records = 0usize;
+        let mut fts_writes = 0u64;
 
         for change in changes {
             match change.new {
                 None => {
-                    delete_record_fts(&tx, change.id)?;
+                    fts_writes = fts_writes.saturating_add(delete_record_fts(&tx, change.id)?);
                     tx.prepare_cached("DELETE FROM records WHERE id = ?1")
                         .map_err(map_write_error)?
                         .execute([change.id])
@@ -549,11 +585,28 @@ impl SqliteBackend {
                     written_records += 1;
                 }
                 Some((new_rec, version)) => {
-                    sync_changed_record(&tx, change.id, change.old, new_rec, version)?;
+                    fts_writes = fts_writes.saturating_add(sync_changed_record(
+                        &tx,
+                        change.id,
+                        change.old,
+                        new_rec,
+                        version,
+                    )?);
                     written_records += 1;
                 }
             }
         }
+
+        let ensured_maintenance = if fts_writes > 0 {
+            let needs_table = !self.fts_maintenance_ready.load(AtomicOrdering::Relaxed);
+            if needs_table {
+                sqlite_fts::ensure_fts_maintenance_table_tx(&tx)?;
+            }
+            sqlite_fts::record_fts_writes(&tx, fts_writes)?;
+            needs_table
+        } else {
+            false
+        };
 
         if previous_meta.items() != candidate_meta.items() {
             for id in previous_meta.items().keys() {
@@ -578,35 +631,49 @@ impl SqliteBackend {
         check(FsFaultPoint::AtomicRename)?;
 
         tx.commit().map_err(map_write_error)?;
+        if ensured_maintenance {
+            self.fts_maintenance_ready
+                .store(true, AtomicOrdering::Relaxed);
+        }
         Ok(written_records)
     }
 
-    pub(super) fn search_hits(
+    pub(super) fn search_hits_filtered(
         &self,
         query: &str,
+        filter: &SearchFilter,
         limit: usize,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
-        self.search_hits_inner(query, limit, false)
+        self.search_hits_inner(query, filter, limit, false)
     }
 
-    pub(super) fn search_hits_grouped(
+    pub(super) fn search_hits_grouped_filtered(
         &self,
         query: &str,
+        filter: &SearchFilter,
         limit: usize,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
-        self.search_hits_inner(query, limit, true)
+        self.search_hits_inner(query, filter, limit, true)
     }
 
     fn search_hits_inner(
         &self,
         query: &str,
+        filter: &SearchFilter,
         limit: usize,
         grouped_by_record: bool,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
-        sqlite_fts::search_hits_two_stage(&self.conn, query, limit, grouped_by_record, || {
-            self.fts_self_heal_count
-                .fetch_add(1, AtomicOrdering::Relaxed);
-        })
+        sqlite_fts::search_hits_two_stage(
+            &self.conn,
+            query,
+            filter,
+            limit,
+            grouped_by_record,
+            || {
+                self.fts_self_heal_count
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+            },
+        )
     }
 }
 
@@ -667,7 +734,7 @@ fn sync_changed_record(
     old_rec: Option<&ProductRecord>,
     new_rec: &ProductRecord,
     version: u64,
-) -> Result<(), StoreError> {
+) -> Result<u64, StoreError> {
     if let Some(old) = old_rec {
         if old.is_live() == new_rec.is_live()
             && old.title == new_rec.title
@@ -675,66 +742,80 @@ fn sync_changed_record(
         {
             let old_len = old.aggregate.spine.len();
             let new_len = new_rec.aggregate.spine.len();
+            let mut fts_writes = 0u64;
             upsert_record_row(tx, id, new_rec, version)?;
             if new_len > old_len {
                 for segment in new_rec.aggregate.spine.iter().skip(old_len) {
                     let rowid = insert_segment_row(tx, id, segment)?;
                     if new_rec.is_live() {
                         insert_segment_fts(tx, rowid, id, segment)?;
+                        fts_writes += 1;
                     }
                 }
                 if old_len == 0 && new_rec.is_live() {
                     insert_title_fts(tx, id, &new_rec.title)?;
+                    fts_writes += 1;
                 }
             }
             if old.aggregate.minutes != new_rec.aggregate.minutes {
                 sync_record_minutes(tx, id, new_rec.aggregate.minutes.as_ref())?;
             }
-            return Ok(());
+            return Ok(fts_writes);
         }
 
         if old.is_live() == new_rec.is_live()
             && old.aggregate.spine == new_rec.aggregate.spine
             && old.title != new_rec.title
         {
+            let mut fts_writes = 0u64;
             upsert_record_row(tx, id, new_rec, version)?;
             if new_rec.is_live() && !new_rec.aggregate.spine.is_empty() {
                 delete_title_fts(tx, id)?;
                 insert_title_fts(tx, id, &new_rec.title)?;
+                fts_writes += 2;
             }
             if old.aggregate.minutes != new_rec.aggregate.minutes {
                 sync_record_minutes(tx, id, new_rec.aggregate.minutes.as_ref())?;
             }
-            return Ok(());
+            return Ok(fts_writes);
         }
 
         if old.is_live() != new_rec.is_live() && old.aggregate.spine == new_rec.aggregate.spine {
+            let mut fts_writes = 0u64;
             upsert_record_row(tx, id, new_rec, version)?;
             if new_rec.is_trashed() {
-                delete_record_fts(tx, id)?;
+                fts_writes = fts_writes.saturating_add(delete_record_fts(tx, id)?);
             } else if !new_rec.aggregate.spine.is_empty() {
                 insert_title_fts(tx, id, &new_rec.title)?;
-                reindex_existing_segments_fts(tx, id, new_rec)?;
+                fts_writes += 1;
+                fts_writes =
+                    fts_writes.saturating_add(reindex_existing_segments_fts(tx, id, new_rec)?);
             }
             if old.aggregate.minutes != new_rec.aggregate.minutes {
                 sync_record_minutes(tx, id, new_rec.aggregate.minutes.as_ref())?;
             }
-            return Ok(());
+            return Ok(fts_writes);
         }
 
-        delete_record_fts(tx, id)?;
+        let mut fts_writes = delete_record_fts(tx, id)?;
         tx.prepare_cached("DELETE FROM record_segments WHERE record_id = ?1")
             .map_err(map_write_error)?
             .execute([id])
             .map_err(map_write_error)?;
+        upsert_record_row(tx, id, new_rec, version)?;
+        fts_writes = fts_writes.saturating_add(insert_all_segments_and_fts(tx, id, new_rec)?);
+        if old.aggregate.minutes != new_rec.aggregate.minutes {
+            sync_record_minutes(tx, id, new_rec.aggregate.minutes.as_ref())?;
+        }
+        return Ok(fts_writes);
     }
 
     upsert_record_row(tx, id, new_rec, version)?;
-    insert_all_segments_and_fts(tx, id, new_rec)?;
-    if old_rec.is_none_or(|old| old.aggregate.minutes != new_rec.aggregate.minutes) {
+    let fts_writes = insert_all_segments_and_fts(tx, id, new_rec)?;
+    if new_rec.aggregate.minutes.is_some() {
         sync_record_minutes(tx, id, new_rec.aggregate.minutes.as_ref())?;
     }
-    Ok(())
+    Ok(fts_writes)
 }
 
 fn upsert_record_row(
@@ -883,40 +964,51 @@ fn delete_title_fts(tx: &Transaction<'_>, record_id: &str) -> Result<(), StoreEr
     Ok(())
 }
 
-fn delete_record_fts(tx: &Transaction<'_>, record_id: &str) -> Result<(), StoreError> {
-    tx.prepare_cached(
-        "DELETE FROM record_search_fts \
-         WHERE rowid IN (SELECT rowid FROM record_segments WHERE record_id = ?1)",
-    )
-    .map_err(map_write_error)?
-    .execute([record_id])
-    .map_err(map_write_error)?;
-    delete_title_fts(tx, record_id)
+fn delete_record_fts(tx: &Transaction<'_>, record_id: &str) -> Result<u64, StoreError> {
+    let seg_deleted = tx
+        .prepare_cached(
+            "DELETE FROM record_search_fts \
+             WHERE rowid IN (SELECT rowid FROM record_segments WHERE record_id = ?1)",
+        )
+        .map_err(map_write_error)?
+        .execute([record_id])
+        .map_err(map_write_error)?;
+    let title_deleted = tx
+        .prepare_cached(
+            "DELETE FROM record_title_fts WHERE rowid = (SELECT rowid FROM records WHERE id = ?1)",
+        )
+        .map_err(map_write_error)?
+        .execute([record_id])
+        .map_err(map_write_error)?;
+    Ok((seg_deleted + title_deleted) as u64)
 }
 
 fn insert_all_segments_and_fts(
     tx: &Transaction<'_>,
     id: &str,
     record: &ProductRecord,
-) -> Result<(), StoreError> {
+) -> Result<u64, StoreError> {
     let index_live = record.is_live() && !record.aggregate.spine.is_empty();
+    let mut fts_writes = 0u64;
     for segment in &record.aggregate.spine {
         let rowid = insert_segment_row(tx, id, segment)?;
         if index_live {
             insert_segment_fts(tx, rowid, id, segment)?;
+            fts_writes += 1;
         }
     }
     if index_live {
         insert_title_fts(tx, id, &record.title)?;
+        fts_writes += 1;
     }
-    Ok(())
+    Ok(fts_writes)
 }
 
 fn reindex_existing_segments_fts(
     tx: &Transaction<'_>,
     id: &str,
     record: &ProductRecord,
-) -> Result<(), StoreError> {
+) -> Result<u64, StoreError> {
     let rowids: Vec<(i64, i64)> = {
         let mut stmt = tx
             .prepare_cached(
@@ -930,6 +1022,7 @@ fn reindex_existing_segments_fts(
             .map_err(map_write_error)?;
         rows
     };
+    let mut fts_writes = 0u64;
     for (rowid, raw_seg_id) in rowids {
         let seg_id = u32::try_from(raw_seg_id)
             .ok()
@@ -941,8 +1034,9 @@ fn reindex_existing_segments_fts(
             .get(seg_id)
             .ok_or_else(|| invalid("missing segment during FTS reindex"))?;
         insert_segment_fts(tx, rowid, id, segment)?;
+        fts_writes += 1;
     }
-    Ok(())
+    Ok(fts_writes)
 }
 
 fn sync_record_minutes(
