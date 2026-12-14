@@ -3,8 +3,8 @@
 <title>Koe · Rust 与三端原生产品进度</title>
 <style>body{font:16px system-ui;max-width:960px;margin:3rem auto;padding:0 1rem;color:#202936;background:#f7f8fb}article,section{padding:1rem;margin:1rem 0;background:white;border-radius:12px}a{color:#1555ac}.badge{padding:.25rem .6rem;border-radius:20px;background:#e9edf5}small{color:#566}</style>
 <h1>Koe · Rust 与三端原生产品进度</h1>
-<p>Observed: 2026-12-14T00:53:20.840352Z</p>
-<p>Main: <code>main: 989e7dabb740e8495f9f500054caa2c3b0a54d82</code></p>
+<p>Observed: 2026-12-14T10:26:22.240734Z</p>
+<p>Main: <code>main: e5779a864b18c10f20d498208ad9ad9b223b3dcd</code></p>
 <section id="mode-workspaces-definition"><h2>三模式工作区业务定义</h2>
 <article id="mode-workspaces-spec"><h3>三种业务与界面方案</h3><span class="badge">done</span><p>随心闪记保留原话并梳理事项/项目；全天听记整理事件与全天上下文；实时纪要并排原文和纪要。本项交付业务定义文档，正式页面已由 PR #712 实现并收敛为三模式工作区。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/688">pull 688: 业务定义文档已squash合并dec5813，受验head与远端合并tree相同；正式业务页面仍待实现。</a></li>
@@ -593,7 +593,7 @@
 </ul><p>Next: 按 #775 通过 TestFlight（App ID 6837671016，Internal Team Build 17）完成物理 iPhone/iPad 硬件验收；按 #777 在物理 Android 15/16 与 API 29–30 设备（含 Pixel 11 Pro）升级安装 Koe-2.7.1-android-arm64.apk 并完成硬件验收；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。</p></article>
 </section>
 <section id="contracts-and-diagnostics"><h2>三端契约、诊断与工程门禁</h2>
-<article id="host-contracts-v2"><h3>统一运行时目录与三端宿主契约</h3><span class="badge">done</span><p>Rust Runtime 按 8 个领域目录组织状态、处理与投影。macOS 渲染层为 KoeMacUI，iOS 复用无 UI 的 KoeAppleCore，Android 通过 JNI 接入同一 Host API。契约测试核对 Rust、C 头文件、Swift 和 Kotlin 的命令、事件、类型与字节上限。C ABI v2 共导出 16 个符号。</p><ul>
+<article id="host-contracts-v2"><h3>统一运行时目录与三端宿主契约</h3><span class="badge">done</span><p>Rust Runtime 按 8 个领域目录组织状态、处理与投影。macOS 渲染层为 KoeMacUI，iOS 复用无 UI 的 KoeAppleCore，Android 通过 JNI 接入同一 Host API。契约测试核对 Rust、C 头文件、Swift 和 Kotlin 的命令、事件、类型与字节上限。C ABI v2 共导出 19 个符号。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/825">pull 825: 移除旧资料迁移路径，整理 Runtime 与音频处理。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/pull/826">pull 826: 收口 Runtime 模块、状态机和有界队列。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/pull/828">pull 828: Rust、Apple、Android 与 C ABI 契约合并。</a></li>

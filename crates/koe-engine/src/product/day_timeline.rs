@@ -61,6 +61,25 @@ impl DayTimelineSpan {
     }
 }
 
+/// One ordered recording slice merged into a [`DayEventBlock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DayEventSlice {
+    /// Recording identifier for direct jump.
+    pub record_id: String,
+    /// Slice start timestamp in Unix seconds.
+    pub start_epoch_sec: u64,
+    /// Slice end timestamp in Unix seconds.
+    pub end_epoch_sec: u64,
+    /// Active recorded duration of this slice in milliseconds.
+    pub duration_ms: u64,
+    /// Concise title or opening utterance snippet for this slice.
+    pub title: String,
+    /// Number of utterance segments in this slice.
+    pub segment_count: usize,
+    /// Source reference to the first utterance segment in this slice, if any.
+    pub first_segment: Option<SourceRef>,
+}
+
 /// A semantic event block spanning one or more adjoining All-Day slices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DayEventBlock {
@@ -76,6 +95,8 @@ pub struct DayEventBlock {
     pub duration_ms: u64,
     /// Ordered recording IDs merged into this event block.
     pub record_ids: Vec<String>,
+    /// Ordered child slices merged into this event block for direct sub-slice navigation.
+    pub slices: Vec<DayEventSlice>,
     /// Source reference to the first utterance segment in this event, if any.
     pub first_segment: Option<SourceRef>,
     /// Concise opening utterance preview without fabricated placeholder text.
@@ -387,6 +408,51 @@ fn build_event_block(
         .iter()
         .map(|r| r.aggregate.recording_id.clone())
         .collect();
+    let child_slices = slices
+        .iter()
+        .map(|r| {
+            let active_ms = effective_duration_ms(r);
+            let wall_ms = wall_clock_duration_ms(r, active_ms);
+            let s_start = r.aggregate.created_at_epoch_sec;
+            let s_end = s_start.saturating_add(wall_ms.div_ceil(1_000));
+            let slice_title = if !is_generic_title(&r.title) {
+                r.title.trim().to_string()
+            } else if let Some(topic) = (!r.is_minutes_stale())
+                .then_some(r.aggregate.minutes.as_ref())
+                .flatten()
+                .and_then(|m| {
+                    m.topics
+                        .iter()
+                        .map(|t| t.title.trim())
+                        .find(|t| !t.is_empty())
+                })
+            {
+                truncate_chars(topic, 24)
+            } else if let Some(line) = r
+                .aggregate
+                .spine
+                .iter()
+                .filter_map(|seg| seg.text.lines().map(str::trim).find(|l| !l.is_empty()))
+                .next()
+            {
+                truncate_chars(line, 24)
+            } else {
+                r.title.clone()
+            };
+            DayEventSlice {
+                record_id: r.aggregate.recording_id.clone(),
+                start_epoch_sec: s_start,
+                end_epoch_sec: s_end,
+                duration_ms: active_ms,
+                title: slice_title,
+                segment_count: r.aggregate.spine.len(),
+                first_segment: r.aggregate.spine.first().map(|seg| SourceRef {
+                    record_id: r.aggregate.recording_id.clone(),
+                    segment_id: seg.id,
+                }),
+            }
+        })
+        .collect();
     let first_segment = segments.first().map(|(rec, seg)| SourceRef {
         record_id: rec.aggregate.recording_id.clone(),
         segment_id: seg.id,
@@ -437,6 +503,7 @@ fn build_event_block(
         end_epoch_sec,
         duration_ms,
         record_ids,
+        slices: child_slices,
         first_segment,
         preview,
         summary_points,
@@ -789,6 +856,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn merged_event_block_projects_ordered_sub_slices() {
+        let mut w = ProductWorkspace::new();
+        w.insert_record("s1".into(), "上午切片一".into(), RecordOrigin::Microphone, 0, BASE, 600_000)
+            .unwrap();
+        w.group_all_day("s1", AllDaySegment { run_id: "r1".into(), ordinal: 1 })
+            .unwrap();
+        w.append_transcript("s1", "第一段讨论接口", 0, 5_000, "fixture")
+            .unwrap();
+        w.insert_record("s2".into(), "上午切片二".into(), RecordOrigin::Microphone, 0, BASE + 610, 900_000)
+            .unwrap();
+        w.group_all_day("s2", AllDaySegment { run_id: "r1".into(), ordinal: 2 })
+            .unwrap();
+        w.append_transcript("s2", "第二段敲定测试", 0, 5_000, "fixture")
+            .unwrap();
+
+        let r1 = w.record("s1").unwrap();
+        let r2 = w.record("s2").unwrap();
+        let timeline = build_day_timeline(&[r2, r1]);
+        assert_eq!(timeline.event_count, 1);
+        let Some(DayTimelineSpan::Event(ev)) = timeline.spans.first() else {
+            panic!("expected merged event");
+        };
+        assert_eq!(ev.record_ids, vec!["s1", "s2"]);
+        assert_eq!(ev.slices.len(), 2);
+        assert_eq!(ev.slices[0].record_id, "s1");
+        assert_eq!(ev.slices[0].start_epoch_sec, BASE);
+        assert_eq!(ev.slices[0].end_epoch_sec, BASE + 600);
+        assert_eq!(ev.slices[0].segment_count, 1);
+        assert_eq!(
+            ev.slices[0].first_segment.as_ref().map(|s| (s.record_id.as_str(), s.segment_id.ordinal())),
+            Some(("s1", 1))
+        );
+        assert_eq!(ev.slices[1].record_id, "s2");
+        assert_eq!(ev.slices[1].start_epoch_sec, BASE + 610);
+        assert_eq!(ev.slices[1].end_epoch_sec, BASE + 1_510);
+        assert_eq!(
+            ev.slices[1].first_segment.as_ref().map(|s| (s.record_id.as_str(), s.segment_id.ordinal())),
+            Some(("s2", 1))
+        );
     }
 
     #[test]

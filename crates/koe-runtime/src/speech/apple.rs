@@ -159,7 +159,7 @@ impl SpeechState {
             if text.trim().is_empty() {
                 return false;
             }
-            let offset_ms = {
+            let final_meta = {
                 let Some(op) = s
                     .local_operations_mut()
                     .and_then(|ops| ops.get_mut(&operation_id))
@@ -169,13 +169,13 @@ impl SpeechState {
                 op.elapsed_ms = 0;
                 if is_final {
                     op.draft.clear();
-                    Some(op.offset_ms)
+                    Some((op.offset_ms, op.speaker.clone()))
                 } else {
                     op.draft = text.clone();
                     None
                 }
             };
-            if let Some(offset_ms) = offset_ms {
+            if let Some((offset_ms, op_speaker)) = final_meta {
                 let base = s.track_base_offset_ms.saturating_add(offset_ms);
                 s.results.push_back(LiveEvent::Final {
                     sequence: operation_id
@@ -185,7 +185,7 @@ impl SpeechState {
                         start_ms: base.saturating_add(start_ms),
                         end_ms: base.saturating_add(end_ms),
                         text,
-                        speaker: s.active_speaker.clone(),
+                        speaker: op_speaker.or_else(|| s.active_speaker.clone()),
                     },
                 });
             }
@@ -285,7 +285,8 @@ impl SpeechState {
                 .iter()
                 .filter(|(_, s)| {
                     !s.is_terminal()
-                        && matches!(&s.backend, SpeechBackend::AppleLocal { pcm, .. } if !pcm.is_empty())
+                        && matches!(&s.backend, SpeechBackend::AppleLocal { pcm, peer_pcm, .. }
+                            if !pcm.is_empty() || !peer_pcm.is_empty())
                 })
                 .min_by_key(|(_, s)| s.key.attempt)
                 .map(|(id, _)| id.clone())?;

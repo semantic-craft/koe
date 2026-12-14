@@ -574,6 +574,24 @@ impl RecordHeader {
         !self.capture_lanes.is_empty()
     }
 
+    /// Returns clones of microphone and system lanes when macOS dual-lane system audio is present.
+    #[must_use]
+    pub fn system_audio_lanes(&self) -> Vec<CaptureLaneRecord> {
+        if self.has_dji_tx_lanes()
+            || !self
+                .capture_lanes
+                .iter()
+                .any(|l| l.lane == "system" && l.asset_id.is_some())
+        {
+            return Vec::new();
+        }
+        self.capture_lanes
+            .iter()
+            .filter(|l| matches!(l.lane.as_str(), "microphone" | "system"))
+            .cloned()
+            .collect()
+    }
+
     /// Returns `true` when at least one capture lane references a committed audio asset.
     #[must_use]
     pub fn has_committed_capture_lane(&self) -> bool {

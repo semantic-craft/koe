@@ -79,6 +79,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case setRecordProject(recordId: String, project: String? = nil)
     case selectQuickNoteRecord(recordId: String?)
     case selectAllDayDate(date: String)
+    case generateDailyRollup(date: String)
     case selectLiveMinutesRecord(recordId: String?)
     case setRecordWindow(windowDays: UInt32?)
     case searchRecords(query: String, limit: UInt32? = nil)
@@ -196,6 +197,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .setRecordProject: "set_record_project"
         case .selectQuickNoteRecord: "select_quick_note_record"
         case .selectAllDayDate: "select_all_day_date"
+        case .generateDailyRollup: "generate_daily_rollup"
         case .selectLiveMinutesRecord: "select_live_minutes_record"
         case .setRecordWindow: "set_record_window"
         case .searchRecords: "search_records"
@@ -313,7 +315,8 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case let .selectQuickNoteRecord(recordId),
              let .selectLiveMinutesRecord(recordId):
             try c.encodeIfPresent(recordId, forKey: .recordId)
-        case let .selectAllDayDate(date):
+        case let .selectAllDayDate(date),
+             let .generateDailyRollup(date):
             try c.encode(date, forKey: .date)
         case let .setRecordWindow(windowDays):
             try c.encodeIfPresent(windowDays, forKey: .windowDays)

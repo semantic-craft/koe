@@ -1,5 +1,9 @@
 use koe_client_providers::TranscriptSegment;
 use koe_engine::dji::align::TrackEnergy;
+use std::collections::VecDeque;
+
+pub(crate) const MIC_SPEAKER_LABEL: &str = "我";
+pub(crate) const SYSTEM_SPEAKER_LABEL: &str = "对方";
 
 #[derive(Clone)]
 pub(crate) struct SpeakerEnergy {
@@ -13,6 +17,94 @@ impl SpeakerEnergy {
             speaker: speaker.to_owned(),
             energy: TrackEnergy::from_pcm16(pcm, offset_ms),
         }
+    }
+
+    pub(crate) fn empty(speaker: &str, offset_ms: u64) -> Self {
+        Self {
+            speaker: speaker.to_owned(),
+            energy: TrackEnergy::new(offset_ms),
+        }
+    }
+
+    pub(crate) fn append_pcm16(&mut self, pcm: &[u8]) {
+        self.energy.append_pcm16(pcm);
+    }
+
+    pub(crate) fn is_dominated_by(&self, peer: &Self, start_ms: u64, end_ms: u64) -> bool {
+        self.energy.dominated_by(&peer.energy, start_ms, end_ms)
+    }
+
+    pub(crate) fn window_energy(&self, start_ms: u64, end_ms: u64) -> Option<f64> {
+        self.energy.window_energy(start_ms, end_ms)
+    }
+}
+
+pub(crate) struct LiveDualLaneBleed {
+    mic_energy: SpeakerEnergy,
+    system_energy: SpeakerEnergy,
+    recent_finals: VecDeque<(TranscriptSegment, Vec<char>)>,
+}
+
+impl LiveDualLaneBleed {
+    pub(crate) fn new() -> Self {
+        Self {
+            mic_energy: SpeakerEnergy::empty(MIC_SPEAKER_LABEL, 0),
+            system_energy: SpeakerEnergy::empty(SYSTEM_SPEAKER_LABEL, 0),
+            recent_finals: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn append_lane_pcm(&mut self, lane: &str, pcm: &[u8]) {
+        match lane {
+            "microphone" => self.mic_energy.append_pcm16(pcm),
+            "system" => self.system_energy.append_pcm16(pcm),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn should_suppress(&mut self, segment: &TranscriptSegment) -> bool {
+        let (own, peer) = match segment.speaker.as_deref() {
+            Some(MIC_SPEAKER_LABEL) => (&self.mic_energy, &self.system_energy),
+            Some(SYSTEM_SPEAKER_LABEL) => (&self.system_energy, &self.mic_energy),
+            _ => return false,
+        };
+        if own.is_dominated_by(peer, segment.start_ms, segment.end_ms) {
+            return true;
+        }
+        let norm = normalized_alnum_chars(&segment.text);
+        const EDGE_TOLERANCE_MS: u64 = 500;
+        for (prev, prev_norm) in &self.recent_finals {
+            if prev.speaker == segment.speaker {
+                continue;
+            }
+            if prev.start_ms.abs_diff(segment.start_ms) > EDGE_TOLERANCE_MS
+                || prev.end_ms.abs_diff(segment.end_ms) > EDGE_TOLERANCE_MS
+            {
+                continue;
+            }
+            let ov_start = prev.start_ms.max(segment.start_ms);
+            let ov_end = prev.end_ms.min(segment.end_ms);
+            let min_dur = prev
+                .end_ms
+                .saturating_sub(prev.start_ms)
+                .min(segment.end_ms.saturating_sub(segment.start_ms));
+            if ov_end <= ov_start || (ov_end - ov_start) < min_dur.div_ceil(2) {
+                continue;
+            }
+            if !near_identical_text(prev_norm, &norm) {
+                continue;
+            }
+            let e_own = own.window_energy(ov_start, ov_end).unwrap_or(0.0);
+            let e_peer = peer.window_energy(ov_start, ov_end).unwrap_or(0.0);
+            if e_peer >= e_own {
+                return true;
+            }
+        }
+        if self.recent_finals.len() >= 32 {
+            self.recent_finals.pop_front();
+        }
+        self.recent_finals.push_back((segment.clone(), norm));
+        false
     }
 }
 

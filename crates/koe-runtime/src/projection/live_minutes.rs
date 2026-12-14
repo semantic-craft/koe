@@ -39,7 +39,7 @@ impl From<&UtteranceSegment> for TranscriptLine {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourceView {
     record_id: String,

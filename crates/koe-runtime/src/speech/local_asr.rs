@@ -191,4 +191,5 @@ pub(super) struct LocalSession {
     pub elapsed_ms: u64,
     pub offset_ms: u64,
     pub duration_ms: u64,
+    pub speaker: Option<String>,
 }

@@ -1,9 +1,11 @@
 use crate::{
+    processing::daily_rollup,
     projection::{live_minutes::SourceView, WorkspaceItemDto, WorkspaceProjection},
     KoeRuntime,
 };
 use chrono::NaiveDate;
 use koe_client_services::product_store::RecordHeader;
+use koe_engine::domain::SegmentId;
 use koe_engine::product::{build_day_timeline, DayTimelineSpan, ProductRecord, RecordMode};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -29,6 +31,8 @@ pub(super) struct AllDayWorkspaceDto<'a> {
     review_memories: Vec<WorkspaceItemDto<'a>>,
     review_decisions: Vec<DayDecisionDto>,
     daily_review: Option<DailyReviewDto>,
+    can_generate_daily_rollup: bool,
+    daily_rollup_generating: bool,
 }
 
 #[derive(Serialize)]
@@ -56,6 +60,18 @@ enum DaySpanDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct DayEventSliceDto {
+    record_id: String,
+    start_epoch_sec: u64,
+    end_epoch_sec: u64,
+    duration_ms: u64,
+    title: String,
+    segment_count: usize,
+    first_segment: Option<SourceView>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DayEventDto {
     id: String,
     title: String,
@@ -63,6 +79,7 @@ struct DayEventDto {
     end_epoch_sec: u64,
     duration_ms: u64,
     record_ids: Vec<String>,
+    slices: Vec<DayEventSliceDto>,
     primary_record_id: Option<String>,
     first_segment: Option<SourceView>,
     preview: String,
@@ -82,10 +99,21 @@ struct DayDecisionDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct DailyReviewHighlightDto {
+    text: String,
+    sources: Vec<SourceView>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DailyReviewDto {
     overview: String,
     highlights: Vec<String>,
+    highlight_items: Vec<DailyReviewHighlightDto>,
     sources: Vec<SourceView>,
+    mode: &'static str,
+    is_stale: bool,
+    status_note: Option<String>,
 }
 
 impl KoeRuntime {
@@ -214,6 +242,21 @@ impl KoeRuntime {
                     duration_ms: ev.duration_ms,
                     primary_record_id: ev.record_ids.first().cloned(),
                     record_ids: ev.record_ids,
+                    slices: ev
+                        .slices
+                        .into_iter()
+                        .map(|s| DayEventSliceDto {
+                            record_id: s.record_id,
+                            start_epoch_sec: s.start_epoch_sec,
+                            end_epoch_sec: s.end_epoch_sec,
+                            duration_ms: s.duration_ms,
+                            title: s.title,
+                            segment_count: s.segment_count,
+                            first_segment: s.first_segment.and_then(|src| {
+                                self.source_view(&src.record_id, src.segment_id)
+                            }),
+                        })
+                        .collect(),
                     first_segment: ev
                         .first_segment
                         .and_then(|source| self.source_view(&source.record_id, source.segment_id)),
@@ -241,7 +284,8 @@ impl KoeRuntime {
         let (review_tasks, review_memories) = items
             .for_day(&day_headers)
             .partition(|item| item.kind == "task");
-        let (review_decisions, daily_review) = self.build_daily_review_and_decisions(&day_records);
+        let (review_decisions, daily_review, can_generate_daily_rollup, daily_rollup_generating) =
+            self.build_daily_review_and_decisions(&selected_date, &day_records, can_control);
 
         (
             AllDayWorkspaceDto {
@@ -262,6 +306,8 @@ impl KoeRuntime {
                 review_memories,
                 review_decisions,
                 daily_review,
+                can_generate_daily_rollup,
+                daily_rollup_generating,
             },
             parsed_selected,
         )
@@ -269,11 +315,14 @@ impl KoeRuntime {
 
     fn build_daily_review_and_decisions(
         &self,
+        selected_date: &str,
         day_records: &[&ProductRecord],
-    ) -> (Vec<DayDecisionDto>, Option<DailyReviewDto>) {
+        can_control: bool,
+    ) -> (Vec<DayDecisionDto>, Option<DailyReviewDto>, bool, bool) {
         let mut review_decisions = Vec::new();
         let mut overviews = Vec::new();
         let mut highlights = Vec::new();
+        let mut highlight_items = Vec::new();
         let mut seen_sources = BTreeSet::new();
         let mut review_sources = Vec::new();
 
@@ -295,8 +344,17 @@ impl KoeRuntime {
                 } else {
                     format!("{}：{}", topic.title.trim(), topic.summary.trim())
                 };
+                let topic_sources: Vec<SourceView> = topic
+                    .citations
+                    .iter()
+                    .filter_map(|sid| self.source_view(rec_id, *sid))
+                    .collect();
                 if !bullet.is_empty() && !highlights.contains(&bullet) {
-                    highlights.push(bullet);
+                    highlights.push(bullet.clone());
+                    highlight_items.push(DailyReviewHighlightDto {
+                        text: bullet,
+                        sources: topic_sources,
+                    });
                 }
                 for &sid in &topic.citations {
                     if seen_sources.insert((rec_id, sid)) {
@@ -318,10 +376,14 @@ impl KoeRuntime {
                         id: format!("decision-{rec_id}-{dec_idx}"),
                         record_id: rec_id.to_owned(),
                         text: claim.to_owned(),
-                        sources: dec_sources,
+                        sources: dec_sources.clone(),
                     });
                     if !highlights.iter().any(|h| h == claim) {
                         highlights.push(claim.to_owned());
+                        highlight_items.push(DailyReviewHighlightDto {
+                            text: claim.to_owned(),
+                            sources: dec_sources,
+                        });
                     }
                 }
                 for &sid in &dec.citations {
@@ -334,6 +396,67 @@ impl KoeRuntime {
             }
         }
 
+        let current_key = daily_rollup::compute_daily_rollup_key(
+            selected_date,
+            day_records,
+            &self.store.state().provider.model,
+        );
+        let has_completed_slices = current_key.is_some();
+        let daily_rollup_generating = self.processing.has_pending_daily_rollup(selected_date);
+
+        if let Some(cached) = self.processing.cached_daily_rollup(selected_date) {
+            if has_completed_slices {
+                let mut ai_items = Vec::new();
+                let mut ai_highlights = Vec::new();
+                let mut ai_sources = Vec::new();
+                let mut ai_seen = BTreeSet::new();
+                for item in &cached.highlights {
+                    let mut resolved = Vec::new();
+                    for c in &item.citations {
+                        let Some(sid) = SegmentId::new(c.segment_id) else {
+                            continue;
+                        };
+                        let Some(sv) = self.source_view(&c.record_id, sid) else {
+                            continue;
+                        };
+                        if ai_seen.insert((c.record_id.as_str(), c.segment_id)) {
+                            ai_sources.push(sv.clone());
+                        }
+                        resolved.push(sv);
+                    }
+                    if resolved.is_empty() {
+                        continue;
+                    }
+                    ai_highlights.push(item.text.clone());
+                    ai_items.push(DailyReviewHighlightDto {
+                        text: item.text.clone(),
+                        sources: resolved,
+                    });
+                }
+                if !ai_items.is_empty() {
+                    let is_stale = current_key.as_deref() != Some(cached.request_key.as_str());
+                    let status_note = is_stale
+                        .then(|| "检测到新增或更新切片，可刷新当日 AI 回顾".to_owned());
+                    let can_generate = can_control && !daily_rollup_generating && is_stale;
+                    return (
+                        review_decisions,
+                        Some(DailyReviewDto {
+                            overview: cached.overview.clone(),
+                            highlights: ai_highlights,
+                            highlight_items: ai_items,
+                            sources: ai_sources,
+                            mode: "ai",
+                            is_stale,
+                            status_note,
+                        }),
+                        can_generate,
+                        daily_rollup_generating,
+                    );
+                }
+            }
+        }
+
+        let can_generate = can_control && !daily_rollup_generating && has_completed_slices;
         let daily_review = if overviews.is_empty() && highlights.is_empty() {
             None
         } else {
@@ -342,13 +465,27 @@ impl KoeRuntime {
             } else {
                 highlights[0].clone()
             };
+            let status_note = if self.text_provider_configured() {
+                Some("可生成跨切片 AI 每日回顾，所有要点均校验原话引用".to_owned())
+            } else {
+                Some("当前未配置云端模型，仅展示本机切片汇总".to_owned())
+            };
             Some(DailyReviewDto {
                 overview,
                 highlights,
+                highlight_items,
                 sources: review_sources,
+                mode: "slices",
+                is_stale: false,
+                status_note,
             })
         };
 
-        (review_decisions, daily_review)
+        (
+            review_decisions,
+            daily_review,
+            can_generate,
+            daily_rollup_generating,
+        )
     }
 }

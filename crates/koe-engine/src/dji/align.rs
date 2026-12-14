@@ -395,22 +395,65 @@ fn search_ncc_range(
 pub struct TrackEnergy {
     offset_ms: u64,
     prefix: Vec<f64>,
+    partial: Vec<u8>,
 }
 
 impl TrackEnergy {
+    /// Creates an empty cumulative energy tracker starting at `offset_ms`.
+    #[must_use]
+    pub fn new(offset_ms: u64) -> Self {
+        Self {
+            offset_ms,
+            prefix: vec![0.0],
+            partial: Vec::new(),
+        }
+    }
+
     /// Index the ASR samples once, before their buffer is consumed.
     pub fn from_pcm16(pcm: &[u8], offset_ms: u64) -> Self {
-        let mut prefix = Vec::with_capacity(pcm.len() / 32 + 1);
-        prefix.push(0.0);
-        let mut sum = 0.0;
-        for ms in pcm.as_chunks::<32>().0 {
+        let mut tracker = Self {
+            offset_ms,
+            prefix: Vec::with_capacity(pcm.len() / 32 + 1),
+            partial: Vec::new(),
+        };
+        tracker.prefix.push(0.0);
+        tracker.append_pcm16(pcm);
+        tracker
+    }
+
+    /// Appends incremental 16 kHz mono PCM16 LE bytes onto this energy tracker.
+    pub fn append_pcm16(&mut self, pcm: &[u8]) {
+        if pcm.is_empty() {
+            return;
+        }
+        let mut sum = self.prefix.last().copied().unwrap_or(0.0);
+        let mut remaining = pcm;
+        if !self.partial.is_empty() {
+            let need = 32 - self.partial.len();
+            let take = need.min(remaining.len());
+            self.partial.extend_from_slice(&remaining[..take]);
+            remaining = &remaining[take..];
+            if self.partial.len() == 32 {
+                for s in self.partial.as_chunks::<2>().0 {
+                    let v = f64::from(i16::from_le_bytes(*s));
+                    sum += v * v;
+                }
+                self.prefix.push(sum);
+                self.partial.clear();
+            }
+        }
+        let (chunks, tail) = remaining.as_chunks::<32>();
+        self.prefix.reserve(chunks.len());
+        for ms in chunks {
             for s in ms.as_chunks::<2>().0 {
                 let v = f64::from(i16::from_le_bytes(*s));
                 sum += v * v;
             }
-            prefix.push(sum);
+            self.prefix.push(sum);
         }
-        Self { offset_ms, prefix }
+        if !tail.is_empty() {
+            self.partial.extend_from_slice(tail);
+        }
     }
 
     fn window(&self, start: u64, end: u64) -> Option<&[f64]> {
@@ -486,5 +529,26 @@ mod dominance_tests {
         assert!(first.dominated_by(&second, 800, 1000));
         assert!(!first.dominated_by(&second, 100, 400));
         assert!(!first.dominated_by(&second, 800, 1100));
+    }
+
+    #[test]
+    fn incremental_append_pcm16_matches_batch_from_pcm16() {
+        let pcm: Vec<u8> = [1000i16, 4000, 500]
+            .into_iter()
+            .flat_map(|lvl| std::iter::repeat_n(lvl.to_le_bytes(), 16 * 100).flatten())
+            .collect();
+        let batch = TrackEnergy::from_pcm16(&pcm, 250);
+        let mut streaming = TrackEnergy::new(250);
+        for chunk in pcm.chunks(19) {
+            streaming.append_pcm16(chunk);
+        }
+        assert_eq!(
+            streaming.window_energy(250, 550),
+            batch.window_energy(250, 550)
+        );
+        assert_eq!(
+            streaming.window_energy(350, 450),
+            batch.window_energy(350, 450)
+        );
     }
 }

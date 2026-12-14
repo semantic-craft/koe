@@ -160,6 +160,7 @@ pub(crate) struct MicDelivery {
     pub mic_mode: Option<RecordMode>,
     pub created: u64,
     pub dual: bool,
+    pub include_system: bool,
     pub dji_stereo_split: bool,
     pub dji_tx_slot: Option<usize>,
     pub uses_dji_input: bool,
@@ -754,13 +755,17 @@ impl CaptureHub {
                 break;
             }
             if driver.progress.delivered_samples < driver.progress.written_samples {
-                if lane == "microphone" || store.record_header(m.current_record_id()).is_none() {
+                if lane == "microphone"
+                    || (lane == "system" && !m.dji_stereo_split)
+                    || store.record_header(m.current_record_id()).is_none()
+                {
                     let start = driver.progress.delivered_samples;
                     let end = driver.progress.written_samples;
                     let m_mut = self.active.microphone_mut().ok_or("没有活动录音")?;
                     let record_id = m_mut.current_record_id.clone();
                     let created = *m_mut.segment_started_at.get_or_insert(last_now_sec);
                     let dual = m_mut.lanes.len() > 1;
+                    let include_system = m_mut.lanes.contains_key("system");
                     let dji_stereo_split = m_mut.dji_stereo_split;
                     let dji_tx_slot = m_mut.dji_tx_slot;
                     let uses_dji_input = m_mut.uses_dji_input();
@@ -774,6 +779,7 @@ impl CaptureHub {
                         mic_mode,
                         created,
                         dual,
+                        include_system,
                         dji_stereo_split,
                         dji_tx_slot,
                         uses_dji_input,

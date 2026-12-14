@@ -40,6 +40,7 @@ sealed interface HostCommand {
             is SetRecordProject -> "set_record_project"
             is SelectQuickNoteRecord -> "select_quick_note_record"
             is SelectAllDayDate -> "select_all_day_date"
+            is GenerateDailyRollup -> "generate_daily_rollup"
             is SelectLiveMinutesRecord -> "select_live_minutes_record"
             is SetRecordWindow -> "set_record_window"
             is SearchRecords -> "search_records"
@@ -149,6 +150,7 @@ sealed interface HostCommand {
     @Serializable @SerialName("select_quick_note_record")
     data class SelectQuickNoteRecord(val recordId: String? = null) : HostCommand
     @Serializable @SerialName("select_all_day_date") data class SelectAllDayDate(val date: String) : HostCommand
+    @Serializable @SerialName("generate_daily_rollup") data class GenerateDailyRollup(val date: String) : HostCommand
     @Serializable @SerialName("select_live_minutes_record")
     data class SelectLiveMinutesRecord(val recordId: String? = null) : HostCommand
     @Serializable @SerialName("set_record_window")

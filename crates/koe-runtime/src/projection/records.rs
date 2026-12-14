@@ -4,6 +4,7 @@ use crate::capture::MicrophoneStatus;
 use crate::host::selection::MIN_RECORD_WINDOW_FLOOR;
 use crate::projection::LiveRecordRowDto;
 use crate::{KoeRuntime, RecordHeader, RecordQuery};
+use koe_engine::context::SearchFilter;
 use koe_engine::product::SearchScope;
 use serde::Serialize;
 
@@ -216,9 +217,28 @@ impl KoeRuntime {
             };
         }
         let limit = self.selection.record_search_limit();
+        let mut parsed_filter = SearchFilter::default();
+        let mut terms = Vec::new();
+        for token in query.split_whitespace() {
+            if let Some(speaker) = token.strip_prefix("speaker:").filter(|v| !v.is_empty()) {
+                parsed_filter.speaker = Some(speaker.to_owned());
+            } else if let Some(mode) = token
+                .strip_prefix("mode:")
+                .filter(|v| matches!(*v, "quick_note" | "all_day" | "meeting"))
+            {
+                parsed_filter.mode = Some(mode.to_owned());
+            } else {
+                terms.push(token);
+            }
+        }
+        let (clean_query, filter) = if terms.is_empty() {
+            (query.to_owned(), SearchFilter::default())
+        } else {
+            (terms.join(" "), parsed_filter)
+        };
         let evidence = self
             .store
-            .search_records_grouped(query, limit)
+            .search_records_grouped_filtered(&clean_query, &filter, limit)
             .unwrap_or_default();
 
         let mut seen: HashSet<&'a str> = HashSet::with_capacity(limit);
@@ -247,10 +267,16 @@ impl KoeRuntime {
             }
         }
 
-        let query_lower = query.to_lowercase();
+        let query_lower = clean_query.to_lowercase();
+        let allow_metadata_fallback = filter.speaker.is_none() && !query_lower.is_empty();
         for &header in all_live {
-            if seen.contains(header.id()) {
+            if !allow_metadata_fallback || seen.contains(header.id()) {
                 continue;
+            }
+            if let Some(mode) = filter.mode.as_deref() {
+                if header.mode().as_str() != mode {
+                    continue;
+                }
             }
             let title_match = header.title().to_lowercase().contains(&query_lower);
             let project_match = header

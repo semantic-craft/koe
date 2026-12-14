@@ -214,10 +214,10 @@ def build_workspace(
 
 
 class KoeAcceptContractTests(unittest.TestCase):
-    def test_line_budget_strictly_at_most_300_lines(self) -> None:
+    def test_line_budget_strictly_at_most_220_lines(self) -> None:
         self.assertTrue(ACCEPT_SCRIPT.is_file(), f'Missing {ACCEPT_SCRIPT}')
         line_count = len(ACCEPT_SCRIPT.read_text(encoding='utf-8').splitlines())
-        self.assertLessEqual(line_count, 300, f'scripts/koe-accept.py exceeded 300-line budget: {line_count}')
+        self.assertLessEqual(line_count, 220, f'scripts/koe-accept.py exceeded 220-line budget: {line_count}')
 
     def test_all_green_fixture_and_unplugged_dji_neutral(self) -> None:
         mod = load_accept_module()
@@ -597,6 +597,55 @@ class KoeAcceptContractTests(unittest.TestCase):
             self.assertEqual(rep_corrupt['status'], 'red')
             idx_corrupt = next(c for c in rep_corrupt['checks'] if c['id'] == 'index_scaling')
             self.assertEqual(idx_corrupt['status'], 'red')
+
+    def test_enriched_wave2_metrics_stay_within_8_scorecard_rows(self) -> None:
+        mod = load_accept_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app, sha, ino = build_fake_app(root)
+            ws, _ = build_workspace(root)
+            conn = sqlite3.connect(ws / 'workspace.db')
+            conn.execute(
+                'CREATE TABLE fts_maintenance_meta (id INTEGER PRIMARY KEY, pending_fts_writes INTEGER, last_optimized_at_sec INTEGER, optimize_count INTEGER)'
+            )
+            conn.execute('INSERT INTO fts_maintenance_meta VALUES (1, 0, 1800000100, 3)')
+            dual_meta = json.dumps({
+                'capture_lanes': [
+                    {'lane': 'microphone', 'asset_id': 'mic-dual-1'},
+                    {'lane': 'system', 'asset_id': 'mic-dual-1-system'},
+                ],
+            })
+            conn.execute(
+                'INSERT INTO records VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                ('mic-dual-1', 1_800_000_120, 60_000, 'microphone', 'meeting', None, None, None, 'live', None, 0, '双路例会', 2, 'a', 'b', 'ready', 1, 1, 1, dual_meta),
+            )
+            conn.commit()
+            conn.close()
+            (ws / 'daily-rollups.json').write_text(
+                json.dumps({'rollups': {'2026-11-15': {'date': '2026-11-15', 'requestKey': 'k1'}}}),
+                encoding='utf-8',
+            )
+            env = mod.ProbeEnv(
+                codesign_ok=lambda p: p == app,
+                running_pids=lambda name: [4242] if name == 'Koe' else [],
+                pid_binary=lambda pid: (app / 'Contents/MacOS/Koe', sha, ino),
+                usb_tree=lambda full=False: [],
+                mount_root=root / 'empty-volumes',
+                mobile_devices=lambda: [],
+                metal_ready=lambda: True,
+            )
+            rep = mod.collect(ws, app=app, env=env)
+            self.assertEqual(rep['status'], 'green', rep)
+            self.assertEqual(len(rep['checks']), 8)
+            by_id = {c['id']: c for c in rep['checks']}
+            self.assertTrue(by_id['app_pid']['evidence']['metal_ready'])
+            self.assertIn('Metal', by_id['app_pid']['detail'])
+            self.assertEqual(by_id['bean_routing']['evidence']['dual_lane_records'], 1)
+            self.assertIn('双路 1', by_id['bean_routing']['detail'])
+            self.assertEqual(by_id['marks_minutes']['evidence']['daily_rollups'], 1)
+            self.assertIn('日报 1', by_id['marks_minutes']['detail'])
+            self.assertEqual(by_id['index_scaling']['evidence']['fts_optimize_count'], 3)
+            self.assertIn('优化 3 次', by_id['index_scaling']['detail'])
 
 
 if __name__ == '__main__':

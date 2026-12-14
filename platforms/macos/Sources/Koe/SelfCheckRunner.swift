@@ -180,8 +180,304 @@ public enum KoeSelfCheckRunner {
             return fail("purge record")
         }
         guard store.snapshot.error == nil, store.nativeError == nil else { return fail("unexpected error") }
-        print("koe-verify-self: PASS (version=2, records=1, scoped_sources=\(answer.sources.count))")
+        if let dualFailure = verifyDualLaneRoundTrip(baseDirectory: directory) {
+            return fail(dualFailure)
+        }
+        if let squeezeFailure = verifySilenceSqueezeImportRoundTrip(baseDirectory: directory) {
+            return fail(squeezeFailure)
+        }
+        if let ftsFailure = verifyFts5RecallAndFilterRoundTrip(baseDirectory: directory) {
+            return fail(ftsFailure)
+        }
+        if let allDayFailure = verifyAllDayRollupAndSubSliceRoundTrip(baseDirectory: directory) {
+            return fail(allDayFailure)
+        }
+        print("koe-verify-self: PASS (version=2, records=1, scoped_sources=\(answer.sources.count), dual_lane=ok, silence_squeeze=ok, fts5_recall=ok, all_day_rollup=ok)")
         return 0
+    }
+
+    @MainActor
+    private static func verifyDualLaneRoundTrip(baseDirectory: URL) -> String? {
+        let dir = baseDirectory.appendingPathComponent("dual-lane")
+        let store = HostSessionStore(workspacePath: dir.path)
+        defer { store.shutdown() }
+        let baseNow: UInt64 = 1_800_100_000
+        store.send(.configureSpeech(engine: "apple_speech"), nowEpochSec: baseNow)
+        store.send(.localAsrReadiness(state: "unavailable", message: "deferred-for-batch"), nowEpochSec: baseNow)
+        store.send(.syncAudioInputs(inputs: [
+            HostAudioInputDescriptor(id: "built-in-mic", name: "MacBook Pro 麦克风", transport: "built_in", isDefault: true)
+        ]), nowEpochSec: baseNow)
+        store.send(.startSystemAudioMeeting, nowEpochSec: baseNow)
+        guard let mic = store.snapshot.microphone, mic.includeSystem else {
+            return "dual-lane start system audio meeting"
+        }
+        let recId = mic.recordId
+        let sesId = mic.sessionId
+        let epoch = mic.epoch
+        store.send(.microphonePrepared(recordId: recId, sessionId: sesId, epoch: epoch, clockNs: 0), nowEpochSec: baseNow)
+        store.send(.microphoneStarted(recordId: recId, sessionId: sesId, lane: "microphone", sampleRate: 16_000), nowEpochSec: baseNow)
+        store.send(.microphoneStarted(recordId: recId, sessionId: sesId, lane: "system", sampleRate: 16_000), nowEpochSec: baseNow)
+
+        var micSeq: UInt64 = 0
+        var sysSeq: UInt64 = 0
+        guard ingestChunkedSamples(store: store, recordId: recId, sessionId: sesId, lane: "microphone", epoch: epoch, sequence: &micSeq, startNs: 0, sampleCount: 16_000, amplitude: 2_000, now: baseNow + 1),
+              ingestChunkedSamples(store: store, recordId: recId, sessionId: sesId, lane: "system", epoch: epoch, sequence: &sysSeq, startNs: 0, sampleCount: 16_000, amplitude: 8_000, now: baseNow + 1),
+              ingestChunkedSamples(store: store, recordId: recId, sessionId: sesId, lane: "microphone", epoch: epoch, sequence: &micSeq, startNs: 1_000_000_000, sampleCount: 16_000, amplitude: 7_500, now: baseNow + 2),
+              ingestChunkedSamples(store: store, recordId: recId, sessionId: sesId, lane: "system", epoch: epoch, sequence: &sysSeq, startNs: 1_000_000_000, sampleCount: 16_000, amplitude: 0, now: baseNow + 2) else {
+            return "dual-lane ingest pcm"
+        }
+
+        store.send(.captureAction(action: .end, clockNs: 2_000_000_000), nowEpochSec: baseNow + 2)
+        store.send(.microphoneStopped(recordId: recId, sessionId: sesId, lane: "microphone", sequence: micSeq, epoch: epoch), nowEpochSec: baseNow + 2)
+        store.send(.microphoneStopped(recordId: recId, sessionId: sesId, lane: "system", sequence: sysSeq, epoch: epoch), nowEpochSec: baseNow + 2)
+        store.send(.selectRecord(recordId: recId), nowEpochSec: baseNow + 3)
+        guard let detail = store.snapshot.detail,
+              detail.captureLanes.contains(where: { $0.lane == "microphone" }),
+              detail.captureLanes.contains(where: { $0.lane == "system" }) else {
+            return "dual-lane capture lanes persisted"
+        }
+        store.send(.localAsrReadiness(state: "ready", message: "self-check"), nowEpochSec: baseNow + 3)
+        store.send(.transcribe(recordId: recId), nowEpochSec: baseNow + 3)
+        guard let track1Op = firstStartOpId(from: store.drainLocalASREffectsData()) else {
+            return "dual-lane batch track 1 start"
+        }
+        store.send(.localAsrResult(operationId: track1Op, text: "对方泄露回声", startMs: 100, endMs: 900, isFinal: true), nowEpochSec: baseNow + 3)
+        store.send(.localAsrResult(operationId: track1Op, text: "我方独立发言", startMs: 1_100, endMs: 1_900, isFinal: true), nowEpochSec: baseNow + 3)
+        store.send(.localAsrFinished(operationId: track1Op), nowEpochSec: baseNow + 3)
+        guard let track2Op = firstStartOpId(from: store.drainLocalASREffectsData()) else {
+            return "dual-lane batch track 2 start"
+        }
+        store.send(.localAsrResult(operationId: track2Op, text: "对方清晰发言", startMs: 100, endMs: 900, isFinal: true), nowEpochSec: baseNow + 4)
+        store.send(.localAsrFinished(operationId: track2Op), nowEpochSec: baseNow + 4)
+        let segs = store.snapshot.detail?.segments ?? []
+        guard segs.count == 2,
+              segs[0].speaker == "对方", segs[0].text == "对方清晰发言",
+              segs[1].speaker == "我", segs[1].text == "我方独立发言" else {
+            return "dual-lane timeline merge and 6dB bleed suppression"
+        }
+        return nil
+    }
+
+    @MainActor
+    private static func verifySilenceSqueezeImportRoundTrip(baseDirectory: URL) -> String? {
+        let dir = baseDirectory.appendingPathComponent("silence-squeeze")
+        let store = HostSessionStore(workspacePath: dir.path)
+        defer { store.shutdown() }
+        let baseNow: UInt64 = 1_800_100_500
+        store.send(.configureSpeech(engine: "apple_speech"), nowEpochSec: baseNow)
+        store.send(.localAsrReadiness(state: "ready", message: "self-check"), nowEpochSec: baseNow)
+
+        var samples = [Int16]()
+        samples.reserveCapacity(80_000)
+        let toneSec: [Int16] = (0..<16_000).map { i in
+            Int16(6_000.0 * sin(2.0 * Double.pi * 440.0 * Double(i) / 16_000.0))
+        }
+        samples.append(contentsOf: toneSec)
+        samples.append(contentsOf: [Int16](repeating: 0, count: 48_000))
+        samples.append(contentsOf: toneSec)
+        let wavURL = baseDirectory.appendingPathComponent("squeeze-probe.wav")
+        do {
+            try buildWav16kMono(samples: samples).write(to: wavURL)
+        } catch {
+            return "silence-squeeze write wav fixture"
+        }
+
+        store.send(.importFile(path: wavURL.path), nowEpochSec: baseNow)
+        guard let importedId = store.snapshot.detail?.id else { return "silence-squeeze import wav" }
+        store.send(.transcribe(recordId: importedId), nowEpochSec: baseNow + 1)
+        let firstData = store.drainLocalASREffectsData()
+        guard let firstEffects = try? LocalSpeechEffect.decodeBinary(firstData),
+              let op1 = firstStartOpId(from: firstData) else {
+            return "silence-squeeze track 1 start"
+        }
+        var totalSqueezedSamples = firstEffects.reduce(0) { acc, effect in
+            if case let .audio(id, chunk) = effect, id == op1 { return acc + chunk.count }
+            return acc
+        }
+        store.send(.localAsrResult(operationId: op1, text: "首段内容", startMs: 100, endMs: 800, isFinal: true), nowEpochSec: baseNow + 2)
+        store.send(.localAsrFinished(operationId: op1), nowEpochSec: baseNow + 2)
+
+        let secondData = store.drainLocalASREffectsData()
+        guard let secondEffects = try? LocalSpeechEffect.decodeBinary(secondData),
+              let op2 = firstStartOpId(from: secondData) else {
+            return "silence-squeeze track 2 start"
+        }
+        totalSqueezedSamples += secondEffects.reduce(0) { acc, effect in
+            if case let .audio(id, chunk) = effect, id == op2 { return acc + chunk.count }
+            return acc
+        }
+        guard totalSqueezedSamples > 0, totalSqueezedSamples < samples.count else {
+            return "silence-squeeze reduced sample count"
+        }
+        store.send(.localAsrResult(operationId: op2, text: "尾段内容", startMs: 250, endMs: 900, isFinal: true), nowEpochSec: baseNow + 3)
+        store.send(.localAsrFinished(operationId: op2), nowEpochSec: baseNow + 3)
+
+        let segs = store.snapshot.detail?.segments ?? []
+        guard segs.count == 2, segs[1].startMs >= 3_500 else {
+            return "silence-squeeze timestamp remap preservation"
+        }
+        return nil
+    }
+
+    @MainActor
+    private static func verifyFts5RecallAndFilterRoundTrip(baseDirectory: URL) -> String? {
+        let dir = baseDirectory.appendingPathComponent("fts5-recall")
+        let store = HostSessionStore(workspacePath: dir.path)
+        defer { store.shutdown() }
+        let baseNow: UInt64 = 1_800_200_000
+        store.send(.createNote(
+            title: "早期星云复盘",
+            text: "星云内核 星云内核 星云内核 关键架构决议",
+            stayOnPage: true
+        ), nowEpochSec: baseNow)
+        guard let earlyId = store.snapshot.records.first?.id else { return "fts5 seed early record" }
+        store.send(.setSegmentSpeaker(recordId: earlyId, segmentId: "S1", speaker: "林工"), nowEpochSec: baseNow)
+        for idx in 1...520 {
+            store.send(.createNote(
+                title: "日常同步 \(idx)",
+                text: "星云常规同步条目 \(idx)",
+                stayOnPage: true
+            ), nowEpochSec: baseNow + UInt64(idx))
+        }
+
+        store.searchRecords("星云")
+        guard store.recordSearch.hits.contains(where: { $0.record.id == earlyId }) else {
+            return "fts5 historical recall beyond 512 hits"
+        }
+        store.searchRecords("speaker:林工 mode:quick_note 星云")
+        guard store.recordSearch.hits.count == 1,
+              store.recordSearch.hits.first?.record.id == earlyId else {
+            return "fts5 structured speaker and mode filter"
+        }
+        return nil
+    }
+
+    @MainActor
+    private static func verifyAllDayRollupAndSubSliceRoundTrip(baseDirectory: URL) -> String? {
+        let dir = baseDirectory.appendingPathComponent("all-day-rollup")
+        let store = HostSessionStore(workspacePath: dir.path)
+        defer { store.shutdown() }
+        let baseNow: UInt64 = 1_800_300_000
+        store.send(.configureSpeech(engine: "apple_speech"), nowEpochSec: baseNow)
+        store.send(.localAsrReadiness(state: "ready", message: "self-check"), nowEpochSec: baseNow)
+        store.send(.syncAudioInputs(inputs: [
+            HostAudioInputDescriptor(id: "built-in-mic", name: "MacBook Pro 麦克风", transport: "built_in", isDefault: true)
+        ]), nowEpochSec: baseNow)
+
+        func recordAllDaySlice(at ts: UInt64, text: String) -> String? {
+            store.send(.localAsrReadiness(state: "unavailable", message: "deferred"), nowEpochSec: ts)
+            store.send(.startCaptureMode(mode: .allDay, stayOnPage: true), nowEpochSec: ts)
+            guard let mic = store.snapshot.microphone else { return nil }
+            let recId = mic.recordId
+            store.send(.microphonePrepared(recordId: recId, sessionId: mic.sessionId, epoch: mic.epoch, clockNs: 0), nowEpochSec: ts)
+            store.send(.microphoneStarted(recordId: recId, sessionId: mic.sessionId, lane: "microphone", sampleRate: 16_000), nowEpochSec: ts)
+            var seq: UInt64 = 0
+            guard ingestChunkedSamples(store: store, recordId: recId, sessionId: mic.sessionId, lane: "microphone", epoch: mic.epoch, sequence: &seq, startNs: 0, sampleCount: 16_000, amplitude: 5_000, now: ts + 1) else {
+                return nil
+            }
+            store.send(.captureAction(action: .end, clockNs: 1_000_000_000), nowEpochSec: ts + 2)
+            store.send(.microphoneStopped(recordId: recId, sessionId: mic.sessionId, lane: "microphone", sequence: seq, epoch: mic.epoch), nowEpochSec: ts + 2)
+            store.send(.localAsrReadiness(state: "ready", message: "self-check"), nowEpochSec: ts + 2)
+            store.send(.transcribe(recordId: recId), nowEpochSec: ts + 2)
+            guard let opId = firstStartOpId(from: store.drainLocalASREffectsData()) else { return nil }
+            store.send(.localAsrResult(operationId: opId, text: text, startMs: 0, endMs: 1_000, isFinal: true), nowEpochSec: ts + 2)
+            store.send(.localAsrFinished(operationId: opId), nowEpochSec: ts + 2)
+            return recId
+        }
+
+        guard let slice1 = recordAllDaySlice(at: baseNow, text: "上午第一段全天切片讨论架构边界") else {
+            return "all-day slice 1 capture"
+        }
+        guard let slice2 = recordAllDaySlice(at: baseNow + 10, text: "上午第二段全天切片确认每日回顾") else {
+            return "all-day slice 2 capture"
+        }
+        store.send(.navigate(section: "all_day"), nowEpochSec: baseNow + 20)
+        let allDay = store.allDayWorkspace
+        let allSlices = allDay.spans.flatMap(\.slices)
+        guard allSlices.contains(where: { $0.recordId == slice1 }),
+              allSlices.contains(where: { $0.recordId == slice2 }),
+              allDay.canGenerateDailyRollup else {
+            return "all-day sub-slice projection and rollup readiness"
+        }
+        if let targetSlice = allSlices.first(where: { $0.recordId == slice2 }) {
+            store.send(targetSlice.jumpCommand, nowEpochSec: baseNow + 21)
+            guard store.snapshot.selectedRecordId == slice2 else {
+                return "all-day sub-slice direct jump"
+            }
+        }
+        store.send(.generateDailyRollup(date: allDay.selectedDate), nowEpochSec: baseNow + 22)
+        guard store.snapshot.error != nil, store.allDayWorkspace.dailyReview?.mode != "ai" else {
+            return "all-day offline rollup refusal without fake prose"
+        }
+        return nil
+    }
+
+    @MainActor
+    private static func ingestChunkedSamples(
+        store: HostSessionStore,
+        recordId: String,
+        sessionId: String,
+        lane: String,
+        epoch: UInt64,
+        sequence: inout UInt64,
+        startNs: UInt64,
+        sampleCount: Int,
+        amplitude: Int16,
+        now: UInt64
+    ) -> Bool {
+        let chunkSize = 4_000
+        var offset = 0
+        while offset < sampleCount {
+            let count = min(chunkSize, sampleCount - offset)
+            let chunkNs = startNs + UInt64(offset) * 1_000_000_000 / 16_000
+            let samples = [Int16](repeating: amplitude, count: count)
+            let receipt = store.ingestMicrophonePCM(
+                recordId: recordId,
+                sessionId: sessionId,
+                lane: lane,
+                sequence: sequence,
+                epoch: epoch,
+                capturedStartNs: chunkNs,
+                samples: samples,
+                nowEpochSec: now
+            )
+            guard receipt.status == .accepted else { return false }
+            sequence = receipt.nextSequence
+            offset += count
+        }
+        return true
+    }
+
+    private static func firstStartOpId(from effectsData: Data) -> UInt64? {
+        guard let effects = try? LocalSpeechEffect.decodeBinary(effectsData) else { return nil }
+        for effect in effects {
+            if case let .start(opId, _) = effect {
+                return opId
+            }
+        }
+        return nil
+    }
+
+    private static func buildWav16kMono(samples: [Int16]) -> Data {
+        let dataBytes = UInt32(samples.count * 2)
+        let riffSize = dataBytes + 36
+        var wav = Data(capacity: Int(riffSize + 8))
+        wav.append(contentsOf: [0x52, 0x49, 0x46, 0x46])
+        withUnsafeBytes(of: riffSize.littleEndian) { wav.append(contentsOf: $0) }
+        wav.append(contentsOf: [0x57, 0x41, 0x56, 0x45, 0x66, 0x6D, 0x74, 0x20])
+        withUnsafeBytes(of: UInt32(16).littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(1).littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(1).littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt32(16_000).littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt32(32_000).littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(2).littleEndian) { wav.append(contentsOf: $0) }
+        withUnsafeBytes(of: UInt16(16).littleEndian) { wav.append(contentsOf: $0) }
+        wav.append(contentsOf: [0x64, 0x61, 0x74, 0x61])
+        withUnsafeBytes(of: dataBytes.littleEndian) { wav.append(contentsOf: $0) }
+        for sample in samples {
+            withUnsafeBytes(of: sample.littleEndian) { wav.append(contentsOf: $0) }
+        }
+        return wav
     }
 
     @MainActor

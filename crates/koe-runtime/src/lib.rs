@@ -212,7 +212,7 @@ impl KoeRuntime {
         let device = DeviceHub::open(&root, wakeup.clone())?;
         let retention = inbox_bridge::RetentionState::open(&root)?;
         let inbox_bridge = inbox_bridge::InboxBridgeState::open(&root)?;
-        let processing = ProcessingHub::open(credentials, wakeup.clone())?;
+        let processing = ProcessingHub::open(&root, credentials, wakeup.clone())?;
         let speech = speech::SpeechState::new(&root, wakeup.clone());
         let mut runtime = Self {
             device,
@@ -678,6 +678,18 @@ impl KoeRuntime {
         source: Option<command::CaptureOrigin>,
     ) -> Result<(), String> {
         self.with_speech(true, |speech, host| speech.feed_speech(host, id, pcm16, source))
+    }
+
+    pub(crate) fn feed_dual_lane_speech(
+        &mut self,
+        id: &str,
+        lane: &str,
+        pcm16: &[u8],
+        source: Option<command::CaptureOrigin>,
+    ) -> Result<(), String> {
+        self.with_speech(true, |speech, host| {
+            speech.feed_dual_lane_speech(host, id, lane, pcm16, source)
+        })
     }
 
     pub(crate) fn finish_speech(&mut self, id: &str) {

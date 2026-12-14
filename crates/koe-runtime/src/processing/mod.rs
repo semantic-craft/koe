@@ -1,6 +1,8 @@
 mod app_update;
 mod audio_policy;
 pub mod credentials;
+pub(crate) mod daily_rollup;
+mod dual_lane;
 mod provider_settings;
 
 pub(crate) use app_update::AppUpdateDto;
@@ -8,51 +10,27 @@ pub(crate) use provider_settings::ConfigureProviderParams;
 
 use crate::command::{JobSequence, TrackTranscriptionSpec};
 use crate::device::{DeviceHub, DjiRecordingSource};
-use crate::speech::{merge_segments, SpeakerEnergy};
 use crate::{KoeRuntime, RuntimeError};
+use dual_lane::{DualTranscriptionPlan, MultiStepOutcome, MultiStepTranscriptionMode};
 use koe_client_providers::{
     AsrTransportMode, ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput, ProviderPool,
     ProviderRequest, ProviderTask, ThinkingMode, WakeupSignal,
 };
-use koe_client_services::capture_asset::CaptureAsset;
-use koe_client_services::product_store::{ProductStore, RecordHeader, RecordQuery, StoreError};
-use koe_client_services::recording_assets;
+use koe_client_services::product_store::{ProductStore, RecordHeader, StoreError};
 use koe_engine::domain::SegmentId;
 use koe_engine::minutes::{
     build_meeting_minutes_system_prompt, parse_meeting_minutes_json, MinutesValidationError,
 };
 use koe_engine::product::{
-    AllDaySegment, AnalysisStage, AnalysisState, CaptureLaneRecord, CloudAsrProvider, LlmProvider,
-    ProductError, RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal,
-    DEFAULT_ASR_MODEL, QWEN_FILETRANS_ASR_MODEL, QWEN_FLASH_ASR_MODEL,
+    AllDaySegment, AnalysisStage, AnalysisState, CloudAsrProvider, LlmProvider, ProductError,
+    RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal, DEFAULT_ASR_MODEL,
+    QWEN_FILETRANS_ASR_MODEL, QWEN_FLASH_ASR_MODEL,
 };
 use koe_engine::wav::TRANSCRIPTION_WINDOW_MS;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::time::Duration;
-
-#[derive(Clone)]
-enum MultiStepTranscriptionMode {
-    FixedTracks {
-        tracks: Vec<TrackTranscriptionSpec>,
-        diarize_dual_speakers: bool,
-    },
-    OpusWindows {
-        asset_id: String,
-        window_duration_ms: u64,
-        current_offset_ms: u64,
-        has_more: bool,
-    },
-}
-
-#[derive(Clone)]
-struct DualTranscriptionPlan {
-    energy: Vec<SpeakerEnergy>,
-    mode: MultiStepTranscriptionMode,
-    current_index: usize,
-    collected: Vec<koe_client_providers::TranscriptSegment>,
-}
 
 #[derive(Clone)]
 enum PendingWork {
@@ -62,6 +40,12 @@ enum PendingWork {
         key: RequestKey,
         sources: koe_engine::domain::UtteranceSpine,
     },
+    DailyRollup {
+        date: String,
+        request_key: String,
+        model: String,
+        grounding: daily_rollup::DailyRollupGrounding,
+    },
     Ask(u64),
 }
 
@@ -69,7 +53,9 @@ impl PendingWork {
     const fn lane(&self) -> ProviderLane {
         match self {
             Self::Transcription(_) => ProviderLane::Audio,
-            Self::Summary(_) | Self::LiveSummary { .. } => ProviderLane::Summary,
+            Self::Summary(_) | Self::LiveSummary { .. } | Self::DailyRollup { .. } => {
+                ProviderLane::Summary
+            }
             Self::Ask(_) => ProviderLane::Ask,
         }
     }
@@ -174,6 +160,7 @@ pub(crate) struct ProcessingHub {
     auto_transcribe: BTreeSet<String>,
     auto_summarize: BTreeSet<String>,
     summary_validation_retried: BTreeSet<(String, u64)>,
+    daily_rollups: daily_rollup::DailyRollupStore,
     audio_policy_error: Option<String>,
 }
 
@@ -181,19 +168,20 @@ pub(crate) type ProcessingBusyKey<'a> = (
     Vec<(&'a u64, u8, Option<&'a str>)>,
     Vec<(u64, &'a str)>,
     Vec<&'a str>,
+    u64,
 );
 
-struct PollContext<'a> {
-    store: &'a mut ProductStore,
-    device: &'a DeviceHub,
-    job_seq: &'a mut JobSequence,
-    root: &'a Path,
-    quitting: bool,
-    eff_now: u64,
-    replay_mode: bool,
-    error: &'a mut Option<RuntimeError>,
-    notice: &'a mut Option<String>,
-    drain_error: &'a mut Option<String>,
+pub(super) struct PollContext<'a> {
+    pub(super) store: &'a mut ProductStore,
+    pub(super) device: &'a DeviceHub,
+    pub(super) job_seq: &'a mut JobSequence,
+    pub(super) root: &'a Path,
+    pub(super) quitting: bool,
+    pub(super) eff_now: u64,
+    pub(super) replay_mode: bool,
+    pub(super) error: &'a mut Option<RuntimeError>,
+    pub(super) notice: &'a mut Option<String>,
+    pub(super) drain_error: &'a mut Option<String>,
 }
 
 struct ProviderJobSpec<'a> {
@@ -206,9 +194,11 @@ struct ProviderJobSpec<'a> {
 
 impl ProcessingHub {
     pub(crate) fn open(
+        root: &Path,
         credentials: Box<dyn credentials::CredentialStore>,
         wakeup: WakeupSignal,
     ) -> Result<Self, String> {
+        let daily_rollups = daily_rollup::DailyRollupStore::open(root)?;
         Ok(Self {
             provider: ProviderPool::with_wakeup(wakeup)?,
             app_update: Default::default(),
@@ -221,6 +211,7 @@ impl ProcessingHub {
             auto_transcribe: BTreeSet::new(),
             auto_summarize: BTreeSet::new(),
             summary_validation_retried: BTreeSet::new(),
+            daily_rollups,
             audio_policy_error: None,
         })
     }
@@ -393,6 +384,16 @@ impl ProcessingHub {
             || self.local_opus_windows.contains_key(id)
     }
 
+    pub(crate) fn cached_daily_rollup(&self, date: &str) -> Option<&daily_rollup::CachedDailyRollup> {
+        self.daily_rollups.get(date)
+    }
+
+    pub(crate) fn has_pending_daily_rollup(&self, date: &str) -> bool {
+        self.pending
+            .values()
+            .any(|work| matches!(work, PendingWork::DailyRollup { date: d, .. } if d == date))
+    }
+
     pub(crate) fn projection_busy_key(&self) -> ProcessingBusyKey<'_> {
         let pending = self
             .pending
@@ -402,6 +403,7 @@ impl ProcessingHub {
                 PendingWork::Summary(k) => (op, 1, Some(k.record_id.as_str())),
                 PendingWork::LiveSummary { key, .. } => (op, 2, Some(key.record_id.as_str())),
                 PendingWork::Ask(_) => (op, 3, None),
+                PendingWork::DailyRollup { date, .. } => (op, 4, Some(date.as_str())),
             })
             .collect();
         let completed = self
@@ -412,7 +414,12 @@ impl ProcessingHub {
         let mut auto_transcribe: Vec<&str> =
             self.auto_transcribe.iter().map(String::as_str).collect();
         auto_transcribe.extend(self.local_opus_windows.keys().map(String::as_str));
-        (pending, completed, auto_transcribe)
+        (
+            pending,
+            completed,
+            auto_transcribe,
+            self.daily_rollups.revision(),
+        )
     }
 
     pub(crate) fn has_pending_or_completed_work_for(&self, id: &str, store: &ProductStore) -> bool {
@@ -421,6 +428,7 @@ impl ProcessingHub {
             PendingWork::Transcription(key)
             | PendingWork::Summary(key)
             | PendingWork::LiveSummary { key, .. } => key.record_id == id,
+            PendingWork::DailyRollup { grounding, .. } => grounding.valid_segments.contains_key(id),
             PendingWork::Ask(op) => ask_cites_id(Some(*op)),
         });
         let completed_busy = self.completed.iter().any(|event| {
@@ -475,6 +483,9 @@ impl ProcessingHub {
                 }
                 PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. } => {
                     json!({"operationId": op_id, "kind": "summary", "recordId": key.record_id})
+                }
+                PendingWork::DailyRollup { date, .. } => {
+                    json!({"operationId": op_id, "kind": "daily_rollup", "date": date})
                 }
                 PendingWork::Ask(op) => {
                     json!({"operationId": op_id, "kind": "ask", "askOperation": op})
@@ -574,7 +585,7 @@ impl ProcessingHub {
             PendingWork::Transcription(key)
             | PendingWork::Summary(key)
             | PendingWork::LiveSummary { key, .. } => key.record_id == id,
-            PendingWork::Ask(_) => false,
+            PendingWork::DailyRollup { .. } | PendingWork::Ask(_) => false,
         });
         if result.is_ok() || result.as_ref().is_err_and(|e| !e.retryable()) || started {
             if summary {
@@ -611,7 +622,9 @@ impl ProcessingHub {
             PendingWork::LiveSummary { key, .. } => store
                 .record_header(&key.record_id)
                 .is_none_or(|r| !r.is_live()),
-            PendingWork::Transcription(_) | PendingWork::Ask(_) => false,
+            PendingWork::Transcription(_)
+            | PendingWork::DailyRollup { .. }
+            | PendingWork::Ask(_) => false,
         }
     }
 
@@ -737,25 +750,9 @@ impl ProcessingHub {
             w.begin_analysis(id, AnalysisStage::Transcribing)
         })?;
         if let Some(mode) = multi_step {
-            let energy = match &mode {
-                MultiStepTranscriptionMode::FixedTracks {
-                    tracks,
-                    diarize_dual_speakers: true,
-                } if !tracks.is_empty() => vec![SpeakerEnergy::new(
-                    &tracks[0].speaker,
-                    tracks[0].offset_ms,
-                    &pcm16,
-                )],
-                _ => Vec::new(),
-            };
             self.dual_transcriptions.insert(
                 (key.record_id.clone(), key.attempt),
-                DualTranscriptionPlan {
-                    energy,
-                    mode,
-                    current_index: 0,
-                    collected: Vec::new(),
-                },
+                DualTranscriptionPlan::new(mode, &pcm16),
             );
         }
         let config = self.asr_config(store);
@@ -929,7 +926,52 @@ impl ProcessingHub {
         result
     }
 
-    fn poll(&mut self, mut ctx: PollContext<'_>) -> bool {
+    fn start_daily_rollup_job(
+        &mut self,
+        store: &ProductStore,
+        job_seq: &mut JobSequence,
+        replay_mode: bool,
+        date: &str,
+        model: String,
+        input: daily_rollup::DailyRollupInput,
+    ) -> Result<(), String> {
+        if replay_mode {
+            return Ok(());
+        }
+        self.ensure_configured(store)?;
+        self.reclaim_stale_summaries(store);
+        if self.has_pending_in_lane(ProviderLane::Summary) {
+            return Err("已有云端任务正在处理，请稍后重试".into());
+        }
+        let job_id = format!("daily-rollup:{date}");
+        let pending = PendingWork::DailyRollup {
+            date: date.to_owned(),
+            request_key: input.request_key,
+            model,
+            grounding: input.grounding,
+        };
+        let config = self.chat_config(store);
+        let result = self.submit(
+            job_seq,
+            replay_mode,
+            ProviderJobSpec {
+                id: &job_id,
+                config,
+                task: ProviderTask::Chat {
+                    system: input.system_prompt,
+                    user: input.user_prompt,
+                },
+                timeout: Duration::from_secs(180),
+                pending: pending.clone(),
+            },
+        );
+        if let Err(error) = &result {
+            self.defer_failure(job_seq, &job_id, pending, error);
+        }
+        result
+    }
+
+    pub(super) fn poll(&mut self, mut ctx: PollContext<'_>) -> bool {
         let events = self.provider.poll();
         let mut changed = false;
         for event in events {
@@ -1020,6 +1062,7 @@ impl ProcessingHub {
                         PendingWork::LiveSummary { key, .. } => ctx
                             .store
                             .transact_record(&key.record_id, |w| w.fail_live_summary(key, &error)),
+                        PendingWork::DailyRollup { .. } => Ok(()),
                         PendingWork::Ask(operation) => ctx
                             .store
                             .transact_meta_and_items(|w| w.fail_ask(*operation, &error)),
@@ -1109,131 +1152,53 @@ impl ProcessingHub {
                 };
                 let dual_key = (key.record_id.clone(), key.attempt);
                 if let Some(mut plan) = self.dual_transcriptions.remove(&dual_key) {
-                    let mut should_merge_speakers = false;
-                    match &mut plan.mode {
-                        MultiStepTranscriptionMode::FixedTracks {
-                            tracks,
-                            diarize_dual_speakers,
-                        } => {
-                            should_merge_speakers = true;
-                            if let Some(track) = tracks.get(plan.current_index) {
-                                for mut seg in segments {
-                                    seg.start_ms = seg.start_ms.saturating_add(track.offset_ms);
-                                    seg.end_ms = seg.end_ms.saturating_add(track.offset_ms);
-                                    seg.speaker = Some(track.speaker.clone());
-                                    plan.collected.push(seg);
-                                }
+                    match plan
+                        .advance(ctx.device, ctx.root, segments)
+                        .map_err(CompletionError::Invalid)?
+                    {
+                        MultiStepOutcome::NextPcm(pcm16) => {
+                            let timeout =
+                                Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
+                            let config = self.asr_config(ctx.store);
+                            self.dual_transcriptions.insert(dual_key.clone(), plan);
+                            if let Err(error) = self.submit(
+                                ctx.job_seq,
+                                ctx.replay_mode,
+                                ProviderJobSpec {
+                                    id,
+                                    config,
+                                    task: ProviderTask::TranscribePcm16 { pcm16 },
+                                    timeout,
+                                    pending: PendingWork::Transcription(key.clone()),
+                                },
+                            ) {
+                                self.dual_transcriptions.remove(&dual_key);
+                                return Err(CompletionError::Invalid(error));
                             }
-                            plan.current_index += 1;
-                            if let Some(next_track) = tracks.get(plan.current_index).cloned() {
-                                let pcm16 = ctx
-                                    .device
-                                    .decode_transcription_pcm(ctx.root, &next_track.asset_id)
-                                    .map_err(CompletionError::Invalid)?;
-                                let timeout = Duration::from_secs(
-                                    (pcm16.len() as u64 / 32_000 + 120).min(1800),
-                                );
-                                if *diarize_dual_speakers {
-                                    plan.energy.push(SpeakerEnergy::new(
-                                        &next_track.speaker,
-                                        next_track.offset_ms,
-                                        &pcm16,
-                                    ));
-                                }
-                                let config = self.asr_config(ctx.store);
-                                self.dual_transcriptions.insert(dual_key.clone(), plan);
-                                if let Err(error) = self.submit(
-                                    ctx.job_seq,
-                                    ctx.replay_mode,
-                                    ProviderJobSpec {
-                                        id,
-                                        config,
-                                        task: ProviderTask::TranscribePcm16 { pcm16 },
-                                        timeout,
-                                        pending: PendingWork::Transcription(key.clone()),
-                                    },
-                                ) {
-                                    self.dual_transcriptions.remove(&dual_key);
-                                    return Err(CompletionError::Invalid(error));
-                                }
-                                return Ok(());
-                            }
+                            return Ok(());
                         }
-                        MultiStepTranscriptionMode::OpusWindows {
-                            asset_id,
-                            window_duration_ms,
-                            current_offset_ms,
-                            has_more,
-                        } => {
-                            let step_offset = *current_offset_ms;
-                            for mut seg in segments {
-                                seg.start_ms = seg.start_ms.saturating_add(step_offset);
-                                seg.end_ms = seg.end_ms.saturating_add(step_offset);
-                                seg.speaker = None;
-                                plan.collected.push(seg);
+                        MultiStepOutcome::Complete(collected) => {
+                            if collected.is_empty() {
+                                return Err(CompletionError::Invalid(
+                                    "未识别到语音，录音仍已保留".into(),
+                                ));
                             }
-                            plan.current_index += 1;
-                            if *has_more {
-                                let next_offset = step_offset.saturating_add(*window_duration_ms);
-                                let win_ms = *window_duration_ms;
-                                let (pcm16, next_has_more) = ctx
-                                    .device
-                                    .decode_transcription_opus_window(
-                                        ctx.root,
-                                        asset_id,
-                                        next_offset,
-                                        win_ms,
-                                    )
-                                    .map_err(CompletionError::Invalid)?;
-                                if !pcm16.is_empty() {
-                                    *current_offset_ms = next_offset;
-                                    *has_more = next_has_more;
-                                    let timeout = Duration::from_secs(
-                                        (pcm16.len() as u64 / 32_000 + 120).min(1800),
-                                    );
-                                    let config = self.asr_config(ctx.store);
-                                    self.dual_transcriptions.insert(dual_key.clone(), plan);
-                                    if let Err(error) = self.submit(
-                                        ctx.job_seq,
-                                        ctx.replay_mode,
-                                        ProviderJobSpec {
-                                            id,
-                                            config,
-                                            task: ProviderTask::TranscribePcm16 { pcm16 },
-                                            timeout,
-                                            pending: PendingWork::Transcription(key.clone()),
-                                        },
-                                    ) {
-                                        self.dual_transcriptions.remove(&dual_key);
-                                        return Err(CompletionError::Invalid(error));
-                                    }
-                                    return Ok(());
-                                }
-                                *has_more = false;
+                            for (index, segment) in collected.iter().enumerate() {
+                                accept_transcript_segment(
+                                    ctx.store,
+                                    key,
+                                    &index.to_string(),
+                                    segment,
+                                    provider_tag,
+                                )?;
                             }
+                            ctx.store.transact_record(&key.record_id, |w| {
+                                w.finish_transcription(key)
+                            })?;
+                            *ctx.notice = Some("转写完成".into());
+                            return Ok(());
                         }
                     }
-                    if plan.collected.is_empty() {
-                        return Err(CompletionError::Invalid(
-                            "未识别到语音，录音仍已保留".into(),
-                        ));
-                    }
-                    if should_merge_speakers {
-                        merge_segments(&plan.energy, &mut plan.collected);
-                    }
-                    for (index, segment) in plan.collected.iter().enumerate() {
-                        accept_transcript_segment(
-                            ctx.store,
-                            key,
-                            &index.to_string(),
-                            segment,
-                            provider_tag,
-                        )?;
-                    }
-                    ctx.store
-                        .transact_record(&key.record_id, |w| w.finish_transcription(key))?;
-                    *ctx.notice = Some("转写完成".into());
-                    return Ok(());
                 }
                 if segments.is_empty() {
                     return Err(CompletionError::Invalid(
@@ -1288,6 +1253,29 @@ impl ProcessingHub {
                 })?;
                 *ctx.notice = Some("实时纪要已更新".into());
             }
+            (
+                PendingWork::DailyRollup {
+                    date,
+                    request_key,
+                    model,
+                    grounding,
+                },
+                ProviderOutput::Chat { text },
+            ) if id == format!("daily-rollup:{date}") => {
+                let verified = daily_rollup::parse_and_verify_daily_rollup(
+                    &text,
+                    date,
+                    request_key,
+                    model,
+                    ctx.eff_now,
+                    grounding,
+                )
+                .map_err(CompletionError::Invalid)?;
+                self.daily_rollups
+                    .save(ctx.root, verified)
+                    .map_err(CompletionError::Invalid)?;
+                *ctx.notice = Some("当日 AI 回顾已更新".into());
+            }
             (PendingWork::Ask(operation), ProviderOutput::Chat { text }) if id == "ask" => {
                 ctx.store.complete_ask(*operation, &text)?
             }
@@ -1309,6 +1297,47 @@ impl ProcessingHub {
     #[cfg(test)]
     pub(crate) fn test_queue_pending_transcription(&mut self, operation: u64, key: RequestKey) {
         self.pending.insert(operation, PendingWork::Transcription(key));
+    }
+    #[cfg(test)]
+    pub(super) fn test_setup_fixed_track_plan(
+        &mut self,
+        key: RequestKey,
+        operation: u64,
+        tracks: Vec<TrackTranscriptionSpec>,
+        diarize_dual_speakers: bool,
+        first_pcm16: &[u8],
+    ) {
+        self.dual_transcriptions.insert(
+            (key.record_id.clone(), key.attempt),
+            DualTranscriptionPlan::new(
+                MultiStepTranscriptionMode::FixedTracks {
+                    tracks,
+                    diarize_dual_speakers,
+                },
+                first_pcm16,
+            ),
+        );
+        self.pending
+            .insert(operation, PendingWork::Transcription(key));
+    }
+    #[cfg(test)]
+    pub(super) fn test_queue_pending_daily_rollup(
+        &mut self,
+        operation: u64,
+        date: String,
+        request_key: String,
+        model: String,
+        grounding: daily_rollup::DailyRollupGrounding,
+    ) {
+        self.pending.insert(
+            operation,
+            PendingWork::DailyRollup {
+                date,
+                request_key,
+                model,
+                grounding,
+            },
+        );
     }
     #[cfg(test)]
     pub(crate) fn test_push_completed(&mut self, event: ProviderEvent) { self.completed.push_back(event); }
@@ -1387,11 +1416,11 @@ impl KoeRuntime {
         Ok(())
     }
 
-    fn dji_transcription_tracks(
+    fn transcription_tracks(
         &self,
         record: &RecordHeader,
     ) -> Option<Vec<TrackTranscriptionSpec>> {
-        self.device.dji_transcription_tracks(record)
+        dual_lane::record_transcription_tracks(&self.device, record)
     }
 
     pub(crate) fn start_transcription(&mut self, id: &str) -> Result<(), String> {
@@ -1408,18 +1437,8 @@ impl KoeRuntime {
             if record.segment_count() > 0 && !record.is_transcription_interrupted_or_failed() {
                 return Err("本机转写保留已有原文，请导入新副本后重新转写".into());
             }
-            if let Some(specs) = self.dji_transcription_tracks(record) {
-                let mut tracks = Vec::with_capacity(specs.len());
-                for spec in specs {
-                    let pcm = self
-                        .device
-                        .decode_transcription_pcm(&self.root, &spec.asset_id)?;
-                    tracks.push(crate::speech::FileSpeechTrack {
-                        pcm,
-                        offset_ms: spec.offset_ms,
-                        speaker: Some(spec.speaker),
-                    });
-                }
+            if let Some(specs) = self.transcription_tracks(record) {
+                let tracks = dual_lane::prepare_local_file_tracks(&self.device, &self.root, specs)?;
                 self.start_file_speech_tracks(id, tracks)?;
                 self.processing.dequeue_auto_transcribe(id);
                 return Ok(());
@@ -1464,8 +1483,8 @@ impl KoeRuntime {
         if record.is_analysis_pending() {
             return Err("这条记录仍在处理中".into());
         }
-        let source_dji_tracks = self.dji_transcription_tracks(record);
-        let source_tx_lanes: Vec<CaptureLaneRecord> = record.dji_tx_lanes();
+        let source_tracks = self.transcription_tracks(record);
+        let source_lanes = dual_lane::snapshot_capture_lanes(record);
         let retry =
             if record.segment_count() == 0 {
                 None
@@ -1488,49 +1507,14 @@ impl KoeRuntime {
             };
         let retry_id;
         let id = if let Some((new_id, title, created, duration, mode, project, all_day)) = retry {
-            let mut cloned_tx_lanes = Vec::with_capacity(source_tx_lanes.len());
-            if !source_tx_lanes.is_empty() {
-                let mut cloned_primary = false;
-                for mut lane in source_tx_lanes {
-                    if let Some(src_asset) = lane.asset_id.as_deref() {
-                        let dst_asset = if lane.lane == "dji_tx1" {
-                            cloned_primary = true;
-                            new_id.clone()
-                        } else {
-                            format!("{new_id}-dji-tx2")
-                        };
-                        let _ = self.ensure_opus_preview(src_asset)?;
-                        recording_assets::clone_audio(&self.root, src_asset, &dst_asset)?;
-                        lane.asset_id = Some(dst_asset);
-                    }
-                    cloned_tx_lanes.push(lane);
-                }
-                if !cloned_primary {
-                    let _ = self.ensure_opus_preview(id)?;
-                    recording_assets::clone_audio(&self.root, id, &new_id)?;
-                }
-            } else {
-                let _ = self.ensure_opus_preview(id)?;
-                if recording_assets::audio_path(&self.root, id)?.is_file() {
-                    recording_assets::clone_audio(&self.root, id, &new_id)?;
-                } else {
-                    let src_opus = recording_assets::opus_path(&self.root, id)?;
-                    let dst_opus = recording_assets::opus_path(&self.root, &new_id)?;
-                    koe_client_base::atomic_fs::reject_symlink_path(&src_opus)
-                        .map_err(|e| format!("无法读取原始音频：{e}"))?;
-                    koe_client_base::atomic_fs::reject_symlink_path(&dst_opus)
-                        .map_err(|e| format!("录音保存失败：{e}"))?;
-                    if let Some(parent) = dst_opus.parent() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| format!("录音保存失败：{e}"))?;
-                    }
-                    std::fs::copy(&src_opus, &dst_opus)
-                        .map_err(|e| format!("录音保存失败：{e}"))?;
-                    std::fs::File::open(&dst_opus)
-                        .and_then(|f| f.sync_all())
-                        .map_err(|e| format!("录音落盘未完成：{e}"))?;
-                }
-            }
+            let root = self.root.clone();
+            let cloned_lanes = dual_lane::clone_lanes_for_retry(
+                &root,
+                id,
+                &new_id,
+                source_lanes,
+                |asset| self.ensure_opus_preview(asset),
+            )?;
             self.refresh_audio_storage_summary();
             self.processing
                 .commit_provider_record(&mut self.store, &new_id, |w| {
@@ -1549,8 +1533,8 @@ impl KoeRuntime {
                     if let Some(seg) = all_day {
                         w.group_all_day(&new_id, seg)?;
                     }
-                    if !cloned_tx_lanes.is_empty() {
-                        w.set_capture_lanes(&new_id, cloned_tx_lanes)?;
+                    if !cloned_lanes.is_empty() {
+                        w.set_capture_lanes(&new_id, cloned_lanes)?;
                     }
                     Ok(())
                 })?;
@@ -1561,19 +1545,19 @@ impl KoeRuntime {
         } else {
             id
         };
-        let dji_tracks = self
+        let multi_tracks = self
             .store
             .record_header(id)
-            .and_then(|record| self.dji_transcription_tracks(record))
+            .and_then(|record| self.transcription_tracks(record))
             .or_else(|| {
-                source_dji_tracks.map(|mut tracks| {
+                source_tracks.map(|mut tracks| {
                     if tracks.len() == 1 {
                         tracks[0].asset_id = id.to_owned();
                     }
                     tracks
                 })
             });
-        let (pcm16, multi_step) = if let Some(tracks) = dji_tracks {
+        let (pcm16, multi_step) = if let Some(tracks) = multi_tracks {
             let pcm16 = self
                 .device
                 .decode_transcription_pcm(&self.root, &tracks[0].asset_id)?;
@@ -1668,6 +1652,37 @@ impl KoeRuntime {
             question,
             now,
         )
+    }
+
+    pub(crate) fn start_daily_rollup(&mut self, date: &str, _now: u64) -> Result<(), String> {
+        let day_hydrated =
+            daily_rollup::collect_day_records(&self.store, date, |ts| self.local_date(ts))?;
+        let day_records: Vec<&koe_engine::product::ProductRecord> =
+            day_hydrated.iter().map(std::sync::Arc::as_ref).collect();
+        let model = self.store.state().provider.model.clone();
+        let Some(input) = daily_rollup::build_daily_rollup_input(date, &day_records, &model) else {
+            return Err("当日暂无已完成转写的切片，无法生成 AI 回顾".into());
+        };
+        if let Some(cached) = self.processing.cached_daily_rollup(date) {
+            if cached.request_key == input.request_key {
+                self.notice = Some("当日 AI 回顾已是最新，无需重复生成".into());
+                return Ok(());
+            }
+        }
+        if self.processing.has_pending_daily_rollup(date) {
+            self.notice = Some("当日 AI 回顾正在生成中…".into());
+            return Ok(());
+        }
+        self.processing.start_daily_rollup_job(
+            &self.store,
+            &mut self.job_seq,
+            self.env.is_replay_mode(),
+            date,
+            model,
+            input,
+        )?;
+        self.notice = Some("正在生成当日 AI 回顾…".into());
+        Ok(())
     }
 
     pub(crate) fn poll_provider(&mut self) -> bool {
@@ -1777,93 +1792,6 @@ impl KoeRuntime {
             self.set_error(error);
         }
     }
-
-    pub(crate) fn recover_local_captures(&mut self) -> Result<(), String> {
-        let ids: Vec<_> = self
-            .store
-            .query_headers(RecordQuery::Live)
-            .into_iter()
-            .map(|r| {
-                (
-                    r.id().to_owned(),
-                    r.origin() == RecordOrigin::Microphone,
-                    r.has_capture_lanes(),
-                )
-            })
-            .collect();
-        for (id, microphone, committed) in ids {
-            let system_id = format!("{id}-system");
-            let assets = [("microphone", &id), ("system", &system_id)]
-                .into_iter()
-                .take(if microphone { 2 } else { 1 });
-            let mut outcomes = Vec::new();
-            for (lane, asset_id) in assets.clone().filter(|_| !committed) {
-                let staging =
-                    recording_assets::audio_path(&self.root, asset_id)?.with_extension("capture");
-                if microphone && staging.metadata().is_ok_and(|m| m.len() == 0) {
-                    continue;
-                }
-                let Some(duration_ms) = CaptureAsset::recover(&self.root, asset_id)? else {
-                    continue;
-                };
-                // CaptureAsset writes a canonical PCM WAV header; no runtime clock survives.
-                let mut header = [0; 28];
-                std::fs::File::open(recording_assets::audio_path(&self.root, asset_id)?)
-                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
-                    .map_err(|e| e.to_string())?;
-                outcomes.push(CaptureLaneRecord {
-                    lane: lane.into(),
-                    asset_id: Some(asset_id.clone()),
-                    sample_rate: Some(u32::from_le_bytes([
-                        header[24], header[25], header[26], header[27],
-                    ])),
-                    duration_ms,
-                    interruption: Some("录音意外中断，已恢复本机音频".into()),
-                    timeline: Vec::new(),
-                });
-            }
-            let duration = outcomes.iter().map(|l| l.duration_ms).max();
-            if let Some(duration) = duration {
-                self.commit_record(&id, |w| {
-                    w.finish_capture(&id, duration, &[])?;
-                    if microphone {
-                        w.set_capture_lanes(&id, outcomes)?;
-                    }
-                    Ok(())
-                })?;
-            }
-            if committed || duration.is_some() {
-                for (_, asset_id) in assets {
-                    CaptureAsset::release_recovered(&self.root, asset_id)?;
-                }
-            }
-        }
-        if !self.env.is_replay_mode() {
-            let configured_engine = self.store.state().provider.speech_engine.clone();
-            let recoverable: Vec<String> = self
-                .store
-                .query_headers(RecordQuery::Live)
-                .into_iter()
-                .filter(|record| {
-                    let has_audio = recording_assets::audio_path(&self.root, record.id())
-                        .is_ok_and(|path| path.is_file())
-                        || recording_assets::opus_path(&self.root, record.id())
-                            .is_ok_and(|path| path.is_file());
-                    should_recover_local_transcription(record, &configured_engine, has_audio)
-                        || (self.device.dji_recording_source(record.id())
-                            == Some(DjiRecordingSource::LocalImport)
-                            && record.is_live()
-                            && has_audio
-                            && record.is_analysis_idle()
-                            && record.segment_count() == 0
-                            && is_free_local_speech_engine(&configured_engine))
-                })
-                .map(|record| record.id().to_owned())
-                .collect();
-            self.processing.enqueue_auto_transcribe(recoverable);
-        }
-        Ok(())
-    }
 }
 
 pub(super) fn is_free_local_speech_engine(engine: &SpeechEngine) -> bool {
@@ -1871,27 +1799,6 @@ pub(super) fn is_free_local_speech_engine(engine: &SpeechEngine) -> bool {
         engine,
         SpeechEngine::AppleSpeech | SpeechEngine::Downloaded(_)
     )
-}
-
-fn should_recover_local_transcription(
-    record: &RecordHeader,
-    configured_engine: &SpeechEngine,
-    has_wav_audio: bool,
-) -> bool {
-    if !record.is_live() || !has_wav_audio {
-        return false;
-    }
-    if record.needs_local_transcription_recovery() {
-        return is_free_local_speech_engine(crate::speech::record_effective_speech_engine(
-            record,
-            configured_engine,
-        ));
-    }
-    record.is_analysis_idle()
-        && is_free_local_speech_engine(configured_engine)
-        && record.origin() == RecordOrigin::Bean
-        && record.segment_count() == 0
-        && is_free_local_speech_engine(record.effective_speech_engine(configured_engine))
 }
 
 #[cfg(test)]

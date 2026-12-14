@@ -266,6 +266,9 @@ pub(crate) enum HostIntent {
     SelectAllDayDate {
         date: String,
     },
+    GenerateDailyRollup {
+        date: String,
+    },
     SelectLiveMinutesRecord {
         #[serde(default)]
         record_id: Option<String>,

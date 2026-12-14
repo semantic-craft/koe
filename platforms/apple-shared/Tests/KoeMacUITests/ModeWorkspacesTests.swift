@@ -420,4 +420,162 @@ struct ModeWorkspacesTests {
         let newTraceCommands = store.recentTraceEntries.dropFirst(traceCountBefore).map(\.name)
         #expect(newTraceCommands.contains("capture_action"))
     }
+
+    @Test("AllDay decodes daily rollup highlights and sub-slice capsules and dispatches exact jump targets")
+    @MainActor
+    func allDayDailyRollupAndSubSliceCapsuleJump() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path, verificationTrace: true)
+        defer { store.shutdown() }
+
+        store.send(.createNote(title: "早间切片一", text: "确认双路转写时间线对齐。"))
+        let firstId = try #require(store.snapshot.detail?.id)
+        store.send(.createNote(title: "早间切片二", text: "核验全天每日回顾与子切片跳转。"))
+        let secondId = try #require(store.snapshot.detail?.id)
+
+        let payloadJSON = """
+        {
+          "isActive": false,
+          "canStart": true,
+          "isPaused": false,
+          "canPause": false,
+          "canResume": false,
+          "sourceLabel": "系统默认麦克风",
+          "selectedDate": "2026-11-15",
+          "availableDates": ["2026-11-15"],
+          "totalRecordedMs": 5400000,
+          "eventCount": 1,
+          "pauseCount": 0,
+          "gapCount": 0,
+          "spans": [
+            {
+              "kind": "event",
+              "id": "ev-merged",
+              "title": "上午连续架构讨论",
+              "startEpochSec": 1763172000,
+              "endEpochSec": 1763177400,
+              "durationMs": 5400000,
+              "recordIds": ["\(firstId)", "\(secondId)"],
+              "slices": [
+                {
+                  "recordId": "\(firstId)",
+                  "startEpochSec": 1763172000,
+                  "endEpochSec": 1763174700,
+                  "durationMs": 2700000,
+                  "title": "早间切片一",
+                  "segmentCount": 1,
+                  "firstSegment": {
+                    "recordId": "\(firstId)",
+                    "segmentId": "S1",
+                    "title": "早间切片一",
+                    "quote": "确认双路转写时间线对齐。",
+                    "startMs": 0
+                  }
+                },
+                {
+                  "recordId": "\(secondId)",
+                  "startEpochSec": 1763174700,
+                  "endEpochSec": 1763177400,
+                  "durationMs": 2700000,
+                  "title": "早间切片二",
+                  "segmentCount": 1,
+                  "firstSegment": {
+                    "recordId": "\(secondId)",
+                    "segmentId": "S1",
+                    "title": "早间切片二",
+                    "quote": "核验全天每日回顾与子切片跳转。",
+                    "startMs": 0
+                  }
+                }
+              ],
+              "primaryRecordId": "\(firstId)",
+              "firstSegment": {
+                "recordId": "\(firstId)",
+                "segmentId": "S1",
+                "title": "早间切片一",
+                "quote": "确认双路转写时间线对齐。",
+                "startMs": 0
+              },
+              "preview": "确认双路转写时间线对齐。",
+              "summaryPoints": [],
+              "speakers": ["我", "对方"],
+              "segmentCount": 2
+            }
+          ],
+          "reviewTasks": [],
+          "reviewMemories": [],
+          "reviewDecisions": [],
+          "dailyReview": {
+            "overview": "今天推进了双路转写和全天每日总结两项主线工作。",
+            "highlights": ["双路时间线对齐", "子切片直达核验"],
+            "highlightItems": [
+              {
+                "text": "双路时间线对齐",
+                "sources": [
+                  {
+                    "recordId": "\(firstId)",
+                    "segmentId": "S1",
+                    "title": "早间切片一",
+                    "quote": "确认双路转写时间线对齐。",
+                    "startMs": 0
+                  }
+                ]
+              },
+              {
+                "text": "子切片直达核验",
+                "sources": [
+                  {
+                    "recordId": "\(secondId)",
+                    "segmentId": "S1",
+                    "title": "早间切片二",
+                    "quote": "核验全天每日回顾与子切片跳转。",
+                    "startMs": 0
+                  }
+                ]
+              }
+            ],
+            "sources": [],
+            "mode": "ai",
+            "isStale": true,
+            "statusNote": "检测到新增或更新切片，可刷新当日 AI 回顾"
+          },
+          "canGenerateDailyRollup": true,
+          "dailyRollupGenerating": false
+        }
+        """
+
+        let decoded = try JSONDecoder().decode(AllDayWorkspaceSnapshot.self, from: Data(payloadJSON.utf8))
+        #expect(decoded.canGenerateDailyRollup == true)
+        #expect(decoded.dailyRollupGenerating == false)
+        let span = try #require(decoded.spans.first)
+        #expect(span.slices.count == 2)
+        #expect(span.slices[0].recordId == firstId)
+        #expect(span.slices[1].recordId == secondId)
+        #expect(span.slices[1].jumpCommand == .openSource(recordId: secondId, segmentId: "S1"))
+
+        let review = try #require(decoded.dailyReview)
+        #expect(review.mode == "ai")
+        #expect(review.isStale == true)
+        #expect(review.highlightItems.count == 2)
+        let citedSource = try #require(review.highlightItems[0].sources.first)
+        #expect(citedSource.recordId == firstId)
+        #expect(citedSource.segmentId == "S1")
+
+        _ = AllDayEventSpanCard(span: span, store: store).body
+        _ = AllDayReviewColumn(allDay: decoded, store: store).body
+
+        store.send(span.slices[1].jumpCommand)
+        #expect(store.snapshot.selectedRecordId == secondId)
+        #expect(store.snapshot.focusSegmentId == "S1")
+
+        store.send(.openSource(recordId: citedSource.recordId, segmentId: citedSource.segmentId))
+        #expect(store.snapshot.selectedRecordId == firstId)
+        #expect(store.snapshot.focusSegmentId == "S1")
+
+        let encodedCmd = try JSONEncoder().encode(HostCommand.generateDailyRollup(date: "2026-11-15"))
+        let cmdObj = try #require(JSONSerialization.jsonObject(with: encodedCmd) as? [String: Any])
+        #expect(cmdObj["type"] as? String == "generate_daily_rollup")
+        #expect(cmdObj["date"] as? String == "2026-11-15")
+    }
 }

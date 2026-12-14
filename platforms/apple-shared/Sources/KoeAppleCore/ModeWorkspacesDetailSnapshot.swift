@@ -1,5 +1,32 @@
 import Foundation
 
+public struct AllDayEventSliceSnapshot: Codable, Equatable, Identifiable, Sendable {
+    public let recordId: String
+    public let startEpochSec: UInt64
+    public let endEpochSec: UInt64
+    public let durationMs: UInt64
+    public let title: String
+    public let segmentCount: Int
+    public let firstSegment: SourceSnapshot?
+
+    public var id: String { recordId }
+
+    public var timeRangeLabel: String {
+        let start = Date(timeIntervalSince1970: Double(startEpochSec))
+            .formatted(.dateTime.hour().minute())
+        let end = Date(timeIntervalSince1970: Double(endEpochSec))
+            .formatted(.dateTime.hour().minute())
+        return "\(start)–\(end)"
+    }
+
+    public var jumpCommand: HostCommand {
+        if let first = firstSegment {
+            return .openSource(recordId: first.recordId, segmentId: first.segmentId)
+        }
+        return .selectRecord(recordId: recordId)
+    }
+}
+
 public struct AllDaySpanSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let kind: String
     public let id: String
@@ -9,6 +36,7 @@ public struct AllDaySpanSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let endEpochSec: UInt64
     public let durationMs: UInt64
     public let recordIds: [String]
+    public let slices: [AllDayEventSliceSnapshot]
     public let primaryRecordId: String?
     public let firstSegment: SourceSnapshot?
     public let preview: String
@@ -18,7 +46,7 @@ public struct AllDaySpanSnapshot: Codable, Equatable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case kind, id, title, recordId, startEpochSec, endEpochSec, durationMs
-        case recordIds, primaryRecordId, firstSegment, preview, summaryPoints, speakers, segmentCount
+        case recordIds, slices, primaryRecordId, firstSegment, preview, summaryPoints, speakers, segmentCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -31,6 +59,7 @@ public struct AllDaySpanSnapshot: Codable, Equatable, Identifiable, Sendable {
         endEpochSec = try c.decode(UInt64.self, forKey: .endEpochSec)
         durationMs = try c.decode(UInt64.self, forKey: .durationMs)
         recordIds = try c.decodeIfPresent([String].self, forKey: .recordIds) ?? []
+        slices = try c.decodeIfPresent([AllDayEventSliceSnapshot].self, forKey: .slices) ?? []
         primaryRecordId = try c.decodeIfPresent(String.self, forKey: .primaryRecordId)
         firstSegment = try c.decodeIfPresent(SourceSnapshot.self, forKey: .firstSegment)
         preview = try c.decodeIfPresent(String.self, forKey: .preview) ?? ""
@@ -71,10 +100,57 @@ public struct AllDayDecisionSnapshot: Codable, Equatable, Identifiable, Sendable
     public let sources: [SourceSnapshot]
 }
 
+public struct AllDayDailyReviewHighlightSnapshot: Codable, Equatable, Identifiable, Sendable {
+    public let text: String
+    public let sources: [SourceSnapshot]
+
+    public var id: String {
+        let anchor = sources.first.map { "\($0.recordId):\($0.segmentId)" } ?? ""
+        return "\(text)|\(anchor)"
+    }
+}
+
 public struct AllDayDailyReviewSnapshot: Codable, Equatable, Sendable {
     public let overview: String
     public let highlights: [String]
+    public let highlightItems: [AllDayDailyReviewHighlightSnapshot]
     public let sources: [SourceSnapshot]
+    public let mode: String
+    public let isStale: Bool
+    public let statusNote: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case overview, highlights, highlightItems, sources, mode, isStale, statusNote
+    }
+
+    public init(
+        overview: String,
+        highlights: [String],
+        highlightItems: [AllDayDailyReviewHighlightSnapshot] = [],
+        sources: [SourceSnapshot],
+        mode: String = "slices",
+        isStale: Bool = false,
+        statusNote: String? = nil
+    ) {
+        self.overview = overview
+        self.highlights = highlights
+        self.highlightItems = highlightItems
+        self.sources = sources
+        self.mode = mode
+        self.isStale = isStale
+        self.statusNote = statusNote
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        overview = try c.decode(String.self, forKey: .overview)
+        highlights = try c.decodeIfPresent([String].self, forKey: .highlights) ?? []
+        highlightItems = try c.decodeIfPresent([AllDayDailyReviewHighlightSnapshot].self, forKey: .highlightItems) ?? []
+        sources = try c.decodeIfPresent([SourceSnapshot].self, forKey: .sources) ?? []
+        mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "slices"
+        isStale = try c.decodeIfPresent(Bool.self, forKey: .isStale) ?? false
+        statusNote = try c.decodeIfPresent(String.self, forKey: .statusNote)
+    }
 }
 
 public struct AllDayWorkspaceSnapshot: Codable, Equatable, Sendable {
@@ -95,11 +171,14 @@ public struct AllDayWorkspaceSnapshot: Codable, Equatable, Sendable {
     public let reviewMemories: [WorkspaceSourcedItemSnapshot]
     public let reviewDecisions: [AllDayDecisionSnapshot]
     public let dailyReview: AllDayDailyReviewSnapshot?
+    public let canGenerateDailyRollup: Bool
+    public let dailyRollupGenerating: Bool
 
     private enum CodingKeys: String, CodingKey {
         case isActive, canStart, isPaused, canPause, canResume, sourceLabel
         case selectedDate, availableDates, totalRecordedMs, eventCount, pauseCount, gapCount
         case spans, reviewTasks, reviewMemories, reviewDecisions, dailyReview
+        case canGenerateDailyRollup, dailyRollupGenerating
     }
 
     public init(
@@ -119,7 +198,9 @@ public struct AllDayWorkspaceSnapshot: Codable, Equatable, Sendable {
         reviewTasks: [WorkspaceSourcedItemSnapshot],
         reviewMemories: [WorkspaceSourcedItemSnapshot],
         reviewDecisions: [AllDayDecisionSnapshot],
-        dailyReview: AllDayDailyReviewSnapshot?
+        dailyReview: AllDayDailyReviewSnapshot?,
+        canGenerateDailyRollup: Bool = false,
+        dailyRollupGenerating: Bool = false
     ) {
         self.isActive = isActive
         self.canStart = canStart
@@ -138,6 +219,8 @@ public struct AllDayWorkspaceSnapshot: Codable, Equatable, Sendable {
         self.reviewMemories = reviewMemories
         self.reviewDecisions = reviewDecisions
         self.dailyReview = dailyReview
+        self.canGenerateDailyRollup = canGenerateDailyRollup
+        self.dailyRollupGenerating = dailyRollupGenerating
     }
 
     public init(from decoder: Decoder) throws {
@@ -159,6 +242,8 @@ public struct AllDayWorkspaceSnapshot: Codable, Equatable, Sendable {
         reviewMemories = try c.decode([WorkspaceSourcedItemSnapshot].self, forKey: .reviewMemories)
         reviewDecisions = try c.decode([AllDayDecisionSnapshot].self, forKey: .reviewDecisions)
         dailyReview = try c.decodeIfPresent(AllDayDailyReviewSnapshot.self, forKey: .dailyReview)
+        canGenerateDailyRollup = try c.decodeIfPresent(Bool.self, forKey: .canGenerateDailyRollup) ?? false
+        dailyRollupGenerating = try c.decodeIfPresent(Bool.self, forKey: .dailyRollupGenerating) ?? false
     }
 
     public static let empty = AllDayWorkspaceSnapshot(
@@ -178,7 +263,9 @@ public struct AllDayWorkspaceSnapshot: Codable, Equatable, Sendable {
         reviewTasks: [],
         reviewMemories: [],
         reviewDecisions: [],
-        dailyReview: nil
+        dailyReview: nil,
+        canGenerateDailyRollup: false,
+        dailyRollupGenerating: false
     )
 }
 
