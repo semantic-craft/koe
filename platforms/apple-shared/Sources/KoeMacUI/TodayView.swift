@@ -276,7 +276,6 @@ struct TodayView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Today.pendingActionsSection)
-        .accessibilityValue("\(pending.count)")
     }
 }
 
@@ -333,7 +332,6 @@ struct TodayTimeline: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Today.timelineSection)
-        .accessibilityValue("\(today.count)")
     }
 
     private func timelineRow(_ record: RecordSnapshot) -> some View {

@@ -162,12 +162,10 @@ public struct AllDayWorkspaceView: View {
                             .font(.system(size: AppFontSizes.xs))
                             .toggleStyle(.checkbox)
                             .accessibilityIdentifier(KoeAccessibilityID.AllDay.exportIncludeAnalysisToggle)
-                            .accessibilityValue(includeAnalysis ? "enabled" : "disabled")
                         Toggle("附带来源标签", isOn: $includeSources)
                             .font(.system(size: AppFontSizes.xs))
                             .toggleStyle(.checkbox)
                             .accessibilityIdentifier(KoeAccessibilityID.AllDay.exportIncludeSourcesToggle)
-                            .accessibilityValue(includeSources ? "enabled" : "disabled")
                         HStack {
                             Spacer()
                             KoeActionButton("导出 Markdown", systemImage: "square.and.arrow.up", isPrimary: true) {
@@ -232,6 +230,5 @@ public struct AllDayWorkspaceView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.AllDay.timelineSection)
-        .accessibilityValue("\(allDay.spans.count)")
     }
 }

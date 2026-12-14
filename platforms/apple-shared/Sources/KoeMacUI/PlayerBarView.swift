@@ -62,7 +62,6 @@ public struct PlayerBarView: View {
                     .tint(AppColors.brandAccent)
                     .accessibilityLabel("播放位置")
                     .accessibilityIdentifier(KoeAccessibilityID.Player.seekSlider)
-                    .accessibilityValue(TimeLabel.duration(playback.positionMs))
 
                 Text(TimeLabel.duration(nav.detailDurationMs))
                     .font(.system(size: AppFontSizes.xs))
@@ -75,7 +74,6 @@ public struct PlayerBarView: View {
             .overlay(alignment: .top) { Rectangle().fill(AppColors.border).frame(height: 1) }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(KoeAccessibilityID.Player.bar)
-            .accessibilityValue(playback.isPlaying ? "playing" : "paused")
         }
     }
 }

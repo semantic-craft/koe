@@ -75,7 +75,6 @@ public struct AppUpdateSettingsCard: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Settings.appUpdateCard)
-        .accessibilityValue(update.phase)
     }
 
     private func availableReleaseDetails(_ update: AppUpdateSnapshot) -> some View {

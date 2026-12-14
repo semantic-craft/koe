@@ -126,7 +126,6 @@ struct AskView: View {
                 .background(AppColors.bgPanel)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier(KoeAccessibilityID.Ask.sourcesPanel)
-                .accessibilityValue("\(latestSources.count)")
             }
         }
         .accessibilityElement(children: .contain)
@@ -204,7 +203,6 @@ struct AskView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Ask.message(message.id))
-        .accessibilityValue(message.role)
     }
 
     private func submit() {

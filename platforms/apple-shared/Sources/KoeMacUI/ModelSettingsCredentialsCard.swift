@@ -43,7 +43,7 @@ struct ModelSettingsCredentialsCard: View {
                     .background(AppColors.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: AppRadii.control))
                 }
 
-                DisclosureGroup("高级：自定义 OpenAI 兼容或本机 localhost 服务", isExpanded: $showAdvancedEndpoints) {
+                DisclosureGroup(isExpanded: $showAdvancedEndpoints) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(alignment: .top, spacing: 12) {
                             VStack(alignment: .leading, spacing: 6) {
@@ -72,11 +72,12 @@ struct ModelSettingsCredentialsCard: View {
                             .foregroundStyle(AppColors.textMuted)
                     }
                     .padding(.top, 10)
+                } label: {
+                    Text("高级：自定义 OpenAI 兼容或本机 localhost 服务")
+                        .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsAdvancedDisclosure)
                 }
                 .font(.system(size: AppFontSizes.xs))
                 .foregroundStyle(AppColors.textSecondary)
-                .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsAdvancedDisclosure)
-                .accessibilityValue(showAdvancedEndpoints ? "expanded" : "collapsed")
             }
         }
         .accessibilityElement(children: .contain)

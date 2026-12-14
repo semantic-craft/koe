@@ -127,12 +127,10 @@ struct QuickNoteCardInspectorView: View {
                                 .font(.system(size: AppFontSizes.xs))
                                 .toggleStyle(.checkbox)
                                 .accessibilityIdentifier(KoeAccessibilityID.QuickNote.exportIncludeAnalysisToggle)
-                                .accessibilityValue(includeAnalysis ? "enabled" : "disabled")
                             Toggle("附带来源标签", isOn: $includeSources)
                                 .font(.system(size: AppFontSizes.xs))
                                 .toggleStyle(.checkbox)
                                 .accessibilityIdentifier(KoeAccessibilityID.QuickNote.exportIncludeSourcesToggle)
-                                .accessibilityValue(includeSources ? "enabled" : "disabled")
                             HStack {
                                 Spacer()
                                 KoeActionButton("导出", systemImage: "square.and.arrow.up", isPrimary: true) {
@@ -394,6 +392,5 @@ struct WorkspaceReviewItemRow: View {
         .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Review.workspaceItemRow(item.id))
-        .accessibilityValue(item.completed ? "completed" : item.state)
     }
 }

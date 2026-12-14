@@ -96,7 +96,6 @@ struct TextServiceSettingsCard: View {
                         .toggleStyle(.switch)
                         .accessibilityLabel("纪要与问答启用深度思考")
                         .accessibilityIdentifier(KoeAccessibilityID.Settings.textServiceThinkingToggle)
-                        .accessibilityValue(draft.enableThinking ? "enabled" : "disabled")
                 }
             }
         }

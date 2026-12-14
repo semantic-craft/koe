@@ -266,7 +266,6 @@ struct RecordSelectionControlStrip: View {
         .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Records.selectionStrip)
-        .accessibilityValue("\(selectedCount)")
     }
 }
 

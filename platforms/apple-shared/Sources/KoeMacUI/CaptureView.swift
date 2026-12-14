@@ -230,9 +230,9 @@ public struct CaptureView: View {
                     Spacer()
                 }
                 .contentShape(Rectangle())
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier(KoeAccessibilityID.Capture.djiDisclosure)
             }
-            .accessibilityIdentifier(KoeAccessibilityID.Capture.djiDisclosure)
-            .accessibilityValue(showSecondaryDji ? "expanded" : "collapsed")
         }
     }
 

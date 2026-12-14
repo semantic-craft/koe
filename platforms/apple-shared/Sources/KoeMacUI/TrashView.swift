@@ -37,7 +37,6 @@ struct TrashView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Trash.page)
-        .accessibilityValue("\(trashRecords.count)")
         .onChange(of: trashRecords) { _, items in
             if let target = purgeTarget, !items.contains(where: { $0.id == target.id }) {
                 purgeTarget = nil

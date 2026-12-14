@@ -51,6 +51,8 @@ MENUBAR_STATUS_CONST_PATTERN = re.compile(
     re.DOTALL,
 )
 SET_AX_ID_CALL_PATTERN = re.compile(r'setAccessibilityIdentifier\s*\(\s*([^)]+)\s*\)')
+DISCLOSURE_GROUP_START_PATTERN = re.compile(r'\bDisclosureGroup\b')
+CONTAIN_ELEMENT_PATTERN = re.compile(r'\.accessibilityElement\s*\(\s*children:\s*\.contain\s*\)')
 
 
 def strip_swift_comments(source: str) -> str:
@@ -96,6 +98,112 @@ def strip_swift_comments(source: str) -> str:
             out.append(ch)
             i += 1
     return ''.join(out)
+
+
+def _skip_balanced(source: str, start: int, open_ch: str, close_ch: str) -> int:
+    """Return index immediately after the matching close_ch, respecting strings."""
+    n = len(source)
+    depth = 0
+    i = start
+    in_string = False
+    while i < n:
+        ch = source[i]
+        if in_string:
+            if ch == '\\' and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _skip_ws(source: str, i: int) -> int:
+    n = len(source)
+    while i < n and source[i].isspace():
+        i += 1
+    return i
+
+
+def _extract_chained_modifiers(source: str, start: int) -> str:
+    """Collect dot-chained SwiftUI modifiers attached directly after a view expression."""
+    n = len(source)
+    i = _skip_ws(source, start)
+    begin = i
+    while i < n and source[i] == '.':
+        i += 1
+        while i < n and (source[i].isalnum() or source[i] == '_'):
+            i += 1
+        ws_after_name = _skip_ws(source, i)
+        if ws_after_name < n and source[ws_after_name] == '(':
+            i = _skip_balanced(source, ws_after_name, '(', ')')
+            ws_after_paren = _skip_ws(source, i)
+            if ws_after_paren < n and source[ws_after_paren] == '{':
+                i = _skip_balanced(source, ws_after_paren, '{', '}')
+        elif ws_after_name < n and source[ws_after_name] == '{':
+            i = _skip_balanced(source, ws_after_name, '{', '}')
+        else:
+            i = ws_after_name
+        i = _skip_ws(source, i)
+    return source[begin:i]
+
+
+def check_disclosure_group_and_container_ax_rules(root: Path) -> list[str]:
+    problems: list[str] = []
+    ui_dir = root / MAC_UI_DIR_REL
+    if not ui_dir.is_dir():
+        return [f'{MAC_UI_DIR_REL}: missing KoeMacUI directory']
+
+    for path in sorted(ui_dir.glob('*.swift')):
+        if path.name == 'AccessibilityIDs.swift':
+            continue
+        cleaned = strip_swift_comments(path.read_text(encoding='utf-8'))
+        rel = path.relative_to(root)
+
+        for match in DISCLOSURE_GROUP_START_PATTERN.finditer(cleaned):
+            pos = _skip_ws(cleaned, match.end())
+            matched_group = False
+            if pos < len(cleaned) and cleaned[pos] == '(':
+                pos = _skip_balanced(cleaned, pos, '(', ')')
+                pos = _skip_ws(cleaned, pos)
+                matched_group = True
+            if pos < len(cleaned) and cleaned[pos] == '{':
+                pos = _skip_balanced(cleaned, pos, '{', '}')
+                pos = _skip_ws(cleaned, pos)
+                matched_group = True
+                if cleaned.startswith('label:', pos):
+                    pos = _skip_ws(cleaned, pos + len('label:'))
+                    if pos < len(cleaned) and cleaned[pos] == '{':
+                        pos = _skip_balanced(cleaned, pos, '{', '}')
+            if not matched_group:
+                continue
+            modifiers = _extract_chained_modifiers(cleaned, pos)
+            if '.accessibilityIdentifier(' in modifiers or '.accessibilityValue(' in modifiers:
+                line_no = cleaned.count('\n', 0, match.start()) + 1
+                problems.append(
+                    f'{rel}:{line_no}: DisclosureGroup must not carry direct .accessibilityIdentifier/.accessibilityValue '
+                    f'(attach .accessibilityIdentifier to its label view instead so expanded children keep their own IDs)'
+                )
+
+        for match in CONTAIN_ELEMENT_PATTERN.finditer(cleaned):
+            modifiers = _extract_chained_modifiers(cleaned, match.end())
+            if '.accessibilityValue(' in modifiers:
+                line_no = cleaned.count('\n', 0, match.start()) + 1
+                problems.append(
+                    f'{rel}:{line_no}: .accessibilityElement(children: .contain) container must not attach dead .accessibilityValue'
+                )
+
+    return problems
 
 
 def check_registry_uniqueness_and_legacy_ids(root: Path) -> list[str]:
@@ -225,6 +333,7 @@ def check_all_accessibility_contracts(root: Path) -> list[str]:
     return [
         *check_registry_uniqueness_and_legacy_ids(root),
         *check_no_raw_string_identifiers_and_view_coverage(root),
+        *check_disclosure_group_and_container_ax_rules(root),
         *check_stateful_accessibility_values(root),
         *check_menubar_status_identifier_contract(root),
     ]
@@ -287,6 +396,59 @@ class UiAccessibilityContractsTest(unittest.TestCase):
             problems = check_no_raw_string_identifiers_and_view_coverage(root)
             self.assertTrue(any('UncoveredView.swift' in p for p in problems), problems)
             self.assertFalse(any('InfoTip.swift' in p for p in problems), problems)
+
+    def test_rejects_disclosure_group_direct_accessibility_identifier_and_container_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(
+                root,
+                MAC_UI_DIR_REL / 'GoodDisclosure.swift',
+                'struct GoodDisclosure {\n'
+                '    var body: some View {\n'
+                '        DisclosureGroup(isExpanded: $open) {\n'
+                '            TextField("x", text: $t).accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsCustomChatEndpointField)\n'
+                '        } label: {\n'
+                '            Text("Advanced").accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsAdvancedDisclosure)\n'
+                '        }\n'
+                '    }\n'
+                '}\n',
+            )
+            self._write(
+                root,
+                MAC_UI_DIR_REL / 'BadDisclosure.swift',
+                'struct BadDisclosure {\n'
+                '    var body: some View {\n'
+                '        DisclosureGroup("Advanced", isExpanded: $open) {\n'
+                '            TextField("x", text: $t)\n'
+                '        }\n'
+                '        .font(.caption)\n'
+                '        .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsAdvancedDisclosure)\n'
+                '        VStack { Text("hi") }\n'
+                '            .accessibilityElement(children: .contain)\n'
+                '            .accessibilityIdentifier(KoeAccessibilityID.Today.timelineSection)\n'
+                '            .accessibilityValue("3")\n'
+                '    }\n'
+                '}\n',
+            )
+            self._write(
+                root,
+                MAC_UI_DIR_REL / 'BadTrailingDisclosure.swift',
+                'struct BadTrailingDisclosure {\n'
+                '    var body: some View {\n'
+                '        DisclosureGroup {\n'
+                '            Toggle("x", isOn: $flag)\n'
+                '        } label: {\n'
+                '            Text("More")\n'
+                '        }\n'
+                '        .accessibilityIdentifier(KoeAccessibilityID.Dji.moreReceiverDisclosure)\n'
+                '    }\n'
+                '}\n',
+            )
+            problems = check_disclosure_group_and_container_ax_rules(root)
+            self.assertFalse(any('GoodDisclosure.swift' in p for p in problems), problems)
+            self.assertTrue(any('BadDisclosure.swift' in p and 'DisclosureGroup' in p for p in problems), problems)
+            self.assertTrue(any('BadTrailingDisclosure.swift' in p and 'DisclosureGroup' in p for p in problems), problems)
+            self.assertTrue(any('BadDisclosure.swift' in p and 'contain' in p for p in problems), problems)
 
     def test_rejects_missing_stateful_accessibility_values_and_menubar_mismatch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

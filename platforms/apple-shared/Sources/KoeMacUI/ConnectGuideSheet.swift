@@ -124,7 +124,6 @@ public struct ConnectGuideSheet: View {
         .tint(AppColors.brandAccent)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Device.connectGuideSheet)
-        .accessibilityValue(device.guide?.mode ?? "closed")
     }
 
     private func connectGuideContent(_ guide: DeviceGuideSnapshot) -> some View {

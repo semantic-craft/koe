@@ -21,12 +21,10 @@ struct DjiHardwareSettingsSection: View {
                     get: { dji.autoImportEnabled }, set: { store.configureDji(DjiConfigPatch(autoImport: $0)) }
                 ))
                 .accessibilityIdentifier(KoeAccessibilityID.Dji.autoImportToggle)
-                .accessibilityValue(dji.autoImportEnabled ? "enabled" : "disabled")
                 Toggle("2TX 离仓自动双人立体声", isOn: Binding(
                     get: { dji.autoStereoOnDualTx }, set: { store.configureDji(DjiConfigPatch(autoStereoOnDualTx: $0)) }
                 ))
                 .accessibilityIdentifier(KoeAccessibilityID.Dji.autoStereoToggle)
-                .accessibilityValue(dji.autoStereoOnDualTx ? "enabled" : "disabled")
                 if let primary = onlineTransmitters.first(where: { $0.slot + 1 == dji.primaryTxSlot }) ?? onlineTransmitters.first {
                     sharedRecordingControls(primary)
                     ForEach(onlineTransmitters, id: \.slot) { tx in
@@ -38,13 +36,15 @@ struct DjiHardwareSettingsSection: View {
                         .foregroundStyle(AppColors.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                DisclosureGroup("更多接收器设置") {
+                DisclosureGroup {
                     channelModeControl
                     primaryTxSlotControl
                     noiseCancellationControl
                     micLedPrivacyControl
+                } label: {
+                    Text("更多接收器设置")
+                        .accessibilityIdentifier(KoeAccessibilityID.Dji.moreReceiverDisclosure)
                 }
-                .accessibilityIdentifier(KoeAccessibilityID.Dji.moreReceiverDisclosure)
                 if let hint = dji.statusHint, !hint.isEmpty {
                     Text(hint)
                         .font(.system(size: AppFontSizes.xs))
@@ -68,9 +68,9 @@ struct DjiHardwareSettingsSection: View {
                 Spacer()
             }
             .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier(KoeAccessibilityID.Dji.settingsDisclosure)
         }
-        .accessibilityIdentifier(KoeAccessibilityID.Dji.settingsDisclosure)
-        .accessibilityValue(isExpanded ? "expanded" : "collapsed")
     }
 
     static func channelModeBadge(_ mode: String) -> String {
@@ -133,7 +133,6 @@ struct DjiHardwareSettingsSection: View {
             .font(.system(size: AppFontSizes.xs))
             .disabled(!dji.connected || dji.rxChannelMode == nil || isRecordingLocked)
             .accessibilityIdentifier(KoeAccessibilityID.Dji.safetyTrackToggle)
-            .accessibilityValue(dji.rxSafetyTrack ? "enabled" : "disabled")
             if isRecordingLocked {
                 Text("录音进行中不可切换声道模式或安全轨，请先结束当前录音。")
                     .font(.system(size: AppFontSizes.xs))
@@ -202,7 +201,6 @@ struct DjiHardwareSettingsSection: View {
         .font(.system(size: AppFontSizes.xs))
         .disabled(!dji.connected || onlineTransmitters.isEmpty)
         .accessibilityIdentifier(KoeAccessibilityID.Dji.micLedPrivacyToggle)
-        .accessibilityValue(dji.micLedOff ? "enabled" : "disabled")
     }
 
     private func remoteRecordingControl(_ tx: DjiTransmitterSnapshot) -> some View {
@@ -242,7 +240,6 @@ struct DjiHardwareSettingsSection: View {
             ))
             .font(.system(size: AppFontSizes.xs))
             .accessibilityIdentifier(KoeAccessibilityID.Dji.txFloat32Toggle)
-            .accessibilityValue(tx.float32Recording ? "enabled" : "disabled")
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("自动内录策略")
@@ -276,7 +273,6 @@ struct DjiHardwareSettingsSection: View {
             ))
             .font(.system(size: AppFontSizes.xs))
             .accessibilityIdentifier(KoeAccessibilityID.Dji.txLowBatteryAutoRecordToggle)
-            .accessibilityValue(tx.lowBatteryAutoRecord ? "enabled" : "disabled")
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)

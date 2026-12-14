@@ -160,7 +160,6 @@ private struct DjiSafeCleanConfirmSheet: View {
         .tint(AppColors.brandAccent)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Dji.cleanConfirmSheet)
-        .accessibilityValue("step_\(step)")
     }
 }
 
@@ -206,7 +205,6 @@ struct DjiDeviceDetails: View {
                         .foregroundStyle(AppColors.textPrimary)
                 }
                 .accessibilityIdentifier(KoeAccessibilityID.Dji.txQuickNoteSyncToggle)
-                .accessibilityValue(dji.txQuickNoteSyncEnabled ? "enabled" : "disabled")
                 Text("桌面空闲且接收器就绪时，短按 TX 内录键启停随心闪记；不打断进行中的会议或全天听记。")
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textMuted)
@@ -280,7 +278,6 @@ struct DjiDeviceDetails: View {
         .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Dji.transmitterCard(tx.slot))
-        .accessibilityValue(tx.internalRecording ? "recording" : (tx.charging ? "charging" : "ready"))
     }
 
     private func volumeRow(_ volume: DjiVolumeSnapshot) -> some View {
@@ -332,6 +329,5 @@ struct DjiDeviceDetails: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Dji.volumeRow(volume.volumeId))
-        .accessibilityValue("\(volume.wavCount)")
     }
 }

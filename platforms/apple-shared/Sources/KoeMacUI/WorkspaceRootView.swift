@@ -195,6 +195,5 @@ private struct UndoTrashBar: View {
         .overlay(alignment: .top) { Rectangle().fill(AppColors.border).frame(height: 1) }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Workspace.undoTrashBar)
-        .accessibilityValue("\(undo.count)")
     }
 }

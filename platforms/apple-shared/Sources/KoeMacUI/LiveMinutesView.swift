@@ -183,12 +183,10 @@ public struct LiveMinutesView: View {
                                 .font(.system(size: AppFontSizes.xs))
                                 .toggleStyle(.checkbox)
                                 .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.exportIncludeAnalysisToggle)
-                                .accessibilityValue(includeAnalysis ? "enabled" : "disabled")
                             Toggle("附带来源标签", isOn: $includeSources)
                                 .font(.system(size: AppFontSizes.xs))
                                 .toggleStyle(.checkbox)
                                 .accessibilityIdentifier(KoeAccessibilityID.LiveMinutes.exportIncludeSourcesToggle)
-                                .accessibilityValue(includeSources ? "enabled" : "disabled")
                             HStack {
                                 Spacer()
                                 KoeActionButton("导出 Markdown", systemImage: "square.and.arrow.up", isPrimary: true) {

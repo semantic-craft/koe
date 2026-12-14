@@ -221,8 +221,6 @@ public struct SidebarView: View {
                         .font(.system(size: AppFontSizes.xs, weight: selected ? .medium : .regular))
                         .foregroundStyle(selected ? AppColors.textPrimary : AppColors.textMuted)
                         .monospacedDigit()
-                        .accessibilityIdentifier(KoeAccessibilityID.Sidebar.navBadge(dest.rawValue))
-                        .accessibilityValue("\(count)")
                 }
             }
             .font(.system(size: AppFontSizes.sm, weight: selected ? .semibold : .regular))

@@ -11,8 +11,10 @@ private struct AXSnapshotNode: Sendable {
     let role: String
     let identifier: String
     let value: String?
+    let description: String?
 }
 
+@MainActor
 private enum SelfProcessAXReader {
     static func snapshotWindows(pid: pid_t) -> (error: AXError, nodes: [AXSnapshotNode]) {
         let appElement = AXUIElementCreateApplication(pid)
@@ -28,14 +30,57 @@ private enum SelfProcessAXReader {
         return (.success, nodes)
     }
 
+    static func pressElement(pid: pid_t, identifier: String) -> Bool {
+        var pressed = false
+        let mainRunLoop = CFRunLoopGetMain()
+        // AppKit's AX press handler calls CFRunLoopStop(main); isolate it in a nested mode so Swift Testing does not exit(0) early.
+        CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.defaultMode.rawValue) {
+            let appElement = AXUIElementCreateApplication(pid)
+            var rawWindows: AnyObject?
+            let err = AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &rawWindows)
+            if err == .success, let windows = rawWindows as? [AXUIElement] {
+                for window in windows {
+                    if let hit = findElement(window, identifier: identifier) {
+                        pressed = AXUIElementPerformAction(hit, kAXPressAction as CFString) == .success
+                        break
+                    }
+                }
+            }
+            CFRunLoopStop(mainRunLoop)
+        }
+        CFRunLoopWakeUp(mainRunLoop)
+        _ = CFRunLoopRunInMode(.defaultMode, 1.0, false)
+        return pressed
+    }
+
+    private static func findElement(_ element: AXUIElement, identifier: String) -> AXUIElement? {
+        var idObj: AnyObject?
+        _ = AXUIElementCopyAttributeValue(element, kAXIdentifierAttribute as CFString, &idObj)
+        if (idObj as? String) == identifier {
+            return element
+        }
+        var childrenObj: AnyObject?
+        _ = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenObj)
+        if let children = childrenObj as? [AXUIElement] {
+            for child in children {
+                if let hit = findElement(child, identifier: identifier) {
+                    return hit
+                }
+            }
+        }
+        return nil
+    }
+
     private static func collect(_ element: AXUIElement, into out: inout [AXSnapshotNode]) {
         var roleObj: AnyObject?
         var idObj: AnyObject?
         var valueObj: AnyObject?
+        var descObj: AnyObject?
         var childrenObj: AnyObject?
         _ = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleObj)
         _ = AXUIElementCopyAttributeValue(element, kAXIdentifierAttribute as CFString, &idObj)
         _ = AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueObj)
+        _ = AXUIElementCopyAttributeValue(element, kAXDescriptionAttribute as CFString, &descObj)
         _ = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenObj)
 
         let role = (roleObj as? String) ?? ""
@@ -45,8 +90,9 @@ private enum SelfProcessAXReader {
             if let num = raw as? NSNumber { return num.stringValue }
             return nil
         }
+        let description = descObj as? String
         if !identifier.isEmpty {
-            out.append(AXSnapshotNode(role: role, identifier: identifier, value: value))
+            out.append(AXSnapshotNode(role: role, identifier: identifier, value: value, description: description))
         }
         if let children = childrenObj as? [AXUIElement] {
             for child in children {
@@ -56,7 +102,7 @@ private enum SelfProcessAXReader {
     }
 }
 
-@Suite("KoeMacUI accessibility identifier registry and AX tree contracts")
+@Suite("KoeMacUI accessibility identifier registry and AX tree contracts", .serialized)
 struct AccessibilityContractsTests {
     @MainActor
     private static var didFinishLaunching = false
@@ -106,11 +152,10 @@ struct AccessibilityContractsTests {
         #expect(KoeAccessibilityID.MenuBar.statusButton == "koe.menubar.status")
     }
 
-    @Test("Dynamic accessibility ID builders produce deterministic expected identifiers")
-    func dynamicIDBuildersAreDeterministic() {
+    @Test("Dynamic accessibility ID builders are deterministic and collision-free")
+    func dynamicIDBuildersAreDeterministicAndCollisionFree() {
         for section in HostSection.allCases {
             #expect(KoeAccessibilityID.Sidebar.navItem(section.rawValue) == "koe.sidebar.nav.\(section.rawValue)")
-            #expect(KoeAccessibilityID.Sidebar.navBadge(section.rawValue) == "koe.sidebar.nav-badge.\(section.rawValue)")
         }
 
         #expect(KoeAccessibilityID.Records.row("rec-42") == "koe.records.row.rec-42")
@@ -118,8 +163,6 @@ struct AccessibilityContractsTests {
         #expect(KoeAccessibilityID.RecordDetail.highlightChip("S12") == "record-detail-highlight-chip-S12")
         #expect(KoeAccessibilityID.RecordDetail.tab("transcript") == "koe.record-detail.tab.transcript")
         #expect(KoeAccessibilityID.Transcript.segmentCard("S1") == "koe.transcript.segment.S1")
-        #expect(KoeAccessibilityID.QuickNote.filterProject("产品 规划") == "koe.quick-note.filter.project.产品-规划")
-        #expect(KoeAccessibilityID.QuickNote.filterProject("   ") == "koe.quick-note.filter.project.unnamed")
         #expect(KoeAccessibilityID.Ask.scopeRecordButton("rec-9") == "koe.ask.scope.record.rec-9")
         #expect(KoeAccessibilityID.Review.taskCompleteButton("task-1") == "koe.review.task-complete.task-1")
         #expect(KoeAccessibilityID.Capture.offlineFileRow(7) == "koe.capture.offline-file.7")
@@ -127,48 +170,41 @@ struct AccessibilityContractsTests {
         #expect(KoeAccessibilityID.Dji.transmitterCard(0) == "koe.dji.transmitter.1")
         #expect(KoeAccessibilityID.Dji.txRemoteRecordButton(1) == "koe.dji.settings.tx-remote-record.2")
         #expect(KoeAccessibilityID.Common.sourceLink(recordId: "r1", segmentId: "s2") == "koe.common.source-link.r1.s2")
+
+        let spaceProject = KoeAccessibilityID.QuickNote.filterProject("Product Alpha")
+        let dashProject = KoeAccessibilityID.QuickNote.filterProject("Product-Alpha")
+        let emptyProject = KoeAccessibilityID.QuickNote.filterProject("")
+        let blankProject = KoeAccessibilityID.QuickNote.filterProject("   ")
+        let unnamedProject = KoeAccessibilityID.QuickNote.filterProject("unnamed")
+        let percentProject = KoeAccessibilityID.QuickNote.filterProject("%empty")
+        let cjkSpace = KoeAccessibilityID.QuickNote.filterProject("产品 规划")
+        let cjkDash = KoeAccessibilityID.QuickNote.filterProject("产品-规划")
+        let distinctTokens = [
+            spaceProject,
+            dashProject,
+            emptyProject,
+            blankProject,
+            unnamedProject,
+            percentProject,
+            cjkSpace,
+            cjkDash,
+        ]
+        #expect(Set(distinctTokens).count == distinctTokens.count)
     }
 
     @Test("Critical KoeAccessibilityID identifiers and semantic values mount in the macOS AX tree across sections")
     @MainActor
     func criticalIdentifiersMountInMacOSAccessibilityTree() async throws {
-        let app = NSApplication.shared
-        if !Self.didFinishLaunching {
-            app.setActivationPolicy(.accessory)
-            app.finishLaunching()
-            Self.didFinishLaunching = true
-        }
-
+        ensureAppLaunched()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = HostSessionStore(workspacePath: directory.path)
         defer { store.shutdown() }
 
-        let size = NSSize(width: 1_120, height: 760)
-        let host = NSHostingView(rootView: KoeWorkspaceRootView(store: store))
-        host.sizingOptions = []
-        let window = NSWindow(
-            contentRect: NSRect(x: -16_000, y: -16_000, width: size.width, height: size.height),
-            styleMask: [.titled],
-            backing: .buffered,
-            defer: false
-        )
-        window.alphaValue = 0.01
-        window.collectionBehavior = [.ignoresCycle, .transient]
-        window.isReleasedWhenClosed = false
-        window.contentView = host
-        host.frame = NSRect(origin: .zero, size: size)
-        window.orderFront(nil)
-        defer {
-            window.orderOut(nil)
-            window.contentView = nil
-            window.close()
-        }
+        let (window, host) = makeOffscreenWindow(rootView: KoeWorkspaceRootView(store: store))
+        defer { tearDownWindow(window) }
 
-        let (probeErr, _) = await Task.detached(priority: .userInitiated) {
-            SelfProcessAXReader.snapshotWindows(pid: getpid())
-        }.value
-        if probeErr == .apiDisabled {
+        if isSelfAXApiDisabled() {
             for section in ["today", "records", "ask", "settings", "live_minutes"] {
                 store.send(.navigate(section: section))
                 host.layoutSubtreeIfNeeded()
@@ -181,6 +217,7 @@ struct AccessibilityContractsTests {
         #expect(todayNav.value == "selected")
         let recordsNav = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Sidebar.navItem("records"))
         #expect(recordsNav.value == "unselected")
+        #expect(recordsNav.description?.contains("0") == true)
         _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Workspace.root)
         _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Workspace.backButton)
         _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Today.startQuickNoteButton)
@@ -203,13 +240,278 @@ struct AccessibilityContractsTests {
         #expect(askScopeAll.value == "selected")
 
         store.send(.navigate(section: "settings"))
-        _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Settings.tabPicker)
-        let sysAudioToggle = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Capture.systemAudioToggle)
-        #expect(sysAudioToggle.value == "enabled" || sysAudioToggle.value == "disabled")
+        let settingsTabs = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Settings.tabPicker)
+        #expect(settingsTabs.value == "hardware")
+        let sysAudioBefore = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Capture.systemAudioToggle)
+        let initialEnabled = sysAudioBefore.value == "enabled"
+        #expect(sysAudioBefore.value == "enabled" || sysAudioBefore.value == "disabled")
+        store.send(.setCaptureSystemAudio(enabled: !initialEnabled))
+        let sysAudioAfter = try await waitForAXNode(
+            host: host,
+            identifier: KoeAccessibilityID.Capture.systemAudioToggle,
+            expectedValue: initialEnabled ? "disabled" : "enabled"
+        )
+        #expect(sysAudioAfter.value == (initialEnabled ? "disabled" : "enabled"))
 
         store.send(.navigate(section: "live_minutes"))
         _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.LiveMinutes.page)
         _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.LiveMinutes.startButton)
+    }
+
+    @Test("Expanded DisclosureGroup preserves distinct child AX identifiers without overwriting them")
+    @MainActor
+    func expandedDisclosureGroupsPreserveChildIdentifiers() async throws {
+        ensureAppLaunched()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+
+        let (window, host) = makeOffscreenWindow(
+            rootView: SettingsDoctorView(store: store, initialTab: .models)
+        )
+        defer { tearDownWindow(window) }
+
+        if isSelfAXApiDisabled() {
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            return
+        }
+
+        let disclosure = try await waitForAXNode(
+            host: host,
+            identifier: KoeAccessibilityID.Settings.credentialsAdvancedDisclosure,
+            expectedValue: "0"
+        )
+        #expect(disclosure.role == kAXDisclosureTriangleRole as String)
+
+        let pressed = SelfProcessAXReader.pressElement(
+            pid: getpid(),
+            identifier: KoeAccessibilityID.Settings.credentialsAdvancedDisclosure
+        )
+        #expect(pressed)
+
+        _ = try await waitForAXNode(
+            host: host,
+            identifier: KoeAccessibilityID.Settings.credentialsAdvancedDisclosure,
+            expectedValue: "1"
+        )
+        let chatField = try await waitForAXNode(
+            host: host,
+            identifier: KoeAccessibilityID.Settings.credentialsCustomChatEndpointField
+        )
+        let asrField = try await waitForAXNode(
+            host: host,
+            identifier: KoeAccessibilityID.Settings.credentialsCustomAsrEndpointField
+        )
+        #expect(chatField.role == kAXTextFieldRole as String)
+        #expect(asrField.role == kAXTextFieldRole as String)
+    }
+
+    @Test("Nested DJI DisclosureGroups expose single AXDisclosureTriangle IDs and keep child identifiers")
+    @MainActor
+    func nestedDjiDisclosureGroupsPreserveChildIdentifiers() async throws {
+        ensureAppLaunched()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+
+        let (window, host) = makeOffscreenWindow(
+            rootView: SettingsDoctorView(store: store, initialTab: .hardware)
+        )
+        defer { tearDownWindow(window) }
+
+        if isSelfAXApiDisabled() {
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            return
+        }
+
+        let djiDisclosure = try await waitForAXNode(
+            host: host,
+            identifier: KoeAccessibilityID.Capture.djiDisclosure,
+            expectedValue: "0"
+        )
+        #expect(djiDisclosure.role == kAXDisclosureTriangleRole as String)
+        #expect(SelfProcessAXReader.pressElement(pid: getpid(), identifier: KoeAccessibilityID.Capture.djiDisclosure))
+        _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Capture.djiDisclosure, expectedValue: "1")
+        let djiCard = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Capture.djiSourceCard)
+        #expect(djiCard.role == kAXButtonRole as String)
+
+        let settingsDisclosure = try await waitForAXNode(
+            host: host,
+            identifier: KoeAccessibilityID.Dji.settingsDisclosure,
+            expectedValue: "0"
+        )
+        #expect(settingsDisclosure.role == kAXDisclosureTriangleRole as String)
+        #expect(SelfProcessAXReader.pressElement(pid: getpid(), identifier: KoeAccessibilityID.Dji.settingsDisclosure))
+        let autoImport = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Dji.autoImportToggle)
+        #expect(autoImport.role == kAXCheckBoxRole as String)
+
+        let moreDisclosure = try await waitForAXNode(
+            host: host,
+            identifier: KoeAccessibilityID.Dji.moreReceiverDisclosure,
+            expectedValue: "0"
+        )
+        #expect(moreDisclosure.role == kAXDisclosureTriangleRole as String)
+        #expect(SelfProcessAXReader.pressElement(pid: getpid(), identifier: KoeAccessibilityID.Dji.moreReceiverDisclosure))
+        let channelPicker = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Dji.channelModePicker)
+        let safetyTrack = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Dji.safetyTrackToggle)
+        #expect(channelPicker.role == kAXRadioGroupRole as String)
+        #expect(safetyTrack.role == kAXCheckBoxRole as String)
+    }
+
+    @Test("RecordDetail highlight jump bar and PlayerBar play-pause preserve AX hierarchy and leaf values")
+    @MainActor
+    func highlightJumpBarAndPlayerBarMountDistinctAXNodesAndValues() async throws {
+        ensureAppLaunched()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+
+        let (recordId, segmentId) = try populatePlayableRecordWithHighlight(in: store)
+        store.send(.selectRecord(recordId: recordId))
+
+        let (window, host) = makeOffscreenWindow(
+            rootView: VStack(spacing: 0) {
+                RecordDetailView(store: store)
+                PlayerBarView(store: store)
+            }
+        )
+        defer { tearDownWindow(window) }
+
+        if isSelfAXApiDisabled() {
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            return
+        }
+
+        let bar = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.RecordDetail.highlightBar)
+        #expect(bar.identifier == "record-detail-highlight-bar")
+        let chip = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.RecordDetail.highlightChip(segmentId))
+        #expect(chip.role == kAXButtonRole as String)
+        #expect(chip.identifier == "record-detail-highlight-chip-\(segmentId)")
+
+        let playPaused = try await waitForAXNode(
+            host: host,
+            identifier: KoeAccessibilityID.Player.playPauseButton,
+            expectedValue: "paused"
+        )
+        #expect(playPaused.value == "paused")
+
+        store.send(.playback(isPlaying: true))
+        let playRunning = try await waitForAXNode(
+            host: host,
+            identifier: KoeAccessibilityID.Player.playPauseButton,
+            expectedValue: "playing"
+        )
+        #expect(playRunning.value == "playing")
+    }
+
+    @MainActor
+    private func ensureAppLaunched() {
+        let app = NSApplication.shared
+        if !Self.didFinishLaunching {
+            app.setActivationPolicy(.accessory)
+            app.finishLaunching()
+            Self.didFinishLaunching = true
+        }
+    }
+
+    @MainActor
+    private func makeOffscreenWindow<V: View>(rootView: V) -> (NSWindow, NSHostingView<V>) {
+        let size = NSSize(width: 1_120, height: 760)
+        let host = NSHostingView(rootView: rootView)
+        host.sizingOptions = []
+        let window = NSWindow(
+            contentRect: NSRect(x: -16_000, y: -16_000, width: size.width, height: size.height),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.alphaValue = 0.01
+        window.collectionBehavior = [.ignoresCycle, .transient]
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
+        window.orderFront(nil)
+        return (window, host)
+    }
+
+    @MainActor
+    private func tearDownWindow(_ window: NSWindow) {
+        window.orderOut(nil)
+        window.contentView = nil
+        window.close()
+    }
+
+    @MainActor
+    private func isSelfAXApiDisabled() -> Bool {
+        let (probeErr, _) = SelfProcessAXReader.snapshotWindows(pid: getpid())
+        return probeErr == .apiDisabled
+    }
+
+    @MainActor
+    private func populatePlayableRecordWithHighlight(in store: HostSessionStore) throws -> (String, String) {
+        let nowSec: UInt64 = 1_800_300_000
+        store.send(.localAsrReadiness(state: "ready", message: "就绪"), nowEpochSec: nowSec)
+        store.send(.configureSpeech(engine: "apple_speech", modelId: nil), nowEpochSec: nowSec)
+        store.send(.startCaptureMode(mode: .quickNote, stayOnPage: true), nowEpochSec: nowSec)
+        let mic = try #require(store.snapshot.microphone)
+        store.send(
+            .microphonePrepared(recordId: mic.recordId, sessionId: mic.sessionId, epoch: mic.epoch, clockNs: 1_000_000_000),
+            nowEpochSec: nowSec
+        )
+        store.send(
+            .microphoneStarted(recordId: mic.recordId, sessionId: mic.sessionId, lane: "microphone", sampleRate: 16_000),
+            nowEpochSec: nowSec
+        )
+
+        var detectedOperationId: UInt64?
+        let samples = [Int16](repeating: 400, count: 8_000)
+        for chunk in 0..<4 {
+            let seq = UInt64(chunk)
+            _ = store.ingestMicrophonePCM(
+                recordId: mic.recordId,
+                sessionId: mic.sessionId,
+                lane: "microphone",
+                sequence: seq,
+                epoch: mic.epoch,
+                capturedStartNs: 1_000_000_000 + seq * 500_000_000,
+                samples: samples,
+                nowEpochSec: nowSec
+            )
+            let rawEffects = store.drainLocalASREffectsData()
+            if detectedOperationId == nil, !rawEffects.isEmpty {
+                let effects = try LocalSpeechEffect.decodeBinary(rawEffects)
+                detectedOperationId = effects.compactMap { effect -> UInt64? in
+                    if case let .start(opId, _) = effect { return opId }
+                    return nil
+                }.first
+            }
+        }
+        let opId = try #require(detectedOperationId)
+        store.send(
+            .localAsrResult(operationId: opId, text: "确认无障碍高亮跳转芯片保持可见", startMs: 0, endMs: 1_500, isFinal: true),
+            nowEpochSec: nowSec
+        )
+        store.pollTimers(elapsedMs: 50, nowEpochSec: nowSec)
+        store.send(.captureAction(action: .end), nowEpochSec: nowSec + 1)
+        store.send(
+            .microphoneStopped(recordId: mic.recordId, sessionId: mic.sessionId, lane: "microphone", sequence: 4, epoch: mic.epoch),
+            nowEpochSec: nowSec + 1
+        )
+        _ = store.drainLocalASREffectsData()
+        store.send(.localAsrFinished(operationId: opId), nowEpochSec: nowSec + 2)
+        store.pollTimers(elapsedMs: 250, nowEpochSec: nowSec + 2)
+        store.send(.selectRecord(recordId: mic.recordId), nowEpochSec: nowSec + 2)
+
+        let detail = try #require(store.snapshot.detail)
+        let firstSegment = try #require(detail.segments.first)
+        store.send(.addHighlight(recordId: detail.id, segmentId: firstSegment.id), nowEpochSec: nowSec + 2)
+        return (detail.id, firstSegment.id)
     }
 
     @MainActor
@@ -226,9 +528,7 @@ struct AccessibilityContractsTests {
         while ContinuousClock.now < deadline {
             host.layoutSubtreeIfNeeded()
             host.displayIfNeeded()
-            let (error, nodes) = await Task.detached(priority: .userInitiated) {
-                SelfProcessAXReader.snapshotWindows(pid: pid)
-            }.value
+            let (error, nodes) = SelfProcessAXReader.snapshotWindows(pid: pid)
             lastError = error
             lastIDs = nodes.map(\.identifier)
             if let hit = nodes.first(where: { $0.identifier == identifier }) {

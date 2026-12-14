@@ -52,6 +52,5 @@ struct LiveMinutesCoverageSlotView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(id)
-        .accessibilityValue(primary)
     }
 }

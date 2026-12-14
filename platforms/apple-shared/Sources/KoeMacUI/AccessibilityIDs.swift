@@ -2,8 +2,38 @@ import Foundation
 
 public enum KoeAccessibilityID {
     private static func token(_ raw: String) -> String {
-        let joined = raw.split(whereSeparator: \.isWhitespace).joined(separator: "-")
-        return joined.isEmpty ? "unnamed" : joined
+        guard !raw.isEmpty else { return "%empty" }
+        var encoded = ""
+        encoded.reserveCapacity(raw.utf8.count)
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            let isSafeASCII = (v >= 0x30 && v <= 0x39)
+                || (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || v == 0x2D
+                || v == 0x5F
+            let isSafeUnicode = v > 0x7F
+                && !scalar.properties.isWhitespace
+                && !scalar.properties.isDefaultIgnorableCodePoint
+                && scalar.properties.generalCategory != .control
+            if isSafeASCII || isSafeUnicode {
+                encoded.unicodeScalars.append(scalar)
+            } else {
+                for byte in String(scalar).utf8 {
+                    let hi = byte >> 4
+                    let lo = byte & 0x0F
+                    encoded.append("%")
+                    encoded.append(hexDigit(hi))
+                    encoded.append(hexDigit(lo))
+                }
+            }
+        }
+        return encoded
+    }
+
+    private static func hexDigit(_ nibble: UInt8) -> Character {
+        let code: UInt8 = nibble < 10 ? (0x30 + nibble) : (0x41 + nibble - 10)
+        return Character(UnicodeScalar(code))
     }
 
     public enum Sidebar {
@@ -14,10 +44,6 @@ public enum KoeAccessibilityID {
 
         public static func navItem(_ section: String) -> String {
             "koe.sidebar.nav.\(section)"
-        }
-
-        public static func navBadge(_ section: String) -> String {
-            "koe.sidebar.nav-badge.\(section)"
         }
     }
 

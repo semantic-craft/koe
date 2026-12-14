@@ -104,7 +104,6 @@ struct ActiveCaptureBar: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(KoeAccessibilityID.Capture.activeBar)
-            .accessibilityValue(capture.phase)
         }
     }
 

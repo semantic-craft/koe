@@ -275,8 +275,8 @@ struct RecordDetailView: View {
             }
         }
         .background(AccessibilityAnchor(identifier: KoeAccessibilityID.RecordDetail.highlightBar))
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.highlightBar)
-        .accessibilityValue("\(highlights.count)")
     }
 
     private func highlightJumpChip(_ source: SourceSnapshot, isFocused: Bool) -> some View {

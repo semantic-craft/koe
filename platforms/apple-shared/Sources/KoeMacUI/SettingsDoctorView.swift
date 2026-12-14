@@ -283,7 +283,6 @@ struct RetentionAndInboxSyncSettingsCard: View {
                         .toggleStyle(.switch)
                         .accessibilityLabel("纯文字收件箱同步（.koepack v2）")
                         .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxSyncToggle)
-                        .accessibilityValue(inboxSync.enabled ? "enabled" : "disabled")
                     }
 
                     HStack(spacing: 8) {

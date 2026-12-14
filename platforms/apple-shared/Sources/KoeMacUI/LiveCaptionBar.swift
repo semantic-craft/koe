@@ -34,7 +34,6 @@ struct LiveCaptionBar: View {
             .overlay(alignment: .bottom) { Rectangle().fill(AppColors.border).frame(height: 1) }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier(KoeAccessibilityID.Capture.liveCaptionBar)
-            .accessibilityValue(caption.status)
         }
     }
 }

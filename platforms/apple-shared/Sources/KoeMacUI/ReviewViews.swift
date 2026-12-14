@@ -71,7 +71,6 @@ private struct ActionsView: View {
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier(KoeAccessibilityID.Review.taskList)
-                .accessibilityValue("\(items.count)")
             }
             .padding(AppSpacing.page)
             .frame(maxWidth: 960, alignment: .leading)
@@ -142,7 +141,6 @@ struct TaskRow: View {
         .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Review.taskRow(item.id))
-        .accessibilityValue(item.completed ? "completed" : item.state)
         .sheet(isPresented: $editing) {
             ItemEditor(store: store, id: item.id, initialText: item.text, initialDue: item.due, isTask: true)
         }
@@ -168,7 +166,6 @@ struct MemoryView: View {
                         .toggleStyle(.checkbox)
                         .font(.system(size: AppFontSizes.xs))
                         .accessibilityIdentifier(KoeAccessibilityID.Review.memoryShowDismissedToggle)
-                        .accessibilityValue(showDismissed ? "enabled" : "disabled")
                 }
                 if items.isEmpty {
                     EmptyState(icon: "square.stack.3d.up", title: "让值得记住的内容留在这里", detail: "在记录中点击“记住”，或确认整理出的记忆。随时可以修改或移除。")
@@ -178,7 +175,6 @@ struct MemoryView: View {
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier(KoeAccessibilityID.Review.memoryList)
-                .accessibilityValue("\(items.count)")
             }
             .padding(AppSpacing.page)
             .frame(maxWidth: 960, alignment: .leading)
@@ -240,7 +236,6 @@ struct MemoryRow: View {
         .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Review.memoryRow(item.id))
-        .accessibilityValue(item.state)
         .sheet(isPresented: $editing) {
             ItemEditor(store: store, id: item.id, initialText: item.text, initialDue: nil, isTask: false)
         }

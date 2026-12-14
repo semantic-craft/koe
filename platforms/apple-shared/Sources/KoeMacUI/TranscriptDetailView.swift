@@ -74,7 +74,6 @@ struct TranscriptDetailView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Transcript.container)
-        .accessibilityValue("\(detail.segments.count)")
         .onChange(of: detail.id) { _, _ in resetDrafts() }
         .onChange(of: detail.canEditTranscript) { _, editable in
             if !editable { resetDrafts() }
@@ -240,7 +239,6 @@ struct TranscriptDetailView: View {
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentCard(segment.id))
-        .accessibilityValue(isFocused ? "focused" : "unfocused")
         .id(segment.id)
     }
 

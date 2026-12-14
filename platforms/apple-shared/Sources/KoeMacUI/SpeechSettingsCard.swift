@@ -77,7 +77,6 @@ struct SpeechSettingsCard: View {
                     .toggleStyle(.switch)
                     .accessibilityLabel("允许将录音音频上传到云端")
                     .accessibilityIdentifier(KoeAccessibilityID.Settings.speechCloudUploadToggle)
-                    .accessibilityValue(provider.meetingAudioPolicy == "cloud_allowed" ? "enabled" : "disabled")
                 }
 
                 if let message = provider.meetingAudioPolicyError ?? provider.meetingAudioStatus {
@@ -328,6 +327,5 @@ struct SpeechSettingsCard: View {
         .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Settings.speechOfflineModelRow(model.id))
-        .accessibilityValue(model.state)
     }
 }
