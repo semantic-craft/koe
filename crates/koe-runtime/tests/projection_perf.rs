@@ -1057,6 +1057,35 @@ fn snapshot_json_benchmark() {
         search_median_ms < 5.0,
         "expected FTS5 SearchRecords median < 5 ms, got {search_median_ms:.3} ms"
     );
+
+    let mixed_cmd =
+        json!({"type":"search_records","query":"预算复盘 decision","limit":40}).to_string();
+    let mut mixed_samples = Vec::new();
+    for round in 0..25 {
+        let _ = rt.dispatch_json(&clear_cmd, NOW);
+        let start = Instant::now();
+        let search_raw = black_box(rt.dispatch_json(&mixed_cmd, NOW));
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+        let search_state: Value = serde_json::from_str(&search_raw).unwrap();
+        assert!(search_state["error"].is_null());
+        assert_eq!(search_state["recordSearch"]["hits"][0]["record"]["id"], "bench-000");
+        assert_eq!(search_state["recordSearch"]["hits"][0]["matchedSegmentId"], "S1");
+        if round >= 5 {
+            mixed_samples.push(elapsed_ms);
+        }
+    }
+    mixed_samples.sort_by(f64::total_cmp);
+    let mixed_median_ms = (mixed_samples[9] + mixed_samples[10]) / 2.0;
+    let mixed_p95_ms = mixed_samples[18];
+    println!(
+        "search_records_mixed_broad total=2500 segments=100000 iterations=20 median_ms={mixed_median_ms:.3} p95_ms={mixed_p95_ms:.3} min_ms={:.3} max_ms={:.3}",
+        mixed_samples[0],
+        mixed_samples[19]
+    );
+    assert!(
+        mixed_median_ms < 5.0,
+        "expected mixed broad SearchRecords median < 5 ms, got {mixed_median_ms:.3} ms"
+    );
     let _ = rt.dispatch_json(&clear_cmd, NOW);
 
     let expanded = send(&mut rt, json!({"type":"set_record_window","windowDays":null}));
