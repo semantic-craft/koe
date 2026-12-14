@@ -25,6 +25,9 @@ public struct PlayerBarView: View {
                 .buttonStyle(.plain)
                 .onHover { hovering in isPlayHovered = hovering }
                 .help(playback.isPlaying ? "暂停" : "播放")
+                .accessibilityLabel(playback.isPlaying ? "暂停" : "播放")
+                .accessibilityIdentifier(KoeAccessibilityID.Player.playPauseButton)
+                .accessibilityValue(playback.isPlaying ? "playing" : "paused")
 
                 Text(nav.detailTitle ?? "录音")
                     .lineLimit(1)
@@ -43,6 +46,8 @@ public struct PlayerBarView: View {
                     }
                     .labelsHidden()
                     .frame(maxWidth: 130)
+                    .accessibilityIdentifier(KoeAccessibilityID.Player.lanePicker)
+                    .accessibilityValue(playback.lane ?? "mix")
                 }
 
                 Text(TimeLabel.duration(playback.positionMs))
@@ -56,6 +61,7 @@ public struct PlayerBarView: View {
                 ), in: 0...Double(max(nav.detailDurationMs, 1)))
                     .tint(AppColors.brandAccent)
                     .accessibilityLabel("播放位置")
+                    .accessibilityIdentifier(KoeAccessibilityID.Player.seekSlider)
 
                 Text(TimeLabel.duration(nav.detailDurationMs))
                     .font(.system(size: AppFontSizes.xs))
@@ -66,6 +72,8 @@ public struct PlayerBarView: View {
             .padding(.vertical, AppSpacing.sm)
             .background(AppColors.surface1)
             .overlay(alignment: .top) { Rectangle().fill(AppColors.border).frame(height: 1) }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(KoeAccessibilityID.Player.bar)
         }
     }
 }

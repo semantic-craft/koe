@@ -39,13 +39,17 @@ public struct KoeWorkspaceRootView: View {
                         Image(systemName: "exclamationmark.circle")
                         Text(message).textSelection(.enabled)
                         Spacer()
-                        Button("关闭") { store.clearError() }.buttonStyle(.borderless)
+                        Button("关闭") { store.clearError() }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier(KoeAccessibilityID.Workspace.errorDismissButton)
                     }
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.danger)
                     .padding(.horizontal, AppSpacing.page)
                     .padding(.vertical, AppSpacing.md)
                     .background(AppColors.danger.opacity(0.10))
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier(KoeAccessibilityID.Workspace.errorBanner)
                 } else if let notice = nav.notice, !notice.isEmpty {
                     HStack { Text(notice); Spacer() }
                         .font(.system(size: AppFontSizes.xs))
@@ -53,6 +57,8 @@ public struct KoeWorkspaceRootView: View {
                         .padding(.horizontal, AppSpacing.page)
                         .padding(.vertical, AppSpacing.md)
                         .background(AppColors.surface1)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier(KoeAccessibilityID.Workspace.noticeBanner)
                 }
                 page(nav.section).frame(maxWidth: .infinity, maxHeight: .infinity)
                 if nav.section != "today" && nav.section != "live_minutes" {
@@ -70,6 +76,8 @@ public struct KoeWorkspaceRootView: View {
         .foregroundStyle(AppColors.textPrimary)
         .tint(AppColors.brandAccent)
         .frame(minWidth: 920, minHeight: 680)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Workspace.root)
         .overlay {
             if nav.hasConnectGuide {
                 ZStack {
@@ -94,23 +102,30 @@ public struct KoeWorkspaceRootView: View {
             .buttonStyle(.plain)
             .disabled(!nav.canGoBack)
             .help("返回上一页")
+            .accessibilityLabel("返回上一页")
+            .accessibilityIdentifier(KoeAccessibilityID.Workspace.backButton)
             Text(sectionTitle(nav))
                 .font(.system(size: AppFontSizes.sm, weight: .medium))
                 .foregroundStyle(AppColors.textSecondary)
                 .lineLimit(1)
+                .accessibilityIdentifier(KoeAccessibilityID.Workspace.sectionTitle)
             Spacer()
             if let detailId = nav.detailId, nav.section == "detail" {
                 KoeActionButton("问这条记录", systemImage: "bubble.left.and.text.bubble.right") {
                     store.send(.setAskScope(scope: "record", recordId: detailId))
                     store.send(.navigate(section: "ask"))
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Workspace.askRecordButton)
                 KoeActionButton("导出", systemImage: "square.and.arrow.up") { exportAction(detailId) }
+                    .accessibilityIdentifier(KoeAccessibilityID.Workspace.exportRecordButton)
             }
         }
         .padding(.horizontal, AppSpacing.page)
         .frame(height: 48)
         .background(AppColors.surface0)
         .overlay(alignment: .bottom) { Rectangle().fill(AppColors.border).frame(height: 1) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Workspace.toolbar)
     }
 
     private func sectionTitle(_ nav: NavigationChromeSlice) -> String {
@@ -168,13 +183,17 @@ private struct UndoTrashBar: View {
                     store.send(.restoreRecord(recordId: undo.recordId))
                 }
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Workspace.undoTrashRestoreButton)
             KoeInlineActionButton(title: "关闭", tint: AppColors.textMuted) {
                 store.send(.dismissUndoTrash)
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Workspace.undoTrashDismissButton)
         }
         .padding(.horizontal, AppSpacing.page)
         .padding(.vertical, AppSpacing.sm)
         .background(AppColors.surface1)
         .overlay(alignment: .top) { Rectangle().fill(AppColors.border).frame(height: 1) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Workspace.undoTrashBar)
     }
 }

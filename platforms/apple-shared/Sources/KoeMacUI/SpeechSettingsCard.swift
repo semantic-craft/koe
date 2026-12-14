@@ -25,6 +25,8 @@ struct SpeechSettingsCard: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .frame(maxWidth: 300)
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.speechEnginePicker)
+                    .accessibilityValue(speech.engine)
                 }
 
                 if speech.engine == "cloud" {
@@ -74,6 +76,7 @@ struct SpeechSettingsCard: View {
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .accessibilityLabel("允许将录音音频上传到云端")
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.speechCloudUploadToggle)
                 }
 
                 if let message = provider.meetingAudioPolicyError ?? provider.meetingAudioStatus {
@@ -83,6 +86,8 @@ struct SpeechSettingsCard: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Settings.speechCard)
     }
 
     private var cloudAsrPanel: some View {
@@ -145,6 +150,8 @@ struct SpeechSettingsCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier(KoeAccessibilityID.Settings.speechQwenProviderButton)
+            .accessibilityValue(selected ? "selected" : "unselected")
 
             Text("官方 Qwen-Audio 3.1 系列，支持多语言与中文多方言；按实时/离线场景选择对应协议模型。")
                 .font(.system(size: AppFontSizes.xs))
@@ -188,6 +195,8 @@ struct SpeechSettingsCard: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.speechQwenModelOption(option.id))
+                    .accessibilityValue(picked ? "selected" : "unselected")
                 }
             }
             Spacer(minLength: 0)
@@ -219,6 +228,8 @@ struct SpeechSettingsCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier(KoeAccessibilityID.Settings.speechDeepseekProviderButton)
+            .accessibilityValue(selected ? "selected" : "unselected")
 
             Text("官方独立工具接口，自动识别中/粤/英/日/韩等 21 语种，无需指定模型 ID。超 120 秒录音会在静音点自动切段（<=110s）顺序拼接。")
                 .font(.system(size: AppFontSizes.xs))
@@ -282,8 +293,12 @@ struct SpeechSettingsCard: View {
                     KoeActionButton(speech.modelId == model.id ? "已选择" : "使用此模型", isPrimary: speech.modelId == model.id) {
                         store.send(.configureSpeech(engine: "downloaded", modelId: model.id))
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.speechOfflineModelAction(model.id))
+                    .accessibilityValue(speech.modelId == model.id ? "selected" : "ready")
                 } else if model.state == "preparing" {
                     KoeActionButton("取消下载", systemImage: "xmark.circle") { store.send(.cancelSpeechModel) }
+                        .accessibilityIdentifier(KoeAccessibilityID.Settings.speechOfflineModelAction(model.id))
+                        .accessibilityValue("preparing")
                 } else {
                     KoeActionButton(
                         model.state == "downloaded" ? "加载模型" : model.state == "failed" ? "重试准备" : "下载",
@@ -291,6 +306,8 @@ struct SpeechSettingsCard: View {
                     ) {
                         store.send(.prepareSpeechModel(modelId: model.id))
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.speechOfflineModelAction(model.id))
+                    .accessibilityValue(model.state)
                 }
             }
             if model.state == "downloaded" {
@@ -305,6 +322,10 @@ struct SpeechSettingsCard: View {
                 Text(message).font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(model.state == "failed" ? AppColors.danger : AppColors.textSecondary)
             }
-        }.padding(12).background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
+        }
+        .padding(12)
+        .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.control))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Settings.speechOfflineModelRow(model.id))
     }
 }

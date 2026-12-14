@@ -5,6 +5,14 @@ public enum SettingsTab: String, CaseIterable {
     case hardware = "硬件与音频"
     case models = "转写与模型"
     case diagnostics = "诊断与更新"
+
+    var accessibilityValue: String {
+        switch self {
+        case .hardware: "hardware"
+        case .models: "models"
+        case .diagnostics: "diagnostics"
+        }
+    }
 }
 
 public struct SettingsDoctorView: View {
@@ -31,6 +39,8 @@ public struct SettingsDoctorView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .fixedSize()
+                .accessibilityIdentifier(KoeAccessibilityID.Settings.tabPicker)
+                .accessibilityValue(tab.accessibilityValue)
                 switch tab {
                 case .hardware:
                     CaptureView(store: store)
@@ -45,6 +55,7 @@ public struct SettingsDoctorView: View {
                     AppUpdateSettingsCard(store: store)
                     if let onExportDiagnostics {
                         KoeActionButton("导出诊断包", systemImage: "square.and.arrow.up", action: onExportDiagnostics)
+                            .accessibilityIdentifier(KoeAccessibilityID.Settings.exportDiagnosticsButton)
                     }
                 }
             }
@@ -52,6 +63,8 @@ public struct SettingsDoctorView: View {
             .frame(maxWidth: 920, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Settings.page)
         .onChange(of: store.navigation.section) { _, section in
             if section == "capture" { tab = .hardware }
         }
@@ -109,6 +122,8 @@ public struct SettingsDoctorView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(KoeAccessibilityID.Settings.presetChip(id))
+        .accessibilityValue(active ? "selected" : "unselected")
     }
 
     private func footerSaveBar(speech: SpeechSnapshot) -> some View {
@@ -127,9 +142,11 @@ public struct SettingsDoctorView: View {
                 }
                 saveConfiguration()
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Settings.restoreDefaultButton)
             KoeActionButton("保存模型设置", isPrimary: true) {
                 saveConfiguration()
             }
+            .accessibilityIdentifier(KoeAccessibilityID.Settings.saveModelsButton)
         }
         .padding(.top, 4)
     }
@@ -193,10 +210,14 @@ struct RetentionAndInboxSyncSettingsCard: View {
                         "已入库 \(inboxSync.ingestedCount) 条",
                         tint: inboxSync.enabled ? AppColors.success : AppColors.textMuted
                     )
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxIngestedBadge)
+                    .accessibilityValue("\(inboxSync.ingestedCount)")
                     KoeBadge(
                         "待处理 \(inboxSync.pendingTransitCount) 条",
                         tint: inboxSync.pendingTransitCount > 0 ? AppColors.info : AppColors.textMuted
                     )
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxPendingBadge)
+                    .accessibilityValue("\(inboxSync.pendingTransitCount)")
                     Spacer()
                 }
 
@@ -224,6 +245,8 @@ struct RetentionAndInboxSyncSettingsCard: View {
                         }
                         .labelsHidden()
                         .frame(width: 160)
+                        .accessibilityIdentifier(KoeAccessibilityID.Settings.retentionDaysPicker)
+                        .accessibilityValue("\(inboxSync.localAudioRetentionDays)")
                     }
                     Text("到期仅自动清理已完成转写的本机音频（重点标记、归档、回收站及未转写记录严格豁免）；原文与纪要永久保留，绝不触碰录音豆 58.2 GB 闪存。")
                         .font(.system(size: AppFontSizes.xs))
@@ -241,9 +264,11 @@ struct RetentionAndInboxSyncSettingsCard: View {
                         KoeActionButton("选择目录", systemImage: "folder") {
                             pickingInboxFolder = true
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxSelectDirButton)
                         KoeActionButton("立即扫描", systemImage: "arrow.clockwise") {
                             store.send(.pollInboxSync)
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxPollNowButton)
                         Toggle("", isOn: Binding<Bool>(
                             get: { inboxSync.enabled },
                             set: { enabled in
@@ -257,6 +282,7 @@ struct RetentionAndInboxSyncSettingsCard: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .accessibilityLabel("纯文字收件箱同步（.koepack v2）")
+                        .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxSyncToggle)
                     }
 
                     HStack(spacing: 8) {

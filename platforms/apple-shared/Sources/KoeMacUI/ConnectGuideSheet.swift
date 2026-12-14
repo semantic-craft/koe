@@ -122,6 +122,8 @@ public struct ConnectGuideSheet: View {
         .shadow(color: Color.black.opacity(0.28), radius: 20, x: 0, y: 10)
         .foregroundStyle(AppColors.textPrimary)
         .tint(AppColors.brandAccent)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Device.connectGuideSheet)
     }
 
     private func connectGuideContent(_ guide: DeviceGuideSnapshot) -> some View {
@@ -170,6 +172,7 @@ public struct ConnectGuideSheet: View {
                 KoeActionButton("稍后连接") {
                     store.send(.deviceCloseGuide)
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Device.connectGuideLaterButton)
                 Spacer()
                 KoeActionButton(
                     guide.primaryLabel,
@@ -178,6 +181,7 @@ public struct ConnectGuideSheet: View {
                 ) {
                     store.bridgeActions.requestBleScan()
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Device.connectGuidePrimaryButton)
             }
         }
     }
@@ -232,9 +236,11 @@ public struct ConnectGuideSheet: View {
                 KoeActionButton("跳过引导") {
                     store.send(.deviceCloseGuide)
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Device.onboardingSkipButton)
                 KoeActionButton(guide.primaryLabel, isPrimary: true) {
                     store.send(.deviceOnboardingNext)
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Device.onboardingNextButton)
             }
         }
     }

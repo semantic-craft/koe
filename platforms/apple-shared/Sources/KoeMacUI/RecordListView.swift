@@ -172,6 +172,8 @@ struct RecordListView: View {
                 )
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Records.page)
         .task(id: trimmedSearchQuery) {
             if trimmedSearchQuery.isEmpty {
                 if !store.recordSearch.query.isEmpty {
@@ -295,9 +297,11 @@ struct RecordListView: View {
             Spacer(minLength: AppSpacing.md)
             HStack(spacing: AppSpacing.sm) {
                 KoeActionButton("手动导入…", systemImage: "square.and.arrow.down", action: onImport)
+                    .accessibilityIdentifier(KoeAccessibilityID.Records.importButton)
                 KoeActionButton("回收站", systemImage: "trash") {
                     store.send(.navigate(section: "trash"))
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Records.trashButton)
                 if !store.records.isEmpty || store.recordWindow.totalLiveCount > 0 {
                     KoeActionButton(
                         isManaging ? "完成管理" : "批量管理",
@@ -306,6 +310,8 @@ struct RecordListView: View {
                     ) {
                         toggleManageMode()
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.Records.manageButton)
+                    .accessibilityValue(isManaging ? "enabled" : "disabled")
                 }
             }
             .padding(.top, 2)
@@ -324,6 +330,7 @@ struct RecordListView: View {
                         .font(.system(size: AppFontSizes.sm))
                         .foregroundStyle(AppColors.textPrimary)
                         .focused($isSearchFocused)
+                        .accessibilityIdentifier(KoeAccessibilityID.Records.searchField)
                         .onSubmit {
                             isSearchFocused = false
                             if trimmedSearchQuery != store.recordSearch.query {
@@ -345,6 +352,7 @@ struct RecordListView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("清除搜索")
+                        .accessibilityIdentifier(KoeAccessibilityID.Records.searchClearButton)
                     }
                 }
                 .padding(.horizontal, 10)
@@ -367,6 +375,7 @@ struct RecordListView: View {
                     HStack(spacing: AppSpacing.sm) {
                         ForEach([RecordFilterCategory.all, .meeting, .quickNote, .allDay, .inbox, .archived]) { category in
                             RecordFilterPill(
+                                category: category,
                                 title: category == .meeting ? "会议纪要" : category.title,
                                 count: categoryCount(category),
                                 isSelected: selectedFilter == category
@@ -383,12 +392,15 @@ struct RecordListView: View {
                         .monospacedDigit()
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityIdentifier(KoeAccessibilityID.Records.summaryMeta)
+                        .accessibilityValue("\(visibleRecords.count)")
                 }
             }
             if let section = selectedFilter.workspaceSection {
                 KoeInlineActionButton(title: "打开" + section.title + "工作区", trailingIcon: "arrow.up.right") {
                     store.send(.navigate(section: section.rawValue))
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Records.openWorkspaceButton)
             }
         }
     }

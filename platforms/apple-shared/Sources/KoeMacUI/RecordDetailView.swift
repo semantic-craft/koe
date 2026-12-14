@@ -124,8 +124,12 @@ struct RecordDetailView: View {
                         .padding(AppSpacing.lg)
                         .frame(width: 264)
                         .background(AppColors.bgPanel)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.inspector)
                 }
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.page)
             .onChange(of: detail.id) { _, _ in
                 renaming = false
                 highlightJumpTargetId = nil
@@ -149,8 +153,11 @@ struct RecordDetailView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: AppFontSizes.lg))
                         .onSubmit { rename(detail.id) }
+                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.titleField)
                     KoeActionButton("保存", isPrimary: true) { rename(detail.id) }
+                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.titleSaveButton)
                     KoeActionButton("取消") { renaming = false }
+                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.titleCancelButton)
                 } else {
                     Text(detail.title)
                         .font(.system(size: AppFontSizes.lg, weight: .semibold))
@@ -166,6 +173,8 @@ struct RecordDetailView: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(AppColors.textMuted)
                     .help("重命名")
+                    .accessibilityLabel("重命名")
+                    .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.renameButton)
                 }
                 Spacer(minLength: AppSpacing.sm)
                 if !renaming {
@@ -174,6 +183,7 @@ struct RecordDetailView: View {
                             store.promoteRecordToMeeting(recordID: detail.id)
                         }
                         .disabled(detail.isProcessing)
+                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.promoteToMeetingButton)
                     }
                     KoeActionButton(
                         detail.archived ? "取消归档" : "归档保护",
@@ -181,11 +191,14 @@ struct RecordDetailView: View {
                     ) {
                         store.send(.setRecordArchived(recordId: detail.id, archived: !detail.archived))
                     }
+                    .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.archiveToggleButton)
+                    .accessibilityValue(detail.archived ? "archived" : "active")
                     KoeActionButton("移到回收站", systemImage: "trash", isDestructive: true) {
                         store.send(.trashRecord(recordId: detail.id))
                     }
                     .disabled(detail.archived || detail.isProcessing)
                     .help(detail.archived ? "已开启归档保护，取消归档后可移入回收站" : "")
+                    .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.trashButton)
                 }
             }
 
@@ -206,6 +219,7 @@ struct RecordDetailView: View {
                         }
                     }
                     .fixedSize()
+                    .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.djiBackupMenu)
                 }
                 if let tx1 = detail.captureLanes.first(where: { $0.lane == "dji_tx1" }),
                    let tx2 = detail.captureLanes.first(where: { $0.lane == "dji_tx2" }) {
@@ -214,11 +228,13 @@ struct RecordDetailView: View {
                         KoeInlineActionButton(title: "听 TX1", icon: "headphones") {
                             store.send(.selectPlaybackLane(lane: "dji_tx1"))
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.playTx1Button)
                     }
                     if tx2.audioPath != nil {
                         KoeInlineActionButton(title: "听 TX2", icon: "headphones") {
                             store.send(.selectPlaybackLane(lane: "dji_tx2"))
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.playTx2Button)
                     }
                     if let alignNote = tx2.interruption ?? tx1.interruption, !alignNote.isEmpty {
                         Text(alignNote).foregroundStyle(AppColors.warning)
@@ -258,14 +274,15 @@ struct RecordDetailView: View {
                 }
             }
         }
-        .background(AccessibilityAnchor(identifier: "record-detail-highlight-bar"))
-        .accessibilityIdentifier("record-detail-highlight-bar")
+        .background(AccessibilityAnchor(identifier: KoeAccessibilityID.RecordDetail.highlightBar))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.highlightBar)
     }
 
     private func highlightJumpChip(_ source: SourceSnapshot, isFocused: Bool) -> some View {
         let preview = Self.highlightPreviewQuote(source.quote)
         let timeText = TimeLabel.duration(source.startMs)
-        let chipIdentifier = "record-detail-highlight-chip-\(source.segmentId)"
+        let chipIdentifier = KoeAccessibilityID.RecordDetail.highlightChip(source.segmentId)
         let chipLabel = "★ \(timeText) \(preview)"
         return Button {
             jumpToHighlight(source)
@@ -305,6 +322,7 @@ struct RecordDetailView: View {
         .help(source.quote)
         .accessibilityLabel(chipLabel)
         .accessibilityIdentifier(chipIdentifier)
+        .accessibilityValue(isFocused ? "selected" : "unselected")
     }
 
     private func jumpToHighlight(_ source: SourceSnapshot) {
@@ -343,6 +361,8 @@ struct RecordDetailView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.tab(key))
+        .accessibilityValue(active ? "selected" : "unselected")
     }
 
     @ViewBuilder private func summary(_ detail: RecordDetailSnapshot) -> some View {
@@ -354,6 +374,7 @@ struct RecordDetailView: View {
                         store.send(.summarize(recordId: detail.id))
                     }
                     .disabled(detail.segments.isEmpty || detail.isProcessing)
+                    .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
                 }
             }
         } else {
@@ -426,9 +447,11 @@ struct RecordDetailView: View {
                                         KoeInlineActionButton(title: "确认待办", tint: AppColors.textPrimary) {
                                             store.send(.reviewItem(itemId: item.id, decision: .accept))
                                         }
+                                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.inspectorTaskAcceptButton(item.id))
                                         KoeInlineActionButton(title: "忽略", tint: AppColors.textSecondary) {
                                             store.send(.reviewItem(itemId: item.id, decision: .dismiss))
                                         }
+                                        .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.inspectorTaskDismissButton(item.id))
                                     }
                                 } else {
                                     KoeInlineActionButton(
@@ -437,6 +460,8 @@ struct RecordDetailView: View {
                                     ) {
                                         store.send(.completeTask(itemId: item.id, completed: !item.completed))
                                     }
+                                    .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.inspectorTaskCompleteButton(item.id))
+                                    .accessibilityValue(item.completed ? "completed" : "pending")
                                 }
                             }
                             .padding(AppSpacing.md)
@@ -472,6 +497,8 @@ struct RecordDetailView: View {
                                 ) {
                                     store.send(.reviewItem(itemId: item.id, decision: item.state == "proposed" ? .accept : .dismiss))
                                 }
+                                .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.inspectorMemoryActionButton(item.id))
+                                .accessibilityValue(item.state)
                             }
                             .padding(AppSpacing.md)
                             .frame(maxWidth: .infinity, alignment: .leading)

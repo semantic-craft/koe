@@ -25,6 +25,8 @@ struct TextServiceSettingsCard: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .frame(maxWidth: 240)
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.textServiceProviderPicker)
+                    .accessibilityValue(draft.llmProvider)
                 }
 
                 if draft.llmProvider != "custom" {
@@ -46,6 +48,7 @@ struct TextServiceSettingsCard: View {
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: AppFontSizes.xs, design: .monospaced))
                                 .onSubmit { onSave() }
+                                .accessibilityIdentifier(KoeAccessibilityID.Settings.textServiceCustomModelField)
                         }
                         VStack(alignment: .leading, spacing: 6) {
                             Text("对话接口地址（支持 http://127.0.0.1）")
@@ -55,6 +58,7 @@ struct TextServiceSettingsCard: View {
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: AppFontSizes.xs, design: .monospaced))
                                 .onSubmit { onSave() }
+                                .accessibilityIdentifier(KoeAccessibilityID.Settings.textServiceCustomEndpointField)
                         }
                     }
                 }
@@ -91,9 +95,12 @@ struct TextServiceSettingsCard: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .accessibilityLabel("纪要与问答启用深度思考")
+                        .accessibilityIdentifier(KoeAccessibilityID.Settings.textServiceThinkingToggle)
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Settings.textServiceCard)
     }
 
     private func endpointPreview(catalog: ProviderCatalogSnapshot) -> String {
@@ -135,5 +142,7 @@ struct TextServiceSettingsCard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(KoeAccessibilityID.Settings.textServiceLlmOption(option.id))
+        .accessibilityValue(selected ? "selected" : "unselected")
     }
 }

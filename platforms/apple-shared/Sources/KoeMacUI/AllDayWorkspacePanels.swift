@@ -32,6 +32,7 @@ struct AllDayEventSpanCard: View {
                                 store.send(.selectRecord(recordId: recordId))
                             }
                         }
+                        .accessibilityIdentifier(KoeAccessibilityID.AllDay.eventOpenSourceButton(span.id))
                     }
                 }
 
@@ -87,6 +88,7 @@ struct AllDayEventSpanCard: View {
                                     }
                                     .buttonStyle(.plain)
                                     .help("\(slice.title)（\(slice.segmentCount) 段原文）")
+                                    .accessibilityIdentifier(KoeAccessibilityID.AllDay.sliceChip(slice.id))
                                 }
                             }
                         }
@@ -94,6 +96,8 @@ struct AllDayEventSpanCard: View {
                 }
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.AllDay.eventCard(span.id))
     }
 }
 
@@ -216,6 +220,8 @@ struct AllDayReviewColumn: View {
                                 store.send(.generateDailyRollup(date: allDay.selectedDate))
                             }
                             .disabled(allDay.dailyRollupGenerating || !allDay.canGenerateDailyRollup)
+                            .accessibilityIdentifier(KoeAccessibilityID.AllDay.generateDailyRollupButton)
+                            .accessibilityValue(allDay.dailyRollupGenerating ? "generating" : "idle")
                         }
                     }
 
@@ -293,6 +299,8 @@ struct AllDayReviewColumn: View {
                     }
                 }
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier(KoeAccessibilityID.AllDay.dailyRollupCard)
         }
     }
 
@@ -319,6 +327,8 @@ struct AllDayReviewColumn: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(KoeAccessibilityID.AllDay.reviewTab(tab.rawValue))
+        .accessibilityValue(isSelected ? "selected" : "unselected")
     }
 
     private func emptyTabHint(_ text: String) -> some View {

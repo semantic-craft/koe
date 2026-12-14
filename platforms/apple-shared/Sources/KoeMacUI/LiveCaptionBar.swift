@@ -19,12 +19,13 @@ struct LiveCaptionBar: View {
                         .foregroundStyle(AppColors.textPrimary)
                         .lineLimit(2)
                         .textSelection(.enabled)
-                        .accessibilityIdentifier("live-caption-text")
+                        .accessibilityIdentifier(KoeAccessibilityID.Capture.liveCaptionText)
                 }
                 Spacer(minLength: AppSpacing.sm)
                 KoeActionButton("查看记录", systemImage: "text.alignleft") {
                     store.send(.selectRecord(recordId: caption.recordId))
                 }
+                .accessibilityIdentifier(KoeAccessibilityID.Capture.liveCaptionOpenRecordButton)
             }
             .padding(.horizontal, AppSpacing.page)
             .padding(.vertical, AppSpacing.md)
@@ -32,7 +33,7 @@ struct LiveCaptionBar: View {
             .background(AppColors.surface1)
             .overlay(alignment: .bottom) { Rectangle().fill(AppColors.border).frame(height: 1) }
             .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("live-caption-bar")
+            .accessibilityIdentifier(KoeAccessibilityID.Capture.liveCaptionBar)
         }
     }
 }

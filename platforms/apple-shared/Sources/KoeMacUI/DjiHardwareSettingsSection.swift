@@ -20,9 +20,11 @@ struct DjiHardwareSettingsSection: View {
                 Toggle("充电仓插入自动只读导入", isOn: Binding(
                     get: { dji.autoImportEnabled }, set: { store.configureDji(DjiConfigPatch(autoImport: $0)) }
                 ))
+                .accessibilityIdentifier(KoeAccessibilityID.Dji.autoImportToggle)
                 Toggle("2TX 离仓自动双人立体声", isOn: Binding(
                     get: { dji.autoStereoOnDualTx }, set: { store.configureDji(DjiConfigPatch(autoStereoOnDualTx: $0)) }
                 ))
+                .accessibilityIdentifier(KoeAccessibilityID.Dji.autoStereoToggle)
                 if let primary = onlineTransmitters.first(where: { $0.slot + 1 == dji.primaryTxSlot }) ?? onlineTransmitters.first {
                     sharedRecordingControls(primary)
                     ForEach(onlineTransmitters, id: \.slot) { tx in
@@ -34,11 +36,14 @@ struct DjiHardwareSettingsSection: View {
                         .foregroundStyle(AppColors.textMuted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                DisclosureGroup("更多接收器设置") {
+                DisclosureGroup {
                     channelModeControl
                     primaryTxSlotControl
                     noiseCancellationControl
                     micLedPrivacyControl
+                } label: {
+                    Text("更多接收器设置")
+                        .accessibilityIdentifier(KoeAccessibilityID.Dji.moreReceiverDisclosure)
                 }
                 if let hint = dji.statusHint, !hint.isEmpty {
                     Text(hint)
@@ -63,6 +68,8 @@ struct DjiHardwareSettingsSection: View {
                 Spacer()
             }
             .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier(KoeAccessibilityID.Dji.settingsDisclosure)
         }
     }
 
@@ -96,6 +103,7 @@ struct DjiHardwareSettingsSection: View {
                         store.configureDji(DjiConfigPatch(rxChannelMode: "mono"))
                     }
                     .disabled(!dji.connected || isRecordingLocked)
+                    .accessibilityIdentifier(KoeAccessibilityID.Dji.channelModeResetMonoButton)
                 }
             }
             Picker("声道模式", selection: Binding(
@@ -112,6 +120,8 @@ struct DjiHardwareSettingsSection: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .disabled(!dji.connected || dji.rxChannelMode == nil || isRecordingLocked)
+            .accessibilityIdentifier(KoeAccessibilityID.Dji.channelModePicker)
+            .accessibilityValue(dji.rxChannelMode ?? "unknown")
             Toggle("安全轨（-6 dB 备份轨）", isOn: Binding(
                 get: { dji.rxSafetyTrack },
                 set: { next in
@@ -122,6 +132,7 @@ struct DjiHardwareSettingsSection: View {
             ))
             .font(.system(size: AppFontSizes.xs))
             .disabled(!dji.connected || dji.rxChannelMode == nil || isRecordingLocked)
+            .accessibilityIdentifier(KoeAccessibilityID.Dji.safetyTrackToggle)
             if isRecordingLocked {
                 Text("录音进行中不可切换声道模式或安全轨，请先结束当前录音。")
                     .font(.system(size: AppFontSizes.xs))
@@ -148,6 +159,8 @@ struct DjiHardwareSettingsSection: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
+            .accessibilityIdentifier(KoeAccessibilityID.Dji.primaryTxSlotPicker)
+            .accessibilityValue("tx\(dji.primaryTxSlot == 2 ? 2 : 1)")
         }
     }
 
@@ -171,6 +184,8 @@ struct DjiHardwareSettingsSection: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .disabled(!dji.connected || onlineTransmitters.isEmpty)
+            .accessibilityIdentifier(KoeAccessibilityID.Dji.noiseCancellationPicker)
+            .accessibilityValue(dji.noiseCancellation)
         }
     }
 
@@ -185,6 +200,7 @@ struct DjiHardwareSettingsSection: View {
         ))
         .font(.system(size: AppFontSizes.xs))
         .disabled(!dji.connected || onlineTransmitters.isEmpty)
+        .accessibilityIdentifier(KoeAccessibilityID.Dji.micLedPrivacyToggle)
     }
 
     private func remoteRecordingControl(_ tx: DjiTransmitterSnapshot) -> some View {
@@ -205,6 +221,8 @@ struct DjiHardwareSettingsSection: View {
                 store.djiAction(.setTxInternalRecording, slot: tx.slot, active: !tx.internalRecording)
             }
             .disabled(!dji.connected || (tx.charging && !tx.internalRecording))
+            .accessibilityIdentifier(KoeAccessibilityID.Dji.txRemoteRecordButton(tx.slot))
+            .accessibilityValue(tx.internalRecording ? "recording" : "idle")
         }
     }
 
@@ -221,6 +239,7 @@ struct DjiHardwareSettingsSection: View {
                 }
             ))
             .font(.system(size: AppFontSizes.xs))
+            .accessibilityIdentifier(KoeAccessibilityID.Dji.txFloat32Toggle)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text("自动内录策略")
@@ -240,6 +259,8 @@ struct DjiHardwareSettingsSection: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .accessibilityIdentifier(KoeAccessibilityID.Dji.txAutoRecordModePicker)
+                .accessibilityValue(tx.autoRecordMode)
             }
 
             Toggle("低电量自动内录兜底", isOn: Binding(
@@ -251,6 +272,7 @@ struct DjiHardwareSettingsSection: View {
                 }
             ))
             .font(.system(size: AppFontSizes.xs))
+            .accessibilityIdentifier(KoeAccessibilityID.Dji.txLowBatteryAutoRecordToggle)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)

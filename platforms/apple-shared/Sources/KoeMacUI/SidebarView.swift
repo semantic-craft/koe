@@ -38,6 +38,8 @@ public struct SidebarView: View {
         .padding(AppSpacing.md)
         .frame(width: 208)
         .background(AppColors.bgPanel)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Sidebar.container)
         .onChange(of: store.updatePopoverRequestCount) { _, newValue in
             if newValue > 0 {
                 showUpdatePopover = true
@@ -78,6 +80,8 @@ public struct SidebarView: View {
             }
             .buttonStyle(.plain)
             .help("版本 v\(sidebar.appVersion)（构建 \(sidebar.appBuild)），点击检查软件更新")
+            .accessibilityIdentifier(KoeAccessibilityID.Sidebar.versionButton)
+            .accessibilityValue(sidebar.hasAvailableUpdate ? "update_available" : "v\(sidebar.appVersion)")
             .popover(isPresented: $showUpdatePopover, arrowEdge: .bottom) {
                 AppUpdateSettingsCard(store: store)
                     .frame(width: 360)
@@ -143,6 +147,8 @@ public struct SidebarView: View {
         .buttonStyle(.plain)
         .onHover { hovering in isBeanHovered = hovering }
         .accessibilityLabel("录音豆，\(beanDockStatus(sidebar))")
+        .accessibilityIdentifier(KoeAccessibilityID.Sidebar.beanDockButton)
+        .accessibilityValue(sidebar.deviceConnected ? "connected" : sidebar.devicePhase)
         .popover(isPresented: $showBeanPopover, arrowEdge: .trailing) {
             BeanDevicePopoverView(store: store)
         }
@@ -183,6 +189,8 @@ public struct SidebarView: View {
         .buttonStyle(.plain)
         .onHover { hovering in isDjiHovered = hovering }
         .accessibilityLabel("\(dji.displayName)，\(dji.displayStatus)")
+        .accessibilityIdentifier(KoeAccessibilityID.Sidebar.djiDockButton)
+        .accessibilityValue(dji.audioReady ? "ready" : (dji.connected ? "connected" : "disconnected"))
         .help("DJI 硬件控制与充电仓导入")
         .popover(isPresented: $showDjiPopover, arrowEdge: .trailing) {
             DjiDevicePopoverView(store: store)
@@ -226,6 +234,8 @@ public struct SidebarView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(KoeAccessibilityID.Sidebar.navItem(dest.rawValue))
+        .accessibilityValue(selected ? "selected" : "unselected")
         .onHover { isHovering in
             if isHovering {
                 hoveredSection = dest

@@ -84,6 +84,8 @@ public struct QuickNoteWorkspaceView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
             }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.QuickNote.page)
         .onChange(of: quickNote.projects) { _, updated in
             if case .project(let name) = selectedFilter,
                !updated.contains(where: { $0.name == name }) {
@@ -116,6 +118,8 @@ public struct QuickNoteWorkspaceView: View {
                     }
                 }
                 .disabled(!canStartOrStopSession)
+                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.captureToggleButton)
+                .accessibilityValue(quickNote.isActive ? "recording" : "idle")
             }
         }
     }
@@ -127,13 +131,16 @@ public struct QuickNoteWorkspaceView: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(maxWidth: 200)
                     .onSubmit { saveQuickTextNote() }
+                    .accessibilityIdentifier(KoeAccessibilityID.QuickNote.draftTitleField)
                 TextField("随手记下一段想法，回车保存", text: $draftText)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { saveQuickTextNote() }
+                    .accessibilityIdentifier(KoeAccessibilityID.QuickNote.draftTextField)
                 KoeActionButton("保存文字闪记", systemImage: "plus", isPrimary: false) {
                     saveQuickTextNote()
                 }
                 .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.saveTextButton)
             }
         }
     }
@@ -178,15 +185,24 @@ public struct QuickNoteWorkspaceView: View {
     private var filterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: AppSpacing.sm) {
-                filterPill("全部 (\(quickNote.totalCount))", isSelected: selectedFilter == .all) {
+                filterPill(
+                    "全部 (\(quickNote.totalCount))",
+                    id: KoeAccessibilityID.QuickNote.filterAll,
+                    isSelected: selectedFilter == .all
+                ) {
                     selectedFilter = .all
                 }
-                filterPill("收件箱 (\(quickNote.inboxCount))", isSelected: selectedFilter == .inbox) {
+                filterPill(
+                    "收件箱 (\(quickNote.inboxCount))",
+                    id: KoeAccessibilityID.QuickNote.filterInbox,
+                    isSelected: selectedFilter == .inbox
+                ) {
                     selectedFilter = .inbox
                 }
                 ForEach(quickNote.projects) { project in
                     filterPill(
                         "\(project.name) (\(project.count))",
+                        id: KoeAccessibilityID.QuickNote.filterProject(project.name),
                         isSelected: selectedFilter == .project(project.name)
                     ) {
                         selectedFilter = .project(project.name)
@@ -238,12 +254,19 @@ public struct QuickNoteWorkspaceView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier(KoeAccessibilityID.QuickNote.card(card.id))
+                    .accessibilityValue(selected ? "selected" : "unselected")
                 }
             }
         }
     }
 
-    private func filterPill(_ title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+    private func filterPill(
+        _ title: String,
+        id: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: AppFontSizes.xs, weight: isSelected ? .semibold : .regular))
@@ -263,6 +286,8 @@ public struct QuickNoteWorkspaceView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+        .accessibilityValue(isSelected ? "selected" : "unselected")
     }
 
     private func saveQuickTextNote() {

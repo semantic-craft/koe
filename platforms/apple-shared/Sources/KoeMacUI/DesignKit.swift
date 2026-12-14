@@ -311,6 +311,8 @@ struct EmptyState: View {
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 40)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(KoeAccessibilityID.Common.emptyState)
     }
 }
 
@@ -356,5 +358,8 @@ struct SourceLink: View {
         .buttonStyle(.plain)
         .onHover { hovering in isHovered = hovering }
         .help(source.quote)
+        .accessibilityIdentifier(
+            KoeAccessibilityID.Common.sourceLink(recordId: source.recordId, segmentId: source.segmentId)
+        )
     }
 }
