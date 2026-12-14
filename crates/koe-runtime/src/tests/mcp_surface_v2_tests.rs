@@ -1210,6 +1210,60 @@ fn import_export_round_trips_and_enforces_path_security_boundary() {
             NOW + 4,
         );
     }
+
+    let real_home = sandbox.0.join("real_home");
+    fs::create_dir_all(real_home.join(".ssh")).unwrap();
+    fs::create_dir_all(real_home.join(".private_keys")).unwrap();
+    fs::create_dir_all(real_home.join("Library/Keychains")).unwrap();
+    fs::create_dir_all(real_home.join("Archive")).unwrap();
+    fs::create_dir_all(real_home.join("notes")).unwrap();
+    fs::write(real_home.join(".ssh/id_ed25519"), b"secret").unwrap();
+    fs::write(real_home.join(".private_keys/key.pem"), b"secret").unwrap();
+    fs::write(real_home.join("Library/Keychains/login.keychain-db"), b"secret").unwrap();
+    fs::write(real_home.join("Archive/frozen.md"), b"archive").unwrap();
+    let allowed_note = real_home.join("notes/ok.wav");
+    fs::write(&allowed_note, make_test_wav_bytes(1600, 16_000)).unwrap();
+
+    let symlink_home = sandbox.0.join("symlink_home");
+    std::os::unix::fs::symlink(&real_home, &symlink_home).unwrap();
+    let canonical_real_home = fs::canonicalize(&real_home).unwrap();
+    for sensitive in [
+        ".ssh/id_ed25519",
+        ".private_keys/key.pem",
+        "Library/Keychains/login.keychain-db",
+        "Archive/frozen.md",
+    ] {
+        let canonical_target = canonical_real_home.join(sensitive);
+        let err = crate::mcp_surface::validate_import_file_path_for_home(
+            &canonical_target.to_string_lossy(),
+            &symlink_home,
+        )
+        .expect_err(&format!(
+            "canonicalized sensitive path {} under symlinked HOME must be rejected",
+            canonical_target.display()
+        ));
+        assert_eq!(err.code, -32602);
+    }
+    let canonical_allowed = fs::canonicalize(&allowed_note).unwrap();
+    assert!(crate::mcp_surface::validate_import_file_path_for_home(
+        &canonical_allowed.to_string_lossy(),
+        &symlink_home,
+    )
+    .is_ok());
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(rel_under_private) = canonical_real_home.strip_prefix("/private/var/folders") {
+            let var_folders_home = PathBuf::from("/var/folders").join(rel_under_private);
+            let target = canonical_real_home.join(".ssh/id_ed25519");
+            let err = crate::mcp_surface::validate_import_file_path_for_home(
+                &target.to_string_lossy(),
+                &var_folders_home,
+            )
+            .expect_err("canonical /private/var/folders path must be rejected when HOME uses /var/folders");
+            assert_eq!(err.code, -32602);
+        }
+    }
 }
 
 #[test]
@@ -1305,17 +1359,19 @@ fn configure_settings_updates_non_secret_domains_and_blocks_secrets() {
     );
     assert_eq!(polled["ok"], true);
 
-    call_invalid_params(
-        &mut rt,
-        "configure_settings",
-        json!({
-            "domain": "inbox_sync",
-            "inbox_action": "configure",
-            "enabled": true,
-            "inbox_dir": "/etc"
-        }),
-        NOW + 8,
-    );
+    for bad_inbox in ["/etc", "  \n  ", " \r\t ", "\0"] {
+        call_invalid_params(
+            &mut rt,
+            "configure_settings",
+            json!({
+                "domain": "inbox_sync",
+                "inbox_action": "configure",
+                "enabled": true,
+                "inbox_dir": bad_inbox
+            }),
+            NOW + 8,
+        );
+    }
 
     let dji = call_ok(
         &mut rt,
@@ -1445,6 +1501,18 @@ fn dji_control_requires_mcp_confirm_token_and_blocks_internal_token_bypass() {
     );
     let mcp_token = prep["confirmToken"].as_str().unwrap().to_string();
     assert_eq!(prep["targetCount"], 1);
+
+    call_invalid_params(
+        &mut rt,
+        "dji_control",
+        json!({
+            "action": "clean_verified_volume",
+            "volume_id": "vol-dji-1",
+            "expected_count": 0,
+            "confirm_token": mcp_token
+        }),
+        NOW + 114,
+    );
 
     let cleaned = call_ok(
         &mut rt,

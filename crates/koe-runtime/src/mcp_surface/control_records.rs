@@ -47,7 +47,7 @@ fn path_starts_with_insensitive(path: &Path, prefix: &Path) -> bool {
     true
 }
 
-fn is_forbidden_sensitive_path(path: &Path) -> bool {
+fn is_forbidden_sensitive_path_with_home(path: &Path, home: Option<&Path>) -> bool {
     const FORBIDDEN_SYSTEM_PREFIXES: [&str; 12] = [
         "/etc",
         "/private/etc",
@@ -71,8 +71,7 @@ fn is_forbidden_sensitive_path(path: &Path) -> bool {
     if path_starts_with_insensitive(path, Path::new("/private/var/db")) {
         return true;
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let home_path = PathBuf::from(home);
+    if let Some(home_path) = home {
         const FORBIDDEN_HOME_SUBS: [&str; 6] = [
             ".private_keys",
             ".ssh",
@@ -81,11 +80,28 @@ fn is_forbidden_sensitive_path(path: &Path) -> bool {
             "Library/Keychains",
             "Archive",
         ];
-        if FORBIDDEN_HOME_SUBS
-            .iter()
-            .any(|sub| path_starts_with_insensitive(path, &home_path.join(sub)))
-        {
-            return true;
+        let normalized_home = normalize_macos_system_temp_prefix(home_path);
+        let deepest_home = canonicalize_deepest_existing(&normalized_home);
+        let mut home_bases = vec![home_path.to_path_buf(), normalized_home, deepest_home];
+        if let Ok(canon_home) = fs::canonicalize(home_path) {
+            home_bases.push(canon_home);
+        }
+        home_bases.sort();
+        home_bases.dedup();
+        for base in &home_bases {
+            for sub in FORBIDDEN_HOME_SUBS {
+                let candidate = base.join(sub);
+                if path_starts_with_insensitive(path, &candidate) {
+                    return true;
+                }
+                if let Ok(canon_sub) = fs::canonicalize(&candidate) {
+                    if canon_sub.components().count() > 1
+                        && path_starts_with_insensitive(path, &canon_sub)
+                    {
+                        return true;
+                    }
+                }
+            }
         }
     }
     false
@@ -127,6 +143,26 @@ pub(in crate::mcp_surface) fn validate_mcp_fs_path(
     raw: &str,
     expectation: PathExpectation,
 ) -> Result<String, McpToolError> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    validate_mcp_fs_path_with_home(raw, expectation, home.as_deref())
+}
+
+#[cfg(test)]
+pub(in crate::mcp_surface) fn validate_mcp_fs_path_for_test(
+    raw: &str,
+    expectation: PathExpectation,
+    home: &Path,
+) -> Result<String, McpToolError> {
+    validate_mcp_fs_path_with_home(raw, expectation, Some(home))
+}
+
+fn validate_mcp_fs_path_with_home(
+    raw: &str,
+    expectation: PathExpectation,
+    home: Option<&Path>,
+) -> Result<String, McpToolError> {
     if raw.len() > MAX_PATH_BYTES || raw.trim().is_empty() {
         return Err(McpToolError::invalid_params("路径不能为空或超出长度限制"));
     }
@@ -143,12 +179,12 @@ pub(in crate::mcp_surface) fn validate_mcp_fs_path(
     {
         return Err(McpToolError::invalid_params("路径不允许包含相对上级目录 (..)"));
     }
-    if is_forbidden_sensitive_path(raw_path) {
+    if is_forbidden_sensitive_path_with_home(raw_path, home) {
         return Err(McpToolError::invalid_params("路径位于受保护的系统或敏感目录内"));
     }
 
     let normalized = normalize_macos_system_temp_prefix(raw_path);
-    if is_forbidden_sensitive_path(&normalized) {
+    if is_forbidden_sensitive_path_with_home(&normalized, home) {
         return Err(McpToolError::invalid_params("路径位于受保护的系统或敏感目录内"));
     }
 
@@ -174,7 +210,7 @@ pub(in crate::mcp_surface) fn validate_mcp_fs_path(
     }
 
     let resolved = canonicalize_deepest_existing(&normalized);
-    if is_forbidden_sensitive_path(&resolved) {
+    if is_forbidden_sensitive_path_with_home(&resolved, home) {
         return Err(McpToolError::invalid_params("路径解析后指向受保护的敏感目录"));
     }
 

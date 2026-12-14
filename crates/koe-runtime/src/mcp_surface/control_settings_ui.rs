@@ -421,10 +421,19 @@ fn call_configure_settings(
                     let enabled = required_bool(obj, "enabled")?;
                     let raw_dir = optional_nullable_string(obj, "inbox_dir")?;
                     let inbox_dir = match raw_dir {
-                        Some(dir) if !dir.trim().is_empty() => {
-                            Some(validate_mcp_fs_path(&dir, PathExpectation::InboxDir)?)
+                        Some(dir) => {
+                            if dir.chars().any(|c| c == '\0' || c.is_control()) {
+                                return Err(McpToolError::invalid_params(
+                                    "inbox_dir 包含非法控制字符",
+                                ));
+                            }
+                            if dir.trim().is_empty() {
+                                Some(dir)
+                            } else {
+                                Some(validate_mcp_fs_path(&dir, PathExpectation::InboxDir)?)
+                            }
                         }
-                        other => other,
+                        None => None,
                     };
                     HostIntent::ConfigureInboxSync { enabled, inbox_dir }
                 }
@@ -636,6 +645,9 @@ fn call_dji_control(
             }
             let expected_count = match optional_u64(obj, "expected_count")? {
                 None => None,
+                Some(0) => {
+                    return Err(McpToolError::invalid_params("expected_count 必须大于等于 1"));
+                }
                 Some(raw) => Some(
                     usize::try_from(raw)
                         .map_err(|_| McpToolError::invalid_params("expected_count 超出范围"))?,

@@ -89,3 +89,15 @@ pub(crate) fn tools_list() -> Value {
 pub(crate) fn is_read_only_tool(name: &str) -> bool {
     definitions::is_read_only_tool(name)
 }
+
+#[cfg(test)]
+pub(crate) fn validate_import_file_path_for_home(
+    raw: &str,
+    home: &std::path::Path,
+) -> Result<String, McpToolError> {
+    control_records::validate_mcp_fs_path_for_test(
+        raw,
+        control_records::PathExpectation::ExistingFile,
+        home,
+    )
+}

@@ -118,6 +118,11 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn push_hash_field(buf: &mut Vec<u8>, field: &[u8]) {
+    buf.extend_from_slice(&(field.len() as u64).to_be_bytes());
+    buf.extend_from_slice(field);
+}
+
 struct LiveTargetSnapshot {
     target_hash: String,
     target_count: usize,
@@ -157,8 +162,11 @@ impl KoeRuntime {
         let trashed_at_ms = header.retention().trashed_at_ms().unwrap_or(0);
         let expires_at_ms = header.retention().expires_at_ms();
         let remaining_days = projection::trash_remaining_days(header, now);
-        let canonical = format!("purge_record\n{record_id}:{trashed_at_ms}\n");
-        let target_hash = sha256_hex(canonical.as_bytes());
+        let mut canonical = Vec::new();
+        push_hash_field(&mut canonical, b"purge_record");
+        push_hash_field(&mut canonical, record_id.as_bytes());
+        push_hash_field(&mut canonical, &trashed_at_ms.to_be_bytes());
+        let target_hash = sha256_hex(&canonical);
         let target = json!({
             "recordId": record_id,
             "title": header.title(),
@@ -186,15 +194,15 @@ impl KoeRuntime {
             return Err("回收站为空，没有可永久删除的记录".into());
         }
         trashed.sort_by(|a, b| a.id().cmp(b.id()));
-        let mut canonical = String::from("empty_trash\n");
+        let mut canonical = Vec::new();
+        push_hash_field(&mut canonical, b"empty_trash");
+        push_hash_field(&mut canonical, &(trashed.len() as u64).to_be_bytes());
         let mut targets = Vec::with_capacity(trashed.len().min(100));
         for header in &trashed {
             self.ensure_record_deletable(header.id())?;
             let trashed_at_ms = header.retention().trashed_at_ms().unwrap_or(0);
-            canonical.push_str(header.id());
-            canonical.push(':');
-            canonical.push_str(&trashed_at_ms.to_string());
-            canonical.push('\n');
+            push_hash_field(&mut canonical, header.id().as_bytes());
+            push_hash_field(&mut canonical, &trashed_at_ms.to_be_bytes());
             if targets.len() < 100 {
                 targets.push(json!({
                     "recordId": header.id(),
@@ -206,7 +214,7 @@ impl KoeRuntime {
             }
         }
         let target_count = trashed.len();
-        let target_hash = sha256_hex(canonical.as_bytes());
+        let target_hash = sha256_hex(&canonical);
         let summary = format!("将永久清空回收站中的 {target_count} 条记录，此操作不可撤销。");
         Ok(LiveTargetSnapshot {
             target_hash,
@@ -270,10 +278,15 @@ impl KoeRuntime {
             .get("mountPath")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let canonical = format!(
-            "clean_verified_volume\n{volume_id}\n{mount_path}\n{internal_token}\n{wav_count}\n{imported_count}\n{target_count}\n"
-        );
-        let target_hash = sha256_hex(canonical.as_bytes());
+        let mut canonical = Vec::new();
+        push_hash_field(&mut canonical, b"clean_verified_volume");
+        push_hash_field(&mut canonical, volume_id.as_bytes());
+        push_hash_field(&mut canonical, mount_path.as_bytes());
+        push_hash_field(&mut canonical, internal_token.as_bytes());
+        push_hash_field(&mut canonical, &(wav_count as u64).to_be_bytes());
+        push_hash_field(&mut canonical, &(imported_count as u64).to_be_bytes());
+        push_hash_field(&mut canonical, &(target_count as u64).to_be_bytes());
+        let target_hash = sha256_hex(&canonical);
         let targets = vec![json!({
             "volumeId": volume_id,
             "label": label,
