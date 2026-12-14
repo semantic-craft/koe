@@ -3,6 +3,8 @@
 mod bridge_client;
 mod mcp;
 mod protocol;
+mod short_commands;
+mod tool_cli;
 
 use bridge_client::{BridgeClient, BridgeOnlyClient, BRIDGE_OFFLINE_ERROR_MESSAGE};
 use koe_client_base::atomic_fs::write_atomic_private;
@@ -12,6 +14,7 @@ use koe_engine::protocol::wifi::{
 use koe_runtime::{DiagnosticsBundle, KoeRuntime};
 use mcp::McpBackend;
 use serde_json::{json, Value};
+use short_commands::{is_short_command, parse_short_command};
 use std::{
     env,
     fs::{self, File},
@@ -21,6 +24,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+use tool_cli::{format_tool_list, format_tool_schema, parse_tool_cli, CliArg, ToolCliAction};
 
 const MAX_REPLAY_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -68,12 +72,30 @@ impl Default for WifiSyncCliArgs {
     }
 }
 
+struct SearchFilters {
+    date_from: Option<String>,
+    date_to: Option<String>,
+    speaker: Option<String>,
+    mode: Option<String>,
+}
+
+impl SearchFilters {
+    fn is_empty(&self) -> bool {
+        self.date_from.is_none()
+            && self.date_to.is_none()
+            && self.speaker.is_none()
+            && self.mode.is_none()
+    }
+}
+
 struct Options {
     command: String,
     words: Vec<String>,
+    sub_args: Vec<CliArg>,
     workspace: Option<PathBuf>,
     record: Option<String>,
     limit: usize,
+    search_filters: SearchFilters,
     safe: bool,
     bridge_policy: BridgeConnectionPolicy,
     doctor_mode: DoctorMode,
@@ -81,6 +103,10 @@ struct Options {
 }
 
 impl Options {
+    fn uses_subcommand_args(command: &str) -> bool {
+        command == "tool" || is_short_command(command)
+    }
+
     fn parse_from<I, S>(iter: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
@@ -90,15 +116,47 @@ impl Options {
         let mut options = Self {
             command: String::new(),
             words: Vec::new(),
+            sub_args: Vec::new(),
             workspace: None,
             record: None,
             limit: 10,
+            search_filters: SearchFilters {
+                date_from: None,
+                date_to: None,
+                speaker: None,
+                mode: None,
+            },
             safe: false,
             bridge_policy: BridgeConnectionPolicy::AutoFallback,
             doctor_mode: DoctorMode::Snapshot,
             wifi_sync: WifiSyncCliArgs::default(),
         };
         while let Some(arg) = args.next() {
+            if Self::uses_subcommand_args(&options.command) {
+                match arg.as_str() {
+                    "--workspace" | "--export-dir" => {
+                        options.workspace =
+                            Some(PathBuf::from(args.next().ok_or("缺少工作区路径")?));
+                    }
+                    "--bridge-only" => options.bridge_policy = BridgeConnectionPolicy::BridgeOnly,
+                    "-h" | "--help" => {
+                        options.command = "help".into();
+                        break;
+                    }
+                    "--" => {
+                        options.sub_args.extend(args.by_ref().map(|text| CliArg {
+                            text,
+                            literal: true,
+                        }));
+                        break;
+                    }
+                    _ => options.sub_args.push(CliArg {
+                        text: arg,
+                        literal: false,
+                    }),
+                }
+                continue;
+            }
             match arg.as_str() {
                 "--workspace" | "--export-dir" => {
                     options.workspace = Some(PathBuf::from(args.next().ok_or("缺少工作区路径")?))
@@ -114,6 +172,27 @@ impl Options {
                         return Err("结果数量必须在 1 到 100 之间".into());
                     }
                 }
+                "--date-from" => {
+                    options.search_filters.date_from =
+                        Some(args.next().ok_or("缺少 --date-from 日期")?);
+                }
+                "--date-to" => {
+                    options.search_filters.date_to =
+                        Some(args.next().ok_or("缺少 --date-to 日期")?);
+                }
+                "--speaker" => {
+                    options.search_filters.speaker =
+                        Some(args.next().ok_or("缺少 --speaker 说话人")?);
+                }
+                "--mode" => {
+                    options.search_filters.mode = Some(
+                        args.next()
+                            .ok_or("缺少 --mode 模式")?
+                            .trim()
+                            .replace('-', "_"),
+                    );
+                }
+                "--json" => {}
                 "--bundle" => {
                     if !matches!(options.doctor_mode, DoctorMode::Snapshot) {
                         return Err("--bundle 与 --replay 不能同时使用".into());
@@ -202,7 +281,14 @@ impl Options {
                             options.command = cmd;
                         }
                     }
-                    options.words.extend(args.by_ref());
+                    if Self::uses_subcommand_args(&options.command) {
+                        options.sub_args.extend(args.by_ref().map(|text| CliArg {
+                            text,
+                            literal: true,
+                        }));
+                    } else {
+                        options.words.extend(args.by_ref());
+                    }
                     break;
                 }
                 _ if arg.starts_with('-') => return Err(format!("未知参数：{arg}")),
@@ -226,6 +312,12 @@ impl Options {
     }
 
     fn run(self) -> Result<(), String> {
+        if self.command != "doctor" && !matches!(self.doctor_mode, DoctorMode::Snapshot) {
+            return Err("--bundle 和 --replay 仅支持用于 doctor 命令".into());
+        }
+        if self.command != "search" && !self.search_filters.is_empty() {
+            return Err("--date-from、--date-to、--speaker 和 --mode 仅支持用于 search 命令".into());
+        }
         match self.command.as_str() {
             "" | "help" => {
                 help();
@@ -260,14 +352,17 @@ impl Options {
             "device" => {
                 return self.run_device_subcommand();
             }
+            "tool" => {
+                return self.run_tool_subcommand();
+            }
+            cmd if is_short_command(cmd) => {
+                return self.run_short_subcommand();
+            }
             "status" | "doctor" | "search" | "ask" | "edit-segment" | "set-speaker"
             | "rename-speaker" | "mcp-stdio" => {}
             other => return Err(format!("未知命令：{other}；运行 koe --help 查看用法")),
         }
 
-        if self.command != "doctor" && !matches!(self.doctor_mode, DoctorMode::Snapshot) {
-            return Err("--bundle 和 --replay 仅支持用于 doctor 命令".into());
-        }
         if let DoctorMode::Replay(bundle_path) = &self.doctor_mode {
             let report = run_doctor_replay(bundle_path)?;
             println!("{report}");
@@ -280,22 +375,86 @@ impl Options {
                 workspace_path,
             )));
         }
-        if let Some(mut client) = BridgeClient::try_connect(&workspace_path)? {
-            return self.dispatch_workspace_command(WorkspaceBackend::Online {
+        self.with_workspace_backend(&workspace_path, |backend| {
+            self.dispatch_workspace_command(backend)
+        })
+    }
+
+    fn with_workspace_backend<F>(&self, workspace_path: &Path, run: F) -> Result<(), String>
+    where
+        F: FnOnce(WorkspaceBackend<'_>) -> Result<(), String>,
+    {
+        if let Some(mut client) = BridgeClient::try_connect(workspace_path)? {
+            return run(WorkspaceBackend::Online {
                 client: &mut client,
-                workspace: &workspace_path,
+                workspace: workspace_path,
             });
         }
         if self.bridge_policy == BridgeConnectionPolicy::BridgeOnly {
             return Err(BRIDGE_OFFLINE_ERROR_MESSAGE.into());
         }
-
         let mut runtime = KoeRuntime::open(workspace_path)?;
         runtime.poll_timers(0, now());
-        self.dispatch_workspace_command(WorkspaceBackend::Offline(&mut runtime))
+        run(WorkspaceBackend::Offline(&mut runtime))
+    }
+
+    fn fetch_tools_list(&self) -> Result<Value, String> {
+        match self.path() {
+            Ok(workspace_path) => {
+                if let Some(mut client) = BridgeClient::try_connect(&workspace_path)? {
+                    return client.mcp_tools_list().map_err(|err| err.message);
+                }
+                if self.bridge_policy == BridgeConnectionPolicy::BridgeOnly {
+                    return Err(BRIDGE_OFFLINE_ERROR_MESSAGE.into());
+                }
+                Ok(KoeRuntime::mcp_tools_list())
+            }
+            Err(err) => {
+                if self.bridge_policy == BridgeConnectionPolicy::BridgeOnly {
+                    return Err(err);
+                }
+                Ok(KoeRuntime::mcp_tools_list())
+            }
+        }
+    }
+
+    fn run_tool_subcommand(self) -> Result<(), String> {
+        match parse_tool_cli(&self.sub_args)? {
+            ToolCliAction::List => {
+                let output = format_tool_list(self.fetch_tools_list()?)?;
+                println!("{output}");
+                Ok(())
+            }
+            ToolCliAction::Schema(target) => {
+                let output = format_tool_schema(self.fetch_tools_list()?, target.as_deref())?;
+                println!("{output}");
+                Ok(())
+            }
+            ToolCliAction::Call { name, args } => {
+                let workspace_path = self.path()?;
+                self.with_workspace_backend(&workspace_path, |mut backend| {
+                    let output = backend.call_tool(&name, args)?;
+                    println!("{output}");
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    fn run_short_subcommand(self) -> Result<(), String> {
+        let call = parse_short_command(&self.command, &self.sub_args)?;
+        let workspace_path = self.path()?;
+        self.with_workspace_backend(&workspace_path, |mut backend| {
+            let output = backend.call_tool(call.tool, call.args)?;
+            println!("{output}");
+            Ok(())
+        })
     }
 
     fn run_device_subcommand(self) -> Result<(), String> {
+        if self.bridge_policy == BridgeConnectionPolicy::BridgeOnly {
+            return Err("device wifi-sync 仅支持离线直连模式，不支持 --bridge-only".into());
+        }
         match self.words.first().map(String::as_str) {
             Some("wifi-sync") => {
                 let host = self
@@ -316,6 +475,12 @@ impl Options {
                 };
                 sync_opts.udp_keepalive_port = self.wifi_sync.udp_port;
                 let workspace_path = self.path()?;
+                if BridgeClient::try_connect(&workspace_path)?.is_some() {
+                    return Err(
+                        "Koe.app 正在运行并占用工作区本地桥；请先退出 Koe.app 后再执行 device wifi-sync"
+                            .into(),
+                    );
+                }
                 let mut runtime = KoeRuntime::open(workspace_path)?;
                 let receipt = runtime.sync_bean_file_over_wifi(
                     &sync_opts,
@@ -416,6 +581,20 @@ impl Options {
         if let Some(id) = &self.record {
             args["record_id"] = json!(id);
         }
+        if search {
+            if let Some(date_from) = &self.search_filters.date_from {
+                args["date_from"] = json!(date_from);
+            }
+            if let Some(date_to) = &self.search_filters.date_to {
+                args["date_to"] = json!(date_to);
+            }
+            if let Some(speaker) = &self.search_filters.speaker {
+                args["speaker"] = json!(speaker);
+            }
+            if let Some(mode) = &self.search_filters.mode {
+                args["mode"] = json!(mode);
+            }
+        }
         backend.call_tool(&self.command, args)
     }
 
@@ -514,7 +693,7 @@ fn run_doctor_replay(bundle_path: &Path) -> Result<Value, String> {
 }
 
 fn help() {
-    println!("Koe {}\n\n用法：koe <命令> [参数]\n\n命令：\n  status                  查看与原生应用同源的工作区快照\n  doctor                  查看工作区、设备与模型状态\n  doctor --bundle [路径]  导出脱敏后的诊断包（默认输出到标准输出）\n  doctor --replay <文件>  在临时隔离工作区确定性回放诊断包\n  search <内容>           搜索真实记录及来源\n  ask <问题>              查询记录；未配置模型时返回本地来源\n  edit-segment <片段> <词> 修改指定记录的单段原文（需配合 --record）\n  set-speaker <片段> [人]  设置或清空指定片段说话人（需配合 --record）\n  rename-speaker <原> <新> 批量重命名或合并说话人（需配合 --record）\n  mcp-stdio               提供全部 17 个工作区与设备 MCP 工具\n  verify-protocol         在内存中验证协议与编解码\n  device wifi-sync        显式经 D3200 SoftAP WSS 同步单条离线录音（绝不自动切系统 Wi-Fi）\n  benchmark [--safe]      运行协议和音频封装基准\n  version                 查看版本与构建号（或 --version / -V）\n\n参数：\n  --workspace <目录>      工作区（--export-dir 为兼容别名）\n  --bridge-only           仅通过 Koe.app 本地桥访问，不获取本地工作区排他锁\n  --record <ID>           限定 search/ask 或指定要编辑的记录\n  --limit <1..100>        搜索结果数量\n\n默认工作区：~/Library/Containers/com.anker.ankerRecorder/Data/Library/Application Support/KoeWorkspace\nKoe.app 运行时自动经本地桥访问活体会话；未运行时默认打开本地工作区，传入 --bridge-only 时不抢锁。", koe_engine::KOE_APP_VERSION);
+    println!("Koe {}\n\n用法：koe <命令> [参数]\n\n命令：\n  status                  查看与原生应用同源的工作区快照\n  doctor                  查看工作区、设备与模型状态\n  doctor --bundle [路径]  导出脱敏后的诊断包（默认输出到标准输出）\n  doctor --replay <文件>  在临时隔离工作区确定性回放诊断包\n  tool list               列出全部 28 个 MCP 工具定义\n  tool schema [名称]      查看单个或全部 MCP 工具参数 Schema\n  tool call <名称>        调用任意 MCP 工具（支持 --json '{{...}}' / --args '{{...}}' / --stdin）\n  view <切面>             读取工作区切面视图（overview/quick_note/all_day/live_minutes/capture/playback/settings/trash/ask_history/projects/doctor）\n  capture <动作>          控制麦克风、系统音频与模式采集（start-mode/start-system-meeting/pause/resume/end/cancel/mark-highlight/promote-to-meeting/select-source/set-system-audio）\n  playback <动作>         控制音频回放（play/pause/seek/select-lane）\n  ui <动作>               控制界面导航、记录与原话定位、搜索、范围与窗口显隐（window status|show|hide|focus）\n  rollup <get|generate>   读取或生成指定日期全天听记 AI 每日回顾\n  import <路径>           按安全边界导入音频或文本文件\n  export <workspace|records> 导出单条、当日或批量记录 Markdown\n  trash <动作>            管理回收站（list/restore/prepare-purge/purge/prepare-empty/empty）\n  dji <动作>              控制 DJI 发射器与离线卷（set-tx-recording/import-volume/remember-volume/prepare-clean/clean-volume）\n  settings <域>           配置非密钥项（retention/audio-policy/inbox-sync/inbox-poll/speech/provider/dji）\n  search <内容>           搜索真实记录及来源（支持 --date-from/--date-to/--speaker/--mode/--record/--limit）\n  ask <问题>              查询记录；未配置模型时返回本地来源\n  edit-segment <片段> <词> 修改指定记录的单段原文（需配合 --record）\n  set-speaker <片段> [人]  设置或清空指定片段说话人（需配合 --record）\n  rename-speaker <原> <新> 批量重命名或合并说话人（需配合 --record）\n  mcp-stdio               提供全部 28 个工作区与设备 MCP 工具\n  verify-protocol         在内存中验证协议与编解码\n  device wifi-sync        显式经 D3200 SoftAP WSS 同步单条离线录音（绝不自动切系统 Wi-Fi）\n  benchmark [--safe]      运行协议和音频封装基准\n  version                 查看版本与构建号（或 --version / -V）\n\n参数：\n  --workspace <目录>      工作区（--export-dir 为兼容别名）\n  --bridge-only           仅通过 Koe.app 本地桥访问，不获取本地工作区排他锁\n  --json [对象]           输出 JSON（在 tool call / settings 中可附带 JSON 对象参数）\n  --record <ID>           限定 search/ask/view/export 或指定要编辑的记录\n  --limit <1..100>        搜索结果数量\n  --date-from/--date-to   按日期区间过滤 search（YYYY-MM-DD）\n  --speaker <名称>        按说话人过滤 search\n  --mode <模式>           按模式过滤 search（quick_note/all_day/meeting）\n\n默认工作区：~/Library/Containers/com.anker.ankerRecorder/Data/Library/Application Support/KoeWorkspace\nKoe.app 运行时自动经本地桥访问活体会话；未运行时默认打开本地工作区，传入 --bridge-only 时不抢锁。", koe_engine::KOE_APP_VERSION);
 }
 
 #[cfg(test)]

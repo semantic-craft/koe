@@ -355,6 +355,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         localTranscription.apply()
         lifecycle.apply(current)
         quitPanel?.update(current)
+        KoeWindowPresenter.applyWindowRequest(from: current)
     }
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let store, store.handle != 0 else { return .terminateNow }
