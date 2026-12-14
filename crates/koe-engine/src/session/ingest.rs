@@ -36,6 +36,12 @@ impl TransportSession {
             (RxCmd::ENCRYPT_TYPE, RxCmd::ENCRYPT_HANDSHAKE_ID) => {
                 self.handle_handshake_packet(pkt, now_epoch_sec, outcome);
             }
+            (RxCmd::BINDING_TYPE, RxCmd::BINDING_AUTH_ID) => {
+                self.handle_binding_auth_packet(pkt, now_epoch_sec, outcome);
+            }
+            (RxCmd::TRANSPORT_TYPE, RxCmd::WIFI_CONFIG_ID) => {
+                self.handle_wifi_config_packet(pkt, outcome);
+            }
             (RxCmd::DEVICE_INFO_TYPE, RxCmd::DEVICE_INFO_ID) => {
                 self.handle_device_info_packet(pkt, now_epoch_sec, outcome);
             }
@@ -75,6 +81,16 @@ impl TransportSession {
             }
             _ => {}
         }
+    }
+
+    fn handle_wifi_config_packet(
+        &mut self,
+        pkt: &DecodedPacket,
+        outcome: &mut SessionIngestOutcome,
+    ) {
+        self.wifi_softap_endpoint =
+            crate::protocol::wifi::WifiSoftApEndpoint::parse_open_packet(pkt).ok();
+        outcome.wifi_endpoint_updated = true;
     }
 
     pub(super) fn handle_audio_control_packet(

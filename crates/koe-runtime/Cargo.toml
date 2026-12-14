@@ -25,5 +25,9 @@ chrono = "0.4"
 koe-client-services = { path = "../koe-client-services", features = ["test-support"] }
 libc = "0.2"
 futures-util = { version = "0.3", features = ["sink"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
 tokio = { version = "1", features = ["rt", "net", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = "0.30"

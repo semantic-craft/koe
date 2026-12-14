@@ -1,7 +1,15 @@
-use koe_engine::prng::{fnv1a64_hex, to_hex_upper, SplitMix64};
+use koe_engine::commands::DeviceCommands;
 use koe_engine::crypto::{AesCtrStreamDecrypt, DeviceCrypto};
-use koe_engine::frame::ProtocolFrame;
+use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
 use koe_engine::ogg_opus::OggOpus;
+use koe_engine::prng::{fnv1a64_hex, to_hex_upper, SplitMix64};
+use koe_engine::protocol::binding::{
+    requires_binding_auth, verify_authenticate_binding_payload, BindingCredentials,
+};
+use koe_engine::protocol::wifi::{
+    encode_wifi_file_request_hex, parse_wifi_file_request_hex, wifi_fast_transfer_eligible,
+    WifiSoftApEndpoint,
+};
 use koe_engine::wav::OpusWave;
 use serde_json::{json, Value};
 use std::time::Instant;
@@ -37,9 +45,53 @@ pub(crate) fn verify() -> Result<Value, String> {
     if !decoder.decode_trimmed_packet(&[0xf8, 0xff, 0xfe], &mut pcm) || pcm.len() != 640 {
         return Err("libopus silence vector differs".into());
     }
+    verify_d3200_wifi_and_binding_vectors()?;
     Ok(json!({"status":"ok","scope":"in_memory_protocol_vectors",
-        "checks":["p256_ecdh","aes_known_answer","ble_frames_20_seeds","libopus_16khz"],
+        "checks":[
+            "p256_ecdh",
+            "aes_known_answer",
+            "ble_frames_20_seeds",
+            "libopus_16khz",
+            "d3200_wifi_softap",
+            "d3200_0b8b_binding"
+        ],
         "hardwareVerified":false,"cloudVerified":false}))
+}
+
+fn verify_d3200_wifi_and_binding_vectors() -> Result<(), String> {
+    let open = DeviceCommands::open_wifi_softap("WiFi-1700000000000", "1700000000000")
+        .map_err(|e| e.to_string())?;
+    if !ProtocolFrame::verify_checksum(&open) || open.get(5..7) != Some(&[0x1A, 0x05]) {
+        return Err("D3200 Wi-Fi SoftAP 1A/05 vector invalid".into());
+    }
+    let mut rx_wifi = Vec::from(RX_MAGIC);
+    rx_wifi.extend_from_slice(&[0x01, 0x1A, 0x05, 0x10, 0x00, 1, 43, 168, 192, 0xBB, 0x01]);
+    rx_wifi.push(ProtocolFrame::checksum(&rx_wifi));
+    let ep = WifiSoftApEndpoint::parse_open_response(&rx_wifi).map_err(|e| e.to_string())?;
+    if ep.ip != [192, 168, 43, 1] || ep.port != 443 || !wifi_fast_transfer_eligible(300_000, 0) {
+        return Err("D3200 Wi-Fi SoftAP response parser vector invalid".into());
+    }
+    let req_hex = encode_wifi_file_request_hex(42, 16_600);
+    if parse_wifi_file_request_hex(&req_hex) != Some((42, 16_600)) {
+        return Err("D3200 Wi-Fi 1A/07 hex vector invalid".into());
+    }
+
+    if !requires_binding_auth("03.68") || requires_binding_auth("04.92") {
+        return Err("D3200 firmware binding gate invalid".into());
+    }
+    let creds = BindingCredentials::new("0123456789abcdef0123456789abcdef01234567", [0x5Au8; 32])
+        .map_err(|e| e.to_string())?;
+    let auth = DeviceCommands::authenticate_binding(&creds, 1_800_000_000, [0x22u8; 16])
+        .map_err(|e| e.to_string())?;
+    let payload = auth
+        .get(9..auth.len().saturating_sub(1))
+        .ok_or("D3200 0B/8B payload missing")?;
+    if payload.len() != 62
+        || verify_authenticate_binding_payload(payload, &creds) != Some(1_800_000_000)
+    {
+        return Err("D3200 0B/8B binding vector invalid".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn run_parity_seed(seed: u64) -> Result<String, String> {

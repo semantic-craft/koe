@@ -417,6 +417,14 @@ pub(crate) struct SaveRecordingResult {
 }
 
 impl DeviceHub {
+    pub(super) fn offline_staging_handle(
+        &self,
+        root: &Path,
+    ) -> Option<Arc<dyn OfflinePullStaging>> {
+        self.ensure_offline_staging(root)
+            .map(|st| st as Arc<dyn OfflinePullStaging>)
+    }
+
     fn ensure_offline_staging(&self, root: &Path) -> Option<Arc<DiskBeanPullStaging>> {
         let Some(staging) = self.audio_inventory_cache.ensure_staging(root) else {
             if self.session.offline_staging().is_some() {

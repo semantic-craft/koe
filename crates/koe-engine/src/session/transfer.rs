@@ -600,8 +600,14 @@ impl TransportSession {
     /// Returns a composite status summary of connection, transfer, and decryption readiness.
     #[must_use]
     pub fn status(&self) -> SessionStatus {
-        let authenticated =
-            self.session_key.is_some() && self.connection_phase != ConnectionPhaseTag::Handshaking;
+        let binding_ready = matches!(
+            self.binding_auth_state,
+            crate::protocol::binding::BindingAuthState::NotRequired
+                | crate::protocol::binding::BindingAuthState::Authenticated
+        );
+        let authenticated = self.session_key.is_some()
+            && self.connection_phase != ConnectionPhaseTag::Handshaking
+            && binding_ready;
         let decrypt_ready = self.active_file_key.is_some() && self.active_nonce.is_some();
         SessionStatus {
             authenticated,

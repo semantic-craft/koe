@@ -1,6 +1,11 @@
 //! High-level D3200 BLE TX command builders and RX command identifiers (`PROTOCOL.md` §5).
 
 use crate::frame::{u16_le, u32_le, ProtocolFrame};
+use crate::protocol::binding::{
+    encode_account_string_frame, encode_authenticate_binding_frame, encode_bind_key_frame,
+    BindingCredentials, BindingError,
+};
+use crate::protocol::wifi::{encode_open_wifi_softap_payload, WifiProtocolError};
 
 /// Earliest valid UTC Unix timestamp (`2023-11-14T22:13:20Z`) recognized as a clock-synced
 /// D3200 `file_id`; lower values indicate an unsynced post-reboot device counter.
@@ -102,6 +107,51 @@ impl DeviceCommands {
     #[must_use]
     pub fn list_files_with_end_time(page: u16) -> Vec<u8> {
         ProtocolFrame::encode(0x1B, 0x0E, &u16_le(page))
+    }
+
+    /// Requests a page of offline files in legacy 8-byte format without end timestamps (`0x1A 0x0E`).
+    #[must_use]
+    pub fn list_files_legacy(page: u16) -> Vec<u8> {
+        ProtocolFrame::encode(0x1A, 0x0E, &u16_le(page))
+    }
+
+    /// Opens the D3200 Wi-Fi SoftAP with caller-supplied SSID and password (`0x1A 0x05`).
+    pub fn open_wifi_softap(ssid: &str, password: &str) -> Result<Vec<u8>, WifiProtocolError> {
+        let payload = encode_open_wifi_softap_payload(ssid, password)?;
+        Ok(ProtocolFrame::encode(
+            RxCmd::TRANSPORT_TYPE,
+            RxCmd::WIFI_CONFIG_ID,
+            &payload,
+        ))
+    }
+
+    /// Closes the D3200 Wi-Fi SoftAP mode (`0x1A 0x02`, empty payload).
+    #[must_use]
+    pub fn close_wifi_softap() -> Vec<u8> {
+        ProtocolFrame::encode(RxCmd::TRANSPORT_TYPE, RxCmd::WIFI_CLOSE_ID, &[])
+    }
+
+    /// Sends the length-prefixed account identifier required by `03.56+` binding auth (`0x0B 0x03`).
+    pub fn send_account_string(account: &str) -> Result<Vec<u8>, BindingError> {
+        encode_account_string_frame(account)
+    }
+
+    /// Binds a host P-256 public key and account identifier on `03.56+` firmware (`0x0B 0x87`).
+    pub fn bind_key(
+        account_id: &str,
+        unix_ts: u32,
+        host_pubkey_65: &[u8; 65],
+    ) -> Result<Vec<u8>, BindingError> {
+        encode_bind_key_frame(account_id, unix_ts, host_pubkey_65)
+    }
+
+    /// Authenticates an existing `03.56+` / `03.68` binding key via AES-256-CTR (`0x0B 0x8B`).
+    pub fn authenticate_binding(
+        creds: &BindingCredentials,
+        unix_ts: u32,
+        nonce: [u8; 16],
+    ) -> Result<Vec<u8>, BindingError> {
+        encode_authenticate_binding_frame(creds, unix_ts, nonce)
     }
 
     /// Deletes a stored recording (`0x1A 0x10`) authorized by a verified disk `fsync` receipt.
@@ -207,6 +257,10 @@ impl RxCmd {
     pub const TRANSPORT_TYPE_ALT: u8 = 0x1B;
     /// Legacy offline file list response (`0x01`).
     pub const FILE_LIST_LEGACY_ID: u8 = 0x01;
+    /// Wi-Fi SoftAP close command (`0x02`).
+    pub const WIFI_CLOSE_ID: u8 = 0x02;
+    /// Wi-Fi SoftAP open/config command and IP/port response (`0x05`).
+    pub const WIFI_CONFIG_ID: u8 = 0x05;
     /// Realtime recording status notification (`0x06`).
     pub const RECORD_STATUS_ID: u8 = 0x06;
     /// File stream header (`0x07`).
@@ -228,6 +282,17 @@ impl RxCmd {
     pub const ENCRYPT_TYPE: u8 = 0x2E;
     /// Encryption ECDH handshake id (`0x01`).
     pub const ENCRYPT_HANDSHAKE_ID: u8 = 0x01;
+
+    /// Device binding and `03.56+` authentication command family (`0x0B`).
+    pub const BINDING_TYPE: u8 = 0x0B;
+    /// Binding account string command id (`0x03`).
+    pub const BINDING_ACCOUNT_ID: u8 = 0x03;
+    /// Binding key registration command id (`0x87`).
+    pub const BINDING_KEY_ID: u8 = 0x87;
+    /// Device-side binding confirmation response id (`0x88`).
+    pub const BINDING_CONFIRM_ID: u8 = 0x88;
+    /// Per-connection binding-key authentication command/response id (`0x8B`).
+    pub const BINDING_AUTH_ID: u8 = 0x8B;
 }
 
 #[cfg(test)]

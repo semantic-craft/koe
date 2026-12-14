@@ -2,7 +2,11 @@ use super::*;
 use crate::commands::DeviceCommands;
 use crate::crypto::DeviceCrypto;
 use crate::frame::DecodedPacket;
+use crate::hash::Sha256;
 use crate::models::DeviceInfoModel;
+use crate::protocol::binding::{
+    requires_binding_auth, BindingAuthError, BindingAuthResult, BindingAuthState,
+};
 use crate::transport::SLICE_RECORD_BYTES;
 
 impl TransportSession {
@@ -88,6 +92,10 @@ impl TransportSession {
         self.reassembler.reset();
         self.ecdh_private_key = None;
         self.session_key = None;
+        self.binding_auth_state = BindingAuthState::NotRequired;
+        self.binding_auth_required_by_device = false;
+        self.catalog_legacy_fallback_attempted = false;
+        self.wifi_softap_endpoint = None;
         self.sync_telemetry_recording_status(0);
         self.clear_file_decryption();
         self.realtime_pause = RealtimePause::Running;
@@ -168,6 +176,10 @@ impl TransportSession {
         self.reassembler.reset();
         self.ecdh_private_key = Some(private_key);
         self.session_key = None;
+        self.binding_auth_state = BindingAuthState::NotRequired;
+        self.binding_auth_required_by_device = false;
+        self.catalog_legacy_fallback_attempted = false;
+        self.wifi_softap_endpoint = None;
         self.time_synced_in_connection = false;
         self.clear_file_decryption();
         self.connection_phase = ConnectionPhaseTag::Handshaking;
@@ -365,6 +377,118 @@ impl TransportSession {
     }
 
 
+    fn derive_binding_nonce(&self, now_epoch_sec: u64) -> [u8; 16] {
+        let mut hasher = Sha256::new();
+        if let Some(priv_key) = self.ecdh_private_key.as_ref() {
+            hasher.update(priv_key);
+        } else if let Some(sk) = self.session_key.as_ref() {
+            hasher.update(sk);
+        }
+        hasher.update(b"koe-d3200-binding-nonce");
+        hasher.update(&now_epoch_sec.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&digest[..16]);
+        nonce
+    }
+
+    pub(super) fn maybe_trigger_binding_auth(
+        &mut self,
+        now_epoch_sec: u64,
+        outcome: &mut SessionIngestOutcome,
+        force_from_rejection: bool,
+    ) -> bool {
+        if force_from_rejection {
+            self.binding_auth_required_by_device = true;
+        }
+        match self.binding_auth_state {
+            BindingAuthState::Authenticated => return false,
+            BindingAuthState::Authenticating | BindingAuthState::Failed(_) => return true,
+            BindingAuthState::NotRequired => {}
+        }
+        let needs_auth = self.binding_auth_required_by_device
+            || self
+                .telemetry
+                .as_ref()
+                .is_some_and(|t| requires_binding_auth(&t.firmware_version));
+        if !needs_auth {
+            return false;
+        }
+        if self.session_key.is_none() && !self.binding_auth_required_by_device {
+            return true;
+        }
+        let Some(creds) = self.binding_credentials.clone() else {
+            self.binding_auth_state =
+                BindingAuthState::Failed(BindingAuthError::MissingCredentials);
+            outcome.binding_auth_updated = true;
+            return true;
+        };
+        let unix_ts = u32::try_from(now_epoch_sec).unwrap_or(u32::MAX);
+        let nonce = self
+            .binding_nonce_override
+            .unwrap_or_else(|| self.derive_binding_nonce(now_epoch_sec));
+        let Ok(acct_frame) = DeviceCommands::send_account_string(creds.account_id()) else {
+            self.binding_auth_state =
+                BindingAuthState::Failed(BindingAuthError::MissingCredentials);
+            outcome.binding_auth_updated = true;
+            return true;
+        };
+        let Ok(auth_frame) = DeviceCommands::authenticate_binding(&creds, unix_ts, nonce) else {
+            self.binding_auth_state =
+                BindingAuthState::Failed(BindingAuthError::MissingCredentials);
+            outcome.binding_auth_updated = true;
+            return true;
+        };
+        self.binding_auth_state = BindingAuthState::Authenticating;
+        outcome.binding_auth_updated = true;
+        outcome.outbound_tx_frames.push(acct_frame);
+        outcome.outbound_tx_frames.push(auth_frame);
+        true
+    }
+
+    pub(super) fn handle_binding_auth_packet(
+        &mut self,
+        pkt: &DecodedPacket,
+        _now_epoch_sec: u64,
+        outcome: &mut SessionIngestOutcome,
+    ) {
+        let Some(result) = BindingAuthResult::parse_packet(pkt) else {
+            return;
+        };
+        match result {
+            BindingAuthResult::Ok => {
+                self.binding_auth_state = BindingAuthState::Authenticated;
+                outcome.binding_auth_updated = true;
+                let tx = self.request_full_catalog();
+                if !tx.is_empty() {
+                    outcome.outbound_tx_frames.push(tx);
+                }
+                if self.is_offline_pull_suspended()
+                    && self.connection_phase == ConnectionPhaseTag::Connected
+                {
+                    if let Some(resume_tx) = self.resume_offline_pull() {
+                        outcome.outbound_tx_frames.push(resume_tx);
+                        outcome.transfer_updated = true;
+                    }
+                }
+            }
+            BindingAuthResult::Rejected => {
+                self.binding_auth_state = BindingAuthState::Failed(BindingAuthError::Rejected);
+                outcome.binding_auth_updated = true;
+            }
+            BindingAuthResult::NoKeyOnDevice => {
+                self.binding_auth_state =
+                    BindingAuthState::Failed(BindingAuthError::NoKeyOnDevice);
+                outcome.binding_auth_updated = true;
+            }
+            BindingAuthResult::Other(code) => {
+                self.binding_auth_state =
+                    BindingAuthState::Failed(BindingAuthError::DeviceError(code));
+                outcome.binding_auth_updated = true;
+            }
+        }
+    }
+
     pub(super) fn handle_handshake_packet(
         &mut self,
         pkt: &DecodedPacket,
@@ -389,7 +513,9 @@ impl TransportSession {
                                 .push(DeviceCommands::get_device_info());
                         }
                         self.maybe_emit_sync_time(now_epoch_sec, outcome);
-                        if self.is_offline_pull_suspended()
+                        let gated = self.maybe_trigger_binding_auth(now_epoch_sec, outcome, false);
+                        if !gated
+                            && self.is_offline_pull_suspended()
                             && self.connection_phase == ConnectionPhaseTag::Connected
                         {
                             if let Some(resume_tx) = self.resume_offline_pull() {
@@ -401,7 +527,6 @@ impl TransportSession {
                 }
             }
         }
-
     }
 
     pub(super) fn handle_device_info_packet(
@@ -442,14 +567,17 @@ impl TransportSession {
             }
             outcome.telemetry_updated = true;
             self.maybe_emit_sync_time(now_epoch_sec, outcome);
-            let tx = self.request_full_catalog();
-            if !tx.is_empty() {
-                outcome.outbound_tx_frames.push(tx);
-            }
-            if self.is_offline_pull_suspended() && self.session_key.is_some() {
-                if let Some(resume_tx) = self.resume_offline_pull() {
-                    outcome.outbound_tx_frames.push(resume_tx);
-                    outcome.transfer_updated = true;
+            let gated = self.maybe_trigger_binding_auth(now_epoch_sec, outcome, false);
+            if !gated {
+                let tx = self.request_full_catalog();
+                if !tx.is_empty() {
+                    outcome.outbound_tx_frames.push(tx);
+                }
+                if self.is_offline_pull_suspended() && self.session_key.is_some() {
+                    if let Some(resume_tx) = self.resume_offline_pull() {
+                        outcome.outbound_tx_frames.push(resume_tx);
+                        outcome.transfer_updated = true;
+                    }
                 }
             }
     }
