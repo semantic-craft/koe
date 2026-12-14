@@ -1,103 +1,976 @@
 #!/usr/bin/env swift
-// Reads and operates the Mac Koe window through the accessibility API, for
-// unattended acceptance. Koe must be launched with its accessibility tree on:
-//
-//   open --env KOE_ACCESSIBILITY_TREE=1 /Applications/Koe.app
-//
-// Usage:
-//   scripts/mac-ax dump [PID]            print the window's element tree
-//   scripts/mac-ax press "LABEL" [PID]   press the first element labeled
-//                                        exactly LABEL, else the first whose
-//                                        label starts with LABEL
-//   scripts/mac-ax type "LABEL" "TEXT" [PID]
-//                                        set the value of the first text
-//                                        field whose label starts with LABEL
-//
-// A modal panel (such as the file picker) blocks presses in the window
-// behind it; close it first. While Koe is in the background the accessibility
-// tree can lag the screen; activate Koe before dumping. PID defaults to the
-// running /Applications/Koe.app. The calling process needs Accessibility
-// permission (System Settings -> Privacy & Security).
 import AppKit
 import ApplicationServices
+import Darwin
+import Foundation
 
-func fail(_ message: String) -> Never {
-  FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
-  exit(1)
+private let defaultBundleId = "com.anker.ankerRecorder"
+private let defaultAppPath = "/Applications/Koe.app"
+private let defaultMaxDepth = 24
+private let defaultTimeoutSec = 5.0
+private let defaultIntervalSec = 0.1
+private let activationSettleSec = 0.15
+private let axSheetsAttribute = "AXSheets"
+private let editableRoles: Set<String> = [
+  kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField",
+]
+private let knownFlags: Set<String> = [
+  "--help", "-h", "--json", "--id", "--label", "--role", "--scope",
+  "--activate", "--pid", "--bundle-id", "--max-depth", "--submit",
+  "--clear", "--timeout", "--interval", "--window-title",
+]
+
+private let usageText = """
+Usage:
+  scripts/mac-ax dump [--json] [--id <id>] [--label <text>] [--role <role>]
+                      [--scope window|sheet|menubar|all] [--max-depth <n>]
+                      [--activate] [--pid <pid> | PID] [--bundle-id <id>]
+  scripts/mac-ax press [--id <id> | --label <text> | "LABEL"] [--role <role>]
+                       [--scope window|sheet|menubar|all] [--max-depth <n>]
+                       [--activate] [--json] [--pid <pid> | PID] [--bundle-id <id>]
+  scripts/mac-ax type [--id <id> | --label <text> | "LABEL"] "TEXT"
+                      [--submit] [--clear] [--role <role>]
+                      [--scope window|sheet|menubar|all] [--max-depth <n>]
+                      [--activate] [--json] [--pid <pid> | PID] [--bundle-id <id>]
+  scripts/mac-ax wait (--id <id> | --label <text>) [--role <role>]
+                      [--scope window|sheet|menubar|all] [--max-depth <n>]
+                      [--timeout <sec>] [--interval <sec>]
+                      [--activate] [--json] [--pid <pid>] [--bundle-id <id>]
+  scripts/mac-ax screenshot <path.png> [--window-title <title>]
+                            [--activate] [--json] [--pid <pid>] [--bundle-id <id>]
+
+Defaults:
+  --bundle-id  \(defaultBundleId) (falls back to \(defaultAppPath))
+  --scope      window
+  --max-depth  \(defaultMaxDepth)
+  --timeout    \(defaultTimeoutSec)
+  --interval   \(defaultIntervalSec)
+
+Notes:
+  - Koe is never activated unless --activate is explicitly passed.
+  - AX commands (dump, press, type, wait) require macOS Accessibility permission.
+  - screenshot captures Koe's window via CGWindowListCopyWindowInfo + screencapture.
+"""
+
+private enum Command: String { case dump, press, type, wait, screenshot }
+private enum Scope: String { case window, sheet, menubar, all }
+
+private struct CLIError: Error {
+  let code: Int32
+  let message: String
+  let command: String?
 }
 
-func attribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
-  var value: AnyObject?
-  AXUIElementCopyAttributeValue(element, name as CFString, &value)
+@propertyWrapper
+private struct ExplicitNull<Value: Encodable>: Encodable {
+  let wrappedValue: Value?
+  func encode(to encoder: Encoder) throws {
+    var container = encoder.singleValueContainer()
+    if let wrappedValue { try container.encode(wrappedValue) } else { try container.encodeNil() }
+  }
+}
+
+private struct Options {
+  var command: Command
+  var json = false
+  var id: String?
+  var label: String?
+  var role: String?
+  var scope: Scope = .window
+  var activate = false
+  var pid: pid_t?
+  var bundleId = defaultBundleId
+  var explicitBundleId = false
+  var maxDepth = defaultMaxDepth
+  var text: String?
+  var submit = false
+  var clear = false
+  var timeout = defaultTimeoutSec
+  var interval = defaultIntervalSec
+  var outputPath: String?
+  var windowTitle: String?
+}
+
+private struct TargetApp {
+  let pid: pid_t
+  let bundleId: String?
+  let runningApp: NSRunningApplication?
+}
+
+private struct AXEntry {
+  let element: AXUIElement
+  let window: String?
+  let depth: Int
+}
+
+private struct WindowCandidate {
+  let windowId: CGWindowID
+  let title: String?
+  let bounds: CGRect
+  let isOnscreen: Bool
+}
+
+private struct ElementFrame: Encodable {
+  let x, y, width, height: Double
+}
+
+private struct ElementSnapshot: Encodable {
+  @ExplicitNull var id: String?
+  let role: String
+  @ExplicitNull var subrole: String?
+  let label: String
+  @ExplicitNull var value: String?
+  @ExplicitNull var enabled: Bool?
+  @ExplicitNull var focused: Bool?
+  @ExplicitNull var frame: ElementFrame?
+  let actions: [String]
+  @ExplicitNull var window: String?
+  let depth: Int
+}
+
+private struct ErrorPayload: Encodable {
+  let ok = false
+  @ExplicitNull var command: String?
+  let error: String
+}
+
+private struct DumpPayload: Encodable {
+  let ok = true, command = "dump"
+  let pid: pid_t
+  @ExplicitNull var bundleId: String?
+  let scope: String, count: Int
+  let elements: [ElementSnapshot]
+}
+
+private struct PressPayload: Encodable {
+  let ok = true, command = "press"
+  let pid: pid_t
+  @ExplicitNull var bundleId: String?
+  let scope: String, action: String
+  let element: ElementSnapshot
+}
+
+private struct TypePayload: Encodable {
+  let ok = true, command = "type"
+  let pid: pid_t
+  @ExplicitNull var bundleId: String?
+  let scope: String, cleared: Bool, submitted: Bool
+  @ExplicitNull var submitMethod: String?
+  let element: ElementSnapshot
+}
+
+private struct WaitPayload: Encodable {
+  let ok = true, command = "wait"
+  let pid: pid_t
+  @ExplicitNull var bundleId: String?
+  let scope: String, elapsedMs: Int
+  let element: ElementSnapshot
+}
+
+private struct ScreenshotPayload: Encodable {
+  let ok = true, command = "screenshot"
+  let pid: pid_t
+  @ExplicitNull var bundleId: String?
+  let windowId: UInt32
+  @ExplicitNull var windowTitle: String?
+  let path: String, bytes: Int
+}
+
+private func usageErr(_ message: String, _ command: String? = nil) -> CLIError {
+  CLIError(code: 2, message: message, command: command)
+}
+
+private func runtimeErr(_ message: String, _ command: Command) -> CLIError {
+  CLIError(code: 1, message: message, command: command.rawValue)
+}
+
+private func writeLine(_ text: String, to handle: FileHandle) {
+  if let data = (text + "\n").data(using: .utf8) { handle.write(data) }
+}
+
+private func emitJSON<T: Encodable>(_ value: T, to handle: FileHandle = .standardOutput) {
+  let encoder = JSONEncoder()
+  encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+  guard let data = try? encoder.encode(value),
+        let text = String(data: data, encoding: .utf8) else {
+    writeLine("{\"ok\":false,\"error\":\"failed to encode JSON\"}", to: .standardError)
+    exit(1)
+  }
+  writeLine(text, to: handle)
+}
+
+private func emitError(_ err: CLIError, json: Bool) -> Never {
+  if json {
+    emitJSON(ErrorPayload(command: err.command, error: err.message), to: .standardError)
+  } else {
+    writeLine(err.message, to: .standardError)
+  }
+  exit(err.code)
+}
+
+private func hasFlagBeforeSeparator(_ flag: String, in args: [String]) -> Bool {
+  for arg in args {
+    if arg == "--" { return false }
+    if arg == flag { return true }
+  }
+  return false
+}
+
+private func parsePositivePID(_ raw: String, command: String?) throws -> pid_t {
+  guard let pid = pid_t(raw), pid > 0 else { throw usageErr("invalid --pid value: \(raw)", command) }
+  return pid
+}
+
+private func parsePositiveDouble(_ raw: String, flag: String, command: String?) throws -> Double {
+  guard let value = Double(raw), value.isFinite, value > 0 else {
+    throw usageErr("invalid \(flag) value: \(raw)", command)
+  }
   return value
 }
 
-func label(_ element: AXUIElement) -> String {
-  for name in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
-    if let text = attribute(element, name) as? String, !text.isEmpty {
-      return text
+private func parseOptions(_ rawArgs: [String]) throws -> Options? {
+  if hasFlagBeforeSeparator("--help", in: rawArgs) || hasFlagBeforeSeparator("-h", in: rawArgs) { return nil }
+
+  var args = rawArgs
+  var leadingJson = false
+  if args.first == "--json" {
+    leadingJson = true
+    args.removeFirst()
+  }
+
+  guard let cmdToken = args.first else {
+    throw usageErr("missing command; usage: mac-ax dump|press|type|wait|screenshot (use --help)")
+  }
+  args.removeFirst()
+  guard let command = Command(rawValue: cmdToken) else { throw usageErr("unknown command: \(cmdToken)") }
+  let cmd = command.rawValue
+
+  var opts = Options(command: command, json: leadingJson)
+  var scopeSet = false, maxDepthSet = false, timeoutSet = false, intervalSet = false
+  var positionals: [String] = []
+  var i = 0
+  var parsingFlags = true
+
+  func nextValue(for flag: String) throws -> String {
+    guard i + 1 < args.count else { throw usageErr("missing value for \(flag)", cmd) }
+    let val = args[i + 1]
+    if val.isEmpty || knownFlags.contains(val) { throw usageErr("missing value for \(flag)", cmd) }
+    i += 1
+    return val
+  }
+
+  while i < args.count {
+    let arg = args[i]
+    if parsingFlags && arg == "--" {
+      parsingFlags = false
+      i += 1
+      continue
     }
+    if parsingFlags && arg.hasPrefix("-") && arg != "-" {
+      switch arg {
+      case "--json": opts.json = true
+      case "--activate": opts.activate = true
+      case "--id": opts.id = try nextValue(for: arg)
+      case "--label": opts.label = try nextValue(for: arg)
+      case "--role": opts.role = try nextValue(for: arg)
+      case "--scope":
+        let raw = try nextValue(for: arg)
+        guard let parsed = Scope(rawValue: raw) else {
+          throw usageErr("invalid --scope value '\(raw)' (expected window|sheet|menubar|all)", cmd)
+        }
+        opts.scope = parsed
+        scopeSet = true
+      case "--pid": opts.pid = try parsePositivePID(try nextValue(for: arg), command: cmd)
+      case "--bundle-id":
+        opts.bundleId = try nextValue(for: arg)
+        opts.explicitBundleId = true
+      case "--max-depth":
+        let raw = try nextValue(for: arg)
+        guard let parsed = Int(raw), parsed >= 0 else { throw usageErr("invalid --max-depth value: \(raw)", cmd) }
+        opts.maxDepth = parsed
+        maxDepthSet = true
+      case "--submit": opts.submit = true
+      case "--clear": opts.clear = true
+      case "--timeout":
+        opts.timeout = try parsePositiveDouble(try nextValue(for: arg), flag: arg, command: cmd)
+        timeoutSet = true
+      case "--interval":
+        opts.interval = try parsePositiveDouble(try nextValue(for: arg), flag: arg, command: cmd)
+        intervalSet = true
+      case "--window-title": opts.windowTitle = try nextValue(for: arg)
+      default: throw usageErr("unknown option: \(arg)", cmd)
+      }
+    } else {
+      positionals.append(arg)
+    }
+    i += 1
+  }
+
+  if command != .type && (opts.submit || opts.clear) { throw usageErr("--submit and --clear are only valid for type", cmd) }
+  if command != .wait && (timeoutSet || intervalSet) { throw usageErr("--timeout and --interval are only valid for wait", cmd) }
+  if command != .screenshot && opts.windowTitle != nil { throw usageErr("--window-title is only valid for screenshot", cmd) }
+  if command == .screenshot && (opts.id != nil || opts.label != nil || opts.role != nil || scopeSet || maxDepthSet) {
+    throw usageErr("--id, --label, --role, --scope, and --max-depth are not valid for screenshot", cmd)
+  }
+
+  func consumeTrailingPID(_ token: String) throws {
+    if opts.pid != nil { throw usageErr("duplicate PID argument: \(token)", cmd) }
+    opts.pid = try parsePositivePID(token, command: cmd)
+  }
+
+  switch command {
+  case .dump:
+    if positionals.count == 1 { try consumeTrailingPID(positionals[0]) }
+    else if positionals.count > 1 { throw usageErr("unexpected arguments for dump", cmd) }
+
+  case .press:
+    let hasSelector = opts.id != nil || opts.label != nil
+    if !hasSelector {
+      guard !positionals.isEmpty else { throw usageErr("press requires --id, --label, or positional LABEL", cmd) }
+      if positionals[0].isEmpty { throw usageErr("press LABEL must not be empty", cmd) }
+      opts.label = positionals.removeFirst()
+    }
+    if positionals.count == 1 { try consumeTrailingPID(positionals[0]) }
+    else if positionals.count > 1 { throw usageErr("unexpected arguments for press", cmd) }
+
+  case .type:
+    let hasSelector = opts.id != nil || opts.label != nil
+    if !hasSelector {
+      guard positionals.count >= 2 else {
+        throw usageErr("type requires (--id|--label) TEXT or positional LABEL TEXT", cmd)
+      }
+      if positionals[0].isEmpty { throw usageErr("type LABEL must not be empty", cmd) }
+      opts.label = positionals.removeFirst()
+    }
+    guard !positionals.isEmpty else { throw usageErr("type requires TEXT argument", cmd) }
+    opts.text = positionals.removeFirst()
+    if positionals.count == 1 { try consumeTrailingPID(positionals[0]) }
+    else if positionals.count > 1 { throw usageErr("unexpected arguments for type", cmd) }
+
+  case .wait:
+    guard opts.id != nil || opts.label != nil else { throw usageErr("wait requires --id or --label", cmd) }
+    if !positionals.isEmpty { throw usageErr("unexpected positional arguments for wait", cmd) }
+
+  case .screenshot:
+    guard positionals.count == 1 else {
+      throw usageErr("screenshot requires exactly one output path (<path.png>)", cmd)
+    }
+    opts.outputPath = positionals[0]
+  }
+
+  return opts
+}
+
+private func readLinkTarget(_ path: String) -> String? {
+  var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+  let count = readlink(path, &buf, buf.count - 1)
+  guard count > 0 else { return nil }
+  buf[count] = 0
+  let bytes = buf.prefix(count).map { UInt8(bitPattern: $0) }
+  return String(decoding: bytes, as: UTF8.self)
+}
+
+private func allowedSystemRootSymlink(_ path: String) -> String? {
+  // macOS maps /tmp -> private/tmp and /var -> private/var; reject all other symlinks.
+  guard path == "/tmp" || path == "/var", let target = readLinkTarget(path) else { return nil }
+  let expected = path == "/tmp" ? "private/tmp" : "private/var"
+  guard target == expected || target == "/" + expected else { return nil }
+  return "/" + expected
+}
+
+private func validateScreenshotPath(_ rawPath: String) throws -> String {
+  if rawPath.isEmpty || rawPath.hasSuffix("/") {
+    throw runtimeErr("invalid screenshot output path: \(rawPath)", .screenshot)
+  }
+  if rawPath.split(separator: "/").contains("..") {
+    throw runtimeErr("refusing to write screenshot with '..' path component: \(rawPath)", .screenshot)
+  }
+
+  let combined = rawPath.hasPrefix("/")
+    ? rawPath
+    : FileManager.default.currentDirectoryPath + "/" + rawPath
+  let rawParts = combined.split(separator: "/").map(String.init)
+  if rawParts.contains("..") {
+    throw runtimeErr("refusing to write screenshot with '..' path component: \(rawPath)", .screenshot)
+  }
+  let parts = rawParts.filter { !$0.isEmpty && $0 != "." }
+  guard let leaf = parts.last, !leaf.isEmpty, leaf != ".", leaf != ".." else {
+    throw runtimeErr("invalid screenshot output path: \(rawPath)", .screenshot)
+  }
+
+  var canonicalParent = ""
+  for part in parts.dropLast() {
+    canonicalParent += "/" + part
+    var st = stat()
+    guard lstat(canonicalParent, &st) == 0 else {
+      throw runtimeErr("screenshot parent directory does not exist: \(canonicalParent)", .screenshot)
+    }
+    let kind = st.st_mode & S_IFMT
+    if kind == S_IFLNK {
+      guard let systemTarget = allowedSystemRootSymlink(canonicalParent) else {
+        throw runtimeErr("refusing to write screenshot through symlink directory: \(canonicalParent)", .screenshot)
+      }
+      canonicalParent = systemTarget
+      var targetStat = stat()
+      guard lstat(canonicalParent, &targetStat) == 0, (targetStat.st_mode & S_IFMT) == S_IFDIR else {
+        throw runtimeErr("screenshot parent path is not a directory: \(canonicalParent)", .screenshot)
+      }
+      continue
+    }
+    guard kind == S_IFDIR else {
+      throw runtimeErr("screenshot parent path is not a directory: \(canonicalParent)", .screenshot)
+    }
+  }
+
+  let canonicalTarget = (canonicalParent.isEmpty ? "" : canonicalParent) + "/" + leaf
+  var targetStat = stat()
+  if lstat(canonicalTarget, &targetStat) == 0 {
+    let kind = targetStat.st_mode & S_IFMT
+    if kind == S_IFLNK { throw runtimeErr("refusing to write screenshot to symlink target: \(rawPath)", .screenshot) }
+    if kind == S_IFDIR { throw runtimeErr("screenshot output path is a directory: \(rawPath)", .screenshot) }
+    if kind != S_IFREG { throw runtimeErr("screenshot output path is not a regular file: \(rawPath)", .screenshot) }
+  } else if errno != ENOENT {
+    throw runtimeErr("cannot access screenshot output path '\(rawPath)': \(String(cString: strerror(errno)))", .screenshot)
+  }
+  return canonicalTarget
+}
+
+private func resolveTargetApp(_ options: Options) throws -> TargetApp {
+  if let pid = options.pid {
+    if kill(pid, 0) != 0 && errno != EPERM {
+      throw runtimeErr("no running process with pid \(pid)", options.command)
+    }
+    let app = NSRunningApplication(processIdentifier: pid)
+    return TargetApp(pid: pid, bundleId: app?.bundleIdentifier, runningApp: app)
+  }
+
+  let byBundle = NSRunningApplication
+    .runningApplications(withBundleIdentifier: options.bundleId)
+    .filter { !$0.isTerminated }
+  if let matched = byBundle.first(where: { $0.bundleURL?.path == defaultAppPath }) ?? byBundle.first {
+    return TargetApp(pid: matched.processIdentifier, bundleId: matched.bundleIdentifier ?? options.bundleId, runningApp: matched)
+  }
+
+  if !options.explicitBundleId,
+     let fallback = NSWorkspace.shared.runningApplications.first(where: {
+       !$0.isTerminated && $0.bundleURL?.path == defaultAppPath
+     }) {
+    return TargetApp(pid: fallback.processIdentifier, bundleId: fallback.bundleIdentifier ?? defaultBundleId, runningApp: fallback)
+  }
+
+  let message = options.explicitBundleId
+    ? "no running application with bundle id '\(options.bundleId)'"
+    : "Koe is not running (bundle id: \(options.bundleId))"
+  throw runtimeErr(message, options.command)
+}
+
+private func copyAttribute(_ element: AXUIElement, _ name: String) -> AnyObject? {
+  var value: AnyObject?
+  return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+}
+
+private func copyNonEmptyString(_ element: AXUIElement, _ name: String) -> String? {
+  guard let text = copyAttribute(element, name) as? String, !text.isEmpty else { return nil }
+  return text
+}
+
+private func copyBool(_ element: AXUIElement, _ name: String) -> Bool? {
+  guard let raw = copyAttribute(element, name) else { return nil }
+  if CFGetTypeID(raw) == CFBooleanGetTypeID() { return raw as? Bool }
+  return (raw as? NSNumber)?.boolValue
+}
+
+private func copyElement(_ element: AXUIElement, _ name: String) -> AXUIElement? {
+  guard let raw = copyAttribute(element, name),
+        CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+  return unsafeBitCast(raw, to: AXUIElement.self)
+}
+
+private func copyElements(_ element: AXUIElement, _ name: String) -> [AXUIElement] {
+  guard let rawList = copyAttribute(element, name) as? [AnyObject] else { return [] }
+  let axTypeId = AXUIElementGetTypeID()
+  return rawList.compactMap { item in
+    CFGetTypeID(item) == axTypeId ? unsafeBitCast(item, to: AXUIElement.self) : nil
+  }
+}
+
+private func isValueSettable(_ element: AXUIElement) -> Bool {
+  var settable = DarwinBoolean(false)
+  return AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success
+    && settable.boolValue
+}
+
+private func copyRole(_ element: AXUIElement) -> String {
+  (copyAttribute(element, kAXRoleAttribute) as? String) ?? "?"
+}
+
+private func copyLabel(_ element: AXUIElement) -> String {
+  for name in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXPlaceholderValueAttribute] {
+    if let text = copyNonEmptyString(element, name) { return text }
   }
   return ""
 }
 
-func children(_ element: AXUIElement) -> [AXUIElement] {
-  attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+private func copyValueSummary(_ element: AXUIElement) -> String? {
+  guard let raw = copyAttribute(element, kAXValueAttribute) else { return nil }
+  if let text = raw as? String { return text }
+  if CFGetTypeID(raw) == CFBooleanGetTypeID(), let flag = raw as? Bool { return flag ? "true" : "false" }
+  return (raw as? NSNumber)?.stringValue
 }
 
-func find(_ element: AXUIElement, _ match: (AXUIElement) -> Bool) -> AXUIElement? {
-  if match(element) { return element }
-  for child in children(element) {
-    if let hit = find(child, match) { return hit }
+private func copyFrame(_ element: AXUIElement) -> ElementFrame? {
+  guard let posObj = copyAttribute(element, kAXPositionAttribute),
+        CFGetTypeID(posObj) == AXValueGetTypeID(),
+        let sizeObj = copyAttribute(element, kAXSizeAttribute),
+        CFGetTypeID(sizeObj) == AXValueGetTypeID() else { return nil }
+  var point = CGPoint.zero
+  var size = CGSize.zero
+  guard AXValueGetValue(unsafeBitCast(posObj, to: AXValue.self), .cgPoint, &point),
+        AXValueGetValue(unsafeBitCast(sizeObj, to: AXValue.self), .cgSize, &size),
+        point.x.isFinite, point.y.isFinite, size.width.isFinite, size.height.isFinite else { return nil }
+  return ElementFrame(x: Double(point.x), y: Double(point.y), width: Double(size.width), height: Double(size.height))
+}
+
+private func copyActions(_ element: AXUIElement) -> [String] {
+  var names: CFArray?
+  guard AXUIElementCopyActionNames(element, &names) == .success, let list = names as? [String] else { return [] }
+  return list
+}
+
+private func makeSnapshot(_ entry: AXEntry) -> ElementSnapshot {
+  ElementSnapshot(
+    id: copyNonEmptyString(entry.element, kAXIdentifierAttribute),
+    role: copyRole(entry.element),
+    subrole: copyNonEmptyString(entry.element, kAXSubroleAttribute),
+    label: copyLabel(entry.element),
+    value: copyValueSummary(entry.element),
+    enabled: copyBool(entry.element, kAXEnabledAttribute),
+    focused: copyBool(entry.element, kAXFocusedAttribute),
+    frame: copyFrame(entry.element),
+    actions: copyActions(entry.element),
+    window: entry.window,
+    depth: entry.depth
+  )
+}
+
+private func windowTitleOf(_ element: AXUIElement) -> String? {
+  copyNonEmptyString(element, kAXTitleAttribute) ?? copyNonEmptyString(element, kAXDescriptionAttribute)
+}
+
+private func appWindows(_ app: AXUIElement) -> [AXUIElement] {
+  var seen = Set<AXUIElement>()
+  var windows: [AXUIElement] = []
+  func appendUnique(_ el: AXUIElement?) {
+    guard let el, seen.insert(el).inserted else { return }
+    windows.append(el)
   }
-  return nil
+  appendUnique(copyElement(app, kAXFocusedWindowAttribute))
+  appendUnique(copyElement(app, kAXMainWindowAttribute))
+  for win in copyElements(app, kAXWindowsAttribute) { appendUnique(win) }
+  return windows
 }
 
-func dump(_ element: AXUIElement, depth: Int = 0) {
-  let role = attribute(element, kAXRoleAttribute) as? String ?? "?"
-  let text = label(element).replacingOccurrences(of: "\n", with: " ⏎ ")
-  print(String(repeating: "  ", count: depth) + role + (text.isEmpty ? "" : " " + text))
-  for child in children(element) { dump(child, depth: depth + 1) }
-}
-
-var args = Array(CommandLine.arguments.dropFirst())
-guard let command = args.first else { fail("usage: mac-ax dump|press|type …") }
-args.removeFirst()
-let arity = ["dump": 0, "press": 1, "type": 2][command] ?? -1
-if arity < 0 { fail("unknown command: \(command)") }
-if args.count < arity { fail("missing arguments for \(command)") }
-let pid: pid_t
-if args.count > arity, let given = pid_t(args[arity]) {
-  pid = given
-} else if let app = NSWorkspace.shared.runningApplications.first(where: {
-  $0.bundleURL?.path == "/Applications/Koe.app"
-}) {
-  pid = app.processIdentifier
-} else {
-  fail("Koe is not running")
-}
-if !AXIsProcessTrusted() { fail("this process has no Accessibility permission") }
-let app = AXUIElementCreateApplication(pid)
-
-switch command {
-case "dump":
-  dump(app)
-case "press":
-  let wanted = args[0]
-  guard let hit = find(app, { label($0) == wanted })
-    ?? find(app, { label($0).hasPrefix(wanted) }) else {
-    fail("no element labeled \(wanted)")
+private func traverse(
+  _ element: AXUIElement,
+  window: String?,
+  depth: Int,
+  maxDepth: Int,
+  visited: inout Set<AXUIElement>,
+  into entries: inout [AXEntry]
+) {
+  guard depth <= maxDepth, visited.insert(element).inserted else { return }
+  entries.append(AXEntry(element: element, window: window, depth: depth))
+  guard depth < maxDepth else { return }
+  for child in copyElements(element, kAXChildrenAttribute) {
+    traverse(child, window: window, depth: depth + 1, maxDepth: maxDepth, visited: &visited, into: &entries)
   }
-  let result = AXUIElementPerformAction(hit, kAXPressAction as CFString)
-  if result != .success { fail("press failed: \(result.rawValue)") }
-default:
-  let wanted = args[0]
-  guard let hit = find(app, {
-    let role = attribute($0, kAXRoleAttribute) as? String
-    return (role == kAXTextFieldRole || role == kAXTextAreaRole)
-      && label($0).hasPrefix(wanted)
-  }) else { fail("no text field labeled \(wanted)") }
-  let result = AXUIElementSetAttributeValue(
-    hit, kAXValueAttribute as CFString, args[1] as CFString)
-  if result != .success { fail("type failed: \(result.rawValue)") }
 }
+
+private func collectEntries(app: AXUIElement, scope: Scope, maxDepth: Int) -> [AXEntry] {
+  var visited = Set<AXUIElement>()
+  var entries: [AXEntry] = []
+
+  switch scope {
+  case .window:
+    for win in appWindows(app) {
+      traverse(win, window: windowTitleOf(win), depth: 0, maxDepth: maxDepth, visited: &visited, into: &entries)
+    }
+
+  case .sheet:
+    for win in appWindows(app) {
+      let parentTitle = windowTitleOf(win)
+      let sheets = copyElements(win, axSheetsAttribute)
+        + copyElements(win, kAXChildrenAttribute).filter { copyRole($0) == kAXSheetRole }
+      for sheet in sheets {
+        traverse(sheet, window: windowTitleOf(sheet) ?? parentTitle, depth: 0, maxDepth: maxDepth, visited: &visited, into: &entries)
+      }
+    }
+
+  case .menubar:
+    if let extras = copyElement(app, kAXExtrasMenuBarAttribute) {
+      traverse(extras, window: "menubar", depth: 0, maxDepth: maxDepth, visited: &visited, into: &entries)
+    }
+    if entries.isEmpty, let menuBar = copyElement(app, kAXMenuBarAttribute) {
+      traverse(menuBar, window: "menubar", depth: 0, maxDepth: maxDepth, visited: &visited, into: &entries)
+    }
+
+  case .all:
+    if visited.insert(app).inserted { entries.append(AXEntry(element: app, window: nil, depth: 0)) }
+    guard maxDepth > 0 else { return entries }
+    for win in appWindows(app) {
+      let winTitle = windowTitleOf(win)
+      traverse(win, window: winTitle, depth: 1, maxDepth: maxDepth, visited: &visited, into: &entries)
+      for sheet in copyElements(win, axSheetsAttribute) {
+        traverse(sheet, window: windowTitleOf(sheet) ?? winTitle, depth: 2, maxDepth: maxDepth, visited: &visited, into: &entries)
+      }
+    }
+    if let extras = copyElement(app, kAXExtrasMenuBarAttribute) {
+      traverse(extras, window: "menubar", depth: 1, maxDepth: maxDepth, visited: &visited, into: &entries)
+    }
+    for child in copyElements(app, kAXChildrenAttribute) {
+      let childWindow = copyRole(child) == kAXMenuBarRole ? "menubar" : windowTitleOf(child)
+      traverse(child, window: childWindow, depth: 1, maxDepth: maxDepth, visited: &visited, into: &entries)
+    }
+  }
+  return entries
+}
+
+private func matchingEntries(
+  in entries: [AXEntry],
+  id: String?,
+  label: String?,
+  role: String?,
+  editableOnly: Bool = false
+) -> [AXEntry] {
+  let filtered = entries.filter { entry in
+    let currentRole = copyRole(entry.element)
+    if let role, currentRole != role { return false }
+    if editableOnly && role == nil && !editableRoles.contains(currentRole) { return false }
+    if let id, copyNonEmptyString(entry.element, kAXIdentifierAttribute) != id { return false }
+    if let label {
+      let current = copyLabel(entry.element)
+      if current != label && !current.hasPrefix(label) { return false }
+    }
+    return true
+  }
+  guard let label else { return filtered }
+  let exact = filtered.filter { copyLabel($0.element) == label }
+  let prefix = filtered.filter { copyLabel($0.element) != label }
+  return exact + prefix
+}
+
+private func findMatch(
+  in entries: [AXEntry],
+  id: String?,
+  label: String?,
+  role: String?,
+  editableOnly: Bool = false
+) -> AXEntry? {
+  matchingEntries(in: entries, id: id, label: label, role: role, editableOnly: editableOnly).first
+}
+
+private func targetDescription(_ options: Options) -> String {
+  var parts: [String] = []
+  if let id = options.id { parts.append("id='\(id)'") }
+  if let label = options.label { parts.append("label='\(label)'") }
+  if let role = options.role { parts.append("role='\(role)'") }
+  return parts.joined(separator: ", ")
+}
+
+private func formatPlainElement(_ el: ElementSnapshot, indent: Bool) -> String {
+  let clean: (String) -> String = { $0.replacingOccurrences(of: "\n", with: " ⏎ ") }
+  var parts = [(indent ? String(repeating: "  ", count: el.depth) : "") + el.role]
+  if let id = el.id, !id.isEmpty { parts.append("[id=\(id)]") }
+  if !el.label.isEmpty { parts.append(clean(el.label)) }
+  if let val = el.value, !val.isEmpty, val != el.label { parts.append("(value=\(clean(val)))") }
+  return parts.joined(separator: " ")
+}
+
+private func runDump(app: AXUIElement, target: TargetApp, options: Options) {
+  let entries = collectEntries(app: app, scope: options.scope, maxDepth: options.maxDepth).filter { entry in
+    if let role = options.role, copyRole(entry.element) != role { return false }
+    if let id = options.id, copyNonEmptyString(entry.element, kAXIdentifierAttribute) != id { return false }
+    if let label = options.label {
+      let current = copyLabel(entry.element)
+      if current != label && !current.hasPrefix(label) { return false }
+    }
+    return true
+  }
+  let snapshots = entries.map(makeSnapshot)
+
+  if options.json {
+    emitJSON(DumpPayload(pid: target.pid, bundleId: target.bundleId, scope: options.scope.rawValue, count: snapshots.count, elements: snapshots))
+  } else {
+    for snapshot in snapshots { writeLine(formatPlainElement(snapshot, indent: true), to: .standardOutput) }
+  }
+}
+
+private func runPress(app: AXUIElement, target: TargetApp, options: Options) throws {
+  let entries = collectEntries(app: app, scope: options.scope, maxDepth: options.maxDepth)
+  guard let hit = findMatch(in: entries, id: options.id, label: options.label, role: options.role) else {
+    throw runtimeErr("no element matching \(targetDescription(options)) in scope '\(options.scope.rawValue)'", .press)
+  }
+
+  var actionUsed = kAXPressAction
+  var result = AXUIElementPerformAction(hit.element, kAXPressAction as CFString)
+  if result != .success {
+    let actions = copyActions(hit.element)
+    if (result == .actionUnsupported || !actions.contains(kAXPressAction)) && actions.contains(kAXConfirmAction) {
+      actionUsed = kAXConfirmAction
+      result = AXUIElementPerformAction(hit.element, kAXConfirmAction as CFString)
+    }
+  }
+  guard result == .success else { throw runtimeErr("press failed (\(actionUsed), AXError \(result.rawValue))", .press) }
+
+  let snapshot = makeSnapshot(hit)
+  if options.json {
+    emitJSON(PressPayload(pid: target.pid, bundleId: target.bundleId, scope: options.scope.rawValue, action: actionUsed, element: snapshot))
+  } else {
+    writeLine("pressed \(formatPlainElement(snapshot, indent: false))", to: .standardOutput)
+  }
+}
+
+private func resolveTypeTarget(in entries: [AXEntry], options: Options) throws -> AXEntry {
+  let matched = matchingEntries(
+    in: entries,
+    id: options.id,
+    label: options.label,
+    role: options.role,
+    editableOnly: options.id == nil
+  )
+  guard let first = matched.first else {
+    throw runtimeErr("no editable element matching \(targetDescription(options)) in scope '\(options.scope.rawValue)'", .type)
+  }
+
+  var resolved = first
+  if options.id != nil {
+    if let direct = matched.first(where: { editableRoles.contains(copyRole($0.element)) }) {
+      resolved = direct
+    } else if options.role == nil {
+      var ambiguousCount: Int?
+      var singleNested: AXEntry?
+      for candidate in matched {
+        var visited = Set<AXUIElement>()
+        var subtree: [AXEntry] = []
+        traverse(candidate.element, window: candidate.window, depth: candidate.depth, maxDepth: options.maxDepth, visited: &visited, into: &subtree)
+        let nested = subtree.dropFirst().filter { editableRoles.contains(copyRole($0.element)) }
+        if nested.count == 1 {
+          singleNested = nested[0]
+          break
+        }
+        if nested.count > 1 && ambiguousCount == nil {
+          ambiguousCount = nested.count
+        }
+      }
+      if let singleNested {
+        resolved = singleNested
+      } else if let ambiguousCount {
+        throw runtimeErr(
+          "id '\(options.id ?? "")' matched a container with \(ambiguousCount) editable descendants; specify --role or a narrower --id",
+          .type
+        )
+      }
+    }
+  }
+
+  let role = copyRole(resolved.element)
+  guard editableRoles.contains(role), isValueSettable(resolved.element) else {
+    throw runtimeErr("target element is not editable (role='\(role)')", .type)
+  }
+  return resolved
+}
+
+private func runType(app: AXUIElement, target: TargetApp, options: Options) throws {
+  let text = options.text ?? ""
+  let entries = collectEntries(app: app, scope: options.scope, maxDepth: options.maxDepth)
+  let hit = try resolveTypeTarget(in: entries, options: options)
+
+  AXUIElementSetAttributeValue(hit.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+
+  if options.clear {
+    let clearResult = AXUIElementSetAttributeValue(hit.element, kAXValueAttribute as CFString, "" as CFString)
+    guard clearResult == .success else { throw runtimeErr("clear failed (AXError \(clearResult.rawValue))", .type) }
+  }
+
+  let setResult = AXUIElementSetAttributeValue(hit.element, kAXValueAttribute as CFString, text as CFString)
+  guard setResult == .success else { throw runtimeErr("type failed (AXError \(setResult.rawValue))", .type) }
+
+  var submitMethod: String?
+  if options.submit {
+    if copyActions(hit.element).contains(kAXConfirmAction),
+       AXUIElementPerformAction(hit.element, kAXConfirmAction as CFString) == .success {
+      submitMethod = kAXConfirmAction
+    } else {
+      AXUIElementSetAttributeValue(hit.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+      Thread.sleep(forTimeInterval: 0.03)
+      guard let keyDown = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: true),
+            let keyUp = CGEvent(keyboardEventSource: nil, virtualKey: 36, keyDown: false) else {
+        throw runtimeErr("failed to construct Return CGEvent for --submit", .type)
+      }
+      // Target Koe's PID directly so Return does not hijack an unrelated foreground app.
+      keyDown.postToPid(target.pid)
+      Thread.sleep(forTimeInterval: 0.02)
+      keyUp.postToPid(target.pid)
+      submitMethod = "returnKey"
+    }
+  }
+
+  let snapshot = makeSnapshot(hit)
+  if options.json {
+    emitJSON(TypePayload(
+      pid: target.pid, bundleId: target.bundleId, scope: options.scope.rawValue,
+      cleared: options.clear, submitted: options.submit, submitMethod: submitMethod, element: snapshot
+    ))
+  } else {
+    let suffix = options.submit ? " (submitted via \(submitMethod ?? "unknown"))" : ""
+    writeLine("typed into \(formatPlainElement(snapshot, indent: false))\(suffix)", to: .standardOutput)
+  }
+}
+
+private func runWait(app: AXUIElement, target: TargetApp, options: Options) throws {
+  let started = Date()
+  let deadline = started.addingTimeInterval(options.timeout)
+
+  while true {
+    let entries = collectEntries(app: app, scope: options.scope, maxDepth: options.maxDepth)
+    if let hit = findMatch(in: entries, id: options.id, label: options.label, role: options.role) {
+      let elapsedMs = max(0, Int(Date().timeIntervalSince(started) * 1000.0))
+      let snapshot = makeSnapshot(hit)
+      if options.json {
+        emitJSON(WaitPayload(pid: target.pid, bundleId: target.bundleId, scope: options.scope.rawValue, elapsedMs: elapsedMs, element: snapshot))
+      } else {
+        writeLine("found \(formatPlainElement(snapshot, indent: false)) (\(elapsedMs)ms)", to: .standardOutput)
+      }
+      return
+    }
+    let remaining = deadline.timeIntervalSinceNow
+    if remaining <= 0 {
+      throw runtimeErr("timed out after \(options.timeout)s waiting for \(targetDescription(options)) in scope '\(options.scope.rawValue)'", .wait)
+    }
+    Thread.sleep(forTimeInterval: min(options.interval, remaining))
+  }
+}
+
+private func resolveWindow(pid: pid_t, titleFilter: String?) throws -> WindowCandidate {
+  guard let infoList = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+    throw runtimeErr("failed to query macOS window list", .screenshot)
+  }
+
+  var candidates: [WindowCandidate] = []
+  for entry in infoList {
+    guard let ownerPid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, ownerPid == pid,
+          let layer = (entry[kCGWindowLayer as String] as? NSNumber)?.intValue, layer == 0,
+          let windowNumber = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
+          let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
+          let bounds = CGRect(dictionaryRepresentation: boundsDict),
+          bounds.width >= 100, bounds.height >= 100 else { continue }
+    let rawTitle = entry[kCGWindowName as String] as? String
+    let isOnscreen = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+    candidates.append(WindowCandidate(
+      windowId: CGWindowID(windowNumber),
+      title: (rawTitle?.isEmpty == false) ? rawTitle : nil,
+      bounds: bounds,
+      isOnscreen: isOnscreen
+    ))
+  }
+
+  let sorted = candidates.sorted {
+    $0.isOnscreen != $1.isOnscreen ? $0.isOnscreen : ($0.bounds.width * $0.bounds.height) > ($1.bounds.width * $1.bounds.height)
+  }
+  if let titleFilter {
+    if let hit = sorted.first(where: { $0.title == titleFilter }) ?? sorted.first(where: { $0.title?.hasPrefix(titleFilter) == true }) {
+      return hit
+    }
+    throw runtimeErr("no window matching title '\(titleFilter)' for pid \(pid)", .screenshot)
+  }
+  guard let best = sorted.first else {
+    throw runtimeErr("no capturable window (>=100x100, layer 0) found for pid \(pid)", .screenshot)
+  }
+  return best
+}
+
+private func runScreenshot(target: TargetApp, rawOutputPath: String, options: Options) throws {
+  let window = try resolveWindow(pid: target.pid, titleFilter: options.windowTitle)
+  let outputPath = try validateScreenshotPath(rawOutputPath)
+
+  let process = Process()
+  process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+  process.arguments = ["-x", "-o", "-l", String(window.windowId), outputPath]
+  process.standardOutput = FileHandle.nullDevice
+  let stderrPipe = Pipe()
+  process.standardError = stderrPipe
+
+  do { try process.run() } catch {
+    throw runtimeErr("failed to launch screencapture: \(error.localizedDescription)", .screenshot)
+  }
+  process.waitUntilExit()
+
+  let stderrText = String(data: stderrPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  guard process.terminationStatus == 0 else {
+    throw runtimeErr("screencapture failed: \(stderrText.isEmpty ? "exit \(process.terminationStatus)" : stderrText)", .screenshot)
+  }
+
+  var outStat = stat()
+  guard lstat(outputPath, &outStat) == 0, (outStat.st_mode & S_IFMT) == S_IFREG, outStat.st_size > 0 else {
+    throw runtimeErr("screenshot output file missing or empty after capture: \(outputPath)", .screenshot)
+  }
+
+  let bytes = Int(outStat.st_size)
+  if options.json {
+    emitJSON(ScreenshotPayload(
+      pid: target.pid, bundleId: target.bundleId,
+      windowId: window.windowId, windowTitle: window.title, path: outputPath, bytes: bytes
+    ))
+  } else {
+    writeLine("saved screenshot (\(bytes) bytes, window \(window.windowId)) to \(outputPath)", to: .standardOutput)
+  }
+}
+
+private func main() {
+  let rawArgs = Array(CommandLine.arguments.dropFirst())
+  let earlyJson = hasFlagBeforeSeparator("--json", in: rawArgs)
+
+  do {
+    guard let options = try parseOptions(rawArgs) else {
+      writeLine(usageText, to: .standardOutput)
+      exit(0)
+    }
+
+    if options.command == .screenshot {
+      _ = try validateScreenshotPath(options.outputPath ?? "")
+    }
+    let target = try resolveTargetApp(options)
+    if options.activate, let app = target.runningApp {
+      app.activate()
+      Thread.sleep(forTimeInterval: activationSettleSec)
+    }
+
+    if options.command == .screenshot {
+      try runScreenshot(target: target, rawOutputPath: options.outputPath ?? "", options: options)
+      return
+    }
+
+    guard AXIsProcessTrusted() else {
+      throw runtimeErr(
+        "this process has no Accessibility permission (System Settings -> Privacy & Security -> Accessibility)",
+        options.command
+      )
+    }
+    let appElement = AXUIElementCreateApplication(target.pid)
+
+    switch options.command {
+    case .dump: runDump(app: appElement, target: target, options: options)
+    case .press: try runPress(app: appElement, target: target, options: options)
+    case .type: try runType(app: appElement, target: target, options: options)
+    case .wait: try runWait(app: appElement, target: target, options: options)
+    case .screenshot: break
+    }
+  } catch let err as CLIError {
+    emitError(err, json: earlyJson)
+  } catch {
+    emitError(CLIError(code: 1, message: error.localizedDescription, command: nil), json: earlyJson)
+  }
+}
+
+main()
