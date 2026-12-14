@@ -359,12 +359,13 @@ pub(crate) struct CaptureHub {
     minutes_schedules: BTreeMap<String, live_minutes::LiveMinutesSchedule>,
 }
 
-fn transact_capture_store<T>(
+pub(super) fn transact_capture_purge<T>(
     store: &mut ProductStore,
+    record_id: &str,
     reopen_required: &mut bool,
     change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
 ) -> Result<T, String> {
-    store.transact(change).map_err(|e| {
+    store.transact_purge(&[record_id], change).map_err(|e| {
         if matches!(e, StoreError::CommitUncertain(_) | StoreError::Unavailable) {
             *reopen_required = true;
         }
@@ -834,7 +835,7 @@ impl CaptureHub {
             {
                 let now_ms = now.max(1).saturating_mul(1000);
                 let fid = *file_id;
-                transact_capture_store(store, reopen_required, |w| {
+                transact_capture_purge(store, id, reopen_required, |w| {
                     let was_purged = w.is_bean_file_purged(fid);
                     w.trash_record(id, now_ms)?;
                     let _ = w.purge_record(id)?;

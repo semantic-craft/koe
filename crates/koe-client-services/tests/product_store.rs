@@ -1723,3 +1723,205 @@ fn a1_preparsed_historical_minutes_restore_without_current_lexical_validation() 
         .citations = vec![SegmentId::new(99).unwrap()];
     assert!(ProductWorkspace::restore(state).is_err());
 }
+
+fn seed_many_records(store: &mut ProductStore, count: usize) -> Vec<String> {
+    store
+        .transact(|w| {
+            let mut item_ids = Vec::new();
+            for idx in 0..count {
+                let id = format!("rec-{idx:03}");
+                w.insert_record(id.clone(), format!("Record {idx}"), RecordOrigin::Note, 0, 1_800_000_000 + idx as u64, 5_000)?;
+                w.append_transcript(&id, &format!("record {idx} milestone budget alpha{idx}"), 0, 4_000, "manual")?;
+                if idx < 4 {
+                    item_ids.push(w.propose_item(ItemKind::Task, &format!("Task for {id}"), vec![source(&id)])?);
+                }
+            }
+            Ok(item_ids)
+        })
+        .unwrap()
+}
+
+#[test]
+fn transact_meta_and_items_commits_in_o1_with_zero_hydration_and_rejects_record_mutations() {
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let _ = seed_many_records(&mut store, 80);
+    drop(store);
+
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    assert_eq!((store.hydrated_cache_len(), store.full_hydration_count()), (0, 0));
+
+    store
+        .transact_meta_and_items(|w| {
+            let mut config = w.provider_configuration().clone();
+            config.model = "qwen-max".into();
+            w.configure_provider(config)?;
+            w.set_ble_auto_connect(false);
+            w.set_ask_scope(SearchScope::All)
+        })
+        .unwrap();
+    let terms = store
+        .transact_meta_and_items(|w| w.set_minutes_vocabulary(&["Koe".into(), "Opus".into()]))
+        .unwrap();
+    assert_eq!(terms, vec!["Koe".to_string(), "Opus".to_string()]);
+    assert_eq!((store.hydrated_cache_len(), store.full_hydration_count(), store.last_record_write_count()), (0, 0, 0));
+
+    let err = store.transact_meta_and_items(|w| {
+        w.insert_record("forbidden-rec".into(), "Forbidden".into(), RecordOrigin::Note, 0, 1_800_000_500, 0)
+    });
+    assert!(matches!(err, Err(StoreError::InvalidData(_))));
+    assert!(store.record_header("forbidden-rec").is_none());
+    assert_eq!((store.hydrated_cache_len(), store.full_hydration_count()), (0, 0));
+
+    drop(store);
+    let reopened = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(reopened.state().provider.model, "qwen-max");
+    assert_eq!(reopened.state().provider.minutes_vocabulary, vec!["Koe".to_string(), "Opus".to_string()]);
+    assert!(!reopened.state().ble_auto_connect);
+    assert_eq!(reopened.full_hydration_count(), 0);
+}
+
+#[test]
+fn transact_records_hydrates_only_targeted_ids_for_insert_update_and_delete() {
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let _ = seed_many_records(&mut store, 80);
+    drop(store);
+
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    store
+        .transact_records(&["rec-001", "rec-002", "rec-new"], |w| {
+            w.set_record_project("rec-001", Some("Project Alpha"))?;
+            w.trash_record("rec-002", 1_900_000_000_000)?;
+            w.insert_record("rec-new".into(), "Inserted".into(), RecordOrigin::Note, 0, 1_900_000_100, 1_000)
+        })
+        .unwrap();
+    assert_eq!((store.full_hydration_count(), store.hydrated_cache_len(), store.last_record_write_count()), (0, 3, 3));
+    assert!(store.state().has_trashed_records && store.state().next_trashed_expiry_ms.is_some());
+    assert_eq!(store.record_header("rec-001").unwrap().project(), Some("Project Alpha"));
+    assert!(store.record_header("rec-002").unwrap().is_trashed());
+
+    let err = store.transact_records(&["rec-001"], |w| {
+        w.insert_record("unlisted".into(), "Unlisted".into(), RecordOrigin::Note, 0, 1_900_000_200, 0)
+    });
+    assert!(matches!(err, Err(StoreError::InvalidData(_))));
+    assert!(store.record_header("unlisted").is_none());
+
+    let receipt = store.transact_records(&["rec-002"], |w| w.purge_record("rec-002")).unwrap();
+    assert_eq!(receipt.purged_record_ids, BTreeSet::from(["rec-002".to_string()]));
+    assert!(store.record_header("rec-002").is_none());
+    assert!(!store.state().has_trashed_records && store.state().next_trashed_expiry_ms.is_none());
+    assert_eq!(store.full_hydration_count(), 0);
+
+    drop(store);
+    let reopened = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(reopened.query_headers(RecordQuery::All).len(), 80);
+    assert!(reopened.record_header("rec-002").is_none() && reopened.record_header("rec-new").is_some());
+    assert_eq!(reopened.record_header("rec-001").unwrap().project(), Some("Project Alpha"));
+}
+
+#[test]
+fn transact_purge_preserves_bean_file_id_tombstone_invariant_with_survivors() {
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let _ = seed_many_records(&mut store, 80);
+    store
+        .transact_records(&["bean-seg-1", "bean-seg-2", "bean-solo"], |w| {
+            w.insert_record("bean-seg-1".into(), "Bean Seg 1".into(), RecordOrigin::Bean, 777, 1_800_001_000, 1_000)?;
+            w.insert_record("bean-seg-2".into(), "Bean Seg 2".into(), RecordOrigin::Bean, 777, 1_800_001_100, 1_000)?;
+            w.insert_record("bean-solo".into(), "Bean Solo".into(), RecordOrigin::Bean, 888, 1_800_001_200, 1_000)?;
+            w.trash_record("bean-seg-1", 1_900_000_000_000)?;
+            w.trash_record("bean-solo", 1_900_000_000_000)
+        })
+        .unwrap();
+    drop(store);
+
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let receipt = store.transact_purge(&["bean-seg-1"], |w| w.purge_record("bean-seg-1")).unwrap();
+    assert_eq!(receipt.purged_record_ids, BTreeSet::from(["bean-seg-1".to_string()]));
+    assert!(!store.state().is_bean_file_purged(777));
+    assert_eq!((store.last_record_write_count(), store.full_hydration_count()), (1, 0));
+
+    let empty_receipt = store.transact_purge(&["bean-solo"], |w| w.empty_trash()).unwrap();
+    assert_eq!(empty_receipt.purged_record_ids, BTreeSet::from(["bean-solo".to_string()]));
+    assert!(store.state().is_bean_file_purged(888) && !store.state().is_bean_file_purged(777));
+    assert_eq!(store.full_hydration_count(), 0);
+}
+
+#[test]
+fn transact_item_and_complete_ask_avoid_full_hydration_on_cold_lru() {
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let item_ids = seed_many_records(&mut store, 80);
+    drop(store);
+
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    store.transact_item(&item_ids[0], |w| w.review_item(&item_ids[0], ReviewDecision::Accept)).unwrap();
+    store.transact_item(&item_ids[0], |w| w.complete_task(&item_ids[0], true)).unwrap();
+    store.transact_item(&item_ids[0], |w| w.edit_item(&item_ids[0], "Updated Task 0", Some("2026-12-31".into()))).unwrap();
+    assert_eq!((store.full_hydration_count(), store.last_record_write_count(), store.hydrated_cache_len()), (0, 0, 1));
+    let item = store.state().items.get(&item_ids[0]).unwrap();
+    assert_eq!((item.review, item.completed, item.text.as_str(), item.due.as_deref()), (ReviewState::Accepted, true, "Updated Task 0", Some("2026-12-31")));
+
+    store.transact_record("rec-001", |w| w.trash_record("rec-001", 1_900_000_000_000)).unwrap();
+    let trashed_err = store.transact_item(&item_ids[1], |w| w.review_item(&item_ids[1], ReviewDecision::Accept));
+    assert!(matches!(trashed_err, Err(StoreError::Domain(ProductError::RecordTrashed))));
+
+    let ask_req = store.begin_ask(SearchScope::All, "alpha0", 1_900_000_001, false).unwrap().unwrap();
+    for idx in 10..76 {
+        let _ = store.record(&format!("rec-{idx:03}"));
+    }
+    store.complete_ask(ask_req.operation, "已确认 [S1]").unwrap();
+    assert_eq!((store.full_hydration_count(), store.last_record_write_count()), (0, 0));
+    assert!(store.state().pending_ask.is_none());
+
+    let ask_req_2 = store.begin_ask(SearchScope::All, "alpha2", 1_900_000_002, false).unwrap().unwrap();
+    store.transact_record("rec-002", |w| w.edit_segment_text(&source("rec-002"), "edited milestone budget alpha2")).unwrap();
+    assert!(matches!(store.complete_ask(ask_req_2.operation, "过期回答 [S1]"), Err(StoreError::Domain(ProductError::StaleRequest))));
+    store.transact_meta_and_items(|w| w.fail_ask(ask_req_2.operation, "stale")).unwrap();
+    assert_eq!(store.full_hydration_count(), 0);
+}
+
+#[test]
+fn narrow_transactions_preserve_uncertain_pinned_rollback_on_store_dir_sync_fault() {
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let _ = seed_many_records(&mut store, 80);
+    store.transact_record("rec-003", |w| w.trash_record("rec-003", 1_900_000_000_000)).unwrap();
+    drop(store);
+
+    {
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        let _guard = arm_fs_fault(FsFaultPoint::AtomicWrite, 0, "pre-commit io fault");
+        let err = store.transact_meta_and_items(|w| { w.set_ble_auto_connect(false); Ok(()) });
+        assert!(matches!(err, Err(StoreError::Io(_))));
+        assert!(!store.requires_reopen() && store.state().ble_auto_connect);
+    }
+    {
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        let _guard = arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "meta dir sync fault");
+        let err = store.transact_meta_and_items(|w| { w.set_ble_auto_connect(false); Ok(()) });
+        assert!(matches!(err, Err(StoreError::CommitUncertain(_))));
+        assert!(store.requires_reopen() && store.state().ble_auto_connect);
+        assert!(matches!(store.transact_meta_and_items(|_| Ok(())), Err(StoreError::Unavailable)));
+        assert!(matches!(store.transact_records(&["rec-001"], |_| Ok(())), Err(StoreError::Unavailable)));
+    }
+    assert!(!ProductStore::open(&dir.0).unwrap().state().ble_auto_connect);
+
+    {
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        let _guard = arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "records dir sync fault");
+        let err = store.transact_records(&["rec-001", "rec-003", "rec-uncertain"], |w| {
+            w.rename_record("rec-001", "Renamed Uncertain")?;
+            w.purge_record("rec-003")?;
+            w.insert_record("rec-uncertain".into(), "Inserted Uncertain".into(), RecordOrigin::Note, 0, 1_900_000_500, 0)
+        });
+        assert!(matches!(err, Err(StoreError::CommitUncertain(_))));
+        assert!(store.requires_reopen());
+        assert_eq!(store.record("rec-001").unwrap().title, "Record 1");
+        assert!(store.record("rec-003").is_some() && store.record("rec-uncertain").is_none());
+    }
+    let reopened = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(reopened.record("rec-001").unwrap().title, "Renamed Uncertain");
+    assert!(reopened.record("rec-003").is_none() && reopened.record("rec-uncertain").is_some());
+}

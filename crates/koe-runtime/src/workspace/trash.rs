@@ -145,7 +145,7 @@ impl KoeRuntime {
             return Err("所选记录不存在或已在回收站中".into());
         }
         let count = live_ids.len();
-        self.commit(|w| {
+        self.commit_records(&live_ids, |w| {
             for id in &live_ids {
                 w.set_record_archived(id, archived)?;
             }
@@ -212,7 +212,7 @@ impl KoeRuntime {
             });
         }
         let now_ms = now.max(1).saturating_mul(1000);
-        let first_title = self.commit(|w| {
+        let first_title = self.commit_records(&deletable, |w| {
             for id in &deletable {
                 w.trash_record(id, now_ms)?;
             }
@@ -267,7 +267,7 @@ impl KoeRuntime {
             return Err("所选记录不在回收站中".into());
         }
         let count = restorable.len();
-        self.commit(|w| {
+        self.commit_records(&restorable, |w| {
             for id in &restorable {
                 w.restore_record(id)?;
             }
@@ -287,7 +287,7 @@ impl KoeRuntime {
     pub(crate) fn handle_purge_record(&mut self, record_id: &str) -> Result<(), String> {
         let _ = self.reclaim_stale_summaries();
         self.ensure_record_deletable(record_id)?;
-        let receipt = self.commit(|w| w.purge_record(record_id))?;
+        let receipt = self.commit_purge(&[record_id], |w| w.purge_record(record_id))?;
         self.detach_records_from_session(&receipt.purged_record_ids);
         self.clear_undo_trash_in(&receipt.purged_record_ids);
         if let Err(e) = self.try_reconcile_orphan_audio() {
@@ -308,7 +308,7 @@ impl KoeRuntime {
         for id in &trashed_ids {
             self.ensure_record_deletable(id)?;
         }
-        let receipt = self.commit(|w| w.empty_trash())?;
+        let receipt = self.commit_purge(&trashed_ids, |w| w.empty_trash())?;
         self.detach_records_from_session(&receipt.purged_record_ids);
         self.clear_undo_trash_in(&receipt.purged_record_ids);
         if let Err(e) = self.try_reconcile_orphan_audio() {
@@ -387,9 +387,9 @@ impl KoeRuntime {
             return false;
         }
         let commit_res = if !any_runtime_blocked {
-            self.commit(|w| w.purge_expired_trash(now_ms))
+            self.commit_purge(&deletable_expired, |w| w.purge_expired_trash(now_ms))
         } else {
-            self.commit(|w| {
+            self.commit_purge(&deletable_expired, |w| {
                 let mut merged = PurgeReceipt::default();
                 for id in &deletable_expired {
                     let receipt = w.purge_record(id)?;

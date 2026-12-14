@@ -13,6 +13,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use koe_client_base::atomic_fs::WorkspaceLockGuard;
@@ -21,7 +22,7 @@ use koe_engine::context::{AskScope, AskSession, ASK_TOP_K_LIMIT};
 use koe_engine::domain::UtteranceSegment;
 use koe_engine::product::{
     AskRequest, Evidence, MigrationReceipt, ProductError, ProductRecord, ProductWorkspace,
-    ProviderConfiguration, SearchScope, SourceRef, SourcedItem,
+    ProviderConfiguration, RecordOrigin, SearchScope, SourceRef, SourcedItem,
 };
 
 use sqlite::RecordChange;
@@ -203,6 +204,7 @@ pub struct ProductStore {
     minutes_summary_cache: RefCell<HashMap<String, Option<RecordMinutesSummary>>>,
     uncertain_pinned: HashMap<String, Option<Arc<ProductRecord>>>,
     last_record_write_count: usize,
+    full_hydration_count: AtomicU64,
     has_trashed_records: bool,
     next_trashed_expiry_ms: Option<u64>,
     wal_dir_synced: bool,
@@ -249,6 +251,7 @@ impl ProductStore {
             minutes_summary_cache: RefCell::new(HashMap::new()),
             uncertain_pinned: HashMap::new(),
             last_record_write_count: 0,
+            full_hydration_count: AtomicU64::new(0),
             has_trashed_records,
             next_trashed_expiry_ms,
             wal_dir_synced: false,
@@ -352,6 +355,12 @@ impl ProductStore {
         self.cache.borrow().len()
     }
 
+    /// Returns how many times this store hydrated the full recording corpus from SQLite.
+    #[must_use]
+    pub fn full_hydration_count(&self) -> u64 {
+        self.full_hydration_count.load(Ordering::Relaxed)
+    }
+
     /// Returns a zero-copy view of committed scalar, configuration, item, and Ask state.
     #[must_use]
     pub fn state(&self) -> StoreState<'_> {
@@ -415,7 +424,7 @@ impl ProductStore {
                 .filter_map(|id| self.record(id))
                 .collect();
         }
-        let Ok(all_records) = self.backend.load_all_records() else {
+        let Ok(all_records) = self.load_all_records_counted() else {
             return Vec::new();
         };
         let mut by_id: HashMap<String, Arc<ProductRecord>> = all_records
@@ -826,7 +835,260 @@ impl ProductStore {
         Ok(output)
     }
 
+    /// Executes a metadata- or item-only domain transaction in O(1) without hydrating any records.
+    pub fn transact_meta_and_items<T>(
+        &mut self,
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, StoreError> {
+        if self.uncertain {
+            return Err(StoreError::Unavailable);
+        }
+        let mut candidate = self.meta.fork_with_records([]);
+        let output = change(&mut candidate)?;
+        let (candidate_meta, candidate_entries) = candidate.split_records();
+        if !candidate_entries.is_empty() {
+            return Err(StoreError::InvalidData(
+                "transact_meta_and_items may not insert or mutate records".into(),
+            ));
+        }
+        if candidate_meta.revision() == self.meta.revision() && candidate_meta == self.meta {
+            return Ok(output);
+        }
+        let written = self
+            .backend
+            .commit_changes(&self.meta, &candidate_meta, &[])?;
+        if let Err(error) = self.durability_barrier() {
+            self.uncertain = true;
+            return Err(StoreError::CommitUncertain(error));
+        }
+        self.last_record_write_count = written;
+        self.meta = candidate_meta;
+        Ok(output)
+    }
+
+    /// Executes an item transaction while hydrating at most one live source record for validation.
+    pub fn transact_item<T>(
+        &mut self,
+        item_id: &str,
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, StoreError> {
+        let live_record_id = self.meta.items().get(item_id).and_then(|item| {
+            item.sources.iter().find_map(|source| {
+                self.headers
+                    .get(&source.record_id)
+                    .filter(|header| header.is_live())
+                    .map(|_| source.record_id.clone())
+            })
+        });
+        match live_record_id {
+            Some(record_id) => self.transact_record(&record_id, change),
+            None => self.transact_meta_and_items(change),
+        }
+    }
+
+    /// Completes a pending Ask by hydrating only the records cited by its scope and evidence.
+    pub fn complete_ask(&mut self, operation: u64, answer: &str) -> Result<(), StoreError> {
+        let mut target_ids = Vec::new();
+        if let Some(request) = self
+            .meta
+            .pending_ask()
+            .filter(|req| req.operation == operation)
+        {
+            if let SearchScope::Record(id) = &request.scope {
+                target_ids.push(id.clone());
+            }
+            for evidence in &request.evidence {
+                target_ids.push(evidence.source.record_id.clone());
+            }
+        }
+        if target_ids.is_empty() {
+            self.transact_meta_and_items(|w| w.complete_ask(operation, answer))
+        } else {
+            self.transact_records(&target_ids, |w| w.complete_ask(operation, answer))
+        }
+    }
+
+    /// Executes a targeted multi-record domain transaction in O(K) without hydrating untouched records.
+    pub fn transact_records<T, S: AsRef<str>>(
+        &mut self,
+        record_ids: &[S],
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, StoreError> {
+        if self.uncertain {
+            return Err(StoreError::Unavailable);
+        }
+        let target_ids: BTreeSet<String> = record_ids
+            .iter()
+            .map(|id| id.as_ref().to_owned())
+            .collect();
+        let mut old_records = BTreeMap::new();
+        let mut subset = Vec::with_capacity(target_ids.len());
+        for id in &target_ids {
+            if let Some(header) = self.headers.get(id) {
+                let ver = header.record_version();
+                if let Some(arc) = self.load_record_arc(id)? {
+                    old_records.insert(id.clone(), (Arc::clone(&arc), ver));
+                    subset.push((id.clone(), arc, ver));
+                }
+            }
+        }
+        let mut candidate = self.meta.fork_with_records(subset);
+        let output = change(&mut candidate)?;
+        let (candidate_meta, candidate_entries) = candidate.split_records();
+        if candidate_entries
+            .keys()
+            .any(|id| !target_ids.contains(id))
+        {
+            return Err(StoreError::InvalidData(
+                "transact_records may only mutate targeted records".into(),
+            ));
+        }
+
+        let mut deleted: Vec<(String, Arc<ProductRecord>)> = Vec::new();
+        for (id, (old_arc, _)) in &old_records {
+            if !candidate_entries.contains_key(id) {
+                deleted.push((id.clone(), Arc::clone(old_arc)));
+            }
+        }
+        struct UpsertedRecord {
+            id: String,
+            old: Option<Arc<ProductRecord>>,
+            new: Arc<ProductRecord>,
+            version: u64,
+        }
+        let mut upserted: Vec<UpsertedRecord> = Vec::new();
+        for (id, (new_arc, new_ver)) in candidate_entries {
+            match old_records.get(&id) {
+                None => upserted.push(UpsertedRecord {
+                    id,
+                    old: None,
+                    new: new_arc,
+                    version: new_ver,
+                }),
+                Some((old_arc, old_ver))
+                    if *old_ver != new_ver
+                        && !Arc::ptr_eq(old_arc, &new_arc)
+                        && **old_arc != *new_arc =>
+                {
+                    upserted.push(UpsertedRecord {
+                        id,
+                        old: Some(Arc::clone(old_arc)),
+                        new: new_arc,
+                        version: new_ver,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+
+        let meta_changed =
+            candidate_meta.revision() != self.meta.revision() || candidate_meta != self.meta;
+        if !meta_changed && deleted.is_empty() && upserted.is_empty() {
+            return Ok(output);
+        }
+
+        let mut changes = Vec::with_capacity(deleted.len() + upserted.len());
+        for (id, old_arc) in &deleted {
+            changes.push(RecordChange {
+                id: id.as_str(),
+                old: Some(old_arc.as_ref()),
+                new: None,
+            });
+        }
+        for entry in &upserted {
+            changes.push(RecordChange {
+                id: entry.id.as_str(),
+                old: entry.old.as_deref(),
+                new: Some((entry.new.as_ref(), entry.version)),
+            });
+        }
+        let written = self
+            .backend
+            .commit_changes(&self.meta, &candidate_meta, &changes)?;
+        if let Err(error) = self.durability_barrier() {
+            self.uncertain = true;
+            for (id, old_arc) in deleted {
+                self.uncertain_pinned.insert(id, Some(old_arc));
+            }
+            for entry in upserted {
+                self.uncertain_pinned.insert(entry.id, entry.old);
+            }
+            return Err(StoreError::CommitUncertain(error));
+        }
+
+        self.last_record_write_count = written;
+        self.meta = candidate_meta;
+        let mut trash_summary_dirty = false;
+        if !deleted.is_empty() || !upserted.is_empty() {
+            let mut cache = self.cache.borrow_mut();
+            let mut minutes_cache = self.minutes_summary_cache.borrow_mut();
+            for (id, _) in deleted {
+                if self.headers.remove(&id).is_some_and(|h| h.is_trashed()) {
+                    trash_summary_dirty = true;
+                }
+                cache.remove(&id);
+                minutes_cache.remove(&id);
+            }
+            for entry in upserted {
+                let old_was_trashed = self
+                    .headers
+                    .get(&entry.id)
+                    .is_some_and(RecordHeader::is_trashed);
+                let new_header = RecordHeader::from_record(&entry.new, entry.version);
+                let new_is_trashed = new_header.is_trashed();
+                if old_was_trashed || new_is_trashed {
+                    trash_summary_dirty = true;
+                }
+                self.headers.insert(entry.id.clone(), new_header);
+                minutes_cache.remove(&entry.id);
+                cache.insert(entry.id, entry.new);
+            }
+        }
+        if trash_summary_dirty {
+            (self.has_trashed_records, self.next_trashed_expiry_ms) =
+                compute_trash_summary(&self.headers);
+        }
+        Ok(output)
+    }
+
+    /// Executes a purge transaction over `target_ids`, automatically hydrating one surviving
+    /// sibling per affected Bean `file_id` so hardware tombstones match full-workspace semantics.
+    pub fn transact_purge<T, S: AsRef<str>>(
+        &mut self,
+        target_ids: &[S],
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, StoreError> {
+        let purging_set: BTreeSet<&str> = target_ids.iter().map(AsRef::as_ref).collect();
+        if purging_set.is_empty() {
+            return self.transact_meta_and_items(change);
+        }
+        let mut needed_bean_file_ids = BTreeSet::new();
+        for id in &purging_set {
+            if let Some(header) = self.headers.get(*id) {
+                if header.origin() == RecordOrigin::Bean && header.file_id() > 0 {
+                    needed_bean_file_ids.insert(header.file_id());
+                }
+            }
+        }
+        let mut scope_ids: Vec<String> = purging_set.iter().map(|id| (*id).to_owned()).collect();
+        if !needed_bean_file_ids.is_empty() {
+            for (id, header) in &self.headers {
+                if !purging_set.contains(id.as_str())
+                    && header.origin() == RecordOrigin::Bean
+                    && needed_bean_file_ids.remove(&header.file_id())
+                {
+                    scope_ids.push(id.clone());
+                    if needed_bean_file_ids.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.transact_records(&scope_ids, change)
+    }
+
     /// Validates a workspace-wide candidate, commits it atomically, then exposes the new state and result.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn transact<T>(
         &mut self,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
@@ -844,6 +1106,7 @@ impl ProductStore {
         Ok(output)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn commit_full(
         &mut self,
         previous: &ProductWorkspace,
@@ -987,6 +1250,11 @@ impl ProductStore {
         Ok(Some(arc))
     }
 
+    fn load_all_records_counted(&self) -> Result<Vec<ProductRecord>, StoreError> {
+        self.full_hydration_count.fetch_add(1, Ordering::Relaxed);
+        self.backend.load_all_records()
+    }
+
     fn materialize_workspace(&self) -> Result<ProductWorkspace, StoreError> {
         if self.headers.is_empty() {
             return Ok(self.meta.clone());
@@ -1022,8 +1290,7 @@ impl ProductStore {
                 }
             } else {
                 let mut loaded: HashMap<String, Arc<ProductRecord>> = self
-                    .backend
-                    .load_all_records()?
+                    .load_all_records_counted()?
                     .into_iter()
                     .map(|r| (r.aggregate.recording_id.clone(), Arc::new(r)))
                     .collect();

@@ -79,7 +79,7 @@ impl KoeRuntime {
             return Err("请先选择至少一条记录".into());
         }
         let count = live_ids.len();
-        self.commit(|w| {
+        self.commit_records(&live_ids, |w| {
             for id in &live_ids {
                 w.set_record_project(id, project)?;
             }
