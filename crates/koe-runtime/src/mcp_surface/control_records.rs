@@ -8,6 +8,7 @@ use super::blocking::{
     ensure_allowed_keys, optional_bool, optional_nullable_string, optional_str, required_str,
 };
 use super::confirm::DestructiveOperation;
+use super::read_tools::{json_byte_len, truncate_str_to_json_budget, MCP_RESPONSE_BYTE_BUDGET};
 use super::{McpToolCallState, McpToolError};
 use crate::command::{DispatchMessage, HostIntent};
 use crate::processing::daily_rollup;
@@ -315,6 +316,82 @@ fn call_batch_manage_records(
     Ok(McpToolCallState::Completed(result))
 }
 
+fn cap_single_trash_row_to_budget(mut row: Value, remaining_budget: usize) -> Option<Value> {
+    let mut excess = json_byte_len(&row).saturating_sub(remaining_budget);
+    if excess == 0 {
+        return Some(row);
+    }
+    if let Some(obj) = row.as_object_mut() {
+        for key in ["preview", "title", "source"] {
+            if excess == 0 {
+                break;
+            }
+            let Some(current) = obj.get(key).and_then(Value::as_str) else {
+                continue;
+            };
+            let old_len = json_byte_len(current);
+            if old_len <= 2 {
+                continue;
+            }
+            let target = old_len.saturating_sub(excess).max(2);
+            if let Some(shortened) = truncate_str_to_json_budget(current, target) {
+                let new_len = json_byte_len(shortened.as_str());
+                excess = excess.saturating_sub(old_len.saturating_sub(new_len));
+                obj.insert(key.into(), Value::String(shortened));
+            }
+        }
+    }
+    (json_byte_len(&row) <= remaining_budget).then_some(row)
+}
+
+fn build_bounded_trash_list_response(
+    row_iter: impl IntoIterator<Item = Value>,
+    total_trashed: usize,
+    generation: u64,
+    byte_budget: usize,
+) -> Value {
+    let base_bytes = json_byte_len(&json!({
+        "ok": true,
+        "action": "list",
+        "count": total_trashed,
+        "total": total_trashed,
+        "truncated": false,
+        "records": [],
+        "generation": generation,
+    }));
+    let mut rows = Vec::new();
+    let mut used_bytes = base_bytes;
+    let mut truncated = false;
+
+    for row in row_iter {
+        let sep = usize::from(!rows.is_empty());
+        let row_bytes = json_byte_len(&row);
+        if used_bytes.saturating_add(sep).saturating_add(row_bytes) <= byte_budget {
+            used_bytes = used_bytes.saturating_add(sep).saturating_add(row_bytes);
+            rows.push(row);
+            continue;
+        }
+        truncated = true;
+        if rows.is_empty() {
+            let remaining = byte_budget.saturating_sub(base_bytes);
+            if let Some(capped) = cap_single_trash_row_to_budget(row, remaining) {
+                rows.push(capped);
+            }
+        }
+        break;
+    }
+
+    json!({
+        "ok": true,
+        "action": "list",
+        "count": rows.len(),
+        "total": total_trashed,
+        "truncated": truncated,
+        "records": rows,
+        "generation": generation,
+    })
+}
+
 fn call_manage_trash(
     rt: &mut KoeRuntime,
     obj: &Map<String, Value>,
@@ -341,35 +418,34 @@ fn call_manage_trash(
                     .then_with(|| b.created_at_epoch_sec().cmp(&a.created_at_epoch_sec()))
                     .then_with(|| a.id().cmp(b.id()))
             });
-            let rows: Vec<Value> = trashed
-                .into_iter()
-                .map(|record| {
-                    let preview: String = if record.segment_count() > 0 {
-                        record.first_segment_preview().chars().take(100).collect()
-                    } else {
-                        String::new()
-                    };
-                    json!({
-                        "id": record.id(),
-                        "title": record.title(),
-                        "createdAtEpochSec": record.created_at_epoch_sec(),
-                        "durationMs": record.duration_ms(),
-                        "source": rt.record_source_label(record),
-                        "segmentCount": record.segment_count(),
-                        "preview": preview,
-                        "trashedAtMs": record.retention().trashed_at_ms(),
-                        "expiresAtMs": record.retention().expires_at_ms(),
-                        "remainingDays": projection::trash_remaining_days(record, eff_now),
-                    })
+            let total_trashed = trashed.len();
+            let generation = rt.generation();
+            let rows_iter = trashed.into_iter().map(|record| {
+                let preview: String = if record.segment_count() > 0 {
+                    record.first_segment_preview().chars().take(100).collect()
+                } else {
+                    String::new()
+                };
+                json!({
+                    "id": record.id(),
+                    "title": record.title(),
+                    "createdAtEpochSec": record.created_at_epoch_sec(),
+                    "durationMs": record.duration_ms(),
+                    "source": rt.record_source_label(record),
+                    "segmentCount": record.segment_count(),
+                    "preview": preview,
+                    "trashedAtMs": record.retention().trashed_at_ms(),
+                    "expiresAtMs": record.retention().expires_at_ms(),
+                    "remainingDays": projection::trash_remaining_days(record, eff_now),
                 })
-                .collect();
-            Ok(McpToolCallState::Completed(Ok(json!({
-                "ok": true,
-                "action": "list",
-                "count": rows.len(),
-                "records": rows,
-                "generation": rt.generation(),
-            }))))
+            });
+            let payload = build_bounded_trash_list_response(
+                rows_iter,
+                total_trashed,
+                generation,
+                MCP_RESPONSE_BYTE_BUDGET,
+            );
+            Ok(McpToolCallState::Completed(Ok(payload)))
         }
         "restore" => {
             if confirm_token.is_some() {
@@ -747,5 +823,43 @@ pub(in crate::mcp_surface) fn call_record_control_tool(
         "daily_rollup_control" => rt.mcp_call_daily_rollup_control(obj, now),
         "import_export" => call_import_export(rt, obj, now),
         _ => Err(McpToolError::invalid_params("未知工具")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_trash_list_truncates_oversized_preview_within_tight_budget() {
+        let row = json!({
+            "id": "trash-1",
+            "title": "短标题",
+            "createdAtEpochSec": 1_800_000_000u64,
+            "durationMs": 5_000u64,
+            "source": "速记",
+            "segmentCount": 1usize,
+            "preview": "预".repeat(100),
+            "trashedAtMs": 1_800_000_000_000u64,
+            "expiresAtMs": 1_802_592_000_000u64,
+            "remainingDays": 30u64,
+        });
+        let full_len = json_byte_len(&build_bounded_trash_list_response(
+            vec![row.clone()],
+            1,
+            7,
+            MCP_RESPONSE_BYTE_BUDGET,
+        ));
+        let tight_budget = full_len - 120;
+        let bounded = build_bounded_trash_list_response(vec![row], 1, 7, tight_budget);
+        assert!(json_byte_len(&bounded) <= tight_budget);
+        assert_eq!(bounded["total"], 1);
+        assert_eq!(bounded["count"], 1);
+        assert_eq!(bounded["truncated"], true);
+        assert_eq!(bounded["records"][0]["title"], "短标题");
+        assert!(bounded["records"][0]["preview"]
+            .as_str()
+            .unwrap()
+            .ends_with('…'));
     }
 }

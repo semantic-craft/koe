@@ -45,6 +45,46 @@ impl KoeRuntime {
         self.selection.selected_all_day_date = prev;
         snap
     }
+
+    fn mcp_snapshot_for_live_minutes(
+        &mut self,
+        record_id: Option<&str>,
+        eff_now: u64,
+    ) -> Result<Value, String> {
+        let Some(id) = record_id else {
+            return Ok(self.snapshot(eff_now));
+        };
+        let current = self.snapshot(eff_now);
+        let live_minutes = &current["workspaces"]["liveMinutes"];
+        if live_minutes["selectedRecordId"].as_str() == Some(id) {
+            return Ok(current);
+        }
+        match self.record_header(id) {
+            Some(h) if h.is_live() && h.mode() == RecordMode::Meeting => {
+                if live_minutes["isActive"].as_bool() == Some(true) {
+                    return Err(
+                        "当前正在进行实时纪要采集，无法切换 live_minutes 视图到其他会议，请改用 get_record 读取指定记录"
+                            .into(),
+                    );
+                }
+                let prev = self
+                    .selection
+                    .selected_live_minutes_record
+                    .replace(id.to_owned());
+                let snap = self.snapshot(eff_now);
+                self.selection.selected_live_minutes_record = prev;
+                if snap["workspaces"]["liveMinutes"]["selectedRecordId"].as_str() != Some(id) {
+                    return Err(
+                        "当前正在进行实时纪要采集，无法切换 live_minutes 视图到其他会议，请改用 get_record 读取指定记录"
+                            .into(),
+                    );
+                }
+                Ok(snap)
+            }
+            Some(h) if h.is_live() => Err("该记录不是实时纪要会议".into()),
+            _ => Err("记录不存在".into()),
+        }
+    }
 }
 
 fn validate_iso_date(raw: &str) -> Result<String, McpToolError> {
@@ -316,37 +356,17 @@ impl KoeRuntime {
                         "live_minutes 视图不接受 date 参数",
                     ));
                 }
-                let snap = if let Some(id) = record_id {
-                    match self.record_header(id) {
-                        Some(h) if h.is_live() && h.mode() == RecordMode::Meeting => {
-                            let prev = self
-                                .selection
-                                .selected_live_minutes_record
-                                .replace(id.to_owned());
-                            let snap = self.snapshot(eff_now);
-                            self.selection.selected_live_minutes_record = prev;
-                            snap
-                        }
-                        Some(h) if h.is_live() => {
-                            return Ok(McpToolCallState::Completed(Err(
-                                "该记录不是实时纪要会议".into(),
-                            )));
-                        }
-                        _ => {
-                            return Ok(McpToolCallState::Completed(Err("记录不存在".into())));
-                        }
-                    }
-                } else {
-                    self.snapshot(eff_now)
-                };
-                Ok(json!({
-                    "view": "live_minutes",
-                    "generation": self.generation(),
-                    "revision": self.store_state().revision,
-                    "liveMinutes": snap["workspaces"]["liveMinutes"],
-                    "liveCaption": snap["liveCaption"],
-                    "truncated": false,
-                }))
+                self.mcp_snapshot_for_live_minutes(record_id, eff_now)
+                    .map(|snap| {
+                        json!({
+                            "view": "live_minutes",
+                            "generation": self.generation(),
+                            "revision": self.store_state().revision,
+                            "liveMinutes": snap["workspaces"]["liveMinutes"],
+                            "liveCaption": snap["liveCaption"],
+                            "truncated": false,
+                        })
+                    })
             }
             "capture" => {
                 if date.is_some() || record_id.is_some() {

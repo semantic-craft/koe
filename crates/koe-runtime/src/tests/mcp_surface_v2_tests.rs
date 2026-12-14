@@ -1684,3 +1684,280 @@ fn ui_control_navigates_all_sections_and_projects_window_requests() {
         NOW + 21,
     );
 }
+
+#[test]
+fn get_workspace_view_live_minutes_rejects_other_meeting_during_active_capture() {
+    let sandbox = Sandbox::new();
+    let mut rt = open_utc_runtime(&sandbox.0, NOW);
+
+    let _ = rt.dispatch_json(
+        &json!({
+            "type": "sync_app_metadata",
+            "version": "2.8.3",
+            "build": "21",
+            "platform": "macos",
+            "supportsSystemAudio": true
+        })
+        .to_string(),
+        NOW,
+    );
+    let _ = rt.dispatch_json(
+        &json!({
+            "type": "sync_audio_inputs",
+            "inputs": [
+                {"id": "mic-1", "name": "Built-in Mic", "transport": "built_in", "isDefault": true}
+            ]
+        })
+        .to_string(),
+        NOW,
+    );
+    let _ = call_ok(
+        &mut rt,
+        "capture_control",
+        json!({"action": "select_source", "source": "input:mic-1"}),
+        NOW + 1,
+    );
+
+    rt.commit(|w| {
+        w.insert_record(
+            "rec-past-meeting".into(),
+            "历史评审会".into(),
+            RecordOrigin::Microphone,
+            0,
+            NOW,
+            60_000,
+        )?;
+        w.set_record_mode("rec-past-meeting", RecordMode::Meeting)?;
+        w.append_transcript("rec-past-meeting", "历史会议结论", 0, 2_000, "qwen")?;
+
+        w.insert_record(
+            "rec-qn-other".into(),
+            "普通闪记".into(),
+            RecordOrigin::Note,
+            0,
+            NOW,
+            0,
+        )?;
+        w.set_record_mode("rec-qn-other", RecordMode::QuickNote)?;
+        Ok(())
+    })
+    .unwrap();
+
+    let idle_view = call_ok(
+        &mut rt,
+        "get_workspace_view",
+        json!({"view": "live_minutes", "record_id": "rec-past-meeting"}),
+        NOW + 2,
+    );
+    assert_eq!(idle_view["liveMinutes"]["isActive"], false);
+    assert_eq!(
+        idle_view["liveMinutes"]["selectedRecordId"],
+        "rec-past-meeting"
+    );
+
+    let started = call_ok(
+        &mut rt,
+        "capture_control",
+        json!({"action": "start_mode", "mode": "live_minutes"}),
+        NOW + 3,
+    );
+    assert_eq!(started["ok"], true);
+
+    let active_default = call_ok(
+        &mut rt,
+        "get_workspace_view",
+        json!({"view": "live_minutes"}),
+        NOW + 4,
+    );
+    assert_eq!(active_default["liveMinutes"]["isActive"], true);
+    let active_id = active_default["liveMinutes"]["activeRecordId"]
+        .as_str()
+        .expect("active live_minutes capture must expose activeRecordId")
+        .to_string();
+    assert_ne!(active_id, "rec-past-meeting");
+    assert_eq!(active_default["liveMinutes"]["selectedRecordId"], active_id);
+
+    let gen_before = rt.generation();
+    let other_err = call_domain_err(
+        &mut rt,
+        "get_workspace_view",
+        json!({"view": "live_minutes", "record_id": "rec-past-meeting"}),
+        NOW + 4,
+    );
+    assert!(
+        other_err.contains("实时纪要采集") && other_err.contains("get_record"),
+        "unexpected error: {other_err}"
+    );
+    assert_eq!(rt.generation(), gen_before);
+
+    let active_by_id = call_ok(
+        &mut rt,
+        "get_workspace_view",
+        json!({"view": "live_minutes", "record_id": active_id}),
+        NOW + 4,
+    );
+    assert_eq!(active_by_id["liveMinutes"]["isActive"], true);
+    assert_eq!(active_by_id["liveMinutes"]["selectedRecordId"], active_id);
+    assert_eq!(rt.generation(), gen_before);
+
+    let non_meeting_err = call_domain_err(
+        &mut rt,
+        "get_workspace_view",
+        json!({"view": "live_minutes", "record_id": "rec-qn-other"}),
+        NOW + 4,
+    );
+    assert!(non_meeting_err.contains("不是实时纪要会议"), "{non_meeting_err}");
+
+    let missing_err = call_domain_err(
+        &mut rt,
+        "get_workspace_view",
+        json!({"view": "live_minutes", "record_id": "rec-does-not-exist"}),
+        NOW + 4,
+    );
+    assert!(missing_err.contains("不存在"), "{missing_err}");
+
+    let _ = call_ok(&mut rt, "capture_control", json!({"action": "cancel"}), NOW + 5);
+    let mic = rt.snapshot(NOW + 5)["microphone"].clone();
+    if let Some(mic_obj) = mic.as_object() {
+        let rec = mic_obj["recordId"].as_str().unwrap().to_string();
+        let sess = mic_obj["sessionId"].as_str().unwrap().to_string();
+        let epoch = mic_obj["epoch"].as_u64().unwrap();
+        for (lane, lane_val) in mic_obj["lanes"].as_object().unwrap() {
+            let seq = lane_val["nextSequence"].as_u64().unwrap();
+            let _ = rt.dispatch_json(
+                &json!({
+                    "type": "microphone_stopped",
+                    "recordId": rec,
+                    "sessionId": sess,
+                    "lane": lane,
+                    "sequence": seq,
+                    "epoch": epoch
+                })
+                .to_string(),
+                NOW + 5,
+            );
+        }
+    }
+
+    let after_cancel = call_ok(
+        &mut rt,
+        "get_workspace_view",
+        json!({"view": "live_minutes", "record_id": "rec-past-meeting"}),
+        NOW + 6,
+    );
+    assert_eq!(after_cancel["liveMinutes"]["isActive"], false);
+    assert_eq!(
+        after_cancel["liveMinutes"]["selectedRecordId"],
+        "rec-past-meeting"
+    );
+}
+
+#[test]
+fn manage_trash_list_bounds_response_within_budget_and_reports_truncation() {
+    let small_sandbox = Sandbox::new();
+    let mut small_rt = open_utc_runtime(&small_sandbox.0, NOW);
+    small_rt
+        .commit(|w| {
+            w.insert_record(
+                "small-trash-1".into(),
+                "普通已删记录".into(),
+                RecordOrigin::Note,
+                0,
+                NOW,
+                0,
+            )?;
+            w.append_transcript("small-trash-1", "简短预览文本", 0, 1_000, "manual")?;
+            w.trash_record("small-trash-1", NOW * 1000)?;
+            Ok(())
+        })
+        .unwrap();
+    let small_res = call_ok(&mut small_rt, "manage_trash", json!({"action": "list"}), NOW + 1);
+    assert_eq!(small_res["ok"], true);
+    assert_eq!(small_res["action"], "list");
+    assert_eq!(small_res["count"], 1);
+    assert_eq!(small_res["total"], 1);
+    assert_eq!(small_res["truncated"], false);
+    assert_eq!(small_res["records"][0]["id"], "small-trash-1");
+
+    let many_sandbox = Sandbox::new();
+    let mut many_rt = open_utc_runtime(&many_sandbox.0, NOW);
+    let long_title = "回收站标题".repeat(670);
+    many_rt
+        .commit(|w| {
+            for idx in 0..200u64 {
+                let id = format!("trash-many-{idx:03}");
+                w.insert_record(
+                    id.clone(),
+                    format!("{long_title}-{idx:03}"),
+                    RecordOrigin::Note,
+                    0,
+                    NOW + idx,
+                    0,
+                )?;
+                w.append_transcript(&id, "回收站切片预览内容", 0, 1_000, "manual")?;
+                w.trash_record(&id, (NOW + idx) * 1000)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let gen_before = many_rt.generation();
+    let many_res = call_ok(
+        &mut many_rt,
+        "manage_trash",
+        json!({"action": "list"}),
+        NOW + 300,
+    );
+    let many_bytes = serde_json::to_vec(&many_res).unwrap().len();
+    assert!(
+        many_bytes <= 1_200_000,
+        "manage_trash list exceeded 1.2 MiB budget: {many_bytes}"
+    );
+    assert_eq!(many_res["ok"], true);
+    assert_eq!(many_res["action"], "list");
+    assert_eq!(many_res["truncated"], true);
+    assert_eq!(many_res["total"], 200);
+    let many_count = many_res["count"].as_u64().unwrap() as usize;
+    assert!(many_count > 0 && many_count < 200, "count={many_count}");
+    assert_eq!(many_res["records"].as_array().unwrap().len(), many_count);
+    assert_eq!(many_rt.generation(), gen_before);
+
+    let huge_sandbox = Sandbox::new();
+    let mut huge_rt = open_utc_runtime(&huge_sandbox.0, NOW);
+    let huge_title = "超".repeat(500_000);
+    huge_rt
+        .commit(|w| {
+            w.insert_record(
+                "huge-trash-1".into(),
+                huge_title,
+                RecordOrigin::Note,
+                0,
+                NOW,
+                0,
+            )?;
+            w.append_transcript("huge-trash-1", "超大记录预览文本", 0, 1_000, "manual")?;
+            w.trash_record("huge-trash-1", NOW * 1000)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let huge_res = call_ok(&mut huge_rt, "manage_trash", json!({"action": "list"}), NOW + 1);
+    let huge_bytes = serde_json::to_vec(&huge_res).unwrap().len();
+    assert!(
+        huge_bytes <= 1_200_000,
+        "single oversized trashed record exceeded 1.2 MiB budget: {huge_bytes}"
+    );
+    assert_eq!(huge_res["ok"], true);
+    assert_eq!(huge_res["action"], "list");
+    assert_eq!(huge_res["total"], 1);
+    assert_eq!(huge_res["count"], 1);
+    assert_eq!(huge_res["truncated"], true);
+    assert_eq!(huge_res["records"][0]["id"], "huge-trash-1");
+    assert!(
+        huge_res["records"][0]["title"]
+            .as_str()
+            .unwrap()
+            .ends_with('…'),
+        "oversized title must be cleanly truncated"
+    );
+}
