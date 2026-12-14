@@ -1,10 +1,12 @@
 use std::fmt;
 use std::time::Duration;
 
+use koe_engine::audio::silence_squeeze::SilenceSqueezePlan;
 use koe_engine::product::{
     DEFAULT_ASR_MODEL, DEFAULT_DASHSCOPE_WS_URL, DEFAULT_DEEPSEEK_CHAT_URL, DEFAULT_TEXT_MODEL,
     EndpointValidationError, validate_provider_endpoint,
 };
+use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 
 mod asr;
@@ -72,6 +74,7 @@ pub struct ProviderConfig {
     pub(super) api_key: String,
     pub(super) thinking: Option<ThinkingMode>,
     pub(super) asr_mode: AsrTransportMode,
+    pub(super) vocabulary: Vec<String>,
 }
 
 impl ProviderConfig {
@@ -84,6 +87,7 @@ impl ProviderConfig {
             api_key,
             thinking: None,
             asr_mode: AsrTransportMode::DashScopeWebSocket,
+            vocabulary: Vec::new(),
         }
     }
 
@@ -101,6 +105,13 @@ impl ProviderConfig {
         self
     }
 
+    /// Configures normalized ASR hot-word terms injected into supported cloud ASR requests.
+    #[must_use]
+    pub fn with_vocabulary(mut self, terms: &[String]) -> Self {
+        self.vocabulary = crate::sanitize_asr_vocabulary(terms);
+        self
+    }
+
     /// Empty credential-free configuration for unauthenticated tasks such as [`ProviderTask::CheckUpdate`].
     #[must_use]
     pub const fn empty() -> Self {
@@ -110,6 +121,7 @@ impl ProviderConfig {
             api_key: String::new(),
             thinking: None,
             asr_mode: AsrTransportMode::DashScopeWebSocket,
+            vocabulary: Vec::new(),
         }
     }
 }
@@ -120,6 +132,7 @@ impl fmt::Debug for ProviderConfig {
             .field("endpoint", &"<configured>")
             .field("model", &self.model)
             .field("api_key", &"<redacted>")
+            .field("vocabulary_count", &self.vocabulary.len())
             .finish()
     }
 }
@@ -540,20 +553,114 @@ fn validate_endpoint_inner(
     Ok(())
 }
 
+const QWEN_ASR_HOTWORD_WEIGHT: u64 = 4;
+const QWEN_AUDIO_3_PREFIX: &str = "qwen-audio-3.";
+const QWEN_ASYNC_FUN_ASR_MODEL: &str = "fun-asr";
+const QWEN_HOTWORD_MAX_NON_ASCII_CHARS: usize = 15;
+const QWEN_HOTWORD_MAX_ASCII_WORDS: usize = 7;
+
+fn qwen_model_supports_inline_vocabulary(model: &str) -> bool {
+    let model = model.trim();
+    model
+        .get(..QWEN_AUDIO_3_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(QWEN_AUDIO_3_PREFIX))
+        || model.eq_ignore_ascii_case(QWEN_ASYNC_FUN_ASR_MODEL)
+}
+
+fn is_valid_qwen_hotword(term: &str) -> bool {
+    if term.is_empty() {
+        return false;
+    }
+    if term.is_ascii() {
+        term.split_whitespace().count() <= QWEN_HOTWORD_MAX_ASCII_WORDS
+    } else {
+        term.chars().count() <= QWEN_HOTWORD_MAX_NON_ASCII_CHARS
+    }
+}
+
+pub(super) fn qwen_vocabulary_object(model: &str, terms: &[String]) -> Option<Map<String, Value>> {
+    if terms.is_empty() || !qwen_model_supports_inline_vocabulary(model) {
+        return None;
+    }
+    let mut map = Map::new();
+    for term in terms.iter().filter(|term| is_valid_qwen_hotword(term)) {
+        map.insert(term.clone(), Value::from(QWEN_ASR_HOTWORD_WEIGHT));
+    }
+    (!map.is_empty()).then_some(map)
+}
+
+struct PreparedCloudAudio {
+    pcm16: Vec<u8>,
+    plan: SilenceSqueezePlan,
+}
+
+async fn squeeze_cloud_pcm16(pcm16: Vec<u8>) -> Result<PreparedCloudAudio, String> {
+    let outcome = tokio::task::spawn_blocking(move || {
+        let plan = SilenceSqueezePlan::analyze_pcm16_le(&pcm16);
+        let pcm16 = if plan.was_squeezed() {
+            plan.squeeze_pcm16_le(&pcm16)
+        } else {
+            pcm16
+        };
+        PreparedCloudAudio { pcm16, plan }
+    })
+    .await;
+    match outcome {
+        Ok(prepared) => Ok(prepared),
+        Err(err) if err.is_cancelled() => Err("语音预处理任务已取消".to_string()),
+        Err(_) => Err("语音预处理任务异常中断".to_string()),
+    }
+}
+
+fn map_squeezed_end_ms(plan: &SilenceSqueezePlan, start_ms: u64, end_ms: u64) -> u64 {
+    if !plan.was_squeezed() {
+        return end_ms.max(start_ms);
+    }
+    let mapped_start = plan.map_squeezed_ms_to_original_ms(start_ms);
+    let clamped_end = end_ms.min(plan.squeezed_duration_ms());
+    if clamped_end <= start_ms {
+        return mapped_start;
+    }
+    // Map the final covered millisecond (end - 1) + 1 so an exclusive end on a
+    // splice boundary stays at the preceding span's end rather than jumping silence.
+    plan.map_squeezed_ms_to_original_ms(clamped_end - 1)
+        .saturating_add(1)
+        .max(mapped_start)
+}
+
+fn remap_transcript_segments(plan: &SilenceSqueezePlan, segments: &mut [TranscriptSegment]) {
+    if !plan.was_squeezed() {
+        return;
+    }
+    for segment in segments {
+        let start = plan.map_squeezed_ms_to_original_ms(segment.start_ms);
+        let end = map_squeezed_end_ms(plan, segment.start_ms, segment.end_ms);
+        segment.start_ms = start;
+        segment.end_ms = end;
+    }
+}
+
 async fn execute(config: ProviderConfig, task: ProviderTask) -> Result<ProviderOutput, String> {
     match task {
-        ProviderTask::TranscribePcm16 { pcm16 } => match config.asr_mode {
-            AsrTransportMode::DashScopeWebSocket => asr::transcribe(&config, &pcm16).await,
-            AsrTransportMode::DashScopeFlashHttp => {
-                http_asr::transcribe_qwen_flash(&config, pcm16).await
+        ProviderTask::TranscribePcm16 { pcm16 } => {
+            let PreparedCloudAudio { pcm16, plan } = squeeze_cloud_pcm16(pcm16).await?;
+            let mut output = match config.asr_mode {
+                AsrTransportMode::DashScopeWebSocket => asr::transcribe(&config, &pcm16).await?,
+                AsrTransportMode::DashScopeFlashHttp => {
+                    http_asr::transcribe_qwen_flash(&config, pcm16).await?
+                }
+                AsrTransportMode::DashScopeFiletransHttp => {
+                    http_asr::transcribe_qwen_filetrans(&config, pcm16).await?
+                }
+                AsrTransportMode::DeepSeekHttp => {
+                    http_asr::transcribe_deepseek(&config, pcm16).await?
+                }
+            };
+            if let ProviderOutput::Transcript { segments } = &mut output {
+                remap_transcript_segments(&plan, segments);
             }
-            AsrTransportMode::DashScopeFiletransHttp => {
-                http_asr::transcribe_qwen_filetrans(&config, pcm16).await
-            }
-            AsrTransportMode::DeepSeekHttp => {
-                http_asr::transcribe_deepseek(&config, pcm16).await
-            }
-        },
+            Ok(output)
+        }
         ProviderTask::Chat { system, user } => chat::complete(&config, &system, &user).await,
         ProviderTask::CheckUpdate {
             endpoint,
@@ -660,5 +767,51 @@ mod tests {
 
         let live_pool = ProviderPool::with_capacities(2, 2, WakeupSignal::new()).unwrap();
         drop(live_pool);
+    }
+
+    #[test]
+    fn remap_transcript_segments_keeps_exact_splice_end_inside_preceding_span() {
+        use std::f64::consts::PI;
+
+        let speech_ms = 2_000usize;
+        let pause_ms = 5_000usize;
+        let mut pcm = Vec::with_capacity((speech_ms * 2 + pause_ms) * 32);
+        for i in 0..(speech_ms * 16) {
+            let s = (10_000.0 * (2.0 * PI * 440.0 * (i as f64 / 16_000.0)).sin()).round() as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        pcm.extend(std::iter::repeat_n(0u8, pause_ms * 32));
+        for i in 0..(speech_ms * 16) {
+            let s = (10_000.0 * (2.0 * PI * 440.0 * (i as f64 / 16_000.0)).sin()).round() as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let plan = SilenceSqueezePlan::analyze_pcm16_le(&pcm);
+        assert!(plan.was_squeezed());
+        let splice_ms = (speech_ms as u64) + 250;
+        let span0_orig_end = splice_ms;
+
+        let mut segments = vec![
+            TranscriptSegment {
+                start_ms: 0,
+                end_ms: splice_ms,
+                text: "first".into(),
+                speaker: None,
+            },
+            TranscriptSegment {
+                start_ms: splice_ms + 250,
+                end_ms: splice_ms + 250 + speech_ms as u64,
+                text: "second".into(),
+                speaker: None,
+            },
+        ];
+        remap_transcript_segments(&plan, &mut segments);
+        assert_eq!(segments[0].start_ms, 0);
+        assert_eq!(
+            segments[0].end_ms, span0_orig_end,
+            "end_ms on splice boundary must not jump across cut silence"
+        );
+        assert_eq!(segments[1].start_ms, (speech_ms + pause_ms) as u64);
+        assert_eq!(segments[1].end_ms, (speech_ms * 2 + pause_ms) as u64);
     }
 }

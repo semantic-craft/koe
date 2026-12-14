@@ -664,6 +664,7 @@ impl ProcessingHub {
             self.active_asr_key_for(store).to_owned(),
         )
         .with_asr_mode(asr_mode)
+        .with_vocabulary(&cfg.minutes_vocabulary)
     }
 
     fn chat_config(&self, store: &ProductStore) -> ProviderConfig {
@@ -1444,7 +1445,7 @@ impl KoeRuntime {
                 return Ok(());
             }
             let pcm = self.device.decode_transcription_pcm(&self.root, id)?;
-            self.start_file_speech(id, pcm)?;
+            self.start_squeezed_single_file_speech(id, pcm)?;
             self.processing.dequeue_auto_transcribe(id);
             return Ok(());
         }

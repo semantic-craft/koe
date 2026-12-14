@@ -357,6 +357,7 @@ pub(crate) struct SpeechState {
     local_asr_state: Readiness,
     local_asr_message: String,
     caption_revision: u64,
+    active_vocabulary: Vec<String>,
 }
 
 impl SpeechState {
@@ -379,6 +380,14 @@ impl SpeechState {
             local_asr_state: Readiness::Unavailable,
             local_asr_message: "当前宿主未提供本机语音识别".into(),
             caption_revision: 0,
+            active_vocabulary: Vec::new(),
+        }
+    }
+
+    fn sync_vocabulary(&mut self, host: &SpeechHost<'_>) {
+        let terms = &host.store.state().provider.minutes_vocabulary;
+        if self.active_vocabulary != *terms {
+            self.active_vocabulary = terms.clone();
         }
     }
 
@@ -559,6 +568,7 @@ impl SpeechState {
         id: &str,
         mut tracks: Vec<FileSpeechTrack>,
     ) -> Result<(), String> {
+        self.sync_vocabulary(host);
         if tracks.is_empty() {
             return Err("没有可转写的音频轨".into());
         }
@@ -622,6 +632,7 @@ impl SpeechState {
         pcm16: &[u8],
         source: Option<CaptureOrigin>,
     ) -> Result<(), String> {
+        self.sync_vocabulary(host);
         if let Err(error) = self.ensure_speech_session(host, id, source) {
             *host.notice = Some(error);
             return Ok(());
@@ -689,6 +700,7 @@ impl SpeechState {
     }
 
     pub(crate) fn finish_speech(&mut self, host: &mut SpeechHost<'_>, id: &str) {
+        self.sync_vocabulary(host);
         if let Some(mut s) = self.sessions.remove(id) {
             if !s.phase.is_terminal() {
                 if s.is_deferred_batch() {
@@ -739,6 +751,7 @@ impl SpeechState {
     }
 
     pub(crate) fn poll_timers(&mut self, host: &mut SpeechHost<'_>, elapsed_ms: u64) -> bool {
+        self.sync_vocabulary(host);
         self.tick_local_asr(elapsed_ms);
         self.poll_offline_speech(host)
             | self.reap_stopped_downloaded_worker()
@@ -909,7 +922,8 @@ impl SpeechState {
                             cfg.asr_endpoint.clone(),
                             asr_model,
                             host.asr_key.to_owned(),
-                        ),
+                        )
+                        .with_vocabulary(&cfg.minutes_vocabulary),
                         self.wakeup.clone(),
                     ) {
                         Ok(live) => stream = Some(live),
@@ -1107,7 +1121,7 @@ impl SpeechState {
                     self.worker
                         .as_ref()
                         .ok_or("本机识别不可用")?
-                        .transcribe(op, window)?;
+                        .transcribe_with_vocabulary(op, window, self.active_vocabulary.clone())?;
                     operations.insert(
                         op,
                         LocalSession {

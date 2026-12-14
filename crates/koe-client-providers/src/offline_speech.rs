@@ -37,6 +37,16 @@ mod stub {
             Err(OFFLINE_SPEECH_UNAVAILABLE.to_string())
         }
 
+        /// Rejects transcription with vocabulary hints when the offline speech backend is disabled.
+        pub fn transcribe_with_vocabulary(
+            &self,
+            _operation_id: u64,
+            _pcm16: Vec<i16>,
+            _vocabulary: Vec<String>,
+        ) -> Result<(), String> {
+            Err(OFFLINE_SPEECH_UNAVAILABLE.to_string())
+        }
+
         /// Reports zero outstanding operations when the offline speech backend is disabled.
         #[must_use]
         pub fn outstanding(&self) -> usize {
