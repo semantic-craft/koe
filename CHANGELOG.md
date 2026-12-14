@@ -2,9 +2,15 @@
 
 ## 未发布
 
+## [2.8.3] - 2026-12-14
+
+- 准备 `2.8.3`（构建 21）三端公开补丁 Release，将 macOS、iOS 与 Android 三端版本号与构建号同步锁步至 `2.8.3`（构建 21），发版后将统一分发 macOS Apple Silicon 公证包、Android RSA-4096 正式签名 `arm64-v8a` APK 与 iOS TestFlight 构建 `21`，范围与验收边界见[发行说明](docs/releases/v2.8.3.md)。
+- Soundcore-First 底座、主力音源回归与离线快车道流水线（`#911`、`#912`、`#913`）：落盘 ADR 0007，将 D3200 设备端暂停隔离为 `PausedOnDevice`，补齐 BLE 暂让保密钥、DarkWake 过滤与 `install-macos.sh` AppleEvent 优雅重启；统一 `ModePickerDto`，三端回归安克录音豆主力音源、支持 macOS 与 iOS 录制中暂停恢复、折叠未接入 DJI 次席且按键开录不抢焦点；落地 `.part` 零密钥断点续传、`4 GiB` WAV 防护、`< 15 min` 快车道、`< 3 min` 闪记与 `>= 3 min` 全天智能分流、双击 `[S# ★ 重点标记]` 入纪要、`0x01/0xA6` 对时护栏及静默同步通知。
+- 本地原声自动过期、纯文字收件箱同步与只读 System 1 实机探针（`#914`、`#916`、`#917`）：新增 `local_audio_retention_days` 本地已转写原声自动过期（Mac 默认 30 天、手机默认 7 天、`0` 关闭，永久保留原文与纪要且不触碰 D3200 `58.2 GB` 闪存），打通手机到 Mac 纯文字 `.koepack v2` 收件箱幂等同步（iOS iCloud `KoeInbox` 与 Android SAF）并扩展 MCP 只读字段；新增 `HostDiagnostics.swift` 3 条脱敏轻诊断标记与 299 行只读探针 `scripts/koe-accept.py`，并将 13 张历史真机工单收编至唯一滚动总单 `#915`。
+
 ## [2.8.2] - 2026-12-11
 
-- 准备 `2.8.2`（构建 20）三端公开补丁 Release，将 macOS、iOS 与 Android 三端版本号与构建号同步锁步至 `2.8.2`（构建 20），发版后将统一分发 macOS Apple Silicon 公证包、Android RSA-4096 正式签名 `arm64-v8a` APK 与 iOS TestFlight 构建 `20`，范围与验收边界见[发行说明](docs/releases/v2.8.2.md)。
+- 发布 `2.8.2`（构建 20）三端公开补丁 Release，将 macOS、iOS 与 Android 三端版本号与构建号同步锁步至 `2.8.2`（构建 20），已完成 macOS Apple Silicon 公证包、Android RSA-4096 正式签名 `arm64-v8a` APK 与 iOS TestFlight 构建 `20` 三端分发，范围与验收边界见[发行说明](docs/releases/v2.8.2.md)。
 - 三端 Dayring 视觉系统、深色模式与原生交互精修（`#905`）：macOS 启用真深色模式与 DJI 深色弹层高对比度，以 `GeometryReader` 双栏布局替代 `ViewThatFits`、窗口最小宽度降至 `920 pt` 并隐藏空闲态播放条；iOS 收拢 iOS 27 Liquid Glass 单胶囊顶栏、对齐 WCAG AA 朱砂红、修复深色 `Toggle` 白块与 System Blue 泄漏、改用不透明音源面板及 `.topBarTrailing` 菜单配 2×2 详情操作网格；Android 为 `KoeModalSheet` 补齐状态栏避让与深色层级抬升，`>=600 dp` 横屏启用 Material 3 `NavigationRail`，以单行朱砂红播放条回收 `103 dp` 空间，修复禁用按钮对比度，落地双层详情操作与统一「问 AI」证据来源弹层。
 - iOS TestFlight 出口合规自动放行（`#903`）：在 `platforms/ios/App/Info.plist` 声明 `ITSAppUsesNonExemptEncryption=false` 并新增 `scripts/test_install_macos.py` 断言锁步，避免后续 TestFlight 构建停留在出口合规待确认状态。
 

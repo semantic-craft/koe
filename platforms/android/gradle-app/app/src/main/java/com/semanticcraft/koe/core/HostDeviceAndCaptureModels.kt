@@ -275,8 +275,8 @@ data class AppUpdateSnapshot(
     val isUpdateAvailable: Boolean get() = phase == "available"
 
     companion object {
-        const val DEFAULT_VERSION = "2.8.2"
-        const val DEFAULT_BUILD = "20"
+        const val DEFAULT_VERSION = "2.8.3"
+        const val DEFAULT_BUILD = "21"
         const val DEFAULT_RELEASES_URL = "https://github.com/semantic-craft/koe/releases"
         val empty = AppUpdateSnapshot()
     }
