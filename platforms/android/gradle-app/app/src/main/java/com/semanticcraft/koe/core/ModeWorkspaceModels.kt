@@ -194,6 +194,23 @@ data class QuickNoteWorkspaceSnapshot(
 }
 
 @Serializable
+data class AllDayEventSliceSnapshot(
+    val recordId: String,
+    val startEpochSec: Long = 0L,
+    val endEpochSec: Long = 0L,
+    val durationMs: Long = 0L,
+    val title: String = "",
+    val segmentCount: Int = 0,
+    val firstSegment: SourceSnapshot? = null,
+) {
+    fun timeRangeLabel(zoneId: ZoneId = ZoneId.systemDefault()): String {
+        val start = TimeLabel.hourMinute(startEpochSec, zoneId)
+        val end = TimeLabel.hourMinute(endEpochSec, zoneId)
+        return "$start–$end"
+    }
+}
+
+@Serializable
 data class AllDaySpanSnapshot(
     val kind: String,
     val id: String,
@@ -209,6 +226,7 @@ data class AllDaySpanSnapshot(
     val summaryPoints: List<String> = emptyList(),
     val speakers: List<String> = emptyList(),
     val segmentCount: Int = 0,
+    val slices: List<AllDayEventSliceSnapshot> = emptyList(),
 ) {
     fun timeRangeLabel(zoneId: ZoneId = ZoneId.systemDefault()): String {
         val start = TimeLabel.hourMinute(startEpochSec, zoneId)
@@ -239,10 +257,20 @@ data class AllDayDecisionSnapshot(
 )
 
 @Serializable
+data class AllDayDailyReviewHighlightSnapshot(
+    val text: String,
+    val sources: List<SourceSnapshot> = emptyList(),
+)
+
+@Serializable
 data class AllDayDailyReviewSnapshot(
     val overview: String,
     val highlights: List<String> = emptyList(),
     val sources: List<SourceSnapshot> = emptyList(),
+    val highlightItems: List<AllDayDailyReviewHighlightSnapshot> = emptyList(),
+    val mode: String = "slices",
+    val isStale: Boolean = false,
+    val statusNote: String? = null,
 )
 
 @Serializable
@@ -264,6 +292,8 @@ data class AllDayWorkspaceSnapshot(
     val reviewMemories: List<WorkspaceSourcedItemSnapshot> = emptyList(),
     val reviewDecisions: List<AllDayDecisionSnapshot> = emptyList(),
     val dailyReview: AllDayDailyReviewSnapshot? = null,
+    val canGenerateDailyRollup: Boolean = false,
+    val dailyRollupGenerating: Boolean = false,
 ) {
     companion object {
         val empty = AllDayWorkspaceSnapshot()

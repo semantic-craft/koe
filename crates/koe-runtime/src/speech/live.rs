@@ -1,4 +1,4 @@
-use super::dji_bleed::merge_segments;
+use super::dji_bleed::{merge_segments, MIC_SPEAKER_LABEL, SYSTEM_SPEAKER_LABEL};
 use super::{SpeechBackend, SpeechPhase, SpeechState};
 use koe_client_providers::{LiveEvent, TranscriptSegment};
 use koe_client_services::{
@@ -8,9 +8,82 @@ use koe_client_services::{
 use koe_engine::domain::SegmentId;
 use koe_engine::product::{ProductError, RequestKey, TranscriptFinal};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::path::Path;
 
 const MAX_PENDING_CLOUD_RESULTS: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::speech) fn push_cloud_live_event(
+    event: LiveEvent,
+    is_peer: bool,
+    is_dual: bool,
+    base_offset_ms: u64,
+    draft: &mut String,
+    own_finished: &mut bool,
+    other_finished: bool,
+    peer_started: bool,
+    results: &mut VecDeque<LiveEvent>,
+) -> (bool, bool) {
+    match event {
+        LiveEvent::Interim { segment, .. } => {
+            if *draft != segment.text {
+                draft.clone_from(&segment.text);
+                return (true, false);
+            }
+            (false, false)
+        }
+        LiveEvent::Final {
+            sequence,
+            mut segment,
+        } => {
+            segment.start_ms = segment.start_ms.saturating_add(base_offset_ms);
+            segment.end_ms = segment.end_ms.saturating_add(base_offset_ms);
+            let seq = if is_peer {
+                segment.speaker = Some(SYSTEM_SPEAKER_LABEL.to_owned());
+                sequence.saturating_mul(2).saturating_add(1)
+            } else if is_dual {
+                segment.speaker = Some(MIC_SPEAKER_LABEL.to_owned());
+                sequence.saturating_mul(2)
+            } else {
+                sequence
+            };
+            results.push_back(LiveEvent::Final {
+                sequence: seq,
+                segment,
+            });
+            (false, false)
+        }
+        LiveEvent::Finished => {
+            *own_finished = true;
+            if (!peer_started || other_finished)
+                && !results
+                    .iter()
+                    .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+            {
+                results.push_back(LiveEvent::Finished);
+            }
+            (false, false)
+        }
+        LiveEvent::Failed(error) => {
+            if is_peer {
+                let had_draft = !draft.is_empty();
+                draft.clear();
+                *own_finished = true;
+                if other_finished
+                    && !results
+                        .iter()
+                        .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+                {
+                    results.push_back(LiveEvent::Finished);
+                }
+                return (had_draft, true);
+            }
+            results.push_back(LiveEvent::Failed(error));
+            (false, false)
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,19 +143,71 @@ impl SpeechState {
         let mut error_action = None;
 
         for (id, s) in &mut sessions {
+            let is_dual = s.live_dual.is_some();
             if let SpeechBackend::CloudLive {
-                stream: Some(stream),
-                ..
+                stream,
+                live_draft,
+                peer_stream,
+                peer_draft,
+                peer_started,
+                primary_finished,
+                peer_finished,
+                primary_base_offset_ms,
+                peer_base_offset_ms,
             } = &mut s.backend
             {
-                let backed_up = !s.results.is_empty();
-                let available = MAX_PENDING_CLOUD_RESULTS.saturating_sub(s.results.len());
-                s.results.extend(
-                    stream
+                if let Some(active) = stream.as_mut() {
+                    let backed_up = !s.results.is_empty();
+                    let available = MAX_PENDING_CLOUD_RESULTS.saturating_sub(s.results.len());
+                    for ev in active
                         .poll_up_to(available)
                         .into_iter()
-                        .filter(|event| !backed_up || !matches!(event, LiveEvent::Interim { .. })),
-                );
+                        .filter(|event| !backed_up || !matches!(event, LiveEvent::Interim { .. }))
+                    {
+                        let (ev_changed, _) = push_cloud_live_event(
+                            ev,
+                            false,
+                            is_dual,
+                            primary_base_offset_ms.unwrap_or(0),
+                            live_draft,
+                            primary_finished,
+                            *peer_finished,
+                            *peer_started,
+                            &mut s.results,
+                        );
+                        changed |= ev_changed;
+                    }
+                }
+                if let Some(peer) = peer_stream.as_mut() {
+                    let backed_up = !s.results.is_empty();
+                    let available = MAX_PENDING_CLOUD_RESULTS.saturating_sub(s.results.len());
+                    let mut drop_peer = false;
+                    for ev in peer
+                        .poll_up_to(available)
+                        .into_iter()
+                        .filter(|event| !backed_up || !matches!(event, LiveEvent::Interim { .. }))
+                    {
+                        let (ev_changed, peer_failed) = push_cloud_live_event(
+                            ev,
+                            true,
+                            is_dual,
+                            peer_base_offset_ms.unwrap_or(0),
+                            peer_draft,
+                            peer_finished,
+                            *primary_finished,
+                            *peer_started,
+                            &mut s.results,
+                        );
+                        changed |= ev_changed;
+                        if peer_failed {
+                            drop_peer = true;
+                            break;
+                        }
+                    }
+                    if drop_peer || *peer_finished {
+                        *peer_stream = None;
+                    }
+                }
             }
             while let Some(event) = s.results.front() {
                 let result = match event {
@@ -99,6 +224,12 @@ impl SpeechState {
                     LiveEvent::Final { sequence, segment } => {
                         if !s.track_energy.is_empty() {
                             s.collected_finals.push(segment.clone());
+                            Ok(())
+                        } else if s
+                            .live_dual
+                            .as_mut()
+                            .is_some_and(|dual| dual.should_suppress(segment))
+                        {
                             Ok(())
                         } else {
                             accept_speech_final(

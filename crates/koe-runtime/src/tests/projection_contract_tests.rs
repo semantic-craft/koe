@@ -1141,3 +1141,113 @@ fn search_records_grouped_prevents_multi_segment_crowding() {
     assert!(hit_ids.contains(&"rec-a-dense"), "{hit_ids:?}");
     assert!(hit_ids.contains(&"rec-b-older"), "{hit_ids:?}");
 }
+
+#[test]
+fn search_records_inline_filters_support_filter_only_and_multi_colon_literals() {
+    use koe_engine::product::{AnalysisStage, RecordMode, TranscriptFinal};
+
+    const NOW: u64 = 1_800_000_000;
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                "rec-lin".into(),
+                "架构评审".into(),
+                RecordOrigin::Microphone,
+                0,
+                NOW - 30,
+                10_000,
+            )?;
+            w.set_record_mode("rec-lin", RecordMode::Meeting)?;
+            let k1 = w.begin_analysis("rec-lin", AnalysisStage::Transcribing)?;
+            w.accept_transcript_with_speaker(
+                &k1,
+                TranscriptFinal {
+                    final_id: "1",
+                    text: "今天讨论架构迁移方案",
+                    start_ms: 0,
+                    end_ms: 3_000,
+                    provider: "manual",
+                    speaker: Some("林工"),
+                },
+            )?;
+            w.finish_transcription(&k1)?;
+
+            w.insert_record(
+                "rec-zhang".into(),
+                "随手记".into(),
+                RecordOrigin::Note,
+                0,
+                NOW - 20,
+                10_000,
+            )?;
+            w.set_record_mode("rec-zhang", RecordMode::QuickNote)?;
+            let k2 = w.begin_analysis("rec-zhang", AnalysisStage::Transcribing)?;
+            w.accept_transcript_with_speaker(
+                &k2,
+                TranscriptFinal {
+                    final_id: "1",
+                    text: "我们提到 speaker 字段设计",
+                    start_ms: 0,
+                    end_ms: 3_000,
+                    provider: "manual",
+                    speaker: Some("张三"),
+                },
+            )?;
+            w.finish_transcription(&k2)?;
+
+            w.insert_record(
+                "rec-literal".into(),
+                "线上排障".into(),
+                RecordOrigin::Note,
+                0,
+                NOW - 10,
+                10_000,
+            )?;
+            w.set_record_mode("rec-literal", RecordMode::QuickNote)?;
+            let k3 = w.begin_analysis("rec-literal", AnalysisStage::Transcribing)?;
+            w.accept_transcript_with_speaker(
+                &k3,
+                TranscriptFinal {
+                    final_id: "1",
+                    text: "日志里出现 speaker:foo:bar 报错 需要排查",
+                    start_ms: 0,
+                    end_ms: 3_000,
+                    provider: "manual",
+                    speaker: Some("王五"),
+                },
+            )?;
+            w.finish_transcription(&k3)?;
+            Ok(())
+        })
+        .unwrap();
+
+    let hit_ids_for = |runtime: &mut KoeRuntime, query: &str| -> Vec<String> {
+        let resp = dispatch(
+            runtime,
+            json!({"type": "search_records", "query": query, "limit": 10}),
+        );
+        assert!(resp["error"].is_null(), "{query} -> {resp}");
+        resp["recordSearch"]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["record"]["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let literal_hits = hit_ids_for(&mut runtime, "speaker:foo:bar 报错");
+    assert_eq!(
+        literal_hits.first().map(String::as_str),
+        Some("rec-literal"),
+        "multi-colon token must be searched literally, got: {literal_hits:?}"
+    );
+    assert_eq!(hit_ids_for(&mut runtime, "speaker:林工"), vec!["rec-lin"]);
+    assert_eq!(hit_ids_for(&mut runtime, "mode:meeting"), vec!["rec-lin"]);
+    assert_eq!(
+        hit_ids_for(&mut runtime, "speaker:林工 mode:meeting"),
+        vec!["rec-lin"]
+    );
+    assert!(hit_ids_for(&mut runtime, "speaker:林工 mode:quick_note").is_empty());
+}

@@ -426,6 +426,29 @@ pub(super) fn search_hits_two_stage(
         return Ok(Vec::new());
     };
     let Some(plan) = build_two_stage_fts_queries(query) else {
+        if grouped_by_record && sql_filter.has_speaker() {
+            let mut sql = String::from(
+                "SELECT s.record_id, MIN(s.segment_id) FROM record_segments s \
+                 JOIN records r ON r.id = s.record_id WHERE 1=1",
+            );
+            let mut args = Vec::new();
+            sql_filter.push_speaker_predicate("s", &mut sql, &mut args);
+            sql_filter.push_record_predicates("r", &mut sql, &mut args);
+            sql.push_str(" GROUP BY s.record_id ORDER BY r.created_at DESC, s.record_id ASC LIMIT ?");
+            args.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+            let mut stmt = conn.prepare_cached(&sql).map_err(map_open_error)?;
+            let rows = stmt
+                .query_map(params_from_iter(args), |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+                .map_err(map_open_error)?;
+            let mut hits = Vec::new();
+            for row in rows {
+                let (record_id, raw_seg) = row.map_err(map_open_error)?;
+                if let Some(segment_id) = u32::try_from(raw_seg).ok().and_then(SegmentId::new) {
+                    hits.push(WorkspaceSearchHit { record_id, segment_id, score: 1.0 });
+                }
+            }
+            return Ok(hits);
+        }
         return Ok(Vec::new());
     };
     match execute_two_stage_search(conn, &plan, &sql_filter, limit, grouped_by_record) {

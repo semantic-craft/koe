@@ -6,7 +6,9 @@ mod models;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use dji_bleed::{merge_segments, SpeakerEnergy};
+pub(crate) use dji_bleed::{
+    merge_segments, LiveDualLaneBleed, SpeakerEnergy, MIC_SPEAKER_LABEL, SYSTEM_SPEAKER_LABEL,
+};
 pub(crate) use live::LiveCaptionDto;
 pub(crate) use models::SpeechSnapshotDto;
 use crate::command::{CaptureOrigin, JobSequence, Readiness};
@@ -112,18 +114,36 @@ pub(in crate::speech) enum SpeechBackend {
     CloudLive {
         stream: Option<LiveTranscription>,
         live_draft: String,
+        peer_stream: Option<LiveTranscription>,
+        peer_draft: String,
+        peer_started: bool,
+        primary_finished: bool,
+        peer_finished: bool,
+        primary_base_offset_ms: Option<u64>,
+        peer_base_offset_ms: Option<u64>,
     },
     CloudDeferredBatch,
     AppleLocal {
         operations: BTreeMap<u64, LocalSession>,
         active_operation: Option<u64>,
+        active_is_peer: bool,
         pcm: Vec<i16>,
         consumed_samples: u64,
+        peer_pcm: Vec<i16>,
+        peer_consumed_samples: u64,
+        primary_offset_initialized: bool,
+        peer_offset_initialized: bool,
+        peer_disabled: bool,
     },
     DownloadedLocal {
         operations: BTreeMap<u64, LocalSession>,
         pcm: Vec<i16>,
         consumed_samples: u64,
+        peer_pcm: Vec<i16>,
+        peer_consumed_samples: u64,
+        primary_offset_initialized: bool,
+        peer_offset_initialized: bool,
+        peer_disabled: bool,
     },
 }
 
@@ -143,6 +163,7 @@ pub(crate) struct SpeechSession {
     pub(in crate::speech) track_base_offset_ms: u64,
     pub(in crate::speech) queued_file_tracks: VecDeque<FileSpeechTrack>,
     pub(in crate::speech) track_energy: Vec<SpeakerEnergy>,
+    pub(in crate::speech) live_dual: Option<LiveDualLaneBleed>,
     pub(in crate::speech) collected_finals: Vec<koe_client_providers::TranscriptSegment>,
     pub(in crate::speech) results: VecDeque<LiveEvent>,
     pub saved: bool,
@@ -248,18 +269,30 @@ impl SpeechSession {
 
     fn reset_live_buffers(&mut self, drop_stream: bool, clear_local_pcm: bool) {
         if let SpeechBackend::CloudLive {
-            stream, live_draft, ..
+            stream,
+            live_draft,
+            peer_stream,
+            peer_draft,
+            ..
         } = &mut self.backend
         {
             if drop_stream {
                 *stream = None;
+                *peer_stream = None;
             }
             live_draft.clear();
+            peer_draft.clear();
         }
         if clear_local_pcm {
             match &mut self.backend {
-                SpeechBackend::AppleLocal { pcm, .. } => pcm.clear(),
-                SpeechBackend::DownloadedLocal { pcm, .. } => *pcm = Vec::new(),
+                SpeechBackend::AppleLocal { pcm, peer_pcm, .. } => {
+                    pcm.clear();
+                    peer_pcm.clear();
+                }
+                SpeechBackend::DownloadedLocal { pcm, peer_pcm, .. } => {
+                    *pcm = Vec::new();
+                    *peer_pcm = Vec::new();
+                }
                 SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
             }
         }
@@ -279,29 +312,47 @@ impl SpeechSession {
 
     pub(super) fn has_inflight_work(&self) -> bool {
         match &self.backend {
-            SpeechBackend::CloudLive { stream, .. } => stream.is_some(),
+            SpeechBackend::CloudLive {
+                stream,
+                peer_stream,
+                ..
+            } => stream.is_some() || peer_stream.is_some(),
             SpeechBackend::CloudDeferredBatch => false,
             SpeechBackend::AppleLocal {
-                operations, pcm, ..
+                operations,
+                pcm,
+                peer_pcm,
+                ..
             }
             | SpeechBackend::DownloadedLocal {
-                operations, pcm, ..
-            } => !operations.is_empty() || !pcm.is_empty(),
+                operations,
+                pcm,
+                peer_pcm,
+                ..
+            } => !operations.is_empty() || !pcm.is_empty() || !peer_pcm.is_empty(),
         }
     }
 
     fn drafts(&self) -> impl Iterator<Item = &str> {
-        let (live, ops): (Option<&str>, Option<&BTreeMap<u64, LocalSession>>) = match &self.backend
-        {
-            SpeechBackend::CloudLive { live_draft, .. } => (
+        let (live, peer, ops): (
+            Option<&str>,
+            Option<&str>,
+            Option<&BTreeMap<u64, LocalSession>>,
+        ) = match &self.backend {
+            SpeechBackend::CloudLive {
+                live_draft,
+                peer_draft,
+                ..
+            } => (
                 (!live_draft.is_empty()).then_some(live_draft.as_str()),
+                (!peer_draft.is_empty()).then_some(peer_draft.as_str()),
                 None,
             ),
-            SpeechBackend::CloudDeferredBatch => (None, None),
+            SpeechBackend::CloudDeferredBatch => (None, None, None),
             SpeechBackend::AppleLocal { operations, .. }
-            | SpeechBackend::DownloadedLocal { operations, .. } => (None, Some(operations)),
+            | SpeechBackend::DownloadedLocal { operations, .. } => (None, None, Some(operations)),
         };
-        live.into_iter().chain(
+        live.into_iter().chain(peer).chain(
             ops.into_iter()
                 .flat_map(|ops| ops.values())
                 .map(|op| op.draft.as_str())
@@ -435,17 +486,28 @@ impl SpeechState {
             }
             match &s.backend {
                 SpeechBackend::CloudLive {
-                    stream: Some(stream),
+                    stream,
+                    peer_stream,
                     ..
                 } => {
-                    if stream.has_pending_events() {
+                    if stream.as_ref().is_some_and(LiveTranscription::has_pending_events)
+                        || peer_stream
+                            .as_ref()
+                            .is_some_and(LiveTranscription::has_pending_events)
+                    {
                         return Some(0);
                     }
                 }
                 SpeechBackend::AppleLocal {
-                    operations, pcm, ..
+                    operations,
+                    pcm,
+                    peer_pcm,
+                    ..
                 } => {
-                    if !s.is_terminal() && self.apple_owner.is_none() && !pcm.is_empty() {
+                    if !s.is_terminal()
+                        && self.apple_owner.is_none()
+                        && (!pcm.is_empty() || !peer_pcm.is_empty())
+                    {
                         return Some(0);
                     }
                     for op in operations.values() {
@@ -453,18 +515,19 @@ impl SpeechState {
                         best = Some(best.map_or(rem, |cur| cur.min(rem)));
                     }
                 }
-                SpeechBackend::DownloadedLocal { pcm, .. } => {
+                SpeechBackend::DownloadedLocal { pcm, peer_pcm, .. } => {
                     if !s.is_terminal()
                         && downloaded_slots_free
                         && (pcm.len() >= WINDOW_SAMPLES
-                            || (s.phase == SpeechPhase::Draining && !pcm.is_empty()))
+                            || peer_pcm.len() >= WINDOW_SAMPLES
+                            || (s.phase == SpeechPhase::Draining
+                                && (!pcm.is_empty() || !peer_pcm.is_empty())))
                         && !s.results.iter().any(|e| matches!(e, LiveEvent::Failed(_)))
                     {
                         return Some(0);
                     }
                 }
-                SpeechBackend::CloudLive { stream: None, .. }
-                | SpeechBackend::CloudDeferredBatch => {}
+                SpeechBackend::CloudDeferredBatch => {}
             }
         }
         best
@@ -632,6 +695,30 @@ impl SpeechState {
         pcm16: &[u8],
         source: Option<CaptureOrigin>,
     ) -> Result<(), String> {
+        self.feed_speech_lane(host, id, None, 0, pcm16, source)
+    }
+
+    pub(crate) fn feed_dual_lane_speech(
+        &mut self,
+        host: &mut SpeechHost<'_>,
+        id: &str,
+        lane: &str,
+        offset_ms: u64,
+        pcm16: &[u8],
+        source: Option<CaptureOrigin>,
+    ) -> Result<(), String> {
+        self.feed_speech_lane(host, id, Some(lane), offset_ms, pcm16, source)
+    }
+
+    fn feed_speech_lane(
+        &mut self,
+        host: &mut SpeechHost<'_>,
+        id: &str,
+        dual_lane: Option<&str>,
+        lane_offset_ms: u64,
+        pcm16: &[u8],
+        source: Option<CaptureOrigin>,
+    ) -> Result<(), String> {
         self.sync_vocabulary(host);
         if let Err(error) = self.ensure_speech_session(host, id, source) {
             *host.notice = Some(error);
@@ -640,44 +727,168 @@ impl SpeechState {
         let Some(mut session) = self.sessions.remove(id) else {
             return Ok(());
         };
-        session.captured_pcm_bytes = session
-            .captured_pcm_bytes
-            .saturating_add(pcm16.len() as u64);
+        if let Some(lane) = dual_lane {
+            session
+                .live_dual
+                .get_or_insert_with(LiveDualLaneBleed::new)
+                .append_lane_pcm(lane, lane_offset_ms, pcm16);
+            session
+                .active_speaker
+                .get_or_insert_with(|| MIC_SPEAKER_LABEL.to_owned());
+        }
+        let is_system_lane = dual_lane == Some("system");
+        if !is_system_lane {
+            session.captured_pcm_bytes = session
+                .captured_pcm_bytes
+                .saturating_add(pcm16.len() as u64);
+        }
         if session.phase == SpeechPhase::Accepting {
             let downloaded = session.is_downloaded();
+            let is_dual = session.live_dual.is_some();
             match &mut session.backend {
-                SpeechBackend::CloudLive { stream, .. } => {
-                    if let Some(active) = stream.as_mut() {
+                SpeechBackend::CloudLive {
+                    stream,
+                    live_draft,
+                    peer_stream,
+                    peer_draft,
+                    peer_started,
+                    primary_finished,
+                    peer_finished,
+                    primary_base_offset_ms,
+                    peer_base_offset_ms,
+                } => {
+                    if is_system_lane {
+                        if peer_stream.is_none()
+                            && !*peer_started
+                            && !host.replay_mode
+                            && host.cloud_configured
+                            && host.upload_blocked.is_none()
+                        {
+                            *peer_started = true;
+                            *peer_base_offset_ms = Some(lane_offset_ms);
+                            *peer_finished = false;
+                            match self.start_cloud_live_stream(host) {
+                                Ok(live) => *peer_stream = Some(live),
+                                Err(_) => {
+                                    peer_draft.clear();
+                                    *peer_finished = true;
+                                }
+                            }
+                        }
+                        if let Some(active) = peer_stream.as_mut() {
+                            let peer_offset = peer_base_offset_ms.unwrap_or(0);
+                            for chunk in pcm16.chunks(64 * 1024) {
+                                if active.push_audio(chunk.to_vec()).is_err() {
+                                    for ev in active.poll() {
+                                        let _ = live::push_cloud_live_event(
+                                            ev,
+                                            true,
+                                            is_dual,
+                                            peer_offset,
+                                            peer_draft,
+                                            peer_finished,
+                                            *primary_finished,
+                                            *peer_started,
+                                            &mut session.results,
+                                        );
+                                    }
+                                    peer_draft.clear();
+                                    *peer_stream = None;
+                                    *peer_finished = true;
+                                    if *primary_finished
+                                        && !session.results.iter().any(|e| {
+                                            matches!(e, LiveEvent::Finished | LiveEvent::Failed(_))
+                                        })
+                                    {
+                                        session.results.push_back(LiveEvent::Finished);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    } else if let Some(active) = stream.as_mut() {
+                        if dual_lane.is_some() {
+                            primary_base_offset_ms.get_or_insert(lane_offset_ms);
+                        }
+                        let primary_offset = primary_base_offset_ms.unwrap_or(0);
                         for chunk in pcm16.chunks(64 * 1024) {
                             if let Err(error) = active.push_audio(chunk.to_vec()) {
-                                session.results.extend(active.poll());
+                                for ev in active.poll() {
+                                    let _ = live::push_cloud_live_event(
+                                        ev,
+                                        false,
+                                        is_dual,
+                                        primary_offset,
+                                        live_draft,
+                                        primary_finished,
+                                        *peer_finished,
+                                        *peer_started,
+                                        &mut session.results,
+                                    );
+                                }
                                 session.results.push_back(LiveEvent::Failed(error));
                                 *stream = None;
+                                *primary_finished = true;
                                 break;
                             }
                         }
                     }
                 }
                 SpeechBackend::CloudDeferredBatch => {}
-                SpeechBackend::AppleLocal { pcm, .. }
-                | SpeechBackend::DownloadedLocal { pcm, .. } => {
-                    if !session
-                        .results
-                        .iter()
-                        .any(|e| matches!(e, LiveEvent::Failed(_)))
+                SpeechBackend::AppleLocal {
+                    pcm,
+                    consumed_samples,
+                    peer_pcm,
+                    peer_consumed_samples,
+                    primary_offset_initialized,
+                    peer_offset_initialized,
+                    peer_disabled,
+                    ..
+                }
+                | SpeechBackend::DownloadedLocal {
+                    pcm,
+                    consumed_samples,
+                    peer_pcm,
+                    peer_consumed_samples,
+                    primary_offset_initialized,
+                    peer_offset_initialized,
+                    peer_disabled,
+                    ..
+                } => {
+                    if !(is_system_lane && *peer_disabled)
+                        && !session
+                            .results
+                            .iter()
+                            .any(|e| matches!(e, LiveEvent::Failed(_)))
                     {
+                        let queued_other = self.queued_downloaded_samples();
+                        let session_samples = pcm.len().saturating_add(peer_pcm.len());
                         if downloaded
-                            && self
-                                .queued_downloaded_samples()
-                                .saturating_add(pcm.len())
+                            && queued_other
+                                .saturating_add(session_samples)
                                 .saturating_add(pcm16.len() / 2)
                                 > MAX_PENDING_WINDOWS * WINDOW_SAMPLES
                         {
-                            session
-                                .results
-                                .push_back(LiveEvent::Failed(LOCAL_PCM_BACKLOG_FULL.into()));
+                            if is_system_lane {
+                                *peer_disabled = true;
+                                peer_pcm.clear();
+                            } else {
+                                session
+                                    .results
+                                    .push_back(LiveEvent::Failed(LOCAL_PCM_BACKLOG_FULL.into()));
+                            }
                         } else {
-                            pcm.extend(
+                            if dual_lane.is_some() {
+                                if is_system_lane && !*peer_offset_initialized {
+                                    *peer_consumed_samples = lane_offset_ms.saturating_mul(16);
+                                    *peer_offset_initialized = true;
+                                } else if !is_system_lane && !*primary_offset_initialized {
+                                    *consumed_samples = lane_offset_ms.saturating_mul(16);
+                                    *primary_offset_initialized = true;
+                                }
+                            }
+                            let target = if is_system_lane { peer_pcm } else { pcm };
+                            target.extend(
                                 pcm16
                                     .as_chunks::<2>()
                                     .0
@@ -699,6 +910,24 @@ impl SpeechState {
         Ok(())
     }
 
+    fn start_cloud_live_stream(&self, host: &SpeechHost<'_>) -> Result<LiveTranscription, String> {
+        let cfg = host.store.state().provider;
+        let asr_model = if cfg.asr_model.trim().is_empty() {
+            DEFAULT_ASR_MODEL.to_string()
+        } else {
+            cfg.asr_model.clone()
+        };
+        LiveTranscription::start_with_wakeup(
+            ProviderConfig::new(
+                cfg.asr_endpoint.clone(),
+                asr_model,
+                host.asr_key.to_owned(),
+            )
+            .with_vocabulary(&cfg.minutes_vocabulary),
+            self.wakeup.clone(),
+        )
+    }
+
     pub(crate) fn finish_speech(&mut self, host: &mut SpeechHost<'_>, id: &str) {
         self.sync_vocabulary(host);
         if let Some(mut s) = self.sessions.remove(id) {
@@ -707,18 +936,111 @@ impl SpeechState {
                     s.phase = SpeechPhase::DeferredReady;
                 } else {
                     s.phase = SpeechPhase::Draining;
+                    let is_dual = s.live_dual.is_some();
                     match &mut s.backend {
                         SpeechBackend::CloudLive {
-                            stream: Some(stream),
-                            ..
+                            stream,
+                            live_draft,
+                            peer_stream,
+                            peer_draft,
+                            peer_started,
+                            primary_finished,
+                            peer_finished,
+                            primary_base_offset_ms,
+                            peer_base_offset_ms,
                         } => {
-                            s.results.extend(stream.poll());
-                            if let Err(error) = stream.finish() {
-                                s.results.extend(stream.poll());
+                            let primary_offset = primary_base_offset_ms.unwrap_or(0);
+                            let peer_offset = peer_base_offset_ms.unwrap_or(0);
+                            if let Some(active) = stream.as_mut() {
+                                if !*primary_finished {
+                                    for ev in active.poll() {
+                                        let _ = live::push_cloud_live_event(
+                                            ev,
+                                            false,
+                                            is_dual,
+                                            primary_offset,
+                                            live_draft,
+                                            primary_finished,
+                                            *peer_finished,
+                                            *peer_started,
+                                            &mut s.results,
+                                        );
+                                    }
+                                }
+                                if *primary_finished {
+                                    *stream = None;
+                                } else if let Err(error) = active.finish() {
+                                    for ev in active.poll() {
+                                        let _ = live::push_cloud_live_event(
+                                            ev,
+                                            false,
+                                            is_dual,
+                                            primary_offset,
+                                            live_draft,
+                                            primary_finished,
+                                            *peer_finished,
+                                            *peer_started,
+                                            &mut s.results,
+                                        );
+                                    }
+                                    if !s.results.iter().any(|event| {
+                                        matches!(event, LiveEvent::Finished | LiveEvent::Failed(_))
+                                    }) {
+                                        s.results.push_back(LiveEvent::Failed(error));
+                                    }
+                                }
+                            } else {
+                                *primary_finished = true;
+                            }
+                            if let Some(peer) = peer_stream.as_mut() {
+                                let mut drop_peer = false;
+                                for ev in peer.poll() {
+                                    let (_, peer_failed) = live::push_cloud_live_event(
+                                        ev,
+                                        true,
+                                        is_dual,
+                                        peer_offset,
+                                        peer_draft,
+                                        peer_finished,
+                                        *primary_finished,
+                                        *peer_started,
+                                        &mut s.results,
+                                    );
+                                    if peer_failed {
+                                        drop_peer = true;
+                                        break;
+                                    }
+                                }
+                                if drop_peer || *peer_finished {
+                                    *peer_stream = None;
+                                } else if peer.finish().is_err() {
+                                    for ev in peer.poll() {
+                                        let _ = live::push_cloud_live_event(
+                                            ev,
+                                            true,
+                                            is_dual,
+                                            peer_offset,
+                                            peer_draft,
+                                            peer_finished,
+                                            *primary_finished,
+                                            *peer_started,
+                                            &mut s.results,
+                                        );
+                                    }
+                                    peer_draft.clear();
+                                    *peer_stream = None;
+                                    *peer_finished = true;
+                                }
+                            } else {
+                                *peer_finished = true;
+                            }
+                            if *primary_finished && *peer_finished {
+                                *stream = None;
+                                *peer_stream = None;
                                 if !s.results.iter().any(|event| {
                                     matches!(event, LiveEvent::Finished | LiveEvent::Failed(_))
                                 }) {
-                                    s.results.push_back(LiveEvent::Failed(error));
+                                    s.results.push_back(LiveEvent::Finished);
                                 }
                             }
                         }
@@ -885,6 +1207,7 @@ impl SpeechState {
                 track_base_offset_ms: 0,
                 queued_file_tracks: VecDeque::new(),
                 track_energy: Vec::new(),
+                live_dual: None,
                 collected_finals: Vec::new(),
                 results: VecDeque::new(),
                 saved: false,
@@ -911,21 +1234,7 @@ impl SpeechState {
                         "请先配置云端语音凭据；原始录音已保留".into(),
                     ));
                 } else if !host.replay_mode {
-                    let cfg = host.store.state().provider;
-                    let asr_model = if cfg.asr_model.trim().is_empty() {
-                        DEFAULT_ASR_MODEL.to_string()
-                    } else {
-                        cfg.asr_model.clone()
-                    };
-                    match LiveTranscription::start_with_wakeup(
-                        ProviderConfig::new(
-                            cfg.asr_endpoint.clone(),
-                            asr_model,
-                            host.asr_key.to_owned(),
-                        )
-                        .with_vocabulary(&cfg.minutes_vocabulary),
-                        self.wakeup.clone(),
-                    ) {
+                    match self.start_cloud_live_stream(host) {
                         Ok(live) => stream = Some(live),
                         Err(e) => results.push_back(LiveEvent::Failed(e)),
                     }
@@ -933,18 +1242,36 @@ impl SpeechState {
                 SpeechBackend::CloudLive {
                     stream,
                     live_draft: String::new(),
+                    peer_stream: None,
+                    peer_draft: String::new(),
+                    peer_started: false,
+                    primary_finished: false,
+                    peer_finished: true,
+                    primary_base_offset_ms: None,
+                    peer_base_offset_ms: None,
                 }
             }
             SpeechEngine::AppleSpeech => SpeechBackend::AppleLocal {
                 operations: BTreeMap::new(),
                 active_operation: None,
+                active_is_peer: false,
                 pcm: Vec::new(),
                 consumed_samples: 0,
+                peer_pcm: Vec::new(),
+                peer_consumed_samples: 0,
+                primary_offset_initialized: false,
+                peer_offset_initialized: false,
+                peer_disabled: false,
             },
             SpeechEngine::Downloaded(_) => SpeechBackend::DownloadedLocal {
                 operations: BTreeMap::new(),
                 pcm: Vec::new(),
                 consumed_samples: 0,
+                peer_pcm: Vec::new(),
+                peer_consumed_samples: 0,
+                primary_offset_initialized: false,
+                peer_offset_initialized: false,
+                peer_disabled: false,
             },
         };
         let session = SpeechSession {
@@ -957,6 +1284,7 @@ impl SpeechState {
             track_base_offset_ms: 0,
             queued_file_tracks: VecDeque::new(),
             track_energy: Vec::new(),
+            live_dual: None,
             collected_finals: Vec::new(),
             results,
             saved: false,
@@ -1035,7 +1363,9 @@ impl SpeechState {
         self.sessions
             .values()
             .filter_map(|session| match &session.backend {
-                SpeechBackend::DownloadedLocal { pcm, .. } => Some(pcm.len()),
+                SpeechBackend::DownloadedLocal { pcm, peer_pcm, .. } => {
+                    Some(pcm.len().saturating_add(peer_pcm.len()))
+                }
                 _ => None,
             })
             .sum()
@@ -1047,20 +1377,42 @@ impl SpeechState {
         s: &mut SpeechSession,
         finish: bool,
     ) -> Result<(), String> {
+        let primary_speaker = s.active_speaker.clone();
         match &mut s.backend {
             SpeechBackend::AppleLocal {
                 operations,
                 active_operation,
+                active_is_peer,
                 pcm,
                 consumed_samples,
+                peer_pcm,
+                peer_consumed_samples,
+                peer_disabled,
+                ..
             } => {
-                if pcm.len() > WINDOW_SAMPLES * MAX_PENDING_WINDOWS {
+                if *peer_disabled {
+                    peer_pcm.clear();
+                }
+                if pcm.len().saturating_add(peer_pcm.len()) > WINDOW_SAMPLES * MAX_PENDING_WINDOWS {
                     return Err(LOCAL_PCM_BACKLOG_FULL.into());
                 }
                 if active_operation.is_none() && self.apple_owner.is_some() {
                     return Ok(());
                 }
-                if active_operation.is_none() && !pcm.is_empty() {
+                if active_operation.is_none() && (!pcm.is_empty() || !peer_pcm.is_empty()) {
+                    let use_peer = !*peer_disabled
+                        && (pcm.is_empty()
+                            || (!peer_pcm.is_empty() && *peer_consumed_samples < *consumed_samples));
+                    let consumed = if use_peer {
+                        *peer_consumed_samples
+                    } else {
+                        *consumed_samples
+                    };
+                    let speaker = if use_peer {
+                        Some(SYSTEM_SPEAKER_LABEL.to_owned())
+                    } else {
+                        primary_speaker
+                    };
                     let op = job_seq.alloc();
                     self.local_asr.start(op);
                     self.apple_owner = Some(op);
@@ -1071,24 +1423,44 @@ impl SpeechState {
                             phase: LocalPhase::Active,
                             draft: String::new(),
                             elapsed_ms: 0,
-                            offset_ms: *consumed_samples / 16,
+                            offset_ms: consumed / 16,
                             duration_ms: 0,
+                            speaker,
                         },
                     );
                     *active_operation = Some(op);
+                    *active_is_peer = use_peer;
                 }
                 if let Some(op) = *active_operation {
                     let Some(offset) = operations.get(&op).map(|o| o.offset_ms) else {
                         *active_operation = None;
                         return Ok(());
                     };
-                    let current = (*consumed_samples / 16 - offset) as usize * 16;
-                    let n = pcm.len().min(WINDOW_SAMPLES.saturating_sub(current));
-                    let bytes: Vec<u8> = pcm.drain(..n).flat_map(i16::to_le_bytes).collect();
-                    self.local_asr.audio(op, &bytes)?;
-                    *consumed_samples += bytes.len() as u64 / 2;
+                    let (buf, consumed) = if *active_is_peer {
+                        (peer_pcm, peer_consumed_samples)
+                    } else {
+                        (pcm, consumed_samples)
+                    };
+                    let current = (*consumed / 16 - offset) as usize * 16;
+                    let n = buf.len().min(WINDOW_SAMPLES.saturating_sub(current));
+                    let bytes: Vec<u8> = buf.drain(..n).flat_map(i16::to_le_bytes).collect();
+                    if let Err(error) = self.local_asr.audio(op, &bytes) {
+                        if *active_is_peer {
+                            operations.remove(&op);
+                            if self.apple_owner == Some(op) {
+                                self.apple_owner = None;
+                            }
+                            self.local_asr.cancel(op);
+                            *active_operation = None;
+                            *peer_disabled = true;
+                            buf.clear();
+                            return Ok(());
+                        }
+                        return Err(error);
+                    }
+                    *consumed += bytes.len() as u64 / 2;
                     if let Some(entry) = operations.get_mut(&op) {
-                        entry.duration_ms = *consumed_samples / 16 - offset;
+                        entry.duration_ms = *consumed / 16 - offset;
                     }
                     if finish || current + n == WINDOW_SAMPLES {
                         self.local_asr.finish(op);
@@ -1103,41 +1475,65 @@ impl SpeechState {
                 operations,
                 pcm,
                 consumed_samples,
+                peer_pcm,
+                peer_consumed_samples,
+                peer_disabled,
+                ..
             } => {
-                let other_tracked_ops = self.tracked_downloaded_operation_count();
-                while pcm.len() >= WINDOW_SAMPLES || (finish && !pcm.is_empty()) {
-                    let occupied = (other_tracked_ops + operations.len())
-                        .max(self.downloaded_worker_outstanding());
-                    if occupied >= MAX_PENDING_WINDOWS {
-                        break;
-                    }
-                    let n = pcm.len().min(WINDOW_SAMPLES);
-                    let window = if n == pcm.len() {
-                        std::mem::take(pcm)
-                    } else {
-                        pcm.drain(..n).collect()
-                    };
-                    let op = job_seq.alloc();
-                    self.worker
-                        .as_ref()
-                        .ok_or("本机识别不可用")?
-                        .transcribe_with_vocabulary(op, window, self.active_vocabulary.clone())?;
-                    operations.insert(
-                        op,
-                        LocalSession {
-                            operation_id: op,
-                            phase: LocalPhase::Finishing,
-                            draft: String::new(),
-                            elapsed_ms: 0,
-                            offset_ms: *consumed_samples / 16,
-                            duration_ms: n as u64 / 16,
-                        },
-                    );
-                    *consumed_samples += n as u64;
+                if *peer_disabled {
+                    peer_pcm.clear();
                 }
-                // A short tail must not retain a full window allocation across rollovers.
-                if pcm.capacity() > pcm.len().saturating_mul(2) {
-                    pcm.shrink_to_fit();
+                let other_tracked_ops = self.tracked_downloaded_operation_count();
+                let worker = self.worker.as_ref().ok_or("本机识别不可用")?;
+                let vocab = &self.active_vocabulary;
+                let mut flush_lane = |buf: &mut Vec<i16>,
+                                      consumed: &mut u64,
+                                      speaker: Option<String>|
+                 -> Result<(), String> {
+                    while buf.len() >= WINDOW_SAMPLES || (finish && !buf.is_empty()) {
+                        let occupied = (other_tracked_ops + operations.len())
+                            .max(worker.outstanding());
+                        if occupied >= MAX_PENDING_WINDOWS {
+                            break;
+                        }
+                        let n = buf.len().min(WINDOW_SAMPLES);
+                        let window = if n == buf.len() {
+                            std::mem::take(buf)
+                        } else {
+                            buf.drain(..n).collect()
+                        };
+                        let op = job_seq.alloc();
+                        worker.transcribe_with_vocabulary(op, window, vocab.clone())?;
+                        operations.insert(
+                            op,
+                            LocalSession {
+                                operation_id: op,
+                                phase: LocalPhase::Finishing,
+                                draft: String::new(),
+                                elapsed_ms: 0,
+                                offset_ms: *consumed / 16,
+                                duration_ms: n as u64 / 16,
+                                speaker: speaker.clone(),
+                            },
+                        );
+                        *consumed += n as u64;
+                    }
+                    if buf.capacity() > buf.len().saturating_mul(2) {
+                        buf.shrink_to_fit();
+                    }
+                    Ok(())
+                };
+                flush_lane(pcm, consumed_samples, primary_speaker)?;
+                if !*peer_disabled
+                    && flush_lane(
+                        peer_pcm,
+                        peer_consumed_samples,
+                        Some(SYSTEM_SPEAKER_LABEL.to_owned()),
+                    )
+                    .is_err()
+                {
+                    *peer_disabled = true;
+                    peer_pcm.clear();
                 }
             }
             SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
@@ -1211,8 +1607,10 @@ impl SpeechState {
                     .iter()
                     .filter(|(_, s)| {
                         !s.is_terminal()
-                            && matches!(&s.backend, SpeechBackend::DownloadedLocal { pcm, .. }
-                                if pcm.len() >= WINDOW_SAMPLES || (s.phase == SpeechPhase::Draining && !pcm.is_empty()))
+                            && matches!(&s.backend, SpeechBackend::DownloadedLocal { pcm, peer_pcm, .. }
+                                if pcm.len() >= WINDOW_SAMPLES
+                                    || peer_pcm.len() >= WINDOW_SAMPLES
+                                    || (s.phase == SpeechPhase::Draining && (!pcm.is_empty() || !peer_pcm.is_empty())))
                             && !s.results.iter().any(|e| matches!(e, LiveEvent::Failed(_)))
                     })
                     .min_by_key(|(_, s)| s.key.attempt)

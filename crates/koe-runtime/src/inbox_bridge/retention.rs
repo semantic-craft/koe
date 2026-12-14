@@ -46,6 +46,7 @@ pub(crate) struct RetentionState {
     disk: RetentionDiskState,
     last_sweep_key: Option<(u32, u64, u64)>,
     last_compaction_key: Option<(u64, u64)>,
+    last_fts_optimize_key: Option<(u64, u64)>,
     local_audio_cap_override: Option<u64>,
     hot_wav_budget_override: Option<u64>,
 }
@@ -154,6 +155,7 @@ impl RetentionState {
             disk,
             last_sweep_key: None,
             last_compaction_key: None,
+            last_fts_optimize_key: None,
             local_audio_cap_override: None,
             hot_wav_budget_override: None,
         })
@@ -394,6 +396,12 @@ impl RetentionState {
             &protected_ids,
             &trashed_ids,
         );
+        let fts_key = (revision, now / 600);
+        if self.last_fts_optimize_key != Some(fts_key)
+            && store.maybe_optimize_fts_idle(now).is_ok()
+        {
+            self.last_fts_optimize_key = Some(fts_key);
+        }
 
         let policy = platform_policy_for_days(self.effective_days(platform_kind), platform_kind);
         let Some(window_sec) = policy.retention_seconds() else {
@@ -1387,5 +1395,83 @@ mod tests {
                 "{kept} must retain local audio under cap"
             );
         }
+    }
+
+    #[test]
+    fn idle_retention_sweep_triggers_fts_optimize_when_idle_and_respects_cooldown() {
+        use koe_client_services::product_store::{
+            FTS_OPTIMIZE_COOLDOWN_SEC, FTS_OPTIMIZE_WRITE_THRESHOLD,
+        };
+        let sandbox = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&sandbox.0).expect("open runtime");
+        let now = 1_800_400_000u64;
+
+        runtime
+            .dispatch_json(
+                &serde_json::json!({"type": "set_local_audio_retention_days", "days": 0})
+                    .to_string(),
+                now,
+            );
+
+        runtime
+            .commit(|w| {
+                w.insert_record(
+                    "fts-batch-1".into(),
+                    "高频写入测试".into(),
+                    RecordOrigin::Note,
+                    0,
+                    now,
+                    0,
+                )?;
+                for i in 0..FTS_OPTIMIZE_WRITE_THRESHOLD {
+                    w.append_transcript(
+                        "fts-batch-1",
+                        &format!("增量段落第 {i} 条关于检索优化"),
+                        i * 1_000,
+                        (i + 1) * 1_000,
+                        "fixture",
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(runtime.store.fts_optimize_count(), 0);
+
+        runtime.poll_timers(1_000, now);
+        assert_eq!(
+            runtime.store.fts_optimize_count(),
+            1,
+            "idle sweep must trigger FTS5 optimize even when retention days == 0"
+        );
+
+        runtime
+            .commit(|w| {
+                for i in 0..FTS_OPTIMIZE_WRITE_THRESHOLD {
+                    w.append_transcript(
+                        "fts-batch-1",
+                        &format!("冷却期内新增第 {i} 条"),
+                        (i + 200) * 1_000,
+                        (i + 201) * 1_000,
+                        "fixture",
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        runtime.poll_timers(1_000, now + 3_600);
+        assert_eq!(
+            runtime.store.fts_optimize_count(),
+            1,
+            "cooldown must prevent repeated optimize before 6h elapsed"
+        );
+
+        runtime.poll_timers(1_000, now + FTS_OPTIMIZE_COOLDOWN_SEC);
+        assert_eq!(
+            runtime.store.fts_optimize_count(),
+            2,
+            "optimize must run again once 6h cooldown and write threshold are both met"
+        );
     }
 }

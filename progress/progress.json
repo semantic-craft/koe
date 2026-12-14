@@ -375,7 +375,7 @@
         "updated_at": "2026-12-14T00:44:36Z"
       }
     ],
-    "main": "989e7dabb740e8495f9f500054caa2c3b0a54d82",
+    "main": "e5779a864b18c10f20d498208ad9ad9b223b3dcd",
     "open_pulls": [],
     "pulls": [
       {
@@ -1965,7 +1965,7 @@
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-14T00:53:20.840352Z",
+  "observed_at": "2026-12-14T10:26:22.240734Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -4853,7 +4853,7 @@
           "id": "host-contracts-v2",
           "next": "物理设备上的蓝牙、音频与生命周期继续跟踪 iOS #775、Android #777；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。",
           "status": "done",
-          "summary": "Rust Runtime 按 8 个领域目录组织状态、处理与投影。macOS 渲染层为 KoeMacUI，iOS 复用无 UI 的 KoeAppleCore，Android 通过 JNI 接入同一 Host API。契约测试核对 Rust、C 头文件、Swift 和 Kotlin 的命令、事件、类型与字节上限。C ABI v2 共导出 16 个符号。",
+          "summary": "Rust Runtime 按 8 个领域目录组织状态、处理与投影。macOS 渲染层为 KoeMacUI，iOS 复用无 UI 的 KoeAppleCore，Android 通过 JNI 接入同一 Host API。契约测试核对 Rust、C 头文件、Swift 和 Kotlin 的命令、事件、类型与字节上限。C ABI v2 共导出 19 个符号。",
           "title": "统一运行时目录与三端宿主契约"
         },
         {

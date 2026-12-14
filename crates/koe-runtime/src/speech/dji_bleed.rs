@@ -1,5 +1,11 @@
 use koe_client_providers::TranscriptSegment;
 use koe_engine::dji::align::TrackEnergy;
+use std::collections::VecDeque;
+
+pub(crate) const MIC_SPEAKER_LABEL: &str = "我";
+pub(crate) const SYSTEM_SPEAKER_LABEL: &str = "对方";
+const LIVE_BLEED_WINDOW_MS: u64 = 120_000;
+const LIVE_BLEED_PRUNE_SLOP_MS: u64 = 10_000;
 
 #[derive(Clone)]
 pub(crate) struct SpeakerEnergy {
@@ -13,6 +19,124 @@ impl SpeakerEnergy {
             speaker: speaker.to_owned(),
             energy: TrackEnergy::from_pcm16(pcm, offset_ms),
         }
+    }
+
+    pub(crate) fn empty(speaker: &str, offset_ms: u64) -> Self {
+        Self {
+            speaker: speaker.to_owned(),
+            energy: TrackEnergy::new(offset_ms),
+        }
+    }
+
+    pub(crate) fn append_aligned_pcm16(&mut self, offset_ms: u64, pcm: &[u8]) {
+        self.energy.advance_to_ms(offset_ms, LIVE_BLEED_WINDOW_MS);
+        self.energy.append_pcm16(pcm);
+        let retained = self.energy.retained_ms() as u64;
+        if retained > LIVE_BLEED_WINDOW_MS.saturating_add(LIVE_BLEED_PRUNE_SLOP_MS) {
+            let cutoff = self.energy.end_ms().saturating_sub(LIVE_BLEED_WINDOW_MS);
+            self.energy.trim_before_ms(cutoff);
+        }
+    }
+
+    pub(crate) fn is_dominated_by(&self, peer: &Self, start_ms: u64, end_ms: u64) -> bool {
+        self.energy.dominated_by(&peer.energy, start_ms, end_ms)
+    }
+
+    pub(crate) fn window_energy(&self, start_ms: u64, end_ms: u64) -> Option<f64> {
+        self.energy.window_energy(start_ms, end_ms)
+    }
+
+    #[cfg(test)]
+    fn retained_ms(&self) -> usize {
+        self.energy.retained_ms()
+    }
+}
+
+pub(crate) struct LiveDualLaneBleed {
+    mic_energy: Option<SpeakerEnergy>,
+    system_energy: Option<SpeakerEnergy>,
+    recent_finals: VecDeque<(TranscriptSegment, Vec<char>)>,
+}
+
+impl LiveDualLaneBleed {
+    pub(crate) fn new() -> Self {
+        Self {
+            mic_energy: None,
+            system_energy: None,
+            recent_finals: VecDeque::new(),
+        }
+    }
+
+    fn append_track(
+        slot: &mut Option<SpeakerEnergy>,
+        label: &str,
+        offset_ms: u64,
+        pcm: &[u8],
+    ) {
+        if pcm.is_empty() {
+            return;
+        }
+        let energy = slot.get_or_insert_with(|| SpeakerEnergy::empty(label, offset_ms));
+        energy.append_aligned_pcm16(offset_ms, pcm);
+    }
+
+    pub(crate) fn append_lane_pcm(&mut self, lane: &str, offset_ms: u64, pcm: &[u8]) {
+        match lane {
+            "microphone" => Self::append_track(&mut self.mic_energy, MIC_SPEAKER_LABEL, offset_ms, pcm),
+            "system" => Self::append_track(&mut self.system_energy, SYSTEM_SPEAKER_LABEL, offset_ms, pcm),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn should_suppress(&mut self, segment: &TranscriptSegment) -> bool {
+        let (own, peer) = match segment.speaker.as_deref() {
+            Some(MIC_SPEAKER_LABEL) => (self.mic_energy.as_ref(), self.system_energy.as_ref()),
+            Some(SYSTEM_SPEAKER_LABEL) => (self.system_energy.as_ref(), self.mic_energy.as_ref()),
+            _ => return false,
+        };
+        if let (Some(own), Some(peer)) = (own, peer) {
+            if own.is_dominated_by(peer, segment.start_ms, segment.end_ms) {
+                return true;
+            }
+        }
+        let norm = normalized_alnum_chars(&segment.text);
+        const EDGE_TOLERANCE_MS: u64 = 500;
+        for (prev, prev_norm) in &self.recent_finals {
+            if prev.speaker == segment.speaker {
+                continue;
+            }
+            if prev.start_ms.abs_diff(segment.start_ms) > EDGE_TOLERANCE_MS
+                || prev.end_ms.abs_diff(segment.end_ms) > EDGE_TOLERANCE_MS
+            {
+                continue;
+            }
+            let ov_start = prev.start_ms.max(segment.start_ms);
+            let ov_end = prev.end_ms.min(segment.end_ms);
+            let min_dur = prev
+                .end_ms
+                .saturating_sub(prev.start_ms)
+                .min(segment.end_ms.saturating_sub(segment.start_ms));
+            if ov_end <= ov_start || (ov_end - ov_start) < min_dur.div_ceil(2) {
+                continue;
+            }
+            if !near_identical_text(prev_norm, &norm) {
+                continue;
+            }
+            let e_own = own
+                .and_then(|track| track.window_energy(ov_start, ov_end))
+                .unwrap_or(0.0);
+            let e_peer = peer
+                .and_then(|track| track.window_energy(ov_start, ov_end))
+                .unwrap_or(0.0);
+            if e_peer >= e_own {
+                return true;
+            }
+        }
+        if self.recent_finals.len() >= 32 {
+            self.recent_finals.pop_front();
+        }
+        self.recent_finals.push_back((segment.clone(), norm));
+        false
     }
 }
 
@@ -239,5 +363,38 @@ mod tests {
                 ("对方", "好啊"),
             ]
         );
+    }
+
+    #[test]
+    fn live_dual_lane_bleed_bounds_energy_history_and_tracks_late_system_offset() {
+        let mut bleed = LiveDualLaneBleed::new();
+        let pcm_sec = |lvl: i16| -> Vec<u8> {
+            std::iter::repeat_n(lvl.to_le_bytes(), 16_000)
+                .flatten()
+                .collect()
+        };
+        let quiet = pcm_sec(1000);
+        let loud = pcm_sec(9000);
+        for sec in 0..160u64 {
+            bleed.append_lane_pcm("microphone", sec * 1_000, &quiet);
+            if sec >= 10 {
+                bleed.append_lane_pcm("system", sec * 1_000, &loud);
+            }
+        }
+        assert!(
+            bleed.mic_energy.as_ref().unwrap().retained_ms()
+                <= (LIVE_BLEED_WINDOW_MS + LIVE_BLEED_PRUNE_SLOP_MS) as usize
+        );
+        assert!(
+            bleed.system_energy.as_ref().unwrap().retained_ms()
+                <= (LIVE_BLEED_WINDOW_MS + LIVE_BLEED_PRUNE_SLOP_MS) as usize
+        );
+        let late_bleed = TranscriptSegment {
+            start_ms: 158_100,
+            end_ms: 158_900,
+            text: "麦克风漏音".into(),
+            speaker: Some(MIC_SPEAKER_LABEL.into()),
+        };
+        assert!(bleed.should_suppress(&late_bleed));
     }
 }

@@ -372,6 +372,7 @@ impl KoeRuntime {
                 self.select_quick_note_record(record_id)?
             }
             HostIntent::SelectAllDayDate { date } => self.select_all_day_date(&date)?,
+            HostIntent::GenerateDailyRollup { date } => self.start_daily_rollup(&date, now)?,
             HostIntent::SelectLiveMinutesRecord { record_id } => {
                 self.select_live_minutes_record(record_id)?
             }
@@ -1121,7 +1122,7 @@ impl KoeRuntime {
                 Ok(())
             })?;
         }
-        if delivery.dji_stereo_split || lane != "microphone" {
+        if delivery.dji_stereo_split || !matches!(lane, "microphone" | "system") {
             return Ok(());
         }
         let pcm: Vec<u8> = if delivery.rate == koe_engine::wav::ASR_SAMPLE_RATE {
@@ -1132,7 +1133,17 @@ impl KoeRuntime {
                 .flat_map(i16::to_le_bytes)
                 .collect()
         };
-        self.feed_speech(&id, &pcm, Some(CaptureOrigin::Microphone))?;
+        if delivery.include_system {
+            self.feed_dual_lane_speech(
+                &id,
+                lane,
+                delivery.offset_ms,
+                &pcm,
+                Some(CaptureOrigin::Microphone),
+            )?;
+        } else if lane == "microphone" {
+            self.feed_speech(&id, &pcm, Some(CaptureOrigin::Microphone))?;
+        }
         Ok(())
     }
 

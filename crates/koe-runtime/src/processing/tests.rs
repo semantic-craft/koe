@@ -1,5 +1,6 @@
 use super::*;
 use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
+use koe_client_services::recording_assets;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 

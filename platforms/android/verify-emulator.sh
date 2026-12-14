@@ -306,7 +306,7 @@ cleanup() {
       local dereg_ticks=$(( dereg_timeout * 5 ))
       local j=0
       while [[ $j -lt $dereg_ticks ]]; do
-        if ! "$ADB_BIN" devices 2>/dev/null | awk 'NR > 1 && NF >= 2 { print $1 }' | grep -Fxq "$SERIAL"; then
+        if ! grep -Fxq "$SERIAL" < <("$ADB_BIN" devices 2>/dev/null | awk 'NR > 1 && NF >= 2 { print $1 }'); then
           break
         fi
         sleep 0.2
@@ -358,7 +358,7 @@ if [[ -n "$REUSE_SERIAL" ]]; then
   [[ "$booted" == "1" ]] || die "reused emulator $SERIAL has not completed boot (sys.boot_completed='${booted:-unset}')"
 else
   SERIAL="emulator-${PORT}"
-  if "$ADB_BIN" devices 2>/dev/null | awk 'NR > 1 && NF >= 2 { print $1 }' | grep -Fxq "$SERIAL"; then
+  if grep -Fxq "$SERIAL" < <("$ADB_BIN" devices 2>/dev/null | awk 'NR > 1 && NF >= 2 { print $1 }'); then
     die "emulator serial $SERIAL is already running; choose another --port or use --reuse-serial $SERIAL"
   fi
 

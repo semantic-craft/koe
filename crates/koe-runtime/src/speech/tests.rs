@@ -96,6 +96,7 @@ use std::path::PathBuf;
                 track_base_offset_ms: 0,
                 queued_file_tracks: VecDeque::new(),
                 track_energy: Vec::new(),
+                live_dual: None,
                 collected_finals: Vec::new(),
                 results: VecDeque::new(),
                 saved: false,
@@ -249,6 +250,13 @@ where
             backend: SpeechBackend::CloudLive {
                 stream: Some(stream),
                 live_draft: String::new(),
+                peer_stream: None,
+                peer_draft: String::new(),
+                peer_started: false,
+                primary_finished: false,
+                peer_finished: true,
+                primary_base_offset_ms: None,
+                peer_base_offset_ms: None,
             },
             phase: SpeechPhase::Accepting,
             source: Some(CaptureOrigin::Microphone),
@@ -257,6 +265,7 @@ where
             track_base_offset_ms: 0,
             queued_file_tracks: VecDeque::new(),
             track_energy: Vec::new(),
+            live_dual: None,
             collected_finals: Vec::new(),
             results: VecDeque::new(),
             saved: false,
@@ -345,6 +354,438 @@ fn finish_speech_keeps_websocket_tail_and_server_failure_after_disconnect() {
         matches!(&record.analysis, AnalysisState::Failed { message, .. } if message.contains("ServerTailFailure")),
         "{:?}",
         record.analysis
+    );
+}
+
+#[test]
+fn cloud_live_dual_lane_peer_failure_degrades_cleanly_without_killing_primary_mic() {
+    let (_root, mut runtime) = SpeechTestRoot::open("cloud-dual-peer-fail");
+    seed_record(&mut runtime);
+
+    let primary_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    primary_listener.set_nonblocking(true).unwrap();
+    let primary_endpoint = format!("ws://{}", primary_listener.local_addr().unwrap());
+
+    let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    peer_listener.set_nonblocking(true).unwrap();
+    let peer_endpoint = format!("ws://{}", peer_listener.local_addr().unwrap());
+
+    let primary_stream = LiveTranscription::start(ProviderConfig::new(
+        primary_endpoint,
+        DEFAULT_ASR_MODEL.into(),
+        "fixture".into(),
+    ))
+    .unwrap();
+    let peer_stream = LiveTranscription::start(ProviderConfig::new(
+        peer_endpoint,
+        DEFAULT_ASR_MODEL.into(),
+        "fixture".into(),
+    ))
+    .unwrap();
+
+    let key = runtime
+        .commit(|w| w.begin_analysis(RECORD, AnalysisStage::Transcribing))
+        .unwrap();
+    runtime.speech.test_sessions_mut().insert(
+        RECORD.into(),
+        SpeechSession {
+            key,
+            backend: SpeechBackend::CloudLive {
+                stream: Some(primary_stream),
+                live_draft: String::new(),
+                peer_stream: Some(peer_stream),
+                peer_draft: String::new(),
+                peer_started: true,
+                primary_finished: false,
+                peer_finished: false,
+                primary_base_offset_ms: Some(0),
+                peer_base_offset_ms: Some(0),
+            },
+            phase: SpeechPhase::Accepting,
+            source: Some(CaptureOrigin::Microphone),
+            file_audio: None,
+            active_speaker: Some(MIC_SPEAKER_LABEL.into()),
+            track_base_offset_ms: 0,
+            queued_file_tracks: VecDeque::new(),
+            track_energy: Vec::new(),
+            live_dual: Some(LiveDualLaneBleed::new()),
+            collected_finals: Vec::new(),
+            results: VecDeque::new(),
+            saved: false,
+            captured_pcm_bytes: 0,
+        },
+    );
+
+    let (tx_continue, rx_continue) = std::sync::mpsc::channel::<()>();
+    let primary_server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let listener = tokio::net::TcpListener::from_std(primary_listener).unwrap();
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    let run = ws.next().await.unwrap().unwrap();
+                    let run: Value = serde_json::from_str(run.to_text().unwrap()).unwrap();
+                    let id = run["header"]["task_id"].as_str().unwrap().to_owned();
+                    ws.send(Message::Text(
+                        json!({"header":{"task_id":id,"event":"task-started"}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    send_final(&mut ws, &id, 1, "第一句麦克风发言").await;
+                    let _ = rx_continue.recv();
+                    send_final(&mut ws, &id, 2, "第二句麦克风发言").await;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let Message::Text(text) = msg {
+                            if text.contains("finish-task") {
+                                break;
+                            }
+                        }
+                    }
+                    ws.send(Message::Text(
+                        json!({"header":{"task_id":id,"event":"task-finished"}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                })
+                .await
+                .unwrap();
+            });
+    });
+
+    let peer_server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let listener = tokio::net::TcpListener::from_std(peer_listener).unwrap();
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    let run = ws.next().await.unwrap().unwrap();
+                    let run: Value = serde_json::from_str(run.to_text().unwrap()).unwrap();
+                    let id = run["header"]["task_id"].as_str().unwrap().to_owned();
+                    ws.send(Message::Text(
+                        json!({"header":{"task_id":id,"event":"task-started"}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(Message::Text(
+                        json!({"header":{"task_id":id,"event":"task-failed","error_code":"PeerSocketError"}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                })
+                .await
+                .unwrap();
+            });
+    });
+
+    peer_server.join().unwrap();
+    wait_for(|| {
+        runtime.poll_captures();
+        runtime
+            .record(RECORD)
+            .is_some_and(|r| !r.aggregate.spine.is_empty())
+    });
+    wait_for(|| {
+        runtime.poll_captures();
+        match &runtime.speech.test_sessions()[RECORD].backend {
+            SpeechBackend::CloudLive {
+                peer_stream,
+                peer_finished,
+                ..
+            } => peer_stream.is_none() && *peer_finished,
+            _ => false,
+        }
+    });
+    assert!(
+        !runtime.speech.test_sessions()[RECORD].is_terminal(),
+        "peer system failure must NOT terminate healthy primary mic session"
+    );
+    let _ = tx_continue.send(());
+    wait_for(|| {
+        runtime.poll_captures();
+        runtime
+            .record(RECORD)
+            .is_some_and(|r| r.aggregate.spine.len() >= 2)
+    });
+    runtime.finish_speech(RECORD);
+    wait_for(|| {
+        runtime.poll_captures();
+        runtime.speech.test_sessions()[RECORD].is_terminal()
+    });
+    primary_server.join().unwrap();
+
+    let record = runtime.record(RECORD).unwrap();
+    let got: Vec<_> = record
+        .aggregate
+        .spine
+        .iter()
+        .map(|s| (s.speaker.as_deref().unwrap_or(""), s.text.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![("我", "第一句麦克风发言"), ("我", "第二句麦克风发言")]
+    );
+    assert!(
+        matches!(record.analysis, AnalysisState::Idle),
+        "expected Idle after healthy primary completion, got: {:?}",
+        record.analysis
+    );
+}
+
+#[test]
+fn apple_local_dual_lane_peer_failure_degrades_cleanly_without_killing_primary_mic() {
+    let (_root, mut runtime) = SpeechTestRoot::open("apple-dual-peer-fail");
+    runtime.dispatch_json(
+        r#"{"type":"configure_speech","engine":"apple_speech"}"#,
+        NOW,
+    );
+    runtime
+        .local_asr_readiness(Readiness::Ready, String::new())
+        .unwrap();
+    seed_record(&mut runtime);
+
+    let mic_pcm: Vec<u8> = vec![3000i16; 4000]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    let sys_pcm: Vec<u8> = vec![2000i16; 4000]
+        .into_iter()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+
+    runtime
+        .feed_dual_lane_speech(RECORD, "system", 0, &sys_pcm, Some(CaptureOrigin::Microphone))
+        .unwrap();
+    let sys_op = runtime.active_local_speech_jobs().remove(0).operation_id;
+    runtime.local_asr_failed(sys_op, "peer failed".into());
+    runtime.poll_captures();
+    assert!(
+        !runtime.speech.test_sessions()[RECORD].is_terminal(),
+        "peer local ASR failure must not terminate dual-lane session"
+    );
+
+    runtime
+        .feed_dual_lane_speech(
+            RECORD,
+            "microphone",
+            250,
+            &mic_pcm,
+            Some(CaptureOrigin::Microphone),
+        )
+        .unwrap();
+    let mic_op = runtime.active_local_speech_jobs().remove(0).operation_id;
+    runtime
+        .local_asr_result(mic_op, "主麦克风继续正常识别".into(), 50, 200, true)
+        .unwrap();
+    runtime.finish_speech(RECORD);
+    runtime.local_asr_finished(mic_op);
+    runtime.poll_captures();
+
+    let rec = runtime.record(RECORD).unwrap();
+    let seg = rec.aggregate.spine.first().expect("primary segment");
+    assert_eq!(seg.speaker.as_deref(), Some("我"));
+    assert_eq!(seg.text, "主麦克风继续正常识别");
+    assert_eq!((seg.start_ms, seg.end_ms), (300, 450));
+    assert!(matches!(rec.analysis, AnalysisState::Idle));
+}
+
+#[test]
+fn finish_speech_cloud_live_drains_cleanly_when_primary_finished_and_peer_finish_errors() {
+    let (_root, mut runtime) = SpeechTestRoot::open("cloud-dual-primary-done-peer-err");
+    seed_record(&mut runtime);
+
+    let primary_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    primary_listener.set_nonblocking(true).unwrap();
+    let primary_endpoint = format!("ws://{}", primary_listener.local_addr().unwrap());
+
+    let peer_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    peer_listener.set_nonblocking(true).unwrap();
+    let peer_endpoint = format!("ws://{}", peer_listener.local_addr().unwrap());
+
+    let primary_stream = LiveTranscription::start(ProviderConfig::new(
+        primary_endpoint,
+        DEFAULT_ASR_MODEL.into(),
+        "fixture".into(),
+    ))
+    .unwrap();
+    let peer_stream = LiveTranscription::start(ProviderConfig::new(
+        peer_endpoint,
+        DEFAULT_ASR_MODEL.into(),
+        "fixture".into(),
+    ))
+    .unwrap();
+
+    let key = runtime
+        .commit(|w| w.begin_analysis(RECORD, AnalysisStage::Transcribing))
+        .unwrap();
+    runtime.speech.test_sessions_mut().insert(
+        RECORD.into(),
+        SpeechSession {
+            key,
+            backend: SpeechBackend::CloudLive {
+                stream: Some(primary_stream),
+                live_draft: String::new(),
+                peer_stream: Some(peer_stream),
+                peer_draft: String::new(),
+                peer_started: true,
+                primary_finished: false,
+                peer_finished: false,
+                primary_base_offset_ms: Some(0),
+                peer_base_offset_ms: Some(0),
+            },
+            phase: SpeechPhase::Accepting,
+            source: Some(CaptureOrigin::Microphone),
+            file_audio: None,
+            active_speaker: Some(MIC_SPEAKER_LABEL.into()),
+            track_base_offset_ms: 0,
+            queued_file_tracks: VecDeque::new(),
+            track_energy: Vec::new(),
+            live_dual: Some(LiveDualLaneBleed::new()),
+            collected_finals: Vec::new(),
+            results: VecDeque::new(),
+            saved: false,
+            captured_pcm_bytes: 0,
+        },
+    );
+
+    let primary_server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let listener = tokio::net::TcpListener::from_std(primary_listener).unwrap();
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    let run = ws.next().await.unwrap().unwrap();
+                    let run: Value = serde_json::from_str(run.to_text().unwrap()).unwrap();
+                    let id = run["header"]["task_id"].as_str().unwrap().to_owned();
+                    ws.send(Message::Text(
+                        json!({"header":{"task_id":id,"event":"task-started"}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    send_final(&mut ws, &id, 1, "主轨先完成").await;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let Message::Text(text) = msg {
+                            if text.contains("finish-task") {
+                                break;
+                            }
+                        }
+                    }
+                    ws.send(Message::Text(
+                        json!({"header":{"task_id":id,"event":"task-finished"}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                })
+                .await
+                .unwrap();
+            });
+    });
+
+    let (tx_drop_peer, rx_drop_peer) = std::sync::mpsc::channel::<()>();
+    let peer_server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let listener = tokio::net::TcpListener::from_std(peer_listener).unwrap();
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    let run = ws.next().await.unwrap().unwrap();
+                    let run: Value = serde_json::from_str(run.to_text().unwrap()).unwrap();
+                    let id = run["header"]["task_id"].as_str().unwrap().to_owned();
+                    ws.send(Message::Text(
+                        json!({"header":{"task_id":id,"event":"task-started"}})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    let _ = rx_drop_peer.recv();
+                    let _ = ws.close(None).await;
+                })
+                .await
+                .unwrap();
+            });
+    });
+
+    wait_for(|| {
+        runtime.poll_captures();
+        runtime
+            .record(RECORD)
+            .is_some_and(|r| !r.aggregate.spine.is_empty())
+    });
+    if let SpeechBackend::CloudLive {
+        stream: Some(primary),
+        ..
+    } = &runtime.speech.test_sessions()[RECORD].backend
+    {
+        primary.finish().unwrap();
+    }
+    primary_server.join().unwrap();
+    wait_for(|| {
+        runtime.poll_captures();
+        matches!(
+            &runtime.speech.test_sessions()[RECORD].backend,
+            SpeechBackend::CloudLive {
+                primary_finished: true,
+                peer_finished: false,
+                ..
+            }
+        )
+    });
+    let _ = tx_drop_peer.send(());
+    peer_server.join().unwrap();
+    if let SpeechBackend::CloudLive {
+        peer_stream: Some(peer),
+        ..
+    } = &runtime.speech.test_sessions()[RECORD].backend
+    {
+        wait_for(|| peer.has_pending_events());
+    }
+
+    runtime.finish_speech(RECORD);
+    assert!(
+        !runtime.speech.test_sessions()[RECORD].has_inflight_work(),
+        "session must have no inflight work once primary finished and peer finish errored"
+    );
+    wait_for(|| {
+        runtime.poll_captures();
+        runtime.speech.test_sessions()[RECORD].is_terminal()
+    });
+
+    let rec = runtime.record(RECORD).unwrap();
+    let seg = rec.aggregate.spine.first().expect("primary segment preserved");
+    assert_eq!(seg.speaker.as_deref(), Some("我"));
+    assert_eq!(seg.text, "主轨先完成");
+    assert!(
+        matches!(rec.analysis, AnalysisState::Idle),
+        "expected Idle after clean drain, got: {:?}",
+        rec.analysis
     );
 }
 
@@ -454,10 +895,16 @@ fn seed_downloaded_operation(runtime: &mut KoeRuntime, operation: u64) {
                         elapsed_ms: 0,
                         offset_ms: 0,
                         duration_ms: 15000,
+                        speaker: None,
                     },
                 )]),
                 pcm: Vec::new(),
                 consumed_samples: 0,
+                peer_pcm: Vec::new(),
+                peer_consumed_samples: 0,
+                primary_offset_initialized: false,
+                peer_offset_initialized: false,
+                peer_disabled: false,
             },
             phase: SpeechPhase::Accepting,
             source: Some(CaptureOrigin::Microphone),
@@ -466,6 +913,7 @@ fn seed_downloaded_operation(runtime: &mut KoeRuntime, operation: u64) {
             track_base_offset_ms: 0,
             queued_file_tracks: VecDeque::new(),
             track_energy: Vec::new(),
+            live_dual: None,
             collected_finals: Vec::new(),
             results: VecDeque::new(),
             saved: false,

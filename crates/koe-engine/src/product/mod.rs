@@ -33,8 +33,9 @@ mod trash;
 pub use trash::PurgeReceipt;
 mod day_timeline;
 pub use day_timeline::{
-    ADJOINING_EVENT_MERGE_GAP_SEC, DayEventBlock, DayPauseSpan, DayTimeline, DayTimelineSpan,
-    DayUnrecordedGap, MIN_INTRA_RECORD_PAUSE_MS, MIN_UNRECORDED_GAP_SEC, build_day_timeline,
+    ADJOINING_EVENT_MERGE_GAP_SEC, DayEventBlock, DayEventSlice, DayPauseSpan, DayTimeline,
+    DayTimelineSpan, DayUnrecordedGap, MIN_INTRA_RECORD_PAUSE_MS, MIN_UNRECORDED_GAP_SEC,
+    build_day_timeline,
 };
 mod meeting_coverage;
 pub use meeting_coverage::{ConsolidationStage, MeetingCoverage, compute_meeting_coverage};

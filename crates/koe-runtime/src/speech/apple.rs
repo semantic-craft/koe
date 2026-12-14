@@ -159,7 +159,7 @@ impl SpeechState {
             if text.trim().is_empty() {
                 return false;
             }
-            let offset_ms = {
+            let final_meta = {
                 let Some(op) = s
                     .local_operations_mut()
                     .and_then(|ops| ops.get_mut(&operation_id))
@@ -169,13 +169,13 @@ impl SpeechState {
                 op.elapsed_ms = 0;
                 if is_final {
                     op.draft.clear();
-                    Some(op.offset_ms)
+                    Some((op.offset_ms, op.speaker.clone()))
                 } else {
                     op.draft = text.clone();
                     None
                 }
             };
-            if let Some(offset_ms) = offset_ms {
+            if let Some((offset_ms, op_speaker)) = final_meta {
                 let base = s.track_base_offset_ms.saturating_add(offset_ms);
                 s.results.push_back(LiveEvent::Final {
                     sequence: operation_id
@@ -185,7 +185,7 @@ impl SpeechState {
                         start_ms: base.saturating_add(start_ms),
                         end_ms: base.saturating_add(end_ms),
                         text,
-                        speaker: s.active_speaker.clone(),
+                        speaker: op_speaker.or_else(|| s.active_speaker.clone()),
                     },
                 });
             }
@@ -248,26 +248,59 @@ impl SpeechState {
             self.apple_owner = None;
         }
         let local_asr = &mut self.local_asr;
+        let apple_unavailable = self.local_asr_state == Readiness::Unavailable;
         if let Some(s) = self.sessions.values_mut().find(|s| {
             s.local_operations()
                 .is_some_and(|ops| ops.contains_key(&operation_id))
         }) {
-            match &mut s.backend {
+            let is_downloaded = s.is_downloaded();
+            let removed = match &mut s.backend {
                 SpeechBackend::AppleLocal {
                     operations,
                     active_operation,
                     ..
                 } => {
-                    operations.remove(&operation_id);
+                    let op = operations.remove(&operation_id);
                     if *active_operation == Some(operation_id) {
                         *active_operation = None;
                     }
                     local_asr.cancel(operation_id);
+                    op
                 }
-                SpeechBackend::DownloadedLocal { operations, .. } => {
-                    operations.remove(&operation_id);
+                SpeechBackend::DownloadedLocal { operations, .. } => operations.remove(&operation_id),
+                SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => None,
+            };
+            let is_live_peer = s.live_dual.is_some()
+                && removed
+                    .as_ref()
+                    .is_some_and(|op| op.speaker.as_deref() == Some(super::SYSTEM_SPEAKER_LABEL));
+            if is_live_peer && (is_downloaded || !apple_unavailable) {
+                match &mut s.backend {
+                    SpeechBackend::AppleLocal {
+                        peer_pcm,
+                        peer_disabled,
+                        ..
+                    }
+                    | SpeechBackend::DownloadedLocal {
+                        peer_pcm,
+                        peer_disabled,
+                        ..
+                    } => {
+                        *peer_disabled = true;
+                        peer_pcm.clear();
+                    }
+                    SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
                 }
-                SpeechBackend::CloudLive { .. } | SpeechBackend::CloudDeferredBatch => {}
+                if s.phase == SpeechPhase::Draining
+                    && !s.has_inflight_work()
+                    && !s
+                        .results
+                        .iter()
+                        .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+                {
+                    s.results.push_back(LiveEvent::Finished);
+                }
+                return;
             }
             s.results.push_back(LiveEvent::Failed(
                 message.chars().take(MAX_MESSAGE_BYTES).collect(),
@@ -285,7 +318,8 @@ impl SpeechState {
                 .iter()
                 .filter(|(_, s)| {
                     !s.is_terminal()
-                        && matches!(&s.backend, SpeechBackend::AppleLocal { pcm, .. } if !pcm.is_empty())
+                        && matches!(&s.backend, SpeechBackend::AppleLocal { pcm, peer_pcm, .. }
+                            if !pcm.is_empty() || !peer_pcm.is_empty())
                 })
                 .min_by_key(|(_, s)| s.key.attempt)
                 .map(|(id, _)| id.clone())?;

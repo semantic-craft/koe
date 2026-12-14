@@ -576,8 +576,41 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
                 json!("插入 DJI 接收器实时收音，或插入充电仓导入离线录音"),
             );
         }
+        if let Some(all_day) = obj
+            .get_mut("workspaces")
+            .and_then(|w| w.get_mut("allDay"))
+            .and_then(Value::as_object_mut)
+        {
+            all_day.remove("canGenerateDailyRollup");
+            all_day.remove("dailyRollupGenerating");
+            if let Some(spans) = all_day.get_mut("spans").and_then(Value::as_array_mut) {
+                for span in spans {
+                    if let Some(span_obj) = span.as_object_mut() {
+                        span_obj.remove("slices");
+                    }
+                }
+            }
+            if let Some(review) = all_day
+                .get_mut("dailyReview")
+                .and_then(Value::as_object_mut)
+            {
+                review.remove("highlightItems");
+                review.remove("mode");
+                review.remove("isStale");
+                review.remove("statusNote");
+            }
+        }
         snap
     };
+    assert_eq!(state["workspaces"]["allDay"]["canGenerateDailyRollup"], true);
+    assert_eq!(state["workspaces"]["allDay"]["dailyRollupGenerating"], false);
+    assert_eq!(
+        state["workspaces"]["allDay"]["spans"][0]["slices"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(state["workspaces"]["picker"]["primaryHardwareKind"], "system");
     assert_eq!(
         state["workspaces"]["picker"]["primaryHardwareTitle"],
@@ -641,17 +674,17 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         (
             "initial",
             digest_initial.as_str(),
-            "76e1b61a937b1fd73033ef577365fb2f281393d22ac0fbd73d3b04a44639a744",
+            "c40a791f848703c322f23cb4a19a8dff7da6a4bb9d04429704526d18dadf1c8a",
         ),
         (
             "after_trash",
             digest_after_trash.as_str(),
-            "c619af96b8c4ef718855567e9dabdedaba865bc4523c085d76042c7728fc04dd",
+            "347bf78e6440e3fc5b0676fa73454f0da758ab3c03a399c799223de1496d9ce6",
         ),
         (
             "error_state",
             digest_error.as_str(),
-            "4d75f72e2d9c23968bfc8b5d7d4ea97f3715e0d821d9faa913d8710b21038349",
+            "0b2c3e1589d2935e2c5eb1812f82a37a0a42c69a2892737ccaf85c769ea75bbd",
         ),
     ]
     .into_iter()

@@ -54,6 +54,44 @@ struct AllDayEventSpanCard: View {
                         .foregroundStyle(AppColors.textSecondary)
                         .lineLimit(3)
                 }
+
+                if span.slices.count > 1 {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("切片直达")
+                            .font(.system(size: AppFontSizes.xs, weight: .medium))
+                            .foregroundStyle(AppColors.textMuted)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: AppSpacing.xs) {
+                                ForEach(span.slices) { slice in
+                                    Button {
+                                        store.send(slice.jumpCommand)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "clock")
+                                                .font(.system(size: 10))
+                                            Text(slice.timeRangeLabel)
+                                                .font(.system(size: AppFontSizes.xs, weight: .medium))
+                                                .monospacedDigit()
+                                        }
+                                        .foregroundStyle(AppColors.textPrimary)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            AppColors.bgSubtle,
+                                            in: Capsule()
+                                        )
+                                        .overlay(
+                                            Capsule().stroke(AppColors.border)
+                                        )
+                                        .contentShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("\(slice.title)（\(slice.segmentCount) 段原文）")
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -152,9 +190,34 @@ struct AllDayReviewColumn: View {
 
             KoeCard {
                 VStack(alignment: .leading, spacing: AppSpacing.md) {
-                    Text("当日回顾")
-                        .font(.system(size: AppFontSizes.md, weight: .semibold))
-                        .foregroundStyle(AppColors.textPrimary)
+                    HStack(spacing: AppSpacing.sm) {
+                        Text("当日 AI 回顾")
+                            .font(.system(size: AppFontSizes.md, weight: .semibold))
+                            .foregroundStyle(AppColors.textPrimary)
+
+                        if allDay.dailyRollupGenerating {
+                            KoeBadge("生成中", tint: AppColors.accent)
+                        } else if let review = allDay.dailyReview {
+                            if review.mode == "ai" {
+                                KoeBadge(
+                                    review.isStale ? "待刷新" : "AI 已校验",
+                                    tint: review.isStale ? AppColors.warning : AppColors.brandAccent
+                                )
+                            } else {
+                                KoeBadge("切片汇总", tint: AppColors.textSecondary)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if allDay.canGenerateDailyRollup || allDay.dailyRollupGenerating {
+                            let buttonTitle = allDay.dailyReview?.mode == "ai" ? "刷新 AI 回顾" : "生成 AI 回顾"
+                            KoeActionButton(buttonTitle, systemImage: "sparkles") {
+                                store.send(.generateDailyRollup(date: allDay.selectedDate))
+                            }
+                            .disabled(allDay.dailyRollupGenerating || !allDay.canGenerateDailyRollup)
+                        }
+                    }
 
                     if let review = allDay.dailyReview {
                         Text(review.overview)
@@ -163,24 +226,66 @@ struct AllDayReviewColumn: View {
                             .lineSpacing(4)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        if !review.highlights.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(review.highlights, id: \.self) { highlight in
-                                    Text("· \(highlight)")
-                                        .font(.system(size: AppFontSizes.xs))
-                                        .foregroundStyle(AppColors.textSecondary)
-                                        .fixedSize(horizontal: false, vertical: true)
+                        if !review.highlightItems.isEmpty {
+                            VStack(alignment: .leading, spacing: AppSpacing.sm) {
+                                ForEach(review.highlightItems) { item in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("· \(item.text)")
+                                            .font(.system(size: AppFontSizes.xs))
+                                            .foregroundStyle(AppColors.textPrimary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        if !item.sources.isEmpty {
+                                            VStack(alignment: .leading, spacing: AppSpacing.xs) {
+                                                ForEach(item.sources) { source in
+                                                    SourceLink(source: source, store: store)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(AppSpacing.sm)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        AppColors.bgSubtle,
+                                        in: RoundedRectangle(cornerRadius: AppRadii.cardInner)
+                                    )
+                                }
+                            }
+                        } else {
+                            if !review.highlights.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(review.highlights, id: \.self) { highlight in
+                                        Text("· \(highlight)")
+                                            .font(.system(size: AppFontSizes.xs))
+                                            .foregroundStyle(AppColors.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+
+                            if !review.sources.isEmpty {
+                                VStack(alignment: .leading, spacing: AppSpacing.xs) {
+                                    ForEach(review.sources) { source in
+                                        SourceLink(source: source, store: store)
+                                    }
                                 }
                             }
                         }
 
-                        if !review.sources.isEmpty {
-                            VStack(alignment: .leading, spacing: AppSpacing.xs) {
-                                ForEach(review.sources) { source in
-                                    SourceLink(source: source, store: store)
-                                }
-                            }
+                        if let statusNote = review.statusNote, !statusNote.isEmpty {
+                            Text(statusNote)
+                                .font(.system(size: AppFontSizes.xs))
+                                .foregroundStyle(AppColors.textMuted)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
+                    } else if allDay.canGenerateDailyRollup {
+                        Text(
+                            store.snapshot.provider.configured
+                                ? "当日已有已完成转写的切片，可点击「生成 AI 回顾」汇总跨切片脉络并附精确原话引用。"
+                                : "当前未配置云端模型，不会伪造 AI 回顾；配置模型后可跨切片归纳当日脉络并校验原话引用。"
+                        )
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text("当日回顾仅汇总已录音并带有原话引用的片段，不会对暂停或未录音空档生成推测内容。")
                             .font(.system(size: AppFontSizes.xs))

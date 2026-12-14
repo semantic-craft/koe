@@ -160,12 +160,14 @@ pub(crate) struct MicDelivery {
     pub mic_mode: Option<RecordMode>,
     pub created: u64,
     pub dual: bool,
+    pub include_system: bool,
     pub dji_stereo_split: bool,
     pub dji_tx_slot: Option<usize>,
     pub uses_dji_input: bool,
     pub start: usize,
     pub end: usize,
     pub rate: u32,
+    pub offset_ms: u64,
 }
 
 pub(crate) enum MicChunkStep {
@@ -754,16 +756,40 @@ impl CaptureHub {
                 break;
             }
             if driver.progress.delivered_samples < driver.progress.written_samples {
-                if lane == "microphone" || store.record_header(m.current_record_id()).is_none() {
+                if lane == "microphone"
+                    || (lane == "system" && !m.dji_stereo_split)
+                    || store.record_header(m.current_record_id()).is_none()
+                {
                     let start = driver.progress.delivered_samples;
                     let end = driver.progress.written_samples;
                     let m_mut = self.active.microphone_mut().ok_or("没有活动录音")?;
                     let record_id = m_mut.current_record_id.clone();
                     let created = *m_mut.segment_started_at.get_or_insert(last_now_sec);
                     let dual = m_mut.lanes.len() > 1;
+                    let include_system = m_mut.lanes.contains_key("system");
                     let dji_stereo_split = m_mut.dji_stereo_split;
                     let dji_tx_slot = m_mut.dji_tx_slot;
                     let uses_dji_input = m_mut.uses_dji_input();
+                    let offset_ms = match (m_mut.clock_ns, timing.map(|t| t.captured_start_ns)) {
+                        (Some(base), Some(at)) => {
+                            let slice_ns = start as u64 * 1_000_000_000 / u64::from(driver.rate);
+                            at.saturating_add(slice_ns)
+                                .saturating_sub(base)
+                                .saturating_add(m_mut.epoch_offset_ns)
+                                .saturating_sub(m_mut.segment_offset_ns)
+                                / 1_000_000
+                        }
+                        _ => {
+                            let written_ms = m_mut
+                                .lanes
+                                .get(lane)
+                                .and_then(|l| l.asset.as_ref())
+                                .map_or(0, CaptureAsset::duration_ms);
+                            let slice_ms = (end.saturating_sub(start) as u64 * 1_000)
+                                / u64::from(driver.rate);
+                            written_ms.saturating_sub(slice_ms)
+                        }
+                    };
                     let mic_mode = self
                         .active
                         .single_shot_mic_mode()
@@ -774,12 +800,14 @@ impl CaptureHub {
                         mic_mode,
                         created,
                         dual,
+                        include_system,
                         dji_stereo_split,
                         dji_tx_slot,
                         uses_dji_input,
                         start,
                         end,
                         rate: driver.rate,
+                        offset_ms,
                     }));
                 }
                 driver.progress.delivered_samples = driver.progress.written_samples;

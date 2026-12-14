@@ -4,6 +4,7 @@ use crate::capture::MicrophoneStatus;
 use crate::host::selection::MIN_RECORD_WINDOW_FLOOR;
 use crate::projection::LiveRecordRowDto;
 use crate::{KoeRuntime, RecordHeader, RecordQuery};
+use koe_engine::context::SearchFilter;
 use koe_engine::product::SearchScope;
 use serde::Serialize;
 
@@ -216,10 +217,40 @@ impl KoeRuntime {
             };
         }
         let limit = self.selection.record_search_limit();
-        let evidence = self
-            .store
-            .search_records_grouped(query, limit)
-            .unwrap_or_default();
+        let mut parsed_filter = SearchFilter::default();
+        let mut terms = Vec::new();
+        for token in query.split_whitespace() {
+            if let Some(speaker) = token.strip_prefix("speaker:").filter(|v| {
+                !v.is_empty()
+                    && !v.contains(':')
+                    && !v.trim_end_matches([':', '：', ' ']).is_empty()
+            }) {
+                parsed_filter.speaker = Some(speaker.to_owned());
+            } else if let Some(mode) = token
+                .strip_prefix("mode:")
+                .filter(|v| matches!(*v, "quick_note" | "all_day" | "meeting"))
+            {
+                parsed_filter.mode = Some(mode.to_owned());
+            } else {
+                terms.push(token);
+            }
+        }
+        if terms.is_empty() && parsed_filter.is_empty() {
+            return RecordSearchDto {
+                query,
+                total_hits: 0,
+                hits: Vec::new(),
+            };
+        }
+        let clean_query = terms.join(" ");
+        let filter = parsed_filter;
+        let evidence = if terms.is_empty() && filter.normalized_speaker().is_none() {
+            Vec::new()
+        } else {
+            self.store
+                .search_records_grouped_filtered(&clean_query, &filter, limit)
+                .unwrap_or_default()
+        };
 
         let mut seen: HashSet<&'a str> = HashSet::with_capacity(limit);
         let mut hits: Vec<RecordSearchHitDto<'a>> = Vec::with_capacity(limit);
@@ -247,17 +278,28 @@ impl KoeRuntime {
             }
         }
 
-        let query_lower = query.to_lowercase();
+        let query_lower = clean_query.to_lowercase();
+        let mode_only_filter =
+            terms.is_empty() && filter.normalized_speaker().is_none() && filter.mode.is_some();
+        let allow_metadata_fallback =
+            filter.normalized_speaker().is_none() && (!query_lower.is_empty() || mode_only_filter);
         for &header in all_live {
-            if seen.contains(header.id()) {
+            if !allow_metadata_fallback || seen.contains(header.id()) {
                 continue;
             }
-            let title_match = header.title().to_lowercase().contains(&query_lower);
-            let project_match = header
-                .project()
-                .is_some_and(|project| project.to_lowercase().contains(&query_lower));
-            if !title_match && !project_match {
-                continue;
+            if let Some(mode) = filter.mode.as_deref() {
+                if header.mode().as_str() != mode {
+                    continue;
+                }
+            }
+            if !mode_only_filter {
+                let title_match = header.title().to_lowercase().contains(&query_lower);
+                let project_match = header
+                    .project()
+                    .is_some_and(|project| project.to_lowercase().contains(&query_lower));
+                if !title_match && !project_match {
+                    continue;
+                }
             }
             seen.insert(header.id());
             total_hits += 1;

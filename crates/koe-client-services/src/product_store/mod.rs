@@ -268,6 +268,26 @@ fn search_workspace_in_memory(
     if limit == 0 || filter.is_unsatisfiable() {
         return Ok(Vec::new());
     }
+    if grouped_by_record && query.trim().is_empty() && filter.normalized_speaker().is_some() {
+        let mut matched: Vec<_> = workspace
+            .records()
+            .values()
+            .filter(|r| {
+                r.is_live()
+                    && filter.matches_record(r.aggregate.created_at_epoch_sec, Some(r.mode.as_str()))
+            })
+            .filter_map(|r| {
+                let seg = r.aggregate.spine.iter().find(|s| filter.matches_speaker(s.speaker.as_deref()))?;
+                Some((r.aggregate.created_at_epoch_sec, r.aggregate.recording_id.clone(), seg.id))
+            })
+            .collect();
+        matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        return matched
+            .into_iter()
+            .take(limit)
+            .map(|(_, record_id, segment_id)| workspace.resolve_live_source(&SourceRef { record_id, segment_id }))
+            .collect();
+    }
     let scope_id = match scope {
         SearchScope::All => None,
         SearchScope::Record(id) => Some(id.as_str()),
