@@ -20,6 +20,8 @@ use crate::commands::DeviceCommands;
 use crate::crypto::AesCtrStreamDecrypt;
 use crate::frame::FrameReassembler;
 use crate::models::{DeviceInfoModel, OfflineFileEntry};
+use crate::protocol::binding::{BindingAuthError, BindingAuthState, BindingCredentials};
+use crate::protocol::wifi::{WifiProtocolError, WifiSoftApEndpoint};
 use crate::transport::OPUS_FRAME_BYTES;
 use crate::wav::{ASR_SAMPLE_RATE, OpusDecoderFactory, OpusStreamDecoder};
 
@@ -87,6 +89,11 @@ pub struct TransportSession {
     pub(in crate::session) telemetry: Option<DeviceInfoModel>,
     pub(in crate::session) ecdh_private_key: Option<[u8; 32]>,
     pub(in crate::session) session_key: Option<[u8; 32]>,
+    pub(in crate::session) binding_credentials: Option<BindingCredentials>,
+    pub(in crate::session) binding_auth_state: BindingAuthState,
+    pub(in crate::session) binding_nonce_override: Option<[u8; 16]>,
+    pub(in crate::session) catalog_legacy_fallback_attempted: bool,
+    pub(in crate::session) wifi_softap_endpoint: Option<WifiSoftApEndpoint>,
     pub(in crate::session) catalog: Vec<OfflineFileEntry>,
     /// All deduplicated offline file entries from the most recent completed listing, including zero-duration entries.
     pub raw_catalog: Vec<OfflineFileEntry>,
@@ -169,6 +176,11 @@ impl Clone for TransportSession {
             telemetry: self.telemetry.clone(),
             ecdh_private_key: self.ecdh_private_key,
             session_key: self.session_key,
+            binding_credentials: self.binding_credentials.clone(),
+            binding_auth_state: self.binding_auth_state,
+            binding_nonce_override: self.binding_nonce_override,
+            catalog_legacy_fallback_attempted: self.catalog_legacy_fallback_attempted,
+            wifi_softap_endpoint: self.wifi_softap_endpoint,
             catalog: self.catalog.clone(),
             raw_catalog: self.raw_catalog.clone(),
             pre_start_entries: self.pre_start_entries.clone(),
@@ -223,6 +235,9 @@ impl core::fmt::Debug for TransportSession {
             .field("telemetry", &self.telemetry)
             .field("has_ecdh_private_key", &self.ecdh_private_key.is_some())
             .field("has_session_key", &self.session_key.is_some())
+            .field("has_binding_credentials", &self.binding_credentials.is_some())
+            .field("binding_auth_state", &self.binding_auth_state)
+            .field("wifi_softap_endpoint", &self.wifi_softap_endpoint)
             .field("catalog", &self.catalog)
             .field("raw_catalog_len", &self.raw_catalog.len())
             .field("catalog_load_phase", &self.catalog_load_phase)
@@ -277,6 +292,11 @@ impl TransportSession {
             telemetry: None,
             ecdh_private_key: None,
             session_key: None,
+            binding_credentials: None,
+            binding_auth_state: BindingAuthState::NotRequired,
+            binding_nonce_override: None,
+            catalog_legacy_fallback_attempted: false,
+            wifi_softap_endpoint: None,
             catalog: Vec::new(),
             raw_catalog: Vec::new(),
             pre_start_entries: BTreeMap::new(),
@@ -541,14 +561,69 @@ impl TransportSession {
 
     /// Resets catalog pagination state and returns a `0x1B 0x0E` page-0 query frame.
     pub fn request_full_catalog(&mut self) -> Vec<u8> {
+        if matches!(
+            self.binding_auth_state,
+            BindingAuthState::Authenticating | BindingAuthState::Failed(_)
+        ) {
+            return Vec::new();
+        }
         if self.is_catalog_loading() {
             self.catalog_refresh_queued = true;
             return Vec::new();
         }
         self.catalog_load_phase = CatalogLoadPhase::AwaitingFirstPage;
+        self.catalog_legacy_fallback_attempted = false;
         self.reset_staged_catalog();
         self.staged_with_end_time = true;
         DeviceCommands::list_files_with_end_time(0)
+    }
+
+    /// Configures optional `03.56+` / `03.68` binding credentials for per-connection `0B/8B` auth.
+    pub fn set_binding_credentials(&mut self, credentials: Option<BindingCredentials>) {
+        self.binding_credentials = credentials;
+    }
+
+    /// Overrides the 16-byte `0B/8B` AES-CTR nonce for deterministic protocol vector testing.
+    pub fn set_binding_auth_nonce_override(&mut self, nonce: Option<[u8; 16]>) {
+        self.binding_nonce_override = nonce;
+    }
+
+    /// Returns the current per-connection `03.56+` binding authentication state.
+    #[must_use]
+    pub const fn binding_auth_state(&self) -> BindingAuthState {
+        self.binding_auth_state
+    }
+
+    /// Returns the terminal binding authentication error, if `0B/8B` authentication failed.
+    #[must_use]
+    pub const fn binding_auth_error(&self) -> Option<BindingAuthError> {
+        match self.binding_auth_state {
+            BindingAuthState::Failed(err) => Some(err),
+            _ => None,
+        }
+    }
+
+    /// Returns the latest D3200 Wi-Fi SoftAP endpoint parsed from a `0x1A/0x05` response.
+    #[must_use]
+    pub const fn wifi_softap_endpoint(&self) -> Option<WifiSoftApEndpoint> {
+        self.wifi_softap_endpoint
+    }
+
+    /// Explicitly builds a `0x1A/0x05` Wi-Fi SoftAP open command (strictly opt-in).
+    pub fn request_open_wifi_softap(
+        &mut self,
+        ssid: &str,
+        password: &str,
+    ) -> Result<Vec<u8>, WifiProtocolError> {
+        self.wifi_softap_endpoint = None;
+        DeviceCommands::open_wifi_softap(ssid, password)
+    }
+
+    /// Explicitly builds a `0x1A/0x02` Wi-Fi SoftAP close command and clears the cached endpoint.
+    #[must_use]
+    pub fn request_close_wifi_softap(&mut self) -> Vec<u8> {
+        self.wifi_softap_endpoint = None;
+        DeviceCommands::close_wifi_softap()
     }
 
     /// Returns `true` if catalog retrieval (first page or subsequent pages) is actively in flight.
@@ -595,6 +670,12 @@ impl TransportSession {
     #[must_use]
     pub fn is_offline_pull_suspended(&self) -> bool {
         matches!(self.runtime_state, TransferRuntimeState::Suspended { .. })
+    }
+
+    /// Returns the active 32-byte ECDH session key, if established.
+    #[must_use]
+    pub const fn session_key(&self) -> Option<[u8; 32]> {
+        self.session_key
     }
 
     /// Sets the 32-byte session key explicitly.

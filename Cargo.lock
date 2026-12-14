@@ -618,6 +618,8 @@ dependencies = [
  "hound",
  "koe-engine",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
@@ -672,9 +674,13 @@ dependencies = [
  "koe-engine",
  "koe-opus",
  "libc",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
 ]
 

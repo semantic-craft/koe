@@ -316,6 +316,10 @@ pub struct SessionIngestOutcome {
     pub new_marks_ms: Vec<u64>,
     /// File ID of the last recording queued for custody during this step.
     pub finalized_file_id: Option<u32>,
+    /// Whether `03.56+` binding-key authentication state changed during this step.
+    pub binding_auth_updated: bool,
+    /// Whether the D3200 Wi-Fi SoftAP endpoint (`0x1A/0x05`) updated during this step.
+    pub wifi_endpoint_updated: bool,
     /// Outbound TX command frames queued by protocol transitions.
     pub outbound_tx_frames: Vec<Vec<u8>>,
 }

@@ -15,16 +15,24 @@ use crate::observability::{
     env::RuntimeEnv,
     flight_recorder::{FlightRecorder, ScrubbedBleFrame},
 };
-use koe_client_providers::WakeupSignal;
+use koe_client_providers::{
+    D3200WifiClient, D3200WifiTlsMode, D3200WifiTransferConfig, WakeupSignal,
+};
 use koe_client_services::product_store::{ProductStore, RecordHeader};
 use koe_engine::{
     commands::DeviceCommands,
     frame::DecodedPacket,
     product::{ProductError, ProductWorkspace},
-    session::{
-        CaptureEvent, ConnectionPhaseTag, FinalizedRecording, SessionIngestOutcome,
-        TransferPhaseTag, TransferSnapshot, TransportSession,
+    protocol::{
+        binding::{BindingAuthState, BindingCredentials},
+        wifi::{WifiSoftApEndpoint, WifiSyncOptions, WifiSyncReceipt},
     },
+    session::{
+        CaptureEvent, ConnectionPhaseTag, FinalizedRecording, OfflinePullStaging, RecordingEntry,
+        SessionIngestOutcome, TransferPhaseTag, TransferSnapshot, TransportSession,
+        VerifiedCustodyReceipt,
+    },
+    transport::OPUS_FRAME_BYTES,
 };
 use serde::Serialize;
 use std::path::Path;
@@ -337,6 +345,8 @@ impl DeviceHub {
                 || outcome.catalog_updated
                 || !outcome.new_marks_ms.is_empty()
                 || outcome.finalized_file_id.is_some()
+                || outcome.binding_auth_updated
+                || outcome.wifi_endpoint_updated
                 || !outcome.outbound_tx_frames.is_empty());
         if outcome.recording_stopped {
             self.awaiting_stop = false;
@@ -846,11 +856,17 @@ impl DeviceHub {
             ConnectionPhaseTag::Scanning => "正在等待录音豆蓝牙广播…".to_string(),
             ConnectionPhaseTag::Connecting => "正在建立蓝牙连接…".to_string(),
             ConnectionPhaseTag::Handshaking => "正在完成安全握手与电量同步…".to_string(),
-            ConnectionPhaseTag::Connected => match (battery_pct, box_battery_pct) {
-                (Some(mic), Some(case_pct)) => format!("麦克风 {mic}%  充电仓 {case_pct}%"),
-                (Some(mic), None) => format!("麦克风 {mic}%"),
-                _ => "已就绪".to_string(),
-            },
+            ConnectionPhaseTag::Connected => {
+                if let Some(err) = device.binding_auth_error() {
+                    err.user_message()
+                } else {
+                    match (battery_pct, box_battery_pct) {
+                        (Some(mic), Some(case_pct)) => format!("麦克风 {mic}%  充电仓 {case_pct}%"),
+                        (Some(mic), None) => format!("麦克风 {mic}%"),
+                        _ => "已就绪".to_string(),
+                    }
+                }
+            }
         };
         let device_name = self.device_name.as_deref().unwrap_or("Soundcore Work");
         let file_index = self.catalog_record_index(root, store);
@@ -1007,6 +1023,226 @@ impl DeviceHub {
             self.session.transfer.file_id,
             finalized,
         )
+    }
+
+    pub(crate) fn set_binding_credentials(&mut self, credentials: Option<BindingCredentials>) {
+        self.session.set_binding_credentials(credentials);
+    }
+
+    pub(crate) fn set_binding_auth_nonce_override(&mut self, nonce: Option<[u8; 16]>) {
+        self.session.set_binding_auth_nonce_override(nonce);
+    }
+
+    pub(crate) fn binding_auth_state(&self) -> BindingAuthState {
+        self.session.binding_auth_state()
+    }
+
+    pub(crate) fn custody_receipt(&self, file_id: u32) -> Option<VerifiedCustodyReceipt> {
+        self.session.custody_receipt(file_id).cloned()
+    }
+
+    pub(crate) fn wifi_softap_endpoint(&self) -> Option<WifiSoftApEndpoint> {
+        self.session.wifi_softap_endpoint()
+    }
+
+    pub(crate) fn request_open_wifi_softap(
+        &mut self,
+        ssid: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let frame = self
+            .session
+            .request_open_wifi_softap(ssid, password)
+            .map_err(|e| e.to_string())?;
+        self.outbound.push(frame);
+        Ok(())
+    }
+
+    pub(crate) fn request_close_wifi_softap(&mut self) {
+        let frame = self.session.request_close_wifi_softap();
+        self.outbound.push(frame);
+    }
+
+    pub(crate) fn active_session_key(&self) -> Option<[u8; 32]> {
+        self.session.session_key()
+    }
+
+    pub(crate) fn queue_staged_wifi_recording(
+        &mut self,
+        file_id: u32,
+        received_slices: u32,
+        marks_ms: Vec<u64>,
+        now_epoch_sec: u64,
+    ) {
+        let pcm_duration_ms = u64::from(received_slices).saturating_mul(20);
+        let duration_ms = pcm_duration_ms.max(400);
+        let mut clamped_marks: Vec<u64> = marks_ms
+            .into_iter()
+            .map(|m| m.min(pcm_duration_ms))
+            .collect();
+        clamped_marks.sort_unstable();
+        clamped_marks.dedup();
+        self.finalized.push(FinalizedRecording {
+            entry: RecordingEntry {
+                id: file_id,
+                bean_file_id: file_id,
+                created_at_epoch_sec: now_epoch_sec,
+                duration_ms,
+                byte_count: received_slices.saturating_mul(OPUS_FRAME_BYTES as u32),
+                marks_ms: clamped_marks,
+            },
+            ogg_opus_bytes: Vec::new(),
+            raw_opus_frames: Vec::new(),
+            is_realtime: false,
+            is_complete: true,
+            base_slice_offset: 0,
+        });
+    }
+}
+
+impl crate::KoeRuntime {
+    /// Configures optional `03.56+` / `03.68` binding credentials for per-connection `0B/8B` auth.
+    pub fn set_bean_binding_credentials(&mut self, credentials: Option<BindingCredentials>) {
+        self.device.set_binding_credentials(credentials);
+    }
+
+    /// Overrides the 16-byte `0B/8B` AES-CTR nonce for deterministic protocol testing.
+    pub fn set_bean_binding_auth_nonce_override(&mut self, nonce: Option<[u8; 16]>) {
+        self.device.set_binding_auth_nonce_override(nonce);
+    }
+
+    /// Returns the active D3200 `03.56+` binding authentication state.
+    #[must_use]
+    pub fn bean_binding_auth_state(&self) -> BindingAuthState {
+        self.device.binding_auth_state()
+    }
+
+    /// Returns the verified disk `fsync` custody receipt for `file_id`, if recorded.
+    #[must_use]
+    pub fn bean_custody_receipt(&self, file_id: u32) -> Option<VerifiedCustodyReceipt> {
+        self.device.custody_receipt(file_id)
+    }
+
+    /// Returns the latest D3200 SoftAP endpoint reported by a `0x1A/0x05` response.
+    #[must_use]
+    pub fn bean_wifi_softap_endpoint(&self) -> Option<WifiSoftApEndpoint> {
+        self.device.wifi_softap_endpoint()
+    }
+
+    /// Explicitly queues a `0x1A/0x05` D3200 SoftAP open command (strictly opt-in; never auto-sent).
+    pub fn request_bean_wifi_softap_open(
+        &mut self,
+        ssid: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        self.device.request_open_wifi_softap(ssid, password)
+    }
+
+    /// Explicitly queues a `0x1A/0x02` D3200 SoftAP close command.
+    pub fn request_bean_wifi_softap_close(&mut self) {
+        self.device.request_close_wifi_softap();
+    }
+
+    /// Returns the shared disk `.part` staging sink used by both BLE and Wi-Fi SoftAP offline pulls.
+    #[must_use]
+    pub fn bean_offline_staging(&self) -> Option<std::sync::Arc<dyn OfflinePullStaging>> {
+        self.device.offline_staging_handle(&self.root)
+    }
+
+    /// Explicitly pulls `file_id` from a D3200 Wi-Fi SoftAP WebSocket endpoint directly into
+    /// Koe's shared `.part` staging, commits `.opus` + `ProductStore`, and issues a verified
+    /// disk custody receipt. Never switches system Wi-Fi automatically.
+    pub fn sync_bean_file_over_wifi(
+        &mut self,
+        options: &WifiSyncOptions,
+        file_id: u32,
+        session_key: Option<[u8; 32]>,
+        now_epoch_sec: u64,
+    ) -> Result<WifiSyncReceipt, String> {
+        let staging = self
+            .device
+            .offline_staging_handle(&self.root)
+            .ok_or_else(|| "离线录音暂存目录不可用".to_string())?;
+        let effective_key = session_key.or_else(|| self.device.active_session_key());
+        let tls_mode = match options.pinned_cert_sha256 {
+            Some(pin) => D3200WifiTlsMode::PinnedSha256(pin),
+            None => D3200WifiTlsMode::PlaintextWs,
+        };
+        let config = D3200WifiTransferConfig {
+            endpoint: options.endpoint,
+            udp_keepalive_port: options.udp_keepalive_port,
+            udp_keepalive_interval: std::time::Duration::from_millis(
+                options.udp_keepalive_interval_ms.max(5),
+            ),
+            tls_mode,
+            connect_timeout: std::time::Duration::from_millis(options.connect_timeout_ms.max(100)),
+            idle_timeout: std::time::Duration::from_millis(options.idle_timeout_ms.max(100)),
+        };
+
+        let transfer = D3200WifiClient::pull_file_to_staging_blocking(
+            &config,
+            file_id,
+            effective_key.as_ref(),
+            staging.as_ref(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        if transfer.received_slices == 0 {
+            return Err("Wi-Fi 传输未收到任何有效音频分片".into());
+        }
+
+        let before_ids: std::collections::BTreeSet<String> = self
+            .store
+            .query_headers(crate::RecordQuery::All)
+            .into_iter()
+            .filter(|r| {
+                r.origin() == koe_engine::product::RecordOrigin::Bean && r.file_id() == file_id
+            })
+            .map(|r| r.id().to_owned())
+            .collect();
+
+        self.device.queue_staged_wifi_recording(
+            file_id,
+            transfer.received_slices,
+            transfer.marks_ms,
+            now_epoch_sec,
+        );
+        self.save_device_recordings(now_epoch_sec)?;
+        self.generation = self.generation.saturating_add(1);
+
+        let mut record_ids: Vec<String> = self
+            .store
+            .query_headers(crate::RecordQuery::All)
+            .into_iter()
+            .filter(|r| {
+                r.origin() == koe_engine::product::RecordOrigin::Bean
+                    && r.file_id() == file_id
+                    && !before_ids.contains(r.id())
+            })
+            .map(|r| r.id().to_owned())
+            .collect();
+        if record_ids.is_empty() {
+            record_ids = self
+                .store
+                .query_headers(crate::RecordQuery::All)
+                .into_iter()
+                .filter(|r| {
+                    r.origin() == koe_engine::product::RecordOrigin::Bean && r.file_id() == file_id
+                })
+                .map(|r| r.id().to_owned())
+                .collect();
+        }
+
+        Ok(WifiSyncReceipt {
+            file_id,
+            expected_wire_bytes: transfer.expected_wire_bytes,
+            received_slices: transfer.received_slices,
+            newly_downloaded_slices: transfer.newly_downloaded_slices,
+            wire_bytes_received: transfer.wire_bytes_received,
+            udp_keepalives_sent: transfer.udp_keepalives_sent,
+            record_ids,
+            custody_receipt: self.bean_custody_receipt(file_id),
+        })
     }
 }
 

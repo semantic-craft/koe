@@ -3,7 +3,12 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod d3200_wifi;
 pub mod offline_speech;
+pub use d3200_wifi::{
+    build_pinned_tls_client_config, D3200WifiClient, D3200WifiError, D3200WifiTlsMode,
+    D3200WifiTransferConfig, D3200WifiTransferResult, PinnedSha256CertVerifier,
+};
 pub use offline_speech::{
     offline_speech_models, OfflineSpeechEvent, OfflineSpeechModel, OfflineSpeechSegment,
     OfflineSpeechWorker,

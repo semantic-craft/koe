@@ -6,6 +6,9 @@ mod protocol;
 
 use bridge_client::{BridgeClient, BridgeOnlyClient, BRIDGE_OFFLINE_ERROR_MESSAGE};
 use koe_client_base::atomic_fs::write_atomic_private;
+use koe_engine::protocol::wifi::{
+    parse_sha256_hex_bytes, WifiSoftApEndpoint, WifiSyncOptions, D3200_WIFI_UDP_KEEPALIVE_PORT,
+};
 use koe_runtime::{DiagnosticsBundle, KoeRuntime};
 use mcp::McpBackend;
 use serde_json::{json, Value};
@@ -13,6 +16,7 @@ use std::{
     env,
     fs::{self, File},
     io::Read,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -40,6 +44,30 @@ enum DoctorMode {
     Replay(PathBuf),
 }
 
+struct WifiSyncCliArgs {
+    host: Option<Ipv4Addr>,
+    port: u16,
+    udp_port: u16,
+    file_id: Option<u32>,
+    session_key: Option<[u8; 32]>,
+    cert_sha256: Option<[u8; 32]>,
+    plaintext_ws: bool,
+}
+
+impl Default for WifiSyncCliArgs {
+    fn default() -> Self {
+        Self {
+            host: None,
+            port: 443,
+            udp_port: D3200_WIFI_UDP_KEEPALIVE_PORT,
+            file_id: None,
+            session_key: None,
+            cert_sha256: None,
+            plaintext_ws: false,
+        }
+    }
+}
+
 struct Options {
     command: String,
     words: Vec<String>,
@@ -49,6 +77,7 @@ struct Options {
     safe: bool,
     bridge_policy: BridgeConnectionPolicy,
     doctor_mode: DoctorMode,
+    wifi_sync: WifiSyncCliArgs,
 }
 
 impl Options {
@@ -67,6 +96,7 @@ impl Options {
             safe: false,
             bridge_policy: BridgeConnectionPolicy::AutoFallback,
             doctor_mode: DoctorMode::Snapshot,
+            wifi_sync: WifiSyncCliArgs::default(),
         };
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -105,6 +135,56 @@ impl Options {
                     options.doctor_mode = DoctorMode::Replay(path);
                 }
                 "--bridge-only" => options.bridge_policy = BridgeConnectionPolicy::BridgeOnly,
+                "--host" => {
+                    let raw = args.next().ok_or("缺少 --host IPv4 地址")?;
+                    options.wifi_sync.host = Some(
+                        raw.parse::<Ipv4Addr>()
+                            .map_err(|_| "无效 --host IPv4 地址（例如 192.168.43.1）")?,
+                    );
+                }
+                "--port" => {
+                    options.wifi_sync.port = args
+                        .next()
+                        .ok_or("缺少 --port 端口号")?
+                        .parse()
+                        .map_err(|_| "无效 --port 端口号")?;
+                    if options.wifi_sync.port == 0 {
+                        return Err("--port 必须大于 0".into());
+                    }
+                }
+                "--udp-port" => {
+                    options.wifi_sync.udp_port = args
+                        .next()
+                        .ok_or("缺少 --udp-port 端口号")?
+                        .parse()
+                        .map_err(|_| "无效 --udp-port 端口号")?;
+                }
+                "--file-id" => {
+                    let id: u32 = args
+                        .next()
+                        .ok_or("缺少 --file-id 文件 ID")?
+                        .parse()
+                        .map_err(|_| "无效 --file-id 整数")?;
+                    if id == 0 {
+                        return Err("--file-id 必须大于 0".into());
+                    }
+                    options.wifi_sync.file_id = Some(id);
+                }
+                "--session-key" => {
+                    let hex = args.next().ok_or("缺少 --session-key 64 位十六进制密钥")?;
+                    options.wifi_sync.session_key = Some(
+                        parse_sha256_hex_bytes(&hex)
+                            .ok_or("无效 --session-key（需要 64 位十六进制字节）")?,
+                    );
+                }
+                "--cert-sha256" => {
+                    let hex = args.next().ok_or("缺少 --cert-sha256 64 位十六进制指纹")?;
+                    options.wifi_sync.cert_sha256 = Some(
+                        parse_sha256_hex_bytes(&hex)
+                            .ok_or("无效 --cert-sha256（需要 64 位十六进制 SHA-256 指纹）")?,
+                    );
+                }
+                "--plaintext-ws" => options.wifi_sync.plaintext_ws = true,
                 "--safe" => options.safe = true,
                 "-h" | "--help" => options.command = "help".into(),
                 "-V" | "--version" => options.command = "version".into(),
@@ -177,6 +257,9 @@ impl Options {
                 protocol::run_benchmark(!self.safe)?;
                 return Ok(());
             }
+            "device" => {
+                return self.run_device_subcommand();
+            }
             "status" | "doctor" | "search" | "ask" | "edit-segment" | "set-speaker"
             | "rename-speaker" | "mcp-stdio" => {}
             other => return Err(format!("未知命令：{other}；运行 koe --help 查看用法")),
@@ -210,6 +293,53 @@ impl Options {
         let mut runtime = KoeRuntime::open(workspace_path)?;
         runtime.poll_timers(0, now());
         self.dispatch_workspace_command(WorkspaceBackend::Offline(&mut runtime))
+    }
+
+    fn run_device_subcommand(self) -> Result<(), String> {
+        match self.words.first().map(String::as_str) {
+            Some("wifi-sync") => {
+                let host = self
+                    .wifi_sync
+                    .host
+                    .ok_or("用法：koe device wifi-sync --host <IP> --port <PORT> --file-id <ID> [--udp-port 32003] [--session-key <64-hex>] [--cert-sha256 <64-hex>] [--plaintext-ws]")?;
+                let file_id = self.wifi_sync.file_id.ok_or("缺少 --file-id <ID>")?;
+                let endpoint = WifiSoftApEndpoint {
+                    ip: host.octets(),
+                    port: self.wifi_sync.port,
+                };
+                let mut sync_opts = if self.wifi_sync.plaintext_ws {
+                    WifiSyncOptions::plaintext(endpoint)
+                } else if let Some(pin) = self.wifi_sync.cert_sha256 {
+                    WifiSyncOptions::with_pinned_sha256(endpoint, pin)
+                } else {
+                    WifiSyncOptions::pinned(endpoint)
+                };
+                sync_opts.udp_keepalive_port = self.wifi_sync.udp_port;
+                let workspace_path = self.path()?;
+                let mut runtime = KoeRuntime::open(workspace_path)?;
+                let receipt = runtime.sync_bean_file_over_wifi(
+                    &sync_opts,
+                    file_id,
+                    self.wifi_sync.session_key,
+                    now(),
+                )?;
+                println!(
+                    "{}",
+                    json!({
+                        "fileId": receipt.file_id,
+                        "expectedWireBytes": receipt.expected_wire_bytes,
+                        "receivedSlices": receipt.received_slices,
+                        "newlyDownloadedSlices": receipt.newly_downloaded_slices,
+                        "wireBytesReceived": receipt.wire_bytes_received,
+                        "udpKeepalivesSent": receipt.udp_keepalives_sent,
+                        "recordIds": receipt.record_ids,
+                        "custodySha256": receipt.custody_receipt.as_ref().map(|r| r.sha256_hex()),
+                    })
+                );
+                Ok(())
+            }
+            _ => Err("用法：koe device wifi-sync --host <IP> --port <PORT> --file-id <ID>".into()),
+        }
     }
 
     fn dispatch_workspace_command(&self, mut backend: WorkspaceBackend<'_>) -> Result<(), String> {
@@ -384,7 +514,7 @@ fn run_doctor_replay(bundle_path: &Path) -> Result<Value, String> {
 }
 
 fn help() {
-    println!("Koe {}\n\n用法：koe <命令> [参数]\n\n命令：\n  status                  查看与原生应用同源的工作区快照\n  doctor                  查看工作区、设备与模型状态\n  doctor --bundle [路径]  导出脱敏后的诊断包（默认输出到标准输出）\n  doctor --replay <文件>  在临时隔离工作区确定性回放诊断包\n  search <内容>           搜索真实记录及来源\n  ask <问题>              查询记录；未配置模型时返回本地来源\n  edit-segment <片段> <词> 修改指定记录的单段原文（需配合 --record）\n  set-speaker <片段> [人]  设置或清空指定片段说话人（需配合 --record）\n  rename-speaker <原> <新> 批量重命名或合并说话人（需配合 --record）\n  mcp-stdio               提供全部 17 个工作区与设备 MCP 工具\n  verify-protocol         在内存中验证协议与编解码\n  benchmark [--safe]      运行协议和音频封装基准\n  version                 查看版本与构建号（或 --version / -V）\n\n参数：\n  --workspace <目录>      工作区（--export-dir 为兼容别名）\n  --bridge-only           仅通过 Koe.app 本地桥访问，不获取本地工作区排他锁\n  --record <ID>           限定 search/ask 或指定要编辑的记录\n  --limit <1..100>        搜索结果数量\n\n默认工作区：~/Library/Containers/com.anker.ankerRecorder/Data/Library/Application Support/KoeWorkspace\nKoe.app 运行时自动经本地桥访问活体会话；未运行时默认打开本地工作区，传入 --bridge-only 时不抢锁。", koe_engine::KOE_APP_VERSION);
+    println!("Koe {}\n\n用法：koe <命令> [参数]\n\n命令：\n  status                  查看与原生应用同源的工作区快照\n  doctor                  查看工作区、设备与模型状态\n  doctor --bundle [路径]  导出脱敏后的诊断包（默认输出到标准输出）\n  doctor --replay <文件>  在临时隔离工作区确定性回放诊断包\n  search <内容>           搜索真实记录及来源\n  ask <问题>              查询记录；未配置模型时返回本地来源\n  edit-segment <片段> <词> 修改指定记录的单段原文（需配合 --record）\n  set-speaker <片段> [人]  设置或清空指定片段说话人（需配合 --record）\n  rename-speaker <原> <新> 批量重命名或合并说话人（需配合 --record）\n  mcp-stdio               提供全部 17 个工作区与设备 MCP 工具\n  verify-protocol         在内存中验证协议与编解码\n  device wifi-sync        显式经 D3200 SoftAP WSS 同步单条离线录音（绝不自动切系统 Wi-Fi）\n  benchmark [--safe]      运行协议和音频封装基准\n  version                 查看版本与构建号（或 --version / -V）\n\n参数：\n  --workspace <目录>      工作区（--export-dir 为兼容别名）\n  --bridge-only           仅通过 Koe.app 本地桥访问，不获取本地工作区排他锁\n  --record <ID>           限定 search/ask 或指定要编辑的记录\n  --limit <1..100>        搜索结果数量\n\n默认工作区：~/Library/Containers/com.anker.ankerRecorder/Data/Library/Application Support/KoeWorkspace\nKoe.app 运行时自动经本地桥访问活体会话；未运行时默认打开本地工作区，传入 --bridge-only 时不抢锁。", koe_engine::KOE_APP_VERSION);
 }
 
 #[cfg(test)]
@@ -434,5 +564,43 @@ mod tests {
         assert!(!lock_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn options_parse_opt_in_device_wifi_sync_flags_and_reject_invalid_inputs() {
+        let valid = Options::parse_from([
+            "device",
+            "wifi-sync",
+            "--host",
+            "192.168.43.1",
+            "--port",
+            "443",
+            "--udp-port",
+            "32003",
+            "--file-id",
+            "1792377669",
+            "--session-key",
+            &"42".repeat(32),
+            "--cert-sha256",
+            koe_engine::protocol::wifi::D3200_WIFI_CERT_SHA256_HEX,
+        ])
+        .unwrap();
+        assert_eq!(valid.command, "device");
+        assert_eq!(valid.words, vec!["wifi-sync"]);
+        assert_eq!(valid.wifi_sync.host, Some(Ipv4Addr::new(192, 168, 43, 1)));
+        assert_eq!(valid.wifi_sync.port, 443);
+        assert_eq!(valid.wifi_sync.udp_port, 32003);
+        assert_eq!(valid.wifi_sync.file_id, Some(1_792_377_669));
+        assert_eq!(valid.wifi_sync.session_key, Some([0x42u8; 32]));
+        assert_eq!(
+            valid.wifi_sync.cert_sha256,
+            Some(koe_engine::protocol::wifi::D3200_WIFI_CERT_SHA256)
+        );
+        assert!(!valid.wifi_sync.plaintext_ws);
+
+        assert!(Options::parse_from(["device", "wifi-sync", "--host", "not-an-ip"]).is_err());
+        assert!(Options::parse_from(["device", "wifi-sync", "--port", "0"]).is_err());
+        assert!(Options::parse_from(["device", "wifi-sync", "--file-id", "0"]).is_err());
+        assert!(Options::parse_from(["device", "wifi-sync", "--cert-sha256", "abcd"]).is_err());
     }
 }
