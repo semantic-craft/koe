@@ -7,6 +7,10 @@ mod sqlite;
 mod sqlite_fts;
 
 pub use header::{RecordHeader, RecordMinutesSummary};
+pub use koe_engine::context::{SearchFilter, SearchQuery};
+pub use sqlite_fts::{
+    FtsOptimizeReceipt, FTS_OPTIMIZE_COOLDOWN_SEC, FTS_OPTIMIZE_WRITE_THRESHOLD,
+};
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -19,7 +23,9 @@ use std::sync::Arc;
 
 use koe_client_base::atomic_fs::WorkspaceLockGuard;
 use koe_client_base::fault_injection::{check, FsFaultPoint};
-use koe_engine::context::{AskScope, AskSession, ASK_TOP_K_LIMIT};
+use koe_engine::context::{
+    AskScope, AskSession, ScoringMode, WorkspaceSearchIndex, ASK_TOP_K_LIMIT,
+};
 use koe_engine::domain::UtteranceSegment;
 use koe_engine::product::{
     AskRequest, Evidence, MigrationReceipt, ProductError, ProductRecord, ProductWorkspace,
@@ -236,6 +242,85 @@ fn matches_query(header: &RecordHeader, query: RecordQuery) -> bool {
     }
 }
 
+fn merge_ask_hits(
+    direct: &mut Vec<koe_engine::context::WorkspaceSearchHit>,
+    expanded: Vec<koe_engine::context::WorkspaceSearchHit>,
+) -> Vec<koe_engine::context::WorkspaceSearchHit> {
+    let mut merged = Vec::with_capacity(direct.len() + expanded.len());
+    let mut iter = direct.drain(..);
+    if let Some(best_direct) = iter.next() {
+        merged.push(best_direct);
+    }
+    merged.extend(expanded);
+    merged.extend(iter);
+    merged
+}
+
+fn search_workspace_in_memory(
+    workspace: &ProductWorkspace,
+    scope: &SearchScope,
+    query: &str,
+    filter: &SearchFilter,
+    limit: usize,
+    grouped_by_record: bool,
+) -> Result<Vec<Evidence>, ProductError> {
+    workspace.validate_scope(scope)?;
+    if limit == 0 || filter.is_unsatisfiable() {
+        return Ok(Vec::new());
+    }
+    let scope_id = match scope {
+        SearchScope::All => None,
+        SearchScope::Record(id) => Some(id.as_str()),
+    };
+    let mut index = WorkspaceSearchIndex::default();
+    if let Some(id) = scope_id {
+        if let Some(record) = workspace.record(id).filter(|r| r.is_live()) {
+            index.upsert_spine_with_metadata(
+                id,
+                &record.title,
+                &record.aggregate.spine,
+                record.aggregate.created_at_epoch_sec,
+                record.mode.as_str(),
+            );
+        }
+    } else {
+        for (id, record) in workspace.records() {
+            if record.is_live() {
+                index.upsert_spine_with_metadata(
+                    id,
+                    &record.title,
+                    &record.aggregate.spine,
+                    record.aggregate.created_at_epoch_sec,
+                    record.mode.as_str(),
+                );
+            }
+        }
+    }
+    let fetch_limit = if grouped_by_record { usize::MAX } else { limit };
+    let hits = index.search_scoped_filtered(
+        scope_id,
+        query,
+        filter,
+        fetch_limit,
+        ScoringMode::default(),
+    );
+    let mut out = Vec::with_capacity(limit.min(hits.len()));
+    let mut seen_records = BTreeSet::new();
+    for hit in hits {
+        if grouped_by_record && !seen_records.insert(hit.record_id.clone()) {
+            continue;
+        }
+        out.push(workspace.resolve_live_source(&SourceRef {
+            record_id: hit.record_id,
+            segment_id: hit.segment_id,
+        })?);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 impl ProductStore {
     /// Opens an existing SQLite workspace, auto-migrating legacy `product-workspace.json`
     /// with crash-safe backup and parity verification. Corrupt data is never replaced.
@@ -366,6 +451,24 @@ impl ProductStore {
     #[must_use]
     pub fn fts_self_heal_count(&self) -> u64 {
         self.backend.fts_self_heal_count()
+    }
+
+    /// Returns how many times idle `FTS5('optimize')` maintenance has completed on this workspace.
+    #[must_use]
+    pub fn fts_optimize_count(&self) -> u64 {
+        self.backend.fts_optimize_count()
+    }
+
+    /// Executes low-frequency `FTS5('optimize')` maintenance when accumulated FTS write activity
+    /// and cooldown thresholds are met. Safe to call repeatedly from idle retention hooks.
+    pub fn maybe_optimize_fts_idle(
+        &self,
+        now_epoch_sec: u64,
+    ) -> Result<FtsOptimizeReceipt, StoreError> {
+        if self.uncertain {
+            return Err(StoreError::Unavailable);
+        }
+        self.backend.maybe_optimize_fts_idle(now_epoch_sec)
     }
 
     /// Returns a zero-copy view of committed scalar, configuration, item, and Ask state.
@@ -587,27 +690,59 @@ impl ProductStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<Evidence>, ProductError> {
+        self.search_filtered(scope, query, &SearchFilter::default(), limit)
+    }
+
+    /// Searches live recording evidence with optional structured metadata filters (`date_from`,
+    /// `date_to`, `speaker`, `mode`) pushed down into SQLite or applied identically in memory.
+    pub fn search_filtered(
+        &self,
+        scope: &SearchScope,
+        query: &str,
+        filter: &SearchFilter,
+        limit: usize,
+    ) -> Result<Vec<Evidence>, ProductError> {
         self.validate_scope_headers(scope)?;
+        if limit == 0 || filter.is_unsatisfiable() {
+            return Ok(Vec::new());
+        }
         if self.uncertain {
             let workspace = self
                 .materialize_workspace()
                 .map_err(|_| ProductError::InvalidPersistedState)?;
-            return workspace.search(scope, query, limit);
+            return search_workspace_in_memory(&workspace, scope, query, filter, limit, false);
         }
         if let SearchScope::Record(id) = scope {
             let header = self.headers.get(id).ok_or(ProductError::UnknownRecord)?;
+            if !filter.matches_record(header.created_at_epoch_sec(), Some(header.mode().as_str())) {
+                return Ok(Vec::new());
+            }
             let record = self
                 .load_record_arc(id)
                 .map_err(|_| ProductError::InvalidPersistedState)?
                 .ok_or(ProductError::UnknownRecord)?;
-            let shell =
-                self.meta
-                    .fork_with_records([(id.clone(), record, header.record_version())]);
-            return shell.search(scope, query, limit);
+            let mut index = WorkspaceSearchIndex::default();
+            index.upsert_spine_with_metadata(
+                id,
+                &record.title,
+                &record.aggregate.spine,
+                record.aggregate.created_at_epoch_sec,
+                record.mode.as_str(),
+            );
+            return index
+                .search_scoped_filtered(Some(id), query, filter, limit, ScoringMode::default())
+                .into_iter()
+                .map(|hit| {
+                    self.resolve_live_source(&SourceRef {
+                        record_id: hit.record_id,
+                        segment_id: hit.segment_id,
+                    })
+                })
+                .collect();
         }
         let hits = self
             .backend
-            .search_hits(query, limit)
+            .search_hits_filtered(query, filter, limit)
             .map_err(|_| ProductError::InvalidPersistedState)?;
         hits.into_iter()
             .map(|hit| {
@@ -626,28 +761,36 @@ impl ProductStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<Evidence>, ProductError> {
-        if limit == 0 {
+        self.search_records_grouped_filtered(query, &SearchFilter::default(), limit)
+    }
+
+    /// Searches live recordings with optional structured filters, returning at most one highest-ranked
+    /// segment per recording.
+    pub fn search_records_grouped_filtered(
+        &self,
+        query: &str,
+        filter: &SearchFilter,
+        limit: usize,
+    ) -> Result<Vec<Evidence>, ProductError> {
+        if limit == 0 || filter.is_unsatisfiable() {
             return Ok(Vec::new());
         }
         if self.uncertain {
             let workspace = self
                 .materialize_workspace()
                 .map_err(|_| ProductError::InvalidPersistedState)?;
-            let mut seen = BTreeSet::new();
-            let mut grouped = Vec::with_capacity(limit);
-            for item in workspace.search(&SearchScope::All, query, usize::MAX)? {
-                if seen.insert(item.source.record_id.clone()) {
-                    grouped.push(item);
-                    if grouped.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            return Ok(grouped);
+            return search_workspace_in_memory(
+                &workspace,
+                &SearchScope::All,
+                query,
+                filter,
+                limit,
+                true,
+            );
         }
         let hits = self
             .backend
-            .search_hits_grouped(query, limit)
+            .search_hits_grouped_filtered(query, filter, limit)
             .map_err(|_| ProductError::InvalidPersistedState)?;
         hits.into_iter()
             .map(|hit| {
@@ -668,6 +811,19 @@ impl ProductStore {
         now: u64,
         local: bool,
     ) -> Result<Option<AskRequest>, StoreError> {
+        self.begin_ask_filtered(scope, question, &SearchFilter::default(), now, local)
+    }
+
+    /// Starts a durable Ask narrowed by optional structured filters (`date_from`, `date_to`,
+    /// `speaker`, `mode`) pushed down into SQLite or applied identically to single-record scope.
+    pub fn begin_ask_filtered(
+        &mut self,
+        scope: SearchScope,
+        question: &str,
+        filter: &SearchFilter,
+        now: u64,
+        local: bool,
+    ) -> Result<Option<AskRequest>, StoreError> {
         if self.uncertain {
             return Err(StoreError::Unavailable);
         }
@@ -682,23 +838,72 @@ impl ProductStore {
                 let arc = self
                     .load_record_arc(id)?
                     .ok_or(StoreError::Domain(ProductError::UnknownRecord))?;
-                let mut candidate = self.meta.fork_with_records([(id.clone(), arc, ver)]);
-                let request = candidate.begin_ask(scope, question, now)?;
-                (candidate, request)
+                if filter.is_empty() {
+                    let mut candidate = self.meta.fork_with_records([(id.clone(), arc, ver)]);
+                    let request = candidate.begin_ask(scope, question, now)?;
+                    (candidate, request)
+                } else {
+                    let record_matches = !filter.is_unsatisfiable()
+                        && filter.matches_record(
+                            header.created_at_epoch_sec(),
+                            Some(header.mode().as_str()),
+                        );
+                    let stats = self.ask_scope_stats_filtered(Some(id), filter);
+                    let hits = if record_matches {
+                        let mut index = WorkspaceSearchIndex::default();
+                        index.upsert_spine_with_metadata(
+                            id,
+                            &arc.title,
+                            &arc.aggregate.spine,
+                            arc.aggregate.created_at_epoch_sec,
+                            arc.mode.as_str(),
+                        );
+                        let mut direct = index.search_scoped_filtered(
+                            Some(id),
+                            question,
+                            filter,
+                            ASK_TOP_K_LIMIT,
+                            ScoringMode::default(),
+                        );
+                        if let Some(expanded_q) = self.meta.followup_query(&scope, question) {
+                            let expanded = index.search_scoped_filtered(
+                                Some(id),
+                                &expanded_q,
+                                filter,
+                                ASK_TOP_K_LIMIT,
+                                ScoringMode::default(),
+                            );
+                            merge_ask_hits(&mut direct, expanded)
+                        } else {
+                            direct
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let mut candidate = self.meta.fork_with_records([(id.clone(), arc, ver)]);
+                    let request = candidate.begin_ask_with_hits(
+                        scope,
+                        question,
+                        now,
+                        stats,
+                        |rid| self.headers.get(rid).is_some_and(RecordHeader::is_live),
+                        hits,
+                    )?;
+                    (candidate, request)
+                }
             }
             SearchScope::All => {
-                let stats = self.ask_scope_stats_all();
-                let mut direct = self.backend.search_hits(question, ASK_TOP_K_LIMIT)?;
+                let stats = self.ask_scope_stats_filtered(None, filter);
+                let mut direct = self
+                    .backend
+                    .search_hits_filtered(question, filter, ASK_TOP_K_LIMIT)?;
                 let hits = if let Some(expanded_q) = self.meta.followup_query(&scope, question) {
-                    let expanded = self.backend.search_hits(&expanded_q, ASK_TOP_K_LIMIT)?;
-                    let mut merged = Vec::with_capacity(direct.len() + expanded.len());
-                    let mut iter = direct.drain(..);
-                    if let Some(best_direct) = iter.next() {
-                        merged.push(best_direct);
-                    }
-                    merged.extend(expanded);
-                    merged.extend(iter);
-                    merged
+                    let expanded = self.backend.search_hits_filtered(
+                        &expanded_q,
+                        filter,
+                        ASK_TOP_K_LIMIT,
+                    )?;
+                    merge_ask_hits(&mut direct, expanded)
                 } else {
                     direct
                 };
@@ -1216,11 +1421,15 @@ impl ProductStore {
         Ok(())
     }
 
-    fn ask_scope_stats_all(&self) -> AskScope {
+    fn ask_scope_stats_filtered(&self, record_id: Option<&str>, filter: &SearchFilter) -> AskScope {
         let mut with_text = 0usize;
         let mut without_text = 0usize;
         let mut processing = 0usize;
-        for header in self.headers.values().filter(|h| h.is_live()) {
+        for header in self.headers.values().filter(|h| {
+            h.is_live()
+                && record_id.is_none_or(|wanted| h.id() == wanted)
+                && filter.matches_record(h.created_at_epoch_sec(), Some(h.mode().as_str()))
+        }) {
             if header.segment_count() > 0 {
                 with_text += 1;
             } else {
@@ -1474,5 +1683,179 @@ mod tests {
                 .unwrap();
         });
         assert_eq!(store.state().revision, revision);
+    }
+
+    #[test]
+    fn structured_filter_pushdown_covers_date_speaker_mode_ask_title_and_uncertain_fallback() {
+        use koe_client_base::fault_injection::arm_fs_fault;
+        use koe_engine::domain::SegmentId;
+        use koe_engine::product::RecordMode;
+
+        let dir = TempDir::new();
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        store
+            .transact(|w| {
+                w.insert_record("r-meet-early".into(), "星辰架构评审".into(), RecordOrigin::Microphone, 0, 1_700_000_000, 20_000)?;
+                w.set_record_mode("r-meet-early", RecordMode::Meeting)?;
+                let m1 = w.append_transcript("r-meet-early", "量子网关预算确认通过", 0, 3_000, "qwen")?;
+                w.set_segment_speaker(&SourceRef { record_id: "r-meet-early".into(), segment_id: m1 }, Some("Alice"))?;
+                let m2 = w.append_transcript("r-meet-early", "普通跟进说明无关键词", 3_000, 6_000, "qwen")?;
+                w.set_segment_speaker(&SourceRef { record_id: "r-meet-early".into(), segment_id: m2 }, Some("Bob"))?;
+
+                w.insert_record("r-quick-mid".into(), "日常随记".into(), RecordOrigin::Note, 0, 1_710_000_000, 20_000)?;
+                w.set_record_mode("r-quick-mid", RecordMode::QuickNote)?;
+                let q1 = w.append_transcript("r-quick-mid", "量子网关预算二次核对", 0, 3_000, "qwen")?;
+                w.set_segment_speaker(&SourceRef { record_id: "r-quick-mid".into(), segment_id: q1 }, Some("Alice"))?;
+
+                w.insert_record("r-allday-late".into(), "全天记录".into(), RecordOrigin::Bean, 0, 1_720_000_000, 20_000)?;
+                w.set_record_mode("r-allday-late", RecordMode::AllDay)?;
+                let a1 = w.append_transcript("r-allday-late", "Alice之前说量子网关预算需要复查", 0, 3_000, "qwen")?;
+                w.set_segment_speaker(&SourceRef { record_id: "r-allday-late".into(), segment_id: a1 }, Some("Carol"))?;
+
+                for i in 0..300u64 {
+                    let id = format!("r-bulk-{i:03}");
+                    w.insert_record(id.clone(), format!("批量会议 {i}"), RecordOrigin::Microphone, 0, 1_730_000_000 + i * 60, 10_000)?;
+                    w.set_record_mode(&id, RecordMode::Meeting)?;
+                    let seg = w.append_transcript(&id, "常规例会量子网关同步", 0, 2_000, "qwen")?;
+                    w.set_segment_speaker(&SourceRef { record_id: id, segment_id: seg }, Some("Dave"))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let mode_and_speaker = SearchFilter { mode: Some("meeting".into()), speaker: Some("alice".into()), ..SearchFilter::default() };
+        let hits = store.search_filtered(&SearchScope::All, "量子网关", &mode_and_speaker, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source.record_id, "r-meet-early");
+        assert_eq!(hits[0].source.segment_id, SegmentId::new(1).unwrap());
+
+        let spk_ids: BTreeSet<String> = store
+            .search_filtered(&SearchScope::All, "量子网关", &SearchFilter { speaker: Some("Alice".into()), ..SearchFilter::default() }, 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.source.record_id)
+            .collect();
+        assert_eq!(spk_ids, BTreeSet::from(["r-meet-early".to_string(), "r-quick-mid".to_string()]));
+
+        let date_hits = store
+            .search_records_grouped_filtered("量子网关", &SearchFilter { date_from: Some(1_705_000_000), date_to: Some(1_715_000_000), ..SearchFilter::default() }, 10)
+            .unwrap();
+        assert_eq!(date_hits.len(), 1);
+        assert_eq!(date_hits[0].source.record_id, "r-quick-mid");
+
+        let title_hits = store
+            .search_filtered(&SearchScope::All, "星辰架构评审", &SearchFilter { speaker: Some("Bob".into()), ..SearchFilter::default() }, 10)
+            .unwrap();
+        assert_eq!(title_hits.len(), 1);
+        assert_eq!(title_hits[0].source.record_id, "r-meet-early");
+        assert_eq!(title_hits[0].source.segment_id, SegmentId::new(2).unwrap());
+        assert!(store.search_filtered(&SearchScope::All, "星辰架构评审", &SearchFilter { speaker: Some("Carol".into()), ..SearchFilter::default() }, 10).unwrap().is_empty());
+
+        let broad_hits = store
+            .search_filtered(&SearchScope::All, "量子网关", &SearchFilter { mode: Some("meeting".into()), speaker: Some("Dave".into()), date_from: Some(1_730_000_000), date_to: Some(1_740_000_000) }, 10)
+            .unwrap();
+        assert_eq!(broad_hits.len(), 10);
+        assert!(broad_hits.iter().all(|h| h.source.record_id.starts_with("r-bulk-")));
+        assert!(store.search_filtered(&SearchScope::Record("r-meet-early".into()), "量子网关", &SearchFilter { mode: Some("quick_note".into()), ..SearchFilter::default() }, 10).unwrap().is_empty());
+
+        let ask_req = store
+            .begin_ask_filtered(
+                SearchScope::All,
+                "量子网关预算怎么样了？",
+                &SearchFilter { date_from: Some(1_705_000_000), date_to: Some(1_715_000_000), speaker: Some("Alice".into()), mode: Some("quick_note".into()) },
+                1_750_000_000,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(ask_req.source_text.contains("量子网关预算二次核对"));
+        assert!(!ask_req.source_text.contains("预算确认通过"));
+        store.complete_ask(ask_req.operation, "已完成二次核对 [S1]。").unwrap();
+        assert!(store.begin_ask_filtered(SearchScope::Record("r-meet-early".into()), "量子网关预算", &SearchFilter { mode: Some("all_day".into()), ..SearchFilter::default() }, 1_750_000_010, false).unwrap().is_none());
+
+        let _fault = arm_fs_fault(FsFaultPoint::StoreDirSync, 0, "uncertain filtered search");
+        assert!(matches!(store.transact_record("r-quick-mid", |w| w.rename_record("r-quick-mid", "未确认标题")), Err(StoreError::CommitUncertain(_))));
+        drop(_fault);
+        let uncertain_hits = store.search_filtered(&SearchScope::All, "量子网关", &mode_and_speaker, 10).unwrap();
+        assert_eq!(uncertain_hits.len(), 1);
+        assert_eq!(uncertain_hits[0].source.record_id, "r-meet-early");
+    }
+
+    #[test]
+    fn idle_fts_optimize_respects_threshold_cooldown_idempotency_and_integrity() {
+        let dir = TempDir::new();
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        let t0 = 1_800_000_000u64;
+        assert_eq!(store.fts_optimize_count(), 0);
+        assert!(!store.maybe_optimize_fts_idle(t0).unwrap().optimized);
+
+        store
+            .transact(|w| {
+                w.insert_record("opt-seed".into(), "opt-seed".into(), RecordOrigin::Note, 0, t0, 100_000)?;
+                for i in 0..10u64 {
+                    w.append_transcript("opt-seed", &format!("小批量写入 {i}"), i * 100, i * 100 + 50, "manual")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let below = store.maybe_optimize_fts_idle(t0).unwrap();
+        assert!(!below.optimized && below.pending_writes_before < FTS_OPTIMIZE_WRITE_THRESHOLD);
+
+        store
+            .transact(|w| {
+                for i in 10..150u64 {
+                    w.append_transcript("opt-seed", &format!("增量写入第{i}段 量子检索优化验证"), i * 100, i * 100 + 50, "manual")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(!store.maybe_optimize_fts_idle(0).unwrap().optimized);
+        let first_opt = store.maybe_optimize_fts_idle(t0).unwrap();
+        assert!(first_opt.optimized && first_opt.pending_writes_before >= FTS_OPTIMIZE_WRITE_THRESHOLD && first_opt.optimize_count == 1);
+        let repeat = store.maybe_optimize_fts_idle(t0 + 60).unwrap();
+        assert!(!repeat.optimized && repeat.pending_writes_before == 0 && repeat.optimize_count == 1);
+
+        store
+            .transact(|w| {
+                for i in 150..300u64 {
+                    w.append_transcript("opt-seed", &format!("冷却期内写入第{i}段 量子检索"), i * 100, i * 100 + 50, "manual")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert!(!store.maybe_optimize_fts_idle(t0 + FTS_OPTIMIZE_COOLDOWN_SEC - 1).unwrap().optimized);
+        let second_opt = store.maybe_optimize_fts_idle(t0 + FTS_OPTIMIZE_COOLDOWN_SEC).unwrap();
+        assert!(second_opt.optimized && second_opt.optimize_count == 2);
+        drop(store);
+
+        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute_batch(
+            "INSERT INTO record_search_fts(record_search_fts) VALUES('integrity-check');
+             INSERT INTO record_title_fts(record_title_fts) VALUES('integrity-check');",
+        )
+        .unwrap();
+        drop(conn);
+
+        let reopened = ProductStore::open(&dir.0).unwrap();
+        assert_eq!(reopened.fts_optimize_count(), 2);
+        assert!(!reopened.search(&SearchScope::All, "量子检索优化验证", 10).unwrap().is_empty());
+        drop(reopened);
+
+        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute("DROP TABLE fts_maintenance_meta", []).unwrap();
+        drop(conn);
+        let mut legacy = ProductStore::open(&dir.0).unwrap();
+        assert_eq!(legacy.fts_optimize_count(), 0);
+        assert!(!legacy.maybe_optimize_fts_idle(t0 + 100_000).unwrap().optimized);
+        legacy
+            .transact(|w| {
+                for i in 300..440u64 {
+                    w.append_transcript("opt-seed", &format!("遗留升级第{i}段"), i * 100, i * 100 + 50, "manual")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let upgraded = legacy.maybe_optimize_fts_idle(t0 + 100_000).unwrap();
+        assert!(upgraded.optimized && upgraded.optimize_count == 1);
     }
 }

@@ -649,6 +649,162 @@ struct IndexedRecord {
     terms: Vec<Term>,
     title_length: u32,
     title_terms: Vec<Term>,
+    created_at_epoch_sec: Option<u64>,
+    mode: Option<Arc<str>>,
+    speakers: BTreeMap<SegmentId, Arc<str>>,
+}
+
+fn strip_speaker_colons_ref(raw: &str) -> &str {
+    let mut normalized = raw.trim();
+    while let Some(stripped) = normalized.strip_suffix([':', '：']) {
+        normalized = stripped.trim();
+    }
+    normalized
+}
+
+/// Optional structured filters for narrowing workspace search and Ask retrieval.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchFilter {
+    /// Inclusive lower bound on recording creation timestamp in Unix epoch seconds.
+    pub date_from: Option<u64>,
+    /// Inclusive upper bound on recording creation timestamp in Unix epoch seconds.
+    pub date_to: Option<u64>,
+    /// Optional speaker label filter matched against segment speakers (ASCII case-insensitive).
+    pub speaker: Option<String>,
+    /// Optional recording workspace mode slug (`"quick_note"`, `"all_day"`, or `"meeting"`).
+    pub mode: Option<String>,
+}
+
+impl SearchFilter {
+    /// Returns the trimmed, colon-stripped speaker filter if present and non-empty.
+    #[must_use]
+    pub fn normalized_speaker(&self) -> Option<&str> {
+        self.speaker
+            .as_deref()
+            .map(strip_speaker_colons_ref)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the trimmed mode slug filter if present and non-empty.
+    #[must_use]
+    pub fn normalized_mode(&self) -> Option<&str> {
+        self.mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns `true` when no filter constraints are active.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.date_from.is_none()
+            && self.date_to.is_none()
+            && self.normalized_speaker().is_none()
+            && self.normalized_mode().is_none()
+    }
+
+    /// Returns `true` when any record-level filter (`date_from`, `date_to`, `mode`) is active.
+    #[must_use]
+    pub fn has_record_filters(&self) -> bool {
+        self.date_from.is_some() || self.date_to.is_some() || self.normalized_mode().is_some()
+    }
+
+    /// Returns `true` when the date bounds are inverted (`date_from > date_to`).
+    #[must_use]
+    pub const fn is_unsatisfiable(&self) -> bool {
+        matches!((self.date_from, self.date_to), (Some(from), Some(to)) if from > to)
+    }
+
+    /// Checks whether a recording timestamp matches `date_from`/`date_to` bounds.
+    #[must_use]
+    pub fn matches_timestamp(&self, timestamp: Option<u64>) -> bool {
+        if self.is_unsatisfiable() {
+            return false;
+        }
+        if self.date_from.is_none() && self.date_to.is_none() {
+            return true;
+        }
+        let Some(ts) = timestamp else {
+            return false;
+        };
+        self.date_from.is_none_or(|from| ts >= from) && self.date_to.is_none_or(|to| ts <= to)
+    }
+
+    /// Checks whether a recording's timestamp and mode satisfy the record-level filters.
+    #[must_use]
+    pub fn matches_record(&self, created_at_epoch_sec: u64, mode: Option<&str>) -> bool {
+        self.matches_record_optional(Some(created_at_epoch_sec), mode)
+    }
+
+    /// Checks whether optional recording metadata satisfies the record-level filters.
+    #[must_use]
+    pub fn matches_record_optional(
+        &self,
+        created_at_epoch_sec: Option<u64>,
+        mode: Option<&str>,
+    ) -> bool {
+        if !self.matches_timestamp(created_at_epoch_sec) {
+            return false;
+        }
+        if let Some(wanted_mode) = self.normalized_mode() {
+            if !mode.is_some_and(|actual| actual.trim().eq_ignore_ascii_case(wanted_mode)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Checks whether a segment speaker label satisfies the optional speaker filter.
+    #[must_use]
+    pub fn matches_speaker(&self, speaker: Option<&str>) -> bool {
+        let Some(wanted) = self.normalized_speaker() else {
+            return true;
+        };
+        speaker
+            .map(strip_speaker_colons_ref)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|actual| actual.eq_ignore_ascii_case(wanted))
+    }
+
+    /// Checks whether a segment satisfies all active filters.
+    #[must_use]
+    pub fn matches_segment(
+        &self,
+        created_at_epoch_sec: u64,
+        mode: Option<&str>,
+        speaker: Option<&str>,
+    ) -> bool {
+        self.matches_record(created_at_epoch_sec, mode) && self.matches_speaker(speaker)
+    }
+}
+
+/// Structured search request combining query text with optional metadata filters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchQuery {
+    /// Natural-language or keyword search query text.
+    pub text: String,
+    /// Optional structured metadata filters.
+    pub filter: SearchFilter,
+}
+
+impl SearchQuery {
+    /// Creates an unfiltered [`SearchQuery`].
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            filter: SearchFilter::default(),
+        }
+    }
+
+    /// Creates a [`SearchQuery`] with structured filters.
+    #[must_use]
+    pub fn with_filter(text: impl Into<String>, filter: SearchFilter) -> Self {
+        Self {
+            text: text.into(),
+            filter,
+        }
+    }
 }
 
 /// Ranked hit in an incremental workspace search.
@@ -718,6 +874,28 @@ impl WorkspaceSearchIndex {
         self.upsert_transcript_iter(record_id, title, spine.iter());
     }
 
+    /// Indexes transcript text, speaker labels, and recording metadata for filtered search.
+    pub fn upsert_spine_with_metadata(
+        &mut self,
+        record_id: &str,
+        title: &str,
+        spine: &UtteranceSpine,
+        created_at_epoch_sec: u64,
+        mode: &str,
+    ) {
+        self.upsert_transcript_iter(record_id, title, spine.iter());
+        self.set_record_metadata(record_id, created_at_epoch_sec, mode);
+    }
+
+    /// Attaches recording creation timestamp and mode slug metadata to an indexed record.
+    pub fn set_record_metadata(&mut self, record_id: &str, created_at_epoch_sec: u64, mode: &str) {
+        if let Some(record) = self.records.get_mut(record_id) {
+            record.created_at_epoch_sec = Some(created_at_epoch_sec);
+            let trimmed = mode.trim();
+            record.mode = (!trimmed.is_empty()).then(|| Arc::from(trimmed));
+        }
+    }
+
     /// Indexes transcript text and its speaker labels, with a separate record title.
     pub fn upsert_transcript(
         &mut self,
@@ -734,15 +912,27 @@ impl WorkspaceSearchIndex {
         title: &str,
         segments: impl IntoIterator<Item = &'a UtteranceSegment>,
     ) {
-        let documents: Vec<_> = segments
-            .into_iter()
-            .map(|segment| (segment.id, transcript_text(segment)))
-            .collect();
+        let mut documents = Vec::new();
+        let mut speakers = BTreeMap::new();
+        for segment in segments {
+            if let Some(spk) = segment
+                .speaker
+                .as_deref()
+                .map(strip_speaker_colons_ref)
+                .filter(|s| !s.is_empty())
+            {
+                speakers.insert(segment.id, Arc::from(spk));
+            }
+            documents.push((segment.id, transcript_text(segment)));
+        }
         let borrowed: Vec<_> = documents
             .iter()
             .map(|(id, text)| (*id, text.as_ref()))
             .collect();
         self.upsert_titled_record(record_id, title, &borrowed);
+        if let Some(record) = self.records.get_mut(record_id) {
+            record.speakers = speakers;
+        }
     }
 
     /// Synchronizes an indexed record between two snapshots, appending suffixes when possible.
@@ -835,6 +1025,14 @@ impl WorkspaceSearchIndex {
             return false;
         }
         for &segment in &suffix {
+            if let Some(spk) = segment
+                .speaker
+                .as_deref()
+                .map(strip_speaker_colons_ref)
+                .filter(|s| !s.is_empty())
+            {
+                record.speakers.insert(segment.id, Arc::from(spk));
+            }
             let (length, cjk, latin) = document_terms(&transcript_text(segment));
             record.lengths.insert(segment.id, length);
             record.total_chars += u64::from(length);
@@ -928,6 +1126,9 @@ impl WorkspaceSearchIndex {
                 terms,
                 title_length: 0,
                 title_terms: Vec::new(),
+                created_at_epoch_sec: None,
+                mode: None,
+                speakers: BTreeMap::new(),
             },
         );
     }
@@ -1128,6 +1329,201 @@ impl WorkspaceSearchIndex {
         }
 
         hits.extend(scores.into_iter().filter(|(_, score)| *score > 0.0));
+        let order = |(a_key, a_score): &((&str, SegmentId), f64),
+                     (b_key, b_score): &((&str, SegmentId), f64)| {
+            b_score
+                .partial_cmp(a_score)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a_key.cmp(b_key))
+        };
+        if hits.len() > limit {
+            hits.select_nth_unstable_by(limit, order);
+            hits.truncate(limit);
+        }
+        hits.sort_unstable_by(order);
+        hits.into_iter()
+            .map(|((id, segment_id), score)| WorkspaceSearchHit {
+                record_id: id.to_owned(),
+                segment_id,
+                score,
+            })
+            .collect()
+    }
+
+    /// Searches the whole workspace or one record with structured metadata filters applied.
+    #[must_use]
+    pub fn search_scoped_filtered(
+        &self,
+        scope_record_id: Option<&str>,
+        query: &str,
+        filter: &SearchFilter,
+        limit: usize,
+        mode: ScoringMode,
+    ) -> Vec<WorkspaceSearchHit> {
+        if filter.is_empty() {
+            return self.search_scoped(scope_record_id, query, limit, mode);
+        }
+        if limit == 0 || filter.is_unsatisfiable() {
+            return Vec::new();
+        }
+        let (cjk, latin) = extract_query_terms(query);
+        if cjk.is_empty() && latin.is_empty() {
+            return Vec::new();
+        }
+
+        let mut eligible_records: BTreeMap<&str, &IndexedRecord> = BTreeMap::new();
+        let mut doc_count = 0usize;
+        let mut total_chars = 0u64;
+        let mut title_count = 0usize;
+        let mut total_title_chars = 0u64;
+        let mut first_eligible_seg: BTreeMap<&str, SegmentId> = BTreeMap::new();
+
+        let inspect_record = |record: &IndexedRecord| -> Option<(usize, u64, SegmentId)> {
+            if !filter.matches_record_optional(record.created_at_epoch_sec, record.mode.as_deref())
+            {
+                return None;
+            }
+            let mut seg_count = 0usize;
+            let mut chars = 0u64;
+            let mut first = None;
+            for (&seg_id, &len) in &record.lengths {
+                let speaker = record.speakers.get(&seg_id).map(Arc::as_ref);
+                if filter.matches_speaker(speaker) {
+                    seg_count += 1;
+                    chars += u64::from(len);
+                    if first.is_none() {
+                        first = Some(seg_id);
+                    }
+                }
+            }
+            first.map(|seg_id| (seg_count, chars, seg_id))
+        };
+
+        if let Some(id) = scope_record_id {
+            if let Some((key, record)) = self.records.get_key_value(id) {
+                if let Some((segs, chars, first)) = inspect_record(record) {
+                    eligible_records.insert(key.as_ref(), record);
+                    first_eligible_seg.insert(key.as_ref(), first);
+                    doc_count = segs;
+                    total_chars = chars;
+                    title_count = 1;
+                    total_title_chars = u64::from(record.title_length);
+                }
+            }
+        } else {
+            for (key, record) in &self.records {
+                if let Some((segs, chars, first)) = inspect_record(record) {
+                    eligible_records.insert(key.as_ref(), record);
+                    first_eligible_seg.insert(key.as_ref(), first);
+                    doc_count += segs;
+                    total_chars += chars;
+                    title_count += 1;
+                    total_title_chars += u64::from(record.title_length);
+                }
+            }
+        }
+
+        if doc_count == 0 {
+            return Vec::new();
+        }
+
+        let n = doc_count as f64;
+        let avgdl = (total_chars as f64 / n).max(1.0);
+        let title_n = title_count as f64;
+        let avg_title_len = (total_title_chars as f64 / title_n).max(1.0);
+        let mut scores = BTreeMap::<(&str, SegmentId), f64>::new();
+        let mut title_scores = BTreeMap::<&str, f64>::new();
+
+        for term in cjk
+            .into_iter()
+            .map(Term::Cjk)
+            .chain(latin.into_iter().map(Term::Latin))
+        {
+            if let Some(postings) = self.title_postings.get(&term) {
+                if let Some(id) = scope_record_id {
+                    if let Some((&tf, &record)) = postings.get(id).zip(eligible_records.get(id)) {
+                        let length = record.title_length;
+                        *title_scores.entry(id).or_default() +=
+                            term_score(mode, 2.0_f64.ln(), tf, length, f64::from(length).max(1.0));
+                    }
+                } else {
+                    let df = postings
+                        .keys()
+                        .filter(|id| eligible_records.contains_key(id.as_ref()))
+                        .count();
+                    if df > 0 {
+                        let idf = (1.0 + title_n / df as f64).ln();
+                        for (id, &tf) in postings {
+                            if let Some(&record) = eligible_records.get(id.as_ref()) {
+                                *title_scores.entry(id.as_ref()).or_default() +=
+                                    term_score(mode, idf, tf, record.title_length, avg_title_len);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some(list) = self.postings.get(&term) else {
+                continue;
+            };
+            let mut matched_entries: Vec<(&str, SegmentId, u16, u32)> = Vec::new();
+            if let Some(id) = scope_record_id {
+                if let Some((postings, &record)) =
+                    list.records.get(id).zip(eligible_records.get(id))
+                {
+                    for &(seg_id, tf) in postings {
+                        let speaker = record.speakers.get(&seg_id).map(Arc::as_ref);
+                        if filter.matches_speaker(speaker) {
+                            if let Some(&len) = record.lengths.get(&seg_id) {
+                                matched_entries.push((id, seg_id, tf, len));
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (id, postings) in &list.records {
+                    let Some(&record) = eligible_records.get(id.as_ref()) else {
+                        continue;
+                    };
+                    for &(seg_id, tf) in postings {
+                        let speaker = record.speakers.get(&seg_id).map(Arc::as_ref);
+                        if filter.matches_speaker(speaker) {
+                            if let Some(&len) = record.lengths.get(&seg_id) {
+                                matched_entries.push((id.as_ref(), seg_id, tf, len));
+                            }
+                        }
+                    }
+                }
+            }
+            if matched_entries.is_empty() {
+                continue;
+            }
+            let idf = (1.0 + n / matched_entries.len() as f64).ln();
+            for (id, seg_id, tf, len) in matched_entries {
+                *scores.entry((id, seg_id)).or_default() += term_score(mode, idf, tf, len, avgdl);
+            }
+        }
+
+        for (id, title_score) in title_scores {
+            if title_score <= 0.0 {
+                continue;
+            }
+            let Some(&first) = first_eligible_seg.get(id) else {
+                continue;
+            };
+            let mut best = (first, 0.0);
+            for (&(hit_record, segment), &score) in scores.range((id, first)..) {
+                if hit_record != id {
+                    break;
+                }
+                if score > best.1 {
+                    best = (segment, score);
+                }
+            }
+            *scores.entry((id, best.0)).or_default() += title_score;
+        }
+
+        let mut hits: Vec<_> = scores.into_iter().filter(|(_, score)| *score > 0.0).collect();
         let order = |(a_key, a_score): &((&str, SegmentId), f64),
                      (b_key, b_score): &((&str, SegmentId), f64)| {
             b_score

@@ -1,3 +1,4 @@
+use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone};
 use serde_json::{json, Map, Value};
 
 use super::blocking::{
@@ -7,8 +8,9 @@ use super::blocking::{
 use super::{McpToolCallState, McpToolError};
 use crate::projection;
 use crate::KoeRuntime;
+use koe_engine::context::SearchFilter;
 use koe_engine::product::{
-    ItemKind, RecordOrigin, ReviewState, SearchScope, SourcedItem,
+    ItemKind, RecordMode, RecordOrigin, ReviewState, SearchScope, SourcedItem, SpeakerName,
 };
 
 const MCP_RESPONSE_BYTE_BUDGET: usize = 1_200_000;
@@ -406,6 +408,119 @@ pub(in crate::mcp_surface) fn is_read_tool(name: &str) -> bool {
     )
 }
 
+fn parse_mcp_date_bound(
+    raw: &str,
+    field: &str,
+    tz_offset_secs: i32,
+    end_of_day: bool,
+) -> Result<u64, McpToolError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(McpToolError::invalid_params(format!(
+            "{field} 不能为空，应为 YYYY-MM-DD 或 RFC3339 时间戳"
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    let is_iso_date = trimmed.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+    let timestamp = if is_iso_date {
+        let date = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| {
+            McpToolError::invalid_params(format!("{field} 日期无效，应为 YYYY-MM-DD"))
+        })?;
+        let naive = if end_of_day {
+            date.and_hms_opt(23, 59, 59)
+        } else {
+            date.and_hms_opt(0, 0, 0)
+        }
+        .ok_or_else(|| McpToolError::invalid_params(format!("{field} 日期无效")))?;
+        let tz = FixedOffset::east_opt(tz_offset_secs)
+            .ok_or_else(|| McpToolError::invalid_params("时区偏移无效"))?;
+        tz.from_local_datetime(&naive)
+            .single()
+            .ok_or_else(|| McpToolError::invalid_params(format!("{field} 日期无法解析")))?
+            .timestamp()
+    } else {
+        DateTime::parse_from_rfc3339(trimmed)
+            .map_err(|_| {
+                McpToolError::invalid_params(format!(
+                    "{field} 格式无效，应为 YYYY-MM-DD 或 RFC3339 时间戳"
+                ))
+            })?
+            .timestamp()
+    };
+    u64::try_from(timestamp)
+        .map_err(|_| McpToolError::invalid_params(format!("{field} 早于 1970-01-01 不支持")))
+}
+
+impl KoeRuntime {
+    fn mcp_search_tz_offset_secs(&self) -> i32 {
+        self.env.effective_tz_offset_secs()
+    }
+
+    fn search_evidence_filtered(
+        &self,
+        scope: &SearchScope,
+        query: &str,
+        filter: &SearchFilter,
+        limit: usize,
+    ) -> Result<Vec<koe_engine::product::Evidence>, String> {
+        if filter.is_empty() {
+            self.search_evidence(scope, query, limit)
+        } else {
+            self.store
+                .search_filtered(scope, query, filter, limit)
+                .map_err(|err| err.to_string())
+        }
+    }
+}
+
+fn parse_search_filter(
+    rt: &KoeRuntime,
+    obj: &Map<String, Value>,
+) -> Result<SearchFilter, McpToolError> {
+    let tz_offset = rt.mcp_search_tz_offset_secs();
+    let date_from = match optional_str(obj, "date_from")? {
+        None => None,
+        Some(raw) => Some(parse_mcp_date_bound(raw, "date_from", tz_offset, false)?),
+    };
+    let date_to = match optional_str(obj, "date_to")? {
+        None => None,
+        Some(raw) => Some(parse_mcp_date_bound(raw, "date_to", tz_offset, true)?),
+    };
+    if matches!((date_from, date_to), (Some(from), Some(to)) if from > to) {
+        return Err(McpToolError::invalid_params("date_from 不能晚于 date_to"));
+    }
+    let speaker = match optional_str(obj, "speaker")? {
+        None => None,
+        Some(raw) => Some(
+            SpeakerName::parse(raw)
+                .map_err(|err| McpToolError::invalid_params(err.to_string()))?
+                .as_str()
+                .to_owned(),
+        ),
+    };
+    let mode = match optional_str(obj, "mode")? {
+        None => None,
+        Some(raw) => {
+            let parsed = RecordMode::parse(raw).ok_or_else(|| {
+                McpToolError::invalid_params("无效的 mode 过滤条件，应为 quick_note、all_day 或 meeting")
+            })?;
+            Some(parsed.as_str().to_owned())
+        }
+    };
+    Ok(SearchFilter {
+        date_from,
+        date_to,
+        speaker,
+        mode,
+    })
+}
+
 pub(in crate::mcp_surface) fn call_read_tool(
     rt: &mut KoeRuntime,
     name: &str,
@@ -414,15 +529,27 @@ pub(in crate::mcp_surface) fn call_read_tool(
 ) -> Result<McpToolCallState, McpToolError> {
     match name {
         "search" => {
-            ensure_allowed_keys(obj, &["query", "record_id", "limit"])?;
+            ensure_allowed_keys(
+                obj,
+                &[
+                    "query",
+                    "record_id",
+                    "limit",
+                    "date_from",
+                    "date_to",
+                    "speaker",
+                    "mode",
+                ],
+            )?;
             let query = required_str(obj, "query")?;
             let scope = optional_scope(obj)?;
             let limit = optional_limit(obj, 10)?;
+            let filter = parse_search_filter(rt, obj)?;
             if query.trim().is_empty() {
                 return Ok(McpToolCallState::Completed(Err("请输入搜索内容".into())));
             }
             let result = rt
-                .search_evidence(&scope, query, limit)
+                .search_evidence_filtered(&scope, query, &filter, limit)
                 .map(|evidence| {
                     json!({
                         "query": query,
@@ -1126,5 +1253,174 @@ mod tests {
         assert_eq!(out["metadataTruncated"], true);
         assert_eq!(out["segments"].as_array().unwrap().len(), 1);
         assert_eq!(out["segments"][0]["text"], "first segment");
+    }
+
+    #[test]
+    fn mcp_search_enforces_date_speaker_mode_filters_and_rejects_malformed_inputs() {
+        use crate::observability::env::RuntimeEnv;
+        use crate::processing::credentials::IsolatedCredentials;
+        use koe_engine::product::SourceRef;
+
+        const DAY_JAN_10: u64 = 1_768_032_000; // 2026-01-10T08:00:00Z
+        const DAY_FEB_15: u64 = 1_771_142_400; // 2026-02-15T08:00:00Z
+        const DAY_MAR_20: u64 = 1_774_003_200; // 2026-03-20T10:40:00Z
+
+        let ws = TempWorkspace::new();
+        let env = RuntimeEnv::deterministic(DAY_MAR_20, 7, Some(0));
+        let mut runtime = KoeRuntime::open_with_env(
+            &ws.0,
+            Box::<IsolatedCredentials>::default(),
+            env,
+        )
+        .unwrap();
+
+        runtime
+            .commit(|w| {
+                w.insert_record(
+                    "rec-jan".into(),
+                    "一月架构会议".into(),
+                    RecordOrigin::Microphone,
+                    0,
+                    DAY_JAN_10,
+                    10_000,
+                )?;
+                w.set_record_mode("rec-jan", RecordMode::Meeting)?;
+                let s1 = w.append_transcript("rec-jan", "星河项目预算冻结确认", 0, 2_000, "qwen")?;
+                w.set_segment_speaker(
+                    &SourceRef {
+                        record_id: "rec-jan".into(),
+                        segment_id: s1,
+                    },
+                    Some("Alice"),
+                )?;
+                let s2 = w.append_transcript("rec-jan", "星河项目测试排期同步", 2_000, 4_000, "qwen")?;
+                w.set_segment_speaker(
+                    &SourceRef {
+                        record_id: "rec-jan".into(),
+                        segment_id: s2,
+                    },
+                    Some("Bob"),
+                )?;
+
+                w.insert_record(
+                    "rec-feb".into(),
+                    "二月随心闪记".into(),
+                    RecordOrigin::Note,
+                    0,
+                    DAY_FEB_15,
+                    10_000,
+                )?;
+                w.set_record_mode("rec-feb", RecordMode::QuickNote)?;
+                let f1 = w.append_transcript("rec-feb", "星河项目补充想法", 0, 2_000, "qwen")?;
+                w.set_segment_speaker(
+                    &SourceRef {
+                        record_id: "rec-feb".into(),
+                        segment_id: f1,
+                    },
+                    Some("Alice"),
+                )?;
+
+                w.insert_record(
+                    "rec-mar".into(),
+                    "三月全天切片".into(),
+                    RecordOrigin::Bean,
+                    0,
+                    DAY_MAR_20,
+                    10_000,
+                )?;
+                w.set_record_mode("rec-mar", RecordMode::AllDay)?;
+                let m1 = w.append_transcript(
+                    "rec-mar",
+                    "提到Alice说过星河项目需要注意风险",
+                    0,
+                    2_000,
+                    "qwen",
+                )?;
+                w.set_segment_speaker(
+                    &SourceRef {
+                        record_id: "rec-mar".into(),
+                        segment_id: m1,
+                    },
+                    Some("Carol"),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let call_search = |rt: &mut KoeRuntime, args: Value| -> Vec<String> {
+            match rt.call_mcp_tool_step("search", &args, DAY_MAR_20).unwrap() {
+                McpToolCallState::Completed(Ok(val)) => val["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| format!("{}#{}", s["recordId"].as_str().unwrap(), s["segmentId"].as_str().unwrap()))
+                    .collect(),
+                other => panic!("search failed: {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            call_search(&mut runtime, json!({"query": "星河项目", "mode": "meeting"})),
+            vec!["rec-jan#S1", "rec-jan#S2"]
+        );
+        assert_eq!(
+            call_search(
+                &mut runtime,
+                json!({"query": "星河项目", "mode": "meeting", "speaker": "alice"})
+            ),
+            vec!["rec-jan#S1"]
+        );
+        assert_eq!(
+            call_search(
+                &mut runtime,
+                json!({"query": "星河项目", "speaker": "Alice"})
+            ),
+            vec!["rec-feb#S1", "rec-jan#S1"]
+        );
+        assert_eq!(
+            call_search(
+                &mut runtime,
+                json!({"query": "星河项目", "date_from": "2026-02-01", "date_to": "2026-02-28"})
+            ),
+            vec!["rec-feb#S1"]
+        );
+        assert_eq!(
+            call_search(
+                &mut runtime,
+                json!({
+                    "query": "星河项目",
+                    "date_from": "2026-03-20T00:00:00Z",
+                    "date_to": "2026-03-20T23:59:59Z",
+                    "mode": "all_day",
+                    "speaker": "Carol"
+                })
+            ),
+            vec!["rec-mar#S1"]
+        );
+        assert!(call_search(
+            &mut runtime,
+            json!({"query": "星河项目", "record_id": "rec-jan", "mode": "quick_note"})
+        )
+        .is_empty());
+
+        for bad_args in [
+            json!({"query": "星河", "date_from": "not-a-date"}),
+            json!({"query": "星河", "date_to": "2026-02-30"}),
+            json!({"query": "星河", "date_from": "2026-03-01", "date_to": "2026-02-01"}),
+            json!({"query": "星河", "date_from": "1969-12-31"}),
+            json!({"query": "星河", "date_from": "   "}),
+            json!({"query": "星河", "mode": "unknown_mode"}),
+            json!({"query": "星河", "speaker": "   "}),
+            json!({"query": "星河", "speaker": "bad\nname"}),
+            json!({"query": "星河", "date_from": 12345}),
+        ] {
+            let err = runtime
+                .call_mcp_tool_step("search", &bad_args, DAY_MAR_20)
+                .unwrap_err();
+            assert_eq!(
+                err.code, -32602,
+                "malformed filter {bad_args} must return -32602 invalid_params, got {err:?}"
+            );
+        }
     }
 }

@@ -6,9 +6,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use koe_client_services::product_store::{ProductStore, RecordQuery, WORKSPACE_DB_FILE};
+use koe_client_services::product_store::{
+    ProductStore, RecordQuery, SearchFilter, WORKSPACE_DB_FILE,
+};
 use koe_engine::domain::SegmentId;
-use koe_engine::product::{ItemKind, RecordOrigin, ReviewDecision, SearchScope, SourceRef};
+use koe_engine::product::{
+    ItemKind, RecordMode, RecordOrigin, ReviewDecision, SearchScope, SourceRef,
+};
 
 struct TempWorkspace(PathBuf);
 
@@ -604,5 +608,198 @@ fn fts5_two_stage_10000_records_400000_segments_benchmark() {
     assert!(
         grouped_p50 < 15.0,
         "400k grouped broad search p50 {grouped_p50:.3}ms exceeded 15.0ms budget"
+    );
+}
+
+#[test]
+#[ignore = "run in release mode with --ignored --nocapture"]
+fn fts5_400k_historical_recall_and_filter_pushdown_benchmark() {
+    const RECORDS: usize = 10_000;
+    const SEGMENTS_PER_RECORD: usize = 40;
+    const TOTAL_SEGMENTS: usize = RECORDS * SEGMENTS_PER_RECORD;
+
+    let dir = TempWorkspace::new("10k-400k-history-recall");
+    let seed_start = Instant::now();
+    {
+        let mut store = ProductStore::open(&dir.0).unwrap();
+        store
+            .transact(|w| {
+                for r in 0..RECORDS {
+                    let id = format!("record-{r:05}");
+                    let mode = if r % 10 == 0 {
+                        RecordMode::Meeting
+                    } else if r % 5 == 0 {
+                        RecordMode::AllDay
+                    } else {
+                        RecordMode::QuickNote
+                    };
+                    let created_at = 1_750_000_000 + (r as u64) * 300;
+                    w.insert_record(
+                        id.clone(),
+                        format!("第{r}场例会 季度项目规划"),
+                        RecordOrigin::Note,
+                        0,
+                        created_at,
+                        (SEGMENTS_PER_RECORD as u64) * 5_000,
+                    )?;
+                    w.set_record_mode(&id, mode)?;
+                    for s in 0..SEGMENTS_PER_RECORD {
+                        let text = if r == 100 && s == 5 {
+                            "凤凰计划核心决议：凤凰计划灰度窗口锁定，凤凰计划预算审批全部通过，确认交付节奏。"
+                                .to_string()
+                        } else if r >= 4_500 && s == 0 {
+                            format!(
+                                "第{r}场会议例行进度同步，背景提及凤凰计划排期，讨论常规研发事项 record{r} seg{s}."
+                            )
+                        } else if r == 100 && s == 12 {
+                            "北极星方案最终结论：北极星方案架构定型，北极星方案性能验收通过。".to_string()
+                        } else if r >= 6_000 && s < 3 {
+                            format!(
+                                "第{r}场会议第{s}段常规沟通，顺带提及北极星方案与一般研发进度 record{r} seg{s}."
+                            )
+                        } else {
+                            format!(
+                                "第{r}场会议第{s}段记录：常规进度同步与研发排期讨论 record{r} segment{s} meeting transcript."
+                            )
+                        };
+                        let start_ms = (s as u64) * 5_000;
+                        let seg_id =
+                            w.append_transcript(&id, &text, start_ms, start_ms + 4_500, "qwen")?;
+                        if r == 100 && (s == 5 || s == 12) {
+                            w.set_segment_speaker(
+                                &SourceRef {
+                                    record_id: id.clone(),
+                                    segment_id: seg_id,
+                                },
+                                Some("Alice"),
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        let opt = store.maybe_optimize_fts_idle(1_800_000_000).unwrap();
+        assert!(opt.optimized, "idle FTS optimize should run after 400k seed");
+    }
+    let seed_ms = seed_start.elapsed().as_secs_f64() * 1000.0;
+
+    let store = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(store.hydrated_cache_len(), 0);
+    assert_eq!(store.full_hydration_count(), 0);
+    assert_eq!(store.fts_optimize_count(), 1);
+    println!("seeded {RECORDS} records / {TOTAL_SEGMENTS} segments in {seed_ms:.1}ms");
+
+    let mut recall_5k_samples = Vec::with_capacity(21);
+    let mut recall_5k_rank = None;
+    for _ in 0..21 {
+        let start = Instant::now();
+        let hits = store.search(&SearchScope::All, "凤凰计划", 20).unwrap();
+        recall_5k_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        let rank = hits
+            .iter()
+            .position(|h| h.source.record_id == "record-00100")
+            .map(|i| i + 1);
+        assert!(
+            rank.is_some_and(|r| r <= 5),
+            "record-00100 must rank in Top 5 among 5,501 hits, got rank={rank:?}"
+        );
+        recall_5k_rank = rank;
+    }
+    let (recall_5k_p50, _) = summarize("fts5_400k_historical_recall_5500hits", recall_5k_samples);
+
+    let mut grouped_5k_samples = Vec::with_capacity(21);
+    let mut grouped_5k_rank = None;
+    for _ in 0..21 {
+        let start = Instant::now();
+        let hits = store.search_records_grouped("凤凰计划", 20).unwrap();
+        grouped_5k_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        let rank = hits
+            .iter()
+            .position(|h| h.source.record_id == "record-00100")
+            .map(|i| i + 1);
+        assert!(
+            rank.is_some_and(|r| r <= 5),
+            "grouped record-00100 must rank in Top 5 among 5,501 hits, got rank={rank:?}"
+        );
+        grouped_5k_rank = rank;
+    }
+    let (grouped_5k_p50, _) = summarize(
+        "fts5_400k_historical_recall_5500hits_grouped",
+        grouped_5k_samples,
+    );
+
+    let mut recall_12k_samples = Vec::with_capacity(21);
+    let mut recall_12k_rank = None;
+    for _ in 0..21 {
+        let start = Instant::now();
+        let hits = store.search(&SearchScope::All, "北极星方案", 20).unwrap();
+        recall_12k_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        let rank = hits
+            .iter()
+            .position(|h| h.source.record_id == "record-00100")
+            .map(|i| i + 1);
+        assert!(
+            rank.is_some_and(|r| r <= 5),
+            "stratified record-00100 must rank in Top 5 among 12,001 hits, got rank={rank:?}"
+        );
+        recall_12k_rank = rank;
+    }
+    let (recall_12k_p50, _) = summarize(
+        "fts5_400k_stratified_recall_12000hits",
+        recall_12k_samples,
+    );
+
+    let filter = SearchFilter {
+        date_from: Some(1_750_000_000),
+        date_to: Some(1_750_060_000),
+        speaker: Some("Alice".into()),
+        mode: Some("meeting".into()),
+    };
+    let mut filtered_samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let start = Instant::now();
+        let hits = store
+            .search_filtered(&SearchScope::All, "凤凰计划", &filter, 20)
+            .unwrap();
+        filtered_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].source.record_id, "record-00100");
+    }
+    let (filtered_p50, _) = summarize("fts5_400k_filtered_date_mode_speaker", filtered_samples);
+
+    let mut broad_400k_samples = Vec::with_capacity(21);
+    for _ in 0..21 {
+        let start = Instant::now();
+        let hits = store
+            .search(&SearchScope::All, "meeting transcript", 20)
+            .unwrap();
+        broad_400k_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(hits.len(), 20);
+    }
+    let (broad_400k_p50, _) = summarize("fts5_400k_broad_stratified", broad_400k_samples);
+
+    println!(
+        "historical_recall_ranks: exact_5500={recall_5k_rank:?} grouped_5500={grouped_5k_rank:?} stratified_12000={recall_12k_rank:?}"
+    );
+    assert!(
+        recall_5k_p50 < 5.0,
+        "400k 5500-hit historical recall p50 {recall_5k_p50:.3}ms exceeded 5.0ms budget"
+    );
+    assert!(
+        grouped_5k_p50 < 5.0,
+        "400k 5500-hit grouped historical recall p50 {grouped_5k_p50:.3}ms exceeded 5.0ms budget"
+    );
+    assert!(
+        recall_12k_p50 < 5.0,
+        "400k 12000-hit stratified recall p50 {recall_12k_p50:.3}ms exceeded 5.0ms budget"
+    );
+    assert!(
+        filtered_p50 < 5.0,
+        "400k filtered search p50 {filtered_p50:.3}ms exceeded 5.0ms budget"
+    );
+    assert!(
+        broad_400k_p50 < 5.0,
+        "400k broad stratified search p50 {broad_400k_p50:.3}ms exceeded 5.0ms budget"
     );
 }
