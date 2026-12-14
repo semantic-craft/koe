@@ -11,6 +11,9 @@ use koe_engine::{
     hash::{sha256_hex, Sha256},
     koepack::decode_koepack,
     minutes::parse_meeting_minutes_json,
+    ogg_opus::{
+        encode_pcm16_reader_to_ogg_opus, inspect_ogg_opus, read_audio_packets, OpusEncoderFactory,
+    },
     wav::{
         parse_pcm_wave, pcm16_wave_to_mono_16khz, pcm_wave_duration, ImportedWave,
         OpusDecoderFactory, OpusWave, WavCapacityExceeded, ASR_SAMPLE_RATE, WAV_SAMPLE_RATE,
@@ -27,6 +30,25 @@ use std::{
 
 /// Hot cache budget for decoded WAV previews backed by a verified `.opus` original (256 MiB).
 pub const OPUS_WAV_HOT_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Outcome of compacting one sealed WAV lane into a verified Ogg/Opus archival sibling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpusCompactionOutcome {
+    /// Newly encoded, verified, and atomically published `<asset_id>.opus`.
+    Compacted {
+        /// Source `.wav` size in bytes.
+        wav_bytes: u64,
+        /// Verified archival `.opus` size in bytes.
+        opus_bytes: u64,
+        /// Source WAV duration in milliseconds.
+        wav_duration_ms: u64,
+        /// Verified Opus duration in milliseconds.
+        opus_duration_ms: u64,
+    },
+    /// Skipped because `.wav` is absent, `.capture` staging is active, codecs are unavailable,
+    /// or a verified `.opus` sibling already exists.
+    Skipped,
+}
 
 /// Summary of redundant `.wav` shadow files reclaimed from the audio vault.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1047,11 +1069,18 @@ pub fn reconcile_audio_directory(
         if !(name.ends_with(".wav") || name.ends_with(".opus") || is_staging_temp(&name)) {
             continue;
         }
-        if retained_filenames.contains(&name)
+        let is_retained = retained_filenames.contains(&name)
             || retained_filenames
                 .iter()
                 .any(|retained| retained.eq_ignore_ascii_case(&name))
-        {
+            || name.strip_suffix(".opus").is_some_and(|stem| {
+                let wav_sibling = format!("{stem}.wav");
+                retained_filenames.contains(&wav_sibling)
+                    || retained_filenames
+                        .iter()
+                        .any(|retained| retained.eq_ignore_ascii_case(&wav_sibling))
+            });
+        if is_retained {
             continue;
         }
         match fs::remove_file(&path) {
@@ -1123,4 +1152,255 @@ pub fn evict_local_record_audio(
             .map_err(|e| format!("音频目录落盘失败：{e}"))?;
     }
     Ok((removed_files, reclaimed_bytes))
+}
+
+struct FaultCheckedFileWriter<'a>(&'a mut File);
+
+impl Write for FaultCheckedFileWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        check(FsFaultPoint::AtomicWrite)?;
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+fn parse_pcm16_wav_stream_layout(
+    file: &mut File,
+    file_len: u64,
+) -> io::Result<(std::ops::Range<u64>, u32, u16, u64)> {
+    let mut header = [0u8; 12];
+    if file_len < header.len() as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "请选择 PCM16 WAV 音频",
+        ));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut header)?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "请选择 PCM16 WAV 音频",
+        ));
+    }
+    let riff_size = u64::from(u32::from_le_bytes([
+        header[4], header[5], header[6], header[7],
+    ])) + 8;
+    if riff_size > file_len {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "WAV 文件不完整"));
+    }
+    let mut offset = 12u64;
+    let mut format = None;
+    let mut data = None;
+    while offset + 8 <= riff_size {
+        let mut chunk = [0u8; 8];
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut chunk)?;
+        let length = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+        let start = offset + 8;
+        let end = start + length;
+        if end > riff_size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAV 数据块不完整",
+            ));
+        }
+        match &chunk[..4] {
+            b"fmt " if length >= 16 => {
+                let mut fmt = [0u8; 16];
+                file.seek(SeekFrom::Start(start))?;
+                file.read_exact(&mut fmt)?;
+                let encoding = u16::from_le_bytes([fmt[0], fmt[1]]);
+                let channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+                let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+                if encoding != 1
+                    || bits != 16
+                    || !(1..=2).contains(&channels)
+                    || !(8_000..=96_000).contains(&rate)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "支持 8–96 kHz、单声道或双声道的 PCM16 WAV",
+                    ));
+                }
+                format = Some((channels, rate));
+            }
+            b"data" => data = Some(start..end),
+            _ => {}
+        }
+        offset = end + length % 2;
+    }
+    let (channels, sample_rate) = format
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAV 缺少音频格式"))?;
+    let data =
+        data.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "WAV 缺少音频数据"))?;
+    let frame_bytes = u64::from(channels) * 2;
+    if data.is_empty() || (data.end - data.start) % frame_bytes != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAV 没有完整的音频采样",
+        ));
+    }
+    let duration_ms = (data.end - data.start) * 1_000 / (frame_bytes * u64::from(sample_rate));
+    Ok((data, sample_rate, channels, duration_ms))
+}
+
+fn duration_within_parity(wav_duration_ms: u64, opus_duration_ms: u64) -> bool {
+    let tolerance_ms = 500u64.max(wav_duration_ms / 200);
+    wav_duration_ms.abs_diff(opus_duration_ms) <= tolerance_ms
+}
+
+fn verify_opus_file_parity(
+    path: &Path,
+    wav_duration_ms: u64,
+    decoder_factory: Option<OpusDecoderFactory>,
+) -> Result<u64, String> {
+    let err_map = |e: io::Error| format!("Opus 归档校验失败：{e}");
+    let mut file = File::open(path).map_err(err_map)?;
+    if !file.metadata().map_err(err_map)?.is_file() {
+        return Err("Opus 归档不是常规文件".into());
+    }
+    let decodable = OpusWave::verify_ogg_opus_decodable(
+        &mut BufReader::with_capacity(64 * 1024, &mut file),
+        8_000,
+        decoder_factory,
+    )
+    .map_err(err_map)?;
+    if !decodable {
+        return Err("Opus 归档无法通过解码完整性校验".into());
+    }
+    file.rewind().map_err(err_map)?;
+    let info = inspect_ogg_opus(&mut BufReader::with_capacity(64 * 1024, &mut file))
+        .map_err(err_map)?;
+    let container_ms = info.duration_ms();
+    if !duration_within_parity(wav_duration_ms, container_ms) {
+        return Err(format!(
+            "Opus 容器时长校验不一致：源 {wav_duration_ms} ms，容器 {container_ms} ms"
+        ));
+    }
+    let Some(mut decoder) = decoder_factory.and_then(|f| f(8_000)) else {
+        return Err("缺少 Opus 解码器".into());
+    };
+    file.rewind().map_err(err_map)?;
+    let mut pcm_buf = Vec::with_capacity(640);
+    let mut decoded_samples = 0u64;
+    let mut decode_ok = true;
+    read_audio_packets(&mut BufReader::with_capacity(64 * 1024, &mut file), |pkt| {
+        pcm_buf.clear();
+        if !decoder.decode_trimmed_packet(pkt, &mut pcm_buf) || pcm_buf.is_empty() {
+            decode_ok = false;
+            return Ok(false);
+        }
+        decoded_samples = decoded_samples.saturating_add((pcm_buf.len() / 2) as u64);
+        Ok(true)
+    })
+    .map_err(err_map)?;
+    if !decode_ok || decoded_samples == 0 {
+        return Err("Opus 归档全量解码校验失败".into());
+    }
+    let pre_skip_8k = u64::from(info.pre_skip) / 6;
+    let decoded_ms = decoded_samples
+        .saturating_sub(pre_skip_8k)
+        .saturating_mul(1_000)
+        / 8_000;
+    if !duration_within_parity(wav_duration_ms, decoded_ms) {
+        return Err(format!(
+            "Opus 解码时长校验不一致：源 {wav_duration_ms} ms，解码 {decoded_ms} ms"
+        ));
+    }
+    Ok(container_ms)
+}
+
+/// Streams a sealed PCM16 `<asset_id>.wav` into an atomic, verified RFC 7845 `<asset_id>.opus`
+/// sibling, checking decodability and duration parity before publishing and leaving `.wav` intact
+/// for hot-budget eviction.
+pub fn compact_wav_lane_to_opus(
+    root: &Path,
+    asset_id: &str,
+    encoder_factory: Option<OpusEncoderFactory>,
+    decoder_factory: Option<OpusDecoderFactory>,
+) -> Result<OpusCompactionOutcome, String> {
+    let wav_path = audio_path(root, asset_id)?;
+    let opus = opus_path(root, asset_id)?;
+    let capture_path = wav_path.with_extension("capture");
+    let map_err = |e: io::Error| format!("Opus 归档压缩失败：{e}");
+    reject_symlink_path(&wav_path).map_err(map_err)?;
+    reject_symlink_path(&opus).map_err(map_err)?;
+    reject_symlink_path(&capture_path).map_err(map_err)?;
+
+    match fs::symlink_metadata(&capture_path) {
+        Ok(_) => return Ok(OpusCompactionOutcome::Skipped),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(map_err(e)),
+    }
+    let (Some(enc_factory), Some(_)) = (encoder_factory, decoder_factory) else {
+        return Ok(OpusCompactionOutcome::Skipped);
+    };
+    let mut wav_file = match File::open(&wav_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(OpusCompactionOutcome::Skipped),
+        Err(e) => return Err(map_err(e)),
+    };
+    let wav_meta = wav_file.metadata().map_err(map_err)?;
+    if !wav_meta.is_file() {
+        return Err("源 WAV 路径不是常规文件".into());
+    }
+    let wav_bytes = wav_meta.len();
+    let (data_range, sample_rate, channels, wav_duration_ms) =
+        parse_pcm16_wav_stream_layout(&mut wav_file, wav_bytes).map_err(map_err)?;
+
+    match fs::symlink_metadata(&opus) {
+        Ok(meta) if meta.file_type().is_file() => {
+            if verify_opus_file_parity(&opus, wav_duration_ms, decoder_factory).is_ok() {
+                return Ok(OpusCompactionOutcome::Skipped);
+            }
+        }
+        Ok(_) => return Err("目标 Opus 路径不是常规文件".into()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(map_err(e)),
+    }
+
+    let audio_dir = opus.parent().ok_or("无效音频目录")?;
+    let (staging, mut tmp_file) = StagedWav::create(&opus).map_err(map_err)?;
+    let data_len = data_range.end - data_range.start;
+    let total_frames = data_len / (u64::from(channels) * 2);
+    wav_file
+        .seek(SeekFrom::Start(data_range.start))
+        .map_err(map_err)?;
+    let stats = {
+        let mut reader = BufReader::with_capacity(64 * 1024, wav_file.take(data_len));
+        let mut writer = io::BufWriter::with_capacity(64 * 1024, FaultCheckedFileWriter(&mut tmp_file));
+        let stats = encode_pcm16_reader_to_ogg_opus(
+            &mut reader,
+            sample_rate,
+            channels,
+            total_frames,
+            enc_factory,
+            &mut writer,
+        )
+        .map_err(map_err)?;
+        writer.flush().map_err(map_err)?;
+        stats
+    };
+    check(FsFaultPoint::AtomicSync).map_err(map_err)?;
+    tmp_file.sync_all().map_err(map_err)?;
+    drop(tmp_file);
+
+    let opus_duration_ms = verify_opus_file_parity(&staging.0, wav_duration_ms, decoder_factory)?;
+    check(FsFaultPoint::AtomicRename).map_err(map_err)?;
+    fs::rename(&staging.0, &opus).map_err(map_err)?;
+    File::open(audio_dir)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("音频目录落盘失败：{e}"))?;
+
+    Ok(OpusCompactionOutcome::Compacted {
+        wav_bytes,
+        opus_bytes: stats.bytes_written,
+        wav_duration_ms,
+        opus_duration_ms,
+    })
 }

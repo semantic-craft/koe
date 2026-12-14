@@ -6,6 +6,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Minimum free filesystem space (`512 MiB`) required before creating a new capture spool.
+pub const MIN_CAPTURE_FREE_DISK_BYTES: u64 = 512 * 1024 * 1024;
+
+/// I/O operation counters recorded over one [`CaptureAsset`] session.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureIoStats {
+    /// Total PCM blocks accepted by [`CaptureAsset::append`].
+    pub appends: u64,
+    /// Number of 44-byte WAV header rewrites performed during capture.
+    pub header_flushes: u64,
+    /// Number of `seek` operations performed during append and flush.
+    pub seek_ops: u64,
+    /// Number of `set_len` rewinds performed on retry/fault recovery.
+    pub truncate_ops: u64,
+}
+
 /// The result of admitting one block to a finite WAV container.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AppendOutcome {
@@ -22,17 +38,46 @@ pub struct CaptureAsset {
     target: PathBuf,
     sample_rate: u32,
     samples: u64,
+    header_samples: u64,
     samples_since_sync: u64,
+    cursor_at_eof: bool,
+    file_len_dirty: bool,
+    scratch_bytes: Vec<u8>,
+    io_stats: CaptureIoStats,
     published: bool,
 }
 impl CaptureAsset {
-    /// Creates a uniquely named stream without replacing any existing asset.
+    /// Creates a uniquely named stream without replacing any existing asset, enforcing the
+    /// default [`MIN_CAPTURE_FREE_DISK_BYTES`] (`512 MiB`) filesystem floor.
     pub fn create(root: &Path, id: &str, sample_rate: u32) -> Result<Self, String> {
+        Self::create_with_disk_floor(root, id, sample_rate, MIN_CAPTURE_FREE_DISK_BYTES)
+    }
+
+    /// Creates a uniquely named stream after verifying at least `min_free_bytes` are available
+    /// on the audio directory's filesystem.
+    pub fn create_with_disk_floor(
+        root: &Path,
+        id: &str,
+        sample_rate: u32,
+        min_free_bytes: u64,
+    ) -> Result<Self, String> {
         if !(8_000..=96_000).contains(&sample_rate) {
             return Err("麦克风采样率不受支持".into());
         }
         let target = audio_path(root, id)?;
-        fs::create_dir_all(target.parent().ok_or("无效音频目录")?).map_err(io_error)?;
+        let audio_dir = target.parent().ok_or("无效音频目录")?;
+        fs::create_dir_all(audio_dir).map_err(io_error)?;
+        if min_free_bytes > 0 {
+            if let Ok(avail) = fs2::available_space(audio_dir) {
+                if avail < min_free_bytes {
+                    return Err(format!(
+                        "磁盘可用空间不足（剩余 {} MiB，录音至少需要 {} MiB）",
+                        avail / (1024 * 1024),
+                        min_free_bytes.div_ceil(1024 * 1024)
+                    ));
+                }
+            }
+        }
         let staging = target.with_extension("capture");
         let file = OpenOptions::new()
             .read(true)
@@ -46,10 +91,22 @@ impl CaptureAsset {
             target,
             sample_rate,
             samples: 0,
+            header_samples: 0,
             samples_since_sync: 0,
+            cursor_at_eof: false,
+            file_len_dirty: false,
+            scratch_bytes: Vec::new(),
+            io_stats: CaptureIoStats::default(),
             published: false,
         })
     }
+
+    /// Returns cumulative I/O operation counters for this capture stream.
+    #[must_use]
+    pub const fn io_stats(&self) -> CaptureIoStats {
+        self.io_stats
+    }
+
     /// Appends one bounded block. Retrying rewinds any incomplete previous write.
     pub fn append(&mut self, samples: &[i16]) -> Result<AppendOutcome, String> {
         if self.published || samples.is_empty() || samples.len() > 8192 {
@@ -60,21 +117,63 @@ impl CaptureAsset {
             return Ok(AppendOutcome::CapacityReached);
         }
         let offset = 44 + self.samples * 2;
-        self.file.set_len(offset).map_err(io_error)?;
-        self.file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-        let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.file.write_all(&bytes).map_err(io_error)?;
-        koe_client_base::fault_injection::check(
+        if self.file_len_dirty {
+            self.file.set_len(offset).map_err(io_error)?;
+            self.io_stats.truncate_ops += 1;
+            self.file_len_dirty = false;
+            self.cursor_at_eof = false;
+        }
+        if !self.cursor_at_eof {
+            self.file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+            self.io_stats.seek_ops += 1;
+        }
+        self.scratch_bytes.clear();
+        self.scratch_bytes.reserve(samples.len() * 2);
+        for &sample in samples {
+            self.scratch_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        if let Err(err) = self.file.write_all(&self.scratch_bytes) {
+            self.file_len_dirty = true;
+            self.cursor_at_eof = false;
+            return Err(io_error(err));
+        }
+        if let Err(err) = koe_client_base::fault_injection::check(
             koe_client_base::fault_injection::FsFaultPoint::CaptureAssetAppend,
-        )
-        .map_err(io_error)?;
-        let header =
-            koe_engine::wav::OpusWave::wav_header_with_rate((next * 2) as u32, self.sample_rate);
-        self.file.seek(SeekFrom::Start(0)).map_err(io_error)?;
-        self.file.write_all(&header).map_err(io_error)?;
+        ) {
+            self.cursor_at_eof = false;
+            if self.file.set_len(offset).is_ok() {
+                self.io_stats.truncate_ops += 1;
+                self.file_len_dirty = false;
+            } else {
+                self.file_len_dirty = true;
+            }
+            return Err(io_error(err));
+        }
+        self.cursor_at_eof = true;
+
         let pending_sync = self.samples_since_sync.saturating_add(samples.len() as u64);
         let sync_threshold = u64::from(self.sample_rate).saturating_mul(2);
-        if pending_sync >= sync_threshold {
+        let header_interval = u64::from(self.sample_rate);
+        let need_sync = pending_sync >= sync_threshold;
+        let need_header = self.samples == 0
+            || need_sync
+            || next.saturating_sub(self.header_samples) >= header_interval;
+        if need_header {
+            let header = koe_engine::wav::OpusWave::wav_header_with_rate(
+                (next * 2) as u32,
+                self.sample_rate,
+            );
+            self.file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+            self.io_stats.seek_ops += 1;
+            self.cursor_at_eof = false;
+            if let Err(err) = self.file.write_all(&header) {
+                self.file_len_dirty = true;
+                return Err(io_error(err));
+            }
+            self.io_stats.header_flushes += 1;
+            self.header_samples = next;
+        }
+        if need_sync {
             if let Err(err) = self.file.sync_data() {
                 let prev_header = koe_engine::wav::OpusWave::wav_header_with_rate(
                     (self.samples * 2) as u32,
@@ -83,6 +182,9 @@ impl CaptureAsset {
                 let _ = self.file.set_len(offset);
                 let _ = self.file.seek(SeekFrom::Start(0));
                 let _ = self.file.write_all(&prev_header);
+                self.header_samples = self.samples;
+                self.file_len_dirty = true;
+                self.cursor_at_eof = false;
                 return Err(io_error(err));
             }
             self.samples_since_sync = 0;
@@ -90,13 +192,28 @@ impl CaptureAsset {
             self.samples_since_sync = pending_sync;
         }
         self.samples = next;
+        self.io_stats.appends += 1;
         Ok(AppendOutcome::Written)
     }
-    /// Flushes any buffered writes since the last periodic barrier to durable storage.
+    /// Flushes any buffered writes and deferred header updates to durable storage.
     pub fn flush_durable(&mut self) -> Result<(), String> {
-        if !self.published && self.samples_since_sync > 0 {
-            self.file.sync_data().map_err(io_error)?;
-            self.samples_since_sync = 0;
+        if !self.published {
+            if self.samples > self.header_samples {
+                let header = koe_engine::wav::OpusWave::wav_header_with_rate(
+                    (self.samples * 2) as u32,
+                    self.sample_rate,
+                );
+                self.file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+                self.io_stats.seek_ops += 1;
+                self.cursor_at_eof = false;
+                self.file.write_all(&header).map_err(io_error)?;
+                self.io_stats.header_flushes += 1;
+                self.header_samples = self.samples;
+            }
+            if self.samples_since_sync > 0 {
+                self.file.sync_data().map_err(io_error)?;
+                self.samples_since_sync = 0;
+            }
         }
         Ok(())
     }
@@ -110,19 +227,20 @@ impl CaptureAsset {
             Err(e) => return Err(io_error(e)),
         };
         let mut file_len = file.metadata().map_err(io_error)?.len();
-        let duration = match koe_engine::wav::pcm_wave_duration(&mut file, file_len) {
-            Ok(duration) => duration,
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                if let Some((repaired_len, repaired_ms)) =
-                    salvage_truncated_capture_prefix(&mut file, file_len).map_err(io_error)?
-                {
-                    file_len = repaired_len;
-                    repaired_ms
-                } else {
+        let duration = if let Some((repaired_len, repaired_ms)) =
+            salvage_truncated_capture_prefix(&mut file, file_len).map_err(io_error)?
+        {
+            file_len = repaired_len;
+            repaired_ms
+        } else {
+            file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+            match koe_engine::wav::pcm_wave_duration(&mut file, file_len) {
+                Ok(duration) => duration,
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
                     return Err(format!("未完成录音格式无效：{:?}", e.to_string()));
                 }
+                Err(e) => return Err(io_error(e)),
             }
-            Err(e) => return Err(io_error(e)),
         };
         match fs::symlink_metadata(&target) {
             Ok(meta) if meta.is_file() => {
@@ -283,6 +401,7 @@ fn salvage_truncated_capture_prefix(
     file.seek(SeekFrom::Start(0))?;
     let mut hdr = [0u8; 44];
     file.read_exact(&mut hdr)?;
+    let riff_len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     let fmt_len = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
     let audio_fmt = u16::from_le_bytes([hdr[20], hdr[21]]);
     let channels = u16::from_le_bytes([hdr[22], hdr[23]]);
@@ -298,11 +417,15 @@ fn salvage_truncated_capture_prefix(
         || !(8_000..=96_000).contains(&sample_rate)
         || bits_per_sample != 16
         || &hdr[36..40] != b"data"
+        || riff_len != 36u32.wrapping_add(declared_data)
     {
         return Ok(None);
     }
     let actual_pcm = (file_len - 44) & !1;
-    if actual_pcm == 0 || u64::from(declared_data) <= actual_pcm || actual_pcm > u64::from(u32::MAX - 36) {
+    if actual_pcm == 0
+        || actual_pcm > u64::from(u32::MAX - 36)
+        || (u64::from(declared_data) == actual_pcm && file_len == 44 + actual_pcm)
+    {
         return Ok(None);
     }
     let repaired_len = 44 + actual_pcm;

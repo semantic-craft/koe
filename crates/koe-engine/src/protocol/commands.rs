@@ -169,14 +169,16 @@ impl DeviceCommands {
     }
 
     /// Synchronizes the D3200 hardware RTC (`0x01 0xA6`): 4-byte little-endian UTC timestamp
-    /// in seconds followed by a 1-byte signed timezone hour offset.
+    /// in seconds followed by a 1-byte half-hour offset from UTC-12 (`(12 + tz_offset_hours) * 2`,
+    /// clamped to `[-12, 14]`, e.g. `0x28` for UTC+8, `0x18` for UTC+0, `0x0E` for UTC-5).
     #[must_use]
     pub fn sync_time(utc_epoch_sec: u32, tz_offset_hours: i8) -> Vec<u8> {
         let ts = u32_le(utc_epoch_sec);
+        let tz_byte = ((12 + i16::from(tz_offset_hours.clamp(-12, 14))) * 2) as u8;
         ProtocolFrame::encode(
             0x01,
             RxCmd::SYNC_TIME_ID,
-            &[ts[0], ts[1], ts[2], ts[3], tz_offset_hours as u8],
+            &[ts[0], ts[1], ts[2], ts[3], tz_byte],
         )
     }
 }
@@ -277,9 +279,17 @@ mod tests {
     }
 
     #[test]
-    fn sync_time_encodes_utc_epoch_and_signed_tz_offset_with_valid_checksum() {
+    fn sync_time_encodes_utc_epoch_and_half_hour_tz_offset_with_valid_checksum() {
         let utc = 1_800_000_123u32;
-        for (tz, expected_tz_byte) in [(8i8, 0x08u8), (-5i8, 0xFBu8), (0i8, 0x00u8)] {
+        for (tz, expected_tz_byte) in [
+            (8i8, 0x28u8),
+            (0i8, 0x18u8),
+            (-5i8, 0x0Eu8),
+            (-12i8, 0x00u8),
+            (14i8, 0x34u8),
+            (-20i8, 0x00u8),
+            (20i8, 0x34u8),
+        ] {
             let frame = DeviceCommands::sync_time(utc, tz);
             assert_eq!(frame.len(), 15);
             assert_eq!(&frame[0..5], &[0x08, 0xEE, 0x00, 0x00, 0x00]);
@@ -287,7 +297,7 @@ mod tests {
             assert_eq!(frame[6], 0xA6);
             assert_eq!(&frame[7..9], &15u16.to_le_bytes());
             assert_eq!(&frame[9..13], &utc.to_le_bytes());
-            assert_eq!(frame[13], expected_tz_byte);
+            assert_eq!(frame[13], expected_tz_byte, "tz={tz}");
             assert!(ProtocolFrame::verify_checksum(&frame));
         }
 

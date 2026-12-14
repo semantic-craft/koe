@@ -733,3 +733,321 @@ fn ensure_opus_wav_preview_and_transcription_pcm_with_decoder_work_from_opus_onl
     assert!(!wav_path.exists());
     assert_eq!(fs::read_dir(root.join("audio")).unwrap().count(), 1);
 }
+
+fn synthetic_voice_wav(sample_rate: u32, channels: u16, seconds: usize) -> Vec<u8> {
+    let total_frames = (sample_rate as usize) * seconds;
+    let pcm_bytes = total_frames * usize::from(channels) * 2;
+    let mut header = OpusWave::wav_header_with_rate(pcm_bytes as u32, sample_rate);
+    header[22..24].copy_from_slice(&channels.to_le_bytes());
+    header[28..32].copy_from_slice(&(sample_rate * u32::from(channels) * 2).to_le_bytes());
+    header[32..34].copy_from_slice(&(channels * 2).to_le_bytes());
+    let mut wav = Vec::with_capacity(44 + pcm_bytes);
+    wav.extend_from_slice(&header);
+    for frame in 0..total_frames {
+        let t = (frame as f64) / f64::from(sample_rate);
+        let cycle_pos = t % 2.0;
+        let sample = if cycle_pos < 0.7 {
+            let env = (std::f64::consts::PI * cycle_pos / 0.7).sin();
+            let f0 = 185.0 + 30.0 * (2.0 * std::f64::consts::PI * 1.3 * t).sin();
+            let sig = 0.55 * (2.0 * std::f64::consts::PI * f0 * t).sin()
+                + 0.30 * (2.0 * std::f64::consts::PI * (2.0 * f0) * t).sin()
+                + 0.15 * (2.0 * std::f64::consts::PI * (3.0 * f0) * t).sin();
+            (sig * env * 14_000.0).round() as i16
+        } else {
+            0i16
+        };
+        for _ in 0..channels {
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+    }
+    wav
+}
+
+struct HalfDurationDecoder(u32);
+
+impl koe_engine::wav::OpusStreamDecoder for HalfDurationDecoder {
+    fn sample_rate(&self) -> u32 {
+        self.0
+    }
+
+    fn decode_trimmed_packet(&mut self, packet: &[u8], out_pcm16_le: &mut Vec<u8>) -> bool {
+        if packet.is_empty() {
+            return false;
+        }
+        let half_samples = (self.0 as usize) / 100;
+        out_pcm16_le.extend(std::iter::repeat_n(0u8, half_samples * 2));
+        true
+    }
+
+    fn reset(&mut self) {}
+}
+
+fn half_duration_decoder_factory(
+    sample_rate: u32,
+) -> Option<Box<dyn koe_engine::wav::OpusStreamDecoder>> {
+    OpusWave::is_valid_sample_rate(sample_rate)
+        .then(|| Box::new(HalfDurationDecoder(sample_rate)) as Box<dyn koe_engine::wav::OpusStreamDecoder>)
+}
+
+#[test]
+fn compact_wav_lane_to_opus_verifies_roundtrip_dual_track_active_capture_and_reconcile() {
+    use koe_client_services::recording_assets::{
+        compact_wav_lane_to_opus, ensure_opus_wav_preview, opus_path, reclaim_redundant_opus_wavs,
+        reconcile_audio_directory, transcription_pcm_with_decoder, OpusCompactionOutcome,
+    };
+    use std::collections::BTreeSet;
+
+    let dir = Sandbox::new();
+    let root = &dir.0;
+    let enc = Some(koe_opus::create_libopus_encoder as koe_engine::ogg_opus::OpusEncoderFactory);
+    let dec = Some(koe_opus::create_libopus_decoder as koe_engine::wav::OpusDecoderFactory);
+
+    let mono_wav = synthetic_voice_wav(48_000, 1, 4);
+    let stereo_wav = synthetic_voice_wav(44_100, 2, 4);
+    fs::write(audio_path(root, "mic-main").unwrap(), &mono_wav).unwrap();
+    fs::write(audio_path(root, "mic-main-system").unwrap(), &stereo_wav).unwrap();
+
+    let first = compact_wav_lane_to_opus(root, "mic-main", enc, dec).unwrap();
+    match first {
+        OpusCompactionOutcome::Compacted {
+            wav_bytes,
+            opus_bytes,
+            wav_duration_ms,
+            opus_duration_ms,
+        } => {
+            assert_eq!(wav_bytes, mono_wav.len() as u64);
+            assert!(opus_bytes * 10 < wav_bytes, "expected >10x compaction, got {opus_bytes}/{wav_bytes}");
+            assert_eq!(wav_duration_ms, 4_000);
+            assert!(opus_duration_ms.abs_diff(wav_duration_ms) <= 50);
+        }
+        OpusCompactionOutcome::Skipped => panic!("sealed WAV must compact"),
+    }
+    assert!(audio_path(root, "mic-main").unwrap().is_file(), "hot WAV stays until reclaim");
+    assert_eq!(
+        compact_wav_lane_to_opus(root, "mic-main", enc, dec).unwrap(),
+        OpusCompactionOutcome::Skipped
+    );
+
+    assert!(matches!(
+        compact_wav_lane_to_opus(root, "mic-main-system", enc, dec).unwrap(),
+        OpusCompactionOutcome::Compacted { .. }
+    ));
+
+    let retained = BTreeSet::from([
+        "mic-main.wav".to_string(),
+        "mic-main.opus".to_string(),
+        "mic-main-system.wav".to_string(),
+    ]);
+    assert_eq!(reconcile_audio_directory(root, &retained).unwrap(), 0);
+    assert!(opus_path(root, "mic-main-system").unwrap().is_file());
+
+    let reclaimed =
+        reclaim_redundant_opus_wavs(root, &BTreeSet::new(), &BTreeSet::new(), 0, dec).unwrap();
+    assert_eq!(reclaimed.removed_files, 2);
+    assert!(!audio_path(root, "mic-main").unwrap().exists());
+    assert!(!audio_path(root, "mic-main-system").unwrap().exists());
+
+    for id in ["mic-main", "mic-main-system"] {
+        let pcm = transcription_pcm_with_decoder(root, id, dec).unwrap();
+        assert!(!pcm.is_empty());
+        assert!(ensure_opus_wav_preview(root, id, &[], dec).unwrap());
+        assert!(audio_path(root, id).unwrap().is_file());
+    }
+
+    fs::write(audio_path(root, "mic-live").unwrap(), &mono_wav).unwrap();
+    fs::write(
+        audio_path(root, "mic-live").unwrap().with_extension("capture"),
+        b"active",
+    )
+    .unwrap();
+    assert_eq!(
+        compact_wav_lane_to_opus(root, "mic-live", enc, dec).unwrap(),
+        OpusCompactionOutcome::Skipped
+    );
+    assert!(!opus_path(root, "mic-live").unwrap().exists());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real = dir.0.join("external-source.wav");
+        fs::write(&real, &mono_wav).unwrap();
+        symlink(&real, audio_path(root, "mic-symlink").unwrap()).unwrap();
+        assert!(compact_wav_lane_to_opus(root, "mic-symlink", enc, dec).is_err());
+        assert!(!opus_path(root, "mic-symlink").unwrap().exists());
+    }
+}
+
+#[test]
+fn compact_wav_lane_to_opus_preserves_wav_on_atomic_faults_and_duration_parity_mismatch() {
+    use koe_client_services::recording_assets::{compact_wav_lane_to_opus, opus_path};
+
+    let dir = Sandbox::new();
+    let root = &dir.0;
+    let enc = Some(koe_opus::create_libopus_encoder as koe_engine::ogg_opus::OpusEncoderFactory);
+    let dec = Some(koe_opus::create_libopus_decoder as koe_engine::wav::OpusDecoderFactory);
+
+    let wav = synthetic_voice_wav(48_000, 1, 4);
+    let wav_hash = sha256_hex(&wav);
+    let wav_file = audio_path(root, "mic-fault").unwrap();
+    let opus_file = opus_path(root, "mic-fault").unwrap();
+    fs::write(&wav_file, &wav).unwrap();
+
+    for point in [
+        FsFaultPoint::AtomicWrite,
+        FsFaultPoint::AtomicSync,
+        FsFaultPoint::AtomicRename,
+    ] {
+        let guard = arm_fs_fault(point, 0, "injected compaction fault");
+        assert!(compact_wav_lane_to_opus(root, "mic-fault", enc, dec).is_err());
+        drop(guard);
+        assert!(!opus_file.exists(), "failed compaction must leave no .opus");
+        assert_eq!(fs::read_dir(root.join("audio")).unwrap().count(), 1);
+        assert_eq!(sha256_hex(&fs::read(&wav_file).unwrap()), wav_hash);
+    }
+
+    let bad_dec = Some(half_duration_decoder_factory as koe_engine::wav::OpusDecoderFactory);
+    let err = compact_wav_lane_to_opus(root, "mic-fault", enc, bad_dec)
+        .expect_err("duration parity mismatch must be rejected");
+    assert!(err.contains("时长") || err.contains("校验"), "{err}");
+    assert!(!opus_file.exists());
+    assert_eq!(fs::read_dir(root.join("audio")).unwrap().count(), 1);
+    assert_eq!(sha256_hex(&fs::read(&wav_file).unwrap()), wav_hash);
+}
+
+#[test]
+#[ignore = "release benchmark: run with --release --ignored --nocapture"]
+fn opus_compaction_and_capture_io_benchmark() {
+    use koe_client_services::{
+        capture_asset::CaptureAsset,
+        recording_assets::{compact_wav_lane_to_opus, opus_path, OpusCompactionOutcome},
+    };
+
+    let enc = Some(koe_opus::create_libopus_encoder as koe_engine::ogg_opus::OpusEncoderFactory);
+    let dec = Some(koe_opus::create_libopus_decoder as koe_engine::wav::OpusDecoderFactory);
+
+    let dir = Sandbox::new();
+    let root = &dir.0;
+    let wav_5m = synthetic_voice_wav(48_000, 1, 300);
+    let wav_5m_bytes = wav_5m.len() as u64;
+    let wav_path = audio_path(root, "bench-5m").unwrap();
+    let opus_file = opus_path(root, "bench-5m").unwrap();
+    fs::write(&wav_path, &wav_5m).unwrap();
+
+    let mut compact_times_ms = Vec::with_capacity(5);
+    let mut final_opus_bytes = 0u64;
+    let mut final_opus_ms = 0u64;
+    for _ in 0..5 {
+        let _ = fs::remove_file(&opus_file);
+        let t0 = Instant::now();
+        let outcome = compact_wav_lane_to_opus(root, "bench-5m", enc, dec).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        compact_times_ms.push(elapsed_ms);
+        match outcome {
+            OpusCompactionOutcome::Compacted {
+                opus_bytes,
+                opus_duration_ms,
+                ..
+            } => {
+                final_opus_bytes = opus_bytes;
+                final_opus_ms = opus_duration_ms;
+            }
+            OpusCompactionOutcome::Skipped => panic!("benchmark WAV must compact"),
+        }
+    }
+    compact_times_ms.sort_by(f64::total_cmp);
+    let compact_p50_ms = compact_times_ms[compact_times_ms.len() / 2];
+    let ratio = (wav_5m_bytes as f64) / (final_opus_bytes as f64);
+    let realtime_x = 300_000.0 / compact_p50_ms;
+    let duration_delta_ms = 300_000u64.abs_diff(final_opus_ms);
+
+    let decoded_16k = koe_client_services::recording_assets::transcription_pcm_with_decoder(
+        root,
+        "bench-5m",
+        dec,
+    )
+    .unwrap();
+    let decoded_ms = (decoded_16k.len() as u64 / 2) * 1_000 / 16_000;
+    let decoded_delta_ms = 300_000u64.abs_diff(decoded_ms);
+
+    let mut ffprobe_info = String::from("unavailable");
+    if let Ok(out) = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(&opus_file)
+        .output()
+    {
+        if out.status.success() {
+            let secs: f64 = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse()
+                .unwrap_or(-1.0);
+            let ff_delta_ms = ((secs * 1_000.0) - 300_000.0).abs();
+            ffprobe_info = format!("{secs:.6}s (delta={ff_delta_ms:.2}ms)");
+            assert!(
+                ff_delta_ms <= 50.0,
+                "ffprobe duration delta {ff_delta_ms:.2}ms exceeded 50ms"
+            );
+        }
+    }
+
+    println!(
+        "opus_5m_48k_35pct_speech: wav_bytes={wav_5m_bytes} opus_bytes={final_opus_bytes} ratio={ratio:.2}x compact_verify_p50_ms={compact_p50_ms:.2} realtime={realtime_x:.1}x container_delta_ms={duration_delta_ms} decoded_delta_ms={decoded_delta_ms} ffprobe={ffprobe_info}"
+    );
+    assert!(
+        final_opus_bytes < 1_500_000,
+        "compacted 5m opus {final_opus_bytes} exceeded 1.5 MB ceiling"
+    );
+    assert!(ratio > 20.0, "compression ratio {ratio:.2}x below 20x floor");
+    assert!(
+        realtime_x > 50.0,
+        "compaction+verify speed {realtime_x:.1}x below 50x realtime floor"
+    );
+    assert!(
+        duration_delta_ms <= 50 && decoded_delta_ms <= 50,
+        "duration delta exceeded 50ms: container={duration_delta_ms}ms decoded={decoded_delta_ms}ms"
+    );
+
+    let block = vec![1234i16; 1_024];
+    let blocks_60s = (48_000 * 60usize).div_ceil(1_024);
+    let mut capture_times_ms = Vec::with_capacity(5);
+    let mut last_stats = koe_client_services::capture_asset::CaptureIoStats::default();
+    for round in 0..5usize {
+        let id = format!("bench-cap-{round}");
+        let mut cap = CaptureAsset::create(root, &id, 48_000).unwrap();
+        let t0 = Instant::now();
+        for _ in 0..blocks_60s {
+            cap.append(&block).unwrap();
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        last_stats = cap.io_stats();
+        cap.discard().unwrap();
+        capture_times_ms.push(elapsed_ms);
+    }
+    capture_times_ms.sort_by(f64::total_cmp);
+    let cap_p50_ms = capture_times_ms[capture_times_ms.len() / 2];
+    let syncs = (blocks_60s * 1_024) as u64 / (48_000 * 2);
+    let trunk_baseline_syscalls = (blocks_60s as u64) * 5 + syncs;
+    let actual_syscalls = last_stats.appends
+        + last_stats.header_flushes
+        + last_stats.seek_ops
+        + last_stats.truncate_ops
+        + syncs;
+    let syscall_reduction = (trunk_baseline_syscalls as f64) / (actual_syscalls as f64);
+    println!(
+        "capture_60s_48k_1024blk: p50_ms={cap_p50_ms:.2} appends={} truncates={} seeks={} header_flushes={} syscalls={actual_syscalls} trunk_baseline={trunk_baseline_syscalls} reduction={syscall_reduction:.2}x",
+        last_stats.appends,
+        last_stats.truncate_ops,
+        last_stats.seek_ops,
+        last_stats.header_flushes
+    );
+    assert!(
+        syscall_reduction >= 3.0,
+        "CaptureAsset syscall reduction {syscall_reduction:.2}x below 3.0x floor"
+    );
+}
