@@ -198,8 +198,17 @@ impl TransportSession {
                 let _ = self.maybe_trigger_binding_auth(now_epoch_sec, outcome, true);
                 return;
             }
+            let is_0356_plus = self.binding_auth_required_by_device
+                || self.telemetry.as_ref().is_some_and(|t| {
+                    crate::protocol::binding::requires_binding_auth(&t.firmware_version)
+                })
+                || self.binding_auth_state
+                    == crate::protocol::binding::BindingAuthState::Authenticated;
+            let zero_count_first_page = is_0356_plus
+                && pkt.payload.len() >= 2
+                && crate::frame::read_u16_le(&pkt.payload, 0) == 0;
             if is_1b_0e
-                && pkt.payload.len() < 2
+                && (pkt.payload.len() < 2 || zero_count_first_page)
                 && !self.catalog_legacy_fallback_attempted
                 && matches!(
                     self.catalog_load_phase,
@@ -477,5 +486,113 @@ mod tests {
         let close_tx = session.request_close_wifi_softap();
         assert_eq!(&close_tx[5..7], &[0x1A, 0x02]);
         assert_eq!(session.wifi_softap_endpoint(), None);
+    }
+
+    #[test]
+    fn firmware_0368_zero_count_1b0e_falls_back_to_1a0e_and_new_credentials_recover_missing() {
+        let mut session = TransportSession::new();
+        session.set_session_key([0x55; 32]);
+        let out_missing = session.ingest_ble_chunk(&build_telemetry(b"03.68"), 1_800_000_000);
+        assert_eq!(
+            session.binding_auth_state(),
+            BindingAuthState::Failed(BindingAuthError::MissingCredentials)
+        );
+        assert!(out_missing.outbound_tx_frames.is_empty());
+
+        let creds = BindingCredentials::new(
+            "0123456789abcdef0123456789abcdef01234567",
+            [0x66u8; 32],
+        )
+        .unwrap();
+        session.set_binding_credentials(Some(creds));
+        assert_eq!(session.binding_auth_state(), BindingAuthState::NotRequired);
+        let out_retry = session.retry_binding_auth(1_800_000_001);
+        assert_eq!(session.binding_auth_state(), BindingAuthState::Authenticating);
+        assert_eq!(out_retry.outbound_tx_frames.len(), 2);
+        assert_eq!(&out_retry.outbound_tx_frames[1][5..7], &[0x0B, 0x8B]);
+
+        let out_ok = session.ingest_ble_chunk(
+            &TransportSession::build_rx_frame(0x0B, 0x8B, &[0x00]),
+            1_800_000_002,
+        );
+        assert_eq!(
+            out_ok.outbound_tx_frames,
+            vec![DeviceCommands::list_files_with_end_time(0)]
+        );
+
+        let zero_count_1b0e =
+            TransportSession::build_rx_frame(0x1B, 0x0E, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let out_fallback = session.ingest_ble_chunk(&zero_count_1b0e, 1_800_000_003);
+        assert_eq!(
+            out_fallback.outbound_tx_frames,
+            vec![DeviceCommands::list_files_legacy(0)]
+        );
+
+        let mut legacy_payload = Vec::new();
+        legacy_payload.extend_from_slice(&1u16.to_le_bytes());
+        legacy_payload.extend_from_slice(&1_792_000_099u32.to_le_bytes());
+        legacy_payload.extend_from_slice(&30_000u32.to_le_bytes());
+        legacy_payload.extend_from_slice(&0u32.to_le_bytes());
+        legacy_payload.extend_from_slice(&0u32.to_le_bytes());
+        let out_cat = session.ingest_ble_chunk(
+            &TransportSession::build_rx_frame(0x1A, 0x0E, &legacy_payload),
+            1_800_000_004,
+        );
+        assert!(out_cat.catalog_updated);
+        assert_eq!(session.iter_catalog().count(), 1);
+    }
+
+    #[test]
+    fn binding_auth_same_rejected_creds_stay_blocked_and_1b0e_rejection_recovers() {
+        let mut session = TransportSession::new();
+        session.set_session_key([0x55; 32]);
+        let bad_creds = BindingCredentials::new(
+            "0123456789abcdef0123456789abcdef01234567",
+            [0x11u8; 32],
+        )
+        .unwrap();
+        let good_creds = BindingCredentials::new(
+            "0123456789abcdef0123456789abcdef01234567",
+            [0x22u8; 32],
+        )
+        .unwrap();
+
+        let out_rej = session.ingest_ble_chunk(
+            &TransportSession::build_rx_frame(0x1B, 0x0E, &[0xFF]),
+            1_800_000_000,
+        );
+        assert_eq!(
+            session.binding_auth_state(),
+            BindingAuthState::Failed(BindingAuthError::MissingCredentials)
+        );
+        assert!(out_rej.outbound_tx_frames.is_empty());
+
+        session.set_binding_credentials(Some(bad_creds.clone()));
+        assert_eq!(session.binding_auth_state(), BindingAuthState::NotRequired);
+        let out_first = session.retry_binding_auth(1_800_000_001);
+        assert_eq!(out_first.outbound_tx_frames.len(), 2);
+        assert_eq!(&out_first.outbound_tx_frames[1][5..7], &[0x0B, 0x8B]);
+
+        let _ = session.ingest_ble_chunk(
+            &TransportSession::build_rx_frame(0x0B, 0x8B, &[0xFF]),
+            1_800_000_002,
+        );
+        assert_eq!(
+            session.binding_auth_state(),
+            BindingAuthState::Failed(BindingAuthError::Rejected)
+        );
+
+        session.set_binding_credentials(Some(bad_creds));
+        assert_eq!(
+            session.binding_auth_state(),
+            BindingAuthState::Failed(BindingAuthError::Rejected)
+        );
+        assert!(session.retry_binding_auth(1_800_000_003).outbound_tx_frames.is_empty());
+
+        session.set_binding_credentials(Some(good_creds));
+        assert_eq!(session.binding_auth_state(), BindingAuthState::NotRequired);
+        let out_second = session.retry_binding_auth(1_800_000_004);
+        assert_eq!(out_second.outbound_tx_frames.len(), 2);
+        assert_eq!(session.binding_auth_state(), BindingAuthState::Authenticating);
     }
 }

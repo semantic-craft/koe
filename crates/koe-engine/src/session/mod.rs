@@ -91,6 +91,7 @@ pub struct TransportSession {
     pub(in crate::session) session_key: Option<[u8; 32]>,
     pub(in crate::session) binding_credentials: Option<BindingCredentials>,
     pub(in crate::session) binding_auth_state: BindingAuthState,
+    pub(in crate::session) binding_auth_required_by_device: bool,
     pub(in crate::session) binding_nonce_override: Option<[u8; 16]>,
     pub(in crate::session) catalog_legacy_fallback_attempted: bool,
     pub(in crate::session) wifi_softap_endpoint: Option<WifiSoftApEndpoint>,
@@ -178,6 +179,7 @@ impl Clone for TransportSession {
             session_key: self.session_key,
             binding_credentials: self.binding_credentials.clone(),
             binding_auth_state: self.binding_auth_state,
+            binding_auth_required_by_device: self.binding_auth_required_by_device,
             binding_nonce_override: self.binding_nonce_override,
             catalog_legacy_fallback_attempted: self.catalog_legacy_fallback_attempted,
             wifi_softap_endpoint: self.wifi_softap_endpoint,
@@ -294,6 +296,7 @@ impl TransportSession {
             session_key: None,
             binding_credentials: None,
             binding_auth_state: BindingAuthState::NotRequired,
+            binding_auth_required_by_device: false,
             binding_nonce_override: None,
             catalog_legacy_fallback_attempted: false,
             wifi_softap_endpoint: None,
@@ -579,8 +582,32 @@ impl TransportSession {
     }
 
     /// Configures optional `03.56+` / `03.68` binding credentials for per-connection `0B/8B` auth.
+    ///
+    /// Supplying new credentials clears a prior `MissingCredentials` or `Rejected` failure so the
+    /// live connection can authenticate without reconnecting, while keeping unchanged rejected
+    /// credentials blocked from automatic retries.
     pub fn set_binding_credentials(&mut self, credentials: Option<BindingCredentials>) {
+        let changed = self.binding_credentials != credentials;
         self.binding_credentials = credentials;
+        if changed
+            && self.binding_credentials.is_some()
+            && matches!(
+                self.binding_auth_state,
+                BindingAuthState::Failed(
+                    BindingAuthError::MissingCredentials | BindingAuthError::Rejected
+                )
+            )
+        {
+            self.binding_auth_state = BindingAuthState::NotRequired;
+        }
+    }
+
+    /// Triggers `0B/03` + `0B/8B` authentication on an already-connected `03.56+` session after
+    /// credentials were supplied or updated.
+    pub fn retry_binding_auth(&mut self, now_epoch_sec: u64) -> SessionIngestOutcome {
+        let mut outcome = SessionIngestOutcome::default();
+        let _ = self.maybe_trigger_binding_auth(now_epoch_sec, &mut outcome, false);
+        outcome
     }
 
     /// Overrides the 16-byte `0B/8B` AES-CTR nonce for deterministic protocol vector testing.

@@ -1025,8 +1025,15 @@ impl DeviceHub {
         )
     }
 
-    pub(crate) fn set_binding_credentials(&mut self, credentials: Option<BindingCredentials>) {
+    pub(crate) fn set_binding_credentials(&mut self, credentials: Option<BindingCredentials>) -> bool {
+        let before = self.session.binding_auth_state();
         self.session.set_binding_credentials(credentials);
+        self.session.binding_auth_state() != before
+    }
+
+    pub(crate) fn retry_binding_auth(&mut self, now_epoch_sec: u64) -> bool {
+        let outcome = self.session.retry_binding_auth(now_epoch_sec);
+        self.accept(outcome)
     }
 
     pub(crate) fn set_binding_auth_nonce_override(&mut self, nonce: Option<[u8; 16]>) {
@@ -1103,7 +1110,19 @@ impl DeviceHub {
 impl crate::KoeRuntime {
     /// Configures optional `03.56+` / `03.68` binding credentials for per-connection `0B/8B` auth.
     pub fn set_bean_binding_credentials(&mut self, credentials: Option<BindingCredentials>) {
-        self.device.set_binding_credentials(credentials);
+        if self.device.set_binding_credentials(credentials) {
+            self.generation = self.generation.saturating_add(1);
+        }
+    }
+
+    /// Triggers `0B/03` + `0B/8B` authentication immediately on an active `03.56+` connection
+    /// after credentials are supplied or updated, returning `true` when state changed.
+    pub fn retry_bean_binding_auth(&mut self, now_epoch_sec: u64) -> bool {
+        let changed = self.device.retry_binding_auth(now_epoch_sec);
+        if changed {
+            self.generation = self.generation.saturating_add(1);
+        }
+        changed
     }
 
     /// Overrides the 16-byte `0B/8B` AES-CTR nonce for deterministic protocol testing.

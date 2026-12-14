@@ -93,6 +93,7 @@ impl TransportSession {
         self.ecdh_private_key = None;
         self.session_key = None;
         self.binding_auth_state = BindingAuthState::NotRequired;
+        self.binding_auth_required_by_device = false;
         self.catalog_legacy_fallback_attempted = false;
         self.wifi_softap_endpoint = None;
         self.sync_telemetry_recording_status(0);
@@ -176,6 +177,7 @@ impl TransportSession {
         self.ecdh_private_key = Some(private_key);
         self.session_key = None;
         self.binding_auth_state = BindingAuthState::NotRequired;
+        self.binding_auth_required_by_device = false;
         self.catalog_legacy_fallback_attempted = false;
         self.wifi_softap_endpoint = None;
         self.time_synced_in_connection = false;
@@ -396,12 +398,15 @@ impl TransportSession {
         outcome: &mut SessionIngestOutcome,
         force_from_rejection: bool,
     ) -> bool {
+        if force_from_rejection {
+            self.binding_auth_required_by_device = true;
+        }
         match self.binding_auth_state {
             BindingAuthState::Authenticated => return false,
             BindingAuthState::Authenticating | BindingAuthState::Failed(_) => return true,
             BindingAuthState::NotRequired => {}
         }
-        let needs_auth = force_from_rejection
+        let needs_auth = self.binding_auth_required_by_device
             || self
                 .telemetry
                 .as_ref()
@@ -409,7 +414,7 @@ impl TransportSession {
         if !needs_auth {
             return false;
         }
-        if self.session_key.is_none() && !force_from_rejection {
+        if self.session_key.is_none() && !self.binding_auth_required_by_device {
             return true;
         }
         let Some(creds) = self.binding_credentials.clone() else {
