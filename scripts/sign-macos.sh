@@ -65,6 +65,18 @@ while IFS= read -r target; do
   codesign --force --sign "$IDENTITY" --options runtime --timestamp=none "$target"
 done < <(find "$APP/Contents/Frameworks" -mindepth 1 -maxdepth 1 \
            \( -name '*.framework' -o -name '*.dylib' \) 2>/dev/null | sort -r)
+
+main_executable=""
+if [[ -f "$APP/Contents/Info.plist" ]]; then
+  main_executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist" 2>/dev/null || true)"
+fi
+main_executable="${main_executable:-Koe}"
+
+while IFS= read -r helper; do
+  [[ "$(basename "$helper")" == "$main_executable" ]] && continue
+  codesign --force --sign "$IDENTITY" --options runtime --timestamp=none "$helper"
+done < <(find "$APP/Contents/MacOS" -mindepth 1 -maxdepth 1 -type f 2>/dev/null | sort)
+
 codesign --force --sign "$IDENTITY" --options runtime --timestamp=none \
   --entitlements "$ENTITLEMENTS" "$APP"
 

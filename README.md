@@ -78,18 +78,20 @@ Koe 在纯 Rust 与原生 macOS 适配层处理蓝牙分片、高频采样与系
 
 ## CLI 与 MCP
 
-macOS 的 `Koe.app` 运行时在容器目录内开放属主私有的 Unix Socket（`.koe` 目录权限 `0700`，`koe.sock` 权限 `0600`，经 `getpeereid` 校验同用户 UID）。CLI 与外部 AI Agent 在应用打开时直连同一活体 `KoeRuntime`，应用关闭后自动回退文件锁直开工作区，全程保持单写者一致性：
+macOS 的 `Koe.app` 运行时在容器目录内开放属主私有的 Unix Socket（`.koe` 目录权限 `0700`，`koe.sock` 权限 `0600`，经 `getpeereid` 校验同用户 UID）。执行 `./scripts/install-macos.sh` 安装 `/Applications/Koe.app` 时，会同步以 Developer ID 签装 `Contents/MacOS/koe-cli` 并创建 `~/.local/bin/koe` 软链。CLI 与外部 AI Agent 在应用打开时直连同一活体 `KoeRuntime` 并实时刷新界面，应用关闭后默认回退文件锁直开工作区，传入 `--bridge-only` 时绝不抢锁：
 
 ```bash
-cargo run --package koe-cli -- status
-cargo run --package koe-cli -- search "产品决定"
-cargo run --package koe-cli -- ask "接下来要做什么"
-cargo run --package koe-cli -- mcp-stdio
-cargo run --package koe-cli -- doctor --bundle diagnostics.json
-cargo run --package koe-cli -- doctor --replay diagnostics.json
+koe tool list --json
+koe view overview --bridge-only
+koe search "产品决定" --mode meeting --bridge-only
+koe ui navigate records --bridge-only
+koe mcp-stdio --bridge-only
+koe doctor --bundle diagnostics.json
+koe doctor --replay diagnostics.json
 ```
 
-- **17 项 MCP stdio 工具。** 按需投影并提供全文检索、今日简报、记录列表与分段分页详情、带来源问答、待办与记忆审核及完成、新建笔记、分段批注、转写修订、说话人改名合并、归档与回收站恢复、`manage_vocabulary` 纪要热词同步、D3200 状态控制与代次轮询，并支持 `--bridge-only` 零抢锁模式。**按设计不向 Agent 暴露彻底清除接口**，防止不可逆删库。
+- **28 项深度领域 MCP 工具与统一 CLI。** 覆盖全文结构化检索、11 个工作区切面只读视图、记录列表/分页详情/批量管理、带来源问答、待办与记忆审核、新建笔记与转写修订、麦克风/系统音采集、音频回放与分轨切换、全天 AI 日报、导入与 Markdown 导出、非密钥配置、热词表同步、D3200 与 DJI 控制、界面导航与窗口显隐，详见 [Agent 接口与自动化指南](docs/agent-api.md)。永久销毁操作受两步短效 `confirm_token` 门控，且严禁经 CLI/MCP 读写任何 API Key 或 Keychain 凭据。
+- **macOS 语义无障碍驱动。** 原生 `KoeMacUI` 通过集中式 `KoeAccessibilityID` 注册表暴露稳定 `AXIdentifier` 与状态值，配合 `scripts/mac-ax` 支持 `--json`、`--id`、`type --submit`、`wait` 与窗口截图。
 - **脱敏诊断回放。** 三端可导出 Rust 飞行记录；`koe doctor --bundle [路径]` 生成同格式 JSON，省略路径时写标准输出。用 `koe doctor --replay <文件>` 在临时工作区确定性回放，核对状态转换与处理结果。数据边界见 [安全策略](SECURITY.md#诊断包与资料包)。
 
 ## 构建与安装
@@ -122,7 +124,7 @@ Koe 严格按四层单向依赖组织代码。C ABI `KOE_HOST_API_VERSION = 2` �
 | 第三层 Runtime & Host API | [koe-runtime](crates/koe-runtime/)、[koe-host-api](crates/koe-host-api/) | 会话编排、`RequestKey` 持久化事务、二进制采样快路径、不可变 `generation` 快照与 `.koe/koe.sock` 本地 RPC |
 | 第四层 Native Hosts & CLI | [apple-shared](platforms/apple-shared/)、[macOS](platforms/macos/)、[iOS](platforms/ios/)、[Android](platforms/android/)、[koe-cli](crates/koe-cli/) | Apple 共用无界面的 `KoeAppleCore`，macOS 使用 `KoeMacUI`，iOS 使用 `KoeiOSApp`，Android 使用 Compose/JNI。宿主适配系统 I/O，CLI/MCP 使用同一工作区契约 |
 
-延伸阅读：[架构与状态所有权](docs/ARCHITECTURE.md) · [D3200 协议逆向笔记](PROTOCOL.md) · [三模式工作区定义](docs/mode-workspaces.md) · [v2.8.3 发行说明](docs/releases/v2.8.3.md) · [路线图](ROADMAP.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方组件与署名](THIRD_PARTY_NOTICES.md)。
+延伸阅读：[架构与状态所有权](docs/ARCHITECTURE.md) · [Agent 接口与自动化指南](docs/agent-api.md) · [D3200 协议逆向笔记](PROTOCOL.md) · [三模式工作区定义](docs/mode-workspaces.md) · [v2.8.3 发行说明](docs/releases/v2.8.3.md) · [路线图](ROADMAP.md) · [贡献指南](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方组件与署名](THIRD_PARTY_NOTICES.md)。
 
 ## 开源致谢
 
@@ -132,7 +134,7 @@ Koe 在独立实现的 Rust 与原生宿主 代码底座上吸收了多个开源
 | --- | --- | --- |
 | **[msime](https://github.com/metasequoiaime/msime)** | 纯 Rust 内核配全原生 Apple 宿主的四层分离 | 以 C ABI v2、不可变 `generation` 快照与属主私有 `koe.sock` 让桌面端、CLI 与 MCP 共用同一运行时 |
 | **[tacshi/Soundcore](https://github.com/tacshi/Soundcore)** | 安克 D3200 BLE 协议逆向文档与 Dart 实现 | 移植为零 `unsafe` 纯 Rust 状态机，按实测 166 字节记录对齐 `166 * N` 断点续传并解析双击与遥测标志 |
-| **[BasedHardware/omi](https://github.com/BasedHardware/omi)** | 穿戴设备断线 WAL 托管与审核确认卡 | 将 `CustodyReceipt` 设为 `0x1A/0x10` 硬件删档硬前置锁，把三态审核接入单写者存储与 17 项 MCP 工具 |
+| **[BasedHardware/omi](https://github.com/BasedHardware/omi)** | 穿戴设备断线 WAL 托管与审核确认卡 | 将 `CustodyReceipt` 设为 `0x1A/0x10` 硬件删档硬前置锁，把三态审核接入单写者存储与 28 项 MCP 工具 |
 | **[screenpipe](https://github.com/screenpipe/screenpipe)** | 时间轴上下文聚合与全局实时字幕条 | 由 Rust `SpeechSession` 快照直接驱动 `LiveCaptionBar`，统一录音豆与 Mac 麦克风实时字幕 |
 | **[TaoSheng（涛声）](https://github.com/0xCoach/TaoSheng)** | 全天分段记忆、多模式工作区、引用重标与乐观锁 | 落地三模式工作区、5 分钟无阻塞分段、`RequestKey` 防过期覆盖与 `relabel_citations` 引用重排 |
 | **[Shiyin（拾音）](https://github.com/juinwei7/Shiyin)** | CoreAudio 麦克风与系统音频采集及结构化纪要 | 结合 `-100 dBFS` Barker-13 探针与系统弹窗检测判定授权，由 Rust 统一对齐双路稀疏时间轴与暂停代次 |

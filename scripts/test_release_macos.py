@@ -129,13 +129,22 @@ if "-dvvv" in args:
     if os.environ.get("KOE_TEST_ADHOC") == "1":
         sys.stderr.write("Signature=adhoc\\nCodeDirectory v=20500 flags=0x0(none)\\n")
         raise SystemExit(0)
-    ts_line = "Signed Time=Nov 17, 2026 at 8:28:31 AM\\n" if os.environ.get("KOE_TEST_NO_TIMESTAMP") == "1" else "Timestamp=Nov 17, 2026 at 8:30:00 AM\\n"
+    is_helper = target.name == "koe-cli"
+    ts_line = "Signed Time=Nov 17, 2026 at 8:28:31 AM\\n" if (
+        os.environ.get("KOE_TEST_NO_TIMESTAMP") == "1"
+        or (is_helper and os.environ.get("KOE_TEST_HELPER_NO_TIMESTAMP") == "1")
+    ) else "Timestamp=Nov 17, 2026 at 8:30:00 AM\\n"
     if os.environ.get("KOE_TEST_EXPLICIT_TIMESTAMP_NONE") == "1":
         ts_line = "Timestamp=none\\n"
+    flags_line = (
+        "CodeDirectory v=20500 size=100 flags=0x0(none) hashes=1+0\\n"
+        if (is_helper and os.environ.get("KOE_TEST_HELPER_NO_RUNTIME") == "1")
+        else "CodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1+0\\n"
+    )
     sys.stderr.write(
         "Identifier=com.anker.ankerRecorder\\n"
-        "CodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1+0\\n"
-        "Authority=Developer ID Application: Test User (LQAVR62TK2)\\n"
+        + flags_line
+        + "Authority=Developer ID Application: Test User (LQAVR62TK2)\\n"
         + ts_line
     )
     raise SystemExit(0)
@@ -481,6 +490,66 @@ class ReleaseMacosScriptTest(unittest.TestCase):
         self.assertFalse((source_app / "Contents" / ".stub_resigned").exists())
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "immutable-source\n")
         self.assertFalse((self.output_dir / "SHA256SUMS.txt").exists())
+
+    def test_release_resigns_nested_koe_cli_with_timestamp_and_verifies_helper_metadata(self) -> None:
+        source_app = self.sandbox / "WithCli" / "Koe.app"
+        (source_app / "Contents" / "MacOS").mkdir(parents=True)
+        (source_app / "Contents" / "Frameworks").mkdir(parents=True)
+        (source_app / "Contents" / "Resources").mkdir(parents=True)
+        (source_app / "Contents" / "Frameworks" / "libmock.dylib").write_bytes(b"dylib")
+        with open(source_app / "Contents" / "Info.plist", "wb") as fh:
+            plistlib.dump(
+                {
+                    "CFBundleExecutable": "Koe",
+                    "CFBundleIdentifier": "com.anker.ankerRecorder",
+                    "CFBundleName": "Koe",
+                    "CFBundleShortVersionString": "2.8.3",
+                    "CFBundleVersion": "21",
+                },
+                fh,
+            )
+        exe = source_app / "Contents" / "MacOS" / "Koe"
+        exe.write_text("#!/usr/bin/env python3\nimport sys\n", encoding="utf-8")
+        exe.chmod(0o755)
+        cli_helper = source_app / "Contents" / "MacOS" / "koe-cli"
+        cli_helper.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        cli_helper.chmod(0o755)
+
+        proc = self._run_release("--dry-run", "--app", str(source_app), "--output-dir", str(self.output_dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self._assert_clean_temp_dir()
+
+        events = self._read_spy()
+        codesign_signs = [e for e in events if e[0] == "codesign" and "--sign" in e]
+        self.assertEqual(len(codesign_signs), 3, f"expected dylib + koe-cli + app signs, got {codesign_signs}")
+        dylib_sign, helper_sign, app_sign = codesign_signs
+        self.assertTrue(dylib_sign[-1].endswith("/Contents/Frameworks/libmock.dylib"))
+        self.assertTrue(helper_sign[-1].endswith("/Contents/MacOS/koe-cli"))
+        self.assertIn("--timestamp", helper_sign)
+        self.assertIn("runtime", helper_sign)
+        self.assertNotIn("--timestamp=none", helper_sign)
+        self.assertNotIn("--entitlements", helper_sign)
+        self.assertTrue(app_sign[-1].endswith("/Koe.app"))
+        self.assertIn("--entitlements", app_sign)
+
+        dvvv_targets = [e[-1] for e in events if e[0] == "codesign" and "-dvvv" in e]
+        self.assertTrue(any(t.endswith("/Contents/MacOS/koe-cli") for t in dvvv_targets), dvvv_targets)
+
+        for flag in ("KOE_TEST_HELPER_NO_TIMESTAMP", "KOE_TEST_HELPER_NO_RUNTIME"):
+            with self.subTest(flag=flag):
+                self.spy_log.unlink(missing_ok=True)
+                bad_out = self.output_dir / f"bad-{flag}"
+                bad_proc = self._run_release(
+                    "--app",
+                    str(source_app),
+                    "--output-dir",
+                    str(bad_out),
+                    extra_env={flag: "1"},
+                )
+                self.assertNotEqual(bad_proc.returncode, 0)
+                self._assert_clean_temp_dir()
+                self.assertFalse(any(e[0] == "macos-notary" for e in self._read_spy()))
+                self.assertFalse((bad_out / "SHA256SUMS.txt").exists())
 
 
 if __name__ == "__main__":

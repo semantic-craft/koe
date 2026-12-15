@@ -46,6 +46,8 @@ python3 scripts/test_install_macos.py
 python3 scripts/test_release_macos.py
 python3 scripts/test_host_contracts.py
 python3 scripts/test_snapshot_and_jni_contracts.py
+python3 scripts/test_ui_accessibility_contracts.py
+python3 scripts/test_mac_ax.py
 python3 scripts/test_android_harness.py
 python3 scripts/test_android_app_harness.py
 python3 scripts/test_android_native_scripts.py

@@ -75,6 +75,27 @@ if verify_only:
         raise SystemExit(res.returncode)
     raise SystemExit(0)
 
+main_exe = "Koe"
+plist_path = app / "Contents" / "Info.plist"
+if plist_path.is_file():
+    import plistlib
+    with plist_path.open("rb") as fh:
+        main_exe = plistlib.load(fh).get("CFBundleExecutable") or "Koe"
+
+macos_dir = app / "Contents" / "MacOS"
+if macos_dir.is_dir():
+    for helper in sorted(macos_dir.iterdir()):
+        if helper.is_file() and not helper.is_symlink() and helper.name != main_exe:
+            hres = subprocess.run(
+                ["codesign", "--force", "--sign", "-", str(helper)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if hres.returncode != 0:
+                sys.stderr.write(hres.stderr or f"ad-hoc stub helper sign failed: {helper}\\n")
+                raise SystemExit(hres.returncode)
+
 res = subprocess.run(
     ["codesign", "--force", "--sign", "-", str(app)],
     capture_output=True,
@@ -1396,6 +1417,237 @@ if log_path:
             self.assertFalse(any(e[0] == "osascript" for e in events_dji), events_dji)
         finally:
             shutil.rmtree(fake_home, ignore_errors=True)
+
+    def _compile_tiny_cli_binary(self, output_path: Path) -> None:
+        src = self.sandbox / "tiny_cli.c"
+        src.write_text('int main(void) { return 0; }\n', encoding="utf-8")
+        subprocess.run(["cc", str(src), "-o", str(output_path)], check=True)
+
+    def test_sign_macos_signs_nested_koe_cli_inside_out_before_bundle(self) -> None:
+        app = self._make_build_app(self.sandbox / "SignOrder" / "Koe.app")
+        self._compile_tiny_cli_binary(app / "Contents" / "MacOS" / "koe-cli")
+        fw_dir = app / "Contents" / "Frameworks"
+        fw_dir.mkdir(parents=True, exist_ok=True)
+        (fw_dir / "libhelper.dylib").write_bytes(b"stub-dylib")
+        entitlements = self.sandbox / "Release.entitlements"
+        entitlements.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0"><dict/></plist>\n',
+            encoding="utf-8",
+        )
+        codesign_log = self.sandbox / "codesign-spy.jsonl"
+        spy_bin = self.sandbox / "sign-spy-bin"
+        self._write_executable(
+            spy_bin / "codesign",
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "with open(os.environ['KOE_CODESIGN_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if '-dvvv' in sys.argv:\n"
+            "    print('CDHash=deadbeef')\n"
+            "elif '-dr' in sys.argv:\n"
+            "    print('designated => identifier \"com.anker.ankerRecorder\"')\n",
+        )
+        env = dict(
+            os.environ,
+            PATH=f"{spy_bin}:{os.environ.get('PATH', '')}",
+            KOE_CODESIGN_LOG=str(codesign_log),
+            MACOS_SIGN_ENTITLEMENTS=str(entitlements),
+        )
+        proc = subprocess.run(
+            [
+                str(REPO_ROOT / "scripts" / "sign-macos.sh"),
+                "--identity",
+                "Developer ID Application: Test (LQAVR62TK2)",
+                str(app),
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        calls = [json.loads(line) for line in codesign_log.read_text(encoding="utf-8").splitlines()]
+        sign_calls = [c for c in calls if "--force" in c]
+        signed_targets = [c[-1] for c in sign_calls]
+        self.assertEqual(
+            signed_targets,
+            [
+                str(app / "Contents" / "Frameworks" / "libhelper.dylib"),
+                str(app / "Contents" / "MacOS" / "koe-cli"),
+                str(app),
+            ],
+            calls,
+        )
+        self.assertNotIn("--entitlements", sign_calls[1])
+        self.assertIn("--entitlements", sign_calls[2])
+        self.assertTrue(
+            any("--verify" in c and "--deep" in c and "--strict" in c for c in calls),
+            calls,
+        )
+
+    def test_bundled_koe_cli_symlink_creation_update_guards_and_dry_run(self) -> None:
+        cli_build_app = self._make_build_app(self.sandbox / "CliBuild" / "Koe.app")
+        self._compile_tiny_cli_binary(cli_build_app / "Contents" / "MacOS" / "koe-cli")
+
+        dry_target = self.sandbox / "DryCliInstall" / "Koe.app"
+        dry_link = self.sandbox / "dry-bin" / "koe"
+        proc_dry = self._run_installer(
+            "--skip-build",
+            "--dry-run",
+            extra_env={
+                "KOE_BUILD_APP": str(cli_build_app),
+                "MACOS_INSTALL_PATH": str(dry_target),
+                "KOE_CLI_LINK_PATH": str(dry_link),
+            },
+        )
+        self.assertEqual(proc_dry.returncode, 0, proc_dry.stderr)
+        self.assertFalse(os.path.lexists(dry_link), "--dry-run must never touch KOE_CLI_LINK_PATH")
+
+        install_target = self.sandbox / "CliInstall" / "Koe.app"
+        cli_link = self.sandbox / "local-bin" / "koe"
+        proc_create = self._run_installer(
+            "--skip-build",
+            extra_env={
+                "KOE_BUILD_APP": str(cli_build_app),
+                "MACOS_INSTALL_PATH": str(install_target),
+                "KOE_CLI_LINK_PATH": str(cli_link),
+            },
+        )
+        self.assertEqual(proc_create.returncode, 0, proc_create.stderr)
+        expected_cli = install_target / "Contents" / "MacOS" / "koe-cli"
+        self.assertTrue(expected_cli.is_file())
+        self.assertTrue(cli_link.is_symlink())
+        self.assertEqual(os.readlink(cli_link), str(expected_cli))
+
+        cli_link.unlink()
+        cli_link.symlink_to("/nonexistent/stale-koe-cli")
+        proc_update = self._run_installer(
+            "--skip-build",
+            extra_env={
+                "KOE_BUILD_APP": str(cli_build_app),
+                "MACOS_INSTALL_PATH": str(install_target),
+                "KOE_CLI_LINK_PATH": str(cli_link),
+            },
+        )
+        self.assertEqual(proc_update.returncode, 0, proc_update.stderr)
+        self.assertEqual(os.readlink(cli_link), str(expected_cli))
+
+        proc_dry_keep = self._run_installer(
+            "--skip-build",
+            "--dry-run",
+            extra_env={
+                "KOE_BUILD_APP": str(cli_build_app),
+                "MACOS_INSTALL_PATH": str(self.sandbox / "OtherTarget" / "Koe.app"),
+                "KOE_CLI_LINK_PATH": str(cli_link),
+            },
+        )
+        self.assertEqual(proc_dry_keep.returncode, 0, proc_dry_keep.stderr)
+        self.assertEqual(os.readlink(cli_link), str(expected_cli))
+
+        regular_collision = self.sandbox / "collision-bin" / "koe"
+        regular_collision.parent.mkdir(parents=True, exist_ok=True)
+        regular_collision.write_text("user-owned-binary\n", encoding="utf-8")
+        proc_collision = self._run_installer(
+            "--skip-build",
+            extra_env={
+                "KOE_BUILD_APP": str(cli_build_app),
+                "MACOS_INSTALL_PATH": str(self.sandbox / "CollisionInstall" / "Koe.app"),
+                "KOE_CLI_LINK_PATH": str(regular_collision),
+            },
+        )
+        self.assertNotEqual(proc_collision.returncode, 0)
+        self.assertIn("non-symlink", proc_collision.stderr)
+        self.assertFalse(regular_collision.is_symlink())
+        self.assertEqual(regular_collision.read_text(encoding="utf-8"), "user-owned-binary\n")
+
+        real_parent = self.sandbox / "real-parent"
+        real_parent.mkdir(parents=True, exist_ok=True)
+        sym_parent = self.sandbox / "sym-parent"
+        sym_parent.symlink_to(real_parent)
+        proc_sym_parent = self._run_installer(
+            "--skip-build",
+            extra_env={
+                "KOE_BUILD_APP": str(cli_build_app),
+                "MACOS_INSTALL_PATH": str(self.sandbox / "SymParentInstall" / "Koe.app"),
+                "KOE_CLI_LINK_PATH": str(sym_parent / "koe"),
+            },
+        )
+        self.assertNotEqual(proc_sym_parent.returncode, 0)
+        self.assertIn("symlinked parent", proc_sym_parent.stderr)
+        self.assertFalse(os.path.lexists(real_parent / "koe"))
+
+        fake_home = self.sandbox / "FakeHome"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        home_apps_target = fake_home / "Applications" / "Koe.app"
+        proc_home_default = self._run_installer(
+            "--skip-build",
+            extra_env={
+                "HOME": str(fake_home),
+                "KOE_BUILD_APP": str(cli_build_app),
+                "MACOS_INSTALL_PATH": str(home_apps_target),
+            },
+        )
+        self.assertEqual(proc_home_default.returncode, 0, proc_home_default.stderr)
+        default_link = fake_home / ".local" / "bin" / "koe"
+        self.assertTrue(default_link.is_symlink())
+        self.assertEqual(
+            os.readlink(default_link),
+            str(home_apps_target / "Contents" / "MacOS" / "koe-cli"),
+        )
+
+    def test_cli_link_collision_preserves_previous_bundle_and_canonical_home_tmp_links(self) -> None:
+        cli_build_app = self._make_build_app(self.sandbox / "RollbackCliBuild" / "Koe.app")
+        self._compile_tiny_cli_binary(cli_build_app / "Contents" / "MacOS" / "koe-cli")
+        (cli_build_app / "Contents" / "Resources" / "v2_marker.txt").write_text("v2\n", encoding="utf-8")
+
+        existing_target = self.sandbox / "ExistingRollback" / "Koe.app"
+        self._make_build_app(existing_target)
+        v1_marker = existing_target / "Contents" / "Resources" / "v1_marker.txt"
+        v1_marker.write_text("v1-preserved\n", encoding="utf-8")
+
+        regular_collision = self.sandbox / "existing-collision-bin" / "koe"
+        regular_collision.parent.mkdir(parents=True, exist_ok=True)
+        regular_collision.write_text("keep-regular-file\n", encoding="utf-8")
+
+        proc_collision = self._run_installer(
+            "--skip-build",
+            extra_env={
+                "KOE_BUILD_APP": str(cli_build_app),
+                "MACOS_INSTALL_PATH": str(existing_target),
+                "KOE_CLI_LINK_PATH": str(regular_collision),
+            },
+        )
+        self.assertNotEqual(proc_collision.returncode, 0)
+        self.assertIn("non-symlink", proc_collision.stderr)
+        self.assertTrue(v1_marker.is_file(), "previous bundle must be preserved on CLI symlink collision")
+        self.assertEqual(v1_marker.read_text(encoding="utf-8"), "v1-preserved\n")
+        self.assertFalse((existing_target / "Contents" / "Resources" / "v2_marker.txt").exists())
+        self.assertEqual(regular_collision.read_text(encoding="utf-8"), "keep-regular-file\n")
+
+        tmp_home = Path(tempfile.mkdtemp(prefix="koe-home-", dir="/tmp"))
+        try:
+            unnormalized_home = f"/tmp/{tmp_home.name}"
+            home_target = Path(unnormalized_home) / "Applications" / "Koe.app"
+            proc_tmp_home = self._run_installer(
+                "--skip-build",
+                extra_env={
+                    "HOME": unnormalized_home,
+                    "KOE_BUILD_APP": str(cli_build_app),
+                    "MACOS_INSTALL_PATH": str(home_target),
+                },
+            )
+            self.assertEqual(proc_tmp_home.returncode, 0, proc_tmp_home.stderr)
+            expected_link = tmp_home.resolve() / ".local" / "bin" / "koe"
+            self.assertTrue(expected_link.is_symlink(), "HOME=/tmp/... must still auto-link ~/.local/bin/koe")
+            self.assertEqual(
+                os.readlink(expected_link),
+                str(tmp_home.resolve() / "Applications" / "Koe.app" / "Contents" / "MacOS" / "koe-cli"),
+            )
+        finally:
+            shutil.rmtree(tmp_home, ignore_errors=True)
 
 
 if __name__ == "__main__":

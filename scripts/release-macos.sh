@@ -169,6 +169,33 @@ for key, val in expected_ent.items():
 PY
 }
 
+verify_helper_release_metadata() {
+  local helper="$1"
+  local details
+  details="$("$CODESIGN_BIN" -dvvv "$helper" 2>&1)"
+  python3 - "$helper" "$details" <<'PY'
+import re
+import sys
+
+helper_path, details = sys.argv[1:3]
+
+if re.search(r"^Signature=adhoc\b", details, re.M):
+    sys.stderr.write(f"error: ad-hoc signature on nested helper is forbidden: {helper_path}\n")
+    raise SystemExit(1)
+
+ts_match = re.search(r"^Timestamp=(.+)$", details, re.M)
+if not ts_match or ts_match.group(1).strip().lower() == "none":
+    sys.stderr.write(f"error: nested helper missing secure Apple timestamp: {helper_path}\n")
+    raise SystemExit(1)
+
+cd_match = re.search(r"^CodeDirectory\b.*\bflags=[^\n]*\(([^)\n]*)\)", details, re.M)
+flags = {flag.strip() for flag in cd_match.group(1).split(",")} if cd_match else set()
+if "runtime" not in flags:
+    sys.stderr.write(f"error: nested helper missing hardened runtime flag: {helper_path}\n")
+    raise SystemExit(1)
+PY
+}
+
 DARWIN_TEMP="${KOE_RELEASE_TEMP_DIR:-$(/usr/bin/getconf DARWIN_USER_TEMP_DIR 2>/dev/null || echo "${TMPDIR:-/tmp}")}"
 mkdir -p "$DARWIN_TEMP"
 STAGING="$(mktemp -d "${DARWIN_TEMP%/}/koe-release.XXXXXX")"
@@ -211,11 +238,26 @@ while IFS= read -r target; do
 done < <(find "$staged_app/Contents/Frameworks" -mindepth 1 -maxdepth 1 \
            \( -name '*.framework' -o -name '*.dylib' \) 2>/dev/null | sort -r)
 
+main_executable=""
+if [[ -f "$staged_app/Contents/Info.plist" ]]; then
+  main_executable="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$staged_app/Contents/Info.plist" 2>/dev/null || true)"
+fi
+main_executable="${main_executable:-$APP_NAME}"
+
+while IFS= read -r helper; do
+  [[ "$(basename "$helper")" == "$main_executable" ]] && continue
+  "$CODESIGN_BIN" --force --sign "$IDENTITY" --options runtime --timestamp "$helper"
+done < <(find "$staged_app/Contents/MacOS" -mindepth 1 -maxdepth 1 -type f 2>/dev/null | sort)
+
 "$CODESIGN_BIN" --force --sign "$IDENTITY" --options runtime --timestamp \
   --entitlements "$ENTITLEMENTS" "$staged_app"
 
 "$SIGN_SCRIPT" --verify-only "$staged_app"
 verify_codesign_release_metadata "$staged_app"
+while IFS= read -r helper; do
+  [[ "$(basename "$helper")" == "$main_executable" ]] && continue
+  verify_helper_release_metadata "$helper"
+done < <(find "$staged_app/Contents/MacOS" -mindepth 1 -maxdepth 1 -type f 2>/dev/null | sort)
 
 post_requirement="$(designated_requirement "$staged_app")"
 if [[ -z "$post_requirement" ]]; then
