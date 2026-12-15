@@ -97,6 +97,7 @@ final class IOSHostCoordinator {
         store.bridgeActions.resumeMicrophone = { [weak capture] in capture?.resume() }
         store.bridgeActions.requestBleScan = { [weak bridge] in bridge?.requestScan() }
         store.bridgeActions.flushBleOutbound = { [weak bridge] in bridge?.flushOutboundFrames() }
+        store.bridgeActions.flushInboxOutbox = { [weak self] in self?.flushInboxOutboxNow() }
         store.onBeforeDestroySession = { [weak self] handle in
             self?.wakeupScheduler.detach(handle: handle)
         }
@@ -136,6 +137,9 @@ final class IOSHostCoordinator {
         bluetoothBridge.setSceneInBackground(phase != .active)
         store.setUISlicesActive(phase == .active)
         playback.tick()
+        if phase == .active {
+            flushPendingInboxOutboxIfNeeded(store.snapshot.inboxSync, ignoreBackoff: true)
+        }
         rescheduleWakeup()
     }
 
@@ -162,14 +166,19 @@ final class IOSHostCoordinator {
         rescheduleWakeup()
     }
 
-    private func flushPendingInboxOutboxIfNeeded(_ inboxSync: InboxSyncSnapshot) {
+    private func flushInboxOutboxNow() {
+        flushPendingInboxOutboxIfNeeded(store.snapshot.inboxSync, ignoreBackoff: true)
+    }
+
+    private func flushPendingInboxOutboxIfNeeded(_ inboxSync: InboxSyncSnapshot, ignoreBackoff: Bool = false) {
         guard inboxSync.enabled, !inboxSync.outboxPendingFiles.isEmpty else { return }
         inboxSyncBridge.flushPendingOutboxSynchronously(
             snapshot: inboxSync,
             store: store,
             invalidTaskID: UIBackgroundTaskIdentifier.invalid,
             beginBackgroundTask: beginBackgroundTask,
-            endBackgroundTask: endBackgroundTask
+            endBackgroundTask: endBackgroundTask,
+            ignoreBackoff: ignoreBackoff
         )
     }
 

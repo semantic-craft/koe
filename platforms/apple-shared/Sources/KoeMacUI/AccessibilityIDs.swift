@@ -542,6 +542,7 @@ public enum KoeAccessibilityID {
         public static let retentionDaysPicker = "koe.settings.retention-days"
         public static let inboxIngestedBadge = "koe.settings.inbox-ingested-count"
         public static let inboxPendingBadge = "koe.settings.inbox-pending-count"
+        public static let inboxAccessBadge = "koe.settings.inbox-access-status"
         public static let inboxSelectDirButton = "koe.settings.inbox-select-dir"
         public static let inboxPollNowButton = "koe.settings.inbox-poll-now"
         public static let inboxSyncToggle = "koe.settings.inbox-sync-toggle"
@@ -848,6 +849,7 @@ public enum KoeAccessibilityID {
         Settings.retentionDaysPicker,
         Settings.inboxIngestedBadge,
         Settings.inboxPendingBadge,
+        Settings.inboxAccessBadge,
         Settings.inboxSelectDirButton,
         Settings.inboxPollNowButton,
         Settings.inboxSyncToggle,

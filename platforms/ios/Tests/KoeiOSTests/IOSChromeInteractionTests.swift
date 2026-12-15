@@ -1,5 +1,6 @@
 import KoeAppleCore
 import SwiftUI
+import ViewInspector
 import XCTest
 @testable import KoeiOSApp
 
@@ -95,6 +96,104 @@ final class IOSChromeInteractionTests: XCTestCase {
         XCTAssertEqual(store.settings.inboxSync.exportedCount, 1)
         let exportedPacks = (try? FileManager.default.contentsOfDirectory(atPath: inboxDir))?.filter { $0.hasSuffix(".koepack") } ?? []
         XCTAssertEqual(exportedPacks.count, 1)
+    }
+
+    func testUnconfiguredSettingsStaysHonestAndFolderSelectionEnablesCoordinatedExport() throws {
+        let suiteName = "com.semanticcraft.koe.ios.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("koe-ios-settings-inbox-\(UUID().uuidString)", isDirectory: true)
+        let workspaceDir = root.appendingPathComponent("workspace", isDirectory: true)
+        let mockICloudDir = root
+            .appendingPathComponent("Mobile Documents/com~apple~CloudDocs/KoeInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockICloudDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let session = IOSLaunchSession(
+            bridgeActions: HostBridgeActions(),
+            arguments: ["Koe", "-koe-workspace", workspaceDir.path],
+            environment: [:],
+            allowsCoreBluetooth: false
+        )
+        defer { session.shutdown() }
+        let store = session.store
+
+        let unconfiguredView = IOSSettingsView(store: store, bookmarkDefaults: defaults)
+        let unconfiguredInspected = try unconfiguredView.inspect()
+        XCTAssertThrowsError(try unconfiguredInspected.find(text: "iCloud Drive · KoeInbox"))
+        XCTAssertNoThrow(try unconfiguredInspected.find(button: "选择同步目录"))
+        XCTAssertThrowsError(try unconfiguredInspected.find(button: "立即同步"))
+
+        unconfiguredView.setInboxSyncEnabled(true)
+        XCTAssertFalse(store.settings.inboxSync.enabled)
+        XCTAssertNil(store.settings.inboxSync.inboxDir)
+
+        let symlinkDir = root.appendingPathComponent("bad-link", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: mockICloudDir)
+        unconfiguredView.handleInboxFolderImport(.success([symlinkDir]))
+        XCTAssertNotNil(store.nativeError)
+        XCTAssertFalse(store.settings.inboxSync.enabled)
+        store.clearError()
+
+        unconfiguredView.handleInboxFolderImport(.success([mockICloudDir]))
+        XCTAssertTrue(store.settings.inboxSync.enabled)
+        XCTAssertEqual(store.settings.inboxSync.inboxDir, mockICloudDir.path)
+
+        let configuredInspected = try IOSSettingsView(store: store, bookmarkDefaults: defaults).inspect()
+        XCTAssertNoThrow(try configuredInspected.find(text: "iCloud Drive · KoeInbox"))
+        try configuredInspected.find(button: "立即同步").tap()
+        XCTAssertTrue(store.recentTraceEntries.contains { $0.name == "poll_inbox_sync" })
+
+        store.send(.createNote(title: "iCloud 同步测试", text: "由文件夹选择器授权后写入。", stayOnPage: true))
+        XCTAssertEqual(store.settings.inboxSync.exportedCount, 1)
+        let entries = try FileManager.default.contentsOfDirectory(atPath: mockICloudDir.path)
+        XCTAssertEqual(entries.filter { $0.hasSuffix(".koepack") }.count, 1)
+        XCTAssertFalse(entries.contains { $0.hasSuffix(".tmp") })
+    }
+
+    func testHostCoordinatorRetriesBackedOffOutboxExportOnForegroundReturn() throws {
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("koe-ios-fg-retry-\(UUID().uuidString)", isDirectory: true)
+        let workspaceDir = root.appendingPathComponent("workspace", isDirectory: true)
+        let blockedInboxDir = root.appendingPathComponent("BlockedInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: blockedInboxDir, withIntermediateDirectories: true)
+        defer {
+            _ = Darwin.chmod(blockedInboxDir.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let session = IOSLaunchSession(
+            bridgeActions: HostBridgeActions(),
+            arguments: ["Koe", "-koe-workspace", workspaceDir.path],
+            environment: [:],
+            allowsCoreBluetooth: false
+        )
+        defer { session.shutdown() }
+        let store = session.store
+
+        store.send(.configureInboxSync(enabled: true, inboxDir: blockedInboxDir.path))
+        if geteuid() != 0 {
+            XCTAssertEqual(Darwin.chmod(blockedInboxDir.path, 0o555), 0)
+            store.send(.createNote(title: "前台恢复重试", text: "权限恢复后切回前台自动补投递。", stayOnPage: true))
+            XCTAssertEqual(store.settings.inboxSync.exportedCount, 0)
+            XCTAssertFalse(store.settings.inboxSync.outboxPendingFiles.isEmpty)
+            XCTAssertEqual(store.settings.inboxSync.lastError, "同步目录缺少读写授权，请在设置中重新选择同步目录")
+
+            XCTAssertEqual(Darwin.chmod(blockedInboxDir.path, 0o755), 0)
+            session.coordinator.setScenePhase(.active)
+
+            XCTAssertEqual(store.settings.inboxSync.exportedCount, 1)
+            XCTAssertTrue(store.settings.inboxSync.outboxPendingFiles.isEmpty)
+            XCTAssertNil(store.settings.inboxSync.lastError)
+            let exported = try FileManager.default.contentsOfDirectory(atPath: blockedInboxDir.path)
+            XCTAssertEqual(exported.filter { $0.hasSuffix(".koepack") }.count, 1)
+        }
     }
 
     private func withStore(_ body: (HostSessionStore) throws -> Void) throws {

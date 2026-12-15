@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct IOSSettingsView: View {
     let store: HostSessionStore
     private let onExportDiagnostics: (() -> Void)?
+    private let bookmarkDefaults: UserDefaults
     @Environment(\.dismiss) private var dismiss
     @FocusState private var focusedField: String?
     @State private var draft = ModelSettingsDraft()
@@ -12,10 +13,32 @@ struct IOSSettingsView: View {
 
     @State private var trace: IOSTraceDocument?
     @State private var exportingTrace = false
+    @State private var pickingInboxFolder = false
 
-    init(store: HostSessionStore, onExportDiagnostics: (() -> Void)? = nil) {
+    init(
+        store: HostSessionStore,
+        onExportDiagnostics: (() -> Void)? = nil,
+        bookmarkDefaults: UserDefaults = .standard
+    ) {
         self.store = store
         self.onExportDiagnostics = onExportDiagnostics
+        self.bookmarkDefaults = bookmarkDefaults
+    }
+
+    private var configuredInboxDir: String? {
+        guard let trimmed = store.settings.inboxSync.inboxDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private var currentAccessState: InboxFolderAccessState {
+        InboxBookmarkStore.evaluateAccess(
+            configuredPath: configuredInboxDir,
+            workspacePath: store.workspacePath,
+            defaults: bookmarkDefaults
+        )
     }
 
     var body: some View {
@@ -24,13 +47,7 @@ struct IOSSettingsView: View {
         let catalog = provider.effectiveCatalog
         let speech = store.settings.speech
         let inboxSync = store.settings.inboxSync
-        let configuredInboxDir: String? = {
-            guard let trimmed = inboxSync.inboxDir?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !trimmed.isEmpty else {
-                return nil
-            }
-            return trimmed
-        }()
+        let accessState = currentAccessState
 
         NavigationStack {
             Form {
@@ -80,29 +97,41 @@ struct IOSSettingsView: View {
                     Toggle(isOn: Binding<Bool>(
                         get: { inboxSync.enabled },
                         set: { enabled in
-                            guard enabled != inboxSync.enabled else { return }
-                            let resolvedDir = enabled
-                                ? (configuredInboxDir ?? TextInboxSyncBridge.defaultInboxDirectoryURL(workspacePath: store.workspacePath).path)
-                                : configuredInboxDir
-                            store.send(.configureInboxSync(enabled: enabled, inboxDir: resolvedDir))
+                            setInboxSyncEnabled(enabled, accessState: accessState)
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("纯文字收件箱同步")
-                            Text("iCloud Drive · KoeInbox")
+                            Text(accessState.detailText)
                                 .font(IOSFonts.footnote)
-                                .foregroundStyle(IOSColors.textSecondary)
+                                .foregroundStyle(accessState.isReady ? IOSColors.textSecondary : IOSColors.warning)
                         }
                     }
                     .accessibilityIdentifier("settings-inbox-sync-toggle")
 
                     LabeledContent(
                         "同步状态",
-                        value: inboxSync.enabled ? "已投递 \(inboxSync.exportedCount) 条" : "未开启（回 Mac 可蓝牙直拉）"
+                        value: inboxSyncStatusLabel(inboxSync: inboxSync, accessState: accessState)
                     )
+
+                    Button("选择同步目录") {
+                        pickingInboxFolder = true
+                    }
+                    .accessibilityIdentifier("settings-inbox-pick-folder")
+
+                    if inboxSync.enabled {
+                        Button("立即同步") {
+                            triggerManualInboxSync()
+                        }
+                        .accessibilityIdentifier("settings-inbox-sync-now")
+                    }
 
                     if let lastError = inboxSync.lastError, !lastError.isEmpty {
                         Label(lastError, systemImage: "exclamationmark.triangle.fill")
+                            .font(IOSFonts.footnote)
+                            .foregroundStyle(IOSColors.warning)
+                    } else if inboxSync.enabled && !accessState.isReady {
+                        Label(accessState.detailText, systemImage: "exclamationmark.triangle.fill")
                             .font(IOSFonts.footnote)
                             .foregroundStyle(IOSColors.warning)
                     }
@@ -272,6 +301,13 @@ struct IOSSettingsView: View {
             trace = nil
             if case .failure(let error) = result { store.reportNativeError(error.localizedDescription) }
         }
+        .fileImporter(
+            isPresented: $pickingInboxFolder,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            handleInboxFolderImport(result)
+        }
         .onAppear {
             if !didInitialize {
                 draft.sync(from: store.settings.provider)
@@ -285,6 +321,46 @@ struct IOSSettingsView: View {
             draft.qwenApiKey = ""
             draft.deepseekApiKey = ""
         }
+    }
+
+    func setInboxSyncEnabled(_ enabled: Bool, accessState: InboxFolderAccessState? = nil) {
+        let inboxSync = store.settings.inboxSync
+        guard enabled != inboxSync.enabled else { return }
+        if enabled {
+            let state = accessState ?? currentAccessState
+            if state.isReady, let configuredInboxDir {
+                store.send(.configureInboxSync(enabled: true, inboxDir: configuredInboxDir))
+            } else {
+                pickingInboxFolder = true
+            }
+        } else {
+            store.send(.configureInboxSync(enabled: false, inboxDir: configuredInboxDir))
+        }
+    }
+
+    func handleInboxFolderImport(_ result: Result<[URL], Error>) {
+        TextInboxSyncBridge.applyPickedInboxFolder(result, store: store, defaults: bookmarkDefaults)
+    }
+
+    private func triggerManualInboxSync() {
+        store.send(.pollInboxSync)
+        store.bridgeActions.flushInboxOutbox()
+    }
+
+    private func inboxSyncStatusLabel(
+        inboxSync: InboxSyncSnapshot,
+        accessState: InboxFolderAccessState
+    ) -> String {
+        guard inboxSync.enabled else {
+            return "未开启（回 Mac 可蓝牙直拉）"
+        }
+        guard accessState.isReady else {
+            return accessState.badgeText
+        }
+        if !inboxSync.outboxPendingFiles.isEmpty {
+            return "待发送 \(inboxSync.outboxPendingFiles.count) 条 · 已投递 \(inboxSync.exportedCount) 条"
+        }
+        return "已投递 \(inboxSync.exportedCount) 条"
     }
 
     private func saveConfiguration() {

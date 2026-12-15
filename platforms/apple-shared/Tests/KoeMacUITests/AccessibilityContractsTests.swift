@@ -150,6 +150,7 @@ struct AccessibilityContractsTests {
         #expect(KoeAccessibilityID.Workspace.errorBanner == "koe.workspace.error-banner")
         #expect(KoeAccessibilityID.Records.searchField == "koe.records.search-field")
         #expect(KoeAccessibilityID.MenuBar.statusButton == "koe.menubar.status")
+        #expect(KoeAccessibilityID.Settings.inboxAccessBadge == "koe.settings.inbox-access-status")
     }
 
     @Test("Dynamic accessibility ID builders are deterministic and collision-free")
@@ -242,6 +243,11 @@ struct AccessibilityContractsTests {
         store.send(.navigate(section: "settings"))
         let settingsTabs = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Settings.tabPicker)
         #expect(settingsTabs.value == "hardware")
+        let inboxAccess = try await waitForAXNode(
+            host: host,
+            identifier: KoeAccessibilityID.Settings.inboxAccessBadge
+        )
+        #expect(inboxAccess.value == "unconfigured")
         let sysAudioBefore = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Capture.systemAudioToggle)
         let initialEnabled = sysAudioBefore.value == "enabled"
         #expect(sysAudioBefore.value == "enabled" || sysAudioBefore.value == "disabled")
@@ -408,6 +414,55 @@ struct AccessibilityContractsTests {
             expectedValue: "playing"
         )
         #expect(playRunning.value == "playing")
+    }
+
+    @Test("RetentionAndInboxSyncSettingsCard avoids silent sandbox binding on toggle ON and enables sync on folder selection")
+    @MainActor
+    func macSettingsInboxSyncFolderPickerAndHonestStatusContract() throws {
+        let suiteName = "com.semanticcraft.koe.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("koe-mac-settings-inbox-\(UUID().uuidString)", isDirectory: true)
+        let workspaceDir = root.appendingPathComponent("workspace", isDirectory: true)
+        let iCloudMockDir = root
+            .appendingPathComponent("Mobile Documents/com~apple~CloudDocs/KoeInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: iCloudMockDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = HostSessionStore(
+            workspacePath: workspaceDir.path,
+            credentials: AppleCredentialStore(mode: .isolated)
+        )
+        defer { store.shutdown() }
+
+        let card = RetentionAndInboxSyncSettingsCard(store: store, bookmarkDefaults: defaults)
+        #expect(!store.settings.inboxSync.enabled)
+        #expect(store.settings.inboxSync.inboxDir == nil)
+        #expect(card.currentAccessState == .unconfigured)
+
+        card.setInboxSyncEnabled(true, accessState: card.currentAccessState)
+        #expect(!store.settings.inboxSync.enabled)
+        #expect(store.settings.inboxSync.inboxDir == nil)
+
+        card.handleInboxFolderImport(.success([iCloudMockDir]))
+        #expect(store.settings.inboxSync.enabled)
+        #expect(store.settings.inboxSync.inboxDir == iCloudMockDir.path)
+        if case let .ready(path, kind, securityScoped) = card.currentAccessState {
+            #expect(path == iCloudMockDir.path)
+            #expect(kind == .iCloudDrive(displayName: "KoeInbox"))
+            #expect(securityScoped)
+        } else {
+            Issue.record("Expected ready iCloudDrive state after folder selection")
+        }
+
+        let symlinkDir = root.appendingPathComponent("symlink-inbox", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: iCloudMockDir)
+        card.handleInboxFolderImport(.success([symlinkDir]))
+        #expect(store.nativeError != nil)
     }
 
     @MainActor

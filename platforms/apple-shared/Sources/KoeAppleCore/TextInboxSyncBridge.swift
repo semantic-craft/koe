@@ -122,6 +122,7 @@ public final class TextInboxSyncBridge {
     public typealias UbiquitousDownloadTrigger = @Sendable (URL) throws -> Void
 
     private final class WatchedDirectoryHandle: @unchecked Sendable {
+        let bindingToken: UUID
         let directoryURL: URL
         let canonicalPath: String
         let storeID: ObjectIdentifier
@@ -130,12 +131,14 @@ public final class TextInboxSyncBridge {
         private let invalidated = OSAllocatedUnfairLock<Bool>(initialState: false)
 
         init(
+            bindingToken: UUID,
             directoryURL: URL,
             canonicalPath: String,
             storeID: ObjectIdentifier,
             source: any DispatchSourceFileSystemObject,
             presenter: InboxDirectoryFilePresenter?
         ) {
+            self.bindingToken = bindingToken
             self.directoryURL = directoryURL
             self.canonicalPath = canonicalPath
             self.storeID = storeID
@@ -232,6 +235,35 @@ public final class TextInboxSyncBridge {
         defaults: UserDefaults = .standard
     ) -> Result<String, InboxBookmarkError> {
         InboxBookmarkStore.persistBookmark(for: url, defaults: defaults)
+    }
+
+    @discardableResult
+    public static func applyPickedInboxFolder(
+        _ result: Result<[URL], Error>,
+        store: HostSessionStore,
+        defaults: UserDefaults = .standard
+    ) -> Bool {
+        switch result {
+        case let .success(urls):
+            guard let selected = urls.first else { return false }
+            let accessed = selected.startAccessingSecurityScopedResource()
+            defer { if accessed { selected.stopAccessingSecurityScopedResource() } }
+            switch persistSecurityScopedBookmarkResult(for: selected, defaults: defaults) {
+            case let .success(persistedPath):
+                store.send(.configureInboxSync(enabled: true, inboxDir: persistedPath))
+                store.bridgeActions.flushInboxOutbox()
+                return true
+            case let .failure(error):
+                store.reportNativeError(error.localizedDescription)
+                return false
+            }
+        case let .failure(error):
+            let nsError = error as NSError
+            if !(nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError) {
+                store.reportNativeError(error.localizedDescription)
+            }
+            return false
+        }
     }
 
     public static func defaultInboxDirectoryURL(
@@ -487,12 +519,12 @@ public final class TextInboxSyncBridge {
                 eventMask: [.write, .extend, .rename, .delete],
                 queue: .main
             )
-            var handleRef: WatchedDirectoryHandle?
+            let bindingToken = UUID()
             let presenter = InboxDirectoryFilePresenter(directoryURL: effectiveURL) { [weak self, weak store] in
                 Task { @MainActor [weak self, weak store] in
                     guard let self, let store else { return }
                     guard let current = self.watcherBox.withLockUnchecked({ $0 }),
-                          current.canonicalPath == canonicalPath,
+                          current.bindingToken == bindingToken,
                           current.storeID == ObjectIdentifier(store) else {
                         return
                     }
@@ -502,13 +534,13 @@ public final class TextInboxSyncBridge {
                 }
             }
             let handle = WatchedDirectoryHandle(
+                bindingToken: bindingToken,
                 directoryURL: effectiveURL,
                 canonicalPath: canonicalPath,
                 storeID: storeID,
                 source: source,
                 presenter: presenter
             )
-            handleRef = handle
             source.setEventHandler { [weak self, weak store, weak handle] in
                 MainActor.assumeIsolated {
                     guard let self, let store, let handle else { return }
@@ -538,9 +570,7 @@ public final class TextInboxSyncBridge {
                 return old
             }
             previous?.invalidate()
-            if let registeredPresenter = handleRef?.presenter {
-                NSFileCoordinator.addFilePresenter(registeredPresenter)
-            }
+            NSFileCoordinator.addFilePresenter(presenter)
             source.resume()
             lastAutoPolledPendingKey = nil
         }
