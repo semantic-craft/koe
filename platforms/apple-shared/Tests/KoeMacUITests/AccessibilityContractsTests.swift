@@ -486,12 +486,19 @@ struct AccessibilityContractsTests {
 
         ensureAppLaunched()
         var evaluateCount = 0
+        var evaluatedPaths: [String?] = []
+        var evaluatedStates: [InboxFolderAccessState] = []
+        let externalDir = root.appendingPathComponent("ExternalInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
         let cachedCard = RetentionAndInboxSyncSettingsCard(
             store: store,
             bookmarkDefaults: defaults,
             accessEvaluator: { path, ws, userDefaults in
                 evaluateCount += 1
-                return InboxBookmarkStore.evaluateAccess(configuredPath: path, workspacePath: ws, defaults: userDefaults)
+                evaluatedPaths.append(path)
+                let state = InboxBookmarkStore.evaluateAccess(configuredPath: path, workspacePath: ws, defaults: userDefaults)
+                evaluatedStates.append(state)
+                return state
             }
         )
         let (window, _) = makeOffscreenWindow(rootView: cachedCard)
@@ -499,11 +506,30 @@ struct AccessibilityContractsTests {
         try await Task.sleep(for: .milliseconds(80))
         let countAfterAppear = evaluateCount
         #expect(countAfterAppear == 1)
+        #expect(evaluatedPaths.last == iCloudMockDir.path)
 
         store.send(.createNote(title: "无关渲染", text: "不应触发 body 重新探针。", stayOnPage: true))
         store.send(.navigate(section: "library"))
         try await Task.sleep(for: .milliseconds(80))
         #expect(evaluateCount == countAfterAppear)
+
+        store.send(.configureInboxSync(enabled: true, inboxDir: externalDir.path))
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(evaluateCount == countAfterAppear + 1)
+        #expect(evaluatedPaths.last == externalDir.path)
+        if case let .ready(path, kind, _) = evaluatedStates.last {
+            #expect(path == externalDir.path)
+            #expect(kind == .externalFolder(displayName: "ExternalInbox"))
+        } else {
+            Issue.record("Expected ready externalFolder state after external path change")
+        }
+
+        try FileManager.default.removeItem(at: externalDir)
+        let countBeforeManualScan = evaluateCount
+        cachedCard.triggerManualInboxPoll()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(evaluateCount == countBeforeManualScan + 1)
+        #expect(evaluatedStates.last?.accessibilityValue == "unavailable")
     }
 
     @MainActor

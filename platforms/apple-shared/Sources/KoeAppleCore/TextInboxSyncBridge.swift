@@ -491,7 +491,8 @@ public final class TextInboxSyncBridge {
         bgGuard.begin(name: "KoeTextInboxSync", beginTask: beginBackgroundTask) { [weak self] in
             cancelled.withLock { $0 = true }
             workerTask.cancel()
-            self?.inFlightBackgroundFlushTask?.cancel()
+            guard let self, self.activeBackgroundFlushToken == flushToken else { return }
+            self.inFlightBackgroundFlushTask?.cancel()
         }
 
         let task = Task { @MainActor [weak self, weak store] in
@@ -503,11 +504,11 @@ public final class TextInboxSyncBridge {
             }
 
             guard let self, self.activeBackgroundFlushToken == flushToken else { return }
-            self.activeBackgroundFlushToken = nil
-            self.inFlightBackgroundFlushTask = nil
-            self.isFlushingOutbox = false
 
             guard let outcome, let store, !cancelled.withLock({ $0 }), !Task.isCancelled else {
+                self.activeBackgroundFlushToken = nil
+                self.inFlightBackgroundFlushTask = nil
+                self.isFlushingOutbox = false
                 self.pendingBackgroundFlush = nil
                 return
             }
@@ -517,6 +518,9 @@ public final class TextInboxSyncBridge {
                 rawPendingInputs: candidates,
                 store: store
             )
+            self.activeBackgroundFlushToken = nil
+            self.inFlightBackgroundFlushTask = nil
+            self.isFlushingOutbox = false
             let queued = self.pendingBackgroundFlush
             self.pendingBackgroundFlush = nil
 

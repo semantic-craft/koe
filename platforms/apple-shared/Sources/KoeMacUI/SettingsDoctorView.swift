@@ -190,12 +190,17 @@ struct RetentionAndInboxSyncSettingsCard: View {
         let refreshNonce: UInt64
     }
 
+    private struct CachedAccessState: Equatable {
+        let key: AccessProbeKey
+        let state: InboxFolderAccessState
+    }
+
     private static let presetRetentionDays: [UInt32] = [7, 14, 30, 90, 0]
     let store: HostSessionStore
     private let bookmarkDefaults: UserDefaults
     private let accessEvaluator: (String?, String?, UserDefaults) -> InboxFolderAccessState
     @State private var pickingInboxFolder = false
-    @State private var cachedAccessState: InboxFolderAccessState?
+    @State private var cachedAccess: CachedAccessState?
     @State private var accessRefreshNonce: UInt64 = 0
 
     init(
@@ -229,14 +234,20 @@ struct RetentionAndInboxSyncSettingsCard: View {
     }
 
     private var displayedAccessState: InboxFolderAccessState {
-        cachedAccessState ?? InboxBookmarkStore.previewStateWithoutProbe(
+        if let cachedAccess, cachedAccess.key.configuredInboxDir == configuredInboxDir {
+            return cachedAccess.state
+        }
+        return InboxBookmarkStore.previewStateWithoutProbe(
             configuredPath: configuredInboxDir,
             workspacePath: store.workspacePath
         )
     }
 
     var currentAccessState: InboxFolderAccessState {
-        cachedAccessState ?? accessEvaluator(configuredInboxDir, store.workspacePath, bookmarkDefaults)
+        if let cachedAccess, cachedAccess.key.configuredInboxDir == configuredInboxDir {
+            return cachedAccess.state
+        }
+        return accessEvaluator(configuredInboxDir, store.workspacePath, bookmarkDefaults)
     }
 
     private var displayedInboxDir: String {
@@ -317,7 +328,7 @@ struct RetentionAndInboxSyncSettingsCard: View {
                         }
                         .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxSelectDirButton)
                         KoeActionButton("立即扫描", systemImage: "arrow.clockwise") {
-                            store.send(.pollInboxSync)
+                            triggerManualInboxPoll()
                         }
                         .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxPollNowButton)
                         Toggle("", isOn: Binding<Bool>(
@@ -380,7 +391,8 @@ struct RetentionAndInboxSyncSettingsCard: View {
         .onAppear {
             _ = refreshAccessState()
         }
-        .onChange(of: accessProbeKey) { _, _ in
+        .onChange(of: accessProbeKey) { _, newKey in
+            guard cachedAccess?.key != newKey else { return }
             _ = refreshAccessState()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -388,10 +400,17 @@ struct RetentionAndInboxSyncSettingsCard: View {
         }
     }
 
+    func triggerManualInboxPoll() {
+        store.send(.pollInboxSync)
+        accessRefreshNonce &+= 1
+        _ = refreshAccessState()
+    }
+
     @discardableResult
     private func refreshAccessState() -> InboxFolderAccessState {
-        let evaluated = accessEvaluator(configuredInboxDir, store.workspacePath, bookmarkDefaults)
-        cachedAccessState = evaluated
+        let key = accessProbeKey
+        let evaluated = accessEvaluator(key.configuredInboxDir, store.workspacePath, bookmarkDefaults)
+        cachedAccess = CachedAccessState(key: key, state: evaluated)
         return evaluated
     }
 

@@ -11,6 +11,11 @@ struct IOSSettingsView: View {
         let refreshNonce: UInt64
     }
 
+    private struct CachedAccessState: Equatable {
+        let key: AccessProbeKey
+        let state: InboxFolderAccessState
+    }
+
     let store: HostSessionStore
     private let onExportDiagnostics: (() -> Void)?
     private let bookmarkDefaults: UserDefaults
@@ -24,7 +29,7 @@ struct IOSSettingsView: View {
     @State private var trace: IOSTraceDocument?
     @State private var exportingTrace = false
     @State private var pickingInboxFolder = false
-    @State private var cachedAccessState: InboxFolderAccessState?
+    @State private var cachedAccess: CachedAccessState?
     @State private var accessRefreshNonce: UInt64 = 0
 
     init(
@@ -59,14 +64,20 @@ struct IOSSettingsView: View {
     }
 
     private var displayedAccessState: InboxFolderAccessState {
-        cachedAccessState ?? InboxBookmarkStore.previewStateWithoutProbe(
+        if let cachedAccess, cachedAccess.key.configuredInboxDir == configuredInboxDir {
+            return cachedAccess.state
+        }
+        return InboxBookmarkStore.previewStateWithoutProbe(
             configuredPath: configuredInboxDir,
             workspacePath: store.workspacePath
         )
     }
 
     var currentAccessState: InboxFolderAccessState {
-        cachedAccessState ?? accessEvaluator(configuredInboxDir, store.workspacePath, bookmarkDefaults)
+        if let cachedAccess, cachedAccess.key.configuredInboxDir == configuredInboxDir {
+            return cachedAccess.state
+        }
+        return accessEvaluator(configuredInboxDir, store.workspacePath, bookmarkDefaults)
     }
 
     var body: some View {
@@ -346,7 +357,8 @@ struct IOSSettingsView: View {
         .onChange(of: store.settings.provider.persistedModelFingerprint) { _, _ in
             draft.sync(from: store.settings.provider)
         }
-        .onChange(of: accessProbeKey) { _, _ in
+        .onChange(of: accessProbeKey) { _, newKey in
+            guard cachedAccess?.key != newKey else { return }
             _ = refreshAccessState()
         }
         .onChange(of: scenePhase) { _, phase in
@@ -362,8 +374,9 @@ struct IOSSettingsView: View {
 
     @discardableResult
     private func refreshAccessState() -> InboxFolderAccessState {
-        let evaluated = accessEvaluator(configuredInboxDir, store.workspacePath, bookmarkDefaults)
-        cachedAccessState = evaluated
+        let key = accessProbeKey
+        let evaluated = accessEvaluator(key.configuredInboxDir, store.workspacePath, bookmarkDefaults)
+        cachedAccess = CachedAccessState(key: key, state: evaluated)
         return evaluated
     }
 
@@ -406,9 +419,11 @@ struct IOSSettingsView: View {
         }
     }
 
-    private func triggerManualInboxSync() {
+    func triggerManualInboxSync() {
         store.send(.pollInboxSync)
         store.bridgeActions.flushInboxOutbox()
+        accessRefreshNonce &+= 1
+        _ = refreshAccessState()
     }
 
     private func inboxSyncStatusLabel(

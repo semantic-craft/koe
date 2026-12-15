@@ -65,8 +65,12 @@ final class IOSChromeInteractionTests: XCTestCase {
     }
 
     func testSettingsRetentionAndInboxSyncDispatchesLiveIntents() async throws {
-        let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let directory = root.appendingPathComponent("workspace", isDirectory: true)
+        let externalDir = root.appendingPathComponent("ExternalInbox", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
         let session = IOSLaunchSession(
             bridgeActions: HostBridgeActions(),
             arguments: ["Koe", "-koe-workspace", directory.path],
@@ -89,13 +93,17 @@ final class IOSChromeInteractionTests: XCTestCase {
         XCTAssertEqual(store.settings.inboxSync.inboxDir, inboxDir)
 
         var evaluateCount = 0
-        let host = UIHostingController(rootView: IOSSettingsView(
+        var evaluatedStates: [InboxFolderAccessState] = []
+        let settingsView = IOSSettingsView(
             store: store,
             accessEvaluator: { path, ws, userDefaults in
                 evaluateCount += 1
-                return InboxBookmarkStore.evaluateAccess(configuredPath: path, workspacePath: ws, defaults: userDefaults)
+                let state = InboxBookmarkStore.evaluateAccess(configuredPath: path, workspacePath: ws, defaults: userDefaults)
+                evaluatedStates.append(state)
+                return state
             }
-        ))
+        )
+        let host = UIHostingController(rootView: settingsView)
         let windowScene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let keyWindow = windowScene?.windows.first(where: \.isKeyWindow)
         host.view.frame = CGRect(x: 0, y: 0, width: 393, height: 844)
@@ -123,6 +131,22 @@ final class IOSChromeInteractionTests: XCTestCase {
         host.view.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(60))
         XCTAssertEqual(evaluateCount, countBeforeUnrelatedUpdates)
+
+        store.send(.configureInboxSync(enabled: true, inboxDir: externalDir.path))
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        if keyWindow != nil {
+            XCTAssertEqual(evaluateCount, countBeforeUnrelatedUpdates + 1)
+            XCTAssertEqual(evaluatedStates.last?.accessibilityValue, "ready:external")
+        }
+
+        try FileManager.default.removeItem(at: externalDir)
+        let countBeforeManualSync = evaluateCount
+        settingsView.triggerManualInboxSync()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(evaluateCount, countBeforeManualSync + 1)
+        XCTAssertEqual(evaluatedStates.last?.accessibilityValue, "unavailable")
     }
 
     func testUnconfiguredSettingsStaysHonestAndFolderSelectionEnablesCoordinatedExport() async throws {

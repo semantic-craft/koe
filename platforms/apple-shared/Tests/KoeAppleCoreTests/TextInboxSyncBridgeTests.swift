@@ -815,4 +815,94 @@ struct TextInboxSyncBridgeTests {
         }
         #expect(endedIDs.filter { $0 == 88 }.count == 1)
     }
+
+    @Test("flushPendingOutboxInBackground coalesces re-entrant onSnapshotChanged across multi-file ack loop without racing Task.detached")
+    @MainActor
+    func outboxBackgroundFlushCoalescesReentrantSnapshotChangesAcrossMultipleFiles() async throws {
+        let suiteName = "com.semanticcraft.koe.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("koe-outbox-reentrant-\(UUID().uuidString)", isDirectory: true)
+        let workspaceDir = root.appendingPathComponent("workspace", isDirectory: true)
+        let inboxDir = root.appendingPathComponent("CloudInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = HostSessionStore(
+            workspacePath: workspaceDir.path,
+            credentials: AppleCredentialStore(mode: .isolated),
+            verificationTrace: true
+        )
+        defer { store.shutdown() }
+
+        store.send(
+            .syncAppMetadata(
+                version: "2.8.3",
+                build: "21",
+                platform: "ios",
+                hostDisplayName: "iPhone",
+                supportsSystemAudio: false,
+                supportsSelfUpdate: false,
+                nativeSpeechLabel: "Apple 本机"
+            )
+        )
+        store.send(.configureInboxSync(enabled: true, inboxDir: inboxDir.path))
+        store.send(.createNote(title: "重入竞态 A", text: "第一份纯文字笔记。", stayOnPage: true))
+        store.send(.createNote(title: "重入竞态 B", text: "第二份纯文字笔记。", stayOnPage: true))
+
+        let initialPending = store.snapshot.inboxSync.outboxPendingFiles
+        #expect(initialPending.count == 2)
+
+        let bridge = TextInboxSyncBridge(retryBackoffSeconds: 30, defaults: defaults)
+        defer { bridge.stop() }
+
+        var begunIDs: [Int] = []
+        var endedIDs: [Int] = []
+        store.onSnapshotChanged = { [weak store] snapshot in
+            guard let store else { return }
+            bridge.flushPendingOutboxInBackground(
+                snapshot: snapshot.inboxSync,
+                store: store,
+                invalidTaskID: 0,
+                beginBackgroundTask: { _, _ in
+                    let nextID = begunIDs.count + 1
+                    begunIDs.append(nextID)
+                    return nextID
+                },
+                endBackgroundTask: { endedIDs.append($0) }
+            )
+        }
+
+        bridge.flushPendingOutboxInBackground(
+            snapshot: store.snapshot.inboxSync,
+            store: store,
+            invalidTaskID: 0,
+            beginBackgroundTask: { _, _ in
+                let nextID = begunIDs.count + 1
+                begunIDs.append(nextID)
+                return nextID
+            },
+            endBackgroundTask: { endedIDs.append($0) }
+        )
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while (store.snapshot.inboxSync.exportedCount < 2 || !store.snapshot.inboxSync.outboxPendingFiles.isEmpty || endedIDs.count < begunIDs.count),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(store.snapshot.inboxSync.exportedCount == 2)
+        #expect(store.snapshot.inboxSync.outboxPendingFiles.isEmpty)
+        #expect(store.snapshot.inboxSync.lastError == nil)
+        #expect(begunIDs == [1])
+        #expect(endedIDs == [1])
+        let exported = try FileManager.default.contentsOfDirectory(atPath: inboxDir.path)
+            .filter { $0.hasSuffix(".koepack") }
+        #expect(exported.count == 2)
+    }
 }
