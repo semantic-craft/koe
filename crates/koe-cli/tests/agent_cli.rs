@@ -565,6 +565,77 @@ fn device_wifi_sync_rejects_bridge_only_and_active_koe_bridge() {
 }
 
 #[test]
+fn offline_one_shot_cli_rejects_memory_only_two_step_destructive_commands() {
+    let ws = TempWorkspace::new();
+    let created = run_cli_json(
+        &ws.0,
+        &[
+            "tool",
+            "call",
+            "create_note",
+            "--json",
+            r#"{"title":"离线删除测试","text":"验证离线单次 CLI 拒绝签发会失效的确认令牌。"}"#,
+        ],
+    );
+    let rec_id = created["id"].as_str().unwrap().to_owned();
+    let _ = run_cli_json(
+        &ws.0,
+        &[
+            "tool",
+            "call",
+            "manage_record",
+            "--json",
+            &json!({"record_id": rec_id, "action": "trash"}).to_string(),
+        ],
+    );
+
+    let offline_prep = run_cli(&ws.0, &["trash", "prepare-purge", &rec_id]);
+    assert!(
+        !offline_prep.status.success(),
+        "offline one-shot trash prepare-purge must fail rather than minting a dead token"
+    );
+    let prep_err: Value = serde_json::from_slice(&offline_prep.stderr).unwrap();
+    let prep_msg = prep_err["error"].as_str().unwrap();
+    assert!(
+        prep_msg.contains("Koe.app") && prep_msg.contains("mcp-stdio"),
+        "unexpected offline prepare-purge error: {prep_msg}"
+    );
+
+    let offline_tool = run_cli(
+        &ws.0,
+        &[
+            "tool",
+            "call",
+            "prepare_destructive_action",
+            "--json",
+            r#"{"operation":"empty_trash"}"#,
+        ],
+    );
+    assert!(!offline_tool.status.success());
+    let tool_err: Value = serde_json::from_slice(&offline_tool.stderr).unwrap();
+    assert!(tool_err["error"].as_str().unwrap().contains("Koe.app"));
+
+    let offline_purge = run_cli(
+        &ws.0,
+        &["trash", "purge", &rec_id, "--confirm-token", "dead-token"],
+    );
+    assert!(!offline_purge.status.success());
+    let purge_err: Value = serde_json::from_slice(&offline_purge.stderr).unwrap();
+    assert!(purge_err["error"].as_str().unwrap().contains("Koe.app"));
+
+    let offline_clean = run_cli(
+        &ws.0,
+        &["dji", "clean-volume", "vol-1", "--confirm-token", "dead-token"],
+    );
+    assert!(!offline_clean.status.success());
+    let clean_err: Value = serde_json::from_slice(&offline_clean.stderr).unwrap();
+    assert!(clean_err["error"].as_str().unwrap().contains("Koe.app"));
+
+    let restored = run_cli_json(&ws.0, &["trash", "restore", &rec_id]);
+    assert_eq!(restored["ok"], true);
+}
+
+#[test]
 fn help_documents_28_mcp_tools_and_new_agent_commands() {
     let out = Command::new(env!("CARGO_BIN_EXE_koe"))
         .arg("--help")

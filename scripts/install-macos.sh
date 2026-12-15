@@ -408,16 +408,44 @@ if offenders:
 PY
 }
 
-install_cli_symlink() {
-  local link_path="$1"
-  local cli_target="$2"
-  python3 - "$ROOT" "$CALLER_PWD" "$link_path" "$cli_target" "${HOME:-}" <<'PY'
+resolve_cli_link_path() {
+  python3 - "$ROOT" "$TARGET" "$APP_NAME" "${KOE_CLI_LINK_PATH:-}" "${HOME:-}" <<'PY'
+from pathlib import Path
+import sys
+
+root_arg, target_arg, app_name, explicit_link, home_arg = sys.argv[1:6]
+if explicit_link:
+    sys.stdout.write(explicit_link)
+    raise SystemExit(0)
+
+sys.path.insert(0, str(Path(root_arg) / "scripts"))
+import cleanup_app_registrations as car
+
+try:
+    resolved_home = car.resolve_home_dir(home_arg or None)
+except ValueError:
+    raise SystemExit(0)
+
+default_targets = {
+    f"/Applications/{app_name}.app",
+    str(resolved_home / "Applications" / f"{app_name}.app"),
+}
+if target_arg in default_targets:
+    sys.stdout.write(str(resolved_home / ".local" / "bin" / "koe"))
+PY
+}
+
+manage_cli_symlink() {
+  local mode="$1"
+  local link_path="$2"
+  local cli_target="${3:-}"
+  python3 - "$ROOT" "$CALLER_PWD" "$mode" "$link_path" "$cli_target" "${HOME:-}" <<'PY'
 import os
 from pathlib import Path
 import secrets
 import sys
 
-root_arg, caller_pwd_arg, link_raw, target_raw, home_arg = sys.argv[1:6]
+root_arg, caller_pwd_arg, mode, link_raw, target_raw, home_arg = sys.argv[1:7]
 sys.path.insert(0, str(Path(root_arg) / "scripts"))
 import cleanup_app_registrations as car
 
@@ -458,11 +486,6 @@ if link_path == Path("/") or not link_path.name or ".." in link_path.parts:
     sys.stderr.write(f"error: invalid CLI link path ({link_raw})\n")
     raise SystemExit(1)
 
-cli_target = Path(target_raw)
-if cli_target.is_symlink() or not cli_target.is_file():
-    sys.stderr.write(f"error: bundled CLI binary missing or invalid at {cli_target}\n")
-    raise SystemExit(1)
-
 allowed_root_links = frozenset({Path("/tmp"), Path("/var")})
 cur = Path(link_path.anchor)
 for part in link_path.parent.parts[1:]:
@@ -476,16 +499,24 @@ for part in link_path.parent.parts[1:]:
         sys.stderr.write(f"error: parent path is not a directory: {cur}\n")
         raise SystemExit(1)
 
-link_path.parent.mkdir(parents=True, exist_ok=True)
-if link_path.parent.is_symlink() or not link_path.parent.is_dir():
-    sys.stderr.write(f"error: refusing symlinked or non-directory parent {link_path.parent}\n")
-    raise SystemExit(1)
-
 if os.path.lexists(link_path) and not os.path.islink(link_path):
     sys.stderr.write(
         f"error: refusing to overwrite existing non-symlink at {link_path}; "
         "move or remove it and retry\n"
     )
+    raise SystemExit(1)
+
+if mode == "validate":
+    raise SystemExit(0)
+
+cli_target = Path(target_raw)
+if cli_target.is_symlink() or not cli_target.is_file():
+    sys.stderr.write(f"error: bundled CLI binary missing or invalid at {cli_target}\n")
+    raise SystemExit(1)
+
+link_path.parent.mkdir(parents=True, exist_ok=True)
+if link_path.parent.is_symlink() or not link_path.parent.is_dir():
+    sys.stderr.write(f"error: refusing symlinked or non-directory parent {link_path.parent}\n")
     raise SystemExit(1)
 
 tmp_link = link_path.parent / f".{link_path.name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
@@ -559,7 +590,12 @@ cleanup_stage() {
 trap cleanup_stage EXIT
 : > "$STAGING/.metadata_never_index"
 
+CLI_LINK_PATH=""
 if [[ "$DRY_RUN" -eq 0 ]]; then
+  CLI_LINK_PATH="$(resolve_cli_link_path)"
+  if [[ -n "$CLI_LINK_PATH" && ( "$SKIP_BUILD" -eq 0 || -f "$SOURCE/Contents/MacOS/koe-cli" ) ]]; then
+    manage_cli_symlink validate "$CLI_LINK_PATH"
+  fi
   ensure_target_not_running
 fi
 
@@ -689,6 +725,10 @@ if [[ "$SKIP_SELF_CHECK" -eq 0 ]]; then
   "$TARGET/Contents/MacOS/$APP_NAME" --smoke-test
 fi
 
+if [[ -n "$CLI_LINK_PATH" && -f "$TARGET/Contents/MacOS/koe-cli" && ! -L "$TARGET/Contents/MacOS/koe-cli" ]]; then
+  manage_cli_symlink install "$CLI_LINK_PATH" "$TARGET/Contents/MacOS/koe-cli"
+fi
+
 ROLLBACK_MODE=""
 if [[ "$TARGET" == "/Applications/${APP_NAME}.app" || "$TARGET" == "$HOME/Applications/${APP_NAME}.app" ]]; then
   DARWIN_CACHE="$(/usr/bin/getconf DARWIN_USER_CACHE_DIR 2>/dev/null || true)"
@@ -703,15 +743,6 @@ rm -rf "$TARGET_STAGE"
 TARGET_STAGE=""
 if [[ "$SOURCE" != "$STAGING"/* ]]; then
   python3 "$ROOT/scripts/cleanup_app_registrations.py" "$SOURCE"
-fi
-CLI_LINK_PATH=""
-if [[ -n "${KOE_CLI_LINK_PATH:-}" ]]; then
-  CLI_LINK_PATH="$KOE_CLI_LINK_PATH"
-elif [[ "$TARGET" == "/Applications/${APP_NAME}.app" || "$TARGET" == "$HOME/Applications/${APP_NAME}.app" ]]; then
-  CLI_LINK_PATH="$HOME/.local/bin/koe"
-fi
-if [[ -n "$CLI_LINK_PATH" && -f "$TARGET/Contents/MacOS/koe-cli" && ! -L "$TARGET/Contents/MacOS/koe-cli" ]]; then
-  install_cli_symlink "$CLI_LINK_PATH" "$TARGET/Contents/MacOS/koe-cli"
 fi
 if [[ "$WAS_RUNNING" -eq 1 ]]; then
   "$OPEN_BIN" -n "$TARGET"

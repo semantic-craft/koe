@@ -1598,6 +1598,57 @@ if log_path:
             str(home_apps_target / "Contents" / "MacOS" / "koe-cli"),
         )
 
+    def test_cli_link_collision_preserves_previous_bundle_and_canonical_home_tmp_links(self) -> None:
+        cli_build_app = self._make_build_app(self.sandbox / "RollbackCliBuild" / "Koe.app")
+        self._compile_tiny_cli_binary(cli_build_app / "Contents" / "MacOS" / "koe-cli")
+        (cli_build_app / "Contents" / "Resources" / "v2_marker.txt").write_text("v2\n", encoding="utf-8")
+
+        existing_target = self.sandbox / "ExistingRollback" / "Koe.app"
+        self._make_build_app(existing_target)
+        v1_marker = existing_target / "Contents" / "Resources" / "v1_marker.txt"
+        v1_marker.write_text("v1-preserved\n", encoding="utf-8")
+
+        regular_collision = self.sandbox / "existing-collision-bin" / "koe"
+        regular_collision.parent.mkdir(parents=True, exist_ok=True)
+        regular_collision.write_text("keep-regular-file\n", encoding="utf-8")
+
+        proc_collision = self._run_installer(
+            "--skip-build",
+            extra_env={
+                "KOE_BUILD_APP": str(cli_build_app),
+                "MACOS_INSTALL_PATH": str(existing_target),
+                "KOE_CLI_LINK_PATH": str(regular_collision),
+            },
+        )
+        self.assertNotEqual(proc_collision.returncode, 0)
+        self.assertIn("non-symlink", proc_collision.stderr)
+        self.assertTrue(v1_marker.is_file(), "previous bundle must be preserved on CLI symlink collision")
+        self.assertEqual(v1_marker.read_text(encoding="utf-8"), "v1-preserved\n")
+        self.assertFalse((existing_target / "Contents" / "Resources" / "v2_marker.txt").exists())
+        self.assertEqual(regular_collision.read_text(encoding="utf-8"), "keep-regular-file\n")
+
+        tmp_home = Path(tempfile.mkdtemp(prefix="koe-home-", dir="/tmp"))
+        try:
+            unnormalized_home = f"/tmp/{tmp_home.name}"
+            home_target = Path(unnormalized_home) / "Applications" / "Koe.app"
+            proc_tmp_home = self._run_installer(
+                "--skip-build",
+                extra_env={
+                    "HOME": unnormalized_home,
+                    "KOE_BUILD_APP": str(cli_build_app),
+                    "MACOS_INSTALL_PATH": str(home_target),
+                },
+            )
+            self.assertEqual(proc_tmp_home.returncode, 0, proc_tmp_home.stderr)
+            expected_link = tmp_home.resolve() / ".local" / "bin" / "koe"
+            self.assertTrue(expected_link.is_symlink(), "HOME=/tmp/... must still auto-link ~/.local/bin/koe")
+            self.assertEqual(
+                os.readlink(expected_link),
+                str(tmp_home.resolve() / "Applications" / "Koe.app" / "Contents" / "MacOS" / "koe-cli"),
+            )
+        finally:
+            shutil.rmtree(tmp_home, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

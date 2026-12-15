@@ -10,7 +10,7 @@
 | **统一 CLI 面** | `~/.local/bin/koe`（软链至 `Koe.app/Contents/MacOS/koe-cli`） | 终端脚本、任意 Agent Shell 工具、零胶水调用任意 MCP 工具及短命令 |
 | **macOS UI / AX 面** | `scripts/mac-ax` + `KoeAccessibilityID` | 按稳定 `AXIdentifier` 读取界面状态、触发原生控件、等待状态收敛与干净截窗 |
 
-`Koe.app` 运行时在容器目录开放属主私有的 Unix Domain Socket（`<Container>/.koe/koe.sock`，目录权限 `0700`，套接字权限 `0600`，经 `getpeereid` 校验同 UID，协议单行上限 `2 MiB`）。通过桥接发起的变更直接作用于活体 `KoeRuntime` 并触发 `wakeup.notify()` 实时刷新桌面界面；未运行 `Koe.app` 时普通 CLI 默认回退文件锁直开工作区，传入 `--bridge-only` 则直接返回离线错误且绝不获取 `.koe-workspace.lock`。
+`Koe.app` 运行时在容器目录开放属主私有的 Unix Domain Socket（`<Container>/.koe/koe.sock`，目录权限 `0700`，套接字权限 `0600`，经 `getpeereid` 校验同 UID，协议单行上限 `2 MiB`）。通过桥接发起的变更直接作用于活体 `KoeRuntime` 并触发 `wakeup.notify()` 实时刷新桌面界面；未运行 `Koe.app` 时普通 CLI 默认回退文件锁直开工作区，传入 `--bridge-only` 则直接返回离线错误且绝不获取 `.koe-workspace.lock`。涉及两步内存确认令牌的永久销毁命令须经活体 `Koe.app`（`koe.sock`）或单进程常驻 `koe mcp-stdio` 会话执行，离线单次 CLI 会明确拒绝。
 
 ## 平面 1：28 个深度领域 MCP 工具
 
@@ -115,7 +115,7 @@ koe dji import-volume <volume_id> --bridge-only
 | 清空回收站 | `koe trash prepare-empty` | `koe trash empty --confirm-token <tok>` |
 | 清理已核验 DJI 闪存卷 | `koe dji prepare-clean <vol_id> [--expected-count <n>]` | `koe dji clean-volume <vol_id> --confirm-token <tok> [--expected-count <n>]` |
 
-`prepare_destructive_action` 仅做只读预检，返回绑定目标集合哈希、单次有效且 60 秒过期的 `confirmToken`。若目标记录集合在预检与执行之间发生变化、令牌过期或重复提交，内核直接拒绝执行。
+`prepare_destructive_action` 仅做只读预检，返回绑定目标集合哈希、单次有效且 60 秒过期的 `confirmToken`。若目标记录集合在预检与执行之间发生变化、令牌过期或重复提交，内核直接拒绝执行。由于 `confirmToken` 严格仅驻留活体会话内存且绝不落盘，上述两步命令必须在运行中的 `Koe.app`（经 `koe.sock` / `--bridge-only`）或单进程常驻 `koe mcp-stdio` 会话内连续完成；离线单次 CLI 调用会直接报错提示，避免签发进程退出即失效的无效令牌。
 
 ## 平面 3：macOS 语义无障碍与 `scripts/mac-ax`
 

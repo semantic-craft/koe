@@ -631,11 +631,32 @@ impl Options {
     }
 }
 
+fn is_live_session_only_destructive_tool(name: &str, args: &Value) -> bool {
+    match name {
+        "prepare_destructive_action" => true,
+        "manage_trash" => matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("purge_record" | "empty_trash")
+        ),
+        "dji_control" => matches!(
+            args.get("action").and_then(Value::as_str),
+            Some("clean_verified_volume")
+        ),
+        _ => false,
+    }
+}
+
 impl WorkspaceBackend<'_> {
     fn call_tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
         match self {
             Self::Online { client, .. } => client.call_tool_value(name, args),
             Self::Offline(runtime) => {
+                if is_live_session_only_destructive_tool(name, &args) {
+                    return Err(
+                        "两步永久销毁确认令牌仅驻留活体会话内存，离线单次 CLI 退出后令牌会立即失效；请先启动 Koe.app（经 koe.sock / --bridge-only）或使用常驻 koe mcp-stdio 会话执行"
+                            .into(),
+                    );
+                }
                 mcp::call_offline_tool(runtime, name, &args).map_err(|err| err.message)?
             }
         }

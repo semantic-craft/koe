@@ -134,12 +134,14 @@ where
                 }
                 "--json" => {
                     if let Some(next) = tokens.get(i + 1) {
-                        let is_only_tool_name = name.is_none() && tokens.get(i + 2).is_none();
-                        if !is_only_tool_name
+                        let next_trimmed = next.text.trim_start();
+                        let looks_like_json_container =
+                            next_trimmed.starts_with('{') || next_trimmed.starts_with('[');
+                        let should_consume_payload = (name.is_some() || looks_like_json_container)
                             && !is_flag_like_next(next)
                             && payload_raw.is_none()
-                            && !from_stdin
-                        {
+                            && !from_stdin;
+                        if should_consume_payload {
                             payload_raw = Some(next.text.clone());
                             i += 2;
                             continue;
@@ -281,6 +283,32 @@ mod tests {
             ToolCliAction::Call {
                 name: "search".into(),
                 args: json!({"query": "hi"}),
+            }
+        );
+        let leading_json_stdin =
+            parse_tool_cli_with_reader(&args(&["call", "--json", "search", "--stdin"]), || {
+                read_stdin_json_object(br#"{"query":"hi"}"#.as_slice())
+            })
+            .unwrap();
+        assert_eq!(
+            leading_json_stdin,
+            ToolCliAction::Call {
+                name: "search".into(),
+                args: json!({"query": "hi"}),
+            }
+        );
+        assert_eq!(
+            parse_tool_cli(&args(&[
+                "call",
+                "--json",
+                "get_record",
+                "--args",
+                "{\"record_id\":\"r1\"}"
+            ]))
+            .unwrap(),
+            ToolCliAction::Call {
+                name: "get_record".into(),
+                args: json!({"record_id": "r1"}),
             }
         );
     }
