@@ -27,6 +27,14 @@ const INBOX_BRIDGE_STATE_FILE: &str = "inbox-bridge.json";
 const INBOX_OUTBOX_DIR: &str = "inbox-outbox";
 const MAX_TRANSIT_KOEPACK_BYTES: usize = 16 * 1024 * 1024;
 const IDLE_POLL_INTERVAL_MS: u64 = 1_000;
+#[cfg(any(target_os = "macos", test))]
+const SF_DATALESS_FLAG: u32 = 0x4000_0000;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct InboxDirScan {
+    ready_packs: Vec<PathBuf>,
+    pending_cloud_count: u64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,16 +111,18 @@ impl InboxBridgeState {
         platform_kind: HostPlatformKind,
         local_audio_retention_days: u32,
     ) -> InboxSyncDto {
-        let pending_transit_count =
-            if platform_kind == HostPlatformKind::Macos && self.disk.enabled {
-                self.disk
-                    .inbox_dir
-                    .as_deref()
-                    .and_then(|dir| list_sorted_koepacks_in_dir(Path::new(dir)).ok())
-                    .map_or(0, |files| files.len() as u64)
-            } else {
-                0
-            };
+        let pending_transit_count = if platform_kind == HostPlatformKind::Macos && self.disk.enabled
+        {
+            self.disk
+                .inbox_dir
+                .as_deref()
+                .and_then(|dir| scan_koepacks_in_dir(Path::new(dir)).ok())
+                .map_or(0, |scan| {
+                    (scan.ready_packs.len() as u64).saturating_add(scan.pending_cloud_count)
+                })
+        } else {
+            0
+        };
         let outbox_dir = root.join(INBOX_OUTBOX_DIR);
         let outbox_pending_files = list_sorted_koepacks_in_dir(&outbox_dir)
             .unwrap_or_default()
@@ -369,7 +379,7 @@ impl InboxBridgeState {
         let Some(dir_str) = self.disk.inbox_dir.clone() else {
             return Ok(InboxStepOutcome::default());
         };
-        let pack_paths = list_sorted_koepacks_in_dir(Path::new(&dir_str))?;
+        let pack_paths = scan_koepacks_in_dir(Path::new(&dir_str))?.ready_packs;
         if pack_paths.is_empty() {
             return Ok(InboxStepOutcome::default());
         }
@@ -724,6 +734,35 @@ fn is_valid_koepack_entry_name(name: &str) -> bool {
         && name.ends_with(".koepack")
 }
 
+fn is_pending_icloud_koepack_placeholder(name: &str) -> bool {
+    let Some(inner) = name
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_suffix(".icloud"))
+    else {
+        return false;
+    };
+    !inner.contains('/')
+        && !inner.contains('\\')
+        && !inner.chars().any(char::is_control)
+        && is_valid_koepack_entry_name(inner)
+}
+
+#[cfg(any(target_os = "macos", test))]
+const fn is_dataless_st_flags(st_flags: u32) -> bool {
+    st_flags & SF_DATALESS_FLAG != 0
+}
+
+#[cfg(target_os = "macos")]
+fn is_dataless_metadata(meta: &fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    is_dataless_st_flags(meta.st_flags())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_dataless_metadata(_meta: &fs::Metadata) -> bool {
+    false
+}
+
 fn validate_outbox_basename(raw: &str) -> Result<&str, String> {
     let name = raw.trim();
     if name.is_empty()
@@ -806,10 +845,16 @@ fn pack_payload_digest(pack: &MaterialPack) -> String {
 }
 
 fn list_sorted_koepacks_in_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    Ok(scan_koepacks_in_dir(dir)?.ready_packs)
+}
+
+fn scan_koepacks_in_dir(dir: &Path) -> Result<InboxDirScan, String> {
     reject_symlink_path(dir).map_err(|e| format!("目录路径无效：{e}"))?;
     let meta = match fs::symlink_metadata(dir) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(InboxDirScan::default());
+        }
         Err(e) => return Err(format!("无法读取收件箱目录：{e}")),
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -817,13 +862,16 @@ fn list_sorted_koepacks_in_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
     }
     let entries = fs::read_dir(dir).map_err(|e| format!("无法遍历收件箱目录：{e}"))?;
     let mut files = Vec::new();
+    let mut pending_cloud_count = 0u64;
     for entry in entries {
         let entry = entry.map_err(|e| format!("无法读取目录项：{e}"))?;
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        if !is_valid_koepack_entry_name(name) {
+        let is_ready_name = is_valid_koepack_entry_name(name);
+        let is_cloud_placeholder = !is_ready_name && is_pending_icloud_koepack_placeholder(name);
+        if !is_ready_name && !is_cloud_placeholder {
             continue;
         }
         let path = entry.path();
@@ -835,10 +883,17 @@ fn list_sorted_koepacks_in_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
         if item_meta.file_type().is_symlink() || !item_meta.file_type().is_file() {
             continue;
         }
+        if is_cloud_placeholder || is_dataless_metadata(&item_meta) {
+            pending_cloud_count = pending_cloud_count.saturating_add(1);
+            continue;
+        }
         files.push((name.to_owned(), path));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(files.into_iter().map(|(_, p)| p).collect())
+    Ok(InboxDirScan {
+        ready_packs: files.into_iter().map(|(_, p)| p).collect(),
+        pending_cloud_count,
+    })
 }
 
 fn epoch_to_iso8601(epoch_sec: u64) -> String {
@@ -1809,5 +1864,75 @@ mod tests {
             2,
             "Order B multi-segment AllDay ingest must create 0 duplicate records"
         );
+    }
+
+    #[test]
+    fn inbox_bridge_dataless_flag_and_placeholder_name_helpers() {
+        assert!(is_dataless_st_flags(0x4000_0000));
+        assert!(is_dataless_st_flags(0x4000_0002));
+        assert!(!is_dataless_st_flags(0));
+        assert!(!is_dataless_st_flags(0x0000_0002));
+
+        assert!(is_pending_icloud_koepack_placeholder(
+            ".memo-1.koepack.icloud"
+        ));
+        assert!(is_pending_icloud_koepack_placeholder(
+            ".a.icloud.koepack.icloud"
+        ));
+        assert!(!is_pending_icloud_koepack_placeholder(".koepack.icloud"));
+        assert!(!is_pending_icloud_koepack_placeholder("..koepack.icloud"));
+        assert!(!is_pending_icloud_koepack_placeholder(
+            "memo.koepack.icloud"
+        ));
+        assert!(!is_pending_icloud_koepack_placeholder(".note.txt.icloud"));
+        assert!(!is_pending_icloud_koepack_placeholder("memo.koepack"));
+    }
+
+    #[test]
+    fn inbox_bridge_counts_icloud_placeholders_and_excludes_them_from_ready_ingest() {
+        let sandbox = Sandbox::new();
+        let inbox_dir = sandbox.0.join("icloud-placeholder-inbox");
+        fs::create_dir_all(&inbox_dir).unwrap();
+
+        fs::write(inbox_dir.join(".pending-1.koepack.icloud"), b"stub").unwrap();
+        fs::write(inbox_dir.join(".koepack.icloud"), b"invalid-empty-stem").unwrap();
+        fs::write(inbox_dir.join(".note.txt.icloud"), b"unrelated").unwrap();
+
+        let scan_only_stub = scan_koepacks_in_dir(&inbox_dir).unwrap();
+        assert!(scan_only_stub.ready_packs.is_empty());
+        assert_eq!(scan_only_stub.pending_cloud_count, 1);
+
+        let mut runtime = KoeRuntime::open(&sandbox.0).unwrap();
+        let now = 1_800_000_500u64;
+        let _ = runtime.dispatch_json(
+            &json!({
+                "type": "configure_inbox_sync",
+                "enabled": true,
+                "inboxDir": inbox_dir.to_string_lossy()
+            })
+            .to_string(),
+            now,
+        );
+
+        let dto_stub_only = runtime.inbox_sync_dto(now + 1);
+        assert_eq!(dto_stub_only.pending_transit_count, 1);
+        assert_eq!(dto_stub_only.ingested_count, 0);
+        assert!(dto_stub_only.last_error.is_none());
+
+        let (_, ready_bytes) = build_sample_pack(None, "icloud-ready-pack", "已下载就绪包");
+        fs::write(inbox_dir.join("ready-2.koepack"), &ready_bytes).unwrap();
+
+        let scan_mixed = scan_koepacks_in_dir(&inbox_dir).unwrap();
+        assert_eq!(scan_mixed.ready_packs.len(), 1);
+        assert_eq!(scan_mixed.pending_cloud_count, 1);
+        assert_eq!(runtime.inbox_sync_dto(now + 2).pending_transit_count, 2);
+
+        let outcome = runtime.poll_inbox_manual(now + 3).unwrap();
+        assert_eq!(outcome.newly_ingested, 1);
+        let dto_after = runtime.inbox_sync_dto(now + 3);
+        assert_eq!(dto_after.ingested_count, 1);
+        assert_eq!(dto_after.pending_transit_count, 1);
+        assert!(dto_after.last_error.is_none());
+        assert!(inbox_dir.join(".pending-1.koepack.icloud").is_file());
     }
 }

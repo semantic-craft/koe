@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -181,9 +182,36 @@ public struct SettingsDoctorView: View {
 }
 
 struct RetentionAndInboxSyncSettingsCard: View {
+    private struct AccessProbeKey: Equatable {
+        let configuredInboxDir: String?
+        let enabled: Bool
+        let lastError: String?
+        let lastSyncedAtEpochSec: UInt64?
+        let refreshNonce: UInt64
+    }
+
+    private struct CachedAccessState: Equatable {
+        let key: AccessProbeKey
+        let state: InboxFolderAccessState
+    }
+
     private static let presetRetentionDays: [UInt32] = [7, 14, 30, 90, 0]
     let store: HostSessionStore
+    private let bookmarkDefaults: UserDefaults
+    private let accessEvaluator: (String?, String?, UserDefaults) -> InboxFolderAccessState
     @State private var pickingInboxFolder = false
+    @State private var cachedAccess: CachedAccessState?
+    @State private var accessRefreshNonce: UInt64 = 0
+
+    init(
+        store: HostSessionStore,
+        bookmarkDefaults: UserDefaults = .standard,
+        accessEvaluator: @escaping (String?, String?, UserDefaults) -> InboxFolderAccessState = InboxBookmarkStore.evaluateAccess
+    ) {
+        self.store = store
+        self.bookmarkDefaults = bookmarkDefaults
+        self.accessEvaluator = accessEvaluator
+    }
 
     private var inboxSync: InboxSyncSnapshot { store.settings.inboxSync }
 
@@ -195,11 +223,39 @@ struct RetentionAndInboxSyncSettingsCard: View {
         return trimmed
     }
 
+    private var accessProbeKey: AccessProbeKey {
+        AccessProbeKey(
+            configuredInboxDir: configuredInboxDir,
+            enabled: inboxSync.enabled,
+            lastError: inboxSync.lastError,
+            lastSyncedAtEpochSec: inboxSync.lastSyncedAtEpochSec,
+            refreshNonce: accessRefreshNonce
+        )
+    }
+
+    private var displayedAccessState: InboxFolderAccessState {
+        if let cachedAccess, cachedAccess.key.configuredInboxDir == configuredInboxDir {
+            return cachedAccess.state
+        }
+        return InboxBookmarkStore.previewStateWithoutProbe(
+            configuredPath: configuredInboxDir,
+            workspacePath: store.workspacePath
+        )
+    }
+
+    var currentAccessState: InboxFolderAccessState {
+        if let cachedAccess, cachedAccess.key.configuredInboxDir == configuredInboxDir {
+            return cachedAccess.state
+        }
+        return accessEvaluator(configuredInboxDir, store.workspacePath, bookmarkDefaults)
+    }
+
     private var displayedInboxDir: String {
-        configuredInboxDir ?? TextInboxSyncBridge.defaultInboxDirectoryURL(workspacePath: store.workspacePath).path
+        configuredInboxDir ?? "未选择同步目录（建议在 iCloud Drive 选择或新建 KoeInbox）"
     }
 
     var body: some View {
+        let accessState = displayedAccessState
         KoeCard {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(spacing: 8) {
@@ -218,6 +274,12 @@ struct RetentionAndInboxSyncSettingsCard: View {
                     )
                     .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxPendingBadge)
                     .accessibilityValue("\(inboxSync.pendingTransitCount)")
+                    KoeBadge(
+                        accessState.badgeText,
+                        tint: accessBadgeTint(accessState)
+                    )
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxAccessBadge)
+                    .accessibilityValue(accessState.accessibilityValue)
                     Spacer()
                 }
 
@@ -266,17 +328,13 @@ struct RetentionAndInboxSyncSettingsCard: View {
                         }
                         .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxSelectDirButton)
                         KoeActionButton("立即扫描", systemImage: "arrow.clockwise") {
-                            store.send(.pollInboxSync)
+                            triggerManualInboxPoll()
                         }
                         .accessibilityIdentifier(KoeAccessibilityID.Settings.inboxPollNowButton)
                         Toggle("", isOn: Binding<Bool>(
                             get: { inboxSync.enabled },
                             set: { enabled in
-                                guard enabled != inboxSync.enabled else { return }
-                                let resolvedDir = enabled
-                                    ? (configuredInboxDir ?? TextInboxSyncBridge.defaultInboxDirectoryURL(workspacePath: store.workspacePath).path)
-                                    : configuredInboxDir
-                                store.send(.configureInboxSync(enabled: enabled, inboxDir: resolvedDir))
+                                setInboxSyncEnabled(enabled)
                             }
                         ))
                         .labelsHidden()
@@ -310,6 +368,15 @@ struct RetentionAndInboxSyncSettingsCard: View {
                                 .lineLimit(2)
                         }
                         .foregroundStyle(AppColors.danger)
+                    } else if !accessState.isReady, configuredInboxDir != nil {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: AppFontSizes.xs))
+                            Text(accessState.detailText)
+                                .font(.system(size: AppFontSizes.xs))
+                                .lineLimit(2)
+                        }
+                        .foregroundStyle(AppColors.warning)
                     }
                 }
             }
@@ -319,16 +386,75 @@ struct RetentionAndInboxSyncSettingsCard: View {
             allowedContentTypes: [.folder],
             allowsMultipleSelection: false
         ) { result in
-            switch result {
-            case let .success(urls):
-                guard let selected = urls.first else { return }
-                let accessed = selected.startAccessingSecurityScopedResource()
-                defer { if accessed { selected.stopAccessingSecurityScopedResource() } }
-                let persistedPath = TextInboxSyncBridge.persistSecurityScopedBookmark(for: selected)
-                store.send(.configureInboxSync(enabled: inboxSync.enabled, inboxDir: persistedPath))
-            case let .failure(error):
-                store.reportNativeError(error.localizedDescription)
+            handleInboxFolderImport(result)
+        }
+        .onAppear {
+            _ = refreshAccessState()
+        }
+        .onChange(of: accessProbeKey) { _, newKey in
+            guard cachedAccess?.key != newKey else { return }
+            _ = refreshAccessState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            _ = refreshAccessState()
+        }
+    }
+
+    func triggerManualInboxPoll() {
+        store.send(.pollInboxSync)
+        accessRefreshNonce &+= 1
+        _ = refreshAccessState()
+    }
+
+    @discardableResult
+    private func refreshAccessState() -> InboxFolderAccessState {
+        let key = accessProbeKey
+        let evaluated = accessEvaluator(key.configuredInboxDir, store.workspacePath, bookmarkDefaults)
+        cachedAccess = CachedAccessState(key: key, state: evaluated)
+        return evaluated
+    }
+
+    @discardableResult
+    func setInboxSyncEnabled(_ enabled: Bool, accessState: InboxFolderAccessState? = nil) -> Bool {
+        guard enabled != inboxSync.enabled else { return false }
+        if enabled {
+            let state = accessState ?? refreshAccessState()
+            if state.isReady, let configuredInboxDir {
+                store.send(.configureInboxSync(enabled: true, inboxDir: configuredInboxDir))
+                return false
+            } else {
+                pickingInboxFolder = true
+                return true
             }
+        } else {
+            store.send(.configureInboxSync(enabled: false, inboxDir: configuredInboxDir))
+            return false
+        }
+    }
+
+    @discardableResult
+    func handleInboxFolderImport(_ result: Result<[URL], Error>) -> Bool {
+        let applied = TextInboxSyncBridge.applyPickedInboxFolder(result, store: store, defaults: bookmarkDefaults)
+        accessRefreshNonce &+= 1
+        _ = refreshAccessState()
+        return applied
+    }
+
+    private func accessBadgeTint(_ state: InboxFolderAccessState) -> Color {
+        switch state {
+        case .unconfigured:
+            AppColors.textMuted
+        case let .ready(_, kind, _):
+            switch kind {
+            case .iCloudDrive, .externalFolder:
+                AppColors.success
+            case .localSandboxFallback:
+                AppColors.warning
+            }
+        case .permissionRequired:
+            AppColors.warning
+        case .unavailable:
+            AppColors.danger
         }
     }
 }

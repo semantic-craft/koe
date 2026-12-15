@@ -9,6 +9,7 @@ public struct HostBridgeActions {
     public var resumeMicrophone: () -> Void
     public var openExternalURL: (URL) -> Void
     public var revealPathInFinder: (String) -> Void
+    public var flushInboxOutbox: () -> Void
 
     public init(
         requestBleScan: @escaping () -> Void = {},
@@ -17,7 +18,8 @@ public struct HostBridgeActions {
         rescanDjiVolumes: @escaping (@escaping @MainActor @Sendable () -> Void) -> Void = { $0() },
         resumeMicrophone: @escaping () -> Void = {},
         openExternalURL: @escaping (URL) -> Void = { _ in },
-        revealPathInFinder: @escaping (String) -> Void = { _ in }
+        revealPathInFinder: @escaping (String) -> Void = { _ in },
+        flushInboxOutbox: @escaping () -> Void = {}
     ) {
         self.requestBleScan = requestBleScan
         self.flushBleOutbound = flushBleOutbound
@@ -26,6 +28,7 @@ public struct HostBridgeActions {
         self.resumeMicrophone = resumeMicrophone
         self.openExternalURL = openExternalURL
         self.revealPathInFinder = revealPathInFinder
+        self.flushInboxOutbox = flushInboxOutbox
     }
 }
 

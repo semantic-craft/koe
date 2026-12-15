@@ -12,7 +12,7 @@ final class IOSHostCoordinator {
     private let nowPlaying: IOSNowPlayingController
     private let playback: NativePlayback
     let bluetoothBridge: BluetoothBridge
-    let inboxSyncBridge = TextInboxSyncBridge()
+    let inboxSyncBridge: TextInboxSyncBridge
     var currentPlaybackItem: AVPlayerItem? { playback.currentItem }
     typealias BeginBackgroundTask = @MainActor (String, @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier
     private let beginBackgroundTask: BeginBackgroundTask
@@ -44,10 +44,12 @@ final class IOSHostCoordinator {
             UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: expire)
         },
         endBackgroundTask: @escaping EndBackgroundTask = { UIApplication.shared.endBackgroundTask($0) },
-        nowNanoseconds: @escaping () throws -> UInt64 = HostAudioClock.nowNanoseconds
+        nowNanoseconds: @escaping () throws -> UInt64 = HostAudioClock.nowNanoseconds,
+        inboxBookmarkDefaults: UserDefaults = .standard
     ) {
         self.beginBackgroundTask = beginBackgroundTask
         self.endBackgroundTask = endBackgroundTask
+        self.inboxSyncBridge = TextInboxSyncBridge(defaults: inboxBookmarkDefaults)
         self.store = store
         localTranscription = NativeLocalTranscription(recognizer: recognizer)
         let bridge = bluetoothBridge ?? BluetoothBridge(store: store)
@@ -97,6 +99,7 @@ final class IOSHostCoordinator {
         store.bridgeActions.resumeMicrophone = { [weak capture] in capture?.resume() }
         store.bridgeActions.requestBleScan = { [weak bridge] in bridge?.requestScan() }
         store.bridgeActions.flushBleOutbound = { [weak bridge] in bridge?.flushOutboundFrames() }
+        store.bridgeActions.flushInboxOutbox = { [weak self] in self?.flushInboxOutboxNow() }
         store.onBeforeDestroySession = { [weak self] handle in
             self?.wakeupScheduler.detach(handle: handle)
         }
@@ -136,6 +139,9 @@ final class IOSHostCoordinator {
         bluetoothBridge.setSceneInBackground(phase != .active)
         store.setUISlicesActive(phase == .active)
         playback.tick()
+        if phase == .active {
+            flushPendingInboxOutboxIfNeeded(store.snapshot.inboxSync, ignoreBackoff: true)
+        }
         rescheduleWakeup()
     }
 
@@ -162,14 +168,22 @@ final class IOSHostCoordinator {
         rescheduleWakeup()
     }
 
-    private func flushPendingInboxOutboxIfNeeded(_ inboxSync: InboxSyncSnapshot) {
-        guard inboxSync.enabled, !inboxSync.outboxPendingFiles.isEmpty else { return }
-        inboxSyncBridge.flushPendingOutboxSynchronously(
+    private func flushInboxOutboxNow() {
+        flushPendingInboxOutboxIfNeeded(store.snapshot.inboxSync, ignoreBackoff: true)
+    }
+
+    private func flushPendingInboxOutboxIfNeeded(_ inboxSync: InboxSyncSnapshot, ignoreBackoff: Bool = false) {
+        guard inboxSync.enabled, !inboxSync.outboxPendingFiles.isEmpty else {
+            inboxSyncBridge.clearSettledOutboxState()
+            return
+        }
+        inboxSyncBridge.flushPendingOutboxInBackground(
             snapshot: inboxSync,
             store: store,
             invalidTaskID: UIBackgroundTaskIdentifier.invalid,
             beginBackgroundTask: beginBackgroundTask,
-            endBackgroundTask: endBackgroundTask
+            endBackgroundTask: endBackgroundTask,
+            ignoreBackoff: ignoreBackoff
         )
     }
 
@@ -263,6 +277,7 @@ final class IOSHostCoordinator {
 
     func shutdown() {
         lastTick = nil
+        inboxSyncBridge.stop()
         updateBackgroundTask(needed: false)
         wakeupScheduler.detach(handle: store.handle)
         store.onRuntimeStateMutated = nil
