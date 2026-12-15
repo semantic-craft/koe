@@ -220,4 +220,160 @@ struct TextInboxSyncBridgeTests {
         try await Task.sleep(for: .milliseconds(120))
         #expect(countPolls() == pollsAfterStop)
     }
+
+    @Test("InboxBookmarkStore persists, resolves, falls back to active record, refreshes stale bookmarks, and detects path migration")
+    func bookmarkStoreLifecycleAndActiveFallback() throws {
+        let suiteName = "com.semanticcraft.koe.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("koe-bookmark-\(UUID().uuidString)", isDirectory: true)
+        let inboxDir = root.appendingPathComponent("KoeInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let savedPath = try InboxBookmarkStore.persistBookmark(for: inboxDir, defaults: defaults).get()
+        #expect(savedPath == inboxDir.standardizedFileURL.path)
+        let pathKey = InboxBookmarkStore.bookmarkDefaultsKey(for: savedPath)
+        let initialData = try #require(defaults.data(forKey: pathKey))
+
+        let initialLease = try #require(InboxBookmarkStore.acquireLease(forPath: savedPath, defaults: defaults))
+        #expect(initialLease.standardizedPath == savedPath)
+        #expect(!initialLease.pathMigrated)
+        #if os(macOS)
+        #expect(initialLease.securityScoped)
+        #endif
+        initialLease.release()
+
+        defaults.removeObject(forKey: pathKey)
+        let activeFallbackLease = try #require(InboxBookmarkStore.acquireLease(forPath: savedPath, defaults: defaults))
+        #expect(activeFallbackLease.standardizedPath == savedPath)
+        activeFallbackLease.release()
+
+        let unrelatedDir = root.appendingPathComponent("UnrelatedOther", isDirectory: true)
+        try FileManager.default.createDirectory(at: unrelatedDir, withIntermediateDirectories: true)
+        #expect(InboxBookmarkStore.acquireLease(forPath: unrelatedDir.path, defaults: defaults) == nil)
+
+        try FileManager.default.removeItem(at: inboxDir)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        let staleLease = try #require(InboxBookmarkStore.acquireLease(forPath: savedPath, defaults: defaults))
+        staleLease.release()
+        let refreshedData = try #require(defaults.data(forKey: pathKey))
+        #expect(refreshedData != initialData)
+
+        let movedDir = root.appendingPathComponent("KoeInboxMoved", isDirectory: true)
+        try FileManager.default.moveItem(at: inboxDir, to: movedDir)
+        let migratedLease = try #require(InboxBookmarkStore.acquireLease(forPath: savedPath, defaults: defaults))
+        #expect(migratedLease.pathMigrated)
+        #expect(migratedLease.standardizedPath == movedDir.standardizedFileURL.path)
+        migratedLease.release()
+
+        let symlinkDir = root.appendingPathComponent("SymlinkInbox", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: movedDir)
+        let symlinkResult = InboxBookmarkStore.persistBookmark(for: symlinkDir, defaults: defaults)
+        if case .success = symlinkResult {
+            Issue.record("Symlink folder must be rejected by persistBookmark")
+        }
+    }
+
+    @Test("InboxBookmarkStore classifies iCloud Drive, external, local sandbox, unconfigured, permissionRequired, and unavailable states accurately")
+    func folderClassificationAndAccessEvaluation() throws {
+        let suiteName = "com.semanticcraft.koe.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("koe-access-eval-\(UUID().uuidString)", isDirectory: true)
+        let workspaceDir = root.appendingPathComponent("workspace", isDirectory: true)
+        let localFallbackDir = workspaceDir.appendingPathComponent("KoeInbox", isDirectory: true)
+        let externalDir = root.appendingPathComponent("SharedSync", isDirectory: true)
+        let mockICloudDir = root
+            .appendingPathComponent("Mobile Documents/com~apple~CloudDocs/KoeInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: mockICloudDir, withIntermediateDirectories: true)
+        defer {
+            _ = Darwin.chmod(externalDir.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        #expect(InboxBookmarkStore.evaluateAccess(configuredPath: nil, workspacePath: workspaceDir.path, defaults: defaults) == .unconfigured)
+        #expect(InboxBookmarkStore.evaluateAccess(configuredPath: "   ", workspacePath: workspaceDir.path, defaults: defaults) == .unconfigured)
+
+        #expect(InboxBookmarkStore.classifyFolder(at: localFallbackDir, workspacePath: workspaceDir.path) == .localSandboxFallback)
+        #expect(InboxBookmarkStore.classifyFolder(at: externalDir, workspacePath: workspaceDir.path) == .externalFolder(displayName: "SharedSync"))
+        #expect(InboxBookmarkStore.classifyFolder(at: mockICloudDir, workspacePath: workspaceDir.path) == .iCloudDrive(displayName: "KoeInbox"))
+
+        let localState = InboxBookmarkStore.evaluateAccess(
+            configuredPath: localFallbackDir.path,
+            workspacePath: workspaceDir.path,
+            defaults: defaults
+        )
+        #expect(localState == .ready(path: localFallbackDir.path, kind: .localSandboxFallback, securityScoped: false))
+
+        let icloudState = InboxBookmarkStore.evaluateAccess(
+            configuredPath: mockICloudDir.path,
+            workspacePath: workspaceDir.path,
+            defaults: defaults
+        )
+        #expect(icloudState == .ready(path: mockICloudDir.path, kind: .iCloudDrive(displayName: "KoeInbox"), securityScoped: false))
+
+        _ = try InboxBookmarkStore.persistBookmark(for: externalDir, defaults: defaults).get()
+        let externalReady = InboxBookmarkStore.evaluateAccess(
+            configuredPath: externalDir.path,
+            workspacePath: workspaceDir.path,
+            defaults: defaults
+        )
+        #if os(macOS)
+        #expect(externalReady == .ready(path: externalDir.path, kind: .externalFolder(displayName: "SharedSync"), securityScoped: true))
+        #endif
+
+        if geteuid() != 0 {
+            #expect(Darwin.chmod(externalDir.path, 0o000) == 0)
+            let deniedState = InboxBookmarkStore.evaluateAccess(
+                configuredPath: externalDir.path,
+                workspacePath: workspaceDir.path,
+                defaults: defaults
+            )
+            if case .permissionRequired(let deniedPath, let kind, _) = deniedState {
+                #expect(deniedPath == externalDir.path)
+                #expect(kind == .externalFolder(displayName: "SharedSync"))
+            } else {
+                Issue.record("Expected .permissionRequired for chmod 000 directory, got \(deniedState)")
+            }
+            _ = Darwin.chmod(externalDir.path, 0o755)
+        }
+
+        let symlinkPath = root.appendingPathComponent("link-inbox", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symlinkPath, withDestinationURL: externalDir)
+        if case .unavailable = InboxBookmarkStore.evaluateAccess(
+            configuredPath: symlinkPath.path,
+            workspacePath: workspaceDir.path,
+            defaults: defaults
+        ) {} else {
+            Issue.record("Expected .unavailable for symlink inbox path")
+        }
+
+        let regularFile = root.appendingPathComponent("not-a-dir.txt", isDirectory: false)
+        try Data("hello".utf8).write(to: regularFile)
+        if case .unavailable = InboxBookmarkStore.evaluateAccess(
+            configuredPath: regularFile.path,
+            workspacePath: workspaceDir.path,
+            defaults: defaults
+        ) {} else {
+            Issue.record("Expected .unavailable for regular file inbox path")
+        }
+
+        let missingParent = root.appendingPathComponent("missing-parent/KoeInbox", isDirectory: true)
+        if case .unavailable = InboxBookmarkStore.evaluateAccess(
+            configuredPath: missingParent.path,
+            workspacePath: workspaceDir.path,
+            defaults: defaults
+        ) {} else {
+            Issue.record("Expected .unavailable for missing parent path")
+        }
+    }
 }
