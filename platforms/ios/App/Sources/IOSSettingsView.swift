@@ -3,10 +3,20 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct IOSSettingsView: View {
+    private struct AccessProbeKey: Equatable {
+        let configuredInboxDir: String?
+        let enabled: Bool
+        let lastError: String?
+        let lastSyncedAtEpochSec: UInt64?
+        let refreshNonce: UInt64
+    }
+
     let store: HostSessionStore
     private let onExportDiagnostics: (() -> Void)?
     private let bookmarkDefaults: UserDefaults
+    private let accessEvaluator: (String?, String?, UserDefaults) -> InboxFolderAccessState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @FocusState private var focusedField: String?
     @State private var draft = ModelSettingsDraft()
     @State private var didInitialize = false
@@ -14,15 +24,19 @@ struct IOSSettingsView: View {
     @State private var trace: IOSTraceDocument?
     @State private var exportingTrace = false
     @State private var pickingInboxFolder = false
+    @State private var cachedAccessState: InboxFolderAccessState?
+    @State private var accessRefreshNonce: UInt64 = 0
 
     init(
         store: HostSessionStore,
         onExportDiagnostics: (() -> Void)? = nil,
-        bookmarkDefaults: UserDefaults = .standard
+        bookmarkDefaults: UserDefaults = .standard,
+        accessEvaluator: @escaping (String?, String?, UserDefaults) -> InboxFolderAccessState = InboxBookmarkStore.evaluateAccess
     ) {
         self.store = store
         self.onExportDiagnostics = onExportDiagnostics
         self.bookmarkDefaults = bookmarkDefaults
+        self.accessEvaluator = accessEvaluator
     }
 
     private var configuredInboxDir: String? {
@@ -33,12 +47,26 @@ struct IOSSettingsView: View {
         return trimmed
     }
 
-    private var currentAccessState: InboxFolderAccessState {
-        InboxBookmarkStore.evaluateAccess(
-            configuredPath: configuredInboxDir,
-            workspacePath: store.workspacePath,
-            defaults: bookmarkDefaults
+    private var accessProbeKey: AccessProbeKey {
+        let inboxSync = store.settings.inboxSync
+        return AccessProbeKey(
+            configuredInboxDir: configuredInboxDir,
+            enabled: inboxSync.enabled,
+            lastError: inboxSync.lastError,
+            lastSyncedAtEpochSec: inboxSync.lastSyncedAtEpochSec,
+            refreshNonce: accessRefreshNonce
         )
+    }
+
+    private var displayedAccessState: InboxFolderAccessState {
+        cachedAccessState ?? InboxBookmarkStore.previewStateWithoutProbe(
+            configuredPath: configuredInboxDir,
+            workspacePath: store.workspacePath
+        )
+    }
+
+    var currentAccessState: InboxFolderAccessState {
+        cachedAccessState ?? accessEvaluator(configuredInboxDir, store.workspacePath, bookmarkDefaults)
     }
 
     var body: some View {
@@ -47,7 +75,7 @@ struct IOSSettingsView: View {
         let catalog = provider.effectiveCatalog
         let speech = store.settings.speech
         let inboxSync = store.settings.inboxSync
-        let accessState = currentAccessState
+        let accessState = displayedAccessState
 
         NavigationStack {
             Form {
@@ -97,14 +125,14 @@ struct IOSSettingsView: View {
                     Toggle(isOn: Binding<Bool>(
                         get: { inboxSync.enabled },
                         set: { enabled in
-                            setInboxSyncEnabled(enabled, accessState: accessState)
+                            setInboxSyncEnabled(enabled)
                         }
                     )) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("纯文字收件箱同步")
                             Text(accessState.detailText)
                                 .font(IOSFonts.footnote)
-                                .foregroundStyle(accessState.isReady ? IOSColors.textSecondary : IOSColors.warning)
+                                .foregroundStyle(accessDetailTint(inboxSync: inboxSync, accessState: accessState))
                         }
                     }
                     .accessibilityIdentifier("settings-inbox-sync-toggle")
@@ -313,9 +341,18 @@ struct IOSSettingsView: View {
                 draft.sync(from: store.settings.provider)
                 didInitialize = true
             }
+            _ = refreshAccessState()
         }
         .onChange(of: store.settings.provider.persistedModelFingerprint) { _, _ in
             draft.sync(from: store.settings.provider)
+        }
+        .onChange(of: accessProbeKey) { _, _ in
+            _ = refreshAccessState()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                _ = refreshAccessState()
+            }
         }
         .onDisappear {
             draft.qwenApiKey = ""
@@ -323,23 +360,50 @@ struct IOSSettingsView: View {
         }
     }
 
-    func setInboxSyncEnabled(_ enabled: Bool, accessState: InboxFolderAccessState? = nil) {
+    @discardableResult
+    private func refreshAccessState() -> InboxFolderAccessState {
+        let evaluated = accessEvaluator(configuredInboxDir, store.workspacePath, bookmarkDefaults)
+        cachedAccessState = evaluated
+        return evaluated
+    }
+
+    @discardableResult
+    func setInboxSyncEnabled(_ enabled: Bool, accessState: InboxFolderAccessState? = nil) -> Bool {
         let inboxSync = store.settings.inboxSync
-        guard enabled != inboxSync.enabled else { return }
+        guard enabled != inboxSync.enabled else { return false }
         if enabled {
-            let state = accessState ?? currentAccessState
+            let state = accessState ?? refreshAccessState()
             if state.isReady, let configuredInboxDir {
                 store.send(.configureInboxSync(enabled: true, inboxDir: configuredInboxDir))
+                store.bridgeActions.flushInboxOutbox()
+                return false
             } else {
                 pickingInboxFolder = true
+                return true
             }
         } else {
             store.send(.configureInboxSync(enabled: false, inboxDir: configuredInboxDir))
+            return false
         }
     }
 
-    func handleInboxFolderImport(_ result: Result<[URL], Error>) {
-        TextInboxSyncBridge.applyPickedInboxFolder(result, store: store, defaults: bookmarkDefaults)
+    @discardableResult
+    func handleInboxFolderImport(_ result: Result<[URL], Error>) -> Bool {
+        let applied = TextInboxSyncBridge.applyPickedInboxFolder(result, store: store, defaults: bookmarkDefaults)
+        accessRefreshNonce &+= 1
+        _ = refreshAccessState()
+        return applied
+    }
+
+    func accessDetailTint(inboxSync: InboxSyncSnapshot, accessState: InboxFolderAccessState) -> Color {
+        switch accessState {
+        case .unconfigured:
+            IOSColors.textSecondary
+        case let .ready(_, kind, _):
+            (kind == .localSandboxFallback && inboxSync.enabled) ? IOSColors.warning : IOSColors.textSecondary
+        case .permissionRequired, .unavailable:
+            IOSColors.warning
+        }
     }
 
     private func triggerManualInboxSync() {

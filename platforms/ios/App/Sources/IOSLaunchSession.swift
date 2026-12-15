@@ -53,7 +53,8 @@ final class IOSLaunchSession {
         source: MicrophoneSource? = nil,
         allowsCoreBluetooth: Bool = true,
         bluetoothBridge: BluetoothBridge? = nil,
-        restoreIdentifiers: [String] = []
+        restoreIdentifiers: [String] = [],
+        inboxBookmarkDefaults: UserDefaults = .standard
     ) {
         let config = IOSLaunchConfig.parse(arguments: arguments, environment: environment)
         let credentials = NativeCredentialsiOS(
@@ -81,7 +82,8 @@ final class IOSLaunchSession {
         coordinator = IOSHostCoordinator(store: store, actions: bridgeActions, source: source,
                                          audioSession: audioSession, allowsCoreBluetooth: useRadio,
                                          bluetoothBridge: bluetoothBridge, restoreIdentifiers: restoreIdentifiers,
-                                         allowsLocalSpeech: config.snapshotFixturePath == nil)
+                                         allowsLocalSpeech: config.snapshotFixturePath == nil,
+                                         inboxBookmarkDefaults: inboxBookmarkDefaults)
         inputMonitor = IOSAudioInputMonitor(store: store, audioSession: audioSession)
 
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.3"

@@ -418,7 +418,7 @@ struct AccessibilityContractsTests {
 
     @Test("RetentionAndInboxSyncSettingsCard avoids silent sandbox binding on toggle ON and enables sync on folder selection")
     @MainActor
-    func macSettingsInboxSyncFolderPickerAndHonestStatusContract() throws {
+    func macSettingsInboxSyncFolderPickerAndHonestStatusContract() async throws {
         let suiteName = "com.semanticcraft.koe.tests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -431,7 +431,10 @@ struct AccessibilityContractsTests {
             .appendingPathComponent("Mobile Documents/com~apple~CloudDocs/KoeInbox", isDirectory: true)
         try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: iCloudMockDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
+        defer {
+            _ = Darwin.chmod(iCloudMockDir.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
 
         let store = HostSessionStore(
             workspacePath: workspaceDir.path,
@@ -444,7 +447,8 @@ struct AccessibilityContractsTests {
         #expect(store.settings.inboxSync.inboxDir == nil)
         #expect(card.currentAccessState == .unconfigured)
 
-        card.setInboxSyncEnabled(true, accessState: card.currentAccessState)
+        let openedWhenUnconfigured = card.setInboxSyncEnabled(true, accessState: card.currentAccessState)
+        #expect(openedWhenUnconfigured)
         #expect(!store.settings.inboxSync.enabled)
         #expect(store.settings.inboxSync.inboxDir == nil)
 
@@ -459,10 +463,47 @@ struct AccessibilityContractsTests {
             Issue.record("Expected ready iCloudDrive state after folder selection")
         }
 
+        _ = card.setInboxSyncEnabled(false)
+        #expect(!store.settings.inboxSync.enabled)
+        let openedWhenReady = card.setInboxSyncEnabled(true)
+        #expect(!openedWhenReady)
+        #expect(store.settings.inboxSync.enabled)
+
+        if geteuid() != 0 {
+            _ = card.setInboxSyncEnabled(false)
+            #expect(Darwin.chmod(iCloudMockDir.path, 0o555) == 0)
+            let openedWhenDenied = card.setInboxSyncEnabled(true)
+            #expect(openedWhenDenied)
+            #expect(!store.settings.inboxSync.enabled)
+            #expect(Darwin.chmod(iCloudMockDir.path, 0o755) == 0)
+        }
+
         let symlinkDir = root.appendingPathComponent("symlink-inbox", isDirectory: false)
         try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: iCloudMockDir)
         card.handleInboxFolderImport(.success([symlinkDir]))
         #expect(store.nativeError != nil)
+        store.clearError()
+
+        ensureAppLaunched()
+        var evaluateCount = 0
+        let cachedCard = RetentionAndInboxSyncSettingsCard(
+            store: store,
+            bookmarkDefaults: defaults,
+            accessEvaluator: { path, ws, userDefaults in
+                evaluateCount += 1
+                return InboxBookmarkStore.evaluateAccess(configuredPath: path, workspacePath: ws, defaults: userDefaults)
+            }
+        )
+        let (window, _) = makeOffscreenWindow(rootView: cachedCard)
+        defer { tearDownWindow(window) }
+        try await Task.sleep(for: .milliseconds(80))
+        let countAfterAppear = evaluateCount
+        #expect(countAfterAppear == 1)
+
+        store.send(.createNote(title: "无关渲染", text: "不应触发 body 重新探针。", stayOnPage: true))
+        store.send(.navigate(section: "library"))
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(evaluateCount == countAfterAppear)
     }
 
     @MainActor
