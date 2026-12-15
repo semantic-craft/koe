@@ -160,7 +160,10 @@ final class IOSHostCoordinator {
     }
 
     private var isHostStreamingActive: Bool {
-        capture.isActive || playback.isActive || localTranscription.isActive
+        capture.isActive
+            || playback.isActive
+            || localTranscription.isActive
+            || store.snapshot.device.isActivelyStreaming
     }
 
     private func handleRuntimeStateMutated() {

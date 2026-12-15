@@ -159,6 +159,10 @@ pub enum TransferRuntimeState {
         inactivity_ms: u64,
         /// Number of watchdog retries used (`0..=2`).
         retries_used: u8,
+        /// Whether an `error_code == 0` head or slice has been received for this pull attempt.
+        head_confirmed: bool,
+        /// Epoch second of the latest inbound `file_head` or unpacked slice (unset when `None`).
+        activity_epoch_sec: Option<u64>,
     },
     /// Offline pull paused across a transient BLE link drop, preserving partial slices.
     Suspended {
@@ -175,6 +179,8 @@ pub enum TransferRuntimeState {
         file_id: u32,
         /// `Some(elapsed_ms)` once stop/pause enters the 2,000 ms quiet-drain window.
         quiet_drain_elapsed_ms: Option<u64>,
+        /// Epoch second of the latest inbound late slice since the previous poll.
+        activity_epoch_sec: Option<u64>,
     },
     /// Transfer failed with a device or watchdog error code.
     Failed {

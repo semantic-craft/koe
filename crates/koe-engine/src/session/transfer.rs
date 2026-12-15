@@ -63,6 +63,8 @@ impl TransportSession {
             expected_wire_bytes: expected,
             inactivity_ms: 0,
             retries_used,
+            head_confirmed: false,
+            activity_epoch_sec: None,
         };
         self.transfer = TransferProgress {
             phase: TransferPhaseTag::PullingOffline,
@@ -123,6 +125,7 @@ impl TransportSession {
         self.runtime_state = TransferRuntimeState::StreamingRealtime {
             file_id,
             quiet_drain_elapsed_ms: None,
+            activity_epoch_sec: None,
         };
         self.transfer = TransferProgress {
             phase: TransferPhaseTag::StreamingRealtime,
@@ -181,7 +184,7 @@ impl TransportSession {
                 self.catalog_started_for_subscribe = false;
             } else {
                 self.catalog_started_for_subscribe = true;
-                let tx = self.request_full_catalog();
+                let tx = self.request_full_catalog_at(now_epoch_sec);
                 if !tx.is_empty() {
                     outcome.outbound_tx_frames.push(tx);
                 }
@@ -270,6 +273,7 @@ impl TransportSession {
                 self.runtime_state = TransferRuntimeState::StreamingRealtime {
                     file_id: fid,
                     quiet_drain_elapsed_ms: Some(0),
+                    activity_epoch_sec: None,
                 };
                 self.transfer.quiet_draining = true;
                 outcome.transfer_updated = true;
@@ -369,6 +373,8 @@ impl TransportSession {
             expected_wire_bytes: estimated_wire,
             inactivity_ms: 0,
             retries_used: 0,
+            head_confirmed: false,
+            activity_epoch_sec: None,
         };
         self.transfer = TransferProgress {
             phase: TransferPhaseTag::PullingOffline,

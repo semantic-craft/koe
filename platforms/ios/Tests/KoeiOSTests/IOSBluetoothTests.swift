@@ -131,8 +131,9 @@ final class IOSBluetoothTests: XCTestCase {
                 // Rust can handle multiple device events before the host reads its next generation.
                 let publish = store.onSnapshotChanged
                 store.onSnapshotChanged = nil
-                store.ingestBleChunk(rx(0x18, 0x82, [2]))
-                store.pollTimers(elapsedMs: 2_100)
+                let stopAt = UInt64(Date().timeIntervalSince1970)
+                store.ingestBleChunk(rx(0x18, 0x82, [2]), nowEpochSec: stopAt)
+                store.pollTimers(elapsedMs: 2_100, nowEpochSec: stopAt + 3)
                 store.onSnapshotChanged = publish
                 XCTAssertFalse(store.snapshot.device.recording)
                 store.send(command)
@@ -149,8 +150,9 @@ final class IOSBluetoothTests: XCTestCase {
     func testAcknowledgedDeviceStopClearsProjectionBeforeRelease() async throws {
         try await withHost { store, host in
             let link = try recordingLink(store, host)
-            store.ingestBleChunk(rx(0x18, 0x82, [2]))
-            store.pollTimers(elapsedMs: 2_100)
+            let stopAt = UInt64(Date().timeIntervalSince1970)
+            store.ingestBleChunk(rx(0x18, 0x82, [2]), nowEpochSec: stopAt)
+            store.pollTimers(elapsedMs: 2_100, nowEpochSec: stopAt + 3)
             store.send(.deviceRelease)
             XCTAssertFalse(store.snapshot.device.autoConnect)
             XCTAssertFalse(link.events.contains(.write(pause, .withResponse)))
@@ -206,6 +208,32 @@ final class IOSBluetoothTests: XCTestCase {
             XCTAssertEqual(link.events, [.write(pause, .withResponse), .cancel])
             XCTAssertTrue(store.nativeError?.contains("发送失败") == true)
             XCTAssertEqual(store.snapshot.device.phase, "disconnected")
+        }
+    }
+
+    func testWakeupSchedulerArmsStreamingPollForOfflinePullAndStopsWhenSuspended() async throws {
+        try await withHost { store, host in
+            host.setScenePhase(.active)
+            try connectBean(to: store)
+            XCTAssertNotEqual(host.wakeupScheduler.armedDelayMs, 250)
+
+            var catalog: [UInt8] = [1, 0]
+            let fileId: UInt32 = 1_797_300_002
+            let endId: UInt32 = fileId + 10
+            let durationMs: UInt32 = 10_000
+            withUnsafeBytes(of: fileId.littleEndian) { catalog.append(contentsOf: $0) }
+            withUnsafeBytes(of: endId.littleEndian) { catalog.append(contentsOf: $0) }
+            withUnsafeBytes(of: durationMs.littleEndian) { catalog.append(contentsOf: $0) }
+            store.ingestBleChunk(rx(0x1B, 0x0E, catalog))
+
+            XCTAssertEqual(store.snapshot.device.transferPhase, "pulling_offline")
+            XCTAssertEqual(host.wakeupScheduler.armedDelayMs, 250)
+
+            store.send(.deviceEvent(event: "disconnected", connectionId: "bean"))
+            XCTAssertEqual(store.snapshot.device.transferPhase, "suspended")
+            XCTAssertTrue(store.snapshot.device.busy)
+            XCTAssertFalse(store.snapshot.device.isActivelyStreaming)
+            XCTAssertNotEqual(host.wakeupScheduler.armedDelayMs, 250)
         }
     }
 
