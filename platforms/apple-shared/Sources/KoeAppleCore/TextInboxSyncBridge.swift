@@ -71,6 +71,7 @@ private enum OutboxExportFailure: LocalizedError {
     case symbolicLinkRejected(String)
     case notRegularFile(String)
     case notDirectory(String)
+    case fileTooLarge(String)
 
     var errorDescription: String? {
         switch self {
@@ -82,6 +83,8 @@ private enum OutboxExportFailure: LocalizedError {
             "待导出对象不是普通文件：\(path)"
         case let .notDirectory(path):
             "同步目标路径不是常规文件夹：\(path)"
+        case let .fileTooLarge(path):
+            "待导出资料包超出 16 MiB 上限：\(path)"
         }
     }
 }
@@ -116,10 +119,81 @@ private final class InboxDirectoryFilePresenter: NSObject, NSFilePresenter, @unc
 }
 
 @MainActor
+private final class BackgroundTaskGuard<TaskID: Equatable> {
+    private let invalidTaskID: TaskID
+    private let endTask: @MainActor (TaskID) -> Void
+    private var taskID: TaskID
+    private var ended = false
+    private var expiredDuringBegin = false
+    private var assignedIDSet = false
+    private var onExpireAction: (@MainActor @Sendable () -> Void)?
+
+    init(invalidTaskID: TaskID, endTask: @escaping @MainActor (TaskID) -> Void) {
+        self.invalidTaskID = invalidTaskID
+        self.endTask = endTask
+        self.taskID = invalidTaskID
+    }
+
+    func begin(
+        name: String,
+        beginTask: @MainActor (String, @escaping @MainActor @Sendable () -> Void) -> TaskID,
+        onExpire: @escaping @MainActor @Sendable () -> Void
+    ) {
+        onExpireAction = onExpire
+        let assigned = beginTask(name) { [weak self] in
+            guard let self else { return }
+            if self.assignedIDSet {
+                self.onExpireAction?()
+                self.finish()
+            } else {
+                self.expiredDuringBegin = true
+            }
+        }
+        taskID = assigned
+        assignedIDSet = true
+        if expiredDuringBegin {
+            onExpire()
+            finish()
+        }
+    }
+
+    func finish() {
+        onExpireAction = nil
+        guard !ended else { return }
+        ended = true
+        if taskID != invalidTaskID {
+            let current = taskID
+            taskID = invalidTaskID
+            endTask(current)
+        }
+    }
+}
+
+@MainActor
 public final class TextInboxSyncBridge {
     public typealias UbiquitousItemScanner = @Sendable (URL) -> [URL]
     public typealias UbiquitousDownloadStatusReader = @Sendable (URL) -> URLUbiquitousItemDownloadingStatus?
     public typealias UbiquitousDownloadTrigger = @Sendable (URL) throws -> Void
+
+    private struct UncheckedSendableDefaults: @unchecked Sendable {
+        let value: UserDefaults
+    }
+
+    private struct OutboxCandidateResult: Sendable {
+        let trimmedSourcePath: String
+        let fileName: String
+        let observedSize: UInt64
+        let observedMtime: Date?
+        let errorMessage: String?
+    }
+
+    private struct OutboxBatchOutcome: Sendable {
+        let destPath: String
+        let migratedPath: String?
+        let requestedPath: String?
+        let directoryError: String?
+        let itemResults: [OutboxCandidateResult]
+    }
 
     private final class WatchedDirectoryHandle: @unchecked Sendable {
         let bindingToken: UUID
@@ -176,7 +250,8 @@ public final class TextInboxSyncBridge {
         let atUptime: TimeInterval
     }
 
-    private static let permissionDeniedErrorText = "同步目录缺少读写授权，请在设置中重新选择同步目录"
+    nonisolated private static let maxTransitPackBytes = 16 * 1024 * 1024
+    nonisolated private static let permissionDeniedErrorText = "同步目录缺少读写授权，请在设置中重新选择同步目录"
 
     private let watcherBox = OSAllocatedUnfairLock<WatchedDirectoryHandle?>(uncheckedState: nil)
     private let activeLeaseBox = OSAllocatedUnfairLock<ResolvedInboxFolderLease?>(uncheckedState: nil)
@@ -191,9 +266,14 @@ public final class TextInboxSyncBridge {
     private var hydrationCooldownByPath: [String: TimeInterval] = [:]
     private var isFlushingOutbox = false
     private var isPollingInbox = false
+    private var lastWatchedSnapshot: (storeID: ObjectIdentifier, snapshot: InboxSyncSnapshot, bookmarkGen: UInt64)?
     private var lastAutoPolledPendingKey: PendingPollKey?
     private var lastObservedIngestedByStore: (storeID: ObjectIdentifier, count: UInt64)?
     private var lastMigratedSourcePath: String?
+    private var presenterDebounceTask: Task<Void, Never>?
+    private var activeBackgroundFlushToken: UUID?
+    private var inFlightBackgroundFlushTask: Task<Void, Never>?
+    private var pendingBackgroundFlush: (ignoreBackoff: Bool, destinationDirectoryOverride: URL?)?
 
     public init(
         retryBackoffSeconds: TimeInterval = 30,
@@ -278,12 +358,16 @@ public final class TextInboxSyncBridge {
             .appendingPathComponent("KoeInbox", isDirectory: true)
     }
 
+    public func clearSettledOutboxState() {
+        settledOutboxByPath.removeAll()
+    }
+
     public func flushPendingOutboxSynchronously<TaskID: Equatable>(
         snapshot: InboxSyncSnapshot,
         store: HostSessionStore,
         invalidTaskID: TaskID,
         beginBackgroundTask: @MainActor (String, @escaping @MainActor @Sendable () -> Void) -> TaskID,
-        endBackgroundTask: @MainActor (TaskID) -> Void,
+        endBackgroundTask: @escaping @MainActor (TaskID) -> Void,
         destinationDirectoryOverride: URL? = nil,
         ignoreBackoff: Bool = false
     ) {
@@ -296,177 +380,44 @@ public final class TextInboxSyncBridge {
         isFlushingOutbox = true
         defer { isFlushingOutbox = false }
 
-        let taskID = beginBackgroundTask("KoeTextInboxSync") {}
-        defer {
-            if taskID != invalidTaskID {
-                endBackgroundTask(taskID)
-            }
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let bgGuard = BackgroundTaskGuard(invalidTaskID: invalidTaskID, endTask: endBackgroundTask)
+        bgGuard.begin(name: "KoeTextInboxSync", beginTask: beginBackgroundTask) {
+            cancelled.withLock { $0 = true }
         }
+        defer { bgGuard.finish() }
 
-        let fm = FileManager.default
         var currentSnapshot = snapshot
         for passIndex in 0..<4 {
+            guard !cancelled.withLock({ $0 }) else { break }
             let pendingSet = Set(currentSnapshot.outboxPendingFiles)
             settledOutboxByPath = settledOutboxByPath.filter { pendingSet.contains($0.key) }
             guard currentSnapshot.enabled, !currentSnapshot.outboxPendingFiles.isEmpty else {
                 break
             }
 
-            let trimmedInboxDir = currentSnapshot.inboxDir?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let lease: ResolvedInboxFolderLease?
-            let destDir: URL
-            if let destinationDirectoryOverride {
-                lease = nil
-                destDir = destinationDirectoryOverride
-            } else if let trimmedInboxDir, !trimmedInboxDir.isEmpty {
-                lease = InboxBookmarkStore.acquireLease(forPath: trimmedInboxDir, defaults: defaults)
-                destDir = lease?.url ?? URL(fileURLWithPath: trimmedInboxDir, isDirectory: true)
-            } else {
-                let fallbackURL = Self.defaultInboxDirectoryURL(workspacePath: store.workspacePath)
-                lease = InboxBookmarkStore.acquireLease(forPath: fallbackURL.path, defaults: defaults)
-                destDir = lease?.url ?? fallbackURL
-            }
-            defer { lease?.release() }
-
-            let stdDestURL = destDir.standardizedFileURL
-            let nowUptime = uptimeProvider()
-            let shouldBypassBackoff = ignoreBackoff && passIndex == 0
-            let candidates = currentSnapshot.outboxPendingFiles.filter { rawPath in
-                let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard let settled = settledOutboxByPath[trimmed] else { return true }
-                guard settled.destPath == stdDestURL.path else { return true }
-                if let attrs = try? fm.attributesOfItem(atPath: trimmed) {
-                    let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-                    let mtime = attrs[.modificationDate] as? Date
-                    if size != settled.size || mtime != settled.modifiedAt {
-                        return true
-                    }
-                }
-                if settled.succeeded {
-                    return false
-                }
-                if shouldBypassBackoff {
-                    return true
-                }
-                return (nowUptime - settled.atUptime) >= retryBackoffSeconds
-            }
+            let targetInfo = resolveOutboxTargetInfo(
+                snapshot: currentSnapshot,
+                workspacePath: store.workspacePath,
+                destinationDirectoryOverride: destinationDirectoryOverride
+            )
+            let candidates = filterOutboxCandidates(
+                pendingFiles: currentSnapshot.outboxPendingFiles,
+                destPath: targetInfo.expectedDestPath,
+                ignoreBackoff: ignoreBackoff && passIndex == 0
+            )
             guard !candidates.isEmpty else {
                 break
             }
 
-            do {
-                try Self.ensureWritableDirectory(at: stdDestURL, fileManager: fm)
-            } catch {
-                let message = Self.formatOutboxExportError(error)
-                let failUptime = uptimeProvider()
-                for srcPath in candidates {
-                    let trimmed = srcPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                    let attrs = try? fm.attributesOfItem(atPath: trimmed)
-                    settledOutboxByPath[trimmed] = SettledOutboxExport(
-                        destPath: stdDestURL.path,
-                        size: (attrs?[.size] as? NSNumber)?.uint64Value ?? 0,
-                        modifiedAt: attrs?[.modificationDate] as? Date,
-                        succeeded: false,
-                        atUptime: failUptime
-                    )
-                    let rawName = (trimmed as NSString).lastPathComponent
-                    let ackName = rawName.isEmpty ? srcPath : rawName
-                    store.send(.ackInboxOutboxExport(fileName: ackName, error: message))
-                }
-                break
-            }
-
-            var madeProgress = false
-            for srcPath in candidates {
-                let trimmedSrc = srcPath.trimmingCharacters(in: .whitespacesAndNewlines)
-                let fileName = (trimmedSrc as NSString).lastPathComponent
-                guard !trimmedSrc.isEmpty,
-                      !fileName.isEmpty,
-                      fileName != ".",
-                      fileName != "..",
-                      !fileName.contains("/"),
-                      !fileName.contains("\0") else {
-                    settledOutboxByPath[trimmedSrc] = SettledOutboxExport(
-                        destPath: stdDestURL.path,
-                        size: 0,
-                        modifiedAt: nil,
-                        succeeded: false,
-                        atUptime: uptimeProvider()
-                    )
-                    store.send(.ackInboxOutboxExport(
-                        fileName: fileName.isEmpty ? srcPath : fileName,
-                        error: OutboxExportFailure.invalidSourcePath(srcPath).localizedDescription
-                    ))
-                    continue
-                }
-
-                var observedSize: UInt64 = 0
-                var observedMtime: Date?
-                do {
-                    let srcAttrs = try fm.attributesOfItem(atPath: trimmedSrc)
-                    observedSize = (srcAttrs[.size] as? NSNumber)?.uint64Value ?? 0
-                    observedMtime = srcAttrs[.modificationDate] as? Date
-                    let srcType = srcAttrs[.type] as? FileAttributeType
-                    if srcType == .typeSymbolicLink {
-                        throw OutboxExportFailure.symbolicLinkRejected(trimmedSrc)
-                    }
-                    guard srcType == .typeRegular else {
-                        throw OutboxExportFailure.notRegularFile(trimmedSrc)
-                    }
-
-                    let data = try Data(contentsOf: URL(fileURLWithPath: trimmedSrc, isDirectory: false))
-                    let targetURL = stdDestURL.appendingPathComponent(fileName, isDirectory: false)
-                    if let targetAttrs = try? fm.attributesOfItem(atPath: targetURL.path),
-                       (targetAttrs[.type] as? FileAttributeType) == .typeSymbolicLink {
-                        throw OutboxExportFailure.symbolicLinkRejected(targetURL.path)
-                    }
-
-                    var coordError: NSError?
-                    var writeError: Error?
-                    NSFileCoordinator(filePresenter: nil).coordinate(
-                        writingItemAt: targetURL,
-                        options: .forReplacing,
-                        error: &coordError
-                    ) { coordinatedURL in
-                        do {
-                            if let coordinatedAttrs = try? fm.attributesOfItem(atPath: coordinatedURL.path),
-                               (coordinatedAttrs[.type] as? FileAttributeType) == .typeSymbolicLink {
-                                throw OutboxExportFailure.symbolicLinkRejected(coordinatedURL.path)
-                            }
-                            try data.write(to: coordinatedURL, options: [.atomic])
-                            Self.syncFile(atPath: coordinatedURL.path)
-                        } catch {
-                            writeError = error
-                        }
-                    }
-                    if let error = coordError ?? writeError {
-                        throw error
-                    }
-
-                    Self.syncDirectory(atPath: stdDestURL.path)
-                    settledOutboxByPath[trimmedSrc] = SettledOutboxExport(
-                        destPath: stdDestURL.path,
-                        size: observedSize,
-                        modifiedAt: observedMtime,
-                        succeeded: true,
-                        atUptime: uptimeProvider()
-                    )
-                    store.send(.ackInboxOutboxExport(fileName: fileName, error: nil))
-                    madeProgress = true
-                } catch {
-                    settledOutboxByPath[trimmedSrc] = SettledOutboxExport(
-                        destPath: stdDestURL.path,
-                        size: observedSize,
-                        modifiedAt: observedMtime,
-                        succeeded: false,
-                        atUptime: uptimeProvider()
-                    )
-                    store.send(.ackInboxOutboxExport(
-                        fileName: fileName,
-                        error: Self.formatOutboxExportError(error)
-                    ))
-                }
-            }
+            let outcome = Self.runOutboxExportPass(
+                candidates: candidates,
+                rawDestinationPath: targetInfo.rawPath,
+                fallbackDestinationURL: targetInfo.fallbackURL,
+                destinationDirectoryOverride: destinationDirectoryOverride,
+                defaults: defaults
+            )
+            let madeProgress = applyOutboxBatchOutcome(outcome, rawPendingInputs: candidates, store: store)
             if !madeProgress {
                 break
             }
@@ -474,15 +425,147 @@ public final class TextInboxSyncBridge {
         }
     }
 
+    public func flushPendingOutboxInBackground<TaskID: Equatable>(
+        snapshot: InboxSyncSnapshot,
+        store: HostSessionStore,
+        invalidTaskID: TaskID,
+        beginBackgroundTask: @escaping @MainActor (String, @escaping @MainActor @Sendable () -> Void) -> TaskID,
+        endBackgroundTask: @escaping @MainActor (TaskID) -> Void,
+        destinationDirectoryOverride: URL? = nil,
+        ignoreBackoff: Bool = false
+    ) {
+        guard snapshot.enabled, !snapshot.outboxPendingFiles.isEmpty else {
+            settledOutboxByPath.removeAll()
+            return
+        }
+        if isFlushingOutbox {
+            if ignoreBackoff {
+                let prev = pendingBackgroundFlush
+                pendingBackgroundFlush = (
+                    ignoreBackoff: true,
+                    destinationDirectoryOverride: destinationDirectoryOverride ?? prev?.destinationDirectoryOverride
+                )
+            } else if pendingBackgroundFlush == nil {
+                pendingBackgroundFlush = (
+                    ignoreBackoff: false,
+                    destinationDirectoryOverride: destinationDirectoryOverride
+                )
+            }
+            return
+        }
+
+        let pendingSet = Set(snapshot.outboxPendingFiles)
+        settledOutboxByPath = settledOutboxByPath.filter { pendingSet.contains($0.key) }
+        let targetInfo = resolveOutboxTargetInfo(
+            snapshot: snapshot,
+            workspacePath: store.workspacePath,
+            destinationDirectoryOverride: destinationDirectoryOverride
+        )
+        let candidates = filterOutboxCandidates(
+            pendingFiles: snapshot.outboxPendingFiles,
+            destPath: targetInfo.expectedDestPath,
+            ignoreBackoff: ignoreBackoff
+        )
+        guard !candidates.isEmpty else {
+            return
+        }
+
+        isFlushingOutbox = true
+        let flushToken = UUID()
+        activeBackgroundFlushToken = flushToken
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        let bgGuard = BackgroundTaskGuard(invalidTaskID: invalidTaskID, endTask: endBackgroundTask)
+        let sendableDefaults = UncheckedSendableDefaults(value: defaults)
+        let workerTask = Task.detached(priority: .utility) { () -> OutboxBatchOutcome? in
+            guard !cancelled.withLock({ $0 }), !Task.isCancelled else {
+                return nil
+            }
+            return Self.runOutboxExportPass(
+                candidates: candidates,
+                rawDestinationPath: targetInfo.rawPath,
+                fallbackDestinationURL: targetInfo.fallbackURL,
+                destinationDirectoryOverride: destinationDirectoryOverride,
+                defaults: sendableDefaults.value
+            )
+        }
+        bgGuard.begin(name: "KoeTextInboxSync", beginTask: beginBackgroundTask) { [weak self] in
+            cancelled.withLock { $0 = true }
+            workerTask.cancel()
+            self?.inFlightBackgroundFlushTask?.cancel()
+        }
+
+        let task = Task { @MainActor [weak self, weak store] in
+            defer { bgGuard.finish() }
+            let outcome = await withTaskCancellationHandler {
+                await workerTask.value
+            } onCancel: {
+                workerTask.cancel()
+            }
+
+            guard let self, self.activeBackgroundFlushToken == flushToken else { return }
+            self.activeBackgroundFlushToken = nil
+            self.inFlightBackgroundFlushTask = nil
+            self.isFlushingOutbox = false
+
+            guard let outcome, let store, !cancelled.withLock({ $0 }), !Task.isCancelled else {
+                self.pendingBackgroundFlush = nil
+                return
+            }
+
+            let madeProgress = self.applyOutboxBatchOutcome(
+                outcome,
+                rawPendingInputs: candidates,
+                store: store
+            )
+            let queued = self.pendingBackgroundFlush
+            self.pendingBackgroundFlush = nil
+
+            let nextSnapshot = store.snapshot.inboxSync
+            if let queued {
+                self.flushPendingOutboxInBackground(
+                    snapshot: nextSnapshot,
+                    store: store,
+                    invalidTaskID: invalidTaskID,
+                    beginBackgroundTask: beginBackgroundTask,
+                    endBackgroundTask: endBackgroundTask,
+                    destinationDirectoryOverride: queued.destinationDirectoryOverride,
+                    ignoreBackoff: queued.ignoreBackoff
+                )
+            } else if madeProgress, nextSnapshot.enabled, !nextSnapshot.outboxPendingFiles.isEmpty {
+                self.flushPendingOutboxInBackground(
+                    snapshot: nextSnapshot,
+                    store: store,
+                    invalidTaskID: invalidTaskID,
+                    beginBackgroundTask: beginBackgroundTask,
+                    endBackgroundTask: endBackgroundTask,
+                    destinationDirectoryOverride: destinationDirectoryOverride,
+                    ignoreBackoff: false
+                )
+            }
+        }
+        inFlightBackgroundFlushTask = task
+    }
+
     public func syncDirectoryWatcher(
         snapshot: InboxSyncSnapshot,
         store: HostSessionStore,
         forcePoll: Bool = false
     ) {
+        let storeID = ObjectIdentifier(store)
+        let bookmarkGen = InboxBookmarkStore.currentBookmarkGeneration
+        if !forcePoll,
+           let last = lastWatchedSnapshot,
+           last.storeID == storeID,
+           last.snapshot == snapshot,
+           last.bookmarkGen == bookmarkGen {
+            return
+        }
+
         guard snapshot.enabled,
               let rawDir = snapshot.inboxDir?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawDir.isEmpty else {
             stop()
+            lastWatchedSnapshot = (storeID: storeID, snapshot: snapshot, bookmarkGen: bookmarkGen)
             return
         }
 
@@ -495,11 +578,12 @@ public final class TextInboxSyncBridge {
             try Self.ensureWritableDirectory(at: effectiveURL, fileManager: fm)
         } catch {
             stop()
+            lastWatchedSnapshot = (storeID: storeID, snapshot: snapshot, bookmarkGen: InboxBookmarkStore.currentBookmarkGeneration)
             return
         }
 
+        lastWatchedSnapshot = (storeID: storeID, snapshot: snapshot, bookmarkGen: InboxBookmarkStore.currentBookmarkGeneration)
         let canonicalPath = effectiveURL.resolvingSymlinksInPath().path
-        let storeID = ObjectIdentifier(store)
         if lastObservedIngestedByStore?.storeID != storeID {
             lastObservedIngestedByStore = (storeID: storeID, count: snapshot.ingestedCount)
         } else {
@@ -509,9 +593,12 @@ public final class TextInboxSyncBridge {
         let isNewlyBound = activeHandle?.canonicalPath != canonicalPath || activeHandle?.storeID != storeID
 
         if isNewlyBound {
+            presenterDebounceTask?.cancel()
+            presenterDebounceTask = nil
             let fd = Darwin.open(effectiveURL.path, O_EVTONLY | O_NOFOLLOW)
             guard fd >= 0 else {
                 stop()
+                lastWatchedSnapshot = (storeID: storeID, snapshot: snapshot, bookmarkGen: InboxBookmarkStore.currentBookmarkGeneration)
                 return
             }
             let source = DispatchSource.makeFileSystemObjectSource(
@@ -523,14 +610,7 @@ public final class TextInboxSyncBridge {
             let presenter = InboxDirectoryFilePresenter(directoryURL: effectiveURL) { [weak self, weak store] in
                 Task { @MainActor [weak self, weak store] in
                     guard let self, let store else { return }
-                    guard let current = self.watcherBox.withLockUnchecked({ $0 }),
-                          current.bindingToken == bindingToken,
-                          current.storeID == ObjectIdentifier(store) else {
-                        return
-                    }
-                    self.lastAutoPolledPendingKey = nil
-                    self.hydrateUbiquitousPacksIfNeeded(in: current.directoryURL)
-                    self.dispatchPollIfIdle(store: store)
+                    self.schedulePresenterEvent(bindingToken: bindingToken, store: store)
                 }
             }
             let handle = WatchedDirectoryHandle(
@@ -550,6 +630,7 @@ public final class TextInboxSyncBridge {
                     self.lastAutoPolledPendingKey = nil
                     if events.contains(.delete) || events.contains(.rename) {
                         Self.cancelWatchedDirectory(in: self.watcherBox)
+                        self.lastWatchedSnapshot = nil
                         self.syncDirectoryWatcher(
                             snapshot: store.settings.inboxSync,
                             store: store,
@@ -576,11 +657,11 @@ public final class TextInboxSyncBridge {
         }
 
         if let activeLease, activeLease.pathMigrated {
-            if lastMigratedSourcePath != rawStdURL.path,
-               store.snapshot.inboxSync.inboxDir != activeLease.standardizedPath {
-                lastMigratedSourcePath = rawStdURL.path
-                store.send(.configureInboxSync(enabled: true, inboxDir: activeLease.standardizedPath))
-            }
+            syncMigratedInboxDirIfNeeded(
+                from: rawStdURL.path,
+                to: activeLease.standardizedPath,
+                store: store
+            )
         } else {
             lastMigratedSourcePath = nil
         }
@@ -598,6 +679,7 @@ public final class TextInboxSyncBridge {
             )
             if lastAutoPolledPendingKey != key {
                 lastAutoPolledPendingKey = key
+                hydrateUbiquitousPacksIfNeeded(in: effectiveURL)
                 dispatchPollIfIdle(store: store)
             }
         } else {
@@ -606,6 +688,14 @@ public final class TextInboxSyncBridge {
     }
 
     public func stop() {
+        presenterDebounceTask?.cancel()
+        presenterDebounceTask = nil
+        activeBackgroundFlushToken = nil
+        inFlightBackgroundFlushTask?.cancel()
+        inFlightBackgroundFlushTask = nil
+        pendingBackgroundFlush = nil
+        isFlushingOutbox = false
+        lastWatchedSnapshot = nil
         lastAutoPolledPendingKey = nil
         lastObservedIngestedByStore = nil
         lastMigratedSourcePath = nil
@@ -682,6 +772,337 @@ public final class TextInboxSyncBridge {
         return isValidKoepackEntryName(inner)
     }
 
+    private func schedulePresenterEvent(bindingToken: UUID, store: HostSessionStore) {
+        guard let current = watcherBox.withLockUnchecked({ $0 }),
+              current.bindingToken == bindingToken,
+              current.storeID == ObjectIdentifier(store) else {
+            return
+        }
+        presenterDebounceTask?.cancel()
+        presenterDebounceTask = Task { @MainActor [weak self, weak store] in
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled, let self, let store else { return }
+            guard let active = self.watcherBox.withLockUnchecked({ $0 }),
+                  active.bindingToken == bindingToken,
+                  active.storeID == ObjectIdentifier(store) else {
+                return
+            }
+            self.presenterDebounceTask = nil
+            self.lastAutoPolledPendingKey = nil
+            self.hydrateUbiquitousPacksIfNeeded(in: active.directoryURL)
+            self.dispatchPollIfIdle(store: store)
+        }
+    }
+
+    private func resolveOutboxTargetInfo(
+        snapshot: InboxSyncSnapshot,
+        workspacePath: String,
+        destinationDirectoryOverride: URL?
+    ) -> (rawPath: String?, fallbackURL: URL, expectedDestPath: String) {
+        if let destinationDirectoryOverride {
+            let stdPath = destinationDirectoryOverride.standardizedFileURL.path
+            return (nil, destinationDirectoryOverride.standardizedFileURL, stdPath)
+        }
+        if let trimmed = snapshot.inboxDir?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
+            let stdURL = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
+            return (trimmed, stdURL, stdURL.path)
+        }
+        let fallbackURL = Self.defaultInboxDirectoryURL(workspacePath: workspacePath).standardizedFileURL
+        return (fallbackURL.path, fallbackURL, fallbackURL.path)
+    }
+
+    private func filterOutboxCandidates(
+        pendingFiles: [String],
+        destPath: String,
+        ignoreBackoff: Bool
+    ) -> [String] {
+        let nowUptime = uptimeProvider()
+        return pendingFiles.filter { rawPath in
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let settled = settledOutboxByPath[trimmed] else { return true }
+            if let statInfo = Self.statSizeAndMtime(atPath: trimmed) {
+                if statInfo.size != settled.size || statInfo.modifiedAt != settled.modifiedAt {
+                    return true
+                }
+            }
+            if settled.succeeded {
+                return false
+            }
+            if settled.destPath != destPath {
+                return true
+            }
+            if ignoreBackoff {
+                return true
+            }
+            return (nowUptime - settled.atUptime) >= retryBackoffSeconds
+        }
+    }
+
+    private func applyOutboxBatchOutcome(
+        _ outcome: OutboxBatchOutcome,
+        rawPendingInputs: [String],
+        store: HostSessionStore
+    ) -> Bool {
+        if let migratedPath = outcome.migratedPath, let requestedPath = outcome.requestedPath {
+            syncMigratedInboxDirIfNeeded(from: requestedPath, to: migratedPath, store: store)
+        }
+
+        if let directoryError = outcome.directoryError {
+            let failUptime = uptimeProvider()
+            for srcPath in rawPendingInputs {
+                let trimmed = srcPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                let statInfo = Self.statSizeAndMtime(atPath: trimmed)
+                settledOutboxByPath[trimmed] = SettledOutboxExport(
+                    destPath: outcome.destPath,
+                    size: statInfo?.size ?? 0,
+                    modifiedAt: statInfo?.modifiedAt,
+                    succeeded: false,
+                    atUptime: failUptime
+                )
+                let rawName = (trimmed as NSString).lastPathComponent
+                let ackName = rawName.isEmpty ? srcPath : rawName
+                _ = store.sendReturningError(.ackInboxOutboxExport(fileName: ackName, error: directoryError))
+            }
+            return false
+        }
+
+        var madeProgress = false
+        for item in outcome.itemResults {
+            if let errorMessage = item.errorMessage {
+                settledOutboxByPath[item.trimmedSourcePath] = SettledOutboxExport(
+                    destPath: outcome.destPath,
+                    size: item.observedSize,
+                    modifiedAt: item.observedMtime,
+                    succeeded: false,
+                    atUptime: uptimeProvider()
+                )
+                _ = store.sendReturningError(.ackInboxOutboxExport(fileName: item.fileName, error: errorMessage))
+                continue
+            }
+
+            let ackError = store.sendReturningError(.ackInboxOutboxExport(fileName: item.fileName, error: nil))
+            let stillPending = store.snapshot.inboxSync.outboxPendingFiles.contains {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines) == item.trimmedSourcePath
+            }
+            let ackVerified = (ackError == nil) && !stillPending
+            settledOutboxByPath[item.trimmedSourcePath] = SettledOutboxExport(
+                destPath: outcome.destPath,
+                size: item.observedSize,
+                modifiedAt: item.observedMtime,
+                succeeded: ackVerified,
+                atUptime: uptimeProvider()
+            )
+            if ackVerified {
+                madeProgress = true
+            }
+        }
+        return madeProgress
+    }
+
+    private func syncMigratedInboxDirIfNeeded(
+        from requestedPath: String,
+        to migratedPath: String,
+        store: HostSessionStore
+    ) {
+        guard lastMigratedSourcePath != requestedPath,
+              store.snapshot.inboxSync.inboxDir != migratedPath else {
+            return
+        }
+        lastMigratedSourcePath = requestedPath
+        store.send(.configureInboxSync(enabled: true, inboxDir: migratedPath))
+    }
+
+    nonisolated private static func runOutboxExportPass(
+        candidates: [String],
+        rawDestinationPath: String?,
+        fallbackDestinationURL: URL,
+        destinationDirectoryOverride: URL?,
+        defaults: UserDefaults
+    ) -> OutboxBatchOutcome {
+        let lease: ResolvedInboxFolderLease?
+        let destURL: URL
+        if let destinationDirectoryOverride {
+            lease = nil
+            destURL = destinationDirectoryOverride.standardizedFileURL
+        } else if let rawDestinationPath {
+            lease = InboxBookmarkStore.acquireLease(forPath: rawDestinationPath, defaults: defaults)
+            destURL = (lease?.url ?? fallbackDestinationURL).standardizedFileURL
+        } else {
+            lease = nil
+            destURL = fallbackDestinationURL.standardizedFileURL
+        }
+        defer { lease?.release() }
+
+        let migratedPath = lease?.pathMigrated == true ? lease?.standardizedPath : nil
+        do {
+            try ensureWritableDirectory(at: destURL, fileManager: .default)
+        } catch {
+            return OutboxBatchOutcome(
+                destPath: destURL.path,
+                migratedPath: migratedPath,
+                requestedPath: rawDestinationPath,
+                directoryError: formatOutboxExportError(error),
+                itemResults: []
+            )
+        }
+
+        var results: [OutboxCandidateResult] = []
+        results.reserveCapacity(candidates.count)
+        for srcPath in candidates {
+            let trimmedSrc = srcPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fileName = (trimmedSrc as NSString).lastPathComponent
+            guard !trimmedSrc.isEmpty,
+                  !fileName.isEmpty,
+                  fileName != ".",
+                  fileName != "..",
+                  !fileName.contains("/"),
+                  !fileName.contains("\0") else {
+                results.append(OutboxCandidateResult(
+                    trimmedSourcePath: trimmedSrc,
+                    fileName: fileName.isEmpty ? srcPath : fileName,
+                    observedSize: 0,
+                    observedMtime: nil,
+                    errorMessage: OutboxExportFailure.invalidSourcePath(srcPath).localizedDescription
+                ))
+                continue
+            }
+
+            var observedSize: UInt64 = 0
+            var observedMtime: Date?
+            do {
+                let sourceFile = try readBoundedRegularFileNoFollow(atPath: trimmedSrc, maxBytes: maxTransitPackBytes)
+                observedSize = sourceFile.size
+                observedMtime = sourceFile.modifiedAt
+
+                let targetURL = destURL.appendingPathComponent(fileName, isDirectory: false)
+                if let symlinkPath = InboxBookmarkStore.symlinkComponentPath(for: targetURL) {
+                    throw OutboxExportFailure.symbolicLinkRejected(symlinkPath)
+                }
+
+                var coordError: NSError?
+                var writeError: Error?
+                NSFileCoordinator(filePresenter: nil).coordinate(
+                    writingItemAt: targetURL,
+                    options: .forReplacing,
+                    error: &coordError
+                ) { coordinatedURL in
+                    do {
+                        if let symlinkPath = InboxBookmarkStore.symlinkComponentPath(for: coordinatedURL) {
+                            throw OutboxExportFailure.symbolicLinkRejected(symlinkPath)
+                        }
+                        try sourceFile.data.write(to: coordinatedURL, options: [.atomic])
+                        syncFile(atPath: coordinatedURL.path)
+                    } catch {
+                        writeError = error
+                    }
+                }
+                if let error = coordError ?? writeError {
+                    throw error
+                }
+                syncDirectory(atPath: destURL.path)
+                results.append(OutboxCandidateResult(
+                    trimmedSourcePath: trimmedSrc,
+                    fileName: fileName,
+                    observedSize: observedSize,
+                    observedMtime: observedMtime,
+                    errorMessage: nil
+                ))
+            } catch {
+                results.append(OutboxCandidateResult(
+                    trimmedSourcePath: trimmedSrc,
+                    fileName: fileName,
+                    observedSize: observedSize,
+                    observedMtime: observedMtime,
+                    errorMessage: formatOutboxExportError(error)
+                ))
+            }
+        }
+
+        return OutboxBatchOutcome(
+            destPath: destURL.path,
+            migratedPath: migratedPath,
+            requestedPath: rawDestinationPath,
+            directoryError: nil,
+            itemResults: results
+        )
+    }
+
+    nonisolated private static func readBoundedRegularFileNoFollow(
+        atPath path: String,
+        maxBytes: Int
+    ) throws -> (data: Data, size: UInt64, modifiedAt: Date?) {
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        if fd < 0 {
+            let code = errno
+            if code == ELOOP {
+                throw OutboxExportFailure.symbolicLinkRejected(path)
+            }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        let fileType = st.st_mode & S_IFMT
+        if fileType == S_IFLNK {
+            throw OutboxExportFailure.symbolicLinkRejected(path)
+        }
+        guard fileType == S_IFREG else {
+            throw OutboxExportFailure.notRegularFile(path)
+        }
+        let rawSize = st.st_size
+        guard rawSize >= 0, rawSize <= Int64(maxBytes) else {
+            throw OutboxExportFailure.fileTooLarge(path)
+        }
+
+        var data = Data()
+        data.reserveCapacity(Int(rawSize))
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { rawBuf -> Int in
+                guard let base = rawBuf.baseAddress else { return -1 }
+                return Darwin.read(fd, base, rawBuf.count)
+            }
+            if count > 0 {
+                if data.count + count > maxBytes {
+                    throw OutboxExportFailure.fileTooLarge(path)
+                }
+                data.append(buffer, count: count)
+            } else if count == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+
+        let mtime = Date(
+            timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec)
+                + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        )
+        return (data, UInt64(data.count), mtime)
+    }
+
+    nonisolated private static func statSizeAndMtime(
+        atPath path: String
+    ) -> (size: UInt64, modifiedAt: Date?)? {
+        var st = stat()
+        guard Darwin.lstat(path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0 else {
+            return nil
+        }
+        let mtime = Date(
+            timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec)
+                + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
+        )
+        return (UInt64(st.st_size), mtime)
+    }
+
     private func acquireOrReuseActiveLease(forPath standardizedPath: String) -> ResolvedInboxFolderLease? {
         let canonicalRequested = URL(fileURLWithPath: standardizedPath, isDirectory: true)
             .resolvingSymlinksInPath()
@@ -692,7 +1113,8 @@ public final class TextInboxSyncBridge {
             let existingCanonical = existing.url.resolvingSymlinksInPath().standardizedFileURL.path
             if existing.standardizedPath == standardizedPath || existingCanonical == canonicalRequested {
                 var st = stat()
-                if Darwin.lstat(existing.standardizedPath, &st) == 0,
+                if InboxBookmarkStore.symlinkComponentPath(for: existing.url) == nil,
+                   Darwin.lstat(existing.standardizedPath, &st) == 0,
                    (st.st_mode & S_IFMT) == S_IFDIR,
                    Darwin.access(existing.standardizedPath, R_OK | W_OK) == 0 {
                     return existing
@@ -714,36 +1136,57 @@ public final class TextInboxSyncBridge {
         return next
     }
 
-    private static func ensureWritableDirectory(at stdDestURL: URL, fileManager: FileManager) throws {
-        if let existingAttrs = try? fileManager.attributesOfItem(atPath: stdDestURL.path) {
-            let type = existingAttrs[.type] as? FileAttributeType
-            if type == .typeSymbolicLink {
+    nonisolated private static func ensureWritableDirectory(
+        at stdDestURL: URL,
+        fileManager: FileManager
+    ) throws {
+        if let symlinkPath = InboxBookmarkStore.symlinkComponentPath(for: stdDestURL) {
+            throw OutboxExportFailure.symbolicLinkRejected(symlinkPath)
+        }
+
+        var st = stat()
+        if Darwin.lstat(stdDestURL.path, &st) == 0 {
+            let fileType = st.st_mode & S_IFMT
+            if fileType == S_IFLNK {
                 throw OutboxExportFailure.symbolicLinkRejected(stdDestURL.path)
             }
-            guard type == .typeDirectory else {
+            guard fileType == S_IFDIR else {
                 throw OutboxExportFailure.notDirectory(stdDestURL.path)
+            }
+            guard Darwin.access(stdDestURL.path, R_OK | W_OK) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
             return
         }
-        try fileManager.createDirectory(at: stdDestURL, withIntermediateDirectories: true)
-        let createdAttrs = try fileManager.attributesOfItem(atPath: stdDestURL.path)
-        let createdType = createdAttrs[.type] as? FileAttributeType
-        if createdType == .typeSymbolicLink {
-            throw OutboxExportFailure.symbolicLinkRejected(stdDestURL.path)
+
+        let statErr = errno
+        if statErr == EACCES || statErr == EPERM {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(statErr))
         }
-        guard createdType == .typeDirectory else {
+
+        try fileManager.createDirectory(at: stdDestURL, withIntermediateDirectories: true)
+        if let symlinkPath = InboxBookmarkStore.symlinkComponentPath(for: stdDestURL) {
+            throw OutboxExportFailure.symbolicLinkRejected(symlinkPath)
+        }
+        guard Darwin.lstat(stdDestURL.path, &st) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
             throw OutboxExportFailure.notDirectory(stdDestURL.path)
+        }
+        guard Darwin.access(stdDestURL.path, R_OK | W_OK) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
     }
 
-    private static func formatOutboxExportError(_ error: Error) -> String {
+    nonisolated private static func formatOutboxExportError(_ error: Error) -> String {
         if InboxBookmarkStore.isPermissionDeniedError(error) {
             return permissionDeniedErrorText
         }
         return error.localizedDescription
     }
 
-    private static func syncFile(atPath path: String) {
+    nonisolated private static func syncFile(atPath path: String) {
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
         guard fd >= 0 else { return }
         defer { _ = Darwin.close(fd) }
@@ -752,7 +1195,7 @@ public final class TextInboxSyncBridge {
         }
     }
 
-    private static func syncDirectory(atPath path: String) {
+    nonisolated private static func syncDirectory(atPath path: String) {
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
         guard fd >= 0 else { return }
         defer { _ = Darwin.close(fd) }

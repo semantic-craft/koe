@@ -270,6 +270,8 @@ struct TextInboxSyncBridgeTests {
         #expect(migratedLease.pathMigrated)
         #expect(migratedLease.standardizedPath == movedDir.standardizedFileURL.path)
         migratedLease.release()
+        #expect(defaults.data(forKey: pathKey) == nil)
+        #expect(defaults.data(forKey: InboxBookmarkStore.bookmarkDefaultsKey(for: movedDir.standardizedFileURL.path)) != nil)
 
         let symlinkDir = root.appendingPathComponent("SymlinkInbox", isDirectory: false)
         try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: movedDir)
@@ -277,6 +279,43 @@ struct TextInboxSyncBridgeTests {
         if case .success = symlinkResult {
             Issue.record("Symlink folder must be rejected by persistBookmark")
         }
+
+        let symlinkParent = root.appendingPathComponent("SymlinkParent", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symlinkParent, withDestinationURL: root)
+        let childUnderSymlinkParent = symlinkParent.appendingPathComponent("KoeInboxMoved", isDirectory: true)
+        if case .success = InboxBookmarkStore.persistBookmark(for: childUnderSymlinkParent, defaults: defaults) {
+            Issue.record("Folder under symlink parent must be rejected before persisting bookmark")
+        }
+        #expect(defaults.data(forKey: InboxBookmarkStore.bookmarkDefaultsKey(for: childUnderSymlinkParent.standardizedFileURL.path)) == nil)
+
+        let cloudRoot = root.appendingPathComponent("Mobile Documents/com~apple~CloudDocs", isDirectory: true)
+        let workCloud = cloudRoot.appendingPathComponent("Work/KoeInbox", isDirectory: true)
+        let personalCloud = cloudRoot.appendingPathComponent("Personal/KoeInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: workCloud, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: personalCloud, withIntermediateDirectories: true)
+
+        _ = try InboxBookmarkStore.persistBookmark(for: workCloud, defaults: defaults).get()
+        #expect(InboxBookmarkStore.acquireLease(forPath: personalCloud.path, defaults: defaults) == nil)
+
+        let rootKind = InboxBookmarkStore.classifyFolder(at: cloudRoot, workspacePath: nil)
+        #expect(rootKind == .iCloudDrive(displayName: "iCloud Drive"))
+        #expect(rootKind.shortLabel == "iCloud Drive")
+        #expect(rootKind.displayLabel == "iCloud Drive")
+
+        let staleProbeDir = root.appendingPathComponent("StaleProbeDir", isDirectory: true)
+        try FileManager.default.createDirectory(at: staleProbeDir, withIntermediateDirectories: true)
+        _ = try InboxBookmarkStore.persistBookmark(for: staleProbeDir, defaults: defaults).get()
+        let staleProbeKey = InboxBookmarkStore.bookmarkDefaultsKey(for: staleProbeDir.path)
+        let beforeStaleBytes = try #require(defaults.data(forKey: staleProbeKey))
+        try FileManager.default.removeItem(at: staleProbeDir)
+        try FileManager.default.createDirectory(at: staleProbeDir, withIntermediateDirectories: true)
+        let probedState = InboxBookmarkStore.evaluateAccess(
+            configuredPath: staleProbeDir.path,
+            workspacePath: nil,
+            defaults: defaults
+        )
+        #expect(probedState.isReady)
+        #expect(defaults.data(forKey: staleProbeKey) == beforeStaleBytes)
     }
 
     @Test("InboxBookmarkStore classifies iCloud Drive, external, local sandbox, unconfigured, permissionRequired, and unavailable states accurately")
@@ -600,5 +639,180 @@ struct TextInboxSyncBridgeTests {
         try FileManager.default.moveItem(at: inboxDir, to: movedInboxDir)
         bridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store)
         #expect(store.snapshot.inboxSync.inboxDir == movedInboxDir.standardizedFileURL.path)
+    }
+
+    @Test("syncDirectoryWatcher rejects read-only 0555 folder and memoizes repeated unchanged pendingTransit snapshots without poll storms")
+    @MainActor
+    func readOnlyWatcherRejectionAndPendingPollMemoization() throws {
+        let suiteName = "com.semanticcraft.koe.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("koe-memoize-watch-\(UUID().uuidString)", isDirectory: true)
+        let workspaceDir = root.appendingPathComponent("workspace", isDirectory: true)
+        let inboxDir = root.appendingPathComponent("MemoInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        defer {
+            _ = Darwin.chmod(inboxDir.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let stubURL = inboxDir.appendingPathComponent(".stub-1.koepack.icloud", isDirectory: false)
+        try Data("stub".utf8).write(to: stubURL)
+
+        let store = HostSessionStore(
+            workspacePath: workspaceDir.path,
+            credentials: AppleCredentialStore(mode: .isolated),
+            verificationTrace: true
+        )
+        defer { store.shutdown() }
+
+        let bridge = TextInboxSyncBridge(defaults: defaults)
+        defer { bridge.stop() }
+
+        store.send(.configureInboxSync(enabled: true, inboxDir: inboxDir.path))
+        let unchangedSnapshot = store.snapshot.inboxSync
+        #expect(unchangedSnapshot.pendingTransitCount == 1)
+
+        bridge.syncDirectoryWatcher(snapshot: unchangedSnapshot, store: store)
+        let pollsAfterFirst = store.recentTraceEntries.filter {
+            $0.kind == "command" && $0.name == "poll_inbox_sync"
+        }.count
+        #expect(pollsAfterFirst == 1)
+
+        for _ in 0..<10 {
+            bridge.syncDirectoryWatcher(snapshot: unchangedSnapshot, store: store)
+        }
+        let pollsAfterRepeated = store.recentTraceEntries.filter {
+            $0.kind == "command" && $0.name == "poll_inbox_sync"
+        }.count
+        #expect(pollsAfterRepeated == pollsAfterFirst)
+
+        if geteuid() != 0 {
+            bridge.stop()
+            #expect(Darwin.chmod(inboxDir.path, 0o555) == 0)
+            bridge.syncDirectoryWatcher(snapshot: unchangedSnapshot, store: store)
+            let pollsAfterReadOnly = store.recentTraceEntries.filter {
+                $0.kind == "command" && $0.name == "poll_inbox_sync"
+            }.count
+            #expect(pollsAfterReadOnly == pollsAfterRepeated)
+        }
+    }
+
+    @Test("outbox export does not mark succeeded when ack fails, syncs migrated bookmark path, and ends background tasks idempotently on expiration")
+    @MainActor
+    func outboxAckFailureSafetyPathMigrationAndBackgroundTaskExpiration() async throws {
+        let suiteName = "com.semanticcraft.koe.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("koe-outbox-hardening-\(UUID().uuidString)", isDirectory: true)
+        let workspaceDir = root.appendingPathComponent("workspace", isDirectory: true)
+        let outboxDir = root.appendingPathComponent("outbox", isDirectory: true)
+        let inboxDir = root.appendingPathComponent("CloudInbox", isDirectory: true)
+        let movedInboxDir = root.appendingPathComponent("CloudInboxMoved", isDirectory: true)
+        try FileManager.default.createDirectory(at: outboxDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceURL = outboxDir.appendingPathComponent("ack-fail.koepack", isDirectory: false)
+        try Data("KOEPACK1\n2\n{\"title\":\"ack\"}".utf8).write(to: sourceURL)
+
+        let closedStore = HostSessionStore(
+            workspacePath: workspaceDir.path,
+            credentials: AppleCredentialStore(mode: .isolated),
+            verificationTrace: true
+        )
+        closedStore.shutdown()
+
+        var fakeUptime: TimeInterval = 100
+        let bridge = TextInboxSyncBridge(
+            retryBackoffSeconds: 30,
+            uptimeProvider: { fakeUptime },
+            defaults: defaults
+        )
+        let ackFailSnapshot = InboxSyncSnapshot(
+            localAudioRetentionDays: 7,
+            enabled: true,
+            inboxDir: inboxDir.path,
+            outboxPendingFiles: [sourceURL.path]
+        )
+
+        var expireCallbacks: [@MainActor @Sendable () -> Void] = []
+        var endedIDs: [Int] = []
+        bridge.flushPendingOutboxSynchronously(
+            snapshot: ackFailSnapshot,
+            store: closedStore,
+            invalidTaskID: 0,
+            beginBackgroundTask: { _, expire in
+                expireCallbacks.append(expire)
+                return 77
+            },
+            endBackgroundTask: { endedIDs.append($0) }
+        )
+        #expect(endedIDs == [77])
+        expireCallbacks.first?()
+        #expect(endedIDs == [77])
+
+        try FileManager.default.removeItem(at: inboxDir.appendingPathComponent("ack-fail.koepack"))
+
+        let liveStore = HostSessionStore(
+            workspacePath: workspaceDir.path,
+            credentials: AppleCredentialStore(mode: .isolated),
+            verificationTrace: true
+        )
+        defer { liveStore.shutdown() }
+
+        fakeUptime += 31
+        bridge.flushPendingOutboxSynchronously(
+            snapshot: ackFailSnapshot,
+            store: liveStore,
+            invalidTaskID: 0,
+            beginBackgroundTask: { _, _ in 78 },
+            endBackgroundTask: { endedIDs.append($0) }
+        )
+        #expect(FileManager.default.fileExists(atPath: inboxDir.appendingPathComponent("ack-fail.koepack").path))
+        let retriedAcks = liveStore.recentTraceEntries.filter {
+            $0.kind == "command" && $0.name == "ack_inbox_outbox_export"
+        }
+        #expect(retriedAcks.count == 1)
+        try FileManager.default.removeItem(at: inboxDir.appendingPathComponent("ack-fail.koepack"))
+
+        let savedPath = try TextInboxSyncBridge.persistSecurityScopedBookmarkResult(
+            for: inboxDir,
+            defaults: defaults
+        ).get()
+        try FileManager.default.moveItem(at: inboxDir, to: movedInboxDir)
+        liveStore.send(.configureInboxSync(enabled: true, inboxDir: savedPath))
+
+        let migratedSnapshot = InboxSyncSnapshot(
+            localAudioRetentionDays: 7,
+            enabled: true,
+            inboxDir: savedPath,
+            outboxPendingFiles: [sourceURL.path]
+        )
+        bridge.flushPendingOutboxInBackground(
+            snapshot: migratedSnapshot,
+            store: liveStore,
+            invalidTaskID: 0,
+            beginBackgroundTask: { _, _ in 88 },
+            endBackgroundTask: { endedIDs.append($0) }
+        )
+
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !FileManager.default.fileExists(atPath: movedInboxDir.appendingPathComponent("ack-fail.koepack").path),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(FileManager.default.fileExists(atPath: movedInboxDir.appendingPathComponent("ack-fail.koepack").path))
+        #expect(liveStore.snapshot.inboxSync.inboxDir == movedInboxDir.standardizedFileURL.path)
+        while !endedIDs.contains(88), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(endedIDs.filter { $0 == 88 }.count == 1)
     }
 }

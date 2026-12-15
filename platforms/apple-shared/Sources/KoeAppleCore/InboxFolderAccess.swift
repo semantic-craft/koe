@@ -10,7 +10,7 @@ public enum InboxFolderKind: Equatable, Sendable {
     public var shortLabel: String {
         switch self {
         case let .iCloudDrive(displayName):
-            "iCloud Drive · \(displayName)"
+            Self.formatICloudLabel(displayName)
         case let .externalFolder(displayName):
             "已选目录 · \(displayName)"
         case .localSandboxFallback:
@@ -21,12 +21,20 @@ public enum InboxFolderKind: Equatable, Sendable {
     public var displayLabel: String {
         switch self {
         case let .iCloudDrive(displayName):
-            "iCloud Drive · \(displayName)"
+            Self.formatICloudLabel(displayName)
         case let .externalFolder(displayName):
             "同步目录 · \(displayName)"
         case .localSandboxFallback:
             "本机沙盒目录（未跨设备同步）"
         }
+    }
+
+    private static func formatICloudLabel(_ displayName: String) -> String {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "iCloud Drive" {
+            return "iCloud Drive"
+        }
+        return "iCloud Drive · \(trimmed)"
     }
 }
 
@@ -151,6 +159,11 @@ public struct ResolvedInboxFolderLease: Sendable {
 public enum InboxBookmarkStore {
     public static let activeBookmarkRecordDefaultsKey = "koe.inboxSync.activeBookmarkRecord"
     private static let permissionDeniedMessage = "同步目录缺少读写授权，请在设置中重新选择同步目录"
+    private static let bookmarkGenerationLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+
+    public static var currentBookmarkGeneration: UInt64 {
+        bookmarkGenerationLock.withLock { $0 }
+    }
 
     private struct ActiveBookmarkRecord: Codable {
         let standardizedPath: String
@@ -185,6 +198,10 @@ public enum InboxBookmarkStore {
         }
 
         let standardized = url.standardizedFileURL
+        if symlinkComponentPath(for: standardized) != nil {
+            return .failure(.bookmarkCreationFailed("拒绝使用符号链接作为同步目录"))
+        }
+
         var st = stat()
         if Darwin.lstat(standardized.path, &st) != 0 {
             let code = errno
@@ -195,9 +212,6 @@ public enum InboxBookmarkStore {
         }
 
         let fileType = st.st_mode & S_IFMT
-        if fileType == S_IFLNK {
-            return .failure(.bookmarkCreationFailed("拒绝使用符号链接作为同步目录"))
-        }
         if fileType != S_IFDIR {
             return .failure(.bookmarkCreationFailed("请选择常规文件夹作为同步目录"))
         }
@@ -206,7 +220,7 @@ public enum InboxBookmarkStore {
         }
 
         do {
-            let data = try standardized.bookmarkData(
+            let data = try url.bookmarkData(
                 options: bookmarkCreationOptions,
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
@@ -223,24 +237,27 @@ public enum InboxBookmarkStore {
 
     public static func acquireLease(
         forPath rawPath: String,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        refreshStaleBookmark: Bool = true
     ) -> ResolvedInboxFolderLease? {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
         let requestedURL = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
         let requestedPath = requestedURL.path
+        if symlinkComponentPath(for: requestedURL) != nil {
+            return nil
+        }
+
         var reqStat = stat()
         if Darwin.lstat(requestedPath, &reqStat) == 0 {
-            let reqType = reqStat.st_mode & S_IFMT
-            if reqType == S_IFLNK || reqType != S_IFDIR {
+            if (reqStat.st_mode & S_IFMT) != S_IFDIR {
                 return nil
             }
         }
         let canonicalRequestedPath = requestedURL.resolvingSymlinksInPath().standardizedFileURL.path
 
         guard let resolvedResult = resolveCandidateBookmark(
-            requestedURL: requestedURL,
             requestedPath: requestedPath,
             canonicalRequestedPath: canonicalRequestedPath,
             defaults: defaults
@@ -255,7 +272,8 @@ public enum InboxBookmarkStore {
         let resolvedPath = resolvedStdURL.path
 
         var st = stat()
-        guard Darwin.lstat(resolvedPath, &st) == 0,
+        guard symlinkComponentPath(for: resolvedStdURL) == nil,
+              Darwin.lstat(resolvedPath, &st) == 0,
               (st.st_mode & S_IFMT) == S_IFDIR,
               Darwin.access(resolvedPath, R_OK | W_OK) == 0 else {
             if scoped {
@@ -265,15 +283,18 @@ public enum InboxBookmarkStore {
         }
 
         let pathMigrated = resolvedPath != requestedPath
-        if stale || pathMigrated {
-            if let refreshed = try? resolvedStdURL.bookmarkData(
+        if refreshStaleBookmark && (stale || pathMigrated) {
+            if let refreshed = try? resolved.bookmarkData(
                 options: bookmarkCreationOptions,
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
             ) {
                 saveBookmarkData(refreshed, forStandardizedPath: resolvedPath, defaults: defaults)
-                if stale && resolvedPath != requestedPath {
-                    defaults.set(refreshed, forKey: bookmarkDefaultsKey(for: requestedPath))
+                if pathMigrated {
+                    defaults.removeObject(forKey: bookmarkDefaultsKey(for: requestedPath))
+                    if canonicalRequestedPath != requestedPath && canonicalRequestedPath != resolvedPath {
+                        defaults.removeObject(forKey: bookmarkDefaultsKey(for: canonicalRequestedPath))
+                    }
                 }
             }
         }
@@ -291,28 +312,20 @@ public enum InboxBookmarkStore {
         at url: URL,
         workspacePath: String?
     ) -> InboxFolderKind {
-        let stdURL = url.standardizedFileURL
-        let stdPath = stdURL.path
-        let resolvedPath = stdURL.resolvingSymlinksInPath().standardizedFileURL.path
+        classifyFolder(at: url, workspacePath: workspacePath, probeResourceValues: true)
+    }
 
-        if let rawWorkspace = workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawWorkspace.isEmpty {
-            let wsURL = URL(fileURLWithPath: rawWorkspace, isDirectory: true).standardizedFileURL
-            let wsPath = wsURL.path
-            let wsResolved = wsURL.resolvingSymlinksInPath().standardizedFileURL.path
-            if stdPath == wsPath || stdPath.hasPrefix(wsPath + "/")
-                || resolvedPath == wsResolved || resolvedPath.hasPrefix(wsResolved + "/") {
-                return .localSandboxFallback
-            }
+    public static func previewStateWithoutProbe(
+        configuredPath: String?,
+        workspacePath: String?
+    ) -> InboxFolderAccessState {
+        guard let raw = configuredPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return .unconfigured
         }
-
-        let rawName = stdURL.lastPathComponent
-        let displayName = (rawName.isEmpty || rawName == "com~apple~CloudDocs") ? "iCloud Drive" : rawName
-        let isUbiquitous = (try? stdURL.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true
-        if isUbiquitous || isICloudDrivePath(stdPath) || isICloudDrivePath(resolvedPath) {
-            return .iCloudDrive(displayName: displayName)
-        }
-        return .externalFolder(displayName: displayName)
+        let stdURL = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
+        let kind = classifyFolder(at: stdURL, workspacePath: workspacePath, probeResourceValues: false)
+        return .ready(path: stdURL.path, kind: kind, securityScoped: false)
     }
 
     public static func evaluateAccess(
@@ -326,22 +339,30 @@ public enum InboxBookmarkStore {
         }
 
         let requestedURL = URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL
+        if symlinkComponentPath(for: requestedURL) != nil {
+            return .unavailable(path: requestedURL.path, reason: "同步目录或其上级路径不能是符号链接")
+        }
+
         var requestedStat = stat()
         if Darwin.lstat(requestedURL.path, &requestedStat) == 0 {
-            let reqType = requestedStat.st_mode & S_IFMT
-            if reqType == S_IFLNK {
-                return .unavailable(path: requestedURL.path, reason: "同步目录不能是符号链接")
-            }
-            if reqType != S_IFDIR {
+            if (requestedStat.st_mode & S_IFMT) != S_IFDIR {
                 return .unavailable(path: requestedURL.path, reason: "同步路径不是常规文件夹")
             }
         }
-        let lease = acquireLease(forPath: requestedURL.path, defaults: defaults)
+
+        let lease = acquireLease(
+            forPath: requestedURL.path,
+            defaults: defaults,
+            refreshStaleBookmark: false
+        )
         defer { lease?.release() }
 
         let targetURL = lease?.url.standardizedFileURL ?? requestedURL
         let targetPath = targetURL.path
-        let kind = classifyFolder(at: targetURL, workspacePath: workspacePath)
+        if symlinkComponentPath(for: targetURL) != nil {
+            return .unavailable(path: targetPath, reason: "同步目录或其上级路径不能是符号链接")
+        }
+        let kind = classifyFolder(at: targetURL, workspacePath: workspacePath, probeResourceValues: true)
 
         var st = stat()
         if Darwin.lstat(targetPath, &st) == 0 {
@@ -407,6 +428,56 @@ public enum InboxBookmarkStore {
         return false
     }
 
+    static func symlinkComponentPath(for url: URL) -> String? {
+        let stdURL = url.standardizedFileURL
+        var st = stat()
+        if Darwin.lstat(stdURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+            return stdURL.path
+        }
+        let parentURL = stdURL.deletingLastPathComponent()
+        if !parentURL.path.isEmpty,
+           parentURL.path != stdURL.path,
+           Darwin.lstat(parentURL.path, &st) == 0,
+           (st.st_mode & S_IFMT) == S_IFLNK {
+            return parentURL.path
+        }
+        return nil
+    }
+
+    private static func classifyFolder(
+        at url: URL,
+        workspacePath: String?,
+        probeResourceValues: Bool
+    ) -> InboxFolderKind {
+        let stdURL = url.standardizedFileURL
+        let stdPath = stdURL.path
+        let resolvedPath = probeResourceValues
+            ? stdURL.resolvingSymlinksInPath().standardizedFileURL.path
+            : stdPath
+
+        if let rawWorkspace = workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawWorkspace.isEmpty {
+            let wsURL = URL(fileURLWithPath: rawWorkspace, isDirectory: true).standardizedFileURL
+            let wsPath = wsURL.path
+            let wsResolved = probeResourceValues
+                ? wsURL.resolvingSymlinksInPath().standardizedFileURL.path
+                : wsPath
+            if stdPath == wsPath || stdPath.hasPrefix(wsPath + "/")
+                || resolvedPath == wsResolved || resolvedPath.hasPrefix(wsResolved + "/") {
+                return .localSandboxFallback
+            }
+        }
+
+        let rawName = stdURL.lastPathComponent
+        let displayName = (rawName.isEmpty || rawName == "com~apple~CloudDocs") ? "iCloud Drive" : rawName
+        let isUbiquitous = probeResourceValues
+            && (try? stdURL.resourceValues(forKeys: [.isUbiquitousItemKey]))?.isUbiquitousItem == true
+        if isUbiquitous || isICloudDrivePath(stdPath) || isICloudDrivePath(resolvedPath) {
+            return .iCloudDrive(displayName: displayName)
+        }
+        return .externalFolder(displayName: displayName)
+    }
+
     private static func saveBookmarkData(
         _ data: Data,
         forStandardizedPath standardizedPath: String,
@@ -417,10 +488,10 @@ public enum InboxBookmarkStore {
         if let encoded = try? JSONEncoder().encode(record) {
             defaults.set(encoded, forKey: activeBookmarkRecordDefaultsKey)
         }
+        bookmarkGenerationLock.withLock { $0 &+= 1 }
     }
 
     private static func resolveCandidateBookmark(
-        requestedURL: URL,
         requestedPath: String,
         canonicalRequestedPath: String,
         defaults: UserDefaults
@@ -447,8 +518,7 @@ public enum InboxBookmarkStore {
         if active.standardizedPath == requestedPath
             || active.standardizedPath == canonicalRequestedPath
             || resolvedStdURL.path == requestedPath
-            || resolvedCanonicalPath == canonicalRequestedPath
-            || isRelocatedCloudFolder(requested: requestedURL, candidate: resolvedStdURL) {
+            || resolvedCanonicalPath == canonicalRequestedPath {
             return resolved
         }
         return nil
@@ -470,19 +540,5 @@ public enum InboxBookmarkStore {
     private static func isICloudDrivePath(_ path: String) -> Bool {
         path.contains("/Mobile Documents/com~apple~CloudDocs")
             || path.contains("/Mobile Documents/iCloud~")
-    }
-
-    private static func isRelocatedCloudFolder(requested: URL, candidate: URL) -> Bool {
-        let reqName = requested.lastPathComponent
-        let candName = candidate.lastPathComponent
-        guard !reqName.isEmpty, reqName == candName else {
-            return false
-        }
-        let isCloudOrProvider: (String) -> Bool = { path in
-            isICloudDrivePath(path)
-                || path.contains("/File Provider Storage/")
-                || path.contains("/Library/CloudStorage/")
-        }
-        return isCloudOrProvider(requested.path) && isCloudOrProvider(candidate.path)
     }
 }
