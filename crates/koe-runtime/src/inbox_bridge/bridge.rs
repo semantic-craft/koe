@@ -27,6 +27,7 @@ const INBOX_BRIDGE_STATE_FILE: &str = "inbox-bridge.json";
 const INBOX_OUTBOX_DIR: &str = "inbox-outbox";
 const MAX_TRANSIT_KOEPACK_BYTES: usize = 16 * 1024 * 1024;
 const IDLE_POLL_INTERVAL_MS: u64 = 1_000;
+#[cfg(any(target_os = "macos", test))]
 const SF_DATALESS_FLAG: u32 = 0x4000_0000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -746,6 +747,7 @@ fn is_pending_icloud_koepack_placeholder(name: &str) -> bool {
         && is_valid_koepack_entry_name(inner)
 }
 
+#[cfg(any(target_os = "macos", test))]
 const fn is_dataless_st_flags(st_flags: u32) -> bool {
     st_flags & SF_DATALESS_FLAG != 0
 }
