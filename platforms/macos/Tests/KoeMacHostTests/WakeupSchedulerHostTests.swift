@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 @testable import Koe
 @testable import KoeAppleCore
@@ -301,6 +302,69 @@ struct WakeupSchedulerHostTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(recognizer.startCount == 1)
+    }
+
+    @Test("KoeAppDelegate arms 250ms wakeup during active BLE pull and stops spinning when suspended")
+    func delegateArmsStreamingPollForActiveBeanPullAndDisarmsWhenSuspended() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("koe-mac-bean-wakeup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let store = HostSessionStore(workspacePath: dir.path)
+        let delegate = KoeAppDelegate(
+            playback: NativePlayback(),
+            defaultInputsProvider: { [] },
+            makeDefaultStore: { store }
+        )
+        defer {
+            delegate.stopWakeupScheduler()
+            delegate.store = nil
+            store.shutdown()
+            try? FileManager.default.removeItem(at: dir)
+        }
+        delegate.store = store
+        delegate.startWakeupScheduler()
+
+        func rx(_ group: UInt8, _ command: UInt8, _ payload: [UInt8]) -> Data {
+            var bytes: [UInt8] = [9, 0xFF, 0, 0, 1, group, command, UInt8(payload.count + 10), 0]
+            bytes.append(contentsOf: payload)
+            bytes.append(bytes.reduce(0, &+))
+            return Data(bytes)
+        }
+
+        store.send(.deviceEvent(event: "connecting", connectionId: "bean", deviceName: "soundcore Work"))
+        store.send(.deviceEvent(event: "ready", connectionId: "bean"))
+        let exchange = try #require(store.drainOutboundBleFrames().first { $0.count >= 75 && $0[5] == 0x2E && $0[6] == 1 })
+        let hostKey = try P256.KeyAgreement.PublicKey(x963Representation: exchange[9..<74])
+        let bean = P256.KeyAgreement.PrivateKey()
+        let secret = try bean.sharedSecretFromKeyAgreement(with: hostKey)
+        let reply = bean.publicKey.x963Representation + secret.withUnsafeBytes { Data($0) }
+        var telemetry = [UInt8](repeating: 0, count: 40)
+        telemetry[1] = 8
+        store.ingestBleChunk(rx(0x01, 0x01, telemetry))
+        store.ingestBleChunk(rx(0x2E, 0x01, Array(reply)))
+        #expect(store.snapshot.device.connected)
+        #expect(!delegate.isHostStreamingActive)
+
+        // Catalog with one sealed 10s offline file triggers auto-pull (`pulling_offline`).
+        var catalog: [UInt8] = [1, 0]
+        let fileId: UInt32 = 1_797_300_001
+        let endId: UInt32 = fileId + 10
+        let durationMs: UInt32 = 10_000
+        withUnsafeBytes(of: fileId.littleEndian) { catalog.append(contentsOf: $0) }
+        withUnsafeBytes(of: endId.littleEndian) { catalog.append(contentsOf: $0) }
+        withUnsafeBytes(of: durationMs.littleEndian) { catalog.append(contentsOf: $0) }
+        store.ingestBleChunk(rx(0x1B, 0x0E, catalog))
+        #expect(store.snapshot.device.transferPhase == "pulling_offline")
+        #expect(delegate.isHostStreamingActive)
+        #expect(delegate.wakeupScheduler.armedDelayMs == 250)
+
+        // Unexpected BLE drop transitions to `suspended` (`busy == true`); must NOT spin at 250ms.
+        store.send(.deviceEvent(event: "disconnected", connectionId: "bean"))
+        #expect(store.snapshot.device.transferPhase == "suspended")
+        #expect(store.snapshot.device.busy)
+        #expect(!store.snapshot.device.isActivelyStreaming)
+        #expect(!delegate.isHostStreamingActive)
+        #expect(delegate.wakeupScheduler.armedDelayMs != 250)
     }
 }
 }

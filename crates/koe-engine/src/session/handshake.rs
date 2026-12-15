@@ -69,11 +69,16 @@ impl TransportSession {
 
     /// Builds `01/01` telemetry and `1B/0E` catalog refresh frames when a session key is active.
     pub fn refresh_frames(&mut self) -> Vec<Vec<u8>> {
+        self.refresh_frames_at(0)
+    }
+
+    /// Builds `01/01` telemetry and `1B/0E` catalog refresh frames stamped with `now_epoch_sec`.
+    pub fn refresh_frames_at(&mut self, now_epoch_sec: u64) -> Vec<Vec<u8>> {
         if self.session_key.is_none() {
             return Vec::new();
         }
         let mut frames = vec![DeviceCommands::get_device_info()];
-        let catalog_frame = self.request_full_catalog();
+        let catalog_frame = self.request_full_catalog_at(now_epoch_sec);
         if !catalog_frame.is_empty() {
             frames.push(catalog_frame);
         }
@@ -246,17 +251,32 @@ impl TransportSession {
     /// Returns remaining milliseconds until the next transport session deadline, or `None` when idle.
     #[must_use]
     pub fn next_timer_delay_ms(&self) -> Option<u64> {
-        let mut delay = self
-            .is_catalog_loading()
-            .then(|| 3_000u64.saturating_sub(self.catalog_page_elapsed_ms));
+        let mut delay = self.is_catalog_loading().then(|| {
+            remaining_timer_delay_ms(
+                3_000,
+                self.catalog_page_elapsed_ms,
+                self.catalog_activity_epoch_sec,
+            )
+        });
         let transfer_delay = match self.runtime_state {
-            TransferRuntimeState::PullingOffline { inactivity_ms, .. } => {
-                Some(OFFLINE_WATCHDOG_TIMEOUT_MS.saturating_sub(inactivity_ms))
-            }
+            TransferRuntimeState::PullingOffline {
+                inactivity_ms,
+                activity_epoch_sec,
+                ..
+            } => Some(remaining_timer_delay_ms(
+                OFFLINE_WATCHDOG_TIMEOUT_MS,
+                inactivity_ms,
+                activity_epoch_sec,
+            )),
             TransferRuntimeState::StreamingRealtime {
                 quiet_drain_elapsed_ms: Some(waited),
+                activity_epoch_sec,
                 ..
-            } => Some(REALTIME_QUIET_DRAIN_MS.saturating_sub(waited)),
+            } => Some(remaining_timer_delay_ms(
+                REALTIME_QUIET_DRAIN_MS,
+                waited,
+                activity_epoch_sec,
+            )),
             _ => None,
         };
         if let Some(ms) = transfer_delay {
@@ -270,10 +290,16 @@ impl TransportSession {
     pub fn poll_timers(&mut self, elapsed_ms: u64, now_epoch_sec: u64) -> SessionIngestOutcome {
         let mut outcome = SessionIngestOutcome::default();
         if self.is_catalog_loading() {
-            self.catalog_page_elapsed_ms = self.catalog_page_elapsed_ms.saturating_add(elapsed_ms);
+            self.catalog_page_elapsed_ms = clamp_elapsed_since_activity(
+                self.catalog_page_elapsed_ms,
+                elapsed_ms,
+                &mut self.catalog_activity_epoch_sec,
+                now_epoch_sec,
+            );
             if self.catalog_page_elapsed_ms >= 3_000 {
                 self.catalog_load_phase = CatalogLoadPhase::Idle;
                 self.catalog_page_elapsed_ms = 0;
+                self.catalog_activity_epoch_sec = None;
                 self.catalog_timed_out = true;
                 for entry in std::mem::take(&mut self.staged_catalog_entries) {
                     if let Some(existing) = self
@@ -296,7 +322,7 @@ impl TransportSession {
 
                 if !self.has_complete_catalog && self.catalog_timeout_retries < 2 {
                     self.catalog_timeout_retries += 1;
-                    let retry_tx = self.request_full_catalog();
+                    let retry_tx = self.request_full_catalog_at(now_epoch_sec);
                     if !retry_tx.is_empty() {
                         outcome.outbound_tx_frames.push(retry_tx);
                     }
@@ -311,14 +337,21 @@ impl TransportSession {
                 file_id,
                 inactivity_ms,
                 retries_used,
+                activity_epoch_sec,
                 ..
             } => {
-                *inactivity_ms = inactivity_ms.saturating_add(elapsed_ms);
+                *inactivity_ms = clamp_elapsed_since_activity(
+                    *inactivity_ms,
+                    elapsed_ms,
+                    activity_epoch_sec,
+                    now_epoch_sec,
+                );
                 if *inactivity_ms >= OFFLINE_WATCHDOG_TIMEOUT_MS {
                     let fid = *file_id;
                     if *retries_used < OFFLINE_MAX_RETRIES {
                         *retries_used += 1;
                         *inactivity_ms = 0;
+                        *activity_epoch_sec = None;
                         let retries = *retries_used;
                         self.transfer.received_wire_bytes = offset;
                         self.transfer.retry_count = retries;
@@ -335,9 +368,15 @@ impl TransportSession {
             }
             TransferRuntimeState::StreamingRealtime {
                 quiet_drain_elapsed_ms: Some(waited),
+                activity_epoch_sec,
                 ..
             } => {
-                *waited = waited.saturating_add(elapsed_ms);
+                *waited = clamp_elapsed_since_activity(
+                    *waited,
+                    elapsed_ms,
+                    activity_epoch_sec,
+                    now_epoch_sec,
+                );
                 if *waited >= REALTIME_QUIET_DRAIN_MS {
                     let is_complete =
                         matches!(self.realtime_stop_kind, RealtimeStopKind::Sealed);
@@ -449,7 +488,7 @@ impl TransportSession {
     pub(super) fn handle_binding_auth_packet(
         &mut self,
         pkt: &DecodedPacket,
-        _now_epoch_sec: u64,
+        now_epoch_sec: u64,
         outcome: &mut SessionIngestOutcome,
     ) {
         let Some(result) = BindingAuthResult::parse_packet(pkt) else {
@@ -459,7 +498,7 @@ impl TransportSession {
             BindingAuthResult::Ok => {
                 self.binding_auth_state = BindingAuthState::Authenticated;
                 outcome.binding_auth_updated = true;
-                let tx = self.request_full_catalog();
+                let tx = self.request_full_catalog_at(now_epoch_sec);
                 if !tx.is_empty() {
                     outcome.outbound_tx_frames.push(tx);
                 }
@@ -553,6 +592,7 @@ impl TransportSession {
                         self.runtime_state = TransferRuntimeState::StreamingRealtime {
                             file_id: fid,
                             quiet_drain_elapsed_ms: Some(0),
+                            activity_epoch_sec: (now_epoch_sec > 0).then_some(now_epoch_sec),
                         };
                         self.transfer.quiet_draining = true;
                         outcome.transfer_updated = true;
@@ -569,7 +609,7 @@ impl TransportSession {
             self.maybe_emit_sync_time(now_epoch_sec, outcome);
             let gated = self.maybe_trigger_binding_auth(now_epoch_sec, outcome, false);
             if !gated {
-                let tx = self.request_full_catalog();
+                let tx = self.request_full_catalog_at(now_epoch_sec);
                 if !tx.is_empty() {
                     outcome.outbound_tx_frames.push(tx);
                 }
@@ -580,5 +620,45 @@ impl TransportSession {
                     }
                 }
             }
+    }
+}
+
+fn remaining_timer_delay_ms(
+    threshold_ms: u64,
+    elapsed_ms: u64,
+    activity_epoch_sec: Option<u64>,
+) -> u64 {
+    let remaining = threshold_ms.saturating_sub(elapsed_ms);
+    if activity_epoch_sec.is_some() && remaining > 0 && remaining < 250 {
+        250
+    } else {
+        remaining
+    }
+}
+
+fn clamp_elapsed_since_activity(
+    current_ms: u64,
+    elapsed_ms: u64,
+    activity_epoch_sec: &mut Option<u64>,
+    now_epoch_sec: u64,
+) -> u64 {
+    if elapsed_ms == 0 {
+        return current_ms;
+    }
+    let next = current_ms.saturating_add(elapsed_ms);
+    match *activity_epoch_sec {
+        Some(active_sec) if active_sec > 0 && now_epoch_sec > 0 => {
+            if now_epoch_sec < active_sec {
+                *activity_epoch_sec = None;
+                current_ms
+            } else {
+                let wall_bound_ms = now_epoch_sec
+                    .saturating_sub(active_sec)
+                    .saturating_mul(1_000)
+                    .saturating_add(999);
+                next.min(wall_bound_ms)
+            }
+        }
+        _ => next,
     }
 }

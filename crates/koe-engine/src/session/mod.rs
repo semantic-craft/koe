@@ -104,6 +104,8 @@ pub struct TransportSession {
     pub catalog_load_phase: CatalogLoadPhase,
     /// Elapsed milliseconds since the current catalog page request was dispatched.
     pub catalog_page_elapsed_ms: u64,
+    /// Epoch second of the latest catalog request or page arrival (unset when `None`).
+    pub(in crate::session) catalog_activity_epoch_sec: Option<u64>,
     /// In-flight catalog entries accumulated across pages before pagination completes.
     pub staged_catalog_entries: Vec<OfflineFileEntry>,
     /// Active transport timestamp announced in a catalog page header, if present.
@@ -188,6 +190,7 @@ impl Clone for TransportSession {
             pre_start_entries: self.pre_start_entries.clone(),
             catalog_load_phase: self.catalog_load_phase,
             catalog_page_elapsed_ms: self.catalog_page_elapsed_ms,
+            catalog_activity_epoch_sec: self.catalog_activity_epoch_sec,
             staged_catalog_entries: self.staged_catalog_entries.clone(),
             staged_transport_timestamp: self.staged_transport_timestamp,
             staged_with_end_time: self.staged_with_end_time,
@@ -305,6 +308,7 @@ impl TransportSession {
             pre_start_entries: BTreeMap::new(),
             catalog_load_phase: CatalogLoadPhase::Idle,
             catalog_page_elapsed_ms: 0,
+            catalog_activity_epoch_sec: None,
             staged_catalog_entries: Vec::new(),
             staged_transport_timestamp: None,
             staged_with_end_time: false,
@@ -556,10 +560,19 @@ impl TransportSession {
 
     pub(in crate::session) fn reset_staged_catalog(&mut self) {
         self.catalog_page_elapsed_ms = 0;
+        self.catalog_activity_epoch_sec = None;
         self.staged_catalog_entries.clear();
         self.staged_seen_wire_ids.clear();
         self.staged_first_page_head = None;
         self.staged_transport_timestamp = None;
+    }
+
+    pub(in crate::session) fn request_full_catalog_at(&mut self, now_epoch_sec: u64) -> Vec<u8> {
+        let tx = self.request_full_catalog();
+        if !tx.is_empty() && now_epoch_sec > 0 {
+            self.catalog_activity_epoch_sec = Some(now_epoch_sec);
+        }
+        tx
     }
 
     /// Resets catalog pagination state and returns a `0x1B 0x0E` page-0 query frame.

@@ -1639,3 +1639,167 @@
             "must emit sync_time at most once per connection"
         );
     }
+
+    #[test]
+    fn offline_pull_coarse_poll_after_recent_slice_does_not_trigger_false_watchdog_retry() {
+        let mut session = TransportSession::new();
+        let sk = [0x77u8; 32];
+        let fk = [0x88u8; 32];
+        let fn_iv = [0x99u8; 16];
+        session.set_session_key(sk);
+
+        let _ = session.begin_offline_pull(555, 60_000);
+        let head = build_test_head_frame(&sk, 555, 100 * 166, &fk, &fn_iv);
+        let _ = session.ingest_ble_chunk(&head, 1_700_000_100);
+
+        for sec in 0..=5u64 {
+            let seq = sec as u32;
+            let batch = build_test_slice_frame(&fk, &fn_iv, &[(seq, 0x00)]);
+            let step = session.ingest_ble_chunk(&batch, 1_700_000_100 + sec);
+            assert_eq!(step.slices_unpacked_count, 1);
+        }
+
+        // Zero-elapsed status/MCP probes must not wipe `activity_epoch_sec`.
+        let zero_probe = session.poll_timers(0, 1_700_000_105);
+        assert!(zero_probe.outbound_tx_frames.is_empty());
+
+        // Coarse host wakeup timer firing 5,042ms after the prior tick must not false-trigger.
+        let active_poll = session.poll_timers(5_042, 1_700_000_105);
+        assert!(
+            active_poll.outbound_tx_frames.is_empty(),
+            "coarse poll after fresh slice must not trigger spurious watchdog retry"
+        );
+        assert_eq!(session.transfer.phase, TransferPhaseTag::PullingOffline);
+        assert_eq!(session.transfer.retry_count, 0);
+
+        // At +4s after the last slice, cumulative wall clamp keeps inactivity below 5,000ms
+        // and floors the next timer delay at 250ms (no 1ms spin-loop).
+        let before_stall = session.poll_timers(4_001, 1_700_000_109);
+        assert!(before_stall.outbound_tx_frames.is_empty());
+        assert_eq!(session.transfer.retry_count, 0);
+        assert_eq!(session.next_timer_delay_ms(), Some(250));
+
+        // At +5s after the last slice, genuine stall fires watchdog retry #1.
+        let stall_poll = session.poll_timers(1_000, 1_700_000_110);
+        assert_eq!(stall_poll.outbound_tx_frames.len(), 1);
+        assert_eq!(session.transfer.retry_count, 1);
+
+        // Unset epoch (`0`) does not stall synthetic zero-clock callers.
+        let mut zero_clock = TransportSession::new();
+        zero_clock.set_session_key(sk);
+        let _ = zero_clock.begin_offline_pull(558, 60_000);
+        let _ = zero_clock.ingest_ble_chunk(&build_test_head_frame(&sk, 558, 10 * 166, &fk, &fn_iv), 0);
+        let zero_retry = zero_clock.poll_timers(OFFLINE_WATCHDOG_TIMEOUT_MS, 0);
+        assert_eq!(zero_retry.outbound_tx_frames.len(), 1);
+        assert_eq!(zero_clock.transfer.retry_count, 1);
+    }
+
+    #[test]
+    fn offline_pull_duplicate_busy_head_for_active_confirmed_file_keeps_transfer_alive() {
+        let mut session = TransportSession::new();
+        let sk = [0x77u8; 32];
+        let fk = [0x88u8; 32];
+        let fn_iv = [0x99u8; 16];
+        session.set_session_key(sk);
+
+        let _ = session.begin_offline_pull(556, 4_000);
+        let ok_head = build_test_head_frame(&sk, 556, 3 * 166, &fk, &fn_iv);
+        let _ = session.ingest_ble_chunk(&ok_head, 1_700_000_200);
+        let s0 = build_test_slice_frame(&fk, &fn_iv, &[(0, 0x00)]);
+        assert_eq!(session.ingest_ble_chunk(&s0, 1_700_000_201).slices_unpacked_count, 1);
+
+        // D3200 returns flag=4 (already transferring) when a duplicate 1A/07 crosses an active stream.
+        let busy_head = build_test_head_frame_with_err(&sk, 556, 3 * 166, &fk, &fn_iv, 4);
+        let ignored = session.ingest_ble_chunk(&busy_head, 1_700_000_202);
+        assert!(!ignored.transfer_updated);
+        assert_eq!(session.transfer.phase, TransferPhaseTag::PullingOffline);
+        assert_eq!(session.transfer.error_code, 0);
+        assert!(session.status().decrypt_ready);
+
+        let rest = build_test_slice_frame(&fk, &fn_iv, &[(1, 0x00), (2, 0x00)]);
+        assert_eq!(session.ingest_ble_chunk(&rest, 1_700_000_203).slices_unpacked_count, 2);
+        let done = TransportSession::build_rx_frame(0x1A, 0x0A, &556u32.to_le_bytes());
+        let fin_step = session.ingest_ble_chunk(&done, 1_700_000_204);
+        let fin = take_finalized(&mut session, fin_step.finalized_file_id);
+        assert_eq!(fin.entry.id, 556);
+
+        // Re-pulling a file whose per-file key is still cached must STILL fail fast on initial err=4.
+        let _ = session.begin_offline_pull(556, 4_000);
+        assert!(session.status().decrypt_ready);
+        let rejected = session.ingest_ble_chunk(&busy_head, 1_700_000_208);
+        assert!(rejected.transfer_updated);
+        assert_eq!(session.transfer.phase, TransferPhaseTag::Failed);
+        assert_eq!(session.transfer.error_code, 4);
+
+        // Unencrypted confirmed offline pull also ignores duplicate err=4 head.
+        let mut plain_session = TransportSession::new();
+        let _ = plain_session.begin_offline_pull(557, 4_000);
+        let mut plain_ok_payload = Vec::new();
+        plain_ok_payload.extend_from_slice(&557u32.to_le_bytes());
+        plain_ok_payload.extend_from_slice(&(2 * 166u32).to_le_bytes());
+        let plain_ok = TransportSession::build_rx_frame(0x1A, 0x07, &plain_ok_payload);
+        let _ = plain_session.ingest_ble_chunk(&plain_ok, 1_700_000_210);
+        let mut plain_err4_payload = plain_ok_payload;
+        plain_err4_payload.push(4);
+        let plain_err4 = TransportSession::build_rx_frame(0x1A, 0x07, &plain_err4_payload);
+        let plain_ignored = plain_session.ingest_ble_chunk(&plain_err4, 1_700_000_211);
+        assert!(!plain_ignored.transfer_updated);
+        assert_eq!(plain_session.transfer.phase, TransferPhaseTag::PullingOffline);
+        assert_eq!(plain_session.transfer.error_code, 0);
+    }
+
+    #[test]
+    fn realtime_quiet_drain_and_catalog_pagination_resist_coarse_polls_after_recent_activity() {
+        let mut session = TransportSession::new();
+        let sk = [0x12u8; 32];
+        let fk = [0x34u8; 32];
+        let fn_iv = [0x56u8; 16];
+        session.set_session_key(sk);
+
+        let head = build_test_head_frame(&sk, 9009, u32::MAX, &fk, &fn_iv);
+        let _ = session.ingest_ble_chunk(&head, 1_700_000_300);
+        let slice0 = build_test_slice_frame(&fk, &fn_iv, &[(0, 0x00)]);
+        let _ = session.ingest_ble_chunk(&slice0, 1_700_000_300);
+        let _ = session.stop_realtime_recording();
+
+        let late = build_test_slice_frame(&fk, &fn_iv, &[(1, 0x01)]);
+        let _ = session.ingest_ble_chunk(&late, 1_700_000_302);
+
+        // Coarse poll straddling a 1s boundary + follow-up 250ms tick in the same second must not
+        // finalize early or return a 1ms spin delay.
+        let coarse = session.poll_timers(2_500, 1_700_000_303);
+        assert!(coarse.finalized_file_id.is_none());
+        assert_eq!(session.next_timer_delay_ms(), Some(250));
+        let same_sec = session.poll_timers(250, 1_700_000_303);
+        assert!(same_sec.finalized_file_id.is_none());
+        assert!(session.is_realtime_quiet_draining());
+        assert_eq!(session.next_timer_delay_ms(), Some(250));
+
+        let finish = session.poll_timers(250, 1_700_000_304);
+        assert_eq!(finish.finalized_file_id, Some(9009));
+
+        // Multi-page catalog pagination resists a coarse 5s poll right after page 0 arrives
+        // and never returns a 1ms spin delay when clamped at 2,999ms.
+        let _ = session.request_full_catalog_at(1_700_000_400);
+        let mut page0_payload = vec![10u8, 0u8];
+        for i in 0..10u32 {
+            let fid = 1_700_000_000 + i;
+            page0_payload.extend_from_slice(&fid.to_le_bytes());
+            page0_payload.extend_from_slice(&(fid + 5).to_le_bytes());
+            page0_payload.extend_from_slice(&5_000u32.to_le_bytes());
+        }
+        let page0 = TransportSession::build_rx_frame(0x1B, 0x0E, &page0_payload);
+        let page0_out = session.ingest_ble_chunk(&page0, 1_700_000_402);
+        assert_eq!(page0_out.outbound_tx_frames.len(), 1);
+        assert!(session.is_catalog_loading());
+
+        let coarse_cat = session.poll_timers(5_000, 1_700_000_402);
+        assert!(!session.catalog_timed_out);
+        assert!(session.is_catalog_loading());
+        assert!(coarse_cat.outbound_tx_frames.is_empty());
+
+        let clamped_cat = session.poll_timers(2_500, 1_700_000_404);
+        assert!(!session.catalog_timed_out);
+        assert!(clamped_cat.outbound_tx_frames.is_empty());
+        assert_eq!(session.next_timer_delay_ms(), Some(250));
+    }

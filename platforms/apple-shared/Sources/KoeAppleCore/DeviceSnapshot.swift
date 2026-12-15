@@ -179,6 +179,12 @@ public struct DeviceSnapshot: Codable, Equatable, Sendable {
         explicitDisconnectCount: 0,
         teardownStopFramesHex: []
     )
+    public var isActivelyStreaming: Bool {
+        recording
+            || stopping
+            || transferPhase == "pulling_offline"
+            || transferPhase == "streaming_realtime"
+    }
 }
 
 extension DeviceSnapshot {

@@ -69,7 +69,7 @@ impl TransportSession {
             | (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_SLICE_MARK_ID)
             | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_SLICE_ID)
             | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_SLICE_MARK_ID) => {
-                self.handle_file_slice_packet(pkt, outcome);
+                self.handle_file_slice_packet(pkt, now_epoch_sec, outcome);
             }
             (RxCmd::TRANSPORT_TYPE, RxCmd::FILE_DONE_ID)
             | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::FILE_DONE_ID) => {
@@ -77,7 +77,7 @@ impl TransportSession {
             }
             (RxCmd::TRANSPORT_TYPE, RxCmd::DELETE_ID)
             | (RxCmd::TRANSPORT_TYPE_ALT, RxCmd::DELETE_ID) => {
-                self.handle_delete_packet(pkt, outcome);
+                self.handle_delete_packet(pkt, now_epoch_sec, outcome);
             }
             _ => {}
         }
@@ -145,7 +145,7 @@ impl TransportSession {
                             }
                         }
                     } else {
-                        self.queue_realtime_subscribe(outcome);
+                        self.queue_realtime_subscribe(now_epoch_sec, outcome);
                     }
                 } else if state == 0 || state == 2 {
                     self.note_realtime_stop_state(state, (fid > 0).then_some(fid));
@@ -154,7 +154,7 @@ impl TransportSession {
                     self.pending_realtime_subscribe = false;
                     if self.active_is_realtime {
                         if let Some(active_fid) = self.active_file_id.filter(|&id| id > 0) {
-                            self.enter_realtime_quiet_drain(active_fid);
+                            self.enter_realtime_quiet_drain(active_fid, now_epoch_sec);
                         }
                     }
                     if state == 0 {
@@ -172,7 +172,11 @@ impl TransportSession {
 
     }
 
-    fn queue_realtime_subscribe(&mut self, outcome: &mut SessionIngestOutcome) {
+    fn queue_realtime_subscribe(
+        &mut self,
+        now_epoch_sec: u64,
+        outcome: &mut SessionIngestOutcome,
+    ) {
         self.pending_realtime_subscribe = true;
         if self.is_catalog_loading() {
             if !self.catalog_started_for_subscribe {
@@ -180,7 +184,7 @@ impl TransportSession {
             }
         } else {
             self.catalog_started_for_subscribe = true;
-            let tx = self.request_full_catalog();
+            let tx = self.request_full_catalog_at(now_epoch_sec);
             if !tx.is_empty() {
                 outcome.outbound_tx_frames.push(tx);
             }
@@ -188,10 +192,11 @@ impl TransportSession {
         outcome.transfer_updated = true;
     }
 
-    fn enter_realtime_quiet_drain(&mut self, active_fid: u32) {
+    fn enter_realtime_quiet_drain(&mut self, active_fid: u32, now_epoch_sec: u64) {
         self.runtime_state = TransferRuntimeState::StreamingRealtime {
             file_id: active_fid,
             quiet_drain_elapsed_ms: Some(0),
+            activity_epoch_sec: (now_epoch_sec > 0).then_some(now_epoch_sec),
         };
         self.transfer.quiet_draining = true;
     }
@@ -241,7 +246,7 @@ impl TransportSession {
                             outcome.transfer_updated = true;
                         }
                     } else {
-                        self.queue_realtime_subscribe(outcome);
+                        self.queue_realtime_subscribe(now_epoch_sec, outcome);
                     }
                 } else if state == 0 || state == 2 {
                     self.note_realtime_stop_state(state, (fid > 0).then_some(fid));
@@ -252,7 +257,7 @@ impl TransportSession {
                         if let Some(active_fid) =
                             self.active_file_id.or_else(|| (fid > 0).then_some(fid))
                         {
-                            self.enter_realtime_quiet_drain(active_fid);
+                            self.enter_realtime_quiet_drain(active_fid, now_epoch_sec);
                         }
                     }
                     if state == 0 {
@@ -286,7 +291,7 @@ impl TransportSession {
                             outcome.transfer_updated = true;
                         }
                     } else {
-                        self.queue_realtime_subscribe(outcome);
+                        self.queue_realtime_subscribe(now_epoch_sec, outcome);
                     }
                 } else if state == 0 || state == 2 {
                     self.note_realtime_stop_state(state, None);
@@ -295,11 +300,11 @@ impl TransportSession {
                     self.pending_realtime_subscribe = false;
                     if self.active_is_realtime {
                         if let Some(fid) = self.active_file_id {
-                            self.enter_realtime_quiet_drain(fid);
+                            self.enter_realtime_quiet_drain(fid, now_epoch_sec);
                         }
                     }
                     if state == 0 {
-                        let frame = self.request_full_catalog();
+                        let frame = self.request_full_catalog_at(now_epoch_sec);
                         if !frame.is_empty() {
                             outcome.outbound_tx_frames.push(frame);
                         }
@@ -321,6 +326,19 @@ impl TransportSession {
                 if self.active_is_realtime && err != 0 && err != 0xFF {
                     self.transfer.error_code = err;
                     outcome.transfer_updated = true;
+                    return;
+                }
+                if err == 4
+                    && !self.active_is_realtime
+                    && matches!(
+                        self.runtime_state,
+                        TransferRuntimeState::PullingOffline {
+                            file_id,
+                            head_confirmed: true,
+                            ..
+                        } if file_id == head.secret.file_id
+                    )
+                {
                     return;
                 }
                 if err != 0 && err != 0xFF {
@@ -492,6 +510,7 @@ impl TransportSession {
                     self.runtime_state = TransferRuntimeState::StreamingRealtime {
                         file_id: head.secret.file_id,
                         quiet_drain_elapsed_ms: None,
+                        activity_epoch_sec: (now_epoch_sec > 0).then_some(now_epoch_sec),
                     };
                     self.transfer = TransferProgress {
                         phase: TransferPhaseTag::StreamingRealtime,
@@ -510,6 +529,8 @@ impl TransportSession {
                         expected_wire_bytes: expected,
                         inactivity_ms: 0,
                         retries_used,
+                        head_confirmed: true,
+                        activity_epoch_sec: (now_epoch_sec > 0).then_some(now_epoch_sec),
                     };
                     self.transfer = TransferProgress {
                         phase: TransferPhaseTag::PullingOffline,
@@ -543,6 +564,7 @@ impl TransportSession {
     pub(super) fn handle_file_slice_packet(
         &mut self,
         pkt: &DecodedPacket,
+        now_epoch_sec: u64,
         outcome: &mut SessionIngestOutcome,
     ) {
             let Some(fid) = self.active_file_id else {
@@ -556,10 +578,12 @@ impl TransportSession {
             }
             if let TransferRuntimeState::StreamingRealtime {
                 quiet_drain_elapsed_ms: Some(waited),
+                activity_epoch_sec,
                 ..
             } = &mut self.runtime_state
             {
                 *waited = 0;
+                *activity_epoch_sec = (now_epoch_sec > 0).then_some(now_epoch_sec);
             }
             let min_seq = if self.active_is_realtime {
                 self.total_slice_offset()
@@ -713,6 +737,7 @@ impl TransportSession {
                     self.runtime_state = TransferRuntimeState::StreamingRealtime {
                         file_id: fid,
                         quiet_drain_elapsed_ms: drain,
+                        activity_epoch_sec: (now_epoch_sec > 0).then_some(now_epoch_sec),
                     };
                     self.transfer = TransferProgress {
                         phase: TransferPhaseTag::StreamingRealtime,
@@ -731,6 +756,8 @@ impl TransportSession {
                         expected_wire_bytes: expected,
                         inactivity_ms: 0,
                         retries_used: 0,
+                        head_confirmed: true,
+                        activity_epoch_sec: (now_epoch_sec > 0).then_some(now_epoch_sec),
                     };
                     self.transfer = TransferProgress {
                         phase: TransferPhaseTag::PullingOffline,
@@ -789,6 +816,7 @@ impl TransportSession {
     pub(super) fn handle_delete_packet(
         &mut self,
         pkt: &DecodedPacket,
+        now_epoch_sec: u64,
         outcome: &mut SessionIngestOutcome,
     ) {
             let success = pkt.is_success();
@@ -805,7 +833,7 @@ impl TransportSession {
                     && self.active_file_id.is_none()
                     && !self.is_catalog_loading()
                 {
-                    let tx = self.request_full_catalog();
+                    let tx = self.request_full_catalog_at(now_epoch_sec);
                     if !tx.is_empty() {
                         outcome.outbound_tx_frames.push(tx);
                     }

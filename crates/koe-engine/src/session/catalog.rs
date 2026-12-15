@@ -18,6 +18,7 @@ impl TransportSession {
     ) {
         self.catalog_load_phase = CatalogLoadPhase::Idle;
         self.catalog_page_elapsed_ms = 0;
+        self.catalog_activity_epoch_sec = None;
         self.catalog_timed_out = false;
         self.catalog_timeout_retries = 0;
         if self.staged_with_end_time || self.catalog_legacy_fallback_attempted {
@@ -112,7 +113,7 @@ impl TransportSession {
             if self.catalog_refresh_queued && !has_fresh_open_candidate {
                 self.catalog_refresh_queued = false;
                 self.catalog_started_for_subscribe = self.pending_realtime_subscribe;
-                let tx = self.request_full_catalog();
+                let tx = self.request_full_catalog_at(now_epoch_sec);
                 if !tx.is_empty() {
                     outcome.outbound_tx_frames.push(tx);
                 }
@@ -138,7 +139,7 @@ impl TransportSession {
         } else {
             if self.catalog_refresh_queued {
                 self.catalog_refresh_queued = false;
-                let tx = self.request_full_catalog();
+                let tx = self.request_full_catalog_at(now_epoch_sec);
                 if !tx.is_empty() {
                     outcome.outbound_tx_frames.push(tx);
                 }
@@ -218,6 +219,7 @@ impl TransportSession {
                 self.catalog_legacy_fallback_attempted = true;
                 self.catalog_load_phase = CatalogLoadPhase::AwaitingFirstPage;
                 self.reset_staged_catalog();
+                self.catalog_activity_epoch_sec = (now_epoch_sec > 0).then_some(now_epoch_sec);
                 self.staged_with_end_time = false;
                 outcome
                     .outbound_tx_frames
@@ -242,11 +244,13 @@ impl TransportSession {
                     self.staged_transport_timestamp = None;
                     self.staged_with_end_time = with_end_time;
                     self.catalog_page_elapsed_ms = 0;
+                    self.catalog_activity_epoch_sec = (now_epoch_sec > 0).then_some(now_epoch_sec);
                 }
                 CatalogLoadPhase::AwaitingFirstPage => {
                     self.reset_staged_catalog();
                     self.staged_first_page_head = page.wire_ids.first().copied();
                     self.staged_with_end_time = with_end_time;
+                    self.catalog_activity_epoch_sec = (now_epoch_sec > 0).then_some(now_epoch_sec);
                 }
                 CatalogLoadPhase::Paginating { .. } => {
                     if !page.wire_ids.is_empty()
@@ -299,6 +303,7 @@ impl TransportSession {
                     next_page: next_page + 1,
                 };
                 self.catalog_page_elapsed_ms = 0;
+                self.catalog_activity_epoch_sec = (now_epoch_sec > 0).then_some(now_epoch_sec);
                 let next_tx = if with_end_time {
                     DeviceCommands::list_files_with_end_time(next_page)
                 } else {

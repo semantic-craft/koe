@@ -152,10 +152,10 @@ impl DeviceHub {
         self.guide_user_requested = false;
     }
 
-    fn refresh(&mut self) {
+    fn refresh(&mut self, now: u64) {
         self.auto_pull_attempted.clear();
         self.auto_pull_idle_key = None;
-        self.outbound.extend(self.session.refresh_frames());
+        self.outbound.extend(self.session.refresh_frames_at(now));
     }
 
     fn disconnect(&mut self) {
@@ -528,7 +528,9 @@ pub(crate) enum BleCommand<'a> {
     OpenGuide,
     OnboardingNext,
     CloseGuide,
-    Refresh,
+    Refresh {
+        now: u64,
+    },
     StartRecording {
         quitting: bool,
         now: u64,
@@ -686,7 +688,7 @@ impl DeviceHub {
             BleCommand::OpenGuide => self.open_guide(),
             BleCommand::OnboardingNext => self.onboarding_next(),
             BleCommand::CloseGuide => self.close_guide(),
-            BleCommand::Refresh => self.refresh(),
+            BleCommand::Refresh { now } => self.refresh(now),
             BleCommand::StartRecording { quitting, now } => {
                 if !self.is_connected() {
                     return Err("请先连接录音豆".into());
@@ -1316,7 +1318,7 @@ impl DeviceHub {
     }
 
     pub(crate) fn test_refresh(&mut self) {
-        self.refresh();
+        self.refresh(0);
     }
 
     pub(crate) fn test_collect_finalized(&mut self) {

@@ -583,7 +583,7 @@ impl KoeRuntime {
                 self.device
                     .apply_ble_command(BleCommand::ResetFailedIfIdle { quitting }, &self.env)?;
                 self.device
-                    .apply_ble_command(BleCommand::Refresh, &self.env)?;
+                    .apply_ble_command(BleCommand::Refresh { now }, &self.env)?;
             }
             HostIntent::DeviceRelease => {
                 if let Some(reason) = self.release_to_phone_block_reason() {

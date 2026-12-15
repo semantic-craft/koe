@@ -5,7 +5,10 @@ extension KoeAppDelegate {
     private static let shortTimerThresholdMs: UInt64 = 60_000
 
     var isHostStreamingActive: Bool {
-        capture.isActive || playback.isActive || localTranscription.isActive
+        capture.isActive
+            || playback.isActive
+            || localTranscription.isActive
+            || (store?.snapshot.device.isActivelyStreaming ?? false)
     }
 
     func startWakeupScheduler() {
