@@ -1,5 +1,6 @@
 import Foundation
 @testable import KoeAppleCore
+import os
 import Testing
 
 @Suite("TextInboxSyncBridge and InboxSyncSnapshot contract", .serialized)
@@ -375,5 +376,229 @@ struct TextInboxSyncBridgeTests {
         ) {} else {
             Issue.record("Expected .unavailable for missing parent path")
         }
+    }
+
+    @Test("flushPendingOutboxSynchronously acquires bookmark lease, coordinates atomic writes without .tmp residue, rejects symlink targets, and surfaces permission guidance")
+    @MainActor
+    func coordinatedOutboxExportWithBookmarkAndPermissionError() throws {
+        let suiteName = "com.semanticcraft.koe.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("koe-coord-export-\(UUID().uuidString)", isDirectory: true)
+        let workspaceDir = root.appendingPathComponent("workspace", isDirectory: true)
+        let outboxDir = root.appendingPathComponent("outbox", isDirectory: true)
+        let inboxDir = root.appendingPathComponent("CloudInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: outboxDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        defer {
+            _ = Darwin.chmod(inboxDir.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let persistedInboxPath = try TextInboxSyncBridge.persistSecurityScopedBookmarkResult(
+            for: inboxDir,
+            defaults: defaults
+        ).get()
+        #expect(persistedInboxPath == inboxDir.standardizedFileURL.path)
+
+        let store = HostSessionStore(
+            workspacePath: workspaceDir.path,
+            credentials: AppleCredentialStore(mode: .isolated),
+            verificationTrace: true
+        )
+        defer { store.shutdown() }
+
+        let sourceURL = outboxDir.appendingPathComponent("note-1.koepack", isDirectory: false)
+        let payload = Data("KOEPACK1\n2\n{\"title\":\"coordinated\"}".utf8)
+        try payload.write(to: sourceURL)
+
+        let outsideTarget = root.appendingPathComponent("outside.txt", isDirectory: false)
+        try Data("untouched".utf8).write(to: outsideTarget)
+        let symlinkTargetSource = outboxDir.appendingPathComponent("evil.koepack", isDirectory: false)
+        try Data("evil".utf8).write(to: symlinkTargetSource)
+        let existingTargetSymlink = inboxDir.appendingPathComponent("evil.koepack", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: existingTargetSymlink, withDestinationURL: outsideTarget)
+
+        var nowUptime: TimeInterval = 100
+        let bridge = TextInboxSyncBridge(
+            retryBackoffSeconds: 30,
+            uptimeProvider: { nowUptime },
+            defaults: defaults
+        )
+
+        let snapshot = InboxSyncSnapshot(
+            localAudioRetentionDays: 7,
+            enabled: true,
+            inboxDir: persistedInboxPath,
+            outboxPendingFiles: [sourceURL.path, symlinkTargetSource.path]
+        )
+
+        bridge.flushPendingOutboxSynchronously(
+            snapshot: snapshot,
+            store: store,
+            invalidTaskID: 0,
+            beginBackgroundTask: { _, _ in 1 },
+            endBackgroundTask: { _ in }
+        )
+
+        #expect(try Data(contentsOf: inboxDir.appendingPathComponent("note-1.koepack")) == payload)
+        #expect(try Data(contentsOf: outsideTarget) == Data("untouched".utf8))
+        let entries = try FileManager.default.contentsOfDirectory(atPath: inboxDir.path).sorted()
+        #expect(entries == ["evil.koepack", "note-1.koepack"])
+        #expect(!entries.contains(where: { $0.hasSuffix(".tmp") }))
+
+        if geteuid() != 0 {
+            let blockedSource = outboxDir.appendingPathComponent("note-2.koepack", isDirectory: false)
+            let blockedPayload = Data("KOEPACK1\n2\n{\"title\":\"retry\"}".utf8)
+            try blockedPayload.write(to: blockedSource)
+
+            #expect(Darwin.chmod(inboxDir.path, 0o555) == 0)
+            let deniedSnapshot = InboxSyncSnapshot(
+                localAudioRetentionDays: 7,
+                enabled: true,
+                inboxDir: persistedInboxPath,
+                outboxPendingFiles: [blockedSource.path]
+            )
+            bridge.flushPendingOutboxSynchronously(
+                snapshot: deniedSnapshot,
+                store: store,
+                invalidTaskID: 0,
+                beginBackgroundTask: { _, _ in 2 },
+                endBackgroundTask: { _ in }
+            )
+            #expect(store.snapshot.inboxSync.lastError == "同步目录缺少读写授权，请在设置中重新选择同步目录")
+
+            _ = Darwin.chmod(inboxDir.path, 0o755)
+            nowUptime += 5
+            bridge.flushPendingOutboxSynchronously(
+                snapshot: deniedSnapshot,
+                store: store,
+                invalidTaskID: 0,
+                beginBackgroundTask: { _, _ in 3 },
+                endBackgroundTask: { _ in }
+            )
+            #expect(!FileManager.default.fileExists(atPath: inboxDir.appendingPathComponent("note-2.koepack").path))
+
+            bridge.flushPendingOutboxSynchronously(
+                snapshot: deniedSnapshot,
+                store: store,
+                invalidTaskID: 0,
+                beginBackgroundTask: { _, _ in 4 },
+                endBackgroundTask: { _ in },
+                ignoreBackoff: true
+            )
+            #expect(try Data(contentsOf: inboxDir.appendingPathComponent("note-2.koepack")) == blockedPayload)
+        }
+    }
+
+    @Test("syncDirectoryWatcher hydrates .koepack.icloud and .notDownloaded items with 15s cooldown, responds to coordinated writes, and migrates renamed paths")
+    @MainActor
+    func dualWatcherHydrationCooldownAndPathMigration() async throws {
+        let suiteName = "com.semanticcraft.koe.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("koe-hydrate-watch-\(UUID().uuidString)", isDirectory: true)
+        let workspaceDir = root.appendingPathComponent("workspace", isDirectory: true)
+        let inboxDir = root.appendingPathComponent("KoeInbox", isDirectory: true)
+        let movedInboxDir = root.appendingPathComponent("KoeInboxRenamed", isDirectory: true)
+        try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let savedPath = try TextInboxSyncBridge.persistSecurityScopedBookmarkResult(
+            for: inboxDir,
+            defaults: defaults
+        ).get()
+
+        let stubURL = inboxDir.appendingPathComponent(".stub-1.koepack.icloud", isDirectory: false)
+        let datalessURL = inboxDir.appendingPathComponent("dataless-2.koepack", isDirectory: false)
+        let readyURL = inboxDir.appendingPathComponent("ready-3.koepack", isDirectory: false)
+        let symlinkURL = inboxDir.appendingPathComponent("link-4.koepack", isDirectory: false)
+        try Data("stub".utf8).write(to: stubURL)
+        try Data().write(to: datalessURL)
+        try Data("KOEPACK1\n2\n{}".utf8).write(to: readyURL)
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: readyURL)
+
+        var nowUptime: TimeInterval = 1_000
+        let triggered = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let bridge = TextInboxSyncBridge(
+            hydrationCooldownSeconds: 15,
+            uptimeProvider: { nowUptime },
+            defaults: defaults,
+            ubiquitousStatusReader: { url in
+                if url.lastPathComponent == "dataless-2.koepack" {
+                    return .notDownloaded
+                }
+                if url.lastPathComponent == "ready-3.koepack" {
+                    return .current
+                }
+                return nil
+            },
+            downloadTrigger: { url in
+                triggered.withLock { $0.append(url.lastPathComponent) }
+            }
+        )
+        defer { bridge.stop() }
+
+        let store = HostSessionStore(
+            workspacePath: workspaceDir.path,
+            credentials: AppleCredentialStore(mode: .isolated),
+            verificationTrace: true
+        )
+        defer { store.shutdown() }
+
+        store.send(.configureInboxSync(enabled: true, inboxDir: savedPath))
+        bridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store)
+
+        let firstWave = triggered.withLock { items -> [String] in
+            let copy = items
+            items.removeAll()
+            return copy.sorted()
+        }
+        #expect(firstWave == [".stub-1.koepack.icloud", "dataless-2.koepack"])
+
+        nowUptime += 5
+        bridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store, forcePoll: true)
+        #expect(triggered.withLock { $0 }.isEmpty)
+
+        nowUptime += 11
+        bridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store, forcePoll: true)
+        let secondWave = triggered.withLock { items -> [String] in
+            let copy = items
+            items.removeAll()
+            return copy.sorted()
+        }
+        #expect(secondWave == [".stub-1.koepack.icloud", "dataless-2.koepack"])
+
+        let initialPolls = store.recentTraceEntries.filter {
+            $0.kind == "command" && $0.name == "poll_inbox_sync"
+        }.count
+        let coordinatedPack = inboxDir.appendingPathComponent("coordinated-5.koepack", isDirectory: false)
+        var coordError: NSError?
+        NSFileCoordinator(filePresenter: nil).coordinate(
+            writingItemAt: coordinatedPack,
+            options: .forReplacing,
+            error: &coordError
+        ) { url in
+            try? Data("KOEPACK1\n2\n{}".utf8).write(to: url, options: [.atomic])
+        }
+        #expect(coordError == nil)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while store.recentTraceEntries.filter({ $0.kind == "command" && $0.name == "poll_inbox_sync" }).count <= initialPolls,
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(store.recentTraceEntries.filter { $0.kind == "command" && $0.name == "poll_inbox_sync" }.count > initialPolls)
+
+        bridge.stop()
+        try FileManager.default.moveItem(at: inboxDir, to: movedInboxDir)
+        bridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store)
+        #expect(store.snapshot.inboxSync.inboxDir == movedInboxDir.standardizedFileURL.path)
     }
 }
