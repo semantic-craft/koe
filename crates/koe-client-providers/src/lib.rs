@@ -22,7 +22,7 @@ pub use network::{
     LiveEvent, LiveTranscription, ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput,
     ProviderPool, ProviderRequest, ProviderTask, ReleaseAsset, RemoteRelease, ThinkingMode,
     TranscriptSegment, UpdateCheckOutcome, DASHSCOPE_ASR_ENDPOINT, DASHSCOPE_ASR_MODEL,
-    DEEPSEEK_CHAT_ENDPOINT, DEEPSEEK_CHAT_MODEL,
+    DEEPSEEK_CHAT_ENDPOINT, DEEPSEEK_CHAT_MODEL, MAX_AUDIO_CONCURRENCY,
 };
 pub use wakeup::WakeupSignal;
 

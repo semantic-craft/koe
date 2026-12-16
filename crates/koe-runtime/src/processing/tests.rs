@@ -1253,3 +1253,564 @@ fn local_windowed_opus_readiness_drop_mid_window_transitions_directly_to_interru
     assert_eq!(snap["detail"]["isProcessing"], serde_json::json!(false));
     assert_eq!(snap["detail"]["canRetranscribe"], serde_json::json!(true));
 }
+
+#[test]
+fn resolve_batch_asr_route_decouples_canonical_qwen_streaming_while_preserving_realtime_and_overrides()
+{
+    let default_cfg = ProviderConfiguration::default();
+    assert!(default_cfg.is_realtime_cloud_asr());
+    assert_eq!(
+        resolve_batch_asr_route(&default_cfg),
+        BatchAsrRoute {
+            endpoint: "https://dashscope.aliyuncs.com/api/v1/services/audio/asr/transcription"
+                .into(),
+            model: QWEN_FILETRANS_ASR_MODEL.into(),
+            mode: AsrTransportMode::DashScopeFiletransHttp,
+        }
+    );
+
+    let empty_model_cfg = ProviderConfiguration {
+        asr_model: String::new(),
+        ..Default::default()
+    };
+    assert!(empty_model_cfg.is_realtime_cloud_asr());
+    assert_eq!(
+        resolve_batch_asr_route(&empty_model_cfg),
+        BatchAsrRoute {
+            endpoint: "https://dashscope.aliyuncs.com/api/v1/services/audio/asr/transcription"
+                .into(),
+            model: QWEN_FILETRANS_ASR_MODEL.into(),
+            mode: AsrTransportMode::DashScopeFiletransHttp,
+        }
+    );
+
+    let workspace_cfg = ProviderConfiguration {
+        qwen_workspace_id: "ws-abc".into(),
+        asr_endpoint: "wss://ws-abc.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference".into(),
+        ..Default::default()
+    };
+    assert!(workspace_cfg.is_realtime_cloud_asr());
+    assert_eq!(
+        resolve_batch_asr_route(&workspace_cfg),
+        BatchAsrRoute {
+            endpoint:
+                "https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/asr/transcription"
+                    .into(),
+            model: QWEN_FILETRANS_ASR_MODEL.into(),
+            mode: AsrTransportMode::DashScopeFiletransHttp,
+        }
+    );
+
+    let message_cfg = ProviderConfiguration {
+        asr_model: QWEN_MESSAGE_ASR_MODEL.into(),
+        ..Default::default()
+    };
+    assert!(message_cfg.is_realtime_cloud_asr());
+    assert_eq!(
+        resolve_batch_asr_route(&message_cfg),
+        BatchAsrRoute {
+            endpoint: "https://dashscope.aliyuncs.com/api/v1/services/audio/asr/transcription"
+                .into(),
+            model: QWEN_FILETRANS_ASR_MODEL.into(),
+            mode: AsrTransportMode::DashScopeFiletransHttp,
+        }
+    );
+
+    let message_ws_cfg = ProviderConfiguration {
+        asr_model: QWEN_MESSAGE_ASR_MODEL.into(),
+        ..workspace_cfg
+    };
+    assert!(message_ws_cfg.is_realtime_cloud_asr());
+    assert_eq!(
+        resolve_batch_asr_route(&message_ws_cfg),
+        BatchAsrRoute {
+            endpoint:
+                "https://ws-abc.cn-beijing.maas.aliyuncs.com/api/v1/services/audio/asr/transcription"
+                    .into(),
+            model: QWEN_FILETRANS_ASR_MODEL.into(),
+            mode: AsrTransportMode::DashScopeFiletransHttp,
+        }
+    );
+
+    for custom_endpoint in [
+        "ws://127.0.0.1:43210",
+        "wss://proxy.example.com/api-ws/v1/inference",
+    ] {
+        let custom_cfg = ProviderConfiguration {
+            asr_endpoint: custom_endpoint.into(),
+            ..Default::default()
+        };
+        assert!(custom_cfg.is_realtime_cloud_asr());
+        assert_eq!(
+            resolve_batch_asr_route(&custom_cfg),
+            BatchAsrRoute {
+                endpoint: custom_endpoint.into(),
+                model: DEFAULT_ASR_MODEL.into(),
+                mode: AsrTransportMode::DashScopeWebSocket,
+            }
+        );
+    }
+
+    let flash_cfg = ProviderConfiguration {
+        asr_model: QWEN_FLASH_ASR_MODEL.into(),
+        asr_endpoint:
+            "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
+                .into(),
+        ..Default::default()
+    };
+    assert!(!flash_cfg.is_realtime_cloud_asr());
+    assert_eq!(
+        resolve_batch_asr_route(&flash_cfg),
+        BatchAsrRoute {
+            endpoint: flash_cfg.asr_endpoint.clone(),
+            model: QWEN_FLASH_ASR_MODEL.into(),
+            mode: AsrTransportMode::DashScopeFlashHttp,
+        }
+    );
+
+    let explicit_ft_cfg = ProviderConfiguration {
+        asr_model: QWEN_FILETRANS_ASR_MODEL.into(),
+        asr_endpoint: "http://127.0.0.1:18080/api/v1/services/audio/asr/transcription".into(),
+        ..Default::default()
+    };
+    assert!(!explicit_ft_cfg.is_realtime_cloud_asr());
+    assert_eq!(
+        resolve_batch_asr_route(&explicit_ft_cfg),
+        BatchAsrRoute {
+            endpoint: explicit_ft_cfg.asr_endpoint.clone(),
+            model: QWEN_FILETRANS_ASR_MODEL.into(),
+            mode: AsrTransportMode::DashScopeFiletransHttp,
+        }
+    );
+
+    let deepseek_cfg = ProviderConfiguration {
+        asr_provider: CloudAsrProvider::DeepSeek,
+        asr_endpoint: "https://api.deepseek.com/v1/tools/asr".into(),
+        asr_model: "ignored".into(),
+        ..Default::default()
+    };
+    assert!(!deepseek_cfg.is_realtime_cloud_asr());
+    assert_eq!(
+        resolve_batch_asr_route(&deepseek_cfg),
+        BatchAsrRoute {
+            endpoint: "https://api.deepseek.com/v1/tools/asr".into(),
+            model: String::new(),
+            mode: AsrTransportMode::DeepSeekHttp,
+        }
+    );
+}
+
+type TaggedGates =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<String>>>>;
+
+struct TaggedHttpAsrServer {
+    endpoint: String,
+    gates: TaggedGates,
+    arrived_rx: std::sync::mpsc::Receiver<String>,
+    stop_tx: tokio::sync::oneshot::Sender<()>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+fn spawn_tagged_http_asr_server() -> TaggedHttpAsrServer {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/tools/asr", listener.local_addr().unwrap());
+    let gates: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+    let gates_srv = Arc::clone(&gates);
+
+    let handle = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let accepted = tokio::select! {
+                    _ = &mut stop_rx => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let gates = Arc::clone(&gates_srv);
+                let arrived_tx = arrived_tx.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    loop {
+                        let n = match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&raw[..pos]);
+                                content_length = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                header_end = Some(pos + 4);
+                            }
+                        }
+                        if let Some(start) = header_end {
+                            if raw.len() >= start + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let start = header_end.unwrap();
+                    let body = &raw[start..start + content_length];
+                    let riff_pos = body.windows(4).position(|w| w == b"RIFF").unwrap();
+                    let sample = i16::from_le_bytes([body[riff_pos + 44], body[riff_pos + 45]]);
+                    let tag = format!("sample-{sample}");
+                    let (tx, mut rx) = tokio::sync::oneshot::channel::<String>();
+                    gates.lock().unwrap().insert(tag.clone(), tx);
+                    let _ = arrived_tx.send(tag.clone());
+
+                    let mut probe = [0u8; 16];
+                    let reply = tokio::select! {
+                        msg = &mut rx => msg.ok(),
+                        _ = stream.read(&mut probe) => None,
+                    };
+                    gates.lock().unwrap().remove(&tag);
+                    if let Some(text) = reply {
+                        let json_body = json!({"text": text}).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            json_body.len(),
+                            json_body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    }
+                });
+            }
+        });
+    });
+
+    TaggedHttpAsrServer {
+        endpoint,
+        gates,
+        arrived_rx,
+        stop_tx,
+        handle,
+    }
+}
+
+fn tagged_wav(sample: i16, samples: usize) -> Vec<u8> {
+    let pcm: Vec<u8> = (0..samples)
+        .flat_map(|_| sample.to_le_bytes())
+        .collect();
+    let mut wav = koe_engine::wav::OpusWave::wav_header_with_rate(pcm.len() as u32, 16_000).to_vec();
+    wav.extend_from_slice(&pcm);
+    wav
+}
+
+#[test]
+fn dual_track_cloud_recording_advances_to_track_two_while_two_sibling_audio_slots_are_occupied() {
+    use koe_engine::product::{CaptureLaneRecord, CaptureSpan};
+
+    let dir = TempDir::new("dual-track-with-siblings");
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let TaggedHttpAsrServer {
+        endpoint: asr_endpoint,
+        gates,
+        arrived_rx,
+        stop_tx: stop_srv,
+        handle: srv_handle,
+    } = spawn_tagged_http_asr_server();
+
+    let configured: Value = serde_json::from_str(&runtime.dispatch_json(
+        &json!({
+            "type": "configure_provider",
+            "apiKey": "dual-test-key",
+            "deepseekApiKey": "dual-ds-key",
+            "asrProvider": "deepseek",
+            "asrEndpoint": asr_endpoint,
+            "model": "deepseek-flash"
+        })
+        .to_string(),
+        1_800_000_000,
+    ))
+    .unwrap();
+    assert!(configured["error"].is_null(), "{configured}");
+    runtime.configure_speech("cloud", None).unwrap();
+    runtime.set_meeting_audio_policy("cloud_allowed").unwrap();
+
+    let dual_id = "dual-rec";
+    let sys_id = format!("{dual_id}-system");
+    recording_assets::save_audio(&dir.0, dual_id, &tagged_wav(5_001, 16_000)).unwrap();
+    recording_assets::save_audio(&dir.0, &sys_id, &tagged_wav(5_002, 16_000)).unwrap();
+    recording_assets::save_audio(&dir.0, "sib-1", &tagged_wav(6_001, 16_000)).unwrap();
+    recording_assets::save_audio(&dir.0, "sib-2", &tagged_wav(6_002, 16_000)).unwrap();
+
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                dual_id.into(),
+                "Dual Rec".into(),
+                RecordOrigin::Microphone,
+                0,
+                1_800_000_000,
+                1_000,
+            )?;
+            w.set_capture_lanes(
+                dual_id,
+                vec![
+                    CaptureLaneRecord {
+                        lane: "microphone".into(),
+                        asset_id: Some(dual_id.into()),
+                        sample_rate: Some(16_000),
+                        duration_ms: 1_000,
+                        interruption: None,
+                        timeline: vec![CaptureSpan {
+                            epoch: 0,
+                            start_ns: 0,
+                            sample_offset: 0,
+                            sample_count: 16_000,
+                        }],
+                    },
+                    CaptureLaneRecord {
+                        lane: "system".into(),
+                        asset_id: Some(sys_id.clone()),
+                        sample_rate: Some(16_000),
+                        duration_ms: 1_000,
+                        interruption: None,
+                        timeline: vec![CaptureSpan {
+                            epoch: 0,
+                            start_ns: 1_500_000_000,
+                            sample_offset: 0,
+                            sample_count: 16_000,
+                        }],
+                    },
+                ],
+            )?;
+            for id in ["sib-1", "sib-2"] {
+                w.insert_record(
+                    id.into(),
+                    id.into(),
+                    RecordOrigin::ImportedAudio,
+                    0,
+                    1_800_000_001,
+                    1_000,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    runtime.start_transcription(dual_id).unwrap();
+    runtime.start_transcription("sib-1").unwrap();
+    runtime.start_transcription("sib-2").unwrap();
+    assert_eq!(runtime.processing.active_audio_count(), MAX_AUDIO_CONCURRENCY);
+
+    let mut first_wave = Vec::new();
+    for _ in 0..3 {
+        first_wave.push(
+            arrived_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+        );
+    }
+    first_wave.sort();
+    assert_eq!(
+        first_wave,
+        vec!["sample-5001", "sample-6001", "sample-6002"]
+    );
+
+    gates
+        .lock()
+        .unwrap()
+        .remove("sample-5001")
+        .unwrap()
+        .send("我方发言".into())
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let track2_tag = loop {
+        runtime.poll_provider();
+        assert!(runtime.error_str().is_none(), "{:?}", runtime.error_str());
+        if let Ok(tag) = arrived_rx.try_recv() {
+            break tag;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dual-track Track 2 did not submit while 2 siblings occupied other audio slots"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert_eq!(track2_tag, "sample-5002");
+    assert_eq!(runtime.processing.active_audio_count(), MAX_AUDIO_CONCURRENCY);
+
+    gates
+        .lock()
+        .unwrap()
+        .remove("sample-5002")
+        .unwrap()
+        .send("对方发言".into())
+        .unwrap();
+
+    while runtime
+        .store
+        .record_header(dual_id)
+        .is_some_and(RecordHeader::is_analysis_pending)
+    {
+        runtime.poll_provider();
+        assert!(std::time::Instant::now() < deadline, "dual-rec did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let dual_rec = runtime.store.record(dual_id).unwrap();
+    let dual_texts: Vec<_> = dual_rec
+        .aggregate
+        .spine
+        .iter()
+        .map(|s| (s.speaker.as_deref().unwrap_or(""), s.text.as_str()))
+        .collect();
+    assert_eq!(dual_texts, vec![("我", "我方发言"), ("对方", "对方发言")]);
+    assert!(runtime.processing.is_auto_summarize_queued(dual_id));
+    assert_eq!(runtime.processing.active_audio_count(), 2);
+
+    gates
+        .lock()
+        .unwrap()
+        .remove("sample-6001")
+        .unwrap()
+        .send("兄弟一".into())
+        .unwrap();
+    gates
+        .lock()
+        .unwrap()
+        .remove("sample-6002")
+        .unwrap()
+        .send("兄弟二".into())
+        .unwrap();
+
+    while runtime.processing.active_audio_count() > 0 {
+        runtime.poll_provider();
+        assert!(std::time::Instant::now() < deadline, "siblings did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        runtime.store.record("sib-1").unwrap().aggregate.spine.first().unwrap().text,
+        "兄弟一"
+    );
+    assert_eq!(
+        runtime.store.record("sib-2").unwrap().aggregate.spine.first().unwrap().text,
+        "兄弟二"
+    );
+
+    let _ = stop_srv.send(());
+    srv_handle.join().unwrap();
+}
+
+#[test]
+fn cancel_all_transcriptions_for_record_only_cancels_target_record_without_disturbing_siblings() {
+    let dir = TempDir::new("cancel-single-audio-record");
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let TaggedHttpAsrServer {
+        endpoint: asr_endpoint,
+        gates,
+        arrived_rx,
+        stop_tx: stop_srv,
+        handle: srv_handle,
+    } = spawn_tagged_http_asr_server();
+
+    let configured: Value = serde_json::from_str(&runtime.dispatch_json(
+        &json!({
+            "type": "configure_provider",
+            "apiKey": "cancel-test-key",
+            "deepseekApiKey": "cancel-ds-key",
+            "asrProvider": "deepseek",
+            "asrEndpoint": asr_endpoint,
+            "model": "deepseek-flash"
+        })
+        .to_string(),
+        1_800_000_000,
+    ))
+    .unwrap();
+    assert!(configured["error"].is_null(), "{configured}");
+    runtime.configure_speech("cloud", None).unwrap();
+    runtime.set_meeting_audio_policy("cloud_allowed").unwrap();
+
+    for (id, sample) in [("rec-a", 7_001i16), ("rec-b", 7_002), ("rec-c", 7_003)] {
+        recording_assets::save_audio(&dir.0, id, &tagged_wav(sample, 16_000)).unwrap();
+        runtime
+            .commit(|w| {
+                w.insert_record(
+                    id.into(),
+                    id.into(),
+                    RecordOrigin::ImportedAudio,
+                    0,
+                    1_800_000_000,
+                    1_000,
+                )
+            })
+            .unwrap();
+        runtime.start_transcription(id).unwrap();
+    }
+    assert_eq!(runtime.processing.active_audio_count(), 3);
+    for _ in 0..3 {
+        arrived_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+    }
+
+    runtime
+        .processing
+        .cancel_all_transcriptions_for_record("rec-b");
+    assert_eq!(runtime.processing.active_audio_count(), 2);
+    assert!(!runtime.processing.has_pending_transcription("rec-b"));
+    assert!(runtime.processing.has_pending_transcription("rec-a"));
+    assert!(runtime.processing.has_pending_transcription("rec-c"));
+
+    gates
+        .lock()
+        .unwrap()
+        .remove("sample-7001")
+        .unwrap()
+        .send("甲完成".into())
+        .unwrap();
+    gates
+        .lock()
+        .unwrap()
+        .remove("sample-7003")
+        .unwrap()
+        .send("丙完成".into())
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while runtime.processing.active_audio_count() > 0 {
+        runtime.poll_provider();
+        assert!(std::time::Instant::now() < deadline, "siblings did not settle after rec-b cancel");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(
+        runtime.store.record("rec-a").unwrap().aggregate.spine.first().unwrap().text,
+        "甲完成"
+    );
+    assert_eq!(
+        runtime.store.record("rec-c").unwrap().aggregate.spine.first().unwrap().text,
+        "丙完成"
+    );
+    assert!(runtime.store.record("rec-b").unwrap().aggregate.spine.is_empty());
+
+    let _ = stop_srv.send(());
+    srv_handle.join().unwrap();
+}

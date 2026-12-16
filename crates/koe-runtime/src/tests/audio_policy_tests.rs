@@ -558,17 +558,23 @@ fn local_only_keeps_text_summary_and_ask_available() {
 
 #[test]
 fn refused_audio_submission_does_not_cancel_the_active_text_request() {
+    use koe_client_providers::MAX_AUDIO_CONCURRENCY;
+    use tokio_tungstenite::tungstenite::{accept, Message};
+
     let (dir, mut runtime, _listener) = setup();
-    let audio1 = imported(&mut runtime, &dir.0);
-    let audio2_path = dir.0.join("meeting-2.wav");
-    let mut wav2 = koe_engine::wav::OpusWave::wav_header_with_rate(640, 16000).to_vec();
-    wav2.extend(vec![1; 640]);
-    fs::write(&audio2_path, wav2).unwrap();
-    let audio2 = dispatch(&mut runtime, json!({"type":"import_file","path":audio2_path}))
-        ["selectedRecordId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let mut audio_ids = Vec::with_capacity(MAX_AUDIO_CONCURRENCY + 1);
+    for idx in 0..=MAX_AUDIO_CONCURRENCY {
+        let path = dir.0.join(format!("meeting-{idx}.wav"));
+        let mut wav = koe_engine::wav::OpusWave::wav_header_with_rate(640, 16000).to_vec();
+        wav.extend(vec![(idx + 1) as u8; 640]);
+        fs::write(&path, wav).unwrap();
+        let id = dispatch(&mut runtime, json!({"type":"import_file","path":path}))
+            ["selectedRecordId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        audio_ids.push(id);
+    }
     let note = dispatch(
         &mut runtime,
         json!({"type":"create_note","title":"Planning","text":"Mina sends prototype tomorrow."}),
@@ -576,7 +582,48 @@ fn refused_audio_submission_does_not_cancel_the_active_text_request() {
         .as_str()
         .unwrap()
         .to_owned();
-    let (asr_endpoint, asr_ready, asr_release, asr_server) = waiting_asr();
+
+    let asr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let asr_endpoint = format!("ws://{}", asr_listener.local_addr().unwrap());
+    let (asr_ready_tx, asr_ready_rx) = std::sync::mpsc::channel();
+    let (asr_release_tx, asr_release_rx) = std::sync::mpsc::channel::<()>();
+    let asr_server = thread::spawn(move || {
+        let mut workers = Vec::new();
+        let mut release_rxs = Vec::new();
+        for _ in 0..MAX_AUDIO_CONCURRENCY {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            release_rxs.push(tx);
+            let (stream, _) = asr_listener.accept().unwrap();
+            let ready = asr_ready_tx.clone();
+            workers.push(thread::spawn(move || {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut ws = accept(stream).unwrap();
+                let run: Value =
+                    serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+                let id = run["header"]["task_id"].as_str().unwrap().to_owned();
+                ready.send(()).unwrap();
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+                let _ = ws.send(Message::Text(
+                    json!({"header":{"event":"task-started","task_id":id}})
+                        .to_string()
+                        .into(),
+                ));
+            }));
+        }
+        let _ = asr_release_rx.recv_timeout(Duration::from_secs(5));
+        for tx in release_rxs {
+            let _ = tx.send(());
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
     let (chat_endpoint, chat_ready, chat_release, chat_server) =
         held_chat("Mina sends prototype tomorrow. [S1]".into());
     dispatch(
@@ -595,14 +642,19 @@ fn refused_audio_submission_does_not_cancel_the_active_text_request() {
     );
     chat_ready.recv_timeout(Duration::from_secs(5)).unwrap();
 
-    let accepted = dispatch(&mut runtime, json!({"type":"transcribe","recordId":audio1}));
-    assert!(accepted["error"].is_null(), "{accepted}");
-    asr_ready.recv_timeout(Duration::from_secs(5)).unwrap();
-    let refused = dispatch(&mut runtime, json!({"type":"transcribe","recordId":audio2}));
+    for id in &audio_ids[..MAX_AUDIO_CONCURRENCY] {
+        let accepted = dispatch(&mut runtime, json!({"type":"transcribe","recordId":id}));
+        assert!(accepted["error"].is_null(), "{accepted}");
+        asr_ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    let refused = dispatch(
+        &mut runtime,
+        json!({"type":"transcribe","recordId":&audio_ids[MAX_AUDIO_CONCURRENCY]}),
+    );
     assert!(refused["error"].is_string(), "{refused}");
 
     policy(&mut runtime, "local_only");
-    asr_release.send(()).unwrap();
+    let _ = asr_release_tx.send(());
     let _ = asr_server.join();
     chat_release.send(()).unwrap();
     chat_server.join().unwrap();
