@@ -758,3 +758,409 @@ fn cloud_empty_transcript_settles_to_no_speech_without_error_or_summary_and_allo
         std::io::ErrorKind::WouldBlock
     );
 }
+
+struct MockFiletransState {
+    uploads: std::collections::HashMap<String, bool>,
+    task_silent: std::collections::HashMap<String, bool>,
+    held_tasks: std::collections::HashSet<String>,
+    next_id: usize,
+}
+
+struct MockFiletransServer {
+    endpoint: String,
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    peak_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    state: std::sync::Arc<std::sync::Mutex<MockFiletransState>>,
+    submitted_rx: mpsc::Receiver<(String, bool)>,
+    stop_tx: tokio::sync::oneshot::Sender<()>,
+    handle: thread::JoinHandle<()>,
+}
+
+fn concurrent_filetrans_server() -> MockFiletransServer {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let endpoint = format!("{origin}/api/v1/services/audio/asr/transcription");
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let state = Arc::new(Mutex::new(MockFiletransState {
+        uploads: HashMap::new(),
+        task_silent: HashMap::new(),
+        held_tasks: HashSet::new(),
+        next_id: 0,
+    }));
+    let (submitted_tx, submitted_rx) = mpsc::channel();
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel();
+
+    let in_flight_srv = Arc::clone(&in_flight);
+    let peak_srv = Arc::clone(&peak_in_flight);
+    let state_srv = Arc::clone(&state);
+    let origin_srv = origin.clone();
+
+    let handle = thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let accepted = tokio::select! {
+                    _ = &mut stop_rx => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let in_flight = Arc::clone(&in_flight_srv);
+                let peak = Arc::clone(&peak_srv);
+                let state = Arc::clone(&state_srv);
+                let origin = origin_srv.clone();
+                let submitted_tx = submitted_tx.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    loop {
+                        let n = match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&buf[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let head = String::from_utf8_lossy(&raw[..pos]);
+                                content_length = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                header_end = Some(pos + 4);
+                            }
+                        }
+                        if let Some(start) = header_end {
+                            if raw.len() >= start + content_length {
+                                break;
+                            }
+                        }
+                    }
+                    let start = header_end.unwrap();
+                    let head = String::from_utf8_lossy(&raw[..start - 4]).into_owned();
+                    let body = &raw[start..start + content_length];
+                    let first_line = head.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("/");
+
+                    let reply = if method == "GET" && path.starts_with("/api/v1/uploads?") {
+                        json!({
+                            "data": {
+                                "upload_host": format!("{origin}/oss"),
+                                "oss_access_key_id": "ak",
+                                "signature": "sig",
+                                "policy": "pol",
+                                "upload_dir": "dashscope-instant/test"
+                            }
+                        })
+                        .to_string()
+                    } else if method == "POST" && path == "/oss" {
+                        let marker = b"name=\"key\"\r\n\r\n";
+                        let key_pos = body
+                            .windows(marker.len())
+                            .position(|w| w == marker)
+                            .expect("multipart key field")
+                            + marker.len();
+                        let key_end = body[key_pos..]
+                            .windows(2)
+                            .position(|w| w == b"\r\n")
+                            .expect("multipart key end")
+                            + key_pos;
+                        let obj_key = String::from_utf8(body[key_pos..key_end].to_vec()).unwrap();
+                        let riff_pos = body
+                            .windows(4)
+                            .position(|w| w == b"RIFF")
+                            .expect("RIFF wav payload");
+                        let data_len = u32::from_le_bytes(
+                            body[riff_pos + 40..riff_pos + 44].try_into().unwrap(),
+                        ) as usize;
+                        let pcm = &body[riff_pos + 44..riff_pos + 44 + data_len];
+                        let is_silent = pcm.iter().all(|&b| b == 0);
+                        state.lock().unwrap().uploads.insert(obj_key, is_silent);
+                        let resp =
+                            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.flush().await;
+                        return;
+                    } else if method == "POST" && path == "/api/v1/services/audio/asr/transcription"
+                    {
+                        let req: Value = serde_json::from_slice(body).unwrap();
+                        let file_url = req["input"]["file_url"].as_str().unwrap();
+                        let obj_key = file_url.strip_prefix("oss://").unwrap();
+                        let (task_id, is_silent) = {
+                            let mut guard = state.lock().unwrap();
+                            let is_silent = *guard.uploads.get(obj_key).unwrap_or(&false);
+                            guard.next_id += 1;
+                            let id = format!("ft-task-{}", guard.next_id);
+                            guard.task_silent.insert(id.clone(), is_silent);
+                            guard.held_tasks.insert(id.clone());
+                            (id, is_silent)
+                        };
+                        let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(active, Ordering::SeqCst);
+                        let _ = submitted_tx.send((task_id.clone(), is_silent));
+                        json!({"output": {"task_id": task_id, "task_status": "PENDING"}})
+                            .to_string()
+                    } else if let Some(task_id) = path.strip_prefix("/api/v1/tasks/") {
+                        let poll_status = {
+                            let guard = state.lock().unwrap();
+                            if guard.held_tasks.contains(task_id) {
+                                None
+                            } else {
+                                Some(*guard.task_silent.get(task_id).unwrap_or(&false))
+                            }
+                        };
+                        match poll_status {
+                            None => json!({"output": {"task_status": "RUNNING"}}).to_string(),
+                            Some(true) => {
+                                in_flight.fetch_sub(1, Ordering::SeqCst);
+                                json!({
+                                    "output": {
+                                        "task_status": "FAILED",
+                                        "code": "SUCCESS_WITH_NO_VALID_FRAGMENT",
+                                        "message": "SUCCESS_WITH_NO_VALID_FRAGMENT"
+                                    }
+                                })
+                                .to_string()
+                            }
+                            Some(false) => {
+                                in_flight.fetch_sub(1, Ordering::SeqCst);
+                                json!({
+                                    "output": {
+                                        "task_status": "SUCCEEDED",
+                                        "results": [{
+                                            "transcription_url": format!("{origin}/result/{task_id}.json")
+                                        }]
+                                    }
+                                })
+                                .to_string()
+                            }
+                        }
+                    } else if path.starts_with("/result/") {
+                        json!({
+                            "transcripts": [{
+                                "channel_id": 0,
+                                "sentences": [
+                                    {"begin_time": 0, "end_time": 160, "text": DECISION, "speaker_id": 0},
+                                    {"begin_time": 160, "end_time": 320, "text": ACTION, "speaker_id": 1}
+                                ]
+                            }]
+                        })
+                        .to_string()
+                    } else {
+                        panic!("unexpected mock filetrans path: {method} {path}");
+                    };
+
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply.len(),
+                        reply
+                    );
+                    let _ = stream.write_all(http.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+    });
+
+    MockFiletransServer {
+        endpoint,
+        in_flight,
+        peak_in_flight,
+        state,
+        submitted_rx,
+        stop_tx,
+        handle,
+    }
+}
+
+#[test]
+fn queued_filetrans_batch_runs_three_in_parallel_starts_fourth_on_completion_and_settles_no_valid_fragment_to_no_speech()
+{
+    let dir = Sandbox::new();
+    let volume = Sandbox::new();
+
+    let make_wav = |sample: i16| -> Vec<u8> {
+        let pcm: Vec<u8> = (0..5120).flat_map(|_| sample.to_le_bytes()).collect();
+        let mut wav =
+            koe_engine::wav::OpusWave::wav_header_with_rate(pcm.len() as u32, 16_000).to_vec();
+        wav.extend_from_slice(&pcm);
+        wav
+    };
+    let wav_speech_1 = make_wav(4_001);
+    let wav_silent = make_wav(0);
+    let wav_speech_3 = make_wav(4_003);
+    let wav_speech_4 = make_wav(4_004);
+
+    let files = [
+        ("TX01_MIC001_20261207_070100_orig.wav", &wav_speech_1),
+        ("TX01_MIC002_20261207_071000_orig.wav", &wav_silent),
+        ("TX01_MIC003_20261207_072000_orig.wav", &wav_speech_3),
+        ("TX01_MIC004_20261207_073000_orig.wav", &wav_speech_4),
+    ];
+    for (name, bytes) in files {
+        fs::write(volume.0.join(name), bytes).unwrap();
+    }
+
+    let MockFiletransServer {
+        endpoint: ft_endpoint,
+        in_flight,
+        peak_in_flight,
+        state: ft_state,
+        submitted_rx,
+        stop_tx: stop_ft,
+        handle: ft_handle,
+    } = concurrent_filetrans_server();
+    let summary = json!({
+        "schemaVersion":2,"title":"Daily memory homepage","overview":DECISION,
+        "topics":[{"text":"Daily memory homepage","summary":DECISION,"sources":["S1"]}],
+        "decisions":[{"text":DECISION,"sources":["S1"]}],
+        "actions":[{"text":ACTION,"owner":"Mina","due":"tomorrow","sources":["S2"]}],
+        "questions":[],"terms":[],"reviewItems":[]
+    })
+    .to_string();
+    let (chat_endpoint, chat_seen, chat_handle, chat_observer) =
+        multi_chat_server(vec![summary.clone(), summary.clone(), summary]);
+
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    command(
+        &mut runtime,
+        json!({
+            "type": "configure_provider",
+            "apiKey": TEST_KEY,
+            "asrProvider": "qwen",
+            "asrModel": "qwen-audio-3.1-asr-flash-filetrans",
+            "asrEndpoint": ft_endpoint,
+            "model": "wire-fixture-model",
+            "chatEndpoint": chat_endpoint
+        }),
+    );
+
+    let relative_paths: Vec<&str> = files.iter().map(|(name, _)| *name).collect();
+    command(
+        &mut runtime,
+        json!({
+            "type": "dji_volumes_changed",
+            "volumes": [{
+                "volumeId": "case-batch-4",
+                "label": "NO NAME",
+                "mountPath": volume.0,
+                "isRemovable": true,
+                "relativeWavPaths": relative_paths
+            }]
+        }),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut first_wave = Vec::new();
+    while first_wave.len() < 3 {
+        runtime.poll_timers(10, NOW);
+        while let Ok(item) = submitted_rx.try_recv() {
+            first_wave.push(item);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "expected 3 concurrent filetrans jobs in flight, only observed {first_wave:?}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(in_flight.load(Ordering::SeqCst), 3);
+    assert_eq!(peak_in_flight.load(Ordering::SeqCst), 3);
+    assert!(
+        submitted_rx.try_recv().is_err(),
+        "4th recording must wait while all 3 audio slots are occupied"
+    );
+
+    let (first_task_id, _) = first_wave[0].clone();
+    ft_state.lock().unwrap().held_tasks.remove(&first_task_id);
+
+    let fourth = loop {
+        runtime.poll_timers(10, NOW);
+        if let Ok(item) = submitted_rx.try_recv() {
+            break item;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "4th recording did not start immediately after 1st slot freed"
+        );
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(in_flight.load(Ordering::SeqCst), 3);
+
+    {
+        let mut guard = ft_state.lock().unwrap();
+        guard.held_tasks.remove(&first_wave[1].0);
+        guard.held_tasks.remove(&first_wave[2].0);
+        guard.held_tasks.remove(&fourth.0);
+    }
+
+    let final_snap = poll_until(&mut runtime, |rt| {
+        let records = rt.query_records(RecordQuery::All);
+        records.len() == 4
+            && records.iter().all(|r| !r.has_pending_analysis())
+            && records
+                .iter()
+                .filter(|r| matches!(r.analysis, AnalysisState::Ready { .. }))
+                .count()
+                == 3
+    });
+    assert!(final_snap["error"].is_null(), "{final_snap}");
+
+    let all_records = runtime.query_records(RecordQuery::All);
+    let no_speech_ids: Vec<String> = all_records
+        .iter()
+        .filter(|r| matches!(r.analysis, AnalysisState::NoSpeech { .. }))
+        .map(|r| r.aggregate.recording_id.clone())
+        .collect();
+    assert_eq!(
+        no_speech_ids.len(),
+        1,
+        "expected exactly one NoSpeech record from SUCCESS_WITH_NO_VALID_FRAGMENT"
+    );
+    let silent_id = &no_speech_ids[0];
+    let silent_detail = command(
+        &mut runtime,
+        json!({"type": "select_record", "recordId": silent_id}),
+    );
+    assert!(silent_detail["error"].is_null(), "{silent_detail}");
+    assert_eq!(silent_detail["detail"]["status"], "无语音");
+    assert_eq!(silent_detail["detail"]["canRetranscribe"], json!(true));
+
+    for _ in 0..10 {
+        runtime.poll_timers(10, NOW);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        chat_seen.load(Ordering::Relaxed),
+        3,
+        "only the 3 speech recordings must be summarized; NoSpeech clip must never hit LLM"
+    );
+    assert_eq!(
+        chat_observer.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    let _ = stop_ft.send(());
+    ft_handle.join().unwrap();
+    chat_handle.join().unwrap();
+}

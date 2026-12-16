@@ -26,10 +26,20 @@ pub use update::{
 
 const LANE_COUNT: usize = 4;
 
+/// Maximum concurrent batch cloud audio transcription tasks accepted by [`ProviderLane::Audio`].
+pub const MAX_AUDIO_CONCURRENCY: usize = 3;
+
 /// Maximum queued control commands accepted by [`ProviderPool`] before applying backpressure.
 pub const PROVIDER_CONTROL_CHANNEL_CAPACITY: usize = 32;
 /// Maximum buffered completion events retained by [`ProviderPool`] awaiting [`ProviderPool::poll`].
 pub const PROVIDER_EVENT_CHANNEL_CAPACITY: usize = 32;
+
+const fn lane_capacity(lane: ProviderLane) -> usize {
+    match lane {
+        ProviderLane::Audio => MAX_AUDIO_CONCURRENCY,
+        ProviderLane::Summary | ProviderLane::Ask | ProviderLane::Update => 1,
+    }
+}
 
 const MAX_PCM_BYTES: usize = 256 * 1024 * 1024;
 const MAX_WS_PCM_BYTES: usize = 64 * 1024 * 1024;
@@ -242,13 +252,14 @@ enum PoolControl {
 
 /// Multi-lane bounded background provider pool running on one Tokio runtime thread.
 ///
-/// Audio transcription, summary generation, Q&A, and update checks run in separate single-slot
-/// lanes so a slow operation never blocks another lane, and stale tasks cancel without joining threads.
+/// Batch audio transcription runs up to [`MAX_AUDIO_CONCURRENCY`] concurrent slots while summary,
+/// Q&A, and update checks run in separate single-slot lanes so a slow operation never blocks
+/// another lane, and stale tasks cancel without joining threads.
 pub struct ProviderPool {
     controls: Option<mpsc::Sender<PoolControl>>,
     events: mpsc::Receiver<(ProviderLane, ProviderEvent)>,
     shutdown: watch::Sender<bool>,
-    active_ops: [Option<u64>; LANE_COUNT],
+    active_ops: [Vec<u64>; LANE_COUNT],
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -283,8 +294,8 @@ impl ProviderPool {
             .name("koe-provider-pool".into())
             .spawn(move || {
                 runtime.block_on(async {
-                    let mut slots: [Option<(u64, tokio::task::JoinHandle<()>)>; LANE_COUNT] =
-                        [None, None, None, None];
+                    let mut slots: [Vec<(u64, tokio::task::JoinHandle<()>)>; LANE_COUNT] =
+                        std::array::from_fn(|_| Vec::new());
                     loop {
                         let control = tokio::select! {
                             biased;
@@ -297,8 +308,11 @@ impl ProviderPool {
                         match control {
                             PoolControl::Submit { lane, request } => {
                                 let idx = lane as usize;
-                                if let Some((_, existing)) = slots[idx].take() {
-                                    existing.abort();
+                                slots[idx].retain(|(_, handle)| !handle.is_finished());
+                                if lane_capacity(lane) == 1 {
+                                    for (_, existing) in slots[idx].drain(..) {
+                                        existing.abort();
+                                    }
                                 }
                                 let op_id = request.operation_id;
                                 let record_id = request.record_id;
@@ -334,34 +348,41 @@ impl ProviderPool {
                                         task_wakeup.notify();
                                     }
                                 });
-                                slots[idx] = Some((op_id, handle));
+                                slots[idx].push((op_id, handle));
                             }
                             PoolControl::Cancel { lane, operation_id } => {
                                 let idx = lane as usize;
-                                if slots[idx]
-                                    .as_ref()
-                                    .is_some_and(|(id, _)| *id == operation_id)
-                                {
-                                    if let Some((_, handle)) = slots[idx].take() {
+                                slots[idx].retain(|(id, handle)| {
+                                    if *id == operation_id {
                                         handle.abort();
+                                        false
+                                    } else {
+                                        !handle.is_finished()
                                     }
-                                }
+                                });
                             }
                             PoolControl::CancelAudioAndWait(ack) => {
                                 let idx = ProviderLane::Audio as usize;
-                                if let Some((_, handle)) = slots[idx].take() {
+                                let handles = std::mem::take(&mut slots[idx]);
+                                for (_, handle) in &handles {
                                     handle.abort();
+                                }
+                                for (_, handle) in handles {
                                     let _ = handle.await;
                                 }
                                 let _ = ack.send(());
                             }
                         }
                     }
-                    for slot in &mut slots {
-                        if let Some((_, handle)) = slot.take() {
-                            handle.abort();
-                            let _ = handle.await;
-                        }
+                    let mut remaining = Vec::new();
+                    for lane_slots in &mut slots {
+                        remaining.append(lane_slots);
+                    }
+                    for (_, handle) in &remaining {
+                        handle.abort();
+                    }
+                    for (_, handle) in remaining {
+                        let _ = handle.await;
                     }
                 });
                 runtime.shutdown_timeout(Duration::from_millis(100));
@@ -371,22 +392,28 @@ impl ProviderPool {
             controls: Some(controls),
             events,
             shutdown,
-            active_ops: [None; LANE_COUNT],
+            active_ops: std::array::from_fn(|_| Vec::new()),
             thread: Some(thread),
         })
     }
 
-    /// Returns whether `lane` currently owns an unpolled operation.
+    /// Returns whether `lane` has reached its active concurrency capacity.
     #[must_use]
     pub fn is_lane_busy(&self, lane: ProviderLane) -> bool {
-        self.active_ops[lane as usize].is_some()
+        self.active_ops[lane as usize].len() >= lane_capacity(lane)
     }
 
-    /// Submits one task onto `lane`, rejecting invalid requests or a busy lane without blocking.
+    /// Returns the number of unpolled active operations currently tracked on `lane`.
+    #[must_use]
+    pub fn active_lane_count(&self, lane: ProviderLane) -> usize {
+        self.active_ops[lane as usize].len()
+    }
+
+    /// Submits one task onto `lane`, rejecting invalid requests or a full lane without blocking.
     pub fn submit(&mut self, lane: ProviderLane, request: ProviderRequest) -> Result<(), String> {
         validate(&request)?;
         let idx = lane as usize;
-        if self.active_ops[idx].is_some() {
+        if self.active_ops[idx].len() >= lane_capacity(lane) {
             return Err("已有云端任务正在处理，请稍后重试".into());
         }
         let op_id = request.operation_id;
@@ -399,15 +426,18 @@ impl ProviderPool {
                 }
                 mpsc::error::TrySendError::Closed(_) => "云端工作线程不可用".to_string(),
             })?;
-        self.active_ops[idx] = Some(op_id);
+        self.active_ops[idx].push(op_id);
         Ok(())
     }
 
     /// Cancels an in-flight operation on `lane` without blocking the caller thread.
     pub fn cancel(&mut self, lane: ProviderLane, operation_id: u64) {
         let idx = lane as usize;
-        if self.active_ops[idx] == Some(operation_id) {
-            self.active_ops[idx] = None;
+        if let Some(pos) = self.active_ops[idx]
+            .iter()
+            .position(|&id| id == operation_id)
+        {
+            self.active_ops[idx].swap_remove(pos);
             if let Some(controls) = &self.controls {
                 let _ = controls.try_send(PoolControl::Cancel {
                     lane,
@@ -417,15 +447,15 @@ impl ProviderPool {
         }
     }
 
-    /// Cancels any active audio transcription and waits until its transport task stops.
+    /// Cancels all active audio transcriptions and waits until their transport tasks stop.
     ///
     /// Summary and Q&A lanes continue unaffected.
     pub fn cancel_audio(&mut self) -> Result<(), String> {
         let idx = ProviderLane::Audio as usize;
-        if self.active_ops[idx].is_none() {
+        if self.active_ops[idx].is_empty() {
             return Ok(());
         }
-        self.active_ops[idx] = None;
+        self.active_ops[idx].clear();
         let (tx, rx) = oneshot::channel();
         let controls = self.controls.as_ref().ok_or("云端工作线程不可用")?;
         controls
@@ -446,8 +476,11 @@ impl ProviderPool {
         let mut results = Vec::new();
         while let Ok((lane, event)) = self.events.try_recv() {
             let idx = lane as usize;
-            if self.active_ops[idx] == Some(event.operation_id) {
-                self.active_ops[idx] = None;
+            if let Some(pos) = self.active_ops[idx]
+                .iter()
+                .position(|&id| id == event.operation_id)
+            {
+                self.active_ops[idx].swap_remove(pos);
                 results.push(event);
             }
         }
@@ -720,7 +753,7 @@ mod tests {
             controls: Some(tx),
             events: events_rx,
             shutdown,
-            active_ops: [None; LANE_COUNT],
+            active_ops: std::array::from_fn(|_| Vec::new()),
             thread: None,
         };
         assert!(pool.submit(ProviderLane::Ask, req()).is_ok());

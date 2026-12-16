@@ -14,7 +14,7 @@ use crate::{KoeRuntime, RuntimeError};
 use dual_lane::{DualTranscriptionPlan, MultiStepOutcome, MultiStepTranscriptionMode};
 use koe_client_providers::{
     AsrTransportMode, ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput, ProviderPool,
-    ProviderRequest, ProviderTask, ThinkingMode, WakeupSignal,
+    ProviderRequest, ProviderTask, ThinkingMode, WakeupSignal, MAX_AUDIO_CONCURRENCY,
 };
 use koe_client_services::product_store::{ProductStore, RecordHeader, StoreError};
 use koe_engine::domain::SegmentId;
@@ -23,8 +23,8 @@ use koe_engine::minutes::{
 };
 use koe_engine::product::{
     AllDaySegment, AnalysisStage, AnalysisState, CloudAsrProvider, LlmProvider, ProductError,
-    RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal, DEFAULT_ASR_MODEL,
-    QWEN_FILETRANS_ASR_MODEL, QWEN_FLASH_ASR_MODEL,
+    ProviderConfiguration, RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal,
+    DEFAULT_ASR_MODEL, QWEN_FILETRANS_ASR_MODEL, QWEN_FLASH_ASR_MODEL, QWEN_MESSAGE_ASR_MODEL,
 };
 use koe_engine::wav::TRANSCRIPTION_WINDOW_MS;
 use serde_json::{json, Value};
@@ -273,6 +273,9 @@ impl ProcessingHub {
         let active_asr_key_empty = self.active_asr_key_for(store).is_empty();
         let dji_importing = device.view().dji_case_importing;
         self.auto_transcribe.iter().any(|id| {
+            if self.has_pending_transcription(id) {
+                return false;
+            }
             let engine = store.record_header(id).map_or(configured, |record| {
                 crate::speech::record_effective_speech_engine(record, configured)
             });
@@ -334,7 +337,9 @@ impl ProcessingHub {
             })
             .collect();
         if !jobs.is_empty() {
-            let _ = self.provider.cancel_audio();
+            for &op_id in &jobs {
+                self.provider.cancel(ProviderLane::Audio, op_id);
+            }
             self.pending.retain(|op_id, _| !jobs.contains(op_id));
             self.completed
                 .retain(|event| !jobs.contains(&event.operation_id));
@@ -510,6 +515,7 @@ impl ProcessingHub {
             self.pending.retain(|id, _| !jobs.contains(id));
             self.completed
                 .retain(|event| !jobs.contains(&event.operation_id));
+            self.dual_transcriptions.clear();
             cancelled?;
         }
         Ok(())
@@ -560,9 +566,9 @@ impl ProcessingHub {
     fn retain_and_list_auto_transcribe(
         &mut self,
         is_blocked_cloud_import: impl Fn(&str) -> bool,
-    ) -> (bool, Vec<String>) {
+    ) -> Vec<String> {
         if self.auto_transcribe.is_empty() {
-            return (false, Vec::new());
+            return Vec::new();
         }
         let blocked_imports: Vec<_> = self
             .auto_transcribe
@@ -573,10 +579,7 @@ impl ProcessingHub {
         for id in blocked_imports {
             self.auto_transcribe.remove(&id);
         }
-        (
-            self.has_pending_in_lane(ProviderLane::Audio),
-            self.auto_transcribe.iter().cloned().collect(),
-        )
+        self.auto_transcribe.iter().cloned().collect()
     }
 
     fn commit_auto_item_result(
@@ -602,8 +605,15 @@ impl ProcessingHub {
         }
     }
 
+    fn active_audio_count(&self) -> usize {
+        self.pending
+            .values()
+            .filter(|work| work.lane() == ProviderLane::Audio)
+            .count()
+    }
+
     fn audio_lane_busy(&self) -> bool {
-        self.has_pending_in_lane(ProviderLane::Audio)
+        self.active_audio_count() >= MAX_AUDIO_CONCURRENCY
     }
 
     fn ensure_configured(&self, store: &ProductStore) -> Result<(), String> {
@@ -658,29 +668,15 @@ impl ProcessingHub {
         )
     }
 
-    fn asr_config(&self, store: &ProductStore) -> ProviderConfig {
+    fn batch_asr_config(&self, store: &ProductStore) -> ProviderConfig {
         let cfg = store.state().provider;
-        let asr_mode = match cfg.asr_provider {
-            CloudAsrProvider::DeepSeek => AsrTransportMode::DeepSeekHttp,
-            CloudAsrProvider::Qwen => match cfg.asr_model.trim() {
-                QWEN_FLASH_ASR_MODEL => AsrTransportMode::DashScopeFlashHttp,
-                QWEN_FILETRANS_ASR_MODEL => AsrTransportMode::DashScopeFiletransHttp,
-                _ => AsrTransportMode::DashScopeWebSocket,
-            },
-        };
-        let model = if cfg.asr_provider == CloudAsrProvider::DeepSeek {
-            String::new()
-        } else if cfg.asr_model.trim().is_empty() {
-            DEFAULT_ASR_MODEL.into()
-        } else {
-            cfg.asr_model.clone()
-        };
+        let route = resolve_batch_asr_route(cfg);
         ProviderConfig::new(
-            cfg.asr_endpoint.clone(),
-            model,
+            route.endpoint,
+            route.model,
             self.active_asr_key_for(store).to_owned(),
         )
-        .with_asr_mode(asr_mode)
+        .with_asr_mode(route.mode)
         .with_vocabulary(&cfg.minutes_vocabulary)
     }
 
@@ -759,7 +755,7 @@ impl ProcessingHub {
                 DualTranscriptionPlan::new(mode, &pcm16),
             );
         }
-        let config = self.asr_config(store);
+        let config = self.batch_asr_config(store);
         let result = self.submit(
             job_seq,
             replay_mode,
@@ -1216,7 +1212,7 @@ impl ProcessingHub {
                         MultiStepOutcome::NextPcm(pcm16) => {
                             let timeout =
                                 Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
-                            let config = self.asr_config(ctx.store);
+                            let config = self.batch_asr_config(ctx.store);
                             if let Err(error) = self.submit(
                                 ctx.job_seq,
                                 ctx.replay_mode,
@@ -1757,7 +1753,7 @@ impl KoeRuntime {
         }
         let active_asr_key_empty = self.active_asr_key().is_empty();
         let cloud_upload_err = self.ensure_meeting_audio_upload().is_err();
-        let (audio_lane_busy, candidates) = {
+        let candidates = {
             let store = &self.store;
             let device = &self.device;
             self.processing.retain_and_list_auto_transcribe(|id| {
@@ -1776,20 +1772,25 @@ impl KoeRuntime {
         };
         if !candidates.is_empty() {
             let dji_importing = self.device.view().dji_case_importing;
-            let next_id = candidates.into_iter().find(|id| {
-                if dji_importing && self.device.dji_recording_source(id).is_some() {
+            let mut started_local = false;
+            for id in candidates {
+                if dji_importing && self.device.dji_recording_source(&id).is_some() {
                     // The other TX may still be joining this record.
-                    return false;
+                    continue;
                 }
-                let engine = self.record_speech_engine(id);
+                if self.processing.has_pending_transcription(&id) {
+                    continue;
+                }
+                let engine = self.record_speech_engine(&id);
                 if engine == SpeechEngine::Cloud {
-                    !audio_lane_busy
-                } else {
-                    self.can_admit_local_file_speech(&engine)
+                    if self.processing.audio_lane_busy() {
+                        continue;
+                    }
+                    progressed |= self.drive_next_auto_item(&id, false);
+                } else if !started_local && self.can_admit_local_file_speech(&engine) {
+                    progressed |= self.drive_next_auto_item(&id, false);
+                    started_local = true;
                 }
-            });
-            if let Some(id) = next_id {
-                progressed |= self.drive_next_auto_item(&id, false);
             }
         }
         progressed
@@ -1834,6 +1835,63 @@ impl KoeRuntime {
         if let Err(error) = self.try_start_live_summary(&id) {
             self.set_error(error);
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BatchAsrRoute {
+    pub endpoint: String,
+    pub model: String,
+    pub mode: AsrTransportMode,
+}
+
+pub(crate) fn resolve_batch_asr_route(cfg: &ProviderConfiguration) -> BatchAsrRoute {
+    if cfg.asr_provider == CloudAsrProvider::DeepSeek {
+        return BatchAsrRoute {
+            endpoint: cfg.asr_endpoint.clone(),
+            model: String::new(),
+            mode: AsrTransportMode::DeepSeekHttp,
+        };
+    }
+
+    let raw_model = cfg.asr_model.trim();
+    let effective_model = if raw_model.is_empty() {
+        DEFAULT_ASR_MODEL
+    } else {
+        raw_model
+    };
+    if effective_model == DEFAULT_ASR_MODEL || effective_model == QWEN_MESSAGE_ASR_MODEL {
+        let canonical_ws = ProviderConfiguration::default_asr_endpoint(
+            CloudAsrProvider::Qwen,
+            effective_model,
+            &cfg.qwen_workspace_id,
+        );
+        if cfg.asr_endpoint.trim() == canonical_ws {
+            return BatchAsrRoute {
+                endpoint: ProviderConfiguration::default_asr_endpoint(
+                    CloudAsrProvider::Qwen,
+                    QWEN_FILETRANS_ASR_MODEL,
+                    &cfg.qwen_workspace_id,
+                ),
+                model: QWEN_FILETRANS_ASR_MODEL.to_owned(),
+                mode: AsrTransportMode::DashScopeFiletransHttp,
+            };
+        }
+    }
+
+    let mode = match effective_model {
+        QWEN_FLASH_ASR_MODEL => AsrTransportMode::DashScopeFlashHttp,
+        QWEN_FILETRANS_ASR_MODEL => AsrTransportMode::DashScopeFiletransHttp,
+        _ => AsrTransportMode::DashScopeWebSocket,
+    };
+    BatchAsrRoute {
+        endpoint: cfg.asr_endpoint.clone(),
+        model: if raw_model.is_empty() {
+            DEFAULT_ASR_MODEL.to_owned()
+        } else {
+            cfg.asr_model.clone()
+        },
+        mode,
     }
 }
 

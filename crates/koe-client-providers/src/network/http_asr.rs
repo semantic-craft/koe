@@ -629,12 +629,19 @@ async fn submit_filetrans_task(
     Ok(task_id)
 }
 
+const FILETRANS_NO_SPEECH_CODE: &str = "SUCCESS_WITH_NO_VALID_FRAGMENT";
+
+enum FiletransPollOutcome {
+    TranscriptionUrl(String),
+    NoSpeech,
+}
+
 async fn poll_filetrans_task(
     client: &reqwest::Client,
     origin: &str,
     api_key: &str,
     task_id: &str,
-) -> Result<String, String> {
+) -> Result<FiletransPollOutcome, String> {
     let poll_url = format!("{origin}/api/v1/tasks/{task_id}");
     let mut poll_delay = Duration::from_millis(250);
     loop {
@@ -669,8 +676,11 @@ async fn poll_filetrans_task(
                 {
                     let code = poll_json
                         .pointer("/output/results/0/code")
-                        .and_then(Value::as_str)
-                        .unwrap_or(sub_status);
+                        .and_then(Value::as_str);
+                    if code == Some(FILETRANS_NO_SPEECH_CODE) {
+                        return Ok(FiletransPollOutcome::NoSpeech);
+                    }
+                    let code = code.unwrap_or(sub_status);
                     let safe_code: String = code
                         .chars()
                         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -688,7 +698,13 @@ async fn poll_filetrans_task(
                 .into_iter()
                 .find_map(|ptr| poll_json.pointer(ptr).and_then(Value::as_str))
                 .ok_or("Qwen 异步转写已完成，但未返回结果链接")?;
-                return Ok(url.to_owned());
+                return Ok(FiletransPollOutcome::TranscriptionUrl(url.to_owned()));
+            }
+            Some("FAILED")
+                if poll_json.pointer("/output/code").and_then(Value::as_str)
+                    == Some(FILETRANS_NO_SPEECH_CODE) =>
+            {
+                return Ok(FiletransPollOutcome::NoSpeech);
             }
             Some("FAILED" | "CANCELED" | "UNKNOWN") => {
                 let code = poll_json
@@ -761,7 +777,14 @@ pub(super) async fn transcribe_qwen_filetrans(
     let oss_url = upload_wav_to_oss(&client, policy, pcm16).await?;
     let task_id = submit_filetrans_task(&client, config, &oss_url).await?;
     let transcription_url =
-        poll_filetrans_task(&client, &origin, &config.api_key, &task_id).await?;
+        match poll_filetrans_task(&client, &origin, &config.api_key, &task_id).await? {
+            FiletransPollOutcome::TranscriptionUrl(url) => url,
+            FiletransPollOutcome::NoSpeech => {
+                return Ok(ProviderOutput::Transcript {
+                    segments: Vec::new(),
+                });
+            }
+        };
     let result_url = validate_remote_http_url_parsed(&transcription_url, allow_loopback_http)?;
     let dl_json = fetch_unauthenticated_json(&client, &result_url).await?;
     let segments = parse_filetrans_transcript(&dl_json, duration_ms);
