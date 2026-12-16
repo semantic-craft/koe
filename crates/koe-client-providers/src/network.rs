@@ -673,10 +673,19 @@ fn remap_transcript_segments(plan: &SilenceSqueezePlan, segments: &mut [Transcri
     }
 }
 
+const fn should_squeeze_cloud_pcm16(mode: AsrTransportMode) -> bool {
+    !matches!(mode, AsrTransportMode::DashScopeFiletransHttp)
+}
+
 async fn execute(config: ProviderConfig, task: ProviderTask) -> Result<ProviderOutput, String> {
     match task {
         ProviderTask::TranscribePcm16 { pcm16 } => {
-            let PreparedCloudAudio { pcm16, plan } = squeeze_cloud_pcm16(pcm16).await?;
+            let (pcm16, plan) = if should_squeeze_cloud_pcm16(config.asr_mode) {
+                let prepared = squeeze_cloud_pcm16(pcm16).await?;
+                (prepared.pcm16, Some(prepared.plan))
+            } else {
+                (pcm16, None)
+            };
             let mut output = match config.asr_mode {
                 AsrTransportMode::DashScopeWebSocket => asr::transcribe(&config, &pcm16).await?,
                 AsrTransportMode::DashScopeFlashHttp => {
@@ -689,8 +698,8 @@ async fn execute(config: ProviderConfig, task: ProviderTask) -> Result<ProviderO
                     http_asr::transcribe_deepseek(&config, pcm16).await?
                 }
             };
-            if let ProviderOutput::Transcript { segments } = &mut output {
-                remap_transcript_segments(&plan, segments);
+            if let (Some(plan), ProviderOutput::Transcript { segments }) = (&plan, &mut output) {
+                remap_transcript_segments(plan, segments);
             }
             Ok(output)
         }
@@ -846,5 +855,19 @@ mod tests {
         );
         assert_eq!(segments[1].start_ms, (speech_ms + pause_ms) as u64);
         assert_eq!(segments[1].end_ms, (speech_ms * 2 + pause_ms) as u64);
+    }
+
+    #[test]
+    fn should_squeeze_cloud_pcm16_bypasses_only_dashscope_filetrans() {
+        assert!(!should_squeeze_cloud_pcm16(
+            AsrTransportMode::DashScopeFiletransHttp
+        ));
+        assert!(should_squeeze_cloud_pcm16(
+            AsrTransportMode::DashScopeWebSocket
+        ));
+        assert!(should_squeeze_cloud_pcm16(
+            AsrTransportMode::DashScopeFlashHttp
+        ));
+        assert!(should_squeeze_cloud_pcm16(AsrTransportMode::DeepSeekHttp));
     }
 }

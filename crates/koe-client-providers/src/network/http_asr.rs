@@ -1258,10 +1258,11 @@ mod tests {
     }
 
     #[test]
-    fn qwen_filetrans_http_squeezes_five_minute_audio_injects_vocab_and_remaps_zero_drift() {
+    fn qwen_filetrans_http_bypasses_silence_squeeze_injects_vocab_and_preserves_timestamps() {
         use std::io::Write;
         let (pcm16, expected_spans) = five_minute_35_percent_speech_pcm16();
         let orig_wav_bytes = pcm16.len() + 44;
+        let server_spans = expected_spans.clone();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let origin = format!("http://{}", listener.local_addr().expect("addr"));
@@ -1344,13 +1345,13 @@ mod tests {
 
             let (mut s5, _) = listener.accept().expect("result");
             let (_h5, _) = read_http_request(&mut s5);
-            let sentences: Vec<Value> = (0..10u64)
-                .map(|i| {
-                    let sq_start = i * 11_000;
-                    let sq_end = sq_start + 10_500;
+            let sentences: Vec<Value> = server_spans
+                .iter()
+                .enumerate()
+                .map(|(i, &(orig_start, orig_end))| {
                     json!({
-                        "begin_time": sq_start,
-                        "end_time": sq_end,
+                        "begin_time": orig_start,
+                        "end_time": orig_end,
                         "text": format!("ft-utterance-{i}"),
                         "speaker_id": 1
                     })
@@ -1392,11 +1393,9 @@ mod tests {
 
         let event = wait_http_pool(&mut pool);
         let uploaded_wav_len = server.join().expect("server");
-        let reduction = 1.0 - (uploaded_wav_len as f64 / orig_wav_bytes as f64);
-        assert!(
-            reduction >= 0.55,
-            "expected >= 55% Filetrans WAV reduction, got {:.2}% (uploaded={uploaded_wav_len}, orig={orig_wav_bytes})",
-            reduction * 100.0
+        assert_eq!(
+            uploaded_wav_len, orig_wav_bytes,
+            "Filetrans must bypass client silence squeeze and upload original WAV"
         );
 
         let ProviderOutput::Transcript { segments } = event.result.expect("transcript") else {
