@@ -620,6 +620,111 @@ class IosDeliveryDomainTest(unittest.TestCase):
             with self.assertRaises(ios_delivery.DeliveryError):
                 ios_delivery.verify_ios_ipa(ipa, repo_root=REPO_ROOT)
 
+        enc_ipa = self.sandbox / "encrypted.ipa"
+        raw = bytearray(make_ipa_bytes())
+        cd_idx = raw.rfind(b"PK\x01\x02")
+        raw[6] |= 0x01
+        raw[cd_idx + 8] |= 0x01
+        enc_ipa.write_bytes(bytes(raw))
+        with self.assertRaisesRegex(ios_delivery.DeliveryError, "failed extracting|invalid .ipa"):
+            ios_delivery.verify_ios_ipa(enc_ipa, repo_root=REPO_ROOT)
+
+        bomb_ipa = self.sandbox / "bomb.ipa"
+        bomb_ipa.write_bytes(make_ipa_bytes(extra_entries=[("Payload/Koe.app/big.bin", b"A" * 1024, stat.S_IFREG | 0o644)]))
+        with zipfile.ZipFile(bomb_ipa, "r") as zf:
+            with self.assertRaisesRegex(ios_delivery.DeliveryError, "maximum extracted size"):
+                ios_delivery._extract_safe_ipa(zf, self.sandbox / "bomb_out", max_total_bytes=256)
+
+    def test_verify_app_strict_otool_codesign_and_version_boundaries(self) -> None:
+        spaced_repo = self.sandbox / "koe (copy)" / "repo"
+        spaced_repo.mkdir(parents=True)
+        app_dir = self.sandbox / "Strict.app"
+        app_dir.mkdir()
+        with open(app_dir / "Info.plist", "wb") as fh:
+            plistlib.dump(
+                {
+                    "CFBundleIdentifier": "com.semanticcraft.koe.ios",
+                    "CFBundleExecutable": "Koe",
+                    "CFBundleShortVersionString": "2.8.3",
+                    "CFBundleVersion": "21",
+                },
+                fh,
+            )
+        (app_dir / "Koe").write_bytes(MACHO_ARM64_MAGIC)
+        bdir = self.sandbox / "strict-bin"
+        bdir.mkdir()
+        lipo = bdir / "lipo"
+        lipo.write_text("#!/bin/sh\necho 'Non-fat file: Koe is architecture: arm64'\n", encoding="utf-8")
+        lipo.chmod(0o755)
+        otool = bdir / "otool"
+        otool.write_text(
+            f"#!/bin/sh\necho 'Koe:'\necho '\t{spaced_repo}/target/ios/device/libkoe_host_api.dylib (compatibility version 1.0.0)'\n",
+            encoding="utf-8",
+        )
+        otool.chmod(0o755)
+        cs_missing_team = bdir / "cs-missing-team"
+        cs_missing_team.write_text(
+            "#!/bin/sh\nif [ \"$1\" = '-dvvv' ]; then echo 'Identifier=com.semanticcraft.koe.ios' >&2; echo 'Authority=Self' >&2; fi\n",
+            encoding="utf-8",
+        )
+        cs_missing_team.chmod(0o755)
+        cs_wrong_id = bdir / "cs-wrong-id"
+        cs_wrong_id.write_text(
+            "#!/bin/sh\nif [ \"$1\" = '-dvvv' ]; then echo 'Identifier=com.wrong.id' >&2; echo 'Authority=Apple Development' >&2; echo 'TeamIdentifier=LQAVR62TK2' >&2; fi\n",
+            encoding="utf-8",
+        )
+        cs_wrong_id.chmod(0o755)
+        otool_ok = bdir / "otool-ok"
+        otool_ok.write_text("#!/bin/sh\necho 'Koe:'\necho '\t/usr/lib/libc++.1.dylib (compatibility version 1.0.0)'\n", encoding="utf-8")
+        otool_ok.chmod(0o755)
+
+        with self.assertRaisesRegex(ios_delivery.DeliveryError, "forbidden dynamic dependencies"):
+            ios_delivery.verify_ios_app_bundle(
+                app_dir,
+                repo_root=spaced_repo,
+                team_id="LQAVR62TK2",
+                require_macho=True,
+                codesign_bin=str(cs_missing_team),
+                otool_bin=str(otool),
+                lipo_bin=str(lipo),
+            )
+        with self.assertRaisesRegex(ios_delivery.DeliveryError, "missing TeamIdentifier"):
+            ios_delivery.verify_ios_app_bundle(
+                app_dir,
+                repo_root=spaced_repo,
+                team_id="LQAVR62TK2",
+                require_macho=True,
+                codesign_bin=str(cs_missing_team),
+                otool_bin=str(otool_ok),
+                lipo_bin=str(lipo),
+            )
+        with self.assertRaisesRegex(ios_delivery.DeliveryError, "Identifier mismatch"):
+            ios_delivery.verify_ios_app_bundle(
+                app_dir,
+                repo_root=spaced_repo,
+                team_id="LQAVR62TK2",
+                require_macho=True,
+                codesign_bin=str(cs_wrong_id),
+                otool_bin=str(otool_ok),
+                lipo_bin=str(lipo),
+            )
+
+        bad_ver_app = self.sandbox / "BadVer.app"
+        bad_ver_app.mkdir()
+        with open(bad_ver_app / "Info.plist", "wb") as fh:
+            plistlib.dump(
+                {
+                    "CFBundleIdentifier": "com.semanticcraft.koe.ios",
+                    "CFBundleExecutable": "Koe",
+                    "CFBundleShortVersionString": "2.8.3/../evil",
+                    "CFBundleVersion": "21",
+                },
+                fh,
+            )
+        (bad_ver_app / "Koe").write_bytes(MACHO_ARM64_MAGIC)
+        with self.assertRaisesRegex(ios_delivery.DeliveryError, "invalid CFBundleShortVersionString"):
+            ios_delivery.verify_ios_app_bundle(bad_ver_app, repo_root=REPO_ROOT)
+
     def test_materialize_asc_key_hides_secrets_and_enforces_modes(self) -> None:
         bad_envs = (
             {"ASC_ISSUER_ID": SECRET_ISSUER_ID, "ASC_KEY_ID": "bad/key!", "ASC_PRIVATE_KEY_B64": SECRET_KEY_B64},
@@ -669,6 +774,7 @@ class IosDeliveryDomainTest(unittest.TestCase):
         self.assertIs(int_data["testFlightInternalTestingOnly"], True)
 
         self.assertIn("Unlock Hermes Pro", ios_delivery.classify_devicectl_error("The device is locked.", device_name="Hermes Pro") or "")
+        self.assertIn("provisioning profile", ios_delivery.classify_devicectl_error("Device is unlocked; invalid provisioning profile") or "")
         self.assertIn("Developer Mode", ios_delivery.classify_devicectl_error("Developer Mode is disabled") or "")
         self.assertIn("Trust This Computer", ios_delivery.classify_devicectl_error("Device is not paired with host") or "")
         self.assertIn("--list-devices", ios_delivery.classify_devicectl_error("Connection timed out (unavailable)") or "")
@@ -776,6 +882,7 @@ class IosDeliveryScriptsTest(unittest.TestCase):
             "KOE_WITH_SECRETS_BIN": str(self.with_secrets_bin),
             "KOE_IOS_DERIVED_DATA": str(self.sandbox / "derived"),
             "KOE_IOS_PROJECT_DIR": str(self.sandbox / "proj"),
+            "KOE_IOS_LOCK_DIR": str(self.sandbox / "lock"),
             "KOE_IOS_TEMP_DIR": str(self.temp_dir),
             "KOE_IOS_RELEASE_TEMP_DIR": str(self.temp_dir),
             "KOE_FAKE_ASC_ISSUER_ID": SECRET_ISSUER_ID,
@@ -878,6 +985,40 @@ class IosDeliveryScriptsTest(unittest.TestCase):
         ok_proc = self._run_install("--app", str(app_src), "--dry-run")
         self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "immutable")
+
+        self._write_devices(
+            [
+                make_device_entry(
+                    identifier="UUID-DASH",
+                    udid="UDID-DASH",
+                    name="-dashphone",
+                    transport_type="wired",
+                )
+            ]
+        )
+        dash_proc = self._run_install("--app", str(app_src), "--dry-run", "--device", "-dashphone")
+        self.assertEqual(dash_proc.returncode, 0, dash_proc.stderr)
+        self.assertIn("-dashphone", dash_proc.stdout)
+
+        non_macho_app = self.sandbox / "src" / "Script.app"
+        non_macho_app.mkdir(parents=True)
+        (non_macho_app / "Info.plist").write_bytes((app_src / "Info.plist").read_bytes())
+        (non_macho_app / "Koe").write_bytes(b"#!/bin/sh\necho fake\n")
+        nm_proc = self._run_install("--app", str(non_macho_app), "--dry-run")
+        self.assertNotEqual(nm_proc.returncode, 0)
+        self.assertIn("expected Mach-O", nm_proc.stderr)
+
+        self._write_devices(
+            [
+                make_device_entry(
+                    identifier="UUID-HERMES-PRO",
+                    udid="00008160-00045CAC3A90000A",
+                    name="Hermes Pro",
+                    transport_type="localNetwork",
+                    tunnel_state="disconnected",
+                ),
+            ]
+        )
 
         bad_envs = (
             {"KOE_TEST_ADHOC": "1"},
@@ -1014,13 +1155,50 @@ class IosDeliveryScriptsTest(unittest.TestCase):
         self.assertTrue((ipa_src.parent / "SHA256SUMS.txt").is_file())
 
         self.spy_log.unlink(missing_ok=True)
-        val_proc = self._run_release("--ipa", str(ipa_src), "--validate-only", "--output-dir", str(self.sandbox / "val_dist"))
+        val_proc = self._run_release(
+            "--ipa",
+            str(ipa_src),
+            "--validate-only",
+            "--output-dir",
+            str(self.sandbox / "val_dist"),
+            include_asc=False,
+            extra={
+                "ASC_ISSUER_ID": f"  {SECRET_ISSUER_ID}\n",
+                "ASC_KEY_ID": f"\t{SECRET_KEY_ID} ",
+                "ASC_PRIVATE_KEY_B64": f"\n{SECRET_KEY_B64}\n",
+            },
+        )
         self.assertEqual(val_proc.returncode, 0, val_proc.stderr)
         altool_val = [c for c in self._read_spy() if c[:2] == ["xcrun", "altool"]]
         self.assertEqual(len(altool_val), 1)
         self.assertIn("--validate-app", altool_val[0])
         self.assertNotIn("--upload-package", altool_val[0])
+        self.assertEqual(altool_val[0][altool_val[0].index("--api-key") + 1], SECRET_KEY_ID)
+        self.assertEqual(altool_val[0][altool_val[0].index("--api-issuer") + 1], SECRET_ISSUER_ID)
         self._assert_clean_temp_and_no_secret_leak(val_proc)
+
+        non_macho_ipa = self.sandbox / "non_macho.ipa"
+        non_macho_ipa.write_bytes(make_ipa_bytes(macho=False))
+        nm_ipa_proc = self._run_release("--ipa", str(non_macho_ipa), "--dry-run", "--output-dir", str(self.sandbox / "nm_out"))
+        self.assertNotEqual(nm_ipa_proc.returncode, 0)
+        self.assertIn("expected Mach-O", nm_ipa_proc.stderr)
+
+        symlink_out = self.sandbox / "sym_out"
+        symlink_out.mkdir()
+        victim = self.sandbox / "victim.txt"
+        victim.write_text("KEEP\n", encoding="utf-8")
+        (symlink_out / "SHA256SUMS.txt").symlink_to(victim)
+        sym_sums_proc = self._run_release(
+            "--ipa",
+            str(ipa_src),
+            "--dry-run",
+            "--output-dir",
+            str(symlink_out),
+            include_asc=False,
+            extra={"KOE_WITH_SECRETS_BIN": "/nonexistent/with-secrets"},
+        )
+        self.assertNotEqual(sym_sums_proc.returncode, 0)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
 
         self.spy_log.unlink(missing_ok=True)
         up_proc = self._run_release("--wait", "--output-dir", str(self.sandbox / "up_dist"))

@@ -12,16 +12,19 @@ import os
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
-import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 from xml.parsers.expat import ExpatError
 import zipfile
+import zlib
 
 DEFAULT_BUNDLE_ID = "com.semanticcraft.koe.ios"
 DEFAULT_PREFERRED_DEVICE = "Hermes Pro"
+MAX_IPA_ENTRIES = 10_000
+MAX_IPA_TOTAL_BYTES = 1024 * 1024 * 1024
+IPA_COPY_CHUNK_BYTES = 256 * 1024
 
 MACHO_MAGICS = frozenset(
     {
@@ -41,6 +44,7 @@ ASC_ISSUER_ID_RE = re.compile(
     r"^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[A-Za-z0-9]{6,20})$"
 )
 TEAM_ID_RE = re.compile(r"^[A-Za-z0-9]{6,20}$")
+VERSION_STR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 PEM_BEGIN = "-----BEGIN PRIVATE KEY-----"
 PEM_END = "-----END PRIVATE KEY-----"
 
@@ -323,7 +327,7 @@ def _check_macho_and_linkage(
     for raw_line in otool_proc.stdout.splitlines():
         if not raw_line[:1].isspace():
             continue
-        dylib_path = raw_line.strip().split(" (", 1)[0].strip()
+        dylib_path = raw_line.strip().rsplit(" (", 1)[0].strip()
         if not dylib_path:
             continue
         if (
@@ -343,7 +347,13 @@ def _check_macho_and_linkage(
         )
 
 
-def _check_codesign(app_path: Path, *, codesign_bin: str, team_id: str | None) -> None:
+def _check_codesign(
+    app_path: Path,
+    *,
+    codesign_bin: str,
+    bundle_id: str,
+    team_id: str | None,
+) -> None:
     verify_proc = _run_tool(
         [codesign_bin, "--verify", "--deep", "--strict", str(app_path)],
         tool_label="codesign",
@@ -362,15 +372,27 @@ def _check_codesign(app_path: Path, *, codesign_bin: str, team_id: str | None) -
     if not re.search(r"^Authority=\S", details, re.M):
         raise DeliveryError(f"signed bundle missing Authority metadata: {app_path}")
 
+    ident_match = re.search(r"^Identifier=(.+)$", details, re.M)
+    if not ident_match:
+        raise DeliveryError(f"signed bundle missing Identifier metadata: {app_path}")
+    actual_ident = ident_match.group(1).strip()
+    if actual_ident != bundle_id:
+        raise DeliveryError(
+            f"signed bundle Identifier mismatch: expected {bundle_id!r}, got {actual_ident!r}"
+        )
+
     team_match = re.search(r"^TeamIdentifier=(.+)$", details, re.M)
-    if team_match:
-        actual_team = team_match.group(1).strip()
-        if not actual_team or actual_team.lower() == "not set":
-            raise DeliveryError(f"signed bundle has unset TeamIdentifier: {app_path}")
-        if team_id and actual_team != team_id:
-            raise DeliveryError(
-                f"bundle TeamIdentifier mismatch: expected {team_id!r}, got {actual_team!r}"
-            )
+    if not team_match:
+        if team_id:
+            raise DeliveryError(f"signed bundle missing TeamIdentifier metadata: {app_path}")
+        return
+    actual_team = team_match.group(1).strip()
+    if not actual_team or actual_team.lower() == "not set":
+        raise DeliveryError(f"signed bundle has unset TeamIdentifier: {app_path}")
+    if team_id and actual_team != team_id:
+        raise DeliveryError(
+            f"bundle TeamIdentifier mismatch: expected {team_id!r}, got {actual_team!r}"
+        )
 
 
 def _non_empty_plist_str(plist: Mapping[str, object], key: str, source: Path) -> str:
@@ -423,6 +445,12 @@ def verify_ios_app_bundle(
         raise DeliveryError(f"invalid CFBundleExecutable {executable!r} in {info_plist}")
     short_version = _non_empty_plist_str(plist, "CFBundleShortVersionString", info_plist)
     build_number = _non_empty_plist_str(plist, "CFBundleVersion", info_plist)
+    if not VERSION_STR_RE.fullmatch(short_version) or ".." in short_version:
+        raise DeliveryError(
+            f"invalid CFBundleShortVersionString {short_version!r} in {info_plist}"
+        )
+    if not VERSION_STR_RE.fullmatch(build_number) or ".." in build_number:
+        raise DeliveryError(f"invalid CFBundleVersion {build_number!r} in {info_plist}")
 
     raw_non_exempt = plist.get("ITSAppUsesNonExemptEncryption")
     if raw_non_exempt is not None and not isinstance(raw_non_exempt, bool):
@@ -455,6 +483,7 @@ def verify_ios_app_bundle(
     _check_codesign(
         app_path,
         codesign_bin=codesign_bin or os.environ.get("KOE_CODESIGN_BIN") or "codesign",
+        bundle_id=actual_bundle_id,
         team_id=team_id,
     )
 
@@ -486,9 +515,21 @@ def _validate_zip_entry(info: zipfile.ZipInfo) -> PurePosixPath:
     return posix
 
 
-def _extract_safe_ipa(zf: zipfile.ZipFile, dest_root: Path) -> None:
+def _extract_safe_ipa(
+    zf: zipfile.ZipFile,
+    dest_root: Path,
+    *,
+    max_entries: int = MAX_IPA_ENTRIES,
+    max_total_bytes: int = MAX_IPA_TOTAL_BYTES,
+) -> None:
     resolved_root = dest_root.resolve()
-    for info in zf.infolist():
+    entries = zf.infolist()
+    if len(entries) > max_entries:
+        raise DeliveryError(
+            f".ipa archive exceeds maximum entry limit ({len(entries)} > {max_entries})"
+        )
+    total_written = 0
+    for info in entries:
         rel = _validate_zip_entry(info)
         if not rel.parts:
             continue
@@ -508,8 +549,19 @@ def _extract_safe_ipa(zf: zipfile.ZipFile, dest_root: Path) -> None:
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, perm)
         try:
             with os.fdopen(fd, "wb") as out_fh, zf.open(info, "r") as in_fh:
-                shutil.copyfileobj(in_fh, out_fh)
-        except OSError as exc:
+                while True:
+                    chunk = in_fh.read(IPA_COPY_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total_written += len(chunk)
+                    if total_written > max_total_bytes:
+                        raise DeliveryError(
+                            f".ipa archive exceeds maximum extracted size ({max_total_bytes} bytes)"
+                        )
+                    out_fh.write(chunk)
+        except (OSError, RuntimeError, NotImplementedError, EOFError, zlib.error, zipfile.BadZipFile) as exc:
+            if isinstance(exc, DeliveryError):
+                raise
             raise DeliveryError(f"failed extracting {info.filename!r}: {exc}") from exc
 
 
@@ -535,7 +587,16 @@ def verify_ios_ipa(
         try:
             with zipfile.ZipFile(ipa_path, "r") as zf:
                 _extract_safe_ipa(zf, tmp_root)
-        except (OSError, zipfile.BadZipFile, ValueError) as exc:
+        except (
+            OSError,
+            zipfile.BadZipFile,
+            zipfile.LargeZipFile,
+            ValueError,
+            RuntimeError,
+            NotImplementedError,
+            EOFError,
+            zlib.error,
+        ) as exc:
             if isinstance(exc, DeliveryError):
                 raise
             raise DeliveryError(f"invalid .ipa archive {ipa_path}: {exc}") from exc
@@ -723,7 +784,7 @@ def classify_devicectl_error(log_text: str, *, device_name: str | None = None) -
     target = device_name.strip() if device_name and device_name.strip() else "the target iOS device"
     lowered = log_text.lower()
 
-    if any(tok in lowered for tok in ("device is locked", "passcode", "must be unlocked", "locked")):
+    if re.search(r"\b(?:device is locked|passcode|must be unlocked|locked)\b", lowered):
         return f"Unlock {target} (enter passcode) and keep the screen awake, then retry."
     if any(tok in lowered for tok in ("developer mode", "developermode")):
         return (

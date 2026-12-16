@@ -174,8 +174,18 @@ resolve_with_secrets() {
   exit 1
 }
 
+trim_ws() {
+  local raw="$1"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  printf '%s' "$raw"
+}
+
 if [[ "$USE_ASC_AUTH" -eq 1 && "$LIST_DEVICES" -eq 0 ]]; then
-  if [[ -z "${ASC_ISSUER_ID:-}" || -z "${ASC_KEY_ID:-}" || -z "${ASC_PRIVATE_KEY_B64:-}" ]]; then
+  ASC_ISSUER_ID="$(trim_ws "${ASC_ISSUER_ID:-}")"
+  ASC_KEY_ID="$(trim_ws "${ASC_KEY_ID:-}")"
+  ASC_PRIVATE_KEY_B64="$(trim_ws "${ASC_PRIVATE_KEY_B64:-}")"
+  if [[ -z "$ASC_ISSUER_ID" || -z "$ASC_KEY_ID" || -z "$ASC_PRIVATE_KEY_B64" ]]; then
     if [[ "${KOE_IOS_WITH_SECRETS_REEXEC:-0}" == "1" ]]; then
       echo "error: required ASC_* environment variables missing after with-secrets re-exec" >&2
       exit 1
@@ -185,6 +195,7 @@ if [[ "$USE_ASC_AUTH" -eq 1 && "$LIST_DEVICES" -eq 0 ]]; then
     exec "$ws_bin" --keys ASC_ISSUER_ID,ASC_KEY_ID,ASC_PRIVATE_KEY_B64 -- \
       "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
   fi
+  export ASC_ISSUER_ID ASC_KEY_ID ASC_PRIVATE_KEY_B64
 fi
 
 [[ -f "$IOS_DELIVERY_PY" ]] || { echo "error: missing helper: $IOS_DELIVERY_PY" >&2; exit 1; }
@@ -196,10 +207,14 @@ STAGING="$(mktemp -d "${TEMP_ROOT%/}/koe-ios-install.XXXXXX")"
 chmod 700 "$STAGING"
 : > "$STAGING/.metadata_never_index"
 
+BUILD_LOCK_DIR=""
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
   set +e
+  if [[ -n "${BUILD_LOCK_DIR:-}" && -d "$BUILD_LOCK_DIR" ]]; then
+    rm -rf "$BUILD_LOCK_DIR" || true
+  fi
   if [[ -n "${STAGING:-}" && -e "$STAGING" ]]; then
     rm -rf "$STAGING" || status=1
   fi
@@ -208,6 +223,33 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+acquire_build_lock() {
+  local lock_parent="${KOE_IOS_LOCK_DIR:-$ROOT/build}"
+  mkdir -p "$lock_parent"
+  local lock_dir="$lock_parent/.koe-ios-build.lock"
+  if mkdir "$lock_dir" 2>/dev/null; then
+    printf '%s\n' "$$" > "$lock_dir/pid"
+    BUILD_LOCK_DIR="$lock_dir"
+    return 0
+  fi
+  local holder_pid=""
+  if [[ -f "$lock_dir/pid" ]]; then
+    holder_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+  fi
+  if [[ -n "$holder_pid" && "$holder_pid" =~ ^[0-9]+$ ]] && kill -0 "$holder_pid" 2>/dev/null; then
+    echo "error: another iOS build is in progress (pid $holder_pid, lock: $lock_dir)" >&2
+    exit 1
+  fi
+  rm -rf "$lock_dir"
+  if mkdir "$lock_dir" 2>/dev/null; then
+    printf '%s\n' "$$" > "$lock_dir/pid"
+    BUILD_LOCK_DIR="$lock_dir"
+    return 0
+  fi
+  echo "error: failed acquiring iOS build lock at $lock_dir" >&2
+  exit 1
+}
 
 if [[ "$LIST_DEVICES" -eq 1 ]]; then
   devices_json="$STAGING/devices.json"
@@ -232,6 +274,7 @@ fi
 SOURCE_APP="$APP_INPUT"
 if [[ -z "$SOURCE_APP" ]]; then
   if [[ "$SKIP_BUILD" -eq 0 ]]; then
+    acquire_build_lock
     if [[ "$SKIP_RUST" -eq 0 ]]; then
       [[ -x "$BUILD_NATIVE_SCRIPT" ]] || {
         echo "error: missing executable build-native script: $BUILD_NATIVE_SCRIPT" >&2
@@ -282,8 +325,7 @@ verify_args=(
   --bundle-id "$BUNDLE_ID"
   --team-id "$TEAM_ID"
 )
-if [[ "${KOE_IOS_REQUIRE_MACHO:-}" == "1" ]] || \
-   [[ "${KOE_IOS_REQUIRE_MACHO:-}" != "0" && "$SKIP_BUILD" -eq 0 && -z "$APP_INPUT" ]]; then
+if [[ "${KOE_IOS_REQUIRE_MACHO:-1}" != "0" ]]; then
   verify_args+=(--require-macho)
 fi
 
@@ -306,11 +348,11 @@ devices_json="$STAGING/devices.json"
 
 select_args=(
   select-device
-  --devices-json "$devices_json"
-  --preferred-name "$DEFAULT_DEVICE"
+  "--devices-json=$devices_json"
+  "--preferred-name=$DEFAULT_DEVICE"
 )
 if [[ -n "$REQUESTED_DEVICE" ]]; then
-  select_args+=(--requested "$REQUESTED_DEVICE")
+  select_args+=("--requested=$REQUESTED_DEVICE")
 elif [[ "$DRY_RUN" -eq 1 ]]; then
   select_args+=(--allow-missing)
 fi

@@ -8,7 +8,7 @@ IOS_DELIVERY_PY="$ROOT/scripts/lib/ios_delivery.py"
 TEAM_ID="${TEAM_ID:-LQAVR62TK2}"
 BUNDLE_ID="com.semanticcraft.koe.ios"
 SCHEME="KoeiOSApp"
-DERIVED_DATA="${KOE_IOS_DERIVED_DATA:-$ROOT/build/ios}"
+DERIVED_DATA="${KOE_IOS_DERIVED_DATA:-$ROOT/build/ios-release}"
 XCODEPROJ_DIR="${KOE_IOS_PROJECT_DIR:-$ROOT/platforms/ios}"
 BUILD_NATIVE_SCRIPT="${KOE_IOS_BUILD_NATIVE_SCRIPT:-$ROOT/platforms/ios/build-native.sh}"
 
@@ -151,13 +151,23 @@ resolve_with_secrets() {
   exit 1
 }
 
+trim_ws() {
+  local raw="$1"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  printf '%s' "$raw"
+}
+
 NEEDS_ASC=0
 if [[ -z "$IPA_INPUT" || "$DRY_RUN" -eq 0 ]]; then
   NEEDS_ASC=1
 fi
 
 if [[ "$NEEDS_ASC" -eq 1 ]]; then
-  if [[ -z "${ASC_ISSUER_ID:-}" || -z "${ASC_KEY_ID:-}" || -z "${ASC_PRIVATE_KEY_B64:-}" ]]; then
+  ASC_ISSUER_ID="$(trim_ws "${ASC_ISSUER_ID:-}")"
+  ASC_KEY_ID="$(trim_ws "${ASC_KEY_ID:-}")"
+  ASC_PRIVATE_KEY_B64="$(trim_ws "${ASC_PRIVATE_KEY_B64:-}")"
+  if [[ -z "$ASC_ISSUER_ID" || -z "$ASC_KEY_ID" || -z "$ASC_PRIVATE_KEY_B64" ]]; then
     if [[ "${KOE_IOS_WITH_SECRETS_REEXEC:-0}" == "1" ]]; then
       echo "error: required ASC_* environment variables missing after with-secrets re-exec" >&2
       exit 1
@@ -167,6 +177,7 @@ if [[ "$NEEDS_ASC" -eq 1 ]]; then
     exec "$ws_bin" --keys ASC_ISSUER_ID,ASC_KEY_ID,ASC_PRIVATE_KEY_B64 -- \
       "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}
   fi
+  export ASC_ISSUER_ID ASC_KEY_ID ASC_PRIVATE_KEY_B64
 fi
 
 [[ -f "$IOS_DELIVERY_PY" ]] || { echo "error: missing helper: $IOS_DELIVERY_PY" >&2; exit 1; }
@@ -180,10 +191,21 @@ STAGING="$(mktemp -d "${TEMP_ROOT%/}/koe-ios-release.XXXXXX")"
 chmod 700 "$STAGING"
 : > "$STAGING/.metadata_never_index"
 
+BUILD_LOCK_DIR=""
+PENDING_TMP_FILES=()
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
   set +e
+  local tmp_file
+  for tmp_file in ${PENDING_TMP_FILES[@]+"${PENDING_TMP_FILES[@]}"}; do
+    if [[ -n "$tmp_file" && ( -e "$tmp_file" || -L "$tmp_file" ) ]]; then
+      rm -f "$tmp_file" || true
+    fi
+  done
+  if [[ -n "${BUILD_LOCK_DIR:-}" && -d "$BUILD_LOCK_DIR" ]]; then
+    rm -rf "$BUILD_LOCK_DIR" || true
+  fi
   if [[ -n "${STAGING:-}" && -e "$STAGING" ]]; then
     rm -rf "$STAGING" || status=1
   fi
@@ -193,6 +215,33 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+acquire_build_lock() {
+  local lock_parent="${KOE_IOS_LOCK_DIR:-$ROOT/build}"
+  mkdir -p "$lock_parent"
+  local lock_dir="$lock_parent/.koe-ios-build.lock"
+  if mkdir "$lock_dir" 2>/dev/null; then
+    printf '%s\n' "$$" > "$lock_dir/pid"
+    BUILD_LOCK_DIR="$lock_dir"
+    return 0
+  fi
+  local holder_pid=""
+  if [[ -f "$lock_dir/pid" ]]; then
+    holder_pid="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+  fi
+  if [[ -n "$holder_pid" && "$holder_pid" =~ ^[0-9]+$ ]] && kill -0 "$holder_pid" 2>/dev/null; then
+    echo "error: another iOS build is in progress (pid $holder_pid, lock: $lock_dir)" >&2
+    exit 1
+  fi
+  rm -rf "$lock_dir"
+  if mkdir "$lock_dir" 2>/dev/null; then
+    printf '%s\n' "$$" > "$lock_dir/pid"
+    BUILD_LOCK_DIR="$lock_dir"
+    return 0
+  fi
+  echo "error: failed acquiring iOS build lock at $lock_dir" >&2
+  exit 1
+}
+
 ASC_KEY_PATH=""
 if [[ "$NEEDS_ASC" -eq 1 ]]; then
   asc_dir="$STAGING/asc"
@@ -201,8 +250,7 @@ if [[ "$NEEDS_ASC" -eq 1 ]]; then
   ASC_KEY_PATH="$(python3 "$IOS_DELIVERY_PY" materialize-asc-key --output-dir "$asc_dir")"
 fi
 
-if [[ "${KOE_IOS_REQUIRE_MACHO:-}" == "1" ]] || \
-   [[ "${KOE_IOS_REQUIRE_MACHO:-}" != "0" && -z "$IPA_INPUT" ]]; then
+if [[ "${KOE_IOS_REQUIRE_MACHO:-1}" != "0" ]]; then
   REQUIRE_MACHO=1
 else
   REQUIRE_MACHO=0
@@ -210,6 +258,7 @@ fi
 
 STAGED_IPA="$STAGING/staged.ipa"
 if [[ -z "$IPA_INPUT" ]]; then
+  acquire_build_lock
   if [[ "$SKIP_BUILD" -eq 0 ]]; then
     [[ -x "$BUILD_NATIVE_SCRIPT" ]] || {
       echo "error: missing executable build-native script: $BUILD_NATIVE_SCRIPT" >&2
@@ -347,15 +396,34 @@ upload_ipa="$STAGING/$ipa_name"
 cp "$STAGED_IPA" "$upload_ipa"
 
 publish_artifact() {
+  if [[ -L "$OUTPUT_DIR" ]]; then
+    echo "error: output directory must not be a symlink: $OUTPUT_DIR" >&2
+    exit 1
+  fi
   mkdir -p "$OUTPUT_DIR"
   OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd -P)"
   local out_ipa="$OUTPUT_DIR/$ipa_name"
+  local sums_path="$OUTPUT_DIR/SHA256SUMS.txt"
+  if [[ -L "$out_ipa" ]]; then
+    echo "error: refusing to overwrite symlinked artifact path: $out_ipa" >&2
+    exit 1
+  fi
+  if [[ -L "$sums_path" ]]; then
+    echo "error: refusing to overwrite symlinked checksum file: $sums_path" >&2
+    exit 1
+  fi
   if [[ -z "$IPA_INPUT" || ! "$IPA_INPUT" -ef "$out_ipa" ]]; then
-    local tmp_out="$OUTPUT_DIR/.${ipa_name}.tmp.$$"
+    local tmp_out
+    tmp_out="$(mktemp "$OUTPUT_DIR/.${ipa_name}.tmp.XXXXXX")"
+    PENDING_TMP_FILES+=("$tmp_out")
     cp "$upload_ipa" "$tmp_out"
     mv -f "$tmp_out" "$out_ipa"
   fi
-  (cd "$OUTPUT_DIR" && shasum -a 256 "$ipa_name" > SHA256SUMS.txt)
+  local tmp_sums
+  tmp_sums="$(mktemp "$OUTPUT_DIR/.SHA256SUMS.tmp.XXXXXX")"
+  PENDING_TMP_FILES+=("$tmp_sums")
+  (cd "$OUTPUT_DIR" && shasum -a 256 "$ipa_name") > "$tmp_sums"
+  mv -f "$tmp_sums" "$sums_path"
   PUBLISHED_IPA="$out_ipa"
 }
 
