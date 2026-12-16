@@ -52,6 +52,7 @@ python3 scripts/test_android_harness.py
 python3 scripts/test_android_app_harness.py
 python3 scripts/test_android_native_scripts.py
 python3 scripts/test_ios_harness.py
+python3 scripts/test_install_ios.py
 python3 scripts/test_mobile_e2e_verifier.py
 python3 scripts/test_run_mobile_e2e.py
 python3 scripts/test_koe_accept.py
