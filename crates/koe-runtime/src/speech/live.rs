@@ -129,6 +129,7 @@ impl SpeechState {
         &mut self,
         store: &mut ProductStore,
         root: &Path,
+        has_pending_local_window: impl Fn(&str) -> bool,
     ) -> SpeechPollOutcome {
         let mut sessions = std::mem::take(&mut self.sessions);
         let active_downloaded_sessions = sessions
@@ -265,6 +266,7 @@ impl SpeechState {
                                     .transact_record(id, |w| {
                                         if w.record(id)
                                             .is_some_and(|r| !r.aggregate.spine.is_empty())
+                                            || has_pending_local_window(id)
                                         {
                                             w.finish_transcription(&s.key)
                                         } else {
@@ -280,7 +282,9 @@ impl SpeechState {
                         } else {
                             store
                                 .transact_record(id, |w| {
-                                    if w.record(id).is_some_and(|r| !r.aggregate.spine.is_empty()) {
+                                    if w.record(id).is_some_and(|r| !r.aggregate.spine.is_empty())
+                                        || has_pending_local_window(id)
+                                    {
                                         w.finish_transcription(&s.key)
                                     } else {
                                         w.finish_transcription_no_speech(&s.key)

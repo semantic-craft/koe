@@ -486,8 +486,17 @@ impl KoeRuntime {
             preview,
             archived: record.is_archived(),
             can_trash: self.record_can_trash(record),
-            is_transcribing: record.is_transcribing(),
+            is_transcribing: self.is_record_transcribing(record),
         }
+    }
+
+    pub(crate) fn is_record_transcribing(&self, record: &RecordHeader) -> bool {
+        record.is_transcribing() || self.has_active_local_opus_window(record)
+    }
+
+    fn has_active_local_opus_window(&self, record: &RecordHeader) -> bool {
+        self.processing.has_pending_local_opus_window(record.id())
+            && !record.is_transcription_interrupted_or_failed()
     }
 
     fn record_can_trash(&self, record: &RecordHeader) -> bool {
@@ -1008,7 +1017,9 @@ impl KoeRuntime {
                 }
             })
             .collect();
+        let has_pending_local_window = self.has_active_local_opus_window(header);
         let can_retranscribe = audio.is_some()
+            && !has_pending_local_window
             && (header.is_analysis_failed()
                 || header.is_analysis_interrupted()
                 || header.is_analysis_no_speech());
@@ -1033,13 +1044,13 @@ impl KoeRuntime {
             highlights,
             audio_path: audio.map(|p| p.to_string_lossy().to_string()),
             can_retranscribe,
-            is_processing: header.is_analysis_pending(),
+            is_processing: header.is_analysis_pending() || has_pending_local_window,
             can_trash: self.record_can_trash(header),
         }
     }
 
     pub(crate) fn record_status(&self, record: &RecordHeader) -> &'static str {
-        if record.is_transcribing_pending() {
+        if record.is_transcribing_pending() || self.has_active_local_opus_window(record) {
             "转写中"
         } else if record.is_summarizing_pending() {
             "整理中"

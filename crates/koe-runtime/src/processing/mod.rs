@@ -539,6 +539,10 @@ impl ProcessingHub {
         self.local_opus_windows.get(id).copied()
     }
 
+    pub(crate) fn has_pending_local_opus_window(&self, id: &str) -> bool {
+        self.local_opus_windows.contains_key(id)
+    }
+
     fn next_auto_summarize_id(&self, store: &ProductStore) -> Option<String> {
         if self.text_provider_configured_for(store) && !self.has_pending_in_lane(ProviderLane::Summary) {
             self.auto_summarize
