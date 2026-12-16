@@ -22,10 +22,21 @@ SAMPLE_RATE = 16_000
 
 
 def build_vad_eval(release: bool) -> Path:
-    cmd = ["cargo", "build", "-p", "koe-engine", "--example", "vad_eval"]
+    cmd = ["cargo", "build", "-p", "koe-engine", "--example", "vad_eval", "--message-format=json"]
     if release:
         cmd.append("--release")
-    subprocess.run(cmd, cwd=REPO_ROOT, check=True)
+    proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=True)
+    for line in proc.stdout.splitlines():
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if (
+            msg.get("reason") == "compiler-artifact"
+            and msg.get("target", {}).get("name") == "vad_eval"
+            and msg.get("executable")
+        ):
+            return Path(msg["executable"])
     profile = "release" if release else "debug"
     return REPO_ROOT / "target" / profile / "examples" / "vad_eval"
 
@@ -214,9 +225,10 @@ def main() -> int:
             print_row(label, res)
         if concat_pcm:
             res = run_vad_eval(binary, bytes(concat_pcm))
-            report["real_concat_13_stream"] = res
+            concat_label = f"real_concat_{len(opus_files)}_stream"
+            report[concat_label] = res
             print("-" * len(header))
-            print_row("real_concat_13_stream", res)
+            print_row(concat_label, res)
         print("-" * len(header))
 
     for name, pcm in build_synthetic_scenarios():

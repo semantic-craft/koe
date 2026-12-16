@@ -56,20 +56,29 @@ pub enum SegmentDecision {
 
 const NOISE_MIN: f64 = 0.001;
 const NOISE_MAX: f64 = 0.05;
-const COLD_START_NOISE_CAP: f64 = 0.015;
+const COLD_START_NOISE_CAP: f64 = 0.0065;
 const SHORT_RMS_ALPHA: f64 = 0.25;
+const STATS_ALPHA: f64 = 0.02;
+const MIN_STATS_FRAMES: u32 = 10;
+const STATIONARY_MAX_RMS_CV: f64 = 0.28;
+const STATIONARY_MIN_ZCR_STD_HZ: f64 = 150.0;
 const SUB_WINDOW_COUNT: usize = 8;
 const SUB_WINDOW_MS: u64 = 500;
 const MIN_FLOOR_BIAS: f64 = 1.15;
 const SILENCE_DOWN_ALPHA: f64 = 0.15;
 const SILENCE_UP_ALPHA: f64 = 0.06;
-const ACTIVE_UP_ALPHA: f64 = 0.004;
+const ACTIVE_UP_ALPHA: f64 = 0.015;
 
 #[derive(Clone)]
 struct NoiseFloorTracker {
     floor: f64,
     initialized: bool,
     short_rms: f64,
+    rms_mean: f64,
+    rms_var: f64,
+    zcr_mean: f64,
+    zcr_var: f64,
+    stats_frames: u32,
     sub_mins: [f64; SUB_WINDOW_COUNT],
     sub_idx: usize,
     sub_elapsed_ms: u64,
@@ -82,6 +91,11 @@ impl NoiseFloorTracker {
             floor: NOISE_MIN,
             initialized: false,
             short_rms: NOISE_MIN,
+            rms_mean: NOISE_MIN,
+            rms_var: 0.0,
+            zcr_mean: 0.0,
+            zcr_var: 0.0,
+            stats_frames: 0,
             sub_mins: [f64::INFINITY; SUB_WINDOW_COUNT],
             sub_idx: 0,
             sub_elapsed_ms: 0,
@@ -93,7 +107,16 @@ impl NoiseFloorTracker {
         self.floor
     }
 
-    fn begin_frame(&mut self, rms: f64, frame_ms: u64) {
+    fn is_stationary_broadband(&self) -> bool {
+        if self.stats_frames < MIN_STATS_FRAMES {
+            return false;
+        }
+        let rms_cv = self.rms_var.max(0.0).sqrt() / self.rms_mean.max(1e-9);
+        let zcr_std = self.zcr_var.max(0.0).sqrt();
+        rms_cv <= STATIONARY_MAX_RMS_CV && zcr_std >= STATIONARY_MIN_ZCR_STD_HZ
+    }
+
+    fn begin_frame(&mut self, rms: f64, crossings_hz: f64, frame_ms: u64) {
         if !self.initialized {
             self.initialized = true;
             self.short_rms = rms;
@@ -101,20 +124,35 @@ impl NoiseFloorTracker {
         } else {
             self.short_rms += SHORT_RMS_ALPHA * (rms - self.short_rms);
         }
+        if self.stats_frames == 0 {
+            self.rms_mean = rms;
+            self.rms_var = 0.0;
+            self.zcr_mean = crossings_hz;
+            self.zcr_var = 0.0;
+        } else {
+            let alpha = STATS_ALPHA.max(1.0 / f64::from(self.stats_frames + 1));
+            let d_rms = rms - self.rms_mean;
+            self.rms_mean += alpha * d_rms;
+            self.rms_var = (1.0 - alpha) * (self.rms_var + alpha * d_rms * d_rms);
+            let d_zcr = crossings_hz - self.zcr_mean;
+            self.zcr_mean += alpha * d_zcr;
+            self.zcr_var = (1.0 - alpha) * (self.zcr_var + alpha * d_zcr * d_zcr);
+        }
+        self.stats_frames = self.stats_frames.saturating_add(1);
         self.sub_mins[self.sub_idx] = self.sub_mins[self.sub_idx].min(self.short_rms);
         self.sub_elapsed_ms = self.sub_elapsed_ms.saturating_add(frame_ms);
     }
 
     fn finish_frame(&mut self, rms: f64, phase: VadPhase, voice_like: bool) {
+        let stationary = self.is_stationary_broadband();
         if phase == VadPhase::Silence && !voice_like {
             let target = rms.clamp(NOISE_MIN, NOISE_MAX);
-            let weight = if target < self.floor {
-                SILENCE_DOWN_ALPHA
-            } else {
-                SILENCE_UP_ALPHA
-            };
-            self.floor += weight * (target - self.floor);
-        } else if self.completed_sub_windows >= SUB_WINDOW_COUNT {
+            if target < self.floor {
+                self.floor += SILENCE_DOWN_ALPHA * (target - self.floor);
+            } else if stationary {
+                self.floor += SILENCE_UP_ALPHA * (target - self.floor);
+            }
+        } else if self.completed_sub_windows >= SUB_WINDOW_COUNT && stationary {
             let sliding_min = self
                 .sub_mins
                 .iter()
@@ -137,6 +175,11 @@ impl NoiseFloorTracker {
 
     fn on_pause_resume(&mut self) {
         self.short_rms = self.floor;
+        self.rms_mean = self.floor;
+        self.rms_var = 0.0;
+        self.zcr_mean = 0.0;
+        self.zcr_var = 0.0;
+        self.stats_frames = 0;
         self.sub_mins = [f64::INFINITY; SUB_WINDOW_COUNT];
         self.sub_idx = 0;
         self.sub_elapsed_ms = 0;
@@ -262,7 +305,6 @@ impl AllDayVadSegmenter {
         } else if soft_window_open
             && self.seen_speech
             && self.phase == VadPhase::Silence
-            && self.onset_ms == 0
             && self.trailing_silence_ms >= self.config.min_silence_ms
         {
             SegmentDecision::RotateOnSilence
@@ -304,7 +346,8 @@ impl AllDayVadSegmenter {
     }
 
     fn observe_frame(&mut self, rms: f64, crossings_hz: f64) {
-        self.noise_tracker.begin_frame(rms, self.config.frame_ms);
+        self.noise_tracker
+            .begin_frame(rms, crossings_hz, self.config.frame_ms);
         let (ratio, minimum) = match self.phase {
             VadPhase::Silence => (2.0, 0.004),
             VadPhase::Speech | VadPhase::Hangover => (1.5, 0.003),
@@ -312,11 +355,11 @@ impl AllDayVadSegmenter {
         let voice_like = (80.0..=3400.0).contains(&crossings_hz)
             && rms >= (ratio * self.noise_tracker.floor()).max(minimum);
         if voice_like {
+            self.trailing_silence_ms = 0;
             self.onset_ms = self.onset_ms.saturating_add(self.config.frame_ms);
             if self.phase != VadPhase::Silence || self.onset_ms >= self.config.speech_onset_ms {
                 self.phase = VadPhase::Speech;
                 self.seen_speech = true;
-                self.trailing_silence_ms = 0;
             }
         } else {
             self.onset_ms = 0;
@@ -718,22 +761,40 @@ mod tests {
     }
 
     #[test]
-    fn single_frame_spike_during_quiet_valley_does_not_reset_trailing_silence() {
-        let mut vad = segmenter(RATE);
-        vad.feed_pcm16(&tone(RATE, 200, 5000.0), 200);
-        assert_eq!(vad.phase(), VadPhase::Speech);
-        vad.feed_pcm16(&[0; 1_600], 300);
-        assert_eq!(vad.phase(), VadPhase::Silence);
-        assert_eq!(vad.trailing_silence_ms(), 100);
-        // A single 20ms click (< 160ms onset) must not wipe the accumulated 100ms silence.
-        assert_eq!(
-            vad.feed_pcm16(&tone(RATE, 20, 5000.0), 420),
-            SegmentDecision::Continue
-        );
-        assert_eq!(vad.phase(), VadPhase::Silence);
-        assert_eq!(
-            vad.feed_pcm16(&[0; 320], 440),
-            SegmentDecision::RotateOnSilence
+    fn voiced_bursts_shorter_than_onset_reset_trailing_silence_instead_of_cutting_mid_speech() {
+        let mut vad = AllDayVadSegmenter::new(RATE, VadSegmenterConfig::default()).unwrap();
+        let mut pcm = colored_room_noise(RATE as usize * 130, 0.005, 707);
+        let first = tone(RATE, 4_000, 3_000.0);
+        for (i, sample) in first.into_iter().enumerate() {
+            pcm[10 * RATE as usize + i] = pcm[10 * RATE as usize + i].saturating_add(sample);
+        }
+        let mut cursor_ms = 119_000usize;
+        while cursor_ms < 125_000 {
+            let burst = tone(RATE, 120, 3_600.0);
+            let offset = cursor_ms * (RATE as usize / 1000);
+            for (i, sample) in burst.into_iter().enumerate() {
+                if offset + i < pcm.len() {
+                    pcm[offset + i] = pcm[offset + i].saturating_add(sample);
+                }
+            }
+            cursor_ms += 140;
+        }
+        let mut cut = None;
+        for (idx, frame) in pcm.as_chunks::<320>().0.iter().enumerate() {
+            let elapsed_ms = (idx as u64 + 1) * 20;
+            let decision = vad.feed_pcm16(frame, elapsed_ms);
+            if decision != SegmentDecision::Continue {
+                cut = Some((elapsed_ms, decision));
+                break;
+            }
+        }
+        let Some((cut_ms, decision)) = cut else {
+            panic!("expected RotateOnSilence after bursts end at 125s");
+        };
+        assert_eq!(decision, SegmentDecision::RotateOnSilence);
+        assert!(
+            cut_ms >= 126_800,
+            "rotated mid-speech during 120ms bursts at {cut_ms}ms"
         );
     }
 
@@ -793,5 +854,86 @@ mod tests {
         }
         assert_eq!(rotated, Some((300_000, SegmentDecision::RotateOnHardCap)));
         assert!(vad.seen_speech());
+        assert!(
+            vad.noise_floor() <= 0.01,
+            "continuous speech must not inflate noise floor: {}",
+            vad.noise_floor()
+        );
+    }
+
+    #[test]
+    fn loud_to_soft_speaker_handoff_and_post_hard_cap_segment_never_lose_speech() {
+        let mut vad = AllDayVadSegmenter::new(RATE, VadSegmenterConfig::default()).unwrap();
+        let mut pcm = colored_room_noise(RATE as usize * 150, 0.005, 708);
+        for (i, sample) in pcm.iter_mut().enumerate() {
+            let t = i as f64 / f64::from(RATE);
+            let env = 0.35 + 0.65 * (TAU * 3.8 * t).sin().max(0.0);
+            let amp = if i < 20 * RATE as usize {
+                4_200.0
+            } else {
+                2_600.0
+            };
+            let voice = (env * amp * (TAU * 210.0 * t).sin()).round() as i16;
+            *sample = sample.saturating_add(voice);
+        }
+        for (idx, frame) in pcm.as_chunks::<320>().0.iter().enumerate() {
+            let elapsed_ms = (idx as u64 + 1) * 20;
+            assert_eq!(
+                vad.feed_pcm16(frame, elapsed_ms),
+                SegmentDecision::Continue,
+                "speaker handoff falsely rotated at {elapsed_ms}ms (floor={:.5})",
+                vad.noise_floor()
+            );
+        }
+        assert!(vad.noise_floor() <= 0.01);
+
+        // Simulate rollover after hard cap: segment 2 must still detect speech and rotate on silence.
+        vad.reset_segment();
+        let mut seg2 = colored_room_noise(RATE as usize * 135, 0.005, 709);
+        for (i, sample) in seg2[..125 * RATE as usize].iter_mut().enumerate() {
+            let t = i as f64 / f64::from(RATE);
+            let env = 0.35 + 0.65 * (TAU * 3.8 * t).sin().max(0.0);
+            let voice = (env * 3_500.0 * (TAU * 220.0 * t).sin()).round() as i16;
+            *sample = sample.saturating_add(voice);
+        }
+        let mut seg2_cut = None;
+        for (idx, frame) in seg2.as_chunks::<320>().0.iter().enumerate() {
+            let elapsed_ms = (idx as u64 + 1) * 20;
+            let decision = vad.feed_pcm16(frame, elapsed_ms);
+            if decision != SegmentDecision::Continue {
+                seg2_cut = Some((elapsed_ms, decision));
+                break;
+            }
+        }
+        let Some((cut_ms, decision)) = seg2_cut else {
+            panic!("segment 2 after hard-cap rollover failed to detect speech and rotate");
+        };
+        assert_eq!(decision, SegmentDecision::RotateOnSilence);
+        assert!(
+            (126_800..=128_000).contains(&cut_ms),
+            "expected segment 2 rotation at 125s + 2s pause, got {cut_ms}ms"
+        );
+    }
+
+    #[test]
+    fn cold_start_moderate_speech_is_detected_without_floor_masking() {
+        let mut vad = AllDayVadSegmenter::new(RATE, VadSegmenterConfig::default()).unwrap();
+        let mut pcm = colored_room_noise(RATE as usize * 10, 0.005, 710);
+        for (i, sample) in pcm.iter_mut().enumerate() {
+            let t = i as f64 / f64::from(RATE);
+            let env = 0.35 + 0.65 * (TAU * 3.8 * t).sin().max(0.0);
+            let voice = (env * 1_600.0 * (TAU * 200.0 * t).sin()).round() as i16;
+            *sample = sample.saturating_add(voice);
+        }
+        let mut first_speech_ms = None;
+        for (idx, frame) in pcm.as_chunks::<320>().0.iter().enumerate() {
+            let elapsed_ms = (idx as u64 + 1) * 20;
+            vad.feed_pcm16(frame, elapsed_ms);
+            if first_speech_ms.is_none() && vad.seen_speech() {
+                first_speech_ms = Some(elapsed_ms);
+            }
+        }
+        assert_eq!(first_speech_ms, Some(160));
+        assert!(vad.noise_floor() <= 0.01);
     }
 }
