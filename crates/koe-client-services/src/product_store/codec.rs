@@ -389,6 +389,9 @@ enum AnalysisDto {
         #[serde(default)]
         stage: Option<String>,
     },
+    NoSpeech {
+        key: KeyDto,
+    },
 }
 
 #[derive(Deserialize)]
@@ -862,6 +865,9 @@ enum AnalysisRef<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         stage: Option<&'static str>,
     },
+    NoSpeech {
+        key: KeyRef<'a>,
+    },
 }
 
 fn format_analysis_stage(stage: AnalysisStage) -> &'static str {
@@ -902,6 +908,9 @@ impl<'a> AnalysisRef<'a> {
             AnalysisState::Interrupted { key, stage } => Self::Interrupted {
                 key: KeyRef::from_key(key),
                 stage: stage.map(format_analysis_stage),
+            },
+            AnalysisState::NoSpeech { key } => Self::NoSpeech {
+                key: KeyRef::from_key(key),
             },
         }
     }
@@ -1327,6 +1336,7 @@ pub(super) fn decode_record_header_metadata(
     let has_highlights = !dto.bookmarks.is_empty() || !dto.highlighted_segments.is_empty();
     let analysis = dto.analysis.into_analysis()?;
     check_analysis_kind(&analysis, expected_analysis_kind)?;
+    let analysis = normalize_legacy_no_speech(analysis);
     let live_summary = dto
         .live_summary
         .map(AnalysisDto::into_analysis)
@@ -1352,11 +1362,29 @@ fn check_analysis_kind(analysis: &AnalysisState, expected: &str) -> Result<(), S
         AnalysisState::Ready { .. } => "ready",
         AnalysisState::Failed { .. } => "failed",
         AnalysisState::Interrupted { .. } => "interrupted",
+        AnalysisState::NoSpeech { .. } => "no_speech",
     };
     if actual_kind != expected {
         return Err(invalid("record analysis_kind does not match metadata_json"));
     }
     Ok(())
+}
+
+fn normalize_legacy_no_speech(analysis: AnalysisState) -> AnalysisState {
+    match analysis {
+        AnalysisState::Failed {
+            key,
+            ref message,
+            stage: None | Some(AnalysisStage::Transcribing),
+        } if matches!(
+            message.as_str(),
+            "未识别到语音，录音仍已保留" | "未识别到语音，原始录音已保留"
+        ) =>
+        {
+            AnalysisState::NoSpeech { key }
+        }
+        other => other,
+    }
 }
 
 pub(super) fn encode_record_metadata(record: &ProductRecord) -> Result<String, StoreError> {
@@ -1389,7 +1417,7 @@ pub(super) fn apply_record_metadata(
     }
     let analysis = dto.analysis.into_analysis()?;
     check_analysis_kind(&analysis, expected_analysis_kind)?;
-    out.analysis = analysis;
+    out.analysis = normalize_legacy_no_speech(analysis);
     out.live_summary = dto
         .live_summary
         .map(AnalysisDto::into_analysis)
@@ -1479,7 +1507,7 @@ impl RecordDto {
                 );
             }
         }
-        let analysis = self.analysis.into_analysis()?;
+        let analysis = normalize_legacy_no_speech(self.analysis.into_analysis()?);
         let minutes_revision = match (&self.minutes, self.minutes_revision) {
             (Some(_), None) => Some(match &analysis {
                 AnalysisState::Ready { input_revision } => *input_revision,
@@ -1589,6 +1617,9 @@ impl AnalysisDto {
             Self::Interrupted { key, stage } => AnalysisState::Interrupted {
                 key: key.into_key(),
                 stage: stage.as_deref().map(parse_analysis_stage).transpose()?,
+            },
+            Self::NoSpeech { key } => AnalysisState::NoSpeech {
+                key: key.into_key(),
             },
         })
     }

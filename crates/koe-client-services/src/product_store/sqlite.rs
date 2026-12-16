@@ -1633,6 +1633,7 @@ const fn analysis_kind_str(state: &AnalysisState) -> &'static str {
         AnalysisState::Ready { .. } => "ready",
         AnalysisState::Failed { .. } => "failed",
         AnalysisState::Interrupted { .. } => "interrupted",
+        AnalysisState::NoSpeech { .. } => "no_speech",
     }
 }
 

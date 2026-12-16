@@ -229,6 +229,10 @@ public final class KoeNotificationCoordinator {
                 if readyWaveRecordIds.insert(record.id).inserted {
                     readyWaveRecords.append(record)
                 }
+            } else if record.status == "无语音" && !record.isTranscribing {
+                trackedBeanRecordIds.remove(record.id)
+                summaryHoldCounts.removeValue(forKey: record.id)
+                handledRecordIds.insert(record.id)
             }
         }
 
@@ -284,7 +288,7 @@ public final class KoeNotificationCoordinator {
                 .compactMap(\.recordId)
         )
         for record in snapshot.records {
-            if record.status == "已整理" {
+            if record.status == "已整理" || record.status == "无语音" {
                 handledRecordIds.insert(record.id)
                 continue
             }

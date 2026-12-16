@@ -504,5 +504,114 @@ struct KoeNotificationCoordinatorTests {
         #expect(store.loadDebugSnapshotFixtureJSON(secondJSON, resumeLiveOnCommand: true))
         #expect(backend.payloads.count == 2)
     }
+
+    @Test("Bean record settling to 无语音 emits no notification, stays handled, and does not block sibling ready records")
+    @MainActor
+    func beanNoSpeechSettlesSilentlyWithoutBlockingSiblingReadyRecord() throws {
+        let backend = SpyNotificationBackend()
+        let coordinator = KoeNotificationCoordinator(backend: backend)
+
+        let baselineSilent = makeRecord(
+            id: "bean-baseline-silent",
+            title: "历史静音段",
+            createdAtEpochSec: 1_800_000_010,
+            status: "无语音",
+            isTranscribing: false
+        )
+        coordinator.process(
+            snapshot: makeSnapshot(
+                generation: 1,
+                records: [baselineSilent],
+                device: makeDevice(transferPhase: "pulling_offline")
+            )
+        )
+        #expect(backend.payloads.isEmpty)
+
+        let baselineRetranscribed = makeRecord(
+            id: "bean-baseline-silent",
+            title: "历史静音段",
+            createdAtEpochSec: 1_800_000_010,
+            status: "已整理",
+            isTranscribing: false
+        )
+        coordinator.process(
+            snapshot: makeSnapshot(
+                generation: 2,
+                records: [baselineRetranscribed],
+                device: makeDevice(transferPhase: "idle")
+            )
+        )
+        #expect(backend.payloads.isEmpty)
+
+        let readyTranscribing = makeRecord(
+            id: "bean-wave-ready",
+            title: "有语音读书笔记",
+            createdAtEpochSec: 1_800_030_100,
+            status: "转写中",
+            isTranscribing: true
+        )
+        let silentTranscribing = makeRecord(
+            id: "bean-wave-silent",
+            title: "翻页静音段",
+            createdAtEpochSec: 1_800_030_200,
+            status: "转写中",
+            isTranscribing: true
+        )
+        let files = [
+            DeviceFileSnapshot(id: 31, title: "f31", durationMs: 60_000, synced: true, recordId: readyTranscribing.id),
+            DeviceFileSnapshot(id: 32, title: "f32", durationMs: 60_000, synced: true, recordId: silentTranscribing.id)
+        ]
+        coordinator.process(
+            snapshot: makeSnapshot(
+                generation: 3,
+                records: [silentTranscribing, readyTranscribing],
+                device: makeDevice(transferPhase: "idle", files: files)
+            )
+        )
+        #expect(backend.payloads.isEmpty)
+
+        let readyDone = makeRecord(
+            id: "bean-wave-ready",
+            title: "有语音读书笔记",
+            createdAtEpochSec: 1_800_030_100,
+            status: "已整理",
+            isTranscribing: false
+        )
+        let silentDone = makeRecord(
+            id: "bean-wave-silent",
+            title: "翻页静音段",
+            createdAtEpochSec: 1_800_030_200,
+            status: "无语音",
+            isTranscribing: false
+        )
+        coordinator.process(
+            snapshot: makeSnapshot(
+                generation: 4,
+                records: [silentDone, readyDone],
+                device: makeDevice(transferPhase: "idle", files: files)
+            )
+        )
+        #expect(backend.payloads.count == 1)
+        let payload = try #require(backend.payloads.first)
+        #expect(payload.recordId == "bean-wave-ready")
+        #expect(payload.syncedCount == 1)
+        #expect(payload.body == "已完成 1 条录音同步与纪要整理：有语音读书笔记")
+
+        let silentManuallyRetranscribed = makeRecord(
+            id: "bean-wave-silent",
+            title: "翻页静音段",
+            createdAtEpochSec: 1_800_030_200,
+            status: "已整理",
+            isTranscribing: false
+        )
+        coordinator.process(
+            snapshot: makeSnapshot(
+                generation: 5,
+                records: [silentManuallyRetranscribed, readyDone],
+                device: makeDevice(transferPhase: "idle", files: files)
+            )
+        )
+        #expect(backend.payloads.count == 1)
+    }
 }
 }

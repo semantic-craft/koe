@@ -603,3 +603,158 @@ fn summary_validation_failure_retries_once_and_stops_after_second_invalid_respon
         assert_eq!(observer.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 }
+
+#[allow(clippy::result_large_err)]
+fn sequential_asr_server(
+    responses: Vec<Vec<&'static str>>,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let handle = thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    for sentences in responses {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let mut ws = tokio_tungstenite::accept_hdr_async(
+                            stream,
+                            |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                             response| {
+                                assert_eq!(
+                                    request.headers()["authorization"],
+                                    format!("Bearer {TEST_KEY}")
+                                );
+                                Ok(response)
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        let run: Value = serde_json::from_str(
+                            ws.next().await.unwrap().unwrap().to_text().unwrap(),
+                        )
+                        .unwrap();
+                        let id = run["header"]["task_id"].as_str().unwrap();
+                        ws.send(Message::Text(
+                            json!({"header":{"event":"task-started","task_id":id},"payload":{}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        loop {
+                            match ws.next().await.unwrap().unwrap() {
+                                Message::Binary(_) => {}
+                                Message::Text(_) => break,
+                                other => panic!("unexpected ASR frame {other:?}"),
+                            }
+                        }
+                        for (index, text) in sentences.iter().enumerate() {
+                            ws.send(Message::Text(
+                                json!({
+                                    "header":{"event":"result-generated","task_id":id},
+                                    "payload":{"output":{"sentence":{"sentence_id":index,"sentence_end":true,"begin_time":index * 160,"end_time":(index + 1) * 160,"text":text}}}
+                                })
+                                .to_string()
+                                .into(),
+                            ))
+                            .await
+                            .unwrap();
+                        }
+                        ws.send(Message::Text(
+                            json!({"header":{"event":"task-finished","task_id":id},"payload":{}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        let _ = ws.close(None).await;
+                    }
+                })
+                .await
+                .expect("sequential ASR fixture deadline");
+            });
+    });
+    (endpoint, handle)
+}
+
+#[test]
+fn cloud_empty_transcript_settles_to_no_speech_without_error_or_summary_and_allows_retranscribe() {
+    let dir = Sandbox::new();
+    let pcm: Vec<_> = (0..5120).flat_map(|_| [16_u8, 0]).collect();
+    let mut wav = koe_engine::wav::OpusWave::wav_header_with_rate(pcm.len() as u32, 16000).to_vec();
+    wav.extend_from_slice(&pcm);
+    let input = dir.0.join("silent-reading.wav");
+    fs::write(&input, wav).unwrap();
+
+    let (asr_endpoint, asr_handle) = sequential_asr_server(vec![vec![], vec![DECISION, ACTION]]);
+    let summary = json!({
+        "schemaVersion":2,"title":"Daily memory homepage","overview":DECISION,
+        "topics":[{"text":"Daily memory homepage","summary":DECISION,"sources":["S1"]}],
+        "decisions":[{"text":DECISION,"sources":["S1"]}],
+        "actions":[{"text":ACTION,"owner":"Mina","due":"tomorrow","sources":["S2"]}],
+        "questions":[],"terms":[],"reviewItems":[]
+    })
+    .to_string();
+    let (chat_endpoint, chat_seen, chat_handle, chat_observer) =
+        multi_chat_server(vec![summary]);
+
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    command(
+        &mut runtime,
+        json!({"type":"configure_provider","apiKey":TEST_KEY,"model":"wire-fixture-model","asrEndpoint":asr_endpoint,"chatEndpoint":chat_endpoint}),
+    );
+    let imported = command(&mut runtime, json!({"type":"import_file","path":input}));
+    let id = imported["selectedRecordId"].as_str().unwrap().to_string();
+    command(&mut runtime, json!({"type":"transcribe","recordId":id}));
+
+    let settled = poll_until(&mut runtime, |rt| !rt.record(&id).unwrap().has_pending_analysis());
+    assert!(settled["error"].is_null(), "{settled}");
+    assert!(matches!(
+        runtime.record(&id).unwrap().analysis,
+        AnalysisState::NoSpeech { .. }
+    ));
+    assert_eq!(settled["detail"]["status"], "无语音");
+    assert_eq!(settled["detail"]["canRetranscribe"], json!(true));
+    let row = settled["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == id)
+        .unwrap();
+    assert_eq!(row["status"], "无语音");
+    assert_eq!(row["isTranscribing"], json!(false));
+    for _ in 0..10 {
+        runtime.poll_timers(5, NOW);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        chat_seen.load(Ordering::Relaxed),
+        0,
+        "no-speech record must never be enqueued for LLM summarization"
+    );
+    assert!(
+        runtime.record(&id).unwrap().is_exempt_from_audio_retention(),
+        "no-speech record must remain exempt from automatic audio eviction"
+    );
+
+    let retried = command(&mut runtime, json!({"type":"transcribe","recordId":id}));
+    assert_eq!(retried["detail"]["status"], "转写中");
+    let organized = poll_until(&mut runtime, |rt| {
+        matches!(rt.record(&id).unwrap().analysis, AnalysisState::Ready { .. })
+    });
+    assert!(organized["error"].is_null(), "{organized}");
+    assert_eq!(organized["detail"]["status"], "已整理");
+    assert_eq!(organized["detail"]["segments"].as_array().unwrap().len(), 2);
+    assert_eq!(chat_seen.load(Ordering::Relaxed), 1);
+    asr_handle.join().unwrap();
+    chat_handle.join().unwrap();
+    assert_eq!(
+        chat_observer.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}

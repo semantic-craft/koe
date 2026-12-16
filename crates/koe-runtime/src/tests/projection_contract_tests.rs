@@ -134,6 +134,16 @@ fn record_can_trash_and_is_transcribing_reflect_domain_state_and_trash_guard() {
             )?;
             w.begin_analysis("rec-interrupted", AnalysisStage::Transcribing)?;
             w.interrupt_pending();
+            w.insert_record(
+                "rec-no-speech".into(),
+                "No Speech".into(),
+                RecordOrigin::Bean,
+                0,
+                1_800_000_007,
+                5_000,
+            )?;
+            let no_speech_key = w.begin_analysis("rec-no-speech", AnalysisStage::Transcribing)?;
+            w.finish_transcription_no_speech(&no_speech_key)?;
             w.begin_analysis("rec-transcribing", AnalysisStage::Transcribing)?;
             w.begin_analysis("rec-summarizing", AnalysisStage::Summarizing)?;
             Ok(())
@@ -173,6 +183,13 @@ fn record_can_trash_and_is_transcribing_reflect_domain_state_and_trash_guard() {
         json!(false)
     );
     assert_eq!(find_row(&snap, "rec-interrupted")["canTrash"], json!(true));
+
+    assert_eq!(
+        find_row(&snap, "rec-no-speech")["isTranscribing"],
+        json!(false)
+    );
+    assert_eq!(find_row(&snap, "rec-no-speech")["canTrash"], json!(true));
+    assert_eq!(find_row(&snap, "rec-no-speech")["status"], json!("无语音"));
 
     let summarizing_detail = dispatch(
         &mut runtime,

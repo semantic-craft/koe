@@ -124,7 +124,8 @@ impl RecordHeader {
         let analysis_key = match &input.analysis {
             AnalysisState::Pending { key, .. }
             | AnalysisState::Failed { key, .. }
-            | AnalysisState::Interrupted { key, .. } => Some(key),
+            | AnalysisState::Interrupted { key, .. }
+            | AnalysisState::NoSpeech { key } => Some(key),
             AnalysisState::Idle | AnalysisState::Ready { .. } => None,
         };
         for key in analysis_key.into_iter().chain(input.completed_request.as_ref()) {
@@ -157,7 +158,8 @@ impl RecordHeader {
             } => Some(key),
             AnalysisState::Pending { .. }
             | AnalysisState::Failed { .. }
-            | AnalysisState::Interrupted { .. } => {
+            | AnalysisState::Interrupted { .. }
+            | AnalysisState::NoSpeech { .. } => {
                 return Err(ProductError::InvalidPersistedState);
             }
             AnalysisState::Ready { input_revision }
@@ -402,6 +404,12 @@ impl RecordHeader {
         matches!(self.analysis, AnalysisState::Interrupted { .. })
     }
 
+    /// Returns `true` when transcription finished cleanly without recognizing any speech.
+    #[must_use]
+    pub const fn is_analysis_no_speech(&self) -> bool {
+        matches!(self.analysis, AnalysisState::NoSpeech { .. })
+    }
+
     /// Returns `true` when primary analysis is ready for the current `content_revision`.
     #[must_use]
     pub const fn is_analysis_ready_for_current(&self) -> bool {
@@ -507,6 +515,7 @@ impl RecordHeader {
                     AnalysisState::Pending { .. }
                         | AnalysisState::Failed { .. }
                         | AnalysisState::Interrupted { .. }
+                        | AnalysisState::NoSpeech { .. }
                 )
                 && !self.has_interrupted_capture_lane())
     }

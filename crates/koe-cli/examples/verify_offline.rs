@@ -204,6 +204,7 @@ fn run() -> Result<(), String> {
             AnalysisState::Pending { .. } => Ok(false),
             AnalysisState::Failed { message, .. } => Err(message.clone()),
             AnalysisState::Interrupted { .. } => Err("recognition was interrupted".into()),
+            AnalysisState::NoSpeech { .. } => Err("recognition completed with no speech".into()),
             _ => Ok(!record.aggregate.spine.is_empty()),
         }
     })?;

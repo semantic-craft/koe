@@ -134,7 +134,8 @@ pub fn compute_meeting_coverage(
             AnalysisState::Pending {
                 stage: AnalysisStage::Transcribing,
                 ..
-            } => ConsolidationStage::NotStarted,
+            }
+            | AnalysisState::NoSpeech { .. } => ConsolidationStage::NotStarted,
             AnalysisState::Failed { .. } | AnalysisState::Interrupted { .. } => {
                 ConsolidationStage::Failed
             }

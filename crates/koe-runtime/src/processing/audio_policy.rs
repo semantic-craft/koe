@@ -207,9 +207,7 @@ impl KoeRuntime {
             if record.is_analysis_pending() {
                 continue;
             }
-            if record.is_transcription_interrupted_or_failed()
-                && record.latest_failure_message() != Some("未识别到语音，原始录音已保留")
-            {
+            if record.is_transcription_interrupted_or_failed() {
                 self.processing.clear_local_opus_window(&id);
                 continue;
             }

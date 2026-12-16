@@ -268,7 +268,7 @@ impl SpeechState {
                                         {
                                             w.finish_transcription(&s.key)
                                         } else {
-                                            w.fail_analysis(&s.key, "未识别到语音，原始录音已保留")
+                                            w.finish_transcription_no_speech(&s.key)
                                         }
                                     })
                                     .map(|_| ()),
@@ -283,7 +283,7 @@ impl SpeechState {
                                     if w.record(id).is_some_and(|r| !r.aggregate.spine.is_empty()) {
                                         w.finish_transcription(&s.key)
                                     } else {
-                                        w.fail_analysis(&s.key, "未识别到语音，原始录音已保留")
+                                        w.finish_transcription_no_speech(&s.key)
                                     }
                                 })
                                 .map(|_| ())

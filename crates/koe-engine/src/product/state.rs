@@ -229,11 +229,14 @@ impl ProductWorkspace {
         let mut max_record_attempt = 0u64;
         for record in records.values() {
             for slot in record.analysis_slots() {
-                if let AnalysisState::Pending { key, .. }
-                | AnalysisState::Failed { key, .. }
-                | AnalysisState::Interrupted { key, .. } = slot
-                {
-                    max_record_attempt = max_record_attempt.max(key.attempt);
+                match slot {
+                    AnalysisState::Pending { key, .. }
+                    | AnalysisState::Failed { key, .. }
+                    | AnalysisState::Interrupted { key, .. }
+                    | AnalysisState::NoSpeech { key } => {
+                        max_record_attempt = max_record_attempt.max(key.attempt);
+                    }
+                    AnalysisState::Idle | AnalysisState::Ready { .. } => {}
                 }
             }
             if let Some(key) = &record.completed_request {

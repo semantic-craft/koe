@@ -275,6 +275,11 @@ pub enum AnalysisState {
         /// Stage of the interrupted attempt when known (`None` for legacy persisted state).
         stage: Option<AnalysisStage>,
     },
+    /// Transcription completed cleanly without recognizing any speech.
+    NoSpeech {
+        /// Completed transcription attempt.
+        key: RequestKey,
+    },
 }
 
 /// Membership of an ordinary record in an all-day capture run.
@@ -522,7 +527,7 @@ impl ProductRecord {
                 } | AnalysisState::Interrupted {
                     stage: None | Some(AnalysisStage::Transcribing),
                     ..
-                }
+                } | AnalysisState::NoSpeech { .. }
             )
     }
 

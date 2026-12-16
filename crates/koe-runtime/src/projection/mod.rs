@@ -1008,8 +1008,10 @@ impl KoeRuntime {
                 }
             })
             .collect();
-        let can_retranscribe =
-            audio.is_some() && (header.is_analysis_failed() || header.is_analysis_interrupted());
+        let can_retranscribe = audio.is_some()
+            && (header.is_analysis_failed()
+                || header.is_analysis_interrupted()
+                || header.is_analysis_no_speech());
         RecordDetailDto {
             id: header.id(),
             title: header.title(),
@@ -1045,6 +1047,8 @@ impl KoeRuntime {
             "处理失败"
         } else if record.is_analysis_interrupted() {
             "处理已中断"
+        } else if record.is_analysis_no_speech() {
+            "无语音"
         } else if record.has_interrupted_capture_lane() {
             "采集不完整"
         } else if record.segment_count() == 0
