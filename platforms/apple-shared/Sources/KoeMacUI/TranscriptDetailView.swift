@@ -43,13 +43,21 @@ struct TranscriptDetailView: View {
     var body: some View {
         LazyVStack(alignment: .leading, spacing: AppSpacing.lg) {
             if detail.segments.isEmpty {
-                EmptyState(
-                    icon: "text.bubble",
-                    title: "还没有文字",
-                    detail: detail.audioPath == nil ? "这条记录尚未包含原文。" : "录音已保留，配置转写服务后可以开始转写。"
-                )
+                if detail.status == "无语音" {
+                    EmptyState(
+                        icon: "waveform.slash",
+                        title: "未检测到语音",
+                        detail: "这段录音未识别到人声，原始录音已保留，可回放或手动重新转写。"
+                    )
+                } else {
+                    EmptyState(
+                        icon: "text.bubble",
+                        title: "还没有文字",
+                        detail: detail.audioPath == nil ? "这条记录尚未包含原文。" : "录音已保留，配置转写服务后可以开始转写。"
+                    )
+                }
                 if detail.audioPath != nil {
-                    KoeActionButton("转写并整理", isPrimary: true) {
+                    KoeActionButton(detail.status == "无语音" ? "重新转写" : "转写并整理", isPrimary: true) {
                         store.send(.transcribe(recordId: detail.id))
                     }
                     .disabled(detail.isProcessing)

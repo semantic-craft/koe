@@ -340,3 +340,63 @@ fn finish_capture_preserves_bookmarks_when_duration_zero_and_subsequent_duration
     assert_eq!(updated.aggregate.duration_ms, 27_660);
     assert_eq!(updated.aggregate.bookmarks, vec![12_000, 27_660]);
 }
+
+#[test]
+fn finish_transcription_no_speech_is_idempotent_exempts_audio_and_supports_retranscribe() {
+    let mut ws = ProductWorkspace::new();
+    ws.insert_record(
+        "silent".into(),
+        "Silent Reading".into(),
+        RecordOrigin::Bean,
+        7,
+        1_800_000_000,
+        30_000,
+    )
+    .unwrap();
+    let key = ws
+        .begin_analysis("silent", AnalysisStage::Transcribing)
+        .unwrap();
+    ws.finish_transcription_no_speech(&key).unwrap();
+    let rev_after = ws.revision();
+    ws.finish_transcription_no_speech(&key).unwrap();
+    assert_eq!(ws.revision(), rev_after);
+
+    let stale = RequestKey {
+        attempt: key.attempt + 99,
+        ..key.clone()
+    };
+    assert_eq!(
+        ws.finish_transcription_no_speech(&stale),
+        Err(ProductError::StaleRequest)
+    );
+
+    let rec = ws.record("silent").unwrap();
+    assert_eq!(rec.analysis, AnalysisState::NoSpeech { key: key.clone() });
+    assert_eq!(rec.completed_request(), Some(&key));
+    assert!(!rec.has_completed_transcription());
+    assert!(rec.is_exempt_from_audio_retention());
+    assert!(!ws.interrupt_pending());
+
+    let state = ws.export_state();
+    let mut bad_next_op = state.clone();
+    bad_next_op.next_operation = key.attempt;
+    assert_eq!(
+        ProductWorkspace::restore(bad_next_op),
+        Err(ProductError::InvalidPersistedState)
+    );
+    let restored = ProductWorkspace::restore(state).unwrap();
+    assert_eq!(
+        restored.record("silent").unwrap().analysis,
+        AnalysisState::NoSpeech { key: key.clone() }
+    );
+
+    let retry = ws
+        .begin_analysis("silent", AnalysisStage::Transcribing)
+        .unwrap();
+    assert!(retry.attempt > key.attempt);
+    ws.accept_transcript(&retry, "s1", "Now heard speech", 0, 1_500, "asr")
+        .unwrap();
+    ws.finish_transcription(&retry).unwrap();
+    assert_eq!(ws.record("silent").unwrap().analysis, AnalysisState::Idle);
+    assert!(ws.record("silent").unwrap().has_completed_transcription());
+}

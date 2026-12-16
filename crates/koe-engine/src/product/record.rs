@@ -467,6 +467,25 @@ impl ProductWorkspace {
         Ok(())
     }
 
+    /// Completes transcription cleanly when no speech was recognized; raw audio remains preserved.
+    pub fn finish_transcription_no_speech(&mut self, key: &RequestKey) -> Result<(), ProductError> {
+        let record = self
+            .records
+            .get_mut(&key.record_id)
+            .ok_or(ProductError::UnknownRecord)?;
+        record.ensure_live()?;
+        if record.completed_request.as_ref() == Some(key)
+            && matches!(&record.analysis, AnalysisState::NoSpeech { key: current } if current == key)
+        {
+            return Ok(());
+        }
+        record.require_pending(key, AnalysisStage::Transcribing)?;
+        record.analysis = AnalysisState::NoSpeech { key: key.clone() };
+        record.completed_request = Some(key.clone());
+        self.changed();
+        Ok(())
+    }
+
     /// Starts a durable minutes request without taking ownership of transcription.
     pub fn begin_live_summary(&mut self, id: &str) -> Result<RequestKey, ProductError> {
         let record = self.records.get(id).ok_or(ProductError::UnknownRecord)?;
@@ -768,7 +787,8 @@ impl ProductRecord {
             } => Some(key),
             AnalysisState::Pending { .. }
             | AnalysisState::Failed { .. }
-            | AnalysisState::Interrupted { .. } => {
+            | AnalysisState::Interrupted { .. }
+            | AnalysisState::NoSpeech { .. } => {
                 return Err(ProductError::InvalidPersistedState);
             }
             AnalysisState::Ready { input_revision }
@@ -916,8 +936,9 @@ impl ProductRecord {
         let request = match &analysis {
             AnalysisState::Pending { key, .. }
             | AnalysisState::Failed { key, .. }
-            | AnalysisState::Interrupted { key, .. } => Some(key),
-            _ => None,
+            | AnalysisState::Interrupted { key, .. }
+            | AnalysisState::NoSpeech { key } => Some(key),
+            AnalysisState::Idle | AnalysisState::Ready { .. } => None,
         };
         if request
             .into_iter()

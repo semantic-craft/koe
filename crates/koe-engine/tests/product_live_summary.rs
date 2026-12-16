@@ -141,6 +141,7 @@ fn restored_live_request_is_validated_and_interrupted_independently() {
             key: live.clone(),
             stage: Some(AnalysisStage::Transcribing),
         },
+        AnalysisState::NoSpeech { key: live.clone() },
     ] {
         let mut bad = state.clone();
         bad.records[0].live_summary = invalid_live_summary;

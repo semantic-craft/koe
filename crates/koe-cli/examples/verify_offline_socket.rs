@@ -272,7 +272,7 @@ fn run() -> Result<(), String> {
         let st = v["records"].as_array().and_then(|a| a.iter().find(|r| r["id"] == imp_id)).and_then(|r| r["status"].as_str());
         match st {
             Some("已有文字") => Ok(true),
-            Some("处理失败" | "处理已中断") => Err(format!("transcribe failed: {imp_id}")),
+            Some("处理失败" | "处理已中断" | "无语音") => Err(format!("transcribe failed: {imp_id}")),
             _ => Ok(false),
         }
     })?;

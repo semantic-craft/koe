@@ -249,11 +249,19 @@ struct IOSRecordDetailView: View {
     @ViewBuilder
     private func transcriptSection(_ detail: RecordDetailSnapshot, focusSegmentId: String?) -> some View {
         if detail.segments.isEmpty {
-            IOSEmptyState(
-                icon: "text.alignleft",
-                title: "暂无原文段落",
-                detail: "录音完成转写后将按时间顺序展示原文。"
-            )
+            if detail.status == "无语音" {
+                IOSEmptyState(
+                    icon: "waveform.slash",
+                    title: "未检测到语音",
+                    detail: "这段录音未识别到人声，原始录音已保留，可回放或手动重新转写。"
+                )
+            } else {
+                IOSEmptyState(
+                    icon: "text.alignleft",
+                    title: "暂无原文段落",
+                    detail: "录音完成转写后将按时间顺序展示原文。"
+                )
+            }
         } else {
             ForEach(detail.segments) { segment in
                 let isFocused = focusSegmentId == segment.id

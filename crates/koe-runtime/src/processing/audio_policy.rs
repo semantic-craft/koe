@@ -207,9 +207,7 @@ impl KoeRuntime {
             if record.is_analysis_pending() {
                 continue;
             }
-            if record.is_transcription_interrupted_or_failed()
-                && record.latest_failure_message() != Some("未识别到语音，原始录音已保留")
-            {
+            if record.is_transcription_interrupted_or_failed() {
                 self.processing.clear_local_opus_window(&id);
                 continue;
             }
@@ -223,9 +221,11 @@ impl KoeRuntime {
                         Ok(())
                     });
                 }
+                progressed = true;
                 continue;
             }
             if !self.can_admit_local_file_speech(&engine) {
+                self.processing.clear_local_opus_window(&id);
                 if !record.is_transcription_interrupted_or_failed() {
                     let _ = self.store.transact_record(&id, |w| {
                         let _ = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
@@ -233,6 +233,7 @@ impl KoeRuntime {
                         Ok(())
                     });
                 }
+                progressed = true;
                 continue;
             }
             match self.start_next_local_opus_window(&id, next_start, next_start) {
@@ -240,6 +241,16 @@ impl KoeRuntime {
                     progressed = true;
                     if started {
                         break;
+                    }
+                    if self.store.record_header(&id).is_some_and(|h| {
+                        h.segment_count() == 0
+                            && !h.is_analysis_no_speech()
+                            && !h.is_transcription_interrupted_or_failed()
+                    }) {
+                        let _ = self.store.transact_record(&id, |w| {
+                            let key = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
+                            w.finish_transcription_no_speech(&key)
+                        });
                     }
                 }
                 Err(error) => {

@@ -876,3 +876,380 @@ fn resuming_interrupted_single_file_local_record_at_audio_end_finalizes_without_
     assert_eq!(segs.len(), 1);
     assert_eq!(segs[0].text, "already transcribed");
 }
+
+#[test]
+fn local_empty_transcript_settles_to_no_speech_and_allows_retranscribe() {
+    use crate::speech::local_asr::LocalAsrEffect;
+
+    let dir = TempDir::new("local-empty-no-speech");
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime.configure_speech("apple_speech", None).unwrap();
+    runtime
+        .local_asr_readiness(crate::command::Readiness::Ready, "ready".into())
+        .unwrap();
+
+    let pcm = vec![0u8; 2_000 * 32];
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(&koe_engine::wav::OpusWave::wav_header_with_rate(
+        pcm.len() as u32,
+        16_000,
+    ));
+    wav.extend_from_slice(&pcm);
+    let rec_id = "rec-local-silent";
+    recording_assets::save_audio(&dir.0, rec_id, &wav).unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                rec_id.into(),
+                "Silent Clip".into(),
+                RecordOrigin::ImportedAudio,
+                0,
+                1_800_000_000,
+                2_000,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    runtime.start_transcription(rec_id).unwrap();
+    for _ in 0..32 {
+        for effect in runtime.drain_local_asr_effects() {
+            if let LocalAsrEffect::Finish { operation_id } = effect {
+                runtime.local_asr_finished(operation_id);
+            }
+        }
+        runtime.poll_timers(10, 1_800_000_010);
+        if runtime
+            .store
+            .record_header(rec_id)
+            .is_some_and(|h| !h.is_analysis_pending())
+        {
+            break;
+        }
+    }
+
+    let header = runtime.store.record_header(rec_id).unwrap();
+    assert!(header.is_analysis_no_speech());
+    assert!(!header.is_analysis_failed());
+    assert!(!header.is_transcription_interrupted_or_failed());
+    assert!(!header.is_transcribing());
+    assert!(!runtime.processing.is_auto_summarize_queued(rec_id));
+    assert!(matches!(
+        runtime.store.record(rec_id).unwrap().analysis,
+        koe_engine::product::AnalysisState::NoSpeech { .. }
+    ));
+
+    let snap: serde_json::Value = serde_json::from_str(&runtime.dispatch_json(
+        &serde_json::json!({"type": "select_record", "recordId": rec_id}).to_string(),
+        1_800_000_011,
+    ))
+    .unwrap();
+    assert!(snap["error"].is_null(), "{snap}");
+    assert_eq!(snap["detail"]["status"], "无语音");
+    assert_eq!(snap["detail"]["canRetranscribe"], serde_json::json!(true));
+
+    runtime.start_transcription(rec_id).unwrap();
+    for _ in 0..32 {
+        for effect in runtime.drain_local_asr_effects() {
+            if let LocalAsrEffect::Finish { operation_id } = effect {
+                runtime
+                    .local_asr_result(operation_id, "retranscribed words".into(), 100, 900, true)
+                    .unwrap();
+                runtime.local_asr_finished(operation_id);
+            }
+        }
+        runtime.poll_timers(10, 1_800_000_020);
+        if runtime
+            .store
+            .record_header(rec_id)
+            .is_some_and(|h| !h.is_analysis_pending())
+        {
+            break;
+        }
+    }
+    let rec = runtime.store.record(rec_id).unwrap();
+    assert_eq!(rec.aggregate.spine.len(), 1);
+    assert_eq!(rec.aggregate.spine.first().unwrap().text, "retranscribed words");
+}
+
+fn setup_two_window_opus_bean_runtime(name: &str, rec_id: &str) -> (TempDir, KoeRuntime) {
+    use koe_engine::session::REAL_OPUS_20MS_440HZ_PACKET;
+    use koe_engine::transport::OPUS_FRAME_BYTES;
+    use koe_engine::wav::OpusWave;
+    use std::io::Write;
+
+    let dir = TempDir::new(name);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let total_frames = 16 * 60 * 50usize;
+    let total_ms = (total_frames as u64) * 20;
+    let opus_path = recording_assets::opus_path(&dir.0, rec_id).unwrap();
+    std::fs::create_dir_all(opus_path.parent().unwrap()).unwrap();
+    {
+        let mut frame = [0u8; OPUS_FRAME_BYTES];
+        frame[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+        let mut cursor = std::io::Cursor::new(frame.repeat(total_frames));
+        let mut writer =
+            std::io::BufWriter::with_capacity(64 * 1024, std::fs::File::create(&opus_path).unwrap());
+        OpusWave::mux_raw_reader_to_ogg_writer(&mut cursor, &mut writer).unwrap();
+        writer.flush().unwrap();
+    }
+    runtime.configure_speech("apple_speech", None).unwrap();
+    runtime
+        .local_asr_readiness(crate::command::Readiness::Ready, "ready".into())
+        .unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                rec_id.into(),
+                "Windowed Silent First".into(),
+                RecordOrigin::Bean,
+                77,
+                1_800_000_000,
+                total_ms,
+            )?;
+            w.finish_capture(rec_id, total_ms, &[])
+        })
+        .unwrap();
+    (dir, runtime)
+}
+
+fn finish_first_window_empty(runtime: &mut KoeRuntime, rec_id: &str) {
+    use crate::speech::local_asr::LocalAsrEffect;
+
+    runtime.start_transcription(rec_id).unwrap();
+    assert!(
+        runtime.processing.has_pending_local_opus_window(rec_id),
+        "16-minute Opus record must enter multi-window local transcription"
+    );
+    let _ = runtime.dispatch_json(
+        &serde_json::json!({"type": "select_record", "recordId": rec_id}).to_string(),
+        1_800_000_001,
+    );
+    for step in 0..256u64 {
+        for effect in runtime.drain_local_asr_effects() {
+            if let LocalAsrEffect::Finish { operation_id } = effect {
+                runtime.local_asr_finished(operation_id);
+                if runtime
+                    .store
+                    .record_header(rec_id)
+                    .is_some_and(|h| !h.is_analysis_pending())
+                {
+                    return;
+                }
+            }
+        }
+        if runtime
+            .store
+            .record_header(rec_id)
+            .is_some_and(|h| !h.is_analysis_pending())
+        {
+            return;
+        }
+        runtime.poll_timers(10, 1_800_000_002 + step);
+    }
+    panic!("first window did not finish within pump budget");
+}
+
+fn assert_mid_window_still_transcribing(runtime: &mut KoeRuntime, rec_id: &str) {
+    assert_eq!(
+        runtime.store.record(rec_id).unwrap().analysis,
+        koe_engine::product::AnalysisState::Idle
+    );
+    let snap = runtime.snapshot(1_800_000_010);
+    let row = snap["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == rec_id)
+        .unwrap();
+    assert_eq!(row["status"], "转写中");
+    assert_eq!(row["isTranscribing"], serde_json::json!(true));
+    assert_eq!(snap["detail"]["status"], "转写中");
+    assert_eq!(snap["detail"]["isProcessing"], serde_json::json!(true));
+    assert_eq!(snap["detail"]["canRetranscribe"], serde_json::json!(false));
+}
+
+#[test]
+fn local_windowed_opus_advances_past_no_speech_first_window_to_second_window() {
+    use koe_engine::wav::TRANSCRIPTION_WINDOW_MS;
+
+    let rec_id = "bean-win-silent-first";
+    let (_dir, mut runtime) = setup_two_window_opus_bean_runtime("local-windowed-no-speech", rec_id);
+    finish_first_window_empty(&mut runtime, rec_id);
+    assert_mid_window_still_transcribing(&mut runtime, rec_id);
+
+    let mut emitted_second_window = false;
+    for step in 0..80u64 {
+        runtime.poll_timers(10, 1_800_000_011 + step);
+        assert!(runtime.error_str().is_none(), "{:?}", runtime.error_str());
+        let jobs = runtime.active_local_speech_jobs();
+        if jobs.is_empty() {
+            if emitted_second_window
+                && runtime
+                    .store
+                    .record_header(rec_id)
+                    .is_some_and(|h| !h.is_analysis_pending())
+            {
+                break;
+            }
+            continue;
+        }
+        for job in jobs {
+            if !emitted_second_window {
+                runtime
+                    .local_asr_result(job.operation_id, "第二窗语音。".into(), 0, 1_000, true)
+                    .unwrap();
+                emitted_second_window = true;
+            }
+            runtime.local_asr_finished(job.operation_id);
+        }
+    }
+
+    assert!(emitted_second_window);
+    let rec = runtime.store.record(rec_id).unwrap();
+    assert_eq!(rec.analysis, koe_engine::product::AnalysisState::Idle);
+    assert!(rec
+        .aggregate
+        .spine
+        .iter()
+        .any(|s| s.text == "第二窗语音。" && s.start_ms >= TRANSCRIPTION_WINDOW_MS));
+    let done = runtime.snapshot(1_800_000_100);
+    assert_eq!(done["detail"]["status"], "已有文字");
+}
+
+#[test]
+fn local_windowed_opus_all_silent_windows_settle_to_no_speech() {
+    let rec_id = "bean-win-all-silent";
+    let (_dir, mut runtime) =
+        setup_two_window_opus_bean_runtime("local-windowed-all-silent", rec_id);
+    finish_first_window_empty(&mut runtime, rec_id);
+    assert_mid_window_still_transcribing(&mut runtime, rec_id);
+
+    let mut ran_second_window = false;
+    for step in 0..80u64 {
+        runtime.poll_timers(10, 1_800_000_011 + step);
+        assert!(runtime.error_str().is_none(), "{:?}", runtime.error_str());
+        let jobs = runtime.active_local_speech_jobs();
+        if jobs.is_empty() {
+            if ran_second_window
+                && runtime
+                    .store
+                    .record_header(rec_id)
+                    .is_some_and(|h| !h.is_analysis_pending())
+            {
+                break;
+            }
+            continue;
+        }
+        ran_second_window = true;
+        for job in jobs {
+            runtime.local_asr_finished(job.operation_id);
+        }
+    }
+
+    assert!(ran_second_window);
+    assert!(matches!(
+        runtime.store.record(rec_id).unwrap().analysis,
+        koe_engine::product::AnalysisState::NoSpeech { .. }
+    ));
+    let done = runtime.snapshot(1_800_000_100);
+    assert!(done["error"].is_null(), "{done}");
+    let row = done["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == rec_id)
+        .unwrap();
+    assert_eq!(row["status"], "无语音");
+    assert_eq!(row["isTranscribing"], serde_json::json!(false));
+    assert_eq!(done["detail"]["status"], "无语音");
+    assert_eq!(done["detail"]["isProcessing"], serde_json::json!(false));
+    assert_eq!(done["detail"]["canRetranscribe"], serde_json::json!(true));
+}
+
+#[test]
+fn local_windowed_opus_reopen_after_silent_first_window_recovers_remaining_audio() {
+    let rec_id = "bean-win-reopen";
+    let (dir, mut runtime) = setup_two_window_opus_bean_runtime("local-windowed-reopen", rec_id);
+    finish_first_window_empty(&mut runtime, rec_id);
+    assert_mid_window_still_transcribing(&mut runtime, rec_id);
+    drop(runtime);
+
+    let mut reopened = KoeRuntime::open(&dir.0).unwrap();
+    assert_eq!(
+        reopened.store.record(rec_id).unwrap().analysis,
+        koe_engine::product::AnalysisState::Idle
+    );
+    reopened
+        .local_asr_readiness(crate::command::Readiness::Ready, "ready".into())
+        .unwrap();
+
+    let mut emitted = false;
+    for step in 0..80u64 {
+        reopened.poll_timers(10, 1_800_000_200 + step);
+        let jobs = reopened.active_local_speech_jobs();
+        if jobs.is_empty() {
+            if emitted
+                && reopened
+                    .store
+                    .record_header(rec_id)
+                    .is_some_and(|h| !h.is_analysis_pending())
+            {
+                break;
+            }
+            continue;
+        }
+        for job in jobs {
+            if !emitted {
+                reopened
+                    .local_asr_result(job.operation_id, "重启后恢复识别。".into(), 0, 1_200, true)
+                    .unwrap();
+                emitted = true;
+            }
+            reopened.local_asr_finished(job.operation_id);
+        }
+    }
+
+    assert!(emitted, "reopened Bean record must recover local transcription");
+    let rec = reopened.store.record(rec_id).unwrap();
+    assert_eq!(rec.analysis, koe_engine::product::AnalysisState::Idle);
+    assert!(rec
+        .aggregate
+        .spine
+        .iter()
+        .any(|s| s.text == "重启后恢复识别。"));
+}
+
+#[test]
+fn local_windowed_opus_readiness_drop_mid_window_transitions_directly_to_interrupted() {
+    let rec_id = "bean-win-readiness-drop";
+    let (_dir, mut runtime) =
+        setup_two_window_opus_bean_runtime("local-windowed-readiness-drop", rec_id);
+    finish_first_window_empty(&mut runtime, rec_id);
+    assert_mid_window_still_transcribing(&mut runtime, rec_id);
+
+    runtime
+        .local_asr_readiness(crate::command::Readiness::Unavailable, "unavailable".into())
+        .unwrap();
+    runtime.poll_timers(10, 1_800_000_020);
+
+    assert!(matches!(
+        runtime.store.record(rec_id).unwrap().analysis,
+        koe_engine::product::AnalysisState::Interrupted {
+            stage: Some(AnalysisStage::Transcribing),
+            ..
+        }
+    ));
+    let snap = runtime.snapshot(1_800_000_021);
+    let row = snap["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == rec_id)
+        .unwrap();
+    assert_eq!(row["status"], "处理已中断");
+    assert_eq!(row["isTranscribing"], serde_json::json!(false));
+    assert_eq!(snap["detail"]["status"], "处理已中断");
+    assert_eq!(snap["detail"]["isProcessing"], serde_json::json!(false));
+    assert_eq!(snap["detail"]["canRetranscribe"], serde_json::json!(true));
+}

@@ -530,7 +530,12 @@ impl KoeRuntime {
     }
 
     pub(crate) fn poll_captures(&mut self) -> bool {
-        let outcome = self.speech.poll_sessions(&mut self.store, &self.root);
+        let processing = &self.processing;
+        let outcome = self
+            .speech
+            .poll_sessions(&mut self.store, &self.root, |id| {
+                processing.has_pending_local_opus_window(id)
+            });
         if self.store.requires_reopen() {
             self.processing.mark_reopen_required();
         }

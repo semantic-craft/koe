@@ -539,6 +539,10 @@ impl ProcessingHub {
         self.local_opus_windows.get(id).copied()
     }
 
+    pub(crate) fn has_pending_local_opus_window(&self, id: &str) -> bool {
+        self.local_opus_windows.contains_key(id)
+    }
+
     fn next_auto_summarize_id(&self, store: &ProductStore) -> Option<String> {
         if self.text_provider_configured_for(store) && !self.has_pending_in_lane(ProviderLane::Summary) {
             self.auto_summarize
@@ -1123,6 +1127,10 @@ impl ProcessingHub {
                     if !self
                         .dual_transcriptions
                         .contains_key(&(key.record_id.clone(), key.attempt))
+                        && ctx
+                            .store
+                            .record_header(&key.record_id)
+                            .is_some_and(|h| h.segment_count() > 0)
                     {
                         self.auto_summarize.insert(key.record_id);
                     }
@@ -1142,9 +1150,10 @@ impl ProcessingHub {
         notice: Option<String>,
     ) -> Result<(), CompletionError> {
         if segments.is_empty() {
-            return Err(CompletionError::Invalid(
-                "未识别到语音，录音仍已保留".into(),
-            ));
+            ctx.store
+                .transact_record(&key.record_id, |w| w.finish_transcription_no_speech(key))?;
+            *ctx.notice = Some(notice.unwrap_or_else(|| "未识别到语音，原始录音已保留".into()));
+            return Ok(());
         }
         let provider_tag = match ctx.store.state().provider.asr_provider {
             CloudAsrProvider::DeepSeek => "deepseek",

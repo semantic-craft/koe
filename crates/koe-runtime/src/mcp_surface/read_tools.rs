@@ -747,7 +747,7 @@ pub(in crate::mcp_surface) fn call_read_tool(
                         "archived": record.is_archived(),
                         "trashed": record.is_trashed(),
                         "hasHighlights": record.has_highlights(),
-                        "isTranscribing": record.is_transcribing(),
+                        "isTranscribing": rt.is_record_transcribing(record),
                         "hasMinutes": record.has_minutes(),
                         "trashedAtMs": record.retention().trashed_at_ms(),
                         "expiresAtMs": record.retention().expires_at_ms(),

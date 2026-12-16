@@ -340,3 +340,151 @@ fn single_pass_decode_enforces_all_minutes_grounding_and_revision_invariants() {
     reset_to_legacy_json(&dir.0, &valid_raw);
     assert!(ProductStore::open(&dir.0).is_ok());
 }
+
+#[test]
+fn no_speech_roundtrips_and_legacy_failed_silence_rows_upgrade_on_read_and_resave() {
+    let dir = TempWorkspace::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    let (native_key, cloud_key, local_key, real_key, sum_key) = store
+        .transact(|w| {
+            for (id, title) in [
+                ("rec-native", "Native NoSpeech"),
+                ("rec-legacy-cloud", "Legacy Cloud Silence"),
+                ("rec-legacy-local", "Legacy Local Silence"),
+                ("rec-real-fail", "Real Network Failure"),
+                ("rec-sum-fail", "Summary Failure"),
+            ] {
+                w.insert_record(
+                    id.into(),
+                    title.into(),
+                    RecordOrigin::Bean,
+                    0,
+                    1_800_000_000,
+                    20_000,
+                )?;
+            }
+            let native_key = w.begin_analysis("rec-native", AnalysisStage::Transcribing)?;
+            w.finish_transcription_no_speech(&native_key)?;
+
+            let cloud_key = w.begin_analysis("rec-legacy-cloud", AnalysisStage::Transcribing)?;
+            w.fail_analysis(&cloud_key, "未识别到语音，录音仍已保留")?;
+
+            let local_key = w.begin_analysis("rec-legacy-local", AnalysisStage::Transcribing)?;
+            w.fail_analysis(&local_key, "未识别到语音，原始录音已保留")?;
+
+            let real_key = w.begin_analysis("rec-real-fail", AnalysisStage::Transcribing)?;
+            w.fail_analysis(&real_key, "HTTP 503")?;
+
+            w.append_transcript("rec-sum-fail", "has speech", 0, 1_000, "asr")?;
+            let sum_key = w.begin_analysis("rec-sum-fail", AnalysisStage::Summarizing)?;
+            w.fail_analysis(&sum_key, "未识别到语音，录音仍已保留")?;
+            Ok((native_key, cloud_key, local_key, real_key, sum_key))
+        })
+        .unwrap();
+    drop(store);
+
+    let db_path = dir.0.join(WORKSPACE_DB_FILE);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let kind_of = |id: &str| -> String {
+            conn.query_row(
+                "SELECT analysis_kind FROM records WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(kind_of("rec-native"), "no_speech");
+        assert_eq!(kind_of("rec-legacy-cloud"), "failed");
+        assert_eq!(kind_of("rec-legacy-local"), "failed");
+
+        let raw_local: String = conn
+            .query_row(
+                "SELECT metadata_json FROM records WHERE id = 'rec-legacy-local'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut parsed_local: serde_json::Value = serde_json::from_str(&raw_local).unwrap();
+        parsed_local["analysis"].as_object_mut().unwrap().remove("stage");
+        conn.execute(
+            "UPDATE records SET metadata_json = ?1 WHERE id = 'rec-legacy-local'",
+            [serde_json::to_string(&parsed_local).unwrap()],
+        )
+        .unwrap();
+    }
+
+    let mut reopened = ProductStore::open(&dir.0).unwrap();
+    for (id, expected_key) in [
+        ("rec-native", &native_key),
+        ("rec-legacy-cloud", &cloud_key),
+        ("rec-legacy-local", &local_key),
+    ] {
+        let header = reopened.record_header(id).unwrap();
+        assert!(header.is_analysis_no_speech(), "{id} header must be no_speech");
+        assert!(!header.is_analysis_failed(), "{id} header must not be failed");
+        assert!(
+            !header.is_transcription_interrupted_or_failed(),
+            "{id} header must not be interrupted or failed"
+        );
+        assert!(!header.is_transcribing(), "{id} header must not be transcribing");
+        assert_eq!(
+            reopened.record(id).unwrap().analysis,
+            AnalysisState::NoSpeech {
+                key: expected_key.clone()
+            }
+        );
+    }
+
+    assert!(reopened.record_header("rec-real-fail").unwrap().is_analysis_failed());
+    assert!(matches!(
+        reopened.record("rec-real-fail").unwrap().analysis,
+        AnalysisState::Failed { ref key, ref message, stage: Some(AnalysisStage::Transcribing) }
+            if key == &real_key && message == "HTTP 503"
+    ));
+    assert!(reopened.record_header("rec-sum-fail").unwrap().is_analysis_failed());
+    assert!(matches!(
+        reopened.record("rec-sum-fail").unwrap().analysis,
+        AnalysisState::Failed { ref key, stage: Some(AnalysisStage::Summarizing), .. }
+            if key == &sum_key
+    ));
+
+    reopened
+        .transact_record("rec-legacy-cloud", |w| {
+            w.rename_record("rec-legacy-cloud", "Renamed Legacy Silence")
+        })
+        .unwrap();
+    drop(reopened);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let saved_kind: String = conn
+            .query_row(
+                "SELECT analysis_kind FROM records WHERE id = 'rec-legacy-cloud'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved_kind, "no_speech");
+    }
+
+    let reopened_again = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(
+        reopened_again.record("rec-legacy-cloud").unwrap().analysis,
+        AnalysisState::NoSpeech { key: cloud_key }
+    );
+    drop(reopened_again);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE records SET analysis_kind = 'idle' WHERE id = 'rec-legacy-local'",
+            [],
+        )
+        .unwrap();
+    }
+    assert!(matches!(
+        ProductStore::open(&dir.0),
+        Err(StoreError::InvalidData(_))
+    ));
+}
