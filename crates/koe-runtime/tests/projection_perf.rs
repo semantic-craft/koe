@@ -556,7 +556,23 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
             "lastError": null,
         })
     );
-    let strip_post_v2_additions = |mut snap: Value| -> Value {
+    assert_eq!(state["detail"]["structuredMinutes"]["overview"], "安排交付");
+    let meeting = state["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "meeting")
+        .unwrap();
+    assert_eq!(meeting["summaryPreview"], "安排交付");
+    let strip_post_v2_additions = |mut snap: Value, previous_digest: &str| -> Value {
+        let obj = snap.as_object_mut().unwrap();
+        if let Some(detail) = obj.get_mut("detail").and_then(Value::as_object_mut) {
+            detail.remove("structuredMinutes");
+        }
+        for row in obj["records"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("summaryPreview");
+        }
+        assert_eq!(snapshot_digest(snap.clone()), previous_digest);
         let obj = snap.as_object_mut().unwrap();
         obj.remove("recordWindow");
         obj.remove("recordSearch");
@@ -624,7 +640,10 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
     );
     assert_eq!(state["workspaces"]["picker"]["secondaryDjiReady"], false);
     assert_eq!(
-        snapshot_digest(strip_post_v2_additions(state.clone())),
+        snapshot_digest(strip_post_v2_additions(
+            state.clone(),
+            "d568c8acca702ef03f2fd7d44b4ae6fbcf32db2d156c1b490f085c1d3f6b321a",
+        )),
         "66d6c268cdafaff98a75a166769f416c6e90478438f8e1792d4adcf6c41e8c35"
     );
     let digest_initial = snapshot_digest(state);
@@ -659,7 +678,10 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
     );
     assert_eq!(notice["notice"], "记录已保存");
     assert_eq!(
-        snapshot_digest(strip_post_v2_additions(state.clone())),
+        snapshot_digest(strip_post_v2_additions(
+            state.clone(),
+            "5c5d76b39acb7a183cd4e5933abe1f34b557da56221660d9bcc5d5ccd0988788",
+        )),
         "36df42e0819bc75e395297318ea2a386ceb03bbee169cafb8ecdf761393a9208"
     );
     let digest_after_trash = snapshot_digest(state);
@@ -671,7 +693,10 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
     let error_state = snapshot(&rt);
     assert!(error_state["error"].is_string());
     assert_eq!(
-        snapshot_digest(strip_post_v2_additions(error_state.clone())),
+        snapshot_digest(strip_post_v2_additions(
+            error_state.clone(),
+            "9cf132b22d2e2b7cc1d1598ef856b8a10b70af8463142e0b537b6fe19f43ff84",
+        )),
         "4b57bd4dba26d41572e5c83b603c381100377c0c19f44c4493c9fe6fd588c8fa"
     );
     let digest_error = snapshot_digest(error_state);
@@ -680,17 +705,17 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         (
             "initial",
             digest_initial.as_str(),
-            "d568c8acca702ef03f2fd7d44b4ae6fbcf32db2d156c1b490f085c1d3f6b321a",
+            "66397c6a35e51f7a3011aed148310d30bc51cd3536884b9f5f4a6a3d51cd8ea8",
         ),
         (
             "after_trash",
             digest_after_trash.as_str(),
-            "5c5d76b39acb7a183cd4e5933abe1f34b557da56221660d9bcc5d5ccd0988788",
+            "2339d4067fbb08fa3da0af0847dec212eb44b0bf91187fa91f88edf5180fd0e1",
         ),
         (
             "error_state",
             digest_error.as_str(),
-            "9cf132b22d2e2b7cc1d1598ef856b8a10b70af8463142e0b537b6fe19f43ff84",
+            "63b2054c843bc34585e81b02b2d05febc70aa3016e88ebd388cc10b7bc6c8372",
         ),
     ]
     .into_iter()

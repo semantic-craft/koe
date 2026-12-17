@@ -5,6 +5,35 @@ use crate::context::{
 };
 use crate::domain::UtteranceSegment;
 
+fn is_record_overview(question: &str) -> bool {
+    let text = question.trim_end_matches(['。', '？', '?', '！', '!']);
+    let instruction = text.strip_prefix('请').unwrap_or(text).trim_start();
+    matches!(
+        instruction,
+        "根据这条记录，下一步最值得做什么？请列出具体行动并引用原文"
+            | "总结这条记录"
+            | "总结这段录音"
+            | "概括这条记录"
+            | "归纳这条记录的要点"
+            | "分析这条记录的下一步"
+            | "分析下一步"
+            | "下一步最值得做什么"
+    )
+}
+
+fn outline_hits(id: &str, record: &ProductRecord) -> Vec<(String, SegmentId)> {
+    let spine = &record.aggregate.spine;
+    if spine.len() <= ASK_TOP_K_LIMIT {
+        return spine.iter().map(|seg| (id.to_owned(), seg.id)).collect();
+    }
+    // Each anchor can bring both adjacent segments into the existing evidence budget.
+    let anchors = ASK_TOP_K_LIMIT / 3;
+    (0..anchors)
+        .filter_map(|i| SegmentId::from_zero_based(i * (spine.len() - 1) / (anchors - 1)))
+        .map(|segment| (id.to_owned(), segment))
+        .collect()
+}
+
 fn ask_source_text(segment: &UtteranceSegment) -> String {
     match segment
         .speaker
@@ -220,25 +249,26 @@ impl ProductWorkspace {
                     question,
                     previous,
                     |query| {
-                        if let Some(index) = index.as_ref() {
-                            index
-                                .search_scoped(
-                                    record_id,
-                                    query,
-                                    ASK_TOP_K_LIMIT,
-                                    ScoringMode::default(),
-                                )
-                                .into_iter()
-                                .map(|hit| (hit.record_id, hit.segment_id))
-                                .collect()
+                        let hits = if let Some(index) = index.as_ref() {
+                            index.search_scoped(
+                                record_id,
+                                query,
+                                ASK_TOP_K_LIMIT,
+                                ScoringMode::default(),
+                            )
                         } else {
-                            precomputed
-                                .take()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .map(|hit| (hit.record_id, hit.segment_id))
-                                .collect()
+                            precomputed.take().unwrap_or_default()
+                        };
+                        if hits.is_empty() && active_filter.is_none() && is_record_overview(query) {
+                            if let Some((id, record)) =
+                                record_id.and_then(|id| records.get_key_value(id))
+                            {
+                                return outline_hits(id, record);
+                            }
                         }
+                        hits.into_iter()
+                            .map(|hit| (hit.record_id, hit.segment_id))
+                            .collect()
                     },
                     |id, segment| {
                         let record = records.get(id).filter(|record| record.is_live())?;

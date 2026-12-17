@@ -462,6 +462,18 @@ fn utterance_edits_and_speaker_merges_persist_and_update_retained_minutes() {
     chat_handle.join().unwrap();
     assert_eq!(summarized["detail"]["status"], "已整理");
     assert_eq!(summarized["detail"]["minutesStale"], false);
+    assert_eq!(
+        summarized["detail"]["structuredMinutes"]["chapters"][0]["segmentId"],
+        "S1"
+    );
+    assert_eq!(
+        summarized["detail"]["structuredMinutes"]["actions"][0]["due"],
+        "周五"
+    );
+    assert_eq!(
+        summarized["records"][0]["summaryPreview"],
+        "发言人 1 提议西卡达模块按70%灰度推进。"
+    );
 
     let edit1 = dispatch_ok(
         &mut runtime,
@@ -484,6 +496,8 @@ fn utterance_edits_and_speaker_merges_persist_and_update_retained_minutes() {
     );
     assert_eq!(edit1["detail"]["segments"][0]["isEdited"], true);
     assert_eq!(edit1["detail"]["minutesStale"], true);
+    assert_eq!(edit1["detail"]["structuredMinutes"], Value::Null);
+    assert_eq!(edit1["records"][0]["summaryPreview"], Value::Null);
     assert_eq!(edit1["detail"]["status"], "原文已变更待重算");
     assert_eq!(edit1["records"][0]["status"], "原文已变更待重算");
 

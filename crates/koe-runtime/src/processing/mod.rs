@@ -19,11 +19,12 @@ use koe_client_providers::{
 use koe_client_services::product_store::{ProductStore, RecordHeader, StoreError};
 use koe_engine::domain::SegmentId;
 use koe_engine::minutes::{
-    build_meeting_minutes_system_prompt, parse_meeting_minutes_json, MinutesValidationError,
+    build_meeting_minutes_system_prompt, parse_meeting_minutes_json, MinutesStyle,
+    MinutesValidationError,
 };
 use koe_engine::product::{
     AllDaySegment, AnalysisStage, AnalysisState, CloudAsrProvider, LlmProvider, ProductError,
-    ProviderConfiguration, RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal,
+    ProviderConfiguration, RecordMode, RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal,
     DEFAULT_ASR_MODEL, QWEN_FILETRANS_ASR_MODEL, QWEN_FLASH_ASR_MODEL, QWEN_MESSAGE_ASR_MODEL,
 };
 use koe_engine::wav::TRANSCRIPTION_WINDOW_MS;
@@ -659,12 +660,17 @@ impl ProcessingHub {
             .retain(|event| !stale_ids.contains(&event.operation_id));
     }
 
-    fn minutes_system_prompt(store: &ProductStore) -> String {
+    fn minutes_system_prompt(store: &ProductStore, mode: RecordMode) -> String {
         build_meeting_minutes_system_prompt(
             "zh",
             &[],
             Some(MINUTES_INSTRUCTIONS),
             &store.state().provider.minutes_vocabulary,
+            match mode {
+                RecordMode::QuickNote => MinutesStyle::ReadingNote,
+                RecordMode::Meeting => MinutesStyle::Meeting,
+                RecordMode::AllDay => MinutesStyle::AllDayOutline,
+            },
         )
     }
 
@@ -804,7 +810,7 @@ impl ProcessingHub {
         if self.has_pending_in_lane(ProviderLane::Summary) {
             return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
         }
-        let system = Self::minutes_system_prompt(store);
+        let system = Self::minutes_system_prompt(store, record.mode);
         let key = self.commit_provider_record(store, id, |w| {
             w.begin_analysis(id, AnalysisStage::Summarizing)
         })?;
@@ -856,7 +862,7 @@ impl ProcessingHub {
         let sources = record.aggregate.spine.clone();
         let source_text =
             sources.format_numbered_transcript_with_marks(&record.aggregate.bookmarks);
-        let system = Self::minutes_system_prompt(store);
+        let system = Self::minutes_system_prompt(store, record.mode);
         let key = self.commit_provider_record(store, id, |w| w.begin_live_summary(id))?;
         on_dispatched(&key);
         let pending = PendingWork::LiveSummary { key, sources };

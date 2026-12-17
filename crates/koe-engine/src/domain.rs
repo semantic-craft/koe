@@ -624,6 +624,43 @@ pub struct MeetingMinutes {
     pub review_items: Vec<String>,
 }
 
+/// Playback anchor derived from a topic's transcript evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryChapter {
+    /// Original topic heading.
+    pub title: String,
+    /// Earliest cited start time.
+    pub start_ms: u64,
+    /// Transcript target for the anchor.
+    pub segment_id: SegmentId,
+}
+
+impl MeetingMinutes {
+    /// Returns cited chapters in playback order, preserving topic order for ties.
+    #[must_use]
+    pub fn derive_chapters(&self, spine: &UtteranceSpine) -> Vec<SummaryChapter> {
+        let mut chapters: Vec<_> = self
+            .topics
+            .iter()
+            .filter_map(|topic| {
+                let segment = topic
+                    .citations
+                    .iter()
+                    .chain(topic.points.iter().flat_map(|point| &point.citations))
+                    .filter_map(|id| spine.get(*id))
+                    .min_by_key(|segment| (segment.start_ms, segment.id))?;
+                Some(SummaryChapter {
+                    title: topic.title.clone(),
+                    start_ms: segment.start_ms,
+                    segment_id: segment.id,
+                })
+            })
+            .collect();
+        chapters.sort_by_key(|chapter| chapter.start_ms);
+        chapters
+    }
+}
+
 /// A thematic section in [`MeetingMinutes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinuteTopic {

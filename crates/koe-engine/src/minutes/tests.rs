@@ -400,3 +400,55 @@ fn spaced_or_incomplete_percent_prefix_cannot_bypass_wage_grounding() {
     let minutes = minutes_with_claim(claim, vec![SegmentId::new(1).unwrap()], spine.revision());
     assert_eq!(validate_minutes_grounding(&minutes, &spine), Ok(()));
 }
+
+#[test]
+fn chapters_use_earliest_point_and_keep_topic_order_on_ties() {
+    let mut spine = UtteranceSpine::new("reading");
+    let first = spine
+        .append_segment("引言", 0, 100, "zh", "manual")
+        .unwrap();
+    let second = spine
+        .append_segment("结论", 100, 200, "zh", "manual")
+        .unwrap();
+    let missing = SegmentId::new(3).unwrap();
+    let mut minutes = minutes_with_claim("结论", vec![second], spine.revision());
+    let mut topic = minutes.topics[0].clone();
+    topic.title = "引言".into();
+    topic.points[0].citations = vec![missing, first];
+    minutes.topics.push(topic.clone());
+    topic.title = "复述".into();
+    topic.citations = vec![first];
+    topic.points.clear();
+    minutes.topics.push(topic.clone());
+    topic.citations = vec![missing];
+    minutes.topics.push(topic);
+    assert!(minutes
+        .derive_chapters(&UtteranceSpine::default())
+        .is_empty());
+    let chapters = minutes.derive_chapters(&spine);
+    assert_eq!(
+        chapters
+            .iter()
+            .map(|c| (c.title.as_str(), c.start_ms, c.segment_id))
+            .collect::<Vec<_>>(),
+        [
+            ("引言", 0, first),
+            ("复述", 0, first),
+            ("薪资", 100, second)
+        ]
+    );
+}
+
+#[test]
+fn note_styles_preserve_json_and_grounding_rules() {
+    for (style, marker) in [
+        (MinutesStyle::Meeting, "会议"),
+        (MinutesStyle::ReadingNote, "读书"),
+        (MinutesStyle::AllDayOutline, "全天"),
+    ] {
+        let prompt = build_meeting_minutes_system_prompt("zh", &[], None, &[], style);
+        assert!(prompt.contains(marker));
+        assert!(prompt.contains("严格约束"));
+        assert!(prompt.contains("\"schemaVersion\": 2"));
+    }
+}

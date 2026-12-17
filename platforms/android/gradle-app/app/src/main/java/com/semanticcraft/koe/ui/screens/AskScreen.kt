@@ -89,6 +89,8 @@ fun AskScreen(
     onOpenSource: (SourceSnapshot) -> Unit,
     modifier: Modifier = Modifier,
     compact: Boolean = false,
+    initialQuestion: String = "",
+    onQuestionLoaded: () -> Unit = {},
 ) {
     val ask by store.ask.collectAsStateWithLifecycle()
     val records by store.records.collectAsStateWithLifecycle()
@@ -101,6 +103,12 @@ fun AskScreen(
     val scope = rememberCoroutineScope()
 
     var questionDraft by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(initialQuestion) {
+        if (initialQuestion.isNotEmpty()) {
+            if (questionDraft.isEmpty()) questionDraft = initialQuestion
+            onQuestionLoaded()
+        }
+    }
     var submitting by remember { mutableStateOf(false) }
     var inspectedSource by remember { mutableStateOf<SourceSnapshot?>(null) }
 

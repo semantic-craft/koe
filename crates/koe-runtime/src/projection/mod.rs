@@ -18,7 +18,9 @@ use crate::device;
 use crate::host::platform::PlatformProfileDto;
 use crate::observability::lifecycle::LifecycleSnapshotDto;
 use crate::processing::AppUpdateDto;
-use crate::projection::live_minutes::{SourceView, SummarySection, TranscriptLine};
+use crate::projection::live_minutes::{
+    SourceView, StructuredMinutesDto, SummarySection, TranscriptLine,
+};
 use crate::projection::records::RecordWindowFilter;
 use crate::speech::{LiveCaptionDto, SpeechSnapshotDto};
 use crate::{KoeRuntime, RecordHeader, RecordQuery, KOE_HOST_SNAPSHOT_VERSION};
@@ -70,6 +72,7 @@ pub(super) struct LiveRecordRowDto<'a> {
     status: &'static str,
     segment_count: usize,
     preview: String,
+    summary_preview: Option<String>,
     archived: bool,
     can_trash: bool,
     is_transcribing: bool,
@@ -307,6 +310,7 @@ struct SpeakerSummaryDto {
 
 #[derive(Serialize)]
 struct ImportedSummaryDto<'a> {
+    imported: bool,
     title: String,
     text: &'a str,
     sources: [SourceView; 0],
@@ -367,6 +371,7 @@ struct RecordDetailDto<'a> {
     segments: Vec<TranscriptLine>,
     speakers: Vec<SpeakerSummaryDto>,
     minutes_stale: bool,
+    structured_minutes: Option<StructuredMinutesDto>,
     can_edit_transcript: bool,
     capture_lanes: Vec<CaptureLaneDto>,
     summary: DetailSummaryDto<'a>,
@@ -484,6 +489,14 @@ impl KoeRuntime {
             status: self.record_status(record),
             segment_count: record.segment_count(),
             preview,
+            summary_preview: if record.is_minutes_stale() {
+                None
+            } else {
+                self.store
+                    .minutes_summary(record.id())
+                    .filter(|summary| !summary.overview().is_empty())
+                    .map(|summary| summary.overview().chars().take(160).collect())
+            },
             archived: record.is_archived(),
             can_trash: self.record_can_trash(record),
             is_transcribing: self.is_record_transcribing(record),
@@ -966,6 +979,7 @@ impl KoeRuntime {
             .flat_map(|migration| &migration.summaries)
             .filter(|summary| summary.record_id == header.id())
             .map(|summary| ImportedSummaryDto {
+                imported: true,
                 title: format!("旧版纪要（未验证来源） {}", summary.slot),
                 text: &summary.text,
                 sources: [],
@@ -1038,6 +1052,7 @@ impl KoeRuntime {
             segments,
             speakers,
             minutes_stale: header.is_minutes_stale(),
+            structured_minutes: record.try_into().ok(),
             can_edit_transcript: self.can_edit_record(header.id()),
             capture_lanes,
             summary: DetailSummaryDto { imported, minutes },
@@ -1098,13 +1113,15 @@ impl KoeRuntime {
         header.ensure_live().map_err(|e| e.to_string())?;
         let record = self.store.record(id).ok_or("记录不存在")?;
         let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
-        Ok(serialize_value(self.detail_dto(
+        let mut detail = serialize_value(self.detail_dto(
             header,
             &record,
             live_record_id,
             live_duration_ms,
             Shared::new(self.minutes_sections(&record)),
-        )))
+        ));
+        detail["contentRevision"] = record.content_revision.into();
+        Ok(detail)
     }
 
     pub(crate) fn source_json(&self, source: &SourceRef) -> Option<Value> {

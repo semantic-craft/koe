@@ -64,7 +64,7 @@ pub(in crate::mcp_surface) fn tool_definitions() -> Vec<Value> {
             }),
             json!({
                 "name": "get_record",
-                "description": "读取指定记录的元数据、说话人、纪要、高亮重点、来源证据与分页转写段落（超长记录按字节预算自动分页）。",
+                "description": "读取指定记录的元数据、说话人、纪要、高亮重点、来源证据与分页转写段落。contentRevision 标记内容修订，structuredMinutes 仅含已校验且未过期的纪要。include_segments=false 时来源只含定位信息。超长记录自动分页，metadataTruncated 表示元数据因字节预算被裁剪。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

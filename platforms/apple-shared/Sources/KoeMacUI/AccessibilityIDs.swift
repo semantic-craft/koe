@@ -316,6 +316,9 @@ public enum KoeAccessibilityID {
     }
 
     public enum RecordDetail {
+        public static let nextStepsButton = "koe.record-detail.next-steps"
+        public static let chapterButton = "koe.record-detail.chapter"
+        public static let citationButton = "koe.record-detail.citation"
         public static let page = "koe.record-detail.page"
         public static let highlightBar = "record-detail-highlight-bar"
         public static let titleField = "koe.record-detail.title-field"
@@ -798,6 +801,9 @@ public enum KoeAccessibilityID {
         Records.projectPickerField,
         Records.projectPickerSubmitButton,
         Records.projectPickerClearButton,
+        RecordDetail.nextStepsButton,
+        RecordDetail.chapterButton,
+        RecordDetail.citationButton,
         RecordDetail.page,
         RecordDetail.highlightBar,
         RecordDetail.titleField,

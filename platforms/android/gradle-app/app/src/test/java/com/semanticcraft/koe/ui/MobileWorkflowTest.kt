@@ -76,6 +76,70 @@ class MobileWorkflowTest {
         assertEquals("true", command("playback")["isPlaying"]!!.jsonPrimitive.content)
     }
 
+    @Test fun chapterAndSourceOffsetsAccountForEveryHeader() {
+        val minutes = checkNotNull(detail.structuredMinutes)
+        assertEquals(minutes.overview, fixture.records.first().summaryPreview)
+        assertEquals("seg-2", minutes.topics.first().points.first().citations.single())
+        assertEquals(2, detail.transcriptItemIndex(minutes.chapters.first().segmentId))
+        assertEquals(3, detail.transcriptItemIndex("seg-2"))
+        assertEquals(2, detail.copy(structuredMinutes = null).transcriptItemIndex("seg-2"))
+        assertEquals(1, detail.copy(minutesStale = true).transcriptItemIndex("seg-1"))
+        assertNull(detail.transcriptItemIndex("missing"))
+    }
+
+    @Test fun structuredCitationAndChapterOpenTheExactSource() {
+        val store = store()
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        val list = ui.onNode(hasScrollToIndexAction())
+        list.performScrollToNode(hasText("[seg-2]"))
+        ui.onAllNodesWithText("[seg-2]").onFirst().performClick()
+        assertEquals("seg-2", command("open_source")["segmentId"]!!.jsonPrimitive.content)
+        ui.onNodeWithText(detail.segments[1].text).assertIsDisplayed()
+        list.performScrollToIndex(0)
+        ui.onNodeWithText("00:12   阶段结论").performClick()
+        assertEquals("seg-1", command("open_source")["segmentId"]!!.jsonPrimitive.content)
+        ui.onNodeWithText(detail.segments[0].text).assertIsDisplayed()
+    }
+
+    @Test fun nextStepsPreservesUnsentDraftAcrossTabs() {
+        val store = store()
+        ui.setContent { KoeTheme { KoeRootScreen(store) } }
+        click("问 AI")
+        ui.onNodeWithTag("ask-question-input").performTextInput("我还没有写完")
+        click("记录")
+        ui.onNode(hasText(detail.title) and hasAnyAncestor(hasScrollToIndexAction())).performClick()
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("AI 分析下一步"))
+        click("AI 分析下一步")
+        ui.onNodeWithTag("ask-question-input").assert(hasText("我还没有写完"))
+        assertEquals(detail.id, command("set_ask_scope")["recordId"]!!.jsonPrimitive.content)
+        assertFalse(bridge.dispatchedCommands.any { it["type"]?.jsonPrimitive?.content == "ask" })
+    }
+
+    @Test fun nextStepsOutlineKeepsOnlyIndependentImportedSections() {
+        val imported = HostJson.json.decodeFromString<SummarySnapshot>(
+            """{"title":"旧版纪要（未验证来源） notes","text":"迁移原稿","sources":[],"imported":true}""",
+        )
+        val store = store(fixture.copy(detail = detail.copy(summary = listOf(imported, SummarySnapshot("摘要", "重复派生")))))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        val list = ui.onNode(hasScrollToIndexAction())
+        list.performScrollToNode(hasText("[seg-1]"))
+        list.performScrollToNode(hasText("迁移原稿"))
+        ui.onNodeWithText("迁移原稿").assertIsDisplayed()
+        ui.onNodeWithText("重复派生").assertDoesNotExist()
+    }
+
+    @Test fun nextStepsPreparesARecordQuestionWithoutSubmitting() {
+        val store = store()
+        ui.setContent { KoeTheme { KoeRootScreen(store) } }
+        click("记录")
+        ui.onNode(hasText(detail.title) and hasAnyAncestor(hasScrollToIndexAction())).performClick()
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("AI 分析下一步"))
+        click("AI 分析下一步")
+        ui.onNodeWithTag("ask-question-input").assert(hasText("下一步", substring = true))
+        assertEquals(detail.id, command("set_ask_scope")["recordId"]!!.jsonPrimitive.content)
+        assertFalse(bridge.dispatchedCommands.any { it["type"]?.jsonPrimitive?.content == "ask" })
+    }
+
     @Test fun staleSummaryAndSourceLeadBackToTranscript() {
         val store = store(fixture.copy(detail = detail.copy(minutesStale = true)))
         ui.setContent { KoeTheme { KoeRootScreen(store) } }
@@ -355,7 +419,7 @@ class MobileWorkflowTest {
             SummarySnapshot("要点", "重复内容"),
             SummarySnapshot("要点", "重复内容#2"),
         )
-        val store = store(fixture.copy(detail = detail.copy(summary = duplicated)))
+        val store = store(fixture.copy(detail = detail.copy(summary = duplicated, structuredMinutes = null)))
         ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
         ui.onAllNodesWithText("重复内容").assertCountEquals(2)
         ui.onNodeWithText("重复内容#2").assertExists()

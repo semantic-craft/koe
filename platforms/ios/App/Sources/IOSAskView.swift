@@ -9,10 +9,9 @@ private struct IndexedAskSource: Identifiable {
 }
 
 struct IOSAskView: View {
-    let store: HostSessionStore
+    @Bindable var store: HostSessionStore
     let onOpenSource: (SourceSnapshot) -> Void
 
-    @State private var questionDraft = ""
     @State private var inspectedSource: SourceSnapshot?
 
     var body: some View {
@@ -95,7 +94,7 @@ struct IOSAskView: View {
                 .onChange(of: ask.phase) { proxy.scrollTo("ask-bottom", anchor: .bottom) }
             }
 
-            IOSAskComposer(store: store, questionDraft: $questionDraft)
+            IOSAskComposer(store: store, questionDraft: $store.askDraft)
         }
         .navigationTitle("问 AI")
         .navigationBarTitleDisplayMode(.inline)

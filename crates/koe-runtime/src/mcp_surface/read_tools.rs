@@ -190,25 +190,35 @@ fn trim_summary_sections_to_shed(sections: &mut Vec<Value>, excess: &mut usize) 
     modified
 }
 
+fn visit_record_sources(detail: &mut Value, mut visit: impl FnMut(&mut [Value])) {
+    if let Some(highlights) = detail.get_mut("highlights").and_then(Value::as_array_mut) {
+        visit(highlights);
+    }
+    if let Some(summary) = detail.get_mut("summary").and_then(Value::as_array_mut) {
+        for section in summary {
+            if let Some(sources) = section.get_mut("sources").and_then(Value::as_array_mut) {
+                visit(sources);
+            }
+        }
+    }
+}
+
 fn compact_metadata_to_budget(detail: &mut Value, metadata_budget: usize) -> bool {
     if json_byte_len(detail) <= metadata_budget {
         return false;
     }
 
     let mut truncated = false;
-    if let Some(obj) = detail.as_object_mut() {
-        if let Some(highlights) = obj.get_mut("highlights").and_then(Value::as_array_mut) {
-            truncated |= truncate_source_quotes(highlights, QUOTE_EXCERPT_MAX_JSON_BYTES);
-        }
-        if let Some(summary) = obj.get_mut("summary").and_then(Value::as_array_mut) {
-            for section in summary {
-                if let Some(sources) = section.get_mut("sources").and_then(Value::as_array_mut) {
-                    truncated |= truncate_source_quotes(sources, QUOTE_EXCERPT_MAX_JSON_BYTES);
-                }
-            }
+    visit_record_sources(detail, |sources| {
+        truncated |= truncate_source_quotes(sources, QUOTE_EXCERPT_MAX_JSON_BYTES);
+    });
+
+    if json_byte_len(detail) > metadata_budget {
+        if let Some(minutes) = detail.get_mut("structuredMinutes") {
+            *minutes = Value::Null;
+            truncated = true;
         }
     }
-
     let mut excess = json_byte_len(detail).saturating_sub(metadata_budget);
     if excess == 0 {
         return truncated;
@@ -325,10 +335,19 @@ fn paginate_record_detail(
             next_segment_offset,
             false,
         );
-        if compact_metadata_to_budget(&mut detail, byte_budget) {
-            if let Some(obj) = detail.as_object_mut() {
-                obj.insert("metadataTruncated".into(), Value::Bool(true));
+        let over_budget = json_byte_len(&detail) > byte_budget;
+        visit_record_sources(&mut detail, |sources| {
+            for source in sources {
+                if let Some(fields) = source.as_object_mut() {
+                    fields.retain(|key, _| {
+                        matches!(key.as_str(), "recordId" | "segmentId" | "startMs" | "endMs")
+                    });
+                }
             }
+        });
+        if over_budget {
+            compact_metadata_to_budget(&mut detail, byte_budget);
+            detail["metadataTruncated"] = Value::Bool(true);
         }
         return detail;
     }
@@ -1048,14 +1067,18 @@ mod tests {
         assert_eq!(meta_only["segmentsTruncated"], true);
         assert_eq!(meta_only["nextSegmentOffset"], 0);
         assert_eq!(meta_only["highlights"].as_array().unwrap().len(), 1);
-        let highlight_quote = meta_only["highlights"][0]["quote"].as_str().unwrap();
-        assert!(highlight_quote.ends_with('…'));
-        assert!(highlight_quote.len() < 1_024);
-        let summary_quote = meta_only["summary"][1]["sources"][0]["quote"]
-            .as_str()
-            .unwrap();
-        assert!(summary_quote.ends_with('…'));
-        assert!(summary_quote.len() < 1_024);
+        assert!(!meta_only.to_string().contains("\"quote\""));
+        assert_eq!(meta_only["highlights"][0]["segmentId"], "S1");
+        assert_eq!(meta_only["summary"][1]["sources"][0]["segmentId"], "S1");
+        assert_eq!(
+            meta_only["structuredMinutes"]["chapters"][0]["segmentId"],
+            "S1"
+        );
+        assert_eq!(meta_only["minutesStale"], false);
+        assert_eq!(
+            meta_only["contentRevision"],
+            runtime.store.record(rec_id).unwrap().content_revision
+        );
 
         let page0 = call_get_record(
             &mut runtime,
@@ -1068,6 +1091,12 @@ mod tests {
             "page 0 exceeded byte budget: {page0_bytes} > {MCP_RESPONSE_BYTE_BUDGET}"
         );
         assert_eq!(page0["metadataTruncated"], true);
+        for source in [&page0["highlights"][0], &page0["summary"][1]["sources"][0]] {
+            let quote = source["quote"].as_str().unwrap();
+            assert!(quote.ends_with('…'));
+            assert!(quote.len() < 1_024);
+        }
+        assert_eq!(page0["contentRevision"], meta_only["contentRevision"]);
         let segs0 = page0["segments"].as_array().unwrap();
         assert_eq!(segs0.len(), 1, "segment 0 must not be starved by metadata");
         assert_eq!(segs0[0]["id"], "S1");
@@ -1166,6 +1195,32 @@ mod tests {
         assert_eq!(with_segments["segments"][0]["text"], "hello world");
         assert_eq!(with_segments["segmentsTruncated"], false);
         assert!(with_segments["nextSegmentOffset"].is_null());
+    }
+
+    #[test]
+    fn metadata_only_keeps_locations_and_drops_oversized_outlines_atomically() {
+        let source = json!({"recordId":"r", "segmentId":"S1", "startMs":4, "endMs":9,
+            "title":"private", "quote":"secret"});
+        let mut detail = json!({"segments":[], "contentRevision":7, "highlights":[source],
+            "summary":[{"sources":[source]}], "structuredMinutes":{"title":"note"}});
+        let page = || RecordSegmentPageRequest {
+            include_segments: false,
+            offset: 0,
+            limit: None,
+        };
+        let normal = paginate_record_detail(detail.clone(), page(), 1024);
+        assert_eq!(normal["metadataTruncated"], false);
+        assert_eq!(normal["structuredMinutes"]["title"], "note");
+        let location = json!({"recordId":"r", "segmentId":"S1", "startMs":4, "endMs":9});
+        assert_eq!(normal["summary"][0]["sources"][0], location);
+        assert_eq!(normal["highlights"][0], location);
+
+        detail["structuredMinutes"]["overview"] = json!("文".repeat(1024));
+        let capped = paginate_record_detail(detail, page(), 1024);
+        assert_eq!(capped["metadataTruncated"], true);
+        assert!(capped["structuredMinutes"].is_null());
+        assert_eq!(capped["contentRevision"], 7);
+        assert!(json_byte_len(&capped) <= 1024);
     }
 
     #[test]

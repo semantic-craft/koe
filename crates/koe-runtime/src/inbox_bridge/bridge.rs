@@ -1156,6 +1156,65 @@ mod tests {
     }
 
     #[test]
+    fn reading_note_koepack_v2_restores_chapters_without_transcription() {
+        let sandbox = Sandbox::new();
+        let inbox = sandbox.0.join("notes");
+        fs::create_dir_all(&inbox).unwrap();
+        let mut runtime = KoeRuntime::open(&sandbox.0).unwrap();
+        let now = 1_800_000_000;
+        runtime.dispatch_json(
+            &json!({
+                "type": "configure_inbox_sync", "enabled": true, "inboxDir": inbox
+            })
+            .to_string(),
+            now,
+        );
+        let (mut pack, _) = build_sample_pack(None, "reading", "读书笔记");
+        pack.segments[0].text = "先读目录。".into();
+        pack.segments[1].text = "再梳理各章论据。".into();
+        let sources: Vec<_> = pack.segments.iter().map(|s| s.text.clone()).collect();
+        pack.minutes = Some(PackMinutes {
+            current: PortableMinutesEntry {
+                text: json!({
+                    "schemaVersion": 2, "title": "读书笔记", "overview": "先读目录，再梳理论据。",
+                    "topics": [{"text": "阅读方法", "summary": "先读目录", "sources": ["S1"],
+                        "points": [{"text": "梳理各章论据", "sources": ["S2"]}]}],
+                    "decisions": [], "actions": [], "questions": [], "terms": [], "reviewItems": []
+                })
+                .to_string(),
+                source_hash: sha256_hex(sources.join("\n").as_bytes()),
+                sources,
+                model: "test".into(),
+                instruction: String::new(),
+                created_at_iso: pack.exported_at_iso.clone(),
+                edited_at_iso: None,
+                template_id: Some("minutes".into()),
+                template_version: 2,
+                is_draft: false,
+            },
+            history: Vec::new(),
+        });
+        let bytes = encode_text_koepack_v2(&pack).unwrap();
+        fs::write(inbox.join("reading.koepack"), bytes).unwrap();
+        assert_eq!(
+            runtime.poll_inbox_manual(now + 1).unwrap().newly_ingested,
+            1
+        );
+        let id = runtime.query_headers(RecordQuery::All)[0].id();
+        let detail = runtime.record_detail_json(id).unwrap();
+        assert_eq!(detail["segments"][1]["text"], pack.segments[1].text);
+        assert_eq!(
+            detail["structuredMinutes"]["chapters"][0]["segmentId"],
+            "S1"
+        );
+        assert_eq!(
+            detail["structuredMinutes"]["topics"][0]["points"][0]["citations"][0],
+            "S2"
+        );
+        assert!(!runtime.processing.has_pending_transcription(id));
+    }
+
+    #[test]
     fn inbox_bridge_fault_injection_keeps_transit_pack_and_recovers_cleanly_on_next_poll() {
         let sandbox = Sandbox::new();
         let inbox_dir = sandbox.0.join("transit-inbox");
