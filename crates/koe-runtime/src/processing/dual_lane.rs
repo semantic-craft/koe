@@ -650,15 +650,20 @@ mod tests {
 
     #[test]
     fn local_dual_window_retry_after_reopen_never_replays_committed_audio() {
-        check_dual_window_retry(false);
+        check_dual_window_retry(false, false);
+    }
+
+    #[test]
+    fn local_dual_window_recovers_after_idle_quit_between_windows() {
+        check_dual_window_retry(false, true);
     }
 
     #[test]
     fn local_dual_window_retry_recovers_legacy_completed_attempt() {
-        check_dual_window_retry(true);
+        check_dual_window_retry(true, false);
     }
 
-    fn check_dual_window_retry(legacy: bool) {
+    fn check_dual_window_retry(legacy: bool, quit_between_windows: bool) {
         use koe_engine::wav::TRANSCRIPTION_WINDOW_MS;
         use std::io::{Seek, SeekFrom, Write};
 
@@ -751,17 +756,29 @@ mod tests {
                     .next_track_window_ms(),
                 Some(TRANSCRIPTION_WINDOW_MS)
             );
-            runtime.poll_timers(10, 1_800_000_002);
+            if quit_between_windows {
+                assert!(runtime.store.record_header(id).unwrap().is_analysis_idle());
+            } else {
+                runtime.poll_timers(10, 1_800_000_002);
+            }
         }
-        assert!(runtime
-            .store
-            .record_header(id)
-            .unwrap()
-            .is_analysis_pending());
+        if !quit_between_windows {
+            assert!(runtime
+                .store
+                .record_header(id)
+                .unwrap()
+                .is_analysis_pending());
+        }
         drop(runtime);
 
         let mut reopened = ready();
-        reopened.start_transcription(id).unwrap();
+        if quit_between_windows {
+            let detail = reopened.record_detail_json(id).unwrap();
+            assert_eq!(detail["canRetranscribe"], json!(true));
+            reopened.poll_timers(10, 1_800_000_003);
+        } else {
+            reopened.start_transcription(id).unwrap();
+        }
         finish_window(&mut reopened);
         let record = reopened.record(id).unwrap();
         let actual: Vec<_> = record

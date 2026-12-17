@@ -1056,7 +1056,8 @@ impl KoeRuntime {
             && !has_pending_local_window
             && (header.is_analysis_failed()
                 || header.is_analysis_interrupted()
-                || header.is_analysis_no_speech());
+                || header.is_analysis_no_speech()
+                || (header.is_analysis_idle() && header.next_track_window_ms().is_some()));
         RecordDetailDto {
             id: header.id(),
             title: header.title(),

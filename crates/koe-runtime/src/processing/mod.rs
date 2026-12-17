@@ -1835,7 +1835,9 @@ impl KoeRuntime {
                     record.segment_count() > 0
                         && (!record.is_analysis_ready_for_current() || record.is_minutes_stale())
                 } else {
-                    record.segment_count() == 0 || record.is_transcription_interrupted()
+                    record.segment_count() == 0
+                        || record.is_transcription_interrupted()
+                        || (record.is_analysis_idle() && record.next_track_window_ms().is_some())
                 }
         });
         let result = if !needed {
