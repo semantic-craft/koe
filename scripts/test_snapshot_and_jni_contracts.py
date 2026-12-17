@@ -1061,6 +1061,11 @@ def check_snapshot_dto_parity(
                 f'missing={missing_kotlin} extra={extra_kotlin}'
             )
 
+    for name in ('DjiVolumeDescriptor', 'DjiVolumeSnapshot'):
+        volume = kotlin_classes.get(name)
+        if volume is None or volume.defaults.get('stagedReadOnly') != 'false':
+            problems.append(f'Kotlin {name}.stagedReadOnly must default to false')
+
     speech_model = kotlin_classes.get('SpeechModelSnapshot')
     if speech_model is not None and speech_model.defaults.get('state') != '"missing"':
         problems.append(

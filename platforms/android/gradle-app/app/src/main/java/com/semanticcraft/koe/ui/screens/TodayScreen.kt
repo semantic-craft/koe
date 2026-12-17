@@ -79,6 +79,7 @@ fun TodayScreen(
     onOpenWorkspace: (AndroidModeWorkspaceRoute) -> Unit,
     modifier: Modifier = Modifier,
     onOpenCaptureSource: () -> Unit = {},
+    onOpenDevice: () -> Unit = {},
 ) {
     val today by store.today.collectAsStateWithLifecycle()
     val colors = KoeTheme.colors
@@ -93,6 +94,7 @@ fun TodayScreen(
     ) {
         item(key = "today-header") {
             TodayHeaderCard(today, onOpenCaptureSource)
+            DjiImportShortcut(onOpenDevice)
         }
 
         item(key = "quick-note-card") {

@@ -289,6 +289,7 @@ fun KoeRootScreen(
                             null -> when (selectedTab) {
                                 AndroidAppTab.TODAY -> TodayScreen(
                                     store = store,
+                                    onOpenDevice = { activeSheet = AndroidRootSheet.DEVICE },
                                     onOpenCaptureSource = { activeSheet = AndroidRootSheet.CAPTURE_SOURCE },
                                     onOpenWorkspace = { route -> pushRoute(AndroidDetailRoute.Workspace(route)) },
                                 )

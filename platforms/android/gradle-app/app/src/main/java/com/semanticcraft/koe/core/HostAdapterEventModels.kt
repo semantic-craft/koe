@@ -56,7 +56,14 @@ sealed interface HostAdapterEvent {
     data class DjiVolumesChanged(
         val volumes: List<DjiVolumeDescriptor>,
         val batch: DjiVolumeBatch? = null,
-    ) : HostAdapterEvent
+    ) : HostAdapterEvent {
+        companion object {
+            fun staged(volumes: List<DjiVolumeDescriptor>): DjiVolumesChanged {
+                require(volumes.all { it.stagedReadOnly })
+                return DjiVolumesChanged(volumes, DjiVolumeBatch(index = 0, last = true))
+            }
+        }
+    }
 
     @Serializable @SerialName("sync_audio_inputs")
     data class SyncAudioInputs(val inputs: List<HostAudioInputDescriptor>) : HostAdapterEvent

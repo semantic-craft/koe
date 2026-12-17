@@ -47,6 +47,13 @@ impl VolumeCandidate {
         }
     }
 
+    /// A staged copy has no trustworthy device label or persistent volume identity.
+    pub fn accepts_staged_import(&self) -> bool {
+        self.is_removable
+            && !self.relative_wav_paths.is_empty()
+            && self.relative_wav_paths.iter().all(|path| is_dji_recording_path(path))
+    }
+
     /// Whether the inventory contains a DJI recorder-named WAV.
     pub fn has_recording_name(&self) -> bool {
         self.relative_wav_paths

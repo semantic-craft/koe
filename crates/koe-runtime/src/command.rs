@@ -52,6 +52,8 @@ pub(crate) struct DjiVolumeDescriptor {
     pub label: String,
     pub mount_path: PathBuf,
     pub is_removable: bool,
+    #[serde(default)]
+    pub staged_read_only: bool,
     pub relative_wav_paths: Vec<String>,
 }
 

@@ -66,6 +66,8 @@ class HostSessionStore(
 
     fun currentLifecycle(): LifecycleSnapshot? = synchronized(stateLock) { currentSnapshot.lifecycle }
 
+    internal fun currentDji(): DjiSnapshot = synchronized(stateLock) { currentSnapshot.dji }
+
     fun currentMicrophone(): MicrophoneSnapshot? = synchronized(stateLock) { currentSnapshot.microphone }
 
     init { if (autoOpen) openSession() }

@@ -5,6 +5,26 @@
   "canGoBack": false,
   "selectedRecordId": "rec-meeting-1",
   "focusSegmentId": null,
+  "dji": {
+    "volumes": [
+      {
+        "volumeId": "transient:tx1",
+        "label": "DJI TX1",
+        "mountPath": "/cache/dji-volume-stage/batch-example/tx1",
+        "remembered": false,
+        "stagedReadOnly": true,
+        "wavCount": 1,
+        "lastImportedCount": 1,
+        "lastSkippedCount": 0,
+        "importedCount": 1,
+        "pendingCount": 0,
+        "lastFailedCount": 0,
+        "importing": false,
+        "lastCleanedCount": 0,
+        "cleanConfirmToken": null
+      }
+    ]
+  },
   "platform": {
     "id": "ios",
     "hostDisplayName": "iPhone",

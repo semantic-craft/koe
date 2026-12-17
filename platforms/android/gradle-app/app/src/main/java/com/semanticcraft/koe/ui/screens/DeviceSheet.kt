@@ -314,6 +314,7 @@ fun DeviceSheet(
                 }
             }
 
+            DjiImportCard()
             DeviceFilesSection(device, store) { id ->
                 onDismiss()
                 onOpenRecord(id)

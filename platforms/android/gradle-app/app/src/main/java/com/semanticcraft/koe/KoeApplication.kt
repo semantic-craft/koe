@@ -24,6 +24,7 @@ import com.semanticcraft.koe.platform.capture.AndroidPermissionCoordinator
 import com.semanticcraft.koe.platform.capture.CaptureForegroundState
 import com.semanticcraft.koe.platform.capture.KoeCaptureForegroundService
 import com.semanticcraft.koe.platform.capture.SystemAudioFocusController
+import com.semanticcraft.koe.platform.dji.AndroidDjiVolumeAdapter
 import com.semanticcraft.koe.platform.files.AndroidFileActions
 import com.semanticcraft.koe.platform.playback.AndroidAudioTrackSink
 import com.semanticcraft.koe.platform.playback.AndroidPlaybackCoordinator
@@ -92,6 +93,7 @@ open class KoeApplication : Application() {
             },
         )
     }
+    val djiVolumes by lazy { AndroidDjiVolumeAdapter(this) }
     val fileActions: AndroidFileActions by lazy {
         AndroidFileActions(this)
     }
@@ -105,6 +107,7 @@ open class KoeApplication : Application() {
         hostCoordinator.registerAdapter(captureCoordinator)
         hostCoordinator.registerAdapter(playbackCoordinator)
         hostCoordinator.registerAdapter(bleCoordinator)
+        hostCoordinator.registerAdapter(djiVolumes)
         hostCoordinator.registerAdapter(fileActions)
         hostCoordinator.registerAdapter(inboxSyncBridge)
     }
@@ -164,6 +167,7 @@ open class KoeApplication : Application() {
     fun setForegroundActive(active: Boolean) {
         hostCoordinator.setForegroundActive(active)
         if (active) {
+            djiVolumes.checkAttachment()
             synchronized(foregroundLock) {
                 if (captureForegroundState.active || bleForegroundActivity != BleForegroundActivity.IDLE) {
                     syncForegroundServiceLocked()

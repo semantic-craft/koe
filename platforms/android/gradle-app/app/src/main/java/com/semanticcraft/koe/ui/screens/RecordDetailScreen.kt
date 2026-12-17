@@ -2,6 +2,8 @@ package com.semanticcraft.koe.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -22,6 +24,7 @@ import androidx.compose.material.icons.automirrored.outlined.Subject
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.StarOutline
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -376,6 +379,7 @@ fun RecordDetailScreen(
             }
         }
 
+        DjiPlaybackLanes(store, recordId)
         AndroidPlayerBar(store = store, compact = compact)
     }
 }
@@ -498,6 +502,29 @@ private fun DetailHeaderCard(
                     isDestructive = true,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun DjiPlaybackLanes(store: HostSessionStore, recordId: String) {
+    val playback by store.playback.collectAsStateWithLifecycle()
+    if (playback.recordId != recordId || playback.lanes.none {
+            it.id == "dji_tx1" || it.id == "dji_tx2" || it.id.startsWith("dji_backup")
+        }
+    ) return
+    Row(
+        modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        playback.lanes.forEach { lane ->
+            FilterChip(
+                selected = lane.id == playback.lane,
+                enabled = lane.available,
+                onClick = { store.send(HostCommand.SelectPlaybackLane(lane.id)) },
+                label = { Text(lane.label) },
+                modifier = Modifier.testTag("lane-${lane.id}"),
+            )
         }
     }
 }
