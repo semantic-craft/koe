@@ -22,5 +22,5 @@ pub(crate) use grounding::{reset_validation_pass_count, validation_pass_count};
 pub use json::{extract_json_object, JsonValue};
 pub use prompt::{
     build_meeting_minutes_prompt, build_meeting_minutes_system_prompt,
-    format_numbered_transcript_with_marks,
+    format_numbered_transcript_with_marks, MinutesStyle,
 };

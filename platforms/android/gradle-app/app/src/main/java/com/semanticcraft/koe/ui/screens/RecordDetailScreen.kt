@@ -77,7 +77,7 @@ fun RecordDetailScreen(
     modifier: Modifier = Modifier,
     onOpenSource: (SourceSnapshot) -> Unit = {},
     onTrashed: () -> Unit = {},
-    onAsk: () -> Unit = {},
+    onAsk: (String) -> Unit = {},
     compact: Boolean = false,
 ) {
     val slice by store.recordDetail.collectAsStateWithLifecycle()
@@ -94,21 +94,25 @@ fun RecordDetailScreen(
 
     val detail = slice.detail?.takeIf { it.id == recordId }
     val listState = rememberLazyListState()
-    val focusIndex = detail?.segments?.indexOfFirst { it.id == slice.focusSegmentId } ?: -1
+    val minutes = detail?.structuredMinutes?.takeUnless { detail.minutesStale }
+    val chapters = minutes?.chapters.orEmpty()
+    val focusIndex = detail?.transcriptItemIndex(slice.focusSegmentId)
+    fun scrollToSegment(index: Int) {
+        selectedTab = DetailTab.TRANSCRIPT
+        listState.requestScrollToItem(index)
+    }
     LaunchedEffect(recordId, slice.focusSegmentId, focusIndex) {
-        if (focusIndex >= 0) {
-            selectedTab = DetailTab.TRANSCRIPT
-            listState.requestScrollToItem(focusIndex + 1) // The detail header precedes the segments.
-        }
+        focusIndex?.let(::scrollToSegment)
+    }
+    fun jumpTo(segmentId: String) {
+        val index = detail?.transcriptItemIndex(segmentId) ?: return
+        store.send(HostCommand.OpenSource(recordId, segmentId))
+        scrollToSegment(index)
     }
     fun followSource(source: SourceSnapshot) {
         onOpenSource(source)
         if (source.recordId == recordId) {
-            val index = detail?.segments?.indexOfFirst { it.id == source.segmentId } ?: -1
-            if (index >= 0) {
-                selectedTab = DetailTab.TRANSCRIPT
-                listState.requestScrollToItem(index + 1)
-            }
+            detail?.transcriptItemIndex(source.segmentId)?.let(::scrollToSegment)
         }
     }
     val fallbackRecord = records.firstOrNull { it.id == recordId }
@@ -150,7 +154,7 @@ fun RecordDetailScreen(
         ) {
             if (detail != null) {
                 item(key = "detail-header") {
-                    DetailHeaderCard(detail, store, onTrashed, onAsk)
+                    DetailHeaderCard(detail, store, onTrashed) { onAsk("") }
                 }
 
                 when (selectedTab) {
@@ -165,7 +169,9 @@ fun RecordDetailScreen(
                                 KoePrimaryButton("重新整理", { store.send(HostCommand.Summarize(detail.id)) })
                             }
                         }
-                        if (detail.summary.isEmpty()) {
+                        if (minutes != null) {
+                            structuredOutline(minutes, detail.title, ::jumpTo)
+                        } else if (detail.summary.isEmpty()) {
                             item(key = "summary-empty") {
                                 KoeEmptyState(
                                     icon = Icons.Outlined.Description,
@@ -203,9 +209,21 @@ fun RecordDetailScreen(
                         items(slice.recordMemories, key = { "memory-" + it.id }) { memory ->
                             MemoryItemCard(memory, store, ::followSource)
                         }
+                        if (minutes != null) item(key = "next-steps") {
+                            KoePrimaryButton("AI 分析下一步", {
+                                scope.launch {
+                                    if (store.sendReturningErrorAsync(HostCommand.SetAskScope("record", recordId)) == null) {
+                                        onAsk("根据这条记录，下一步最值得做什么？请列出具体行动并引用原文。")
+                                    }
+                                }
+                            }, Modifier.fillMaxWidth())
+                        }
                     }
 
                     DetailTab.TRANSCRIPT -> {
+                        if (chapters.isNotEmpty()) item(key = "chapters") {
+                            ChapterTimeline(StableList(chapters), ::jumpTo)
+                        }
                         if (detail.segments.isEmpty()) {
                             item(key = "transcript-empty") {
                                 KoeEmptyState(

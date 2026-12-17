@@ -10,6 +10,7 @@ private struct IndexedAskSource: Identifiable {
 
 struct IOSAskView: View {
     let store: HostSessionStore
+    var suggestedQuestion: Binding<String> = .constant("")
     let onOpenSource: (SourceSnapshot) -> Void
 
     @State private var questionDraft = ""
@@ -96,6 +97,12 @@ struct IOSAskView: View {
             }
 
             IOSAskComposer(store: store, questionDraft: $questionDraft)
+        }
+        .onChange(of: suggestedQuestion.wrappedValue, initial: true) {
+            if !suggestedQuestion.wrappedValue.isEmpty {
+                questionDraft = suggestedQuestion.wrappedValue
+                suggestedQuestion.wrappedValue = ""
+            }
         }
         .navigationTitle("问 AI")
         .navigationBarTitleDisplayMode(.inline)

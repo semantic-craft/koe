@@ -14,6 +14,7 @@ struct IOSRecordDetailView: View {
     let recordId: String
     var onOpenRelatedSource: (SourceSnapshot) -> Void = { _ in }
     var onAsk: () -> Void = {}
+    var suggestedQuestion: Binding<String> = .constant("")
     @Environment(\.dismiss) private var dismiss
     @State private var edit: IOSRecordEdit?
     @Environment(IOSFileActions.self) private var files
@@ -46,6 +47,27 @@ struct IOSRecordDetailView: View {
                             case .summary:
                                 summarySection(detail, slice: slice)
                             case .transcript:
+                                if let chapters = detail.currentMinutes?.chapters, !chapters.isEmpty {
+                                    IOSCard {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            Text("章节").font(.headline)
+                                            ForEach(chapters.indices, id: \.self) { index in
+                                                let chapter = chapters[index]
+                                                Button {
+                                                    guard let source = detail.transcriptSource(chapter.segmentId) else { return }
+                                                    openSource(source)
+                                                    proxy.scrollTo(source.segmentId, anchor: .center)
+                                                } label: {
+                                                    HStack {
+                                                        Text(TimeLabel.duration(chapter.startMs)).monospacedDigit()
+                                                        Text(chapter.title).multilineTextAlignment(.leading)
+                                                    }
+                                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 transcriptSection(detail, focusSegmentId: focus)
                             case .highlights:
                                 highlightsSection(detail)
@@ -199,7 +221,29 @@ struct IOSRecordDetailView: View {
                 }
             }
         }
-        if sections.isEmpty {
+        if let minutes = detail.currentMinutes {
+            ForEach(minutes.sections(recordTitle: detail.title)) { section in
+                IOSCard {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(section.heading).font(IOSFonts.headline)
+                        if !section.body.isEmpty {
+                            Text(section.body).lineSpacing(5).textSelection(.enabled)
+                        }
+                        citations(section.citations, detail: detail)
+                        ForEach(section.points.indices, id: \.self) { index in
+                            let point = section.points[index]
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("•  \(point.label)").lineSpacing(4).textSelection(.enabled)
+                                citations(point.citations, detail: detail)
+                            }
+                            .padding(.leading, 8)
+                        }
+                    }
+                    .font(IOSFonts.subheadline)
+                    .foregroundStyle(IOSColors.textPrimary)
+                }
+            }
+        } else if sections.isEmpty {
             IOSEmptyState(
                 icon: "doc.plaintext",
                 title: "暂无纪要摘要",
@@ -233,6 +277,35 @@ struct IOSRecordDetailView: View {
             ForEach(slice.recordMemories) { memory in
                 IOSMemoryCard(store: store, memory: memory, onOpenSource: openSource)
             }
+        }
+        if detail.currentMinutes != nil {
+            Button {
+                guard store.sendReturningError(.setAskScope(scope: "record", recordId: detail.id)) == nil else { return }
+                suggestedQuestion.wrappedValue = StructuredMinutesSnapshot.nextStepsQuestion
+                onAsk()
+            } label: {
+                Label("AI 分析下一步", systemImage: "sparkles").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+        }
+    }
+
+    @ViewBuilder private func citations(_ ids: [String], detail: RecordDetailSnapshot) -> some View {
+        if !ids.isEmpty {
+            ScrollView(.horizontal) {
+                HStack {
+                    ForEach(ids.indices, id: \.self) { index in
+                        Button("[\(ids[index])]") {
+                            if let source = detail.transcriptSource(ids[index]) { openSource(source) }
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                    }
+                }
+            }
+            .scrollIndicators(.hidden)
         }
     }
 

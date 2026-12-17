@@ -76,6 +76,7 @@ pub fn build_meeting_minutes_prompt(
         custom_sections,
         custom_instructions,
         vocabulary,
+        MinutesStyle::Meeting,
     );
     let heading = match locale_code {
         "en" => "Numbered transcript:",
@@ -83,6 +84,17 @@ pub fn build_meeting_minutes_prompt(
         _ => "带编号原话：",
     };
     format!("{system}\n\n{heading}\n{numbered_transcript}")
+}
+
+/// Organization of the same grounded v2 minutes schema.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MinutesStyle {
+    /// Discussion and outcomes.
+    Meeting,
+    /// Personal reading and reflection.
+    ReadingNote,
+    /// Chronological daily outline.
+    AllDayOutline,
 }
 
 /// Builds the reusable system instructions for structured minutes. Send the numbered
@@ -93,6 +105,7 @@ pub fn build_meeting_minutes_system_prompt(
     custom_sections: &[String],
     custom_instructions: Option<&str>,
     vocabulary: &[String],
+    style: MinutesStyle,
 ) -> String {
     let sections: Vec<String> = custom_sections
         .iter()
@@ -140,6 +153,17 @@ pub fn build_meeting_minutes_system_prompt(
             ),
         };
     }
+
+    custom_rule.push_str(match (locale_code, style) {
+        ("en", MinutesStyle::ReadingNote) => "\n- Write a short reading or idea note with a thematic title, overview, topics and cited points. Use actions only for explicit next steps.",
+        ("ja", MinutesStyle::ReadingNote) => "\n- 読書や発想の短い題名、概要、話題別の根拠付き要点、明示された行動をまとめてください。",
+        ("en", MinutesStyle::AllDayOutline) => "\n- Organize the day by chronological activity, keeping unrelated contexts separate.",
+        ("ja", MinutesStyle::AllDayOutline) => "\n- 一日の活動を時系列で整理し、別の話題を混ぜないでください。",
+        ("en" | "ja", MinutesStyle::Meeting) => "",
+        (_, MinutesStyle::Meeting) => "\n- 按会议议题梳理讨论、决定、分工与未决问题。",
+        (_, MinutesStyle::ReadingNote) => "\n- 写成读书或个人思考笔记。用主题短标题概括书中观点或项目灵感，overview 总览核心思路。按主题组织 topics，在 points 分列论据、个人反思和例子，区分原文与感想。逐项对应 [S#] 原话，sources 只填 S1 这样的编号。actions 只列明确提出的可执行下一步。",
+        (_, MinutesStyle::AllDayOutline) => "\n- 按发生顺序将全天活动分为独立主题，概括各时段进展与待办，不跨场景拼接结论。",
+    });
 
     let vocab_rule = if clean_vocab.is_empty() {
         String::new()
@@ -210,7 +234,8 @@ mod tests {
         );
 
         for locale in ["zh", "en", "ja"] {
-            let sys = build_meeting_minutes_system_prompt(locale, &[], None, &[]);
+            let sys =
+                build_meeting_minutes_system_prompt(locale, &[], None, &[], MinutesStyle::Meeting);
             assert!(sys.contains("★ 重点标记"), "missing mark rule for {locale}");
         }
 

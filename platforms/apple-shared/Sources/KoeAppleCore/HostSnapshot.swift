@@ -71,6 +71,7 @@ public struct RecordSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let source: String
     public let status: String
     public let segmentCount: Int
+    public var summaryPreview: String?
     public let preview: String
     public let archived: Bool
     public let canTrash: Bool
@@ -81,7 +82,7 @@ public struct RecordSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var project: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, createdAtEpochSec, durationMs, source, status, segmentCount, preview
+        case id, title, createdAtEpochSec, durationMs, source, status, segmentCount, preview, summaryPreview
         case archived, canTrash, isTranscribing, runId, ordinal, mode, project
     }
 
@@ -130,6 +131,7 @@ extension RecordSnapshot {
         source = try c.decode(String.self, forKey: .source)
         status = try c.decode(String.self, forKey: .status)
         segmentCount = try c.decode(Int.self, forKey: .segmentCount)
+        summaryPreview = try c.decodeIfPresent(String.self, forKey: .summaryPreview)
         preview = try c.decode(String.self, forKey: .preview)
         let decodedArchived = try c.decodeIfPresent(Bool.self, forKey: .archived) ?? false
         archived = decodedArchived
@@ -140,6 +142,36 @@ extension RecordSnapshot {
         mode = try c.decodeIfPresent(String.self, forKey: .mode)
         project = try c.decodeIfPresent(String.self, forKey: .project)
     }
+}
+
+public struct SummaryChapterSnapshot: Codable, Equatable, Sendable {
+    public let title: String
+    public let startMs: UInt64
+    public let segmentId: String
+}
+
+public struct StructuredPointSnapshot: Codable, Equatable, Sendable {
+    public let text: String
+    public let owner: String?
+    public let due: String?
+    public let citations: [String]
+}
+
+public struct StructuredTopicSnapshot: Codable, Equatable, Sendable {
+    public let title: String
+    public let summary: String
+    public let citations: [String]
+    public let points: [StructuredPointSnapshot]
+}
+
+public struct StructuredMinutesSnapshot: Codable, Equatable, Sendable {
+    public let title: String
+    public let overview: String
+    public let chapters: [SummaryChapterSnapshot]
+    public let topics: [StructuredTopicSnapshot]
+    public let decisions: [StructuredPointSnapshot]
+    public let actions: [StructuredPointSnapshot]
+    public let questions: [StructuredPointSnapshot]
 }
 
 public struct SummarySnapshot: Codable, Equatable, Identifiable, Sendable {
@@ -189,6 +221,7 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var runId: String?
     public var ordinal: UInt64?
     public let segments: [SegmentSnapshot]
+    public var structuredMinutes: StructuredMinutesSnapshot?
     public let summary: [SummarySnapshot]
     public let highlights: [SourceSnapshot]
     public let audioPath: String?
@@ -202,7 +235,7 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, createdAtEpochSec, durationMs, source, status, archived, mode, project, runId, ordinal
-        case segments, summary, highlights, audioPath, canRetranscribe, isProcessing, canTrash
+        case segments, structuredMinutes, summary, highlights, audioPath, canRetranscribe, isProcessing, canTrash
         case minutesStale, canEditTranscript, speakers, captureLanes
     }
 
@@ -242,6 +275,7 @@ extension RecordDetailSnapshot {
         runId = try c.decodeIfPresent(String.self, forKey: .runId)
         ordinal = try c.decodeIfPresent(UInt64.self, forKey: .ordinal)
         segments = try c.decode([SegmentSnapshot].self, forKey: .segments)
+        structuredMinutes = try c.decodeIfPresent(StructuredMinutesSnapshot.self, forKey: .structuredMinutes)
         summary = try c.decode([SummarySnapshot].self, forKey: .summary)
         highlights = try c.decode([SourceSnapshot].self, forKey: .highlights)
         audioPath = try c.decodeIfPresent(String.self, forKey: .audioPath)

@@ -26,7 +26,8 @@
       "runId": null,
       "ordinal": null,
       "mode": "meeting",
-      "project": "Koe iOS"
+      "project": "Koe iOS",
+      "summaryPreview": "iOS 端仅链接 KoeAppleCore 与 libkoe_host_api.a，原生实现四 Tab 导航与内容自适应弹窗。"
     },
     {
       "id": "rec-note-1",
@@ -118,7 +119,49 @@
         "segmentCount": 1,
         "firstSegmentId": "seg-2"
       }
-    ]
+    ],
+    "structuredMinutes": {
+      "title": "iOS 架构同步会",
+      "overview": "iOS 端仅链接 KoeAppleCore 与 libkoe_host_api.a，原生实现四 Tab 导航与内容自适应弹窗。",
+      "chapters": [
+        {
+          "title": "阶段结论",
+          "startMs": 12000,
+          "segmentId": "seg-1"
+        }
+      ],
+      "topics": [
+        {
+          "title": "阶段结论",
+          "summary": "先验证原生架构，再统一验证流程。",
+          "citations": [
+            "seg-1"
+          ],
+          "points": [
+            {
+              "text": "使用模拟器并保留诊断产物。",
+              "owner": null,
+              "due": null,
+              "citations": [
+                "seg-2"
+              ]
+            }
+          ]
+        }
+      ],
+      "decisions": [],
+      "actions": [
+        {
+          "text": "在模拟器上验证完整链路。",
+          "owner": null,
+          "due": null,
+          "citations": [
+            "seg-2"
+          ]
+        }
+      ],
+      "questions": []
+    }
   },
   "tasks": [
     {

@@ -44,6 +44,7 @@ private struct TranscriptScrollTrigger: Equatable {
 
 struct RecordDetailView: View {
     let store: HostSessionStore
+    var onNextSteps: () -> Void = {}
     @State private var tab = "summary"
     @State private var renaming = false
     @State private var titleDraft = ""
@@ -366,7 +367,18 @@ struct RecordDetailView: View {
     }
 
     @ViewBuilder private func summary(_ detail: RecordDetailSnapshot) -> some View {
-        if detail.summary.isEmpty {
+        if let minutes = detail.currentMinutes {
+            ReadingOutline(minutes: minutes, recordTitle: detail.title) { id in
+                if let source = detail.transcriptSource(id) { jumpToHighlight(source) }
+            }
+            KoeActionButton("AI 分析下一步", systemImage: "sparkles", isPrimary: true) {
+                if store.sendReturningError(.setAskScope(scope: "record", recordId: detail.id)) == nil {
+                    onNextSteps()
+                    store.send(.navigate(section: "ask"))
+                }
+            }
+            .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.nextStepsButton)
+        } else if detail.summary.isEmpty {
             KoeCard {
                 VStack(spacing: AppSpacing.md) {
                     EmptyState(icon: "text.alignleft", title: "纪要还没有生成", detail: "原始内容已经保留。整理后，这里会显示结论和对应的原话。")

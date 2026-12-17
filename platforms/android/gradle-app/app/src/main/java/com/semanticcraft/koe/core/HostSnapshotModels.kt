@@ -192,6 +192,7 @@ data class RecordSnapshot(
     val status: String = "",
     val segmentCount: Int = 0,
     val preview: String = "",
+    val summaryPreview: String? = null,
     val archived: Boolean = false,
     val canTrash: Boolean = !archived,
     val isTranscribing: Boolean = false,
@@ -244,6 +245,40 @@ data class RecordSearchSnapshot(
 }
 
 @Serializable
+data class SummaryChapterSnapshot(
+    val title: String,
+    val startMs: Long,
+    val segmentId: String,
+)
+
+@Serializable
+data class StructuredPointSnapshot(
+    val text: String,
+    val owner: String? = null,
+    val due: String? = null,
+    val citations: List<String>,
+)
+
+@Serializable
+data class StructuredTopicSnapshot(
+    val title: String,
+    val summary: String,
+    val citations: List<String>,
+    val points: List<StructuredPointSnapshot>,
+)
+
+@Serializable
+data class StructuredMinutesSnapshot(
+    val title: String,
+    val overview: String,
+    val chapters: List<SummaryChapterSnapshot>,
+    val topics: List<StructuredTopicSnapshot>,
+    val decisions: List<StructuredPointSnapshot>,
+    val actions: List<StructuredPointSnapshot>,
+    val questions: List<StructuredPointSnapshot>,
+)
+
+@Serializable
 data class SummarySnapshot(
     val title: String,
     val text: String,
@@ -287,6 +322,7 @@ data class RecordDetailSnapshot(
     val runId: String? = null,
     val ordinal: Long? = null,
     val segments: List<SegmentSnapshot> = emptyList(),
+    val structuredMinutes: StructuredMinutesSnapshot? = null,
     val summary: List<SummarySnapshot> = emptyList(),
     val highlights: List<SourceSnapshot> = emptyList(),
     val audioPath: String? = null,

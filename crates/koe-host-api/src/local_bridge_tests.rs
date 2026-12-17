@@ -437,12 +437,8 @@ fn get_record_bounds_giant_highlighted_segment_over_live_bridge() {
     assert_eq!(meta_val["segmentsTruncated"], true);
     assert_eq!(meta_val["nextSegmentOffset"], 0);
     assert_eq!(meta_val["highlights"].as_array().unwrap().len(), 2);
-    assert!(
-        meta_val["highlights"][0]["quote"]
-            .as_str()
-            .unwrap()
-            .ends_with('…')
-    );
+    assert!(!meta_val.to_string().contains("\"quote\""));
+    assert_eq!(meta_val["highlights"][0]["segmentId"], "S1");
 
     let (page0_bytes, page0_resp) = rpc(
         2,
@@ -457,6 +453,10 @@ fn get_record_bounds_giant_highlighted_segment_over_live_bridge() {
         "page 0 exceeded 1.5 MiB: {page0_bytes}"
     );
     let page0_val = &page0_resp["result"]["value"];
+    assert!(page0_val["highlights"][0]["quote"]
+        .as_str()
+        .unwrap()
+        .ends_with('…'));
     assert_eq!(page0_val["metadataTruncated"], true);
     let page0_segs = page0_val["segments"].as_array().unwrap();
     assert_eq!(

@@ -142,8 +142,9 @@ struct IOSRecordCardRow: View {
                     IOSBadge(record.modeLabel, tint: IOSColors.textSecondary)
                 }
 
-                if !record.preview.isEmpty {
-                    Text(record.preview)
+                let preview = record.summaryPreview ?? record.preview
+                if !preview.isEmpty {
+                    Text(preview)
                         .font(IOSFonts.footnote)
                         .foregroundStyle(IOSColors.textSecondary)
                         .lineLimit(2)

@@ -4,12 +4,113 @@ use crate::{
     KoeRuntime,
 };
 use koe_client_services::product_store::RecordHeader;
-use koe_engine::domain::{SegmentId, UtteranceSegment};
+use koe_engine::domain::{MinutePoint, MinuteTopic, SegmentId, SummaryChapter, UtteranceSegment};
 use koe_engine::product::{
     compute_meeting_coverage, ConsolidationStage, ProductRecord, RecordMode, RecordOrigin, SourceRef,
 };
 use serde::Serialize;
 use std::collections::HashSet;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SummaryChapterDto {
+    title: String,
+    start_ms: u64,
+    segment_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StructuredPointDto {
+    text: String,
+    owner: Option<String>,
+    due: Option<String>,
+    citations: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StructuredTopicDto {
+    title: String,
+    summary: String,
+    citations: Vec<String>,
+    points: Vec<StructuredPointDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StructuredMinutesDto {
+    title: String,
+    overview: String,
+    chapters: Vec<SummaryChapterDto>,
+    topics: Vec<StructuredTopicDto>,
+    decisions: Vec<StructuredPointDto>,
+    actions: Vec<StructuredPointDto>,
+    questions: Vec<StructuredPointDto>,
+}
+
+fn citation_ids(ids: &[SegmentId]) -> Vec<String> {
+    ids.iter().map(ToString::to_string).collect()
+}
+
+fn structured_points(points: &[MinutePoint]) -> Vec<StructuredPointDto> {
+    points
+        .iter()
+        .map(|point| StructuredPointDto {
+            text: point.claim.clone(),
+            owner: point.owner.clone(),
+            due: point.due.clone(),
+            citations: citation_ids(&point.citations),
+        })
+        .collect()
+}
+
+impl TryFrom<&ProductRecord> for StructuredMinutesDto {
+    type Error = ();
+
+    fn try_from(record: &ProductRecord) -> Result<Self, Self::Error> {
+        if record.is_minutes_stale() {
+            return Err(());
+        }
+        let minutes = record.aggregate.minutes.as_ref().ok_or(())?;
+        let spine = &record.aggregate.spine;
+        koe_engine::minutes::validate_minutes_grounding(minutes, spine).map_err(|_| ())?;
+        Ok(Self {
+            title: minutes.title.clone(),
+            overview: minutes.overview.clone(),
+            chapters: minutes
+                .derive_chapters(spine)
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            topics: minutes.topics.iter().map(Into::into).collect(),
+            decisions: structured_points(&minutes.decisions),
+            actions: structured_points(&minutes.actions),
+            questions: structured_points(&minutes.questions),
+        })
+    }
+}
+
+impl From<SummaryChapter> for SummaryChapterDto {
+    fn from(chapter: SummaryChapter) -> Self {
+        Self {
+            title: chapter.title,
+            start_ms: chapter.start_ms,
+            segment_id: chapter.segment_id.to_string(),
+        }
+    }
+}
+
+impl From<&MinuteTopic> for StructuredTopicDto {
+    fn from(topic: &MinuteTopic) -> Self {
+        Self {
+            title: topic.title.clone(),
+            summary: topic.summary.clone(),
+            citations: citation_ids(&topic.citations),
+            points: structured_points(&topic.points),
+        }
+    }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

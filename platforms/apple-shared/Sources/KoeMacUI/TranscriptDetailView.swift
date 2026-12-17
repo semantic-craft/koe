@@ -64,6 +64,27 @@ struct TranscriptDetailView: View {
                     .accessibilityIdentifier(KoeAccessibilityID.Transcript.transcribeEmptyButton)
                 }
             } else {
+                if let chapters = detail.currentMinutes?.chapters, !chapters.isEmpty {
+                    KoeCard {
+                        VStack(alignment: .leading, spacing: AppSpacing.md) {
+                            Text("章节").font(.headline)
+                            ForEach(chapters.indices, id: \.self) { index in
+                                let chapter = chapters[index]
+                                Button {
+                                    store.send(.openSource(recordId: detail.id, segmentId: chapter.segmentId))
+                                    onScrollToSegment(chapter.segmentId)
+                                } label: {
+                                    HStack(spacing: AppSpacing.md) {
+                                        Text(TimeLabel.duration(chapter.startMs)).monospacedDigit()
+                                        Text(chapter.title)
+                                    }
+                                }
+                                .buttonStyle(.link)
+                                .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.chapterButton + ".\(index)")
+                            }
+                        }
+                    }
+                }
                 if detail.minutesStale {
                     StaleMinutesBanner(recordId: detail.id, isProcessing: detail.isProcessing, store: store)
                 }

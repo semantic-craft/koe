@@ -26,7 +26,8 @@
       "runId": null,
       "ordinal": null,
       "mode": "meeting",
-      "project": "Koe Android"
+      "project": "Koe Android",
+      "summaryPreview": "Android 端复用 Rust v2 C ABI 与单源 JNI 桥接，核心层零 UI 依赖。"
     },
     {
       "id": "rec-note-1",
@@ -118,7 +119,49 @@
         "segmentCount": 1,
         "firstSegmentId": "seg-2"
       }
-    ]
+    ],
+    "structuredMinutes": {
+      "title": "Android 架构同步会",
+      "overview": "Android 端复用 Rust v2 C ABI 与单源 JNI 桥接，核心层零 UI 依赖。",
+      "chapters": [
+        {
+          "title": "阶段结论",
+          "startMs": 12000,
+          "segmentId": "seg-1"
+        }
+      ],
+      "topics": [
+        {
+          "title": "阶段结论",
+          "summary": "先验证原生架构，再统一验证流程。",
+          "citations": [
+            "seg-1"
+          ],
+          "points": [
+            {
+              "text": "使用模拟器并保留诊断产物。",
+              "owner": null,
+              "due": null,
+              "citations": [
+                "seg-2"
+              ]
+            }
+          ]
+        }
+      ],
+      "decisions": [],
+      "actions": [
+        {
+          "text": "在模拟器上验证完整链路。",
+          "owner": null,
+          "due": null,
+          "citations": [
+            "seg-2"
+          ]
+        }
+      ],
+      "questions": []
+    }
   },
   "tasks": [
     {

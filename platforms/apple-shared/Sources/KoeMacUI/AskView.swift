@@ -2,7 +2,13 @@ import SwiftUI
 
 struct AskView: View {
     let store: HostSessionStore
-    @State private var draft = ""
+    @State private var draft: String
+
+    init(store: HostSessionStore, suggestedQuestion: String = "") {
+        self.store = store
+        _draft = State(initialValue: suggestedQuestion)
+    }
+
     private var ask: AskSnapshot { store.ask }
     private var latestSources: [SourceSnapshot] {
         ask.messages.last(where: { $0.role == "assistant" })?.sources ?? []

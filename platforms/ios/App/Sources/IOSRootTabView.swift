@@ -21,6 +21,7 @@ struct IOSRootTabView: View {
     @State private var todayPath: [IOSDetailRoute] = []
     @State private var recordsPath: [IOSDetailRoute] = []
     @State private var actionsPath: [IOSDetailRoute] = []
+    @State private var suggestedQuestion = ""
     @State private var askPath: [IOSDetailRoute] = []
     @State private var dismissedNotice: String?
     @State private var showingDeviceSheet = false
@@ -96,6 +97,7 @@ struct IOSRootTabView: View {
             tabNavigationStack(tab: .ask, path: $askPath) {
                 IOSAskView(
                     store: store,
+                    suggestedQuestion: $suggestedQuestion,
                     onOpenSource: { source in
                         openSource(source)
                     }
@@ -148,7 +150,7 @@ struct IOSRootTabView: View {
                             IOSRecordDetailView(store: store, recordId: recordId, onOpenRelatedSource: openSource, onAsk: {
                                 askPath.removeAll()
                                 selectedTab = .ask
-                            })
+                            }, suggestedQuestion: $suggestedQuestion)
                         case .workspace(let modeRoute):
                             IOSModeWorkspacesView(
                                 store: store,

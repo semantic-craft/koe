@@ -78,9 +78,10 @@ internal fun RecordRowCard(
                 }
             }
 
-            if (record.preview.isNotEmpty()) {
+            val preview = record.summaryPreview ?: record.preview
+            if (preview.isNotEmpty()) {
                 Text(
-                    text = record.preview,
+                    text = preview,
                     color = colors.textSecondary,
                     fontSize = KoeFontSizes.xs,
                     maxLines = 2,
