@@ -9,6 +9,7 @@ data class DjiVolumeDescriptor(
     val mountPath: String,
     val isRemovable: Boolean,
     val relativeWavPaths: List<String>,
+    val stagedReadOnly: Boolean = false,
 )
 
 @Serializable
@@ -45,6 +46,7 @@ data class DjiVolumeSnapshot(
     val importing: Boolean = false,
     val lastCleanedCount: Int = 0,
     val cleanConfirmToken: String? = null,
+    val stagedReadOnly: Boolean = false,
 )
 
 @Serializable

@@ -8,13 +8,18 @@ public struct DjiVolumeDescriptor: Encodable, Equatable, Sendable {
     public let label: String
     public let mountPath: String
     public let isRemovable: Bool
+    public let stagedReadOnly: Bool
     public let relativeWavPaths: [String]
 
-    public init(volumeId: String, label: String, mountPath: String, isRemovable: Bool, relativeWavPaths: [String]) {
+    public init(
+        volumeId: String, label: String, mountPath: String, isRemovable: Bool,
+        relativeWavPaths: [String], stagedReadOnly: Bool = false
+    ) {
         self.volumeId = volumeId
         self.label = label
         self.mountPath = mountPath
         self.isRemovable = isRemovable
+        self.stagedReadOnly = stagedReadOnly
         self.relativeWavPaths = relativeWavPaths
     }
 }
@@ -96,6 +101,7 @@ public struct DjiVolumeSnapshot: Codable, Equatable, Sendable {
     public let lastFailedCount: Int
     public let importing: Bool
     public let lastCleanedCount: Int
+    public let stagedReadOnly: Bool
     public let cleanConfirmToken: String?
 
     public init(
@@ -111,7 +117,8 @@ public struct DjiVolumeSnapshot: Codable, Equatable, Sendable {
         lastFailedCount: Int,
         importing: Bool,
         lastCleanedCount: Int = 0,
-        cleanConfirmToken: String? = nil
+        cleanConfirmToken: String? = nil,
+        stagedReadOnly: Bool = false
     ) {
         self.volumeId = volumeId
         self.label = label
@@ -125,6 +132,7 @@ public struct DjiVolumeSnapshot: Codable, Equatable, Sendable {
         self.lastFailedCount = lastFailedCount
         self.importing = importing
         self.lastCleanedCount = lastCleanedCount
+        self.stagedReadOnly = stagedReadOnly
         self.cleanConfirmToken = cleanConfirmToken
     }
 
@@ -142,6 +150,7 @@ public struct DjiVolumeSnapshot: Codable, Equatable, Sendable {
         lastFailedCount = try c.decode(Int.self, forKey: .lastFailedCount)
         importing = try c.decodeIfPresent(Bool.self, forKey: .importing) ?? false
         lastCleanedCount = try c.decodeIfPresent(Int.self, forKey: .lastCleanedCount) ?? 0
+        stagedReadOnly = try c.decodeIfPresent(Bool.self, forKey: .stagedReadOnly) ?? false
         cleanConfirmToken = try c.decodeIfPresent(String.self, forKey: .cleanConfirmToken)
     }
 

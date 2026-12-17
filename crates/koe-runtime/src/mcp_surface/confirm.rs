@@ -236,6 +236,9 @@ impl KoeRuntime {
                     .find(|v| v.get("volumeId").and_then(Value::as_str) == Some(volume_id))
             })
             .ok_or_else(|| "DJI 充电仓未挂载".to_owned())?;
+        if volume.get("stagedReadOnly").and_then(Value::as_bool) == Some(true) {
+            return Err("DJI 只读暂存卷不支持清卡".into());
+        }
         if volume.get("importing").and_then(Value::as_bool) == Some(true) {
             return Err("正在导入 DJI 充电仓录音，请等待导入完成后再清理".into());
         }

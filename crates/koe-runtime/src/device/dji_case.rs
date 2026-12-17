@@ -43,6 +43,7 @@ impl VolumeScan {
                     if d.mount_path != previous.mount_path
                         || d.label != previous.label
                         || d.is_removable != previous.is_removable
+                        || d.staged_read_only != previous.staged_read_only
                     {
                         return Err("DJI 充电仓在扫描中发生变化".into());
                     }
@@ -61,6 +62,7 @@ struct VolumeSnapshot {
     volume_id: String,
     label: String,
     mount_path: PathBuf,
+    staged_read_only: bool,
     remembered: bool,
     wav_count: usize,
     last_imported_count: usize,
@@ -249,7 +251,8 @@ pub(super) struct DjiCase {
     wakeup: WakeupSignal,
 }
 fn volume_clean_confirm_token(volume: &Volume) -> Option<String> {
-    if volume.running
+    if volume.descriptor.staged_read_only
+        || volume.running
         || volume.queued.is_some()
         || volume.descriptor.relative_wav_paths.is_empty()
         || volume.clean_token_nonce == 0
@@ -300,6 +303,7 @@ impl DjiCase {
                         label: import::infer_dji_tx_display_label(&d.label, &d.relative_wav_paths)
                             .unwrap_or_else(|| d.label.clone()),
                         mount_path: d.mount_path.clone(),
+                        staged_read_only: d.staged_read_only,
                         remembered: self.preferences.remembered.contains(&d.volume_id) || self.preferences.discovered.contains(&d.volume_id),
                         wav_count: d.relative_wav_paths.len(),
                         last_imported_count: v.counts.imported,
@@ -355,6 +359,7 @@ impl DjiCase {
                 d.relative_wav_paths.clone(),
             );
             if d.volume_id.is_empty()
+                || (d.staged_read_only && !candidate.accepts_staged_import())
                 || import::classify_volume(&candidate, &remembered) == import::VolumeMatch::Ignored
             {
                 continue;
@@ -363,14 +368,16 @@ impl DjiCase {
             let volume = match previous.remove(&id) {
                 Some(volume) if *volume.descriptor == d => volume,
                 _ => {
-                    if self.preferences.auto_import_enabled
-                        && (candidate.has_recording_name()
-                            || (!id.starts_with("transient:") && self.preferences.remembered.contains(&id)))
+                    // Staging is initiated by an explicit picker or refresh action.
+                    if d.staged_read_only
+                        || (self.preferences.auto_import_enabled
+                            && (candidate.has_recording_name()
+                                || (!id.starts_with("transient:") && self.preferences.remembered.contains(&id))))
                     {
                         auto.push(id.clone());
                     }
                     self.next_clean_token_nonce = self.next_clean_token_nonce.saturating_add(1);
-                    let clean_token_nonce = self.next_clean_token_nonce;
+                    let clean_token_nonce = if d.staged_read_only { 0 } else { self.next_clean_token_nonce };
                     Volume {
                         descriptor: Arc::new(d),
                         counts: ImportCounts::default(),
@@ -686,6 +693,9 @@ impl DjiCase {
         confirm_token: &str,
         has_live_record: impl Fn(&str) -> bool,
     ) -> Result<(usize, usize), String> {
+        if self.volumes.get(volume_id).is_some_and(|v| v.descriptor.staged_read_only) {
+            return Err("DJI 只读暂存卷不支持清卡".into());
+        }
         if self.importing() {
             return Err("正在导入 DJI 充电仓录音，请等待导入完成后再清理".into());
         }
@@ -784,7 +794,7 @@ impl DjiCase {
         let volume = self.volumes.get_mut(id).ok_or("DJI 充电仓未挂载")?;
         if let Some(request) = &mut volume.queued {
             if !automatic {
-                request.named_only = false;
+                request.named_only = volume.descriptor.staged_read_only;
             }
             return Ok(());
         }
@@ -792,7 +802,8 @@ impl DjiCase {
             let mount = MountedCase::open(&volume.descriptor.mount_path)
                 .map_err(|error| format!("无法读取 DJI 充电仓：{error}"))?;
             volume.queued = Some(ImportRequest {
-                named_only: automatic && (id.starts_with("transient:") || !self.preferences.remembered.contains(id)),
+                named_only: volume.descriptor.staged_read_only
+                    || (automatic && (id.starts_with("transient:") || !self.preferences.remembered.contains(id))),
                 mount,
                 now,
                 speech_engine,
@@ -869,6 +880,7 @@ impl DjiCase {
             if done
                 && current
                 && job.worker.source_is_current()
+                && !job.descriptor.staged_read_only
                 && !id.starts_with("transient:")
                 && job.counts.imported + job.counts.skipped > 0
             {

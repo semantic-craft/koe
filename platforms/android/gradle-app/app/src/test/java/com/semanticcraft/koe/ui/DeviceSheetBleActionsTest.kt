@@ -19,6 +19,8 @@ import com.semanticcraft.koe.core.HostSnapshot
 import com.semanticcraft.koe.core.PcmIngestReceipt
 import com.semanticcraft.koe.core.PcmIngestStatus
 import com.semanticcraft.koe.core.PlaybackProgressReceipt
+import com.semanticcraft.koe.core.PlaybackLaneSnapshot
+import com.semanticcraft.koe.ui.screens.RecordDetailScreen
 import com.semanticcraft.koe.ui.screens.DeviceSheet
 import com.semanticcraft.koe.ui.theme.KoeTheme
 import kotlinx.serialization.json.JsonObject
@@ -41,6 +43,7 @@ class DeviceSheetBleActionsTest {
     private class RecordingBridgeClient(
         private var current: HostSnapshot,
     ) : HostBridgeClient {
+        val selectedLanes = mutableListOf<String>()
         val dispatchedTypes = mutableListOf<String>()
 
         override fun apiVersion(): Int = 2
@@ -58,6 +61,7 @@ class DeviceSheetBleActionsTest {
 
         override fun sessionDispatchJson(handle: Long, commandJson: String, nowEpochSec: Long): String {
             val obj = HostJson.json.parseToJsonElement(commandJson) as JsonObject
+            obj["lane"]?.jsonPrimitive?.content?.let { selectedLanes.add(it) }
             obj["type"]?.jsonPrimitive?.content?.let { dispatchedTypes.add(it) }
             current = current.copy(generation = current.generation + 1L)
             return sessionSnapshotJson(handle, nowEpochSec)
@@ -199,5 +203,37 @@ class DeviceSheetBleActionsTest {
 
         assertEquals(0, scanRequests)
         assertTrue("device_onboarding_next" in bridge.dispatchedTypes)
+    }
+
+    @Test
+    fun djiPickerIsFoldedUntilRequested() {
+        val store = HostSessionStore("/tmp/koe-dji-sheet", RecordingBridgeClient(HostSnapshot.empty.copy(generation = 1)))
+        composeRule.setContent { KoeTheme { DeviceSheet(store, {}) } }
+        composeRule.onNodeWithTag("dji-select").assertDoesNotExist()
+        composeRule.onNodeWithTag("dji-case").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.onNodeWithTag("dji-select").performScrollTo().assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.OnClick)
+        val intent = org.robolectric.Shadows.shadowOf(composeRule.activity).nextStartedActivityForResult.intent
+        assertEquals(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE, intent.action)
+        assertEquals(0, intent.flags and android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        assertTrue(intent.flags and android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+    }
+
+    @Test
+    fun djiDetailButtonsSelectTransmitterAndBackup() {
+        val lanes = listOf("dji_tx1", "dji_tx2", "dji_backup_tx1")
+        val fixture = HostJson.json.decodeFromString<HostSnapshot>(
+            checkNotNull(javaClass.getResource("/android-rich-snapshot.json")).readText(),
+        )
+        val recordId = requireNotNull(fixture.detail).id
+        val playback = fixture.playback.copy(recordId = recordId, lanes = lanes.map { PlaybackLaneSnapshot(it) })
+        val bridge = RecordingBridgeClient(fixture.copy(playback = playback))
+        val store = HostSessionStore("/tmp/koe-dji-play", bridge)
+        composeRule.setContent { KoeTheme { RecordDetailScreen(store, recordId) } }
+        for (id in lanes) {
+            composeRule.onNodeWithTag("lane-$id").performSemanticsAction(SemanticsActions.OnClick)
+        }
+        assertEquals(3, bridge.dispatchedTypes.count { it == "select_playback_lane" })
+        assertEquals(lanes, bridge.selectedLanes)
     }
 }

@@ -95,23 +95,32 @@ fn dual_tx_rx_packet(stereo: bool, tx1_charging: bool, tx2_charging: bool) -> Ve
 }
 
 fn encode_mono_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
-    let pcm_bytes = (samples.len() * 2) as u32;
+    encode_mono_depth(samples, sample_rate, 16)
+}
+
+fn encode_mono_depth(samples: &[f32], sample_rate: u32, bits: u16) -> Vec<u8> {
+    let format = if bits == 32 { 3u16 } else { 1u16 };
+    let width = bits / 8;
+    let pcm_bytes = samples.len() as u32 * u32::from(width);
     let mut b = Vec::with_capacity(44 + pcm_bytes as usize);
     b.extend_from_slice(b"RIFF");
     b.extend_from_slice(&(36 + pcm_bytes).to_le_bytes());
     b.extend_from_slice(b"WAVEfmt ");
     b.extend_from_slice(&16u32.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    b.extend_from_slice(&format.to_le_bytes());
     b.extend_from_slice(&1u16.to_le_bytes()); // mono
     b.extend_from_slice(&sample_rate.to_le_bytes());
-    b.extend_from_slice(&(sample_rate * 2).to_le_bytes());
-    b.extend_from_slice(&2u16.to_le_bytes());
-    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(&(sample_rate * u32::from(width)).to_le_bytes());
+    b.extend_from_slice(&width.to_le_bytes());
+    b.extend_from_slice(&bits.to_le_bytes());
     b.extend_from_slice(b"data");
     b.extend_from_slice(&pcm_bytes.to_le_bytes());
     for &s in samples {
-        let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        b.extend_from_slice(&q.to_le_bytes());
+        match bits {
+            32 => b.extend_from_slice(&s.to_le_bytes()),
+            24 => b.extend_from_slice(&((s * 8_388_607.0).round() as i32).to_le_bytes()[..3]),
+            _ => b.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()),
+        }
     }
     b
 }
@@ -1366,4 +1375,61 @@ fn all_day_rollover_attaches_dji_backup_to_sealed_segment1_and_skips_active_segm
         .map(|l| l.lane.as_str())
         .collect();
     assert_eq!(seg2_final_lanes, ["microphone"]);
+}
+
+#[test]
+fn staged_read_only_batch_merges_before_transcription_and_never_allows_clean() {
+    let ws = Temp::new();
+    let tx1 = Temp::new();
+    let tx2 = Temp::new();
+    let mut rt = open_rt(&ws.0);
+    send(&mut rt, json!({"type":"configure_speech","engine":"apple_speech"}));
+    let signal = synth_voice(16_000, 4.5, 0xabcd_ef01);
+    let mut volumes = Vec::new();
+    for (slot, dir, start, depth) in [(2, &tx2, 5600, 32), (1, &tx1, 0, 24)] {
+        let name = format!("TX0{slot}_MIC001_20260101_080000_orig.wav");
+        fs::write(dir.0.join(&name), encode_mono_depth(&signal[start..], 16_000, depth)).unwrap();
+        volumes.push(json!({
+            "volumeId": format!("tx{slot}"), "label":"NO NAME","mountPath":dir.0,
+            "isRemovable":true,"stagedReadOnly":true,"relativeWavPaths":[name]
+        }));
+    }
+    for pass in 0..2 {
+        let mounted = if pass == 0 {
+            let partial = send(&mut rt, json!({
+                "type":"dji_volumes_changed","batch":{"index":0,"last":false},"volumes":[volumes[0]]
+            }));
+            assert_eq!(partial["dji"]["volumes"], json!([]));
+            send(&mut rt, json!({
+                "type":"dji_volumes_changed","batch":{"index":1,"last":true},"volumes":[volumes[1]]
+            }))
+        } else {
+            send(&mut rt, json!({"type":"configure_dji","autoImport":false}));
+            send(&mut rt, json!({
+                "type":"dji_volumes_changed","batch":{"index":0,"last":true},"volumes":volumes
+            }))
+        };
+        assert_eq!(mounted["dji"]["volumes"].as_array().unwrap().len(), 2, "{:?}", mounted["error"]);
+        let done = wait_for_import_done(&mut rt);
+        for v in done["dji"]["volumes"].as_array().unwrap() {
+            assert_eq!(v["stagedReadOnly"], true);
+            assert!(v["cleanConfirmToken"].is_null());
+            assert_eq!(v["lastSkippedCount"], pass);
+            assert_eq!(v["importedCount"], 1);
+        }
+        let records = rt.query_records(RecordQuery::All);
+        assert_eq!(records.len(), 1);
+        let lanes = &records[0].capture_lanes;
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(lanes[1].lane, "dji_tx2");
+        assert!(lanes[1].timeline[0].start_ns.abs_diff(350_000_000) <= 3_000_000);
+        let prep = rt.call_mcp_tool_step("prepare_destructive_action",
+            &json!({"operation":"clean_verified_volume","volume_id":"tx1"}), NOW).unwrap();
+        assert!(matches!(prep, koe_runtime::McpToolCallState::Completed(Err(e)) if e.contains("只读暂存卷")));
+        let clean = send(&mut rt, json!({"type":"dji_action","action":"clean_verified_volume",
+            "volumeId":"tx1","confirmToken":"clean:tx1:1"}));
+        assert!(clean["error"].as_str().unwrap().contains("只读暂存卷"));
+        assert!(tx1.0.join(volumes[1]["relativeWavPaths"][0].as_str().unwrap()).exists());
+        send(&mut rt, json!({"type":"dji_volumes_changed","volumes":[]}));
+    }
 }
