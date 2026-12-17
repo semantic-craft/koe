@@ -1,14 +1,7 @@
 import SwiftUI
 
 struct AskView: View {
-    let store: HostSessionStore
-    @State private var draft: String
-
-    init(store: HostSessionStore, suggestedQuestion: String = "") {
-        self.store = store
-        _draft = State(initialValue: suggestedQuestion)
-    }
-
+    @Bindable var store: HostSessionStore
     private var ask: AskSnapshot { store.ask }
     private var latestSources: [SourceSnapshot] {
         ask.messages.last(where: { $0.role == "assistant" })?.sources ?? []
@@ -83,7 +76,7 @@ struct AskView: View {
                 }
 
                 HStack(alignment: .bottom, spacing: AppSpacing.md) {
-                    TextField("问问你记下来的事…", text: $draft, axis: .vertical)
+                    TextField("问问你记下来的事…", text: $store.askDraft, axis: .vertical)
                         .textFieldStyle(.plain)
                         .lineLimit(1...5)
                         .font(.system(size: AppFontSizes.sm))
@@ -92,7 +85,7 @@ struct AskView: View {
                         .onSubmit { submit() }
                         .accessibilityIdentifier(KoeAccessibilityID.Ask.inputField)
                     KoeActionButton("发送", systemImage: "arrow.up", isPrimary: true) { submit() }
-                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ask.phase == "pending")
+                        .disabled(store.askDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || ask.phase == "pending")
                         .accessibilityIdentifier(KoeAccessibilityID.Ask.sendButton)
                         .accessibilityValue(ask.phase == "pending" ? "pending" : "idle")
                 }
@@ -212,7 +205,7 @@ struct AskView: View {
     }
 
     private func submit() {
-        let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let question = store.askDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         let ask = store.ask
         guard !question.isEmpty, ask.phase != "pending" else { return }
         store.send(.ask(
@@ -220,6 +213,6 @@ struct AskView: View {
             scope: ask.scope,
             recordId: ask.recordId
         ))
-        if store.navigation.effectiveError == nil { draft = "" }
+        if store.navigation.effectiveError == nil { store.askDraft = "" }
     }
 }

@@ -152,6 +152,8 @@ pub(crate) struct SourceView {
 
 #[derive(Serialize)]
 pub(crate) struct SummarySection {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
     pub title: String,
     pub text: String,
     pub sources: Vec<SourceView>,
@@ -471,17 +473,20 @@ impl KoeRuntime {
         let mut sections = Vec::new();
         if !minutes.overview.is_empty() {
             sections.push(SummarySection {
+                imported: false,
                 title: "摘要".to_owned(),
                 text: minutes.overview.clone(),
                 sources: vec![],
             });
         }
         sections.extend(minutes.topics.iter().map(|topic| SummarySection {
+            imported: false,
             title: topic.title.clone(),
             text: topic.summary.clone(),
             sources: sources(&topic.citations),
         }));
         sections.extend(minutes.decisions.iter().map(|decision| SummarySection {
+            imported: false,
             title: "决定".to_owned(),
             text: decision.claim.clone(),
             sources: sources(&decision.citations),

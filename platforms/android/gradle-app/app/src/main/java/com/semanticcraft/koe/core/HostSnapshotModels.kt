@@ -283,6 +283,7 @@ data class SummarySnapshot(
     val title: String,
     val text: String,
     val sources: List<SourceSnapshot> = emptyList(),
+    val imported: Boolean = false,
 ) {
     val id: String get() = "$title\u001F$text"
 }

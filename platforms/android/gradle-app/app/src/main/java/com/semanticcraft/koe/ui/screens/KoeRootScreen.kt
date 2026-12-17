@@ -51,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
@@ -129,6 +130,7 @@ fun KoeRootScreen(
     val colors = KoeTheme.colors
     val navigation by store.navigation.collectAsStateWithLifecycle()
 
+    val askState = rememberSaveableStateHolder()
     var suggestedQuestion by rememberSaveable { mutableStateOf("") }
     var selectedTab by rememberSaveable { mutableStateOf(AndroidAppTab.TODAY) }
     var activeSheet by rememberSaveable { mutableStateOf(AndroidRootSheet.NONE) }
@@ -296,10 +298,12 @@ fun KoeRootScreen(
                                     onOpenSource = ::openSource,
                                 )
                                 AndroidAppTab.ACTIONS -> ActionsScreen(store = store, onOpenSource = ::openSource)
-                                AndroidAppTab.ASK -> AskScreen(
-                                    store, ::openSource, compact = compactLandscape, initialQuestion = suggestedQuestion,
-                                    onQuestionLoaded = { suggestedQuestion = "" },
-                                )
+                                AndroidAppTab.ASK -> askState.SaveableStateProvider("ask") {
+                                    AskScreen(
+                                        store, ::openSource, compact = compactLandscape, initialQuestion = suggestedQuestion,
+                                        onQuestionLoaded = { suggestedQuestion = "" },
+                                    )
+                                }
                             }
                         }
                     }

@@ -102,8 +102,13 @@ fun AskScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
 
-    var questionDraft by rememberSaveable { mutableStateOf(initialQuestion) }
-    LaunchedEffect(Unit) { onQuestionLoaded() }
+    var questionDraft by rememberSaveable { mutableStateOf("") }
+    LaunchedEffect(initialQuestion) {
+        if (initialQuestion.isNotEmpty()) {
+            if (questionDraft.isEmpty()) questionDraft = initialQuestion
+            onQuestionLoaded()
+        }
+    }
     var submitting by remember { mutableStateOf(false) }
     var inspectedSource by remember { mutableStateOf<SourceSnapshot?>(null) }
 

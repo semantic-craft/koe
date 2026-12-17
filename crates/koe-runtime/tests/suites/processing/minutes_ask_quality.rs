@@ -675,3 +675,92 @@ fn a1_percentage_grounding_distinguishes_signs_and_preserves_ranges() {
     }
     assert!(mismatches.is_empty(), "{mismatches:?}");
 }
+
+#[test]
+fn next_steps_sends_only_the_selected_transcript_and_keeps_imported_notes_visible() {
+    use koe_engine::minutes::parse_meeting_minutes_json;
+    use koe_engine::product::{AnalysisStage, ImportedSummary, MigrationReceipt};
+
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    store
+        .transact(|w| {
+            w.insert_record(
+                "note".into(),
+                "读书笔记".into(),
+                RecordOrigin::Note,
+                0,
+                NOW,
+                0,
+            )?;
+            w.append_transcript("note", "先读目录。", 0, 100, "manual")?;
+            w.append_transcript("note", "再梳理各章论据。", 100, 200, "manual")?;
+            let key = w.begin_analysis("note", AnalysisStage::Summarizing)?;
+            let summary = parse_meeting_minutes_json(
+                &minutes("先读目录。", "先读目录。", "S1"),
+                &w.record("note").unwrap().aggregate.spine,
+            )
+            .unwrap();
+            w.complete_summary(&key, summary)?;
+            let mut state = w.export_state();
+            let fingerprint = "a".repeat(64);
+            state.migrations.push(MigrationReceipt {
+                archive: format!("legacy-imports/{fingerprint}"),
+                fingerprint,
+                record_ids: vec!["note".into()],
+                pending: vec![],
+                summaries: vec![ImportedSummary {
+                    record_id: "note".into(),
+                    slot: "notes".into(),
+                    text: "迁移原稿".into(),
+                }],
+            });
+            *w = ProductWorkspace::restore(state)?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let state = send(
+        &mut runtime,
+        json!({"type":"select_record","recordId":"note"}),
+    );
+    let detail = &state["detail"];
+    assert_eq!(detail["structuredMinutes"]["overview"], "先读目录。");
+    assert_eq!(detail["summary"][0]["text"], "迁移原稿");
+    assert_eq!(detail["summary"][0]["sources"], json!([]));
+    assert_eq!(detail["summary"][0]["imported"], true);
+    assert_ne!(detail["summary"][1]["imported"], true);
+
+    let (endpoint, requests, worker) =
+        chat_fixture(vec!["先读目录 [S1]，再梳理论据 [S2]。".into()]);
+    send(
+        &mut runtime,
+        json!({"type":"configure_provider","model":"fixture","chatEndpoint":endpoint}),
+    );
+    send(
+        &mut runtime,
+        json!({"type":"ask","scope":"record","recordId":"note",
+        "question":"根据这条记录，下一步最值得做什么？请列出具体行动并引用原文。"}),
+    );
+    let request = requests.recv_timeout(WAIT).unwrap();
+    let prompt = request["messages"][1]["content"].as_str().unwrap();
+    assert!(prompt.contains("[S1]") && prompt.contains("先读目录。"));
+    assert!(prompt.contains("[S2]") && prompt.contains("再梳理各章论据。"));
+    assert!(!prompt.contains("迁移原稿"));
+    wait_for(&mut runtime, |rt| {
+        rt.snapshot(NOW)["ask"]["phase"] == "ready"
+    });
+    worker.join().unwrap();
+    assert_eq!(
+        runtime
+            .store_state()
+            .ask_session
+            .messages
+            .last()
+            .unwrap()
+            .sources
+            .len(),
+        2
+    );
+}

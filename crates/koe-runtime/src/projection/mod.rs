@@ -310,6 +310,7 @@ struct SpeakerSummaryDto {
 
 #[derive(Serialize)]
 struct ImportedSummaryDto<'a> {
+    imported: bool,
     title: String,
     text: &'a str,
     sources: [SourceView; 0],
@@ -978,6 +979,7 @@ impl KoeRuntime {
             .flat_map(|migration| &migration.summaries)
             .filter(|summary| summary.record_id == header.id())
             .map(|summary| ImportedSummaryDto {
+                imported: true,
                 title: format!("旧版纪要（未验证来源） {}", summary.slot),
                 text: &summary.text,
                 sources: [],

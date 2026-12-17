@@ -2,7 +2,6 @@ import SwiftUI
 
 public struct KoeWorkspaceRootView: View {
     public let store: HostSessionStore
-    @State private var suggestedQuestion = ""
     private let importAction: () -> Void
     private let exportAction: (String) -> Void
     private let exportRecordsAction: ([String]) -> Void
@@ -144,16 +143,11 @@ public struct KoeWorkspaceRootView: View {
                 onExportRecord: exportAction,
                 onExportRecords: exportRecordsAction
             )
-        case "detail":
-            RecordDetailView(store: store) {
-                suggestedQuestion = StructuredMinutesSnapshot.nextStepsQuestion
-            }
+        case "detail": RecordDetailView(store: store)
         case "tasks": TasksView(store: store)
         case "memory": TasksView(store: store, initialTab: .memory)
         case "live_minutes": LiveMinutesView(store: store, onExportWorkspace: exportWorkspaceAction)
-        case "ask":
-            AskView(store: store, suggestedQuestion: suggestedQuestion)
-                .onAppear { suggestedQuestion = "" }
+        case "ask": AskView(store: store)
         case "trash": TrashView(store: store)
         case "settings", "capture": SettingsDoctorView(store: store, initialTab: .hardware, onExportDiagnostics: exportDiagnosticsAction)
         default: TodayView(store: store)

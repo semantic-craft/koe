@@ -101,6 +101,33 @@ class MobileWorkflowTest {
         ui.onNodeWithText(detail.segments[0].text).assertIsDisplayed()
     }
 
+    @Test fun nextStepsPreservesUnsentDraftAcrossTabs() {
+        val store = store()
+        ui.setContent { KoeTheme { KoeRootScreen(store) } }
+        click("问 AI")
+        ui.onNodeWithTag("ask-question-input").performTextInput("我还没有写完")
+        click("记录")
+        ui.onNode(hasText(detail.title) and hasAnyAncestor(hasScrollToIndexAction())).performClick()
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("AI 分析下一步"))
+        click("AI 分析下一步")
+        ui.onNodeWithTag("ask-question-input").assert(hasText("我还没有写完"))
+        assertEquals(detail.id, command("set_ask_scope")["recordId"]!!.jsonPrimitive.content)
+        assertFalse(bridge.dispatchedCommands.any { it["type"]?.jsonPrimitive?.content == "ask" })
+    }
+
+    @Test fun nextStepsOutlineKeepsOnlyIndependentImportedSections() {
+        val imported = HostJson.json.decodeFromString<SummarySnapshot>(
+            """{"title":"旧版纪要（未验证来源） notes","text":"迁移原稿","sources":[],"imported":true}""",
+        )
+        val store = store(fixture.copy(detail = detail.copy(summary = listOf(imported, SummarySnapshot("摘要", "重复派生")))))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        val list = ui.onNode(hasScrollToIndexAction())
+        list.performScrollToNode(hasText("[seg-1]"))
+        list.performScrollToNode(hasText("迁移原稿"))
+        ui.onNodeWithText("迁移原稿").assertIsDisplayed()
+        ui.onNodeWithText("重复派生").assertDoesNotExist()
+    }
+
     @Test fun nextStepsPreparesARecordQuestionWithoutSubmitting() {
         val store = store()
         ui.setContent { KoeTheme { KoeRootScreen(store) } }

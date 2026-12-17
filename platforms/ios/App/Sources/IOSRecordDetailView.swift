@@ -14,7 +14,6 @@ struct IOSRecordDetailView: View {
     let recordId: String
     var onOpenRelatedSource: (SourceSnapshot) -> Void = { _ in }
     var onAsk: () -> Void = {}
-    var suggestedQuestion: Binding<String> = .constant("")
     @Environment(\.dismiss) private var dismiss
     @State private var edit: IOSRecordEdit?
     @Environment(IOSFileActions.self) private var files
@@ -210,7 +209,7 @@ struct IOSRecordDetailView: View {
 
     @ViewBuilder
     private func summarySection(_ detail: RecordDetailSnapshot, slice: RecordDetailSlice) -> some View {
-        let sections = SummarySectionItem.keyed(detail.summary)
+        let sections = SummarySectionItem.keyed(detail.visibleSummary)
         if detail.minutesStale {
             IOSCard {
                 VStack(alignment: .leading, spacing: 8) {
@@ -249,19 +248,18 @@ struct IOSRecordDetailView: View {
                 title: "暂无纪要摘要",
                 detail: "可在原文中标记重点，或点击上方整理纪要生成结构化总结。"
             )
-        } else {
-            ForEach(sections) { item in
-                IOSCard {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(item.section.title).textSelection(.enabled)
-                            .font(IOSFonts.headline)
-                            .foregroundStyle(IOSColors.textPrimary)
-                        Text(item.section.text).textSelection(.enabled)
-                            .font(IOSFonts.subheadline)
-                            .foregroundStyle(IOSColors.textSecondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        IOSWorkspaceSources(sources: item.section.sources, onOpenSource: openSource)
-                    }
+        }
+        ForEach(sections) { item in
+            IOSCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(item.section.title).textSelection(.enabled)
+                        .font(IOSFonts.headline)
+                        .foregroundStyle(IOSColors.textPrimary)
+                    Text(item.section.text).textSelection(.enabled)
+                        .font(IOSFonts.subheadline)
+                        .foregroundStyle(IOSColors.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    IOSWorkspaceSources(sources: item.section.sources, onOpenSource: openSource)
                 }
             }
         }
@@ -280,9 +278,7 @@ struct IOSRecordDetailView: View {
         }
         if detail.currentMinutes != nil {
             Button {
-                guard store.sendReturningError(.setAskScope(scope: "record", recordId: detail.id)) == nil else { return }
-                suggestedQuestion.wrappedValue = StructuredMinutesSnapshot.nextStepsQuestion
-                onAsk()
+                if store.prepareNextSteps(recordId: detail.id) { onAsk() }
             } label: {
                 Label("AI 分析下一步", systemImage: "sparkles").frame(maxWidth: .infinity)
             }

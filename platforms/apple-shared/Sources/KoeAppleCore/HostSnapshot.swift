@@ -175,6 +175,7 @@ public struct StructuredMinutesSnapshot: Codable, Equatable, Sendable {
 }
 
 public struct SummarySnapshot: Codable, Equatable, Identifiable, Sendable {
+    public var imported: Bool?
     public let title: String
     public let text: String
     public let sources: [SourceSnapshot]

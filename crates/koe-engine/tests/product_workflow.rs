@@ -400,3 +400,57 @@ fn finish_transcription_no_speech_is_idempotent_exempts_audio_and_supports_retra
     assert_eq!(ws.record("silent").unwrap().analysis, AnalysisState::Idle);
     assert!(ws.record("silent").unwrap().has_completed_transcription());
 }
+
+#[test]
+fn next_steps_uses_only_real_record_evidence_for_a_zero_hit_question() {
+    let mut w = workspace();
+    let question = "根据这条记录，下一步最值得做什么？请列出具体行动并引用原文。";
+    let scope = SearchScope::Record("a".into());
+    w.rename_record("a", "读书笔记").unwrap();
+    assert!(w.begin_ask(scope.clone(), question, 100).unwrap().is_none());
+    w.append_transcript("a", "先读目录。", 0, 1000, "manual")
+        .unwrap();
+    w.append_transcript("a", "再梳理各章论据。", 1000, 2000, "manual")
+        .unwrap();
+    w.append_transcript("b", "外部材料", 0, 1000, "manual")
+        .unwrap();
+    assert!(w
+        .begin_ask(SearchScope::All, question, 101)
+        .unwrap()
+        .is_none());
+    assert!(w
+        .begin_ask(scope.clone(), "下一步火星探测预算是多少？", 102)
+        .unwrap()
+        .is_none());
+    let request = w.begin_ask(scope, question, 103).unwrap().unwrap();
+    assert_eq!(request.evidence.len(), 2);
+    assert_eq!(request.evidence[0].source, source("a", 1));
+    assert_eq!(request.evidence[1].source, source("a", 2));
+    assert_eq!(request.evidence[1].quote, "再梳理各章论据。");
+    assert!(!request.source_text.contains("外部材料"));
+    assert_eq!(
+        w.complete_ask(request.operation, "错误 [S3]"),
+        Err(ProductError::InvalidEvidence)
+    );
+    w.complete_ask(request.operation, "先读目录 [S1]，再梳理论据 [S2]")
+        .unwrap();
+    assert_eq!(w.ask_session().messages.last().unwrap().sources.len(), 2);
+}
+
+#[test]
+fn whole_record_outline_samples_both_ends_within_ask_limits() {
+    use koe_engine::context::{ASK_MAX_CORPUS_CHARS, ASK_TOP_K_LIMIT};
+    let mut w = workspace();
+    for n in 0..100 {
+        w.append_transcript("a", &format!("段落 {n}"), n, n + 1, "manual")
+            .unwrap();
+    }
+    let request = w
+        .begin_ask(SearchScope::Record("a".into()), "请总结这条记录。", 100)
+        .unwrap()
+        .unwrap();
+    assert!(request.evidence.len() <= ASK_TOP_K_LIMIT);
+    assert!(request.source_text.chars().count() <= ASK_MAX_CORPUS_CHARS);
+    assert_eq!(request.evidence.first().unwrap().source, source("a", 1));
+    assert_eq!(request.evidence.last().unwrap().source, source("a", 100));
+}

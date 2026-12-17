@@ -5,6 +5,10 @@ extension RecordDetailSnapshot {
         minutesStale ? nil : structuredMinutes
     }
 
+    public var visibleSummary: [SummarySnapshot] {
+        currentMinutes == nil ? summary : summary.filter { $0.imported == true }
+    }
+
     public func transcriptSource(_ segmentId: String) -> SourceSnapshot? {
         guard let segment = segments.first(where: { $0.id == segmentId }) else { return nil }
         return SourceSnapshot(recordId: id, title: title, segment: segment)
@@ -41,5 +45,13 @@ extension StructuredMinutesSnapshot {
 extension StructuredPointSnapshot {
     public var label: String {
         [text, owner, due].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+extension HostSessionStore {
+    public func prepareNextSteps(recordId: String) -> Bool {
+        guard sendReturningError(.setAskScope(scope: "record", recordId: recordId)) == nil else { return false }
+        if askDraft.isEmpty { askDraft = StructuredMinutesSnapshot.nextStepsQuestion }
+        return true
     }
 }

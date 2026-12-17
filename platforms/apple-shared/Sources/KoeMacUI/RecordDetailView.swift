@@ -44,7 +44,6 @@ private struct TranscriptScrollTrigger: Equatable {
 
 struct RecordDetailView: View {
     let store: HostSessionStore
-    var onNextSteps: () -> Void = {}
     @State private var tab = "summary"
     @State private var renaming = false
     @State private var titleDraft = ""
@@ -371,13 +370,6 @@ struct RecordDetailView: View {
             ReadingOutline(minutes: minutes, recordTitle: detail.title) { id in
                 if let source = detail.transcriptSource(id) { jumpToHighlight(source) }
             }
-            KoeActionButton("AI 分析下一步", systemImage: "sparkles", isPrimary: true) {
-                if store.sendReturningError(.setAskScope(scope: "record", recordId: detail.id)) == nil {
-                    onNextSteps()
-                    store.send(.navigate(section: "ask"))
-                }
-            }
-            .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.nextStepsButton)
         } else if detail.summary.isEmpty {
             KoeCard {
                 VStack(spacing: AppSpacing.md) {
@@ -389,30 +381,36 @@ struct RecordDetailView: View {
                     .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
                 }
             }
-        } else {
-            if detail.minutesStale {
-                StaleMinutesBanner(recordId: detail.id, isProcessing: detail.isProcessing, store: store)
-            }
-            ForEach(SummarySectionItem.keyed(detail.summary)) { item in
-                let block = item.section
-                KoeCard {
-                    VStack(alignment: .leading, spacing: AppSpacing.md) {
-                        Text(block.title)
-                            .font(.system(size: AppFontSizes.md, weight: .semibold))
-                            .foregroundStyle(AppColors.textPrimary)
-                        Text(block.text)
-                            .font(.system(size: AppFontSizes.sm))
-                            .foregroundStyle(AppColors.textSecondary)
-                            .lineSpacing(6)
-                            .textSelection(.enabled)
-                        if !block.sources.isEmpty {
-                            VStack(alignment: .leading, spacing: AppSpacing.xs) {
-                                ForEach(block.sources) { source in SourceLink(source: source, store: store) }
-                            }
+        } else if detail.minutesStale {
+            StaleMinutesBanner(recordId: detail.id, isProcessing: detail.isProcessing, store: store)
+        }
+        ForEach(SummarySectionItem.keyed(detail.visibleSummary)) { item in
+            let block = item.section
+            KoeCard {
+                VStack(alignment: .leading, spacing: AppSpacing.md) {
+                    Text(block.title)
+                        .font(.system(size: AppFontSizes.md, weight: .semibold))
+                        .foregroundStyle(AppColors.textPrimary)
+                    Text(block.text)
+                        .font(.system(size: AppFontSizes.sm))
+                        .foregroundStyle(AppColors.textSecondary)
+                        .lineSpacing(6)
+                        .textSelection(.enabled)
+                    if !block.sources.isEmpty {
+                        VStack(alignment: .leading, spacing: AppSpacing.xs) {
+                            ForEach(block.sources) { source in SourceLink(source: source, store: store) }
                         }
                     }
                 }
             }
+        }
+        if detail.currentMinutes != nil {
+            KoeActionButton("AI 分析下一步", systemImage: "sparkles", isPrimary: true) {
+                if store.prepareNextSteps(recordId: detail.id) {
+                    store.send(.navigate(section: "ask"))
+                }
+            }
+            .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.nextStepsButton)
         }
     }
 

@@ -171,7 +171,9 @@ fun RecordDetailScreen(
                         }
                         if (minutes != null) {
                             structuredOutline(minutes, detail.title, ::jumpTo)
-                        } else if (detail.summary.isEmpty()) {
+                        }
+                        val sections = if (minutes == null) detail.summary else detail.summary.filter { it.imported }
+                        if (minutes == null && sections.isEmpty()) {
                             item(key = "summary-empty") {
                                 KoeEmptyState(
                                     icon = Icons.Outlined.Description,
@@ -180,7 +182,7 @@ fun RecordDetailScreen(
                                 )
                             }
                         } else {
-                            items(SummarySectionItem.keyed(detail.summary), key = { it.id }) { keyed ->
+                            items(SummarySectionItem.keyed(sections), key = { it.id }) { keyed ->
                                 val item = keyed.section
                                 KoeCard {
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {

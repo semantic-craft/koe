@@ -64,6 +64,7 @@ public final class HostSessionStore {
     public internal(set) var tasks: [TaskSnapshot] = []
     public internal(set) var memories: [MemorySnapshot] = []
     public internal(set) var trashRecords: [TrashRecordSnapshot] = []
+    public var askDraft = ""
     public internal(set) var ask: AskSnapshot = HostSnapshot.empty.ask
     public internal(set) var captureStudio: CaptureStudioSlice = .empty
     public internal(set) var djiSlice: DjiSnapshot = .empty
