@@ -422,7 +422,8 @@ extension HostSessionStore {
                 let end = min(start + pageSize, paths.count)
                 let page = HostDjiVolumeDescriptor(
                     volumeId: volume.volumeId, label: volume.label, mountPath: volume.mountPath,
-                    isRemovable: volume.isRemovable, relativeWavPaths: Array(paths[start..<end])
+                    isRemovable: volume.isRemovable, relativeWavPaths: Array(paths[start..<end]),
+                    stagedReadOnly: volume.stagedReadOnly
                 )
                 let last = volumeIndex == volumes.count - 1 && end == paths.count
                 send(.djiVolumesChanged(volumes: [page], batch: DjiVolumeBatch(index: pageIndex, last: last)))

@@ -246,6 +246,28 @@ struct DjiHostIntegrationTests {
         #expect(store.records.map(\.title) == ["c"])
     }
 
+    @Test @MainActor func djiVolumesChangedPreservesStagedReadOnlyAcrossPagination() async throws {
+        let root = URL(fileURLWithPath: "/tmp/koe-dji-ro-\(UUID().uuidString.prefix(8))")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let volume = root.appendingPathComponent("staged")
+        try FileManager.default.createDirectory(at: volume, withIntermediateDirectories: true)
+        let name = "TX01_MIC001_20261217_100000_orig.wav"
+        try pcmFixture().write(to: volume.appendingPathComponent(name))
+        let store = HostSessionStore(workspacePath: root.appendingPathComponent("workspace").path)
+        defer { store.shutdown() }
+        store.configureDji(DjiConfigPatch(autoImport: false))
+        store.djiVolumesChanged([HostDjiVolumeDescriptor(
+            volumeId: "staged:case", label: "DJI TX1", mountPath: volume.path,
+            isRemovable: true, relativeWavPaths: [name], stagedReadOnly: true
+        )])
+        #expect(store.djiSlice.volumes.first?.stagedReadOnly == true)
+        store.importDjiVolume(volumeID: "staged:case")
+        try await waitForImport(store)
+        #expect(store.records.count == 1)
+        #expect(store.djiSlice.volumes.first?.stagedReadOnly == true)
+        #expect(store.djiSlice.volumes.first?.cleanConfirmToken == nil)
+    }
+
     private func pcmFixture() -> Data {
         return Data([82, 73, 70, 70, 40, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32,
                         16, 0, 0, 0, 1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0,
