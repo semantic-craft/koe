@@ -51,6 +51,27 @@ public struct LlmModelOption: Codable, Identifiable, Equatable, Sendable {
 }
 
 public enum ModelSettingsCatalog {
+    public static let doubaoAsrModels: [QwenAsrModelOption] = [
+        QwenAsrModelOption(
+            id: "volc.bigasr.auc_turbo",
+            note: "Flash 极速版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
+            badge: "默认",
+            isRealtime: false,
+            endpointLabel: "豆包录音文件识别（HTTP）",
+            path: "/api/v3/auc/bigmodel/recognize/flash",
+            nonRealtimeWarning: "录音结束后转写，不提供实时字幕。分段上传时不跨段识别同一说话人。"
+        ),
+        QwenAsrModelOption(
+            id: "volc.seedasr.auc",
+            note: "Seed-ASR 2.0 大模型版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
+            badge: nil,
+            isRealtime: false,
+            endpointLabel: "豆包录音文件识别（HTTP）",
+            path: "/api/v3/auc/bigmodel/recognize/flash",
+            nonRealtimeWarning: "录音结束后转写，不提供实时字幕。分段上传时不跨段识别同一说话人。"
+        )
+    ]
+
     public static let qwenAsrModels: [QwenAsrModelOption] = [
         QwenAsrModelOption(
             id: "qwen-audio-3.1-asr-flash-streaming",
@@ -119,6 +140,8 @@ public enum ModelSettingsCatalog {
 public struct ModelSettingsDraft: Equatable, Sendable {
     public var qwenApiKey = ""
     public var deepseekApiKey = ""
+    public var doubaoApiKey = ""
+    public var doubaoAsrModel = ProviderCatalogSnapshot.fallback.defaultDoubaoAsrModel
     public var qwenWorkspaceId = ""
     public var customChatEndpoint = ""
     public var customAsrEndpoint = ""
@@ -134,10 +157,10 @@ public struct ModelSettingsDraft: Equatable, Sendable {
     public mutating func sync(from provider: ProviderSnapshot) {
         let catalog = provider.effectiveCatalog
         qwenWorkspaceId = provider.qwenWorkspaceId
-        asrProvider = provider.asrProvider == "deepseek" ? "deepseek" : "qwen"
-        if catalog.qwenAsrModels.contains(where: { $0.id == provider.asrModel }) {
-            qwenAsrModel = provider.asrModel
-        } else if !provider.asrModel.isEmpty {
+        asrProvider = provider.asrProvider
+        if asrProvider == "doubao" {
+            doubaoAsrModel = provider.asrModel.isEmpty ? catalog.defaultDoubaoAsrModel : provider.asrModel
+        } else if asrProvider == "qwen", !provider.asrModel.isEmpty {
             qwenAsrModel = provider.asrModel
         }
         llmProvider = provider.llmProvider == "custom" ? "custom" : "deepseek"
@@ -159,14 +182,16 @@ public struct ModelSettingsDraft: Equatable, Sendable {
 
     public var configureProviderCommand: HostCommand {
         let trimmedQwen = qwenApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDoubao = doubaoApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedDeepseek = deepseekApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let asrEndpoint = customAsrEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let chatEndpoint = customChatEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         return .configureProvider(
             apiKey: trimmedQwen.isEmpty ? nil : qwenApiKey,
             deepseekApiKey: trimmedDeepseek.isEmpty ? nil : deepseekApiKey,
+            doubaoApiKey: trimmedDoubao.isEmpty ? nil : doubaoApiKey,
             asrProvider: asrProvider,
-            asrModel: asrProvider == "deepseek" ? "" : qwenAsrModel,
+            asrModel: selectedAsrModel,
             llmProvider: llmProvider,
             model: resolvedLlmModelForSave,
             enableThinking: enableThinking,
@@ -174,6 +199,14 @@ public struct ModelSettingsDraft: Equatable, Sendable {
             asrEndpoint: asrEndpoint,
             chatEndpoint: chatEndpoint
         )
+    }
+
+    public var selectedAsrModel: String {
+        switch asrProvider {
+        case "doubao": doubaoAsrModel
+        case "qwen": qwenAsrModel
+        default: ""
+        }
     }
 
     public var activeLlmModel: String {
@@ -200,6 +233,7 @@ public struct ModelSettingsDraft: Equatable, Sendable {
     }
 
     public func computedDefaultAsrEndpoint(catalog: ProviderCatalogSnapshot = .fallback) -> String {
+        if asrProvider == "doubao" { return catalog.defaultDoubaoAsrEndpoint }
         if asrProvider == "deepseek" {
             return catalog.defaultDeepseekAsrEndpoint
         }

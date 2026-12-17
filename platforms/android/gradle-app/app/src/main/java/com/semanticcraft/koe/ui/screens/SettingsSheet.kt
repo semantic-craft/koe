@@ -75,6 +75,7 @@ private val settingsDraftSaver = mapSaver(
             "customAsrEndpoint" to draft.customAsrEndpoint,
             "asrProvider" to draft.asrProvider,
             "qwenAsrModel" to draft.qwenAsrModel,
+            "doubaoAsrModel" to draft.doubaoAsrModel,
             "llmProvider" to draft.llmProvider,
             "deepseekLlmModel" to draft.deepseekLlmModel,
             "customLlmModel" to draft.customLlmModel,
@@ -88,6 +89,7 @@ private val settingsDraftSaver = mapSaver(
             customAsrEndpoint = saved.getValue("customAsrEndpoint") as String,
             asrProvider = saved.getValue("asrProvider") as String,
             qwenAsrModel = saved.getValue("qwenAsrModel") as String,
+            doubaoAsrModel = saved["doubaoAsrModel"] as? String ?: ModelSettingsDraft().doubaoAsrModel,
             llmProvider = saved.getValue("llmProvider") as String,
             deepseekLlmModel = saved.getValue("deepseekLlmModel") as String,
             customLlmModel = saved.getValue("customLlmModel") as String,
@@ -169,6 +171,7 @@ fun SettingsSheet(
         if (saving) return
         val submittedQwenKey = draft.qwenApiKey
         val submittedDeepseekKey = draft.deepseekApiKey
+        val submittedDoubaoKey = draft.doubaoApiKey
         val command = draft.toConfigureProviderCommand()
         saving = true
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -177,6 +180,7 @@ fun SettingsSheet(
                     draft = draft.copy(
                         qwenApiKey = if (draft.qwenApiKey == submittedQwenKey) "" else draft.qwenApiKey,
                         deepseekApiKey = if (draft.deepseekApiKey == submittedDeepseekKey) "" else draft.deepseekApiKey,
+                        doubaoApiKey = if (draft.doubaoApiKey == submittedDoubaoKey) "" else draft.doubaoApiKey,
                     )
                     showSavedNotice = true
                 } else {

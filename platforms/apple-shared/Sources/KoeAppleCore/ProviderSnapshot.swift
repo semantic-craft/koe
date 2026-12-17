@@ -1,6 +1,9 @@
 import Foundation
 
 public struct ProviderCatalogSnapshot: Codable, Equatable, Sendable {
+    public let doubaoAsrModels: [QwenAsrModelOption]
+    public let defaultDoubaoAsrEndpoint: String
+    public let defaultDoubaoAsrModel: String
     public let qwenAsrModels: [QwenAsrModelOption]
     public let deepseekLlmModels: [LlmModelOption]
     public let defaultQwenHost: String
@@ -11,6 +14,9 @@ public struct ProviderCatalogSnapshot: Codable, Equatable, Sendable {
     public let defaultDeepseekLlmModel: String
 
     public init(
+        doubaoAsrModels: [QwenAsrModelOption] = ModelSettingsCatalog.doubaoAsrModels,
+        defaultDoubaoAsrEndpoint: String = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
+        defaultDoubaoAsrModel: String = "volc.bigasr.auc_turbo",
         qwenAsrModels: [QwenAsrModelOption],
         deepseekLlmModels: [LlmModelOption],
         defaultQwenHost: String,
@@ -20,6 +26,9 @@ public struct ProviderCatalogSnapshot: Codable, Equatable, Sendable {
         defaultQwenAsrModel: String,
         defaultDeepseekLlmModel: String
     ) {
+        self.doubaoAsrModels = doubaoAsrModels
+        self.defaultDoubaoAsrEndpoint = defaultDoubaoAsrEndpoint
+        self.defaultDoubaoAsrModel = defaultDoubaoAsrModel
         self.qwenAsrModels = qwenAsrModels
         self.deepseekLlmModels = deepseekLlmModels
         self.defaultQwenHost = defaultQwenHost
@@ -28,6 +37,24 @@ public struct ProviderCatalogSnapshot: Codable, Equatable, Sendable {
         self.defaultDeepseekChatEndpoint = defaultDeepseekChatEndpoint
         self.defaultQwenAsrModel = defaultQwenAsrModel
         self.defaultDeepseekLlmModel = defaultDeepseekLlmModel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        doubaoAsrModels = try values.decodeIfPresent([QwenAsrModelOption].self, forKey: .doubaoAsrModels)
+            ?? Self.fallback.doubaoAsrModels
+        defaultDoubaoAsrEndpoint = try values.decodeIfPresent(String.self, forKey: .defaultDoubaoAsrEndpoint)
+            ?? Self.fallback.defaultDoubaoAsrEndpoint
+        defaultDoubaoAsrModel = try values.decodeIfPresent(String.self, forKey: .defaultDoubaoAsrModel)
+            ?? Self.fallback.defaultDoubaoAsrModel
+        qwenAsrModels = try values.decode([QwenAsrModelOption].self, forKey: .qwenAsrModels)
+        deepseekLlmModels = try values.decode([LlmModelOption].self, forKey: .deepseekLlmModels)
+        defaultQwenHost = try values.decode(String.self, forKey: .defaultQwenHost)
+        qwenWorkspaceHostSuffix = try values.decode(String.self, forKey: .qwenWorkspaceHostSuffix)
+        defaultDeepseekAsrEndpoint = try values.decode(String.self, forKey: .defaultDeepseekAsrEndpoint)
+        defaultDeepseekChatEndpoint = try values.decode(String.self, forKey: .defaultDeepseekChatEndpoint)
+        defaultQwenAsrModel = try values.decode(String.self, forKey: .defaultQwenAsrModel)
+        defaultDeepseekLlmModel = try values.decode(String.self, forKey: .defaultDeepseekLlmModel)
     }
 
     public func qwenHost(workspaceId: String) -> String {
@@ -60,6 +87,7 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
     public let configured: Bool
     public let qwenConfigured: Bool
     public let deepseekConfigured: Bool
+    public let doubaoConfigured: Bool
     public let asrConfigured: Bool
     public let asrIsRealtime: Bool
     public let asrProvider: String
@@ -75,15 +103,16 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
     public let catalog: ProviderCatalogSnapshot?
     public let credentialState: String
     public let deepseekCredentialState: String
+    public let doubaoCredentialState: String
     public let isolated: Bool
 
     public var effectiveCatalog: ProviderCatalogSnapshot { catalog ?? .fallback }
 
     private enum CodingKeys: String, CodingKey {
-        case configured, qwenConfigured, deepseekConfigured, asrConfigured, asrIsRealtime
+        case configured, qwenConfigured, deepseekConfigured, doubaoConfigured, asrConfigured, asrIsRealtime
         case asrProvider, asrModel, llmProvider, model, enableThinking, qwenWorkspaceId
         case asrEndpoint, chatEndpoint, defaultAsrEndpoint, defaultChatEndpoint, catalog
-        case credentialState, deepseekCredentialState, isolated
+        case credentialState, deepseekCredentialState, doubaoCredentialState, isolated
         case meetingAudioPolicy, meetingAudioStatus, meetingAudioPolicyError
     }
 
@@ -94,6 +123,7 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
         configured: Bool,
         qwenConfigured: Bool,
         deepseekConfigured: Bool,
+        doubaoConfigured: Bool = false,
         asrConfigured: Bool,
         asrIsRealtime: Bool,
         asrProvider: String,
@@ -109,6 +139,7 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
         catalog: ProviderCatalogSnapshot? = nil,
         credentialState: String,
         deepseekCredentialState: String,
+        doubaoCredentialState: String = "missing",
         isolated: Bool
     ) {
         self.meetingAudioPolicy = meetingAudioPolicy
@@ -117,6 +148,7 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
         self.configured = configured
         self.qwenConfigured = qwenConfigured
         self.deepseekConfigured = deepseekConfigured
+        self.doubaoConfigured = doubaoConfigured
         self.asrConfigured = asrConfigured
         self.asrIsRealtime = asrIsRealtime
         self.asrProvider = asrProvider
@@ -132,6 +164,7 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
         self.catalog = catalog
         self.credentialState = credentialState
         self.deepseekCredentialState = deepseekCredentialState
+        self.doubaoCredentialState = doubaoCredentialState
         self.isolated = isolated
     }
 
@@ -155,6 +188,7 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
         configured: false,
         qwenConfigured: false,
         deepseekConfigured: false,
+        doubaoConfigured: false,
         asrConfigured: false,
         asrIsRealtime: true,
         asrProvider: "qwen",
@@ -167,6 +201,7 @@ public struct ProviderSnapshot: Codable, Equatable, Sendable {
         chatEndpoint: "https://api.deepseek.com/chat/completions",
         credentialState: "missing",
         deepseekCredentialState: "missing",
+        doubaoCredentialState: "missing",
         isolated: true
     )
 }
@@ -181,6 +216,7 @@ extension ProviderSnapshot {
         self.configured = configured
         qwenConfigured = try values.decodeIfPresent(Bool.self, forKey: .qwenConfigured) ?? configured
         deepseekConfigured = try values.decodeIfPresent(Bool.self, forKey: .deepseekConfigured) ?? false
+        doubaoConfigured = try values.decodeIfPresent(Bool.self, forKey: .doubaoConfigured) ?? false
         asrConfigured = try values.decodeIfPresent(Bool.self, forKey: .asrConfigured) ?? qwenConfigured
         asrIsRealtime = try values.decodeIfPresent(Bool.self, forKey: .asrIsRealtime) ?? true
         asrProvider = try values.decodeIfPresent(String.self, forKey: .asrProvider) ?? "qwen"
@@ -196,6 +232,7 @@ extension ProviderSnapshot {
         catalog = try values.decodeIfPresent(ProviderCatalogSnapshot.self, forKey: .catalog)
         credentialState = try values.decodeIfPresent(String.self, forKey: .credentialState) ?? (configured ? "ready" : "missing")
         deepseekCredentialState = try values.decodeIfPresent(String.self, forKey: .deepseekCredentialState) ?? "missing"
+        doubaoCredentialState = try values.decodeIfPresent(String.self, forKey: .doubaoCredentialState) ?? "missing"
         isolated = try values.decodeIfPresent(Bool.self, forKey: .isolated) ?? true
     }
 }

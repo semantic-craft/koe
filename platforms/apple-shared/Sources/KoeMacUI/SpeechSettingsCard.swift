@@ -94,14 +94,36 @@ struct SpeechSettingsCard: View {
         let catalog = provider.effectiveCatalog
         let qwenMeta = catalog.qwenAsrOption(for: draft.qwenAsrModel)
         let isQwen = draft.asrProvider == "qwen"
+        let isDoubao = draft.asrProvider == "doubao"
+        let selected = isDoubao ? catalog.doubaoAsrModels.first { $0.id == draft.doubaoAsrModel } : (isQwen ? qwenMeta : nil)
         return VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top, spacing: AppSpacing.md) {
                 qwenAsrCard(selected: isQwen, catalog: catalog)
-                deepseekAsrCard(selected: !isQwen, catalog: catalog)
+                deepseekAsrCard(selected: draft.asrProvider == "deepseek", catalog: catalog)
             }
             .fixedSize(horizontal: false, vertical: true)
 
-            if isQwen, let warning = qwenMeta.nonRealtimeWarning {
+            HStack {
+                Button {
+                    draft.asrProvider = "doubao"
+                    draft.customAsrEndpoint = ""
+                } label: {
+                    Label("豆包语音识别 2.0", systemImage: isDoubao ? "checkmark.circle.fill" : "circle")
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(KoeAccessibilityID.Settings.speechDoubaoProviderButton)
+                .accessibilityValue(isDoubao ? "selected" : "unselected")
+                if isDoubao {
+                    Picker("模型", selection: $draft.doubaoAsrModel) {
+                        ForEach(catalog.doubaoAsrModels) { option in
+                            Text(option.id).tag(option.id)
+                        }
+                    }
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.speechDoubaoModelPicker)
+                }
+            }
+            if isDoubao, let selected { Text(selected.note).font(.caption) }
+            if let warning = selected?.nonRealtimeWarning {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle")
                         .foregroundStyle(AppColors.warning)
@@ -115,7 +137,7 @@ struct SpeechSettingsCard: View {
             }
 
             HStack(spacing: 8) {
-                Text(isQwen ? qwenMeta.endpointLabel : "当前 ASR 接口（HTTP 整段上传 <=120s 自动静音切段）")
+                Text(selected?.endpointLabel ?? "当前 ASR 接口（HTTP 整段上传 <=120s 自动静音切段）")
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textMuted)
                 Spacer()

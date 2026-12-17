@@ -774,26 +774,48 @@ impl DeviceHub {
         recording_assets::transcription_pcm_with_decoder(root, asset_id, self.decoder_factory())
     }
 
-    pub(crate) fn needs_windowed_opus_transcription(
+    pub(crate) fn needs_windowed_transcription(
         &self,
         root: &Path,
         asset_id: &str,
         duration_ms: u64,
     ) -> bool {
+        if let Ok(path) = recording_assets::audio_path(root, asset_id) {
+            if path.is_file() {
+                return File::open(path)
+                    .and_then(|mut file| {
+                        let len = file.metadata()?.len();
+                        koe_engine::wav::pcm_wave_duration(&mut file, len)
+                    })
+                    .map_or(true, |ms| ms > TRANSCRIPTION_WINDOW_MS);
+            }
+        }
         duration_ms > TRANSCRIPTION_WINDOW_MS
-            && recording_assets::audio_path(root, asset_id).is_ok_and(|p| !p.exists())
             && recording_assets::opus_path(root, asset_id).is_ok_and(|p| p.is_file())
     }
 
-    pub(crate) fn decode_transcription_opus_window(
+    pub(crate) fn decode_transcription_window(
         &self,
         root: &Path,
         asset_id: &str,
         start_ms: u64,
         max_duration_ms: u64,
     ) -> Result<(Vec<u8>, bool), String> {
-        let opus = recording_assets::opus_path(root, asset_id)?;
         let read_err = |e: io::Error| format!("无法读取录音：{e}");
+        let path = recording_assets::audio_path(root, asset_id)?;
+        if path.is_file() {
+            reject_symlink_path(&path).map_err(read_err)?;
+            let mut file = File::open(path).map_err(read_err)?;
+            let len = file.metadata().map_err(read_err)?.len();
+            return koe_engine::wav::pcm16_wave_asr_window(
+                &mut file,
+                len,
+                start_ms,
+                max_duration_ms,
+            )
+            .map_err(read_err);
+        }
+        let opus = recording_assets::opus_path(root, asset_id)?;
         reject_symlink_path(&opus).map_err(read_err)?;
         let opus_file = File::open(&opus).map_err(read_err)?;
         if !opus_file.metadata().map_err(read_err)?.is_file() {

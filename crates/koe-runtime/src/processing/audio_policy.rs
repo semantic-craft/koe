@@ -146,7 +146,7 @@ impl KoeRuntime {
         skip_to_ms: u64,
     ) -> Result<bool, StartError> {
         loop {
-            let (mut pcm, has_more) = self.device.decode_transcription_opus_window(
+            let (mut pcm, has_more) = self.device.decode_transcription_window(
                 &self.root,
                 id,
                 win_start,
@@ -236,7 +236,12 @@ impl KoeRuntime {
                 progressed = true;
                 continue;
             }
-            match self.start_next_local_opus_window(&id, next_start, next_start) {
+            let next = if let Some(specs) = self.transcription_tracks(record) {
+                self.start_local_track_window(&id, specs, next_start)
+            } else {
+                self.start_next_local_opus_window(&id, next_start, next_start)
+            };
+            match next {
                 Ok(started) => {
                     progressed = true;
                     if started {

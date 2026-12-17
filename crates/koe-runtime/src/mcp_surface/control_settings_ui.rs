@@ -345,6 +345,8 @@ fn call_configure_settings(
             let intent = HostIntent::ConfigureProvider {
                 api_key: None,
                 deepseek_api_key: None,
+                doubao_api_key: None,
+                clear_doubao_api_key: false,
                 asr_provider,
                 asr_model,
                 llm_provider,

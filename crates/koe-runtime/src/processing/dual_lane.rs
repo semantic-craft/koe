@@ -18,8 +18,11 @@ pub(super) enum MultiStepTranscriptionMode {
     FixedTracks {
         tracks: Vec<TrackTranscriptionSpec>,
         diarize_dual_speakers: bool,
+        window_duration_ms: u64,
+        current_offset_ms: u64,
+        has_more: bool,
     },
-    OpusWindows {
+    Windows {
         asset_id: String,
         window_duration_ms: u64,
         current_offset_ms: u64,
@@ -33,6 +36,7 @@ pub(super) struct DualTranscriptionPlan {
     mode: MultiStepTranscriptionMode,
     current_index: usize,
     collected: Vec<TranscriptSegment>,
+    transcript_bytes: usize,
 }
 
 pub(super) enum MultiStepOutcome {
@@ -49,6 +53,7 @@ impl DualTranscriptionPlan {
             MultiStepTranscriptionMode::FixedTracks {
                 tracks,
                 diarize_dual_speakers: true,
+                ..
             } if !tracks.is_empty() => vec![SpeakerEnergy::new(
                 &tracks[0].speaker,
                 tracks[0].offset_ms,
@@ -61,6 +66,7 @@ impl DualTranscriptionPlan {
             mode,
             current_index: 0,
             collected: Vec::new(),
+            transcript_bytes: 0,
         }
     }
 
@@ -81,32 +87,62 @@ impl DualTranscriptionPlan {
         root: &Path,
         segments: Vec<TranscriptSegment>,
     ) -> Result<MultiStepOutcome, String> {
+        for segment in &segments {
+            self.transcript_bytes = self.transcript_bytes.saturating_add(segment.text.len());
+            if self.transcript_bytes > 4 * 1024 * 1024 {
+                return Err("累计转写文本超过 4 MiB 限制".into());
+            }
+        }
         let mut should_merge_speakers = false;
         let mut notice = None;
         match &mut self.mode {
             MultiStepTranscriptionMode::FixedTracks {
                 tracks,
                 diarize_dual_speakers,
+                window_duration_ms,
+                current_offset_ms,
+                has_more,
             } => {
                 should_merge_speakers = true;
                 if let Some(track) = tracks.get(self.current_index) {
                     for mut seg in segments {
-                        seg.start_ms = seg.start_ms.saturating_add(track.offset_ms);
-                        seg.end_ms = seg.end_ms.saturating_add(track.offset_ms);
+                        seg.start_ms = seg
+                            .start_ms
+                            .saturating_add(track.offset_ms)
+                            .saturating_add(*current_offset_ms);
+                        seg.end_ms = seg
+                            .end_ms
+                            .saturating_add(track.offset_ms)
+                            .saturating_add(*current_offset_ms);
                         seg.speaker = Some(track.speaker.clone());
                         self.collected.push(seg);
                     }
                 }
-                self.current_index += 1;
-                if let Some(next_track) = tracks.get(self.current_index).cloned() {
-                    match device.decode_transcription_pcm(root, &next_track.asset_id) {
-                        Ok(pcm16) => {
+                if *has_more {
+                    *current_offset_ms += *window_duration_ms;
+                } else {
+                    self.current_index += 1;
+                    *current_offset_ms = 0;
+                }
+                if let Some(next_track) = tracks.get(self.current_index) {
+                    match device.decode_transcription_window(
+                        root,
+                        &next_track.asset_id,
+                        *current_offset_ms,
+                        *window_duration_ms,
+                    ) {
+                        Ok((pcm16, more)) => {
+                            *has_more = more;
                             if *diarize_dual_speakers {
-                                self.energy.push(SpeakerEnergy::new(
-                                    &next_track.speaker,
-                                    next_track.offset_ms,
-                                    &pcm16,
-                                ));
+                                if let Some(energy) = self.energy.get_mut(self.current_index) {
+                                    energy.append_file_window(&pcm16);
+                                } else {
+                                    self.energy.push(SpeakerEnergy::new(
+                                        &next_track.speaker,
+                                        next_track.offset_ms,
+                                        &pcm16,
+                                    ));
+                                }
                             }
                             return Ok(MultiStepOutcome::NextPcm(pcm16));
                         }
@@ -119,7 +155,7 @@ impl DualTranscriptionPlan {
                     }
                 }
             }
-            MultiStepTranscriptionMode::OpusWindows {
+            MultiStepTranscriptionMode::Windows {
                 asset_id,
                 window_duration_ms,
                 current_offset_ms,
@@ -136,7 +172,7 @@ impl DualTranscriptionPlan {
                 if *has_more {
                     let next_offset = step_offset.saturating_add(*window_duration_ms);
                     let win_ms = *window_duration_ms;
-                    match device.decode_transcription_opus_window(root, asset_id, next_offset, win_ms) {
+                    match device.decode_transcription_window(root, asset_id, next_offset, win_ms) {
                         Ok((pcm16, next_has_more)) => {
                             if !pcm16.is_empty() {
                                 *current_offset_ms = next_offset;
@@ -210,21 +246,42 @@ pub(super) fn record_transcription_tracks(
         .or_else(|| system_dual_transcription_tracks(record))
 }
 
-pub(super) fn prepare_local_file_tracks(
-    device: &DeviceHub,
-    root: &Path,
-    specs: Vec<TrackTranscriptionSpec>,
-) -> Result<Vec<FileSpeechTrack>, String> {
-    let mut tracks = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let pcm = device.decode_transcription_pcm(root, &spec.asset_id)?;
-        tracks.push(FileSpeechTrack {
-            pcm,
-            offset_ms: spec.offset_ms,
-            speaker: Some(spec.speaker),
-        });
+impl KoeRuntime {
+    pub(super) fn start_local_track_window(
+        &mut self,
+        id: &str,
+        specs: Vec<TrackTranscriptionSpec>,
+        start_ms: u64,
+    ) -> Result<bool, super::StartError> {
+        let mut tracks = Vec::with_capacity(specs.len());
+        let mut has_more = false;
+        for spec in specs {
+            let (pcm, more) = self.device.decode_transcription_window(
+                &self.root,
+                &spec.asset_id,
+                start_ms,
+                super::TRANSCRIPTION_WINDOW_MS,
+            )?;
+            has_more |= more;
+            if !pcm.is_empty() {
+                tracks.push(FileSpeechTrack {
+                    pcm,
+                    offset_ms: spec.offset_ms.saturating_add(start_ms),
+                    speaker: Some(spec.speaker),
+                });
+            }
+        }
+        self.processing.clear_local_opus_window(id);
+        if tracks.is_empty() {
+            return Ok(false);
+        }
+        self.start_file_speech_tracks(id, tracks)?;
+        if has_more {
+            self.processing
+                .set_local_opus_window(id.to_owned(), start_ms + super::TRANSCRIPTION_WINDOW_MS);
+        }
+        Ok(true)
     }
-    Ok(tracks)
 }
 
 pub(super) fn snapshot_capture_lanes(record: &RecordHeader) -> Vec<CaptureLaneRecord> {
@@ -665,6 +722,7 @@ mod tests {
         runtime
             .processing
             .test_setup_fixed_track_plan(
+            &runtime.store,
                 key.clone(),
                 op1,
                 tracks,
@@ -1277,6 +1335,7 @@ mod tests {
             .unwrap();
         let op_missing = runtime.job_seq.alloc();
         runtime.processing.test_setup_fixed_track_plan(
+            &runtime.store,
             key_missing,
             op_missing,
             vec![
@@ -1335,6 +1394,7 @@ mod tests {
             .unwrap();
         let op1 = runtime.job_seq.alloc();
         runtime.processing.test_setup_fixed_track_plan(
+            &runtime.store,
             key_err.clone(),
             op1,
             vec![
@@ -1437,6 +1497,7 @@ mod tests {
             .unwrap();
         let op1 = runtime.job_seq.alloc();
         runtime.processing.test_setup_fixed_track_plan(
+            &runtime.store,
             key,
             op1,
             vec![

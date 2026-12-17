@@ -1716,3 +1716,75 @@ fn summary_and_live_summary_requests_include_persisted_minutes_vocabulary() {
         }
     }
 }
+
+#[test]
+fn doubao_three_slots_survive_replacement_restart_and_independent_clear() {
+    let root = Sandbox::new();
+    let adapter = Adapter::default();
+    adapter.0.lock().unwrap().legacy = Some(json!({"doubao":"ignored"}).to_string());
+    let mut runtime = open(&root, &adapter);
+    assert!(adapter.0.lock().unwrap().items.is_empty());
+    for suffix in ["one", "two"] {
+        let response = send(
+            &mut runtime,
+            json!({"type":"configure_provider","model":"deepseek-flash","asrProvider":"doubao","apiKey":format!("q-{suffix}"),"deepseekApiKey":format!("ds-{suffix}"),"doubaoApiKey":format!("db-{suffix}")}),
+        );
+        assert!(response["error"].is_null(), "{:?}", response["error"]);
+        let vault = adapter.0.lock().unwrap();
+        assert_eq!(vault.items.len(), 3);
+        assert!(vault.items.values().all(|v| v.ends_with(suffix)));
+    }
+    drop(runtime);
+    let mut runtime = open(&root, &adapter);
+    let p = &runtime.snapshot(100)["provider"];
+    assert_eq!(p["doubaoCredentialState"], "ready");
+    assert!(!p.to_string().contains("db-two"));
+    let retried = send(&mut runtime, json!({"type":"retry_provider_credentials","authorize":true}));
+    assert!(retried["error"].is_null());
+    {
+        let vault = adapter.0.lock().unwrap();
+        let expected: Vec<_> = vault.items.keys().cloned().map(Some).collect();
+        assert_eq!(vault.authorized, expected);
+    }
+    assert_eq!(p["asrModel"], "volc.bigasr.auc_turbo");
+    assert_eq!(p["catalog"]["doubaoAsrModels"].as_array().unwrap().len(), 2);
+    let result = send(
+        &mut runtime,
+        json!({"type":"configure_provider","model":"deepseek-flash","clearDoubaoApiKey":true}),
+    );
+    assert_eq!(result["provider"]["doubaoCredentialState"], "cleared");
+    assert_eq!(adapter.0.lock().unwrap().items.len(), 2);
+    assert_eq!(result["provider"]["deepseekConfigured"], true);
+    assert_eq!(result["provider"]["qwenConfigured"], true);
+    drop(runtime);
+    let runtime = open(&root, &adapter);
+    assert_eq!(runtime.snapshot(100)["provider"]["doubaoCredentialState"], "cleared");
+}
+
+#[test]
+fn doubao_switch_resets_override_and_rejects_cross_provider_routes() {
+    let root = Sandbox::new();
+    let mut runtime = open(&root, &Adapter::default());
+    let mut configure = |provider: &str, endpoint: Option<&str>| {
+        send(
+            &mut runtime,
+            json!({"type":"configure_provider","model":"deepseek-flash","asrProvider":provider,"asrEndpoint":endpoint}),
+        )
+    };
+    assert!(configure("qwen", Some("wss://custom.example/asr"))["error"].is_null());
+    let url = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash";
+    assert_eq!(configure("doubao", None)["provider"]["asrEndpoint"], url);
+    for bad in [
+        "https://dashscope.aliyuncs.com/asr",
+        "https://api.deepseek.com/asr",
+        "https://openspeech.bytedance.com.evil.org/asr",
+        "https://openspeech.bytedance.com:8443/asr",
+    ] {
+        assert!(!configure("doubao", Some(bad))["error"].is_null());
+    }
+    assert!(!configure("qwen", Some(url))["error"].is_null());
+    assert!(configure("qwen", None)["provider"]["asrEndpoint"]
+        .as_str()
+        .unwrap()
+        .starts_with("wss://"));
+}

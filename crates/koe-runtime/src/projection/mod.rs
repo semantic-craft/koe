@@ -119,13 +119,30 @@ struct LlmModelOptionDto {
 #[serde(rename_all = "camelCase")]
 struct ProviderCatalogDto {
     qwen_asr_models: Vec<QwenAsrModelOptionDto>,
+    doubao_asr_models: Vec<QwenAsrModelOptionDto>,
     deepseek_llm_models: Vec<LlmModelOptionDto>,
     default_qwen_host: &'static str,
     qwen_workspace_host_suffix: &'static str,
     default_deepseek_asr_endpoint: &'static str,
+    default_doubao_asr_endpoint: &'static str,
     default_deepseek_chat_endpoint: &'static str,
     default_qwen_asr_model: &'static str,
+    default_doubao_asr_model: &'static str,
     default_deepseek_llm_model: &'static str,
+}
+
+impl From<&koe_engine::product::QwenAsrModelOption> for QwenAsrModelOptionDto {
+    fn from(m: &koe_engine::product::QwenAsrModelOption) -> Self {
+        Self {
+            id: m.id,
+            note: m.note,
+            badge: m.badge,
+            is_realtime: m.is_realtime,
+            endpoint_label: m.endpoint_label,
+            path: m.path,
+            non_realtime_warning: m.non_realtime_warning,
+        }
+    }
 }
 
 impl ProviderCatalogDto {
@@ -134,15 +151,12 @@ impl ProviderCatalogDto {
             qwen_asr_models: catalog
                 .qwen_asr_models
                 .iter()
-                .map(|m| QwenAsrModelOptionDto {
-                    id: m.id,
-                    note: m.note,
-                    badge: m.badge,
-                    is_realtime: m.is_realtime,
-                    endpoint_label: m.endpoint_label,
-                    path: m.path,
-                    non_realtime_warning: m.non_realtime_warning,
-                })
+                .map(QwenAsrModelOptionDto::from)
+                .collect(),
+            doubao_asr_models: catalog
+                .doubao_asr_models
+                .iter()
+                .map(QwenAsrModelOptionDto::from)
                 .collect(),
             deepseek_llm_models: catalog
                 .deepseek_llm_models
@@ -158,8 +172,10 @@ impl ProviderCatalogDto {
             default_qwen_host: catalog.default_qwen_host,
             qwen_workspace_host_suffix: catalog.qwen_workspace_host_suffix,
             default_deepseek_asr_endpoint: catalog.default_deepseek_asr_endpoint,
+            default_doubao_asr_endpoint: catalog.default_doubao_asr_endpoint,
             default_deepseek_chat_endpoint: catalog.default_deepseek_chat_endpoint,
             default_qwen_asr_model: catalog.default_qwen_asr_model,
+            default_doubao_asr_model: catalog.default_doubao_asr_model,
             default_deepseek_llm_model: catalog.default_deepseek_llm_model,
         }
     }
@@ -258,6 +274,7 @@ struct ProviderSnapshotDto<'a> {
     configured: bool,
     qwen_configured: bool,
     deepseek_configured: bool,
+    doubao_configured: bool,
     asr_configured: bool,
     asr_is_realtime: bool,
     asr_provider: &'static str,
@@ -273,6 +290,7 @@ struct ProviderSnapshotDto<'a> {
     catalog: ProviderCatalogDto,
     credential_state: &'static str,
     deepseek_credential_state: &'static str,
+    doubao_credential_state: &'static str,
     isolated: bool,
 }
 
@@ -659,6 +677,7 @@ impl KoeRuntime {
             configured: proc_view.text_provider_configured,
             qwen_configured: proc_view.qwen_ready,
             deepseek_configured: proc_view.deepseek_ready,
+            doubao_configured: proc_view.doubao_ready,
             asr_configured: proc_view.cloud_asr_configured,
             asr_is_realtime: config.is_realtime_cloud_asr(),
             asr_provider: config.asr_provider.as_str(),
@@ -680,6 +699,7 @@ impl KoeRuntime {
             catalog: ProviderCatalogDto::from_domain(provider_catalog()),
             credential_state: proc_view.credential_state,
             deepseek_credential_state: proc_view.deepseek_credential_state,
+            doubao_credential_state: proc_view.doubao_credential_state,
             isolated: proc_view.credentials_isolated,
         }
     }

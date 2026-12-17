@@ -1768,11 +1768,11 @@ fn synthetic_13h_cold_opus_transcribes_in_bounded_15m_windows_without_wav_capaci
     assert!(!wav_path.exists());
     assert!(runtime
         .device
-        .needs_windowed_opus_transcription(&sandbox.0, id, synthetic_13h_ms));
+        .needs_windowed_transcription(&sandbox.0, id, synthetic_13h_ms));
 
     let (w0_pcm, w0_more) = runtime
         .device
-        .decode_transcription_opus_window(&sandbox.0, id, 0, TRANSCRIPTION_WINDOW_MS)
+        .decode_transcription_window(&sandbox.0, id, 0, TRANSCRIPTION_WINDOW_MS)
         .unwrap();
     assert_eq!(w0_pcm.len(), 15 * 60 * 32_000);
     assert!(w0_more);

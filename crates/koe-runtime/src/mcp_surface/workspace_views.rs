@@ -437,6 +437,7 @@ impl KoeRuntime {
                     "credentials": {
                         "qwen": snap["provider"]["credentialState"],
                         "deepseek": snap["provider"]["deepseekCredentialState"],
+                        "doubao": snap["provider"]["doubaoCredentialState"],
                         "isolated": snap["provider"]["isolated"],
                     },
                     "speech": snap["speech"],

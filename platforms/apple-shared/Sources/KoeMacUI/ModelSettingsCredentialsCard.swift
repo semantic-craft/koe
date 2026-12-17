@@ -26,6 +26,28 @@ struct ModelSettingsCredentialsCard: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
 
+                HStack {
+                    Text("豆包语音识别 2.0")
+                        .font(.system(size: AppFontSizes.sm, weight: .semibold))
+                    KoeBadge(
+                        provider.doubaoConfigured ? "已配置" : "未配置",
+                        tint: provider.doubaoConfigured ? AppColors.success : AppColors.textMuted
+                    )
+                    SecureField(
+                        provider.doubaoConfigured ? "已保存，留空保持不变" : "API Key 或 App Key:Access Key",
+                        text: $draft.doubaoApiKey
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { onSave() }
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsDoubaoApiKeyField)
+                    KoeActionButton("清除") {
+                        draft.doubaoApiKey = ""
+                        store.send(.clearProviderCredential(provider: "doubao"))
+                    }
+                    .disabled(!provider.doubaoConfigured && draft.doubaoApiKey.isEmpty)
+                    .accessibilityIdentifier(KoeAccessibilityID.Settings.credentialsDoubaoClearButton)
+                }
+
                 if let warning = credentialWarning(provider) {
                     HStack(spacing: 10) {
                         Image(systemName: "exclamationmark.triangle")
@@ -211,7 +233,7 @@ struct ModelSettingsCredentialsCard: View {
     }
 
     private func credentialWarning(_ provider: ProviderSnapshot) -> String? {
-        for state in [provider.credentialState, provider.deepseekCredentialState] {
+        for state in [provider.credentialState, provider.deepseekCredentialState, provider.doubaoCredentialState] {
             switch state {
             case "reopen_required":
                 return "工作区保存结果尚未确认，请退出并重新打开 Koe。"

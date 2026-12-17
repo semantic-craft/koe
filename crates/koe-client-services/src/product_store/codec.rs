@@ -63,6 +63,8 @@ struct ProviderDto {
     credential: BindingDto,
     #[serde(default)]
     deepseek_credential: Option<BindingDto>,
+    #[serde(default)]
+    doubao_credential: Option<BindingDto>,
     retired_credentials: Vec<String>,
     #[serde(default)]
     pending_credentials: Vec<String>,
@@ -128,13 +130,9 @@ impl From<ProviderDto> for ProviderConfiguration {
                 .unwrap_or_else(|| ProviderConfiguration::infer_llm_provider(&p.chat_endpoint));
             (llm_provider, p.model, p.chat_endpoint)
         };
-        let asr_model = p.asr_model.unwrap_or_else(|| {
-            if asr_provider == CloudAsrProvider::DeepSeek {
-                String::new()
-            } else {
-                DEFAULT_ASR_MODEL.into()
-            }
-        });
+        let asr_model = p
+            .asr_model
+            .unwrap_or_else(|| asr_provider.default_model().into());
         Self {
             meeting_audio_policy: match p.meeting_audio_policy {
                 AudioPolicyDto::CloudAllowed => MeetingAudioPolicy::CloudAllowed,
@@ -159,6 +157,10 @@ impl From<ProviderDto> for ProviderConfiguration {
             credential: p.credential.into(),
             deepseek_credential: p
                 .deepseek_credential
+                .map(Into::into)
+                .unwrap_or(CredentialBinding::Uninitialized),
+            doubao_credential: p
+                .doubao_credential
                 .map(Into::into)
                 .unwrap_or(CredentialBinding::Uninitialized),
         }
@@ -526,6 +528,8 @@ struct ProviderRef<'a> {
     credential: BindingRef<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     deepseek_credential: Option<BindingRef<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    doubao_credential: Option<BindingRef<'a>>,
     retired_credentials: &'a [String],
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     pending_credentials: &'a [String],
@@ -555,6 +559,10 @@ impl<'a> ProviderRef<'a> {
             chat_endpoint: p.chat_endpoint.as_str(),
             credential: BindingRef::from_binding(&p.credential),
             deepseek_credential: match &p.deepseek_credential {
+                CredentialBinding::Uninitialized => None,
+                other => Some(BindingRef::from_binding(other)),
+            },
+            doubao_credential: match &p.doubao_credential {
                 CredentialBinding::Uninitialized => None,
                 other => Some(BindingRef::from_binding(other)),
             },

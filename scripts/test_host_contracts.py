@@ -1361,6 +1361,8 @@ class HostContractParityTest(unittest.TestCase):
         self.assertIn('configure_provider', self.rust_schema)
         cfg = self.rust_schema['configure_provider']
         self.assertIn('deepseekApiKey', cfg.allowed_fields)
+        self.assertIn('doubaoApiKey', cfg.allowed_fields)
+        self.assertIn('clearDoubaoApiKey', cfg.allowed_fields)
         self.assertIn('qwenWorkspaceId', cfg.allowed_fields)
         self.assertEqual([f.primary for f in cfg.required_fields], ['model'])
         rename = self.rust_schema['rename_record']

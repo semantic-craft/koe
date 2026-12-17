@@ -147,6 +147,8 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case configureProvider(
         apiKey: String? = nil,
         deepseekApiKey: String? = nil,
+        doubaoApiKey: String? = nil,
+        clearDoubaoApiKey: Bool? = nil,
         asrProvider: String? = nil,
         asrModel: String? = nil,
         llmProvider: String? = nil,
@@ -174,7 +176,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case itemId, decision, completed, due, speaker, fromSpeaker, toSpeaker
         case question, scope, positionMs, isPlaying, lane
         case enabled, mode, action, clockNs, source, fileId
-        case engine, modelId, policy, apiKey, deepseekApiKey, asrProvider, asrModel, llmProvider
+        case engine, modelId, policy, apiKey, deepseekApiKey, doubaoApiKey, clearDoubaoApiKey, asrProvider, asrModel, llmProvider
         case model, enableThinking, qwenWorkspaceId, asrEndpoint, chatEndpoint, authorize, provider
         case days, inboxDir, fileName, error
     }
@@ -402,11 +404,13 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case let .setMeetingAudioPolicy(policy):
             try c.encode(policy, forKey: .policy)
         case let .configureProvider(
-            apiKey, deepseekApiKey, asrProvider, asrModel, llmProvider,
+            apiKey, deepseekApiKey, doubaoApiKey, clearDoubaoApiKey, asrProvider, asrModel, llmProvider,
             model, enableThinking, qwenWorkspaceId, asrEndpoint, chatEndpoint
         ):
             try c.encodeIfPresent(apiKey, forKey: .apiKey)
             try c.encodeIfPresent(deepseekApiKey, forKey: .deepseekApiKey)
+            try c.encodeIfPresent(doubaoApiKey, forKey: .doubaoApiKey)
+            try c.encodeIfPresent(clearDoubaoApiKey, forKey: .clearDoubaoApiKey)
             try c.encodeIfPresent(asrProvider, forKey: .asrProvider)
             try c.encodeIfPresent(asrModel, forKey: .asrModel)
             try c.encodeIfPresent(llmProvider, forKey: .llmProvider)

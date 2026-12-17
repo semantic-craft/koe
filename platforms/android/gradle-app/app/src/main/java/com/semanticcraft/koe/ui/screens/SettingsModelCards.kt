@@ -92,14 +92,31 @@ fun SettingsAsrCard(
                         modifier = Modifier.testTag("settings-asr-provider-qwen"),
                     )
                     KoeFilterChip(
+                        label = "豆包语音识别 2.0",
+                        selected = draft.asrProvider == "doubao",
+                        onClick = { onDraftChange(draft.copy(asrProvider = "doubao", customAsrEndpoint = "")) },
+                        modifier = Modifier.testTag("settings-asr-provider-doubao"),
+                    )
+                    KoeFilterChip(
                         label = "DeepSeek 官方语音",
-                        selected = !isQwen,
+                        selected = draft.asrProvider == "deepseek",
                         onClick = { onDraftChange(draft.copy(asrProvider = "deepseek", customAsrEndpoint = "")) },
                         modifier = Modifier.testTag("settings-asr-provider-deepseek"),
                     )
                 }
 
-                if (isQwen) {
+                if (draft.asrProvider == "doubao") {
+                    catalog.doubaoAsrModels.forEach { option ->
+                        QwenAsrOptionRow(
+                            option = option,
+                            selected = draft.doubaoAsrModel == option.id,
+                            onClick = { onDraftChange(draft.copy(doubaoAsrModel = option.id, customAsrEndpoint = "")) },
+                        )
+                        if (draft.doubaoAsrModel == option.id) {
+                            option.nonRealtimeWarning?.let { SettingsWarningBanner(text = it) }
+                        }
+                    }
+                } else if (isQwen) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         catalog.qwenAsrModels.forEach { option ->
                             QwenAsrOptionRow(
@@ -136,7 +153,11 @@ fun SettingsAsrCard(
                 }
 
                 EndpointPreviewBox(
-                    label = if (isQwen) qwenOption.endpointLabel else "当前 ASR 接口（HTTP 整段上传 <=120s）",
+                    label = when (draft.asrProvider) {
+                        "doubao" -> "豆包录音文件识别（HTTP）"
+                        "deepseek" -> "当前 ASR 接口（HTTP 整段上传 <=120s）"
+                        else -> qwenOption.endpointLabel
+                    },
                     endpoint = draft.effectiveAsrEndpoint(catalog),
                 )
             } else {

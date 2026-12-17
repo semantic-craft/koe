@@ -222,6 +222,7 @@ class AndroidCredentials private constructor(
             "" -> "default"
             "qwen" -> "qwen"
             "deepseek" -> "deepseek"
+            "doubao" -> "doubao"
             else -> throw IllegalArgumentException("unsupported credential slot")
         }
 
@@ -268,9 +269,9 @@ class AndroidCredentials private constructor(
         private const val UUID_PATTERN =
             "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
         private val ISOLATED_REF_REGEX =
-            Regex("^$ISOLATED_PREFIX-(?:qwen|deepseek|default)-$UUID_PATTERN$")
+            Regex("^$ISOLATED_PREFIX-(?:qwen|deepseek|doubao|default)-$UUID_PATTERN$")
         private val KEYSTORE_REF_REGEX =
-            Regex("^$KEYSTORE_PREFIX-(?:qwen|deepseek|default)-$UUID_PATTERN$")
+            Regex("^$KEYSTORE_PREFIX-(?:qwen|deepseek|doubao|default)-$UUID_PATTERN$")
 
         fun forIsolated(): AndroidCredentials = AndroidCredentials(isolated = true, backend = null)
 

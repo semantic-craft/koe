@@ -554,6 +554,8 @@ public enum KoeAccessibilityID {
         public static let speechCloudUploadToggle = "koe.settings.speech.cloud-upload-toggle"
         public static let speechQwenProviderButton = "koe.settings.speech.provider-qwen"
         public static let speechDeepseekProviderButton = "koe.settings.speech.provider-deepseek"
+        public static let speechDoubaoModelPicker = "koe.settings.speech.doubao-model"
+        public static let speechDoubaoProviderButton = "koe.settings.speech.provider-doubao"
         public static let credentialsCard = "koe.settings.credentials.card"
         public static let credentialsRetryButton = "koe.settings.credentials.retry"
         public static let credentialsAdvancedDisclosure = "koe.settings.credentials.advanced-disclosure"
@@ -563,7 +565,9 @@ public enum KoeAccessibilityID {
         public static let credentialsQwenClearButton = "koe.settings.credentials.qwen-clear"
         public static let credentialsQwenWorkspaceField = "koe.settings.credentials.qwen-workspace-id"
         public static let credentialsDeepseekApiKeyField = "koe.settings.credentials.deepseek-api-key"
+        public static let credentialsDoubaoApiKeyField = "koe.settings.credentials.doubao-api-key"
         public static let credentialsDeepseekClearButton = "koe.settings.credentials.deepseek-clear"
+        public static let credentialsDoubaoClearButton = "koe.settings.credentials.doubao-clear"
         public static let textServiceCard = "koe.settings.text-service.card"
         public static let textServiceProviderPicker = "koe.settings.text-service.provider-picker"
         public static let textServiceCustomModelField = "koe.settings.text-service.custom-model"
@@ -864,6 +868,8 @@ public enum KoeAccessibilityID {
         Settings.speechCloudUploadToggle,
         Settings.speechQwenProviderButton,
         Settings.speechDeepseekProviderButton,
+        Settings.speechDoubaoProviderButton,
+        Settings.speechDoubaoModelPicker,
         Settings.credentialsCard,
         Settings.credentialsRetryButton,
         Settings.credentialsAdvancedDisclosure,
@@ -873,7 +879,9 @@ public enum KoeAccessibilityID {
         Settings.credentialsQwenClearButton,
         Settings.credentialsQwenWorkspaceField,
         Settings.credentialsDeepseekApiKeyField,
+        Settings.credentialsDoubaoApiKeyField,
         Settings.credentialsDeepseekClearButton,
+        Settings.credentialsDoubaoClearButton,
         Settings.textServiceCard,
         Settings.textServiceProviderPicker,
         Settings.textServiceCustomModelField,

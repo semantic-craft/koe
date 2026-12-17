@@ -529,6 +529,8 @@ impl KoeRuntime {
             HostIntent::ConfigureProvider {
                 api_key,
                 deepseek_api_key,
+                doubao_api_key,
+                clear_doubao_api_key,
                 asr_provider,
                 asr_model,
                 llm_provider,
@@ -538,21 +540,21 @@ impl KoeRuntime {
                 asr_endpoint,
                 chat_endpoint,
                 minutes_vocabulary,
-            } => self.configure_provider(
-                crate::processing::ConfigureProviderParams {
-                    api_key,
-                    deepseek_api_key,
-                    asr_provider,
-                    asr_model,
-                    llm_provider,
-                    model,
-                    enable_thinking,
-                    qwen_workspace_id,
-                    asr_endpoint,
-                    chat_endpoint,
-                    minutes_vocabulary,
-                },
-            )?,
+            } => self.configure_provider(crate::processing::ConfigureProviderParams {
+                api_key,
+                deepseek_api_key,
+                doubao_api_key,
+                clear_doubao_api_key,
+                asr_provider,
+                asr_model,
+                llm_provider,
+                model,
+                enable_thinking,
+                qwen_workspace_id,
+                asr_endpoint,
+                chat_endpoint,
+                minutes_vocabulary,
+            })?,
             HostIntent::ClearProviderCredential { provider } => {
                 self.clear_credential(provider.as_deref())?
             }

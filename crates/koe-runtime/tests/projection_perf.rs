@@ -572,6 +572,23 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         for row in obj["records"].as_array_mut().unwrap() {
             row.as_object_mut().unwrap().remove("summaryPreview");
         }
+        let provider = obj["provider"].as_object_mut().unwrap();
+        assert_eq!(provider.remove("doubaoConfigured"), Some(json!(false)));
+        assert_eq!(
+            provider.remove("doubaoCredentialState"),
+            Some(json!("missing"))
+        );
+        let catalog = provider["catalog"].as_object_mut().unwrap();
+        let models = catalog.remove("doubaoAsrModels").unwrap();
+        assert_eq!(
+            models[0]["id"],
+            catalog.remove("defaultDoubaoAsrModel").unwrap()
+        );
+        assert_eq!(models[1]["id"], "volc.seedasr.auc");
+        assert_eq!(
+            catalog.remove("defaultDoubaoAsrEndpoint").unwrap(),
+            koe_engine::product::DEFAULT_DOUBAO_ASR_URL
+        );
         assert_eq!(snapshot_digest(snap.clone()), previous_digest);
         let obj = snap.as_object_mut().unwrap();
         obj.remove("recordWindow");
@@ -705,17 +722,17 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         (
             "initial",
             digest_initial.as_str(),
-            "66397c6a35e51f7a3011aed148310d30bc51cd3536884b9f5f4a6a3d51cd8ea8",
+            "ee1afcc656a5de9b6de67d72f7e4c3961d7842de8af921b708c32b34c86ecae7",
         ),
         (
             "after_trash",
             digest_after_trash.as_str(),
-            "2339d4067fbb08fa3da0af0847dec212eb44b0bf91187fa91f88edf5180fd0e1",
+            "bc7db5580dfc9ce20346b21d056b3784d6d62757cdf6efa6ffccf6e0f9b0d845",
         ),
         (
             "error_state",
             digest_error.as_str(),
-            "63b2054c843bc34585e81b02b2d05febc70aa3016e88ebd388cc10b7bc6c8372",
+            "96792cf5a580ee65cdbc982b59ff538777ecc374554eaa1a20b0d8ff4d3981da",
         ),
     ]
     .into_iter()

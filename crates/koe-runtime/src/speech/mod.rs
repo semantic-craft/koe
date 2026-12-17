@@ -654,7 +654,7 @@ impl SpeechState {
             })
             .collect();
         let first = tracks.remove(0);
-        let offset = if multi_track {
+        let offset = if multi_track || first.offset_ms > 0 {
             0
         } else if host
             .store
