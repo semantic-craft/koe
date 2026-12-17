@@ -548,7 +548,7 @@ impl ProcessingHub {
         self.local_opus_windows.keys().cloned().collect()
     }
 
-    pub(super) fn local_opus_window_offset(&self, id: &str) -> Option<u64> {
+    pub(crate) fn local_opus_window_offset(&self, id: &str) -> Option<u64> {
         self.local_opus_windows.get(id).copied()
     }
 
@@ -1508,11 +1508,15 @@ impl KoeRuntime {
             if record.is_analysis_pending() {
                 return Err("这条记录仍在处理中".into());
             }
-            if record.segment_count() > 0 && !record.is_transcription_interrupted_or_failed() {
+            if record.segment_count() > 0
+                && !record.is_transcription_interrupted_or_failed()
+                && record.next_track_window_ms().is_none()
+            {
                 return Err("本机转写保留已有原文，请导入新副本后重新转写".into());
             }
             if let Some(specs) = self.transcription_tracks(record) {
-                if !self.start_local_track_window(id, specs, 0)? {
+                let start = self.local_track_resume_ms(record, &specs)?;
+                if !self.start_local_track_window(id, specs, start)? {
                     return Err("没有可转写的音频轨".into());
                 }
                 self.processing.dequeue_auto_transcribe(id);

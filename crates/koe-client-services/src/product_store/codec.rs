@@ -133,6 +133,20 @@ impl From<ProviderDto> for ProviderConfiguration {
         let asr_model = p
             .asr_model
             .unwrap_or_else(|| asr_provider.default_model().into());
+        // Older workspaces could save another vendor's endpoint beside an explicit provider.
+        // Keep the provider and its binding authoritative, never infer a new credential slot.
+        let asr_endpoint = if CloudAsrProvider::endpoint_owner(&p.asr_endpoint)
+            .is_some_and(|owner| owner != asr_provider)
+            && validate_provider_endpoint(&p.asr_endpoint, &["wss", "ws", "https", "http"]).is_ok()
+        {
+            ProviderConfiguration::default_asr_endpoint(
+                asr_provider,
+                &asr_model,
+                &p.qwen_workspace_id,
+            )
+        } else {
+            p.asr_endpoint
+        };
         Self {
             meeting_audio_policy: match p.meeting_audio_policy {
                 AudioPolicyDto::CloudAllowed => MeetingAudioPolicy::CloudAllowed,
@@ -149,7 +163,7 @@ impl From<ProviderDto> for ProviderConfiguration {
             enable_thinking: p.enable_thinking,
             qwen_workspace_id: p.qwen_workspace_id,
             model,
-            asr_endpoint: p.asr_endpoint,
+            asr_endpoint,
             chat_endpoint,
             retired_credentials: p.retired_credentials,
             pending_credentials: p.pending_credentials,
@@ -248,6 +262,8 @@ struct RecordDto {
     live_summary: Option<AnalysisDto>,
     final_keys: BTreeMap<String, u32>,
     completed_request: Option<KeyDto>,
+    #[serde(default)]
+    next_track_window_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -266,6 +282,8 @@ struct RecordMetadataDto {
     live_summary: Option<AnalysisDto>,
     final_keys: BTreeMap<String, u32>,
     completed_request: Option<KeyDto>,
+    #[serde(default)]
+    next_track_window_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -284,6 +302,8 @@ struct RecordHeaderMetadataDto {
     live_summary: Option<AnalysisDto>,
     final_keys: serde::de::IgnoredAny,
     completed_request: Option<KeyDto>,
+    #[serde(default)]
+    next_track_window_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -298,6 +318,8 @@ struct RecordMetadataRef<'a> {
     live_summary: Option<AnalysisRef<'a>>,
     final_keys: FinalKeysMap<'a>,
     completed_request: Option<KeyRef<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_track_window_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -668,6 +690,8 @@ struct RecordRef<'a> {
     live_summary: Option<AnalysisRef<'a>>,
     final_keys: FinalKeysMap<'a>,
     completed_request: Option<KeyRef<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_track_window_ms: Option<u64>,
 }
 
 impl<'a> RecordRef<'a> {
@@ -709,6 +733,7 @@ impl<'a> RecordRef<'a> {
                 .then(|| AnalysisRef::from_analysis(&record.live_summary)),
             final_keys: FinalKeysMap(record.final_keys()),
             completed_request: record.completed_request().map(KeyRef::from_key),
+            next_track_window_ms: record.next_track_window_ms,
         }
     }
 }
@@ -1331,6 +1356,7 @@ pub(super) type DecodedHeaderMeta = (
     Option<SpeechEngine>,
     Vec<CaptureLaneRecord>,
     Option<RequestKey>,
+    Option<u64>,
     bool,
 );
 
@@ -1359,6 +1385,7 @@ pub(super) fn decode_record_header_metadata(
         speech_engine,
         capture_lanes,
         completed_request,
+        dto.next_track_window_ms,
         has_highlights,
     ))
 }
@@ -1410,6 +1437,7 @@ pub(super) fn encode_record_metadata(record: &ProductRecord) -> Result<String, S
             .then(|| AnalysisRef::from_analysis(&record.live_summary)),
         final_keys: FinalKeysMap(record.final_keys()),
         completed_request: record.completed_request().map(KeyRef::from_key),
+        next_track_window_ms: record.next_track_window_ms,
     })
     .map_err(|e| invalid(e.to_string()))
 }
@@ -1449,6 +1477,7 @@ pub(super) fn apply_record_metadata(
         })
         .collect::<Result<_, StoreError>>()?;
     out.completed_request = dto.completed_request.map(KeyDto::into_key);
+    out.next_track_window_ms = dto.next_track_window_ms;
     Ok(())
 }
 
@@ -1590,6 +1619,7 @@ impl RecordDto {
             retention,
             final_keys,
             completed_request: self.completed_request.map(KeyDto::into_key),
+            next_track_window_ms: self.next_track_window_ms,
         })
     }
 }

@@ -534,7 +534,7 @@ impl KoeRuntime {
         let outcome = self
             .speech
             .poll_sessions(&mut self.store, &self.root, |id| {
-                processing.has_pending_local_opus_window(id)
+                processing.local_opus_window_offset(id)
             });
         if self.store.requires_reopen() {
             self.processing.mark_reopen_required();

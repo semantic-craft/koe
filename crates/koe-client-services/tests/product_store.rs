@@ -1925,3 +1925,54 @@ fn narrow_transactions_preserve_uncertain_pinned_rollback_on_store_dir_sync_faul
     assert_eq!(reopened.record("rec-001").unwrap().title, "Renamed Uncertain");
     assert!(reopened.record("rec-003").is_none() && reopened.record("rec-uncertain").is_some());
 }
+
+#[test]
+fn legacy_asr_override_recovers_sqlite_without_relaxing_writes() {
+    let dir = Directory::new();
+    let mut store = ProductStore::open(&dir.0).unwrap();
+    seed(&mut store);
+    let mut cfg = store.state().provider.clone();
+    cfg.credential = CredentialBinding::Saved("qwen-ref".into());
+    cfg.deepseek_credential = CredentialBinding::Saved("deepseek-ref".into());
+    cfg.qwen_workspace_id = "legacy".into();
+    cfg.asr_endpoint = ProviderConfiguration::default_asr_endpoint(
+        cfg.asr_provider,
+        &cfg.asr_model,
+        &cfg.qwen_workspace_id,
+    );
+    store
+        .transact(|w| w.configure_provider(cfg.clone()))
+        .unwrap();
+    drop(store);
+
+    let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    db.execute(
+        "UPDATE workspace_meta SET provider_json = json_set(provider_json, '$.asr_endpoint', ?1) WHERE id=1",
+        [DEFAULT_DEEPSEEK_ASR_URL],
+    ).unwrap();
+    drop(db);
+
+    let mut reopened = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(reopened.state().provider, &cfg);
+    assert_eq!(
+        reopened
+            .record("a")
+            .unwrap()
+            .aggregate
+            .spine
+            .first()
+            .unwrap()
+            .text,
+        "alpha decision"
+    );
+    let mut invalid = cfg.clone();
+    invalid.asr_endpoint = DEFAULT_DEEPSEEK_ASR_URL.into();
+    assert!(reopened
+        .transact(|w| w.configure_provider(invalid))
+        .is_err());
+    reopened
+        .transact(|w| w.configure_provider(cfg.clone()))
+        .unwrap();
+    drop(reopened);
+    assert_eq!(ProductStore::open(&dir.0).unwrap().state().provider, &cfg);
+}

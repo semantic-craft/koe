@@ -464,6 +464,8 @@ pub struct ProductRecord {
     pub all_day: Option<AllDaySegment>,
     /// Engine bound to the most recent speech request, used for safe local recovery.
     pub speech_engine: Option<SpeechEngine>,
+    /// Next uncommitted local window in each track's own audio timeline.
+    pub next_track_window_ms: Option<u64>,
     retention: RecordRetention,
     final_keys: BTreeMap<String, SegmentId>,
     completed_request: Option<RequestKey>,

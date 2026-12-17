@@ -111,6 +111,7 @@ impl ProductWorkspace {
             retention,
             final_keys,
             completed_request,
+            next_track_window_ms,
         } in state.records
         {
             let id = aggregate.recording_id.clone();
@@ -135,6 +136,7 @@ impl ProductWorkspace {
             record.project = project;
             record.all_day = all_day;
             record.speech_engine = speech_engine;
+            record.next_track_window_ms = next_track_window_ms;
             record.restore_capture_lanes(capture_lanes)?;
             record.restore_retention(retention);
             if records.insert(id, record).is_some() {
@@ -493,6 +495,7 @@ mod tests {
                     retention,
                     final_keys,
                     completed_request,
+                    next_track_window_ms: rec.next_track_window_ms,
                 }
             })
             .collect();

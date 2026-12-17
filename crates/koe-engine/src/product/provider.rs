@@ -251,6 +251,23 @@ impl CloudAsrProvider {
         }
     }
 
+    /// Returns the known ASR service for a vendor host, leaving custom endpoints unclassified.
+    pub fn endpoint_owner(endpoint: &str) -> Option<Self> {
+        let host = endpoint_host(endpoint)?
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        match host.as_str() {
+            "openspeech.bytedance.com" => Some(Self::Doubao),
+            "api.deepseek.com" => Some(Self::DeepSeek),
+            _ if host.ends_with(".maas.aliyuncs.com")
+                || (host.starts_with("dashscope") && host.ends_with(".aliyuncs.com")) =>
+            {
+                Some(Self::Qwen)
+            }
+            _ => None,
+        }
+    }
+
     /// Checks known vendor ownership independently of transport syntax validation.
     pub fn accepts_route(self, endpoint: &str, model: &str) -> bool {
         let Some(host) = endpoint_host(endpoint) else {
@@ -260,8 +277,9 @@ impl CloudAsrProvider {
         if !host.is_ascii() || host.contains(['%', '\\']) {
             return false;
         }
-        let host = host.trim_end_matches('.').to_ascii_lowercase();
-        let doubao = host == "openspeech.bytedance.com";
+        if Self::endpoint_owner(endpoint).is_some_and(|owner| owner != self) {
+            return false;
+        }
         if self == Self::Doubao {
             let authority = endpoint
                 .split_once("://")
@@ -276,18 +294,9 @@ impl CloudAsrProvider {
                             "openspeech.bytedance.com" | "openspeech.bytedance.com:443"
                         )));
         }
-        if doubao || model.starts_with("volc.") {
-            return false;
-        }
-        let dashscope = host.ends_with(".maas.aliyuncs.com")
-            || (host.starts_with("dashscope") && host.ends_with(".aliyuncs.com"));
-        match self {
-            Self::DeepSeek => {
-                !dashscope && validate_provider_endpoint(endpoint, &["https", "http"]).is_ok()
-            }
-            Self::Qwen => host != "api.deepseek.com",
-            Self::Doubao => false,
-        }
+        !model.starts_with("volc.")
+            && (self != Self::DeepSeek
+                || validate_provider_endpoint(endpoint, &["https", "http"]).is_ok())
     }
 
     /// Stable persisted and host-facing identifier.

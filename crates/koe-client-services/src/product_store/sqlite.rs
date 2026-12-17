@@ -1252,6 +1252,7 @@ fn load_headers(conn: &Connection) -> Result<(BTreeMap<String, RecordHeader>, u6
             speech_engine,
             capture_lanes,
             completed_request,
+            next_track_window_ms,
             has_highlights,
         ) = codec::decode_record_header_metadata(&metadata_json, &analysis_kind)?;
         let (header, record_max_attempt) = RecordHeader::from_persisted(PersistedRecordHeader {
@@ -1275,6 +1276,7 @@ fn load_headers(conn: &Connection) -> Result<(BTreeMap<String, RecordHeader>, u6
             last_segment_preview,
             capture_lanes,
             completed_request,
+            next_track_window_ms,
             has_highlights,
             record_version: ProductWorkspace::alloc_record_version(),
         })
@@ -1353,6 +1355,7 @@ fn decode_persisted_record_row(row: &Row<'_>) -> Result<(PersistedProductRecord,
         retention,
         final_keys: BTreeMap::new(),
         completed_request: None,
+        next_track_window_ms: None,
     };
     codec::apply_record_metadata(&metadata_json, &analysis_kind, &mut persisted)?;
     Ok((persisted, seg_count))

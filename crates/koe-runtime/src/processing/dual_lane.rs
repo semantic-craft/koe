@@ -247,6 +247,34 @@ pub(super) fn record_transcription_tracks(
 }
 
 impl KoeRuntime {
+    pub(super) fn local_track_resume_ms(
+        &self,
+        header: &RecordHeader,
+        specs: &[TrackTranscriptionSpec],
+    ) -> Result<u64, super::StartError> {
+        if let Some(next) = header.next_track_window_ms() {
+            return Ok(next);
+        }
+        if header.segment_count() == 0 {
+            return Ok(0);
+        }
+        // Before window checkpoints, completed local batches only persisted their finals.
+        // Subtract the lane origin before locating the window, even for a late-starting mic.
+        let record = self.store.try_record(header.id())?.ok_or("记录不存在")?;
+        let window = super::TRANSCRIPTION_WINDOW_MS;
+        Ok(record
+            .transcript_through_last_completion()
+            .filter(|s| matches!(s.provider.as_str(), "apple-speech" | "downloaded-speech"))
+            .filter_map(|s| {
+                let speaker = s.speaker.as_deref()?;
+                let track = specs.iter().find(|track| track.speaker == speaker)?;
+                let start = s.start_ms.checked_sub(track.offset_ms)?;
+                Some((start / window * window).saturating_add(window))
+            })
+            .max()
+            .unwrap_or(0))
+    }
+
     pub(super) fn start_local_track_window(
         &mut self,
         id: &str,
@@ -277,8 +305,10 @@ impl KoeRuntime {
         }
         self.start_file_speech_tracks(id, tracks)?;
         if has_more {
-            self.processing
-                .set_local_opus_window(id.to_owned(), start_ms + super::TRANSCRIPTION_WINDOW_MS);
+            self.processing.set_local_opus_window(
+                id.to_owned(),
+                start_ms.saturating_add(super::TRANSCRIPTION_WINDOW_MS),
+            );
         }
         Ok(true)
     }
@@ -496,7 +526,9 @@ fn should_recover_local_transcription(
     if !record.is_live() || !has_wav_audio {
         return false;
     }
-    if record.needs_local_transcription_recovery() {
+    if record.needs_local_transcription_recovery()
+        || (record.is_analysis_idle() && record.next_track_window_ms().is_some())
+    {
         return super::is_free_local_speech_engine(crate::speech::record_effective_speech_engine(
             record,
             configured_engine,
@@ -614,6 +646,143 @@ mod tests {
                 )
             })
             .unwrap();
+    }
+
+    #[test]
+    fn local_dual_window_retry_after_reopen_never_replays_committed_audio() {
+        check_dual_window_retry(false);
+    }
+
+    #[test]
+    fn local_dual_window_retry_recovers_legacy_completed_attempt() {
+        check_dual_window_retry(true);
+    }
+
+    fn check_dual_window_retry(legacy: bool) {
+        use koe_engine::wav::TRANSCRIPTION_WINDOW_MS;
+        use std::io::{Seek, SeekFrom, Write};
+
+        let sb = Sandbox::new();
+        let id = "dual-restart";
+        let ready = || {
+            let mut runtime = KoeRuntime::open(&sb.0).unwrap();
+            runtime
+                .local_asr_readiness(crate::command::Readiness::Ready, "ready".into())
+                .unwrap();
+            runtime
+        };
+        let mut runtime = ready();
+        runtime.configure_speech("apple_speech", None).unwrap();
+        seed_dual_lane_record(&mut runtime, id, &[4000], &[4100]);
+        for (asset, level) in [(id, 5000i16), ("dual-restart-system", 5100)] {
+            let path = recording_assets::audio_path(&sb.0, asset).unwrap();
+            let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            let bytes = (TRANSCRIPTION_WINDOW_MS + 1000) * 32;
+            file.write_all(&OpusWave::wav_header_with_rate(bytes as u32, 16_000))
+                .unwrap();
+            file.seek(SeekFrom::Start(44 + TRANSCRIPTION_WINDOW_MS * 32))
+                .unwrap();
+            file.write_all(&level.to_le_bytes().repeat(16_000)).unwrap();
+        }
+        let finish_window = |rt: &mut KoeRuntime| {
+            let mut sample = None;
+            for _ in 0..512 {
+                for effect in rt.drain_local_asr_effects() {
+                    match effect {
+                        LocalAsrEffect::Audio { pcm16_le, .. } if sample.is_none() => {
+                            sample = Some(i16::from_le_bytes([pcm16_le[0], pcm16_le[1]]));
+                        }
+                        LocalAsrEffect::Finish { operation_id } => {
+                            let level = sample.take().unwrap();
+                            if level != 0 {
+                                rt.local_asr_result(
+                                    operation_id,
+                                    format!("audio-{level}"),
+                                    50,
+                                    800,
+                                    true,
+                                )
+                                .unwrap();
+                            }
+                            rt.local_asr_finished(operation_id);
+                        }
+                        _ => {}
+                    }
+                }
+                if !rt.store.record_header(id).unwrap().is_analysis_pending() {
+                    return;
+                }
+                rt.poll_timers(10, 1_800_000_001);
+            }
+            panic!("window did not finish");
+        };
+
+        if legacy {
+            runtime
+                .commit_record(id, |w| {
+                    let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
+                    for (delivery, speaker) in [("0", "我"), ("1", "对方")] {
+                        w.accept_transcript_with_speaker(
+                            &key,
+                            koe_engine::product::TranscriptFinal {
+                                final_id: delivery,
+                                text: "已提交的原文",
+                                start_ms: 50,
+                                end_ms: 800,
+                                provider: "apple-speech",
+                                speaker: Some(speaker),
+                            },
+                        )?;
+                    }
+                    w.finish_transcription(&key)?;
+                    w.begin_analysis(id, AnalysisStage::Transcribing)?;
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            runtime.start_transcription(id).unwrap();
+            finish_window(&mut runtime);
+            assert_eq!(runtime.record(id).unwrap().aggregate.spine.len(), 2);
+            assert_eq!(
+                runtime
+                    .store
+                    .record_header(id)
+                    .unwrap()
+                    .next_track_window_ms(),
+                Some(TRANSCRIPTION_WINDOW_MS)
+            );
+            runtime.poll_timers(10, 1_800_000_002);
+        }
+        assert!(runtime
+            .store
+            .record_header(id)
+            .unwrap()
+            .is_analysis_pending());
+        drop(runtime);
+
+        let mut reopened = ready();
+        reopened.start_transcription(id).unwrap();
+        finish_window(&mut reopened);
+        let record = reopened.record(id).unwrap();
+        let actual: Vec<_> = record
+            .aggregate
+            .spine
+            .iter()
+            .map(|s| (s.text.as_str(), s.start_ms, s.speaker.as_deref()))
+            .collect();
+        assert_eq!(actual.len(), 4, "{actual:?}");
+        assert_eq!(
+            actual
+                .iter()
+                .filter(|s| s.1 < TRANSCRIPTION_WINDOW_MS)
+                .count(),
+            2,
+            "{actual:?}"
+        );
+        for (text, speaker) in [("audio-5000", "我"), ("audio-5100", "对方")] {
+            assert!(actual.contains(&(text, TRANSCRIPTION_WINDOW_MS + 50, Some(speaker))));
+        }
+        assert_eq!(record.next_track_window_ms, None);
     }
 
     #[test]
