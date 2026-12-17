@@ -24,6 +24,10 @@ class AndroidCredentialsTest {
         val creds = AndroidCredentials.forIsolated()
         assertTrue(creds.isolated)
 
+        val dbRef = str(creds.onCredential(AndroidCredentials.OP_PREPARE, utf8("doubao"), utf8("fixture")))
+        assertTrue(dbRef.startsWith("isolated-doubao-"))
+        creds.onCredential(AndroidCredentials.OP_CREATE, utf8(dbRef), utf8("fixture"))
+        assertEquals("fixture", str(creds.onCredential(AndroidCredentials.OP_READ, utf8(dbRef), utf8(""))))
         val qwenRef = str(creds.onCredential(AndroidCredentials.OP_PREPARE, utf8("qwen"), utf8("sk-qwen-1")))
         assertTrue(qwenRef.startsWith("isolated-qwen-"))
         assertNull(creds.onCredential(AndroidCredentials.OP_READ, utf8(qwenRef), utf8("")))

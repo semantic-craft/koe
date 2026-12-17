@@ -644,7 +644,6 @@ impl SpeechState {
         let multi_track = tracks.len() > 1;
         let track_energy = tracks
             .iter()
-            .filter(|_| multi_track)
             .filter_map(|track| {
                 Some(SpeakerEnergy::new(
                     track.speaker.as_deref()?,
@@ -654,7 +653,7 @@ impl SpeechState {
             })
             .collect();
         let first = tracks.remove(0);
-        let offset = if multi_track {
+        let offset = if multi_track || first.speaker.is_some() || first.offset_ms > 0 {
             0
         } else if host
             .store
@@ -1652,7 +1651,7 @@ pub(crate) fn record_effective_speech_engine<'a>(
     header: &'a RecordHeader,
     configured_engine: &'a SpeechEngine,
 ) -> &'a SpeechEngine {
-    if header.is_transcription_interrupted() {
+    if header.is_transcription_interrupted() || header.next_track_window_ms().is_some() {
         header.effective_speech_engine(configured_engine)
     } else {
         configured_engine

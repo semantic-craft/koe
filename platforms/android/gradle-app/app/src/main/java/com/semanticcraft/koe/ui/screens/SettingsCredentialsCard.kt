@@ -175,6 +175,22 @@ fun SettingsCredentialsCard(
                 onSave = onSave,
             )
 
+            CredentialSectionBox(
+                title = "豆包语音识别 2.0",
+                configured = provider.doubaoConfigured,
+                active = draft.asrProvider == "doubao",
+                apiKeyValue = draft.doubaoApiKey,
+                apiKeyPlaceholder = if (provider.doubaoConfigured) "已安全保存，留空保持不变" else "API Key 或 App Key:Access Key",
+                apiKeyTestTag = "settings-doubao-key-input",
+                clearTestTag = "settings-doubao-clear",
+                onApiKeyChange = { onDraftChange(draft.copy(doubaoApiKey = it)) },
+                onClear = {
+                    onDraftChange(draft.copy(doubaoApiKey = ""))
+                    onClearCredential("doubao")
+                },
+                onSave = onSave,
+            )
+
             Surface(
                 onClick = { showAdvancedEndpoints = !showAdvancedEndpoints },
                 shape = KoeShapes.control,
@@ -375,7 +391,7 @@ internal fun SettingsTextField(
 }
 
 private fun credentialWarningText(provider: ProviderSnapshot): String? {
-    for (state in listOf(provider.credentialState, provider.deepseekCredentialState)) {
+    for (state in listOf(provider.credentialState, provider.deepseekCredentialState, provider.doubaoCredentialState)) {
         when (state) {
             "reopen_required" -> return "工作区保存结果尚未确认，请退出并重新打开 Koe。"
             "missing_saved" -> return "已保存的密钥在当前安全存储中不存在，请重新输入或清除。"

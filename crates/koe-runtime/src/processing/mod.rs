@@ -1,4 +1,5 @@
 mod app_update;
+mod asr_route;
 mod audio_policy;
 pub mod credentials;
 pub(crate) mod daily_rollup;
@@ -11,10 +12,11 @@ pub(crate) use provider_settings::ConfigureProviderParams;
 use crate::command::{JobSequence, TrackTranscriptionSpec};
 use crate::device::{DeviceHub, DjiRecordingSource};
 use crate::{KoeRuntime, RuntimeError};
+use asr_route::resolve_batch_asr_route;
 use dual_lane::{DualTranscriptionPlan, MultiStepOutcome, MultiStepTranscriptionMode};
 use koe_client_providers::{
-    AsrTransportMode, ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput, ProviderPool,
-    ProviderRequest, ProviderTask, ThinkingMode, WakeupSignal, MAX_AUDIO_CONCURRENCY,
+    ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput, ProviderPool, ProviderRequest,
+    ProviderTask, ThinkingMode, WakeupSignal, MAX_AUDIO_CONCURRENCY,
 };
 use koe_client_services::product_store::{ProductStore, RecordHeader, StoreError};
 use koe_engine::domain::SegmentId;
@@ -23,19 +25,19 @@ use koe_engine::minutes::{
     MinutesValidationError,
 };
 use koe_engine::product::{
-    AllDaySegment, AnalysisStage, AnalysisState, CloudAsrProvider, LlmProvider, ProductError,
-    ProviderConfiguration, RecordMode, RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal,
-    DEFAULT_ASR_MODEL, QWEN_FILETRANS_ASR_MODEL, QWEN_FLASH_ASR_MODEL, QWEN_MESSAGE_ASR_MODEL,
+    AllDaySegment, AnalysisStage, AnalysisState, LlmProvider, ProductError, RecordMode,
+    RecordOrigin, RequestKey, SearchScope, SpeechEngine, TranscriptFinal,
 };
 use koe_engine::wav::TRANSCRIPTION_WINDOW_MS;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Clone)]
 enum PendingWork {
-    Transcription(RequestKey),
+    Transcription(RequestKey, Arc<ProviderConfig>),
     Summary(RequestKey),
     LiveSummary {
         key: RequestKey,
@@ -53,7 +55,7 @@ enum PendingWork {
 impl PendingWork {
     const fn lane(&self) -> ProviderLane {
         match self {
-            Self::Transcription(_) => ProviderLane::Audio,
+            Self::Transcription(..) => ProviderLane::Audio,
             Self::Summary(_) | Self::LiveSummary { .. } | Self::DailyRollup { .. } => {
                 ProviderLane::Summary
             }
@@ -140,9 +142,11 @@ pub(crate) struct ProcessingView<'a> {
     pub audio_policy_error: Option<&'a str>,
     pub qwen_ready: bool,
     pub deepseek_ready: bool,
+    pub doubao_ready: bool,
     pub credentials_isolated: bool,
     pub credential_state: &'static str,
     pub deepseek_credential_state: &'static str,
+    pub doubao_credential_state: &'static str,
     pub text_provider_configured: bool,
     pub cloud_asr_configured: bool,
     pub app_version: String,
@@ -307,9 +311,11 @@ impl ProcessingHub {
             audio_policy_error: self.audio_policy_error.as_deref(),
             qwen_ready: self.qwen_ready(),
             deepseek_ready: self.deepseek_ready(),
+            doubao_ready: self.doubao_ready(),
             credentials_isolated: self.credentials_isolated(),
             credential_state: self.credential_state(store),
             deepseek_credential_state: self.deepseek_credential_state(store),
+            doubao_credential_state: self.doubao_credential_state(store),
             text_provider_configured: self.text_provider_configured_for(store),
             cloud_asr_configured: self.cloud_asr_configured_for(store),
             app_version: self.current_app_version(),
@@ -333,7 +339,7 @@ impl ProcessingHub {
             .pending
             .iter()
             .filter_map(|(op_id, work)| {
-                matches!(work, PendingWork::Transcription(key) if key.record_id == id)
+                matches!(work, PendingWork::Transcription(key, _) if key.record_id == id)
                     .then_some(*op_id)
             })
             .collect();
@@ -364,7 +370,7 @@ impl ProcessingHub {
     pub(crate) fn has_pending_transcription(&self, id: &str) -> bool {
         self.pending
             .values()
-            .any(|work| matches!(work, PendingWork::Transcription(key) if key.record_id == id))
+            .any(|work| matches!(work, PendingWork::Transcription(key, _) if key.record_id == id))
     }
 
     pub(crate) fn has_pending_summary(&self, id: &str) -> bool {
@@ -383,7 +389,7 @@ impl ProcessingHub {
                 event.record_id == id
                     && matches!(
                         self.pending.get(&event.operation_id),
-                        Some(PendingWork::Transcription(_))
+                        Some(PendingWork::Transcription(..))
                     )
             })
             || self.auto_transcribe.contains(id)
@@ -405,7 +411,7 @@ impl ProcessingHub {
             .pending
             .iter()
             .map(|(op, work)| match work {
-                PendingWork::Transcription(k) => (op, 0, Some(k.record_id.as_str())),
+                PendingWork::Transcription(k, _) => (op, 0, Some(k.record_id.as_str())),
                 PendingWork::Summary(k) => (op, 1, Some(k.record_id.as_str())),
                 PendingWork::LiveSummary { key, .. } => (op, 2, Some(key.record_id.as_str())),
                 PendingWork::Ask(_) => (op, 3, None),
@@ -431,7 +437,7 @@ impl ProcessingHub {
     pub(crate) fn has_pending_or_completed_work_for(&self, id: &str, store: &ProductStore) -> bool {
         let ask_cites_id = |op: Option<u64>| store.state().pending_ask_references(id, op);
         let pending_work_busy = self.pending.values().any(|work| match work {
-            PendingWork::Transcription(key)
+            PendingWork::Transcription(key, _)
             | PendingWork::Summary(key)
             | PendingWork::LiveSummary { key, .. } => key.record_id == id,
             PendingWork::DailyRollup { grounding, .. } => grounding.valid_segments.contains_key(id),
@@ -484,7 +490,7 @@ impl ProcessingHub {
         self.pending
             .iter()
             .map(|(op_id, work)| match work {
-                PendingWork::Transcription(key) => {
+                PendingWork::Transcription(key, _) => {
                     json!({"operationId": op_id, "kind": "transcription", "recordId": key.record_id})
                 }
                 PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. } => {
@@ -509,7 +515,7 @@ impl ProcessingHub {
         let jobs: Vec<_> = self
             .pending
             .iter()
-            .filter_map(|(id, work)| matches!(work, PendingWork::Transcription(_)).then_some(*id))
+            .filter_map(|(id, work)| matches!(work, PendingWork::Transcription(..)).then_some(*id))
             .collect();
         if !jobs.is_empty() {
             let cancelled = self.provider.cancel_audio();
@@ -542,7 +548,7 @@ impl ProcessingHub {
         self.local_opus_windows.keys().cloned().collect()
     }
 
-    pub(super) fn local_opus_window_offset(&self, id: &str) -> Option<u64> {
+    pub(crate) fn local_opus_window_offset(&self, id: &str) -> Option<u64> {
         self.local_opus_windows.get(id).copied()
     }
 
@@ -590,7 +596,7 @@ impl ProcessingHub {
         result: &Result<(), StartError>,
     ) -> bool {
         let started = self.pending.values().any(|work| match work {
-            PendingWork::Transcription(key)
+            PendingWork::Transcription(key, _)
             | PendingWork::Summary(key)
             | PendingWork::LiveSummary { key, .. } => key.record_id == id,
             PendingWork::DailyRollup { .. } | PendingWork::Ask(_) => false,
@@ -637,7 +643,7 @@ impl ProcessingHub {
             PendingWork::LiveSummary { key, .. } => store
                 .record_header(&key.record_id)
                 .is_none_or(|r| !r.is_live()),
-            PendingWork::Transcription(_)
+            PendingWork::Transcription(..)
             | PendingWork::DailyRollup { .. }
             | PendingWork::Ask(_) => false,
         }
@@ -761,7 +767,8 @@ impl ProcessingHub {
                 DualTranscriptionPlan::new(mode, &pcm16),
             );
         }
-        let config = self.batch_asr_config(store);
+        let frozen = Arc::new(self.batch_asr_config(store));
+        let config = (*frozen).clone();
         let result = self.submit(
             job_seq,
             replay_mode,
@@ -770,13 +777,13 @@ impl ProcessingHub {
                 config,
                 task: ProviderTask::TranscribePcm16 { pcm16 },
                 timeout,
-                pending: PendingWork::Transcription(key.clone()),
+                pending: PendingWork::Transcription(key.clone(), frozen.clone()),
             },
         );
         if let Err(error) = &result {
             self.dual_transcriptions
                 .remove(&(key.record_id.clone(), key.attempt));
-            self.defer_failure(job_seq, id, PendingWork::Transcription(key), error);
+            self.defer_failure(job_seq, id, PendingWork::Transcription(key, frozen), error);
         } else {
             self.auto_transcribe.remove(id);
         }
@@ -1043,7 +1050,7 @@ impl ProcessingHub {
                             }
                         }
                     }
-                    if let PendingWork::Transcription(ref key) = work {
+                    if let PendingWork::Transcription(ref key, _) = work {
                         self.dual_transcriptions
                             .remove(&(key.record_id.clone(), key.attempt));
                     }
@@ -1051,7 +1058,7 @@ impl ProcessingHub {
                     *ctx.notice = Some("记录已更新，过期的处理结果已忽略".into());
                 }
                 Err(error) => {
-                    if let PendingWork::Transcription(ref key) = work {
+                    if let PendingWork::Transcription(ref key, _) = work {
                         self.dual_transcriptions
                             .remove(&(key.record_id.clone(), key.attempt));
                     }
@@ -1062,7 +1069,7 @@ impl ProcessingHub {
                         CompletionError::Invalid(e) | CompletionError::InvalidMinutesJson(e) => e,
                     };
                     let recorded = match &work {
-                        PendingWork::Transcription(key) | PendingWork::Summary(key) => ctx
+                        PendingWork::Transcription(key, _) | PendingWork::Summary(key) => ctx
                             .store
                             .transact_record(&key.record_id, |w| w.fail_analysis(key, &error)),
                         PendingWork::LiveSummary { key, .. } => ctx
@@ -1125,7 +1132,7 @@ impl ProcessingHub {
             self.pending.remove(&event.operation_id);
             changed = true;
             if succeeded {
-                if let PendingWork::Transcription(key) = work {
+                if let PendingWork::Transcription(key, _) = work {
                     if !self
                         .dual_transcriptions
                         .contains_key(&(key.record_id.clone(), key.attempt))
@@ -1148,6 +1155,7 @@ impl ProcessingHub {
     fn persist_cloud_transcript(
         ctx: &mut PollContext<'_>,
         key: &RequestKey,
+        provider_tag: &str,
         segments: &[koe_client_providers::TranscriptSegment],
         notice: Option<String>,
     ) -> Result<(), CompletionError> {
@@ -1157,10 +1165,6 @@ impl ProcessingHub {
             *ctx.notice = Some(notice.unwrap_or_else(|| "未识别到语音，原始录音已保留".into()));
             return Ok(());
         }
-        let provider_tag = match ctx.store.state().provider.asr_provider {
-            CloudAsrProvider::DeepSeek => "deepseek",
-            CloudAsrProvider::Qwen => "dashscope",
-        };
         for (index, segment) in segments.iter().enumerate() {
             accept_transcript_segment(ctx.store, key, &index.to_string(), segment, provider_tag)?;
         }
@@ -1176,7 +1180,7 @@ impl ProcessingHub {
         work: &PendingWork,
         error: &str,
     ) -> Result<(), CompletionError> {
-        if let PendingWork::Transcription(key) = work {
+        if let PendingWork::Transcription(key, frozen) = work {
             let dual_key = (key.record_id.clone(), key.attempt);
             if let Some(fallback) = self
                 .dual_transcriptions
@@ -1186,9 +1190,10 @@ impl ProcessingHub {
                 Self::persist_cloud_transcript(
                     ctx,
                     key,
+                    frozen.asr_source(),
                     &fallback,
                     Some(format!(
-                        "另一路音轨云端转写失败（{error}），已保留已完成音轨的转写结果"
+                        "后续音频转写失败（{error}），已保留已完成音轨的转写结果"
                     )),
                 )?;
                 self.dual_transcriptions.remove(&dual_key);
@@ -1206,7 +1211,7 @@ impl ProcessingHub {
         output: ProviderOutput,
     ) -> Result<(), CompletionError> {
         match (work, output) {
-            (PendingWork::Transcription(key), ProviderOutput::Transcript { segments })
+            (PendingWork::Transcription(key, frozen), ProviderOutput::Transcript { segments })
                 if id == key.record_id =>
             {
                 let dual_key = (key.record_id.clone(), key.attempt);
@@ -1218,7 +1223,7 @@ impl ProcessingHub {
                         MultiStepOutcome::NextPcm(pcm16) => {
                             let timeout =
                                 Duration::from_secs((pcm16.len() as u64 / 32_000 + 120).min(1800));
-                            let config = self.batch_asr_config(ctx.store);
+                            let config = (**frozen).clone();
                             if let Err(error) = self.submit(
                                 ctx.job_seq,
                                 ctx.replay_mode,
@@ -1227,16 +1232,20 @@ impl ProcessingHub {
                                     config,
                                     task: ProviderTask::TranscribePcm16 { pcm16 },
                                     timeout,
-                                    pending: PendingWork::Transcription(key.clone()),
+                                    pending: PendingWork::Transcription(
+                                        key.clone(),
+                                        frozen.clone(),
+                                    ),
                                 },
                             ) {
                                 if let Some(fallback) = plan.completed_fallback() {
                                     Self::persist_cloud_transcript(
                                         ctx,
                                         key,
+                                        frozen.asr_source(),
                                         &fallback,
                                         Some(format!(
-                                            "另一路音轨提交转写失败（{error}），已保留已完成音轨的转写结果"
+                                            "后续音频提交转写失败（{error}），已保留已完成音轨的转写结果"
                                         )),
                                     )?;
                                     self.dual_transcriptions.remove(&dual_key);
@@ -1249,13 +1258,19 @@ impl ProcessingHub {
                             return Ok(());
                         }
                         MultiStepOutcome::Complete { segments, notice } => {
-                            Self::persist_cloud_transcript(ctx, key, &segments, notice)?;
+                            Self::persist_cloud_transcript(
+                                ctx,
+                                key,
+                                frozen.asr_source(),
+                                &segments,
+                                notice,
+                            )?;
                             self.dual_transcriptions.remove(&dual_key);
                             return Ok(());
                         }
                     }
                 }
-                Self::persist_cloud_transcript(ctx, key, &segments, None)?;
+                Self::persist_cloud_transcript(ctx, key, frozen.asr_source(), &segments, None)?;
             }
             (PendingWork::Summary(key), ProviderOutput::Chat { text }) if id == key.record_id => {
                 let record = ctx
@@ -1340,11 +1355,22 @@ impl ProcessingHub {
     }
     #[cfg(test)]
     pub(crate) fn test_queue_pending_transcription(&mut self, operation: u64, key: RequestKey) {
-        self.pending.insert(operation, PendingWork::Transcription(key));
+        self.pending.insert(
+            operation,
+            PendingWork::Transcription(
+                key,
+                Arc::new(ProviderConfig::new(
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )),
+            ),
+        );
     }
     #[cfg(test)]
     pub(super) fn test_setup_fixed_track_plan(
         &mut self,
+        store: &ProductStore,
         key: RequestKey,
         operation: u64,
         tracks: Vec<TrackTranscriptionSpec>,
@@ -1357,12 +1383,16 @@ impl ProcessingHub {
                 MultiStepTranscriptionMode::FixedTracks {
                     tracks,
                     diarize_dual_speakers,
+                    window_duration_ms: TRANSCRIPTION_WINDOW_MS,
+                    current_offset_ms: 0,
+                    has_more: false,
                 },
                 first_pcm16,
             ),
         );
+        let config = self.batch_asr_config(store);
         self.pending
-            .insert(operation, PendingWork::Transcription(key));
+            .insert(operation, PendingWork::Transcription(key, Arc::new(config)));
     }
     #[cfg(test)]
     pub(super) fn test_queue_pending_daily_rollup(
@@ -1396,7 +1426,7 @@ impl ProcessingHub {
     #[cfg(test)]
     pub(crate) fn test_pending_transcription_key(&self, operation: u64) -> Option<RequestKey> {
         match self.pending.get(&operation) {
-            Some(PendingWork::Transcription(key)) => Some(key.clone()),
+            Some(PendingWork::Transcription(key, _)) => Some(key.clone()),
             _ => None,
         }
     }
@@ -1478,12 +1508,17 @@ impl KoeRuntime {
             if record.is_analysis_pending() {
                 return Err("这条记录仍在处理中".into());
             }
-            if record.segment_count() > 0 && !record.is_transcription_interrupted_or_failed() {
+            if record.segment_count() > 0
+                && !record.is_transcription_interrupted_or_failed()
+                && record.next_track_window_ms().is_none()
+            {
                 return Err("本机转写保留已有原文，请导入新副本后重新转写".into());
             }
             if let Some(specs) = self.transcription_tracks(record) {
-                let tracks = dual_lane::prepare_local_file_tracks(&self.device, &self.root, specs)?;
-                self.start_file_speech_tracks(id, tracks)?;
+                let start = self.local_track_resume_ms(record, &specs)?;
+                if !self.start_local_track_window(id, specs, start)? {
+                    return Err("没有可转写的音频轨".into());
+                }
                 self.processing.dequeue_auto_transcribe(id);
                 return Ok(());
             }
@@ -1491,7 +1526,7 @@ impl KoeRuntime {
             let has_prior_segments = record.segment_count() > 0;
             if self
                 .device
-                .needs_windowed_opus_transcription(&self.root, id, record_duration_ms)
+                .needs_windowed_transcription(&self.root, id, record_duration_ms)
             {
                 let resume_ms = if has_prior_segments {
                     self.store
@@ -1601,43 +1636,34 @@ impl KoeRuntime {
                     tracks
                 })
             });
-        let (pcm16, multi_step) = if let Some(tracks) = multi_tracks {
-            let pcm16 = self
-                .device
-                .decode_transcription_pcm(&self.root, &tracks[0].asset_id)?;
-            let diarize_dual_speakers = tracks.len() == 2;
-            (
-                pcm16,
-                Some(MultiStepTranscriptionMode::FixedTracks {
-                    tracks,
-                    diarize_dual_speakers,
-                }),
-            )
-        } else {
-            let record_duration_ms = self
-                .store
-                .record_header(id)
-                .map_or(0, RecordHeader::duration_ms);
-            if self
-                .device
-                .needs_windowed_opus_transcription(&self.root, id, record_duration_ms)
-            {
-                let (pcm16, has_more) = self.device.decode_transcription_opus_window(
-                    &self.root,
-                    id,
-                    0,
-                    TRANSCRIPTION_WINDOW_MS,
-                )?;
-                let plan = has_more.then(|| MultiStepTranscriptionMode::OpusWindows {
-                    asset_id: id.to_owned(),
-                    window_duration_ms: TRANSCRIPTION_WINDOW_MS,
-                    current_offset_ms: 0,
-                    has_more: true,
-                });
-                (pcm16, plan)
+        let window_duration_ms =
+            if self.store.state().provider.asr_model == koe_engine::product::QWEN_FLASH_ASR_MODEL {
+                300_000
             } else {
-                (self.device.decode_transcription_pcm(&self.root, id)?, None)
-            }
+                TRANSCRIPTION_WINDOW_MS
+            };
+        let asset = multi_tracks
+            .as_ref()
+            .and_then(|tracks| tracks.first())
+            .map_or(id, |t| t.asset_id.as_str());
+        let (pcm16, has_more) =
+            self.device
+                .decode_transcription_window(&self.root, asset, 0, window_duration_ms)?;
+        let multi_step = if let Some(tracks) = multi_tracks {
+            Some(MultiStepTranscriptionMode::FixedTracks {
+                diarize_dual_speakers: tracks.len() == 2,
+                tracks,
+                window_duration_ms,
+                current_offset_ms: 0,
+                has_more,
+            })
+        } else {
+            has_more.then(|| MultiStepTranscriptionMode::Windows {
+                asset_id: id.to_owned(),
+                window_duration_ms,
+                current_offset_ms: 0,
+                has_more,
+            })
         };
         self.processing.submit_cloud_transcription(
             &mut self.store,
@@ -1809,7 +1835,9 @@ impl KoeRuntime {
                     record.segment_count() > 0
                         && (!record.is_analysis_ready_for_current() || record.is_minutes_stale())
                 } else {
-                    record.segment_count() == 0 || record.is_transcription_interrupted()
+                    record.segment_count() == 0
+                        || record.is_transcription_interrupted()
+                        || (record.is_analysis_idle() && record.next_track_window_ms().is_some())
                 }
         });
         let result = if !needed {
@@ -1841,63 +1869,6 @@ impl KoeRuntime {
         if let Err(error) = self.try_start_live_summary(&id) {
             self.set_error(error);
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BatchAsrRoute {
-    pub endpoint: String,
-    pub model: String,
-    pub mode: AsrTransportMode,
-}
-
-pub(crate) fn resolve_batch_asr_route(cfg: &ProviderConfiguration) -> BatchAsrRoute {
-    if cfg.asr_provider == CloudAsrProvider::DeepSeek {
-        return BatchAsrRoute {
-            endpoint: cfg.asr_endpoint.clone(),
-            model: String::new(),
-            mode: AsrTransportMode::DeepSeekHttp,
-        };
-    }
-
-    let raw_model = cfg.asr_model.trim();
-    let effective_model = if raw_model.is_empty() {
-        DEFAULT_ASR_MODEL
-    } else {
-        raw_model
-    };
-    if effective_model == DEFAULT_ASR_MODEL || effective_model == QWEN_MESSAGE_ASR_MODEL {
-        let canonical_ws = ProviderConfiguration::default_asr_endpoint(
-            CloudAsrProvider::Qwen,
-            effective_model,
-            &cfg.qwen_workspace_id,
-        );
-        if cfg.asr_endpoint.trim() == canonical_ws {
-            return BatchAsrRoute {
-                endpoint: ProviderConfiguration::default_asr_endpoint(
-                    CloudAsrProvider::Qwen,
-                    QWEN_FILETRANS_ASR_MODEL,
-                    &cfg.qwen_workspace_id,
-                ),
-                model: QWEN_FILETRANS_ASR_MODEL.to_owned(),
-                mode: AsrTransportMode::DashScopeFiletransHttp,
-            };
-        }
-    }
-
-    let mode = match effective_model {
-        QWEN_FLASH_ASR_MODEL => AsrTransportMode::DashScopeFlashHttp,
-        QWEN_FILETRANS_ASR_MODEL => AsrTransportMode::DashScopeFiletransHttp,
-        _ => AsrTransportMode::DashScopeWebSocket,
-    };
-    BatchAsrRoute {
-        endpoint: cfg.asr_endpoint.clone(),
-        model: if raw_model.is_empty() {
-            DEFAULT_ASR_MODEL.to_owned()
-        } else {
-            cfg.asr_model.clone()
-        },
-        mode,
     }
 }
 

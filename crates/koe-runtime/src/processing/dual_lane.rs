@@ -18,8 +18,11 @@ pub(super) enum MultiStepTranscriptionMode {
     FixedTracks {
         tracks: Vec<TrackTranscriptionSpec>,
         diarize_dual_speakers: bool,
+        window_duration_ms: u64,
+        current_offset_ms: u64,
+        has_more: bool,
     },
-    OpusWindows {
+    Windows {
         asset_id: String,
         window_duration_ms: u64,
         current_offset_ms: u64,
@@ -33,6 +36,7 @@ pub(super) struct DualTranscriptionPlan {
     mode: MultiStepTranscriptionMode,
     current_index: usize,
     collected: Vec<TranscriptSegment>,
+    transcript_bytes: usize,
 }
 
 pub(super) enum MultiStepOutcome {
@@ -49,6 +53,7 @@ impl DualTranscriptionPlan {
             MultiStepTranscriptionMode::FixedTracks {
                 tracks,
                 diarize_dual_speakers: true,
+                ..
             } if !tracks.is_empty() => vec![SpeakerEnergy::new(
                 &tracks[0].speaker,
                 tracks[0].offset_ms,
@@ -61,6 +66,7 @@ impl DualTranscriptionPlan {
             mode,
             current_index: 0,
             collected: Vec::new(),
+            transcript_bytes: 0,
         }
     }
 
@@ -81,32 +87,62 @@ impl DualTranscriptionPlan {
         root: &Path,
         segments: Vec<TranscriptSegment>,
     ) -> Result<MultiStepOutcome, String> {
+        for segment in &segments {
+            self.transcript_bytes = self.transcript_bytes.saturating_add(segment.text.len());
+            if self.transcript_bytes > 4 * 1024 * 1024 {
+                return Err("累计转写文本超过 4 MiB 限制".into());
+            }
+        }
         let mut should_merge_speakers = false;
         let mut notice = None;
         match &mut self.mode {
             MultiStepTranscriptionMode::FixedTracks {
                 tracks,
                 diarize_dual_speakers,
+                window_duration_ms,
+                current_offset_ms,
+                has_more,
             } => {
                 should_merge_speakers = true;
                 if let Some(track) = tracks.get(self.current_index) {
                     for mut seg in segments {
-                        seg.start_ms = seg.start_ms.saturating_add(track.offset_ms);
-                        seg.end_ms = seg.end_ms.saturating_add(track.offset_ms);
+                        seg.start_ms = seg
+                            .start_ms
+                            .saturating_add(track.offset_ms)
+                            .saturating_add(*current_offset_ms);
+                        seg.end_ms = seg
+                            .end_ms
+                            .saturating_add(track.offset_ms)
+                            .saturating_add(*current_offset_ms);
                         seg.speaker = Some(track.speaker.clone());
                         self.collected.push(seg);
                     }
                 }
-                self.current_index += 1;
-                if let Some(next_track) = tracks.get(self.current_index).cloned() {
-                    match device.decode_transcription_pcm(root, &next_track.asset_id) {
-                        Ok(pcm16) => {
+                if *has_more {
+                    *current_offset_ms += *window_duration_ms;
+                } else {
+                    self.current_index += 1;
+                    *current_offset_ms = 0;
+                }
+                if let Some(next_track) = tracks.get(self.current_index) {
+                    match device.decode_transcription_window(
+                        root,
+                        &next_track.asset_id,
+                        *current_offset_ms,
+                        *window_duration_ms,
+                    ) {
+                        Ok((pcm16, more)) => {
+                            *has_more = more;
                             if *diarize_dual_speakers {
-                                self.energy.push(SpeakerEnergy::new(
-                                    &next_track.speaker,
-                                    next_track.offset_ms,
-                                    &pcm16,
-                                ));
+                                if let Some(energy) = self.energy.get_mut(self.current_index) {
+                                    energy.append_file_window(&pcm16);
+                                } else {
+                                    self.energy.push(SpeakerEnergy::new(
+                                        &next_track.speaker,
+                                        next_track.offset_ms,
+                                        &pcm16,
+                                    ));
+                                }
                             }
                             return Ok(MultiStepOutcome::NextPcm(pcm16));
                         }
@@ -119,7 +155,7 @@ impl DualTranscriptionPlan {
                     }
                 }
             }
-            MultiStepTranscriptionMode::OpusWindows {
+            MultiStepTranscriptionMode::Windows {
                 asset_id,
                 window_duration_ms,
                 current_offset_ms,
@@ -136,7 +172,7 @@ impl DualTranscriptionPlan {
                 if *has_more {
                     let next_offset = step_offset.saturating_add(*window_duration_ms);
                     let win_ms = *window_duration_ms;
-                    match device.decode_transcription_opus_window(root, asset_id, next_offset, win_ms) {
+                    match device.decode_transcription_window(root, asset_id, next_offset, win_ms) {
                         Ok((pcm16, next_has_more)) => {
                             if !pcm16.is_empty() {
                                 *current_offset_ms = next_offset;
@@ -210,21 +246,72 @@ pub(super) fn record_transcription_tracks(
         .or_else(|| system_dual_transcription_tracks(record))
 }
 
-pub(super) fn prepare_local_file_tracks(
-    device: &DeviceHub,
-    root: &Path,
-    specs: Vec<TrackTranscriptionSpec>,
-) -> Result<Vec<FileSpeechTrack>, String> {
-    let mut tracks = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let pcm = device.decode_transcription_pcm(root, &spec.asset_id)?;
-        tracks.push(FileSpeechTrack {
-            pcm,
-            offset_ms: spec.offset_ms,
-            speaker: Some(spec.speaker),
-        });
+impl KoeRuntime {
+    pub(super) fn local_track_resume_ms(
+        &self,
+        header: &RecordHeader,
+        specs: &[TrackTranscriptionSpec],
+    ) -> Result<u64, super::StartError> {
+        if let Some(next) = header.next_track_window_ms() {
+            return Ok(next);
+        }
+        if header.segment_count() == 0 {
+            return Ok(0);
+        }
+        // Before window checkpoints, completed local batches only persisted their finals.
+        // Subtract the lane origin before locating the window, even for a late-starting mic.
+        let record = self.store.try_record(header.id())?.ok_or("记录不存在")?;
+        let window = super::TRANSCRIPTION_WINDOW_MS;
+        Ok(record
+            .transcript_through_last_completion()
+            .filter(|s| matches!(s.provider.as_str(), "apple-speech" | "downloaded-speech"))
+            .filter_map(|s| {
+                let speaker = s.speaker.as_deref()?;
+                let track = specs.iter().find(|track| track.speaker == speaker)?;
+                let start = s.start_ms.checked_sub(track.offset_ms)?;
+                Some((start / window * window).saturating_add(window))
+            })
+            .max()
+            .unwrap_or(0))
     }
-    Ok(tracks)
+
+    pub(super) fn start_local_track_window(
+        &mut self,
+        id: &str,
+        specs: Vec<TrackTranscriptionSpec>,
+        start_ms: u64,
+    ) -> Result<bool, super::StartError> {
+        let mut tracks = Vec::with_capacity(specs.len());
+        let mut has_more = false;
+        for spec in specs {
+            let (pcm, more) = self.device.decode_transcription_window(
+                &self.root,
+                &spec.asset_id,
+                start_ms,
+                super::TRANSCRIPTION_WINDOW_MS,
+            )?;
+            has_more |= more;
+            if !pcm.is_empty() {
+                tracks.push(FileSpeechTrack {
+                    pcm,
+                    offset_ms: spec.offset_ms.saturating_add(start_ms),
+                    speaker: Some(spec.speaker),
+                });
+            }
+        }
+        self.processing.clear_local_opus_window(id);
+        if tracks.is_empty() {
+            return Ok(false);
+        }
+        self.start_file_speech_tracks(id, tracks)?;
+        if has_more {
+            self.processing.set_local_opus_window(
+                id.to_owned(),
+                start_ms.saturating_add(super::TRANSCRIPTION_WINDOW_MS),
+            );
+        }
+        Ok(true)
+    }
 }
 
 pub(super) fn snapshot_capture_lanes(record: &RecordHeader) -> Vec<CaptureLaneRecord> {
@@ -439,7 +526,9 @@ fn should_recover_local_transcription(
     if !record.is_live() || !has_wav_audio {
         return false;
     }
-    if record.needs_local_transcription_recovery() {
+    if record.needs_local_transcription_recovery()
+        || (record.is_analysis_idle() && record.next_track_window_ms().is_some())
+    {
         return super::is_free_local_speech_engine(crate::speech::record_effective_speech_engine(
             record,
             configured_engine,
@@ -560,6 +649,160 @@ mod tests {
     }
 
     #[test]
+    fn local_dual_window_retry_after_reopen_never_replays_committed_audio() {
+        check_dual_window_retry(false, false);
+    }
+
+    #[test]
+    fn local_dual_window_recovers_after_idle_quit_between_windows() {
+        check_dual_window_retry(false, true);
+    }
+
+    #[test]
+    fn local_dual_window_retry_recovers_legacy_completed_attempt() {
+        check_dual_window_retry(true, false);
+    }
+
+    fn check_dual_window_retry(legacy: bool, quit_between_windows: bool) {
+        use koe_engine::wav::TRANSCRIPTION_WINDOW_MS;
+        use std::io::{Seek, SeekFrom, Write};
+
+        let sb = Sandbox::new();
+        let id = "dual-restart";
+        let ready = || {
+            let mut runtime = KoeRuntime::open(&sb.0).unwrap();
+            runtime
+                .local_asr_readiness(crate::command::Readiness::Ready, "ready".into())
+                .unwrap();
+            runtime
+        };
+        let mut runtime = ready();
+        runtime.configure_speech("apple_speech", None).unwrap();
+        seed_dual_lane_record(&mut runtime, id, &[4000], &[4100]);
+        for (asset, level) in [(id, 5000i16), ("dual-restart-system", 5100)] {
+            let path = recording_assets::audio_path(&sb.0, asset).unwrap();
+            let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            let bytes = (TRANSCRIPTION_WINDOW_MS + 1000) * 32;
+            file.write_all(&OpusWave::wav_header_with_rate(bytes as u32, 16_000))
+                .unwrap();
+            file.seek(SeekFrom::Start(44 + TRANSCRIPTION_WINDOW_MS * 32))
+                .unwrap();
+            file.write_all(&level.to_le_bytes().repeat(16_000)).unwrap();
+        }
+        let finish_window = |rt: &mut KoeRuntime| {
+            let mut sample = None;
+            for _ in 0..512 {
+                for effect in rt.drain_local_asr_effects() {
+                    match effect {
+                        LocalAsrEffect::Audio { pcm16_le, .. } if sample.is_none() => {
+                            sample = Some(i16::from_le_bytes([pcm16_le[0], pcm16_le[1]]));
+                        }
+                        LocalAsrEffect::Finish { operation_id } => {
+                            let level = sample.take().unwrap();
+                            if level != 0 {
+                                rt.local_asr_result(
+                                    operation_id,
+                                    format!("audio-{level}"),
+                                    50,
+                                    800,
+                                    true,
+                                )
+                                .unwrap();
+                            }
+                            rt.local_asr_finished(operation_id);
+                        }
+                        _ => {}
+                    }
+                }
+                if !rt.store.record_header(id).unwrap().is_analysis_pending() {
+                    return;
+                }
+                rt.poll_timers(10, 1_800_000_001);
+            }
+            panic!("window did not finish");
+        };
+
+        if legacy {
+            runtime
+                .commit_record(id, |w| {
+                    let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
+                    for (delivery, speaker) in [("0", "我"), ("1", "对方")] {
+                        w.accept_transcript_with_speaker(
+                            &key,
+                            koe_engine::product::TranscriptFinal {
+                                final_id: delivery,
+                                text: "已提交的原文",
+                                start_ms: 50,
+                                end_ms: 800,
+                                provider: "apple-speech",
+                                speaker: Some(speaker),
+                            },
+                        )?;
+                    }
+                    w.finish_transcription(&key)?;
+                    w.begin_analysis(id, AnalysisStage::Transcribing)?;
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            runtime.start_transcription(id).unwrap();
+            finish_window(&mut runtime);
+            assert_eq!(runtime.record(id).unwrap().aggregate.spine.len(), 2);
+            assert_eq!(
+                runtime
+                    .store
+                    .record_header(id)
+                    .unwrap()
+                    .next_track_window_ms(),
+                Some(TRANSCRIPTION_WINDOW_MS)
+            );
+            if quit_between_windows {
+                assert!(runtime.store.record_header(id).unwrap().is_analysis_idle());
+            } else {
+                runtime.poll_timers(10, 1_800_000_002);
+            }
+        }
+        if !quit_between_windows {
+            assert!(runtime
+                .store
+                .record_header(id)
+                .unwrap()
+                .is_analysis_pending());
+        }
+        drop(runtime);
+
+        let mut reopened = ready();
+        if quit_between_windows {
+            let detail = reopened.record_detail_json(id).unwrap();
+            assert_eq!(detail["canRetranscribe"], json!(true));
+            reopened.poll_timers(10, 1_800_000_003);
+        } else {
+            reopened.start_transcription(id).unwrap();
+        }
+        finish_window(&mut reopened);
+        let record = reopened.record(id).unwrap();
+        let actual: Vec<_> = record
+            .aggregate
+            .spine
+            .iter()
+            .map(|s| (s.text.as_str(), s.start_ms, s.speaker.as_deref()))
+            .collect();
+        assert_eq!(actual.len(), 4, "{actual:?}");
+        assert_eq!(
+            actual
+                .iter()
+                .filter(|s| s.1 < TRANSCRIPTION_WINDOW_MS)
+                .count(),
+            2,
+            "{actual:?}"
+        );
+        for (text, speaker) in [("audio-5000", "我"), ("audio-5100", "对方")] {
+            assert!(actual.contains(&(text, TRANSCRIPTION_WINDOW_MS + 50, Some(speaker))));
+        }
+        assert_eq!(record.next_track_window_ms, None);
+    }
+
+    #[test]
     fn dual_lane_local_batch_transcribes_mic_and_system_merges_timeline_and_suppresses_bleed() {
         let sb = Sandbox::new();
         let mut runtime = KoeRuntime::open(&sb.0).unwrap();
@@ -665,6 +908,7 @@ mod tests {
         runtime
             .processing
             .test_setup_fixed_track_plan(
+            &runtime.store,
                 key.clone(),
                 op1,
                 tracks,
@@ -1277,6 +1521,7 @@ mod tests {
             .unwrap();
         let op_missing = runtime.job_seq.alloc();
         runtime.processing.test_setup_fixed_track_plan(
+            &runtime.store,
             key_missing,
             op_missing,
             vec![
@@ -1335,6 +1580,7 @@ mod tests {
             .unwrap();
         let op1 = runtime.job_seq.alloc();
         runtime.processing.test_setup_fixed_track_plan(
+            &runtime.store,
             key_err.clone(),
             op1,
             vec![
@@ -1437,6 +1683,7 @@ mod tests {
             .unwrap();
         let op1 = runtime.job_seq.alloc();
         runtime.processing.test_setup_fixed_track_plan(
+            &runtime.store,
             key,
             op1,
             vec![

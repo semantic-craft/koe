@@ -32,6 +32,9 @@ data class ProviderCatalogSnapshot(
     val defaultDeepseekChatEndpoint: String,
     val defaultQwenAsrModel: String,
     val defaultDeepseekLlmModel: String,
+    val doubaoAsrModels: List<QwenAsrModelOption> = ModelSettingsCatalog.doubaoAsrModels,
+    val defaultDoubaoAsrEndpoint: String = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
+    val defaultDoubaoAsrModel: String = "volc.bigasr.auc_turbo",
 ) {
     fun qwenHost(workspaceId: String): String {
         val cleaned = workspaceId.trim()
@@ -45,6 +48,27 @@ data class ProviderCatalogSnapshot(
 }
 
 object ModelSettingsCatalog {
+    val doubaoAsrModels = listOf(
+        QwenAsrModelOption(
+            id = "volc.bigasr.auc_turbo",
+            note = "Flash 极速版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
+            badge = "默认",
+            isRealtime = false,
+            endpointLabel = "豆包录音文件识别（HTTP）",
+            path = "/api/v3/auc/bigmodel/recognize/flash",
+            nonRealtimeWarning = "录音结束后转写，不提供实时字幕。分段上传时不跨段识别同一说话人。"
+        ),
+        QwenAsrModelOption(
+            id = "volc.seedasr.auc",
+            note = "Seed-ASR 2.0 大模型版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
+            badge = null,
+            isRealtime = false,
+            endpointLabel = "豆包录音文件识别（HTTP）",
+            path = "/api/v3/auc/bigmodel/recognize/flash",
+            nonRealtimeWarning = "录音结束后转写，不提供实时字幕。分段上传时不跨段识别同一说话人。"
+        )
+    )
+
     val qwenAsrModels: List<QwenAsrModelOption> = listOf(
         QwenAsrModelOption(
             id = "qwen-audio-3.1-asr-flash-streaming",
@@ -120,6 +144,8 @@ object ModelSettingsCatalog {
 data class ModelSettingsDraft(
     val qwenApiKey: String = "",
     val deepseekApiKey: String = "",
+    val doubaoApiKey: String = "",
+    val doubaoAsrModel: String = ModelSettingsCatalog.fallback.defaultDoubaoAsrModel,
     val qwenWorkspaceId: String = "",
     val customChatEndpoint: String = "",
     val customAsrEndpoint: String = "",
@@ -144,8 +170,8 @@ data class ModelSettingsDraft(
 
     fun syncWith(provider: ProviderSnapshot): ModelSettingsDraft {
         val catalog = provider.effectiveCatalog
-        val nextAsrProvider = if (provider.asrProvider == "deepseek") "deepseek" else "qwen"
-        val nextQwenAsrModel = if (provider.asrModel.isNotEmpty()) provider.asrModel else qwenAsrModel
+        val nextAsrProvider = provider.asrProvider
+        val nextQwenAsrModel = if (nextAsrProvider == "qwen" && provider.asrModel.isNotEmpty()) provider.asrModel else qwenAsrModel
         val nextLlmProvider = if (provider.llmProvider == "custom") "custom" else "deepseek"
         val nextCustomLlmModel = if (nextLlmProvider == "custom") provider.model else customLlmModel
         val nextDeepseekLlmModel = if (nextLlmProvider == "custom") {
@@ -160,6 +186,7 @@ data class ModelSettingsDraft(
             qwenWorkspaceId = provider.qwenWorkspaceId,
             asrProvider = nextAsrProvider,
             qwenAsrModel = nextQwenAsrModel,
+            doubaoAsrModel = if (nextAsrProvider == "doubao") provider.asrModel.ifEmpty { catalog.defaultDoubaoAsrModel } else doubaoAsrModel,
             llmProvider = nextLlmProvider,
             deepseekLlmModel = nextDeepseekLlmModel,
             customLlmModel = nextCustomLlmModel,
@@ -193,6 +220,7 @@ data class ModelSettingsDraft(
     }
 
     fun computedDefaultAsrEndpoint(catalog: ProviderCatalogSnapshot = ModelSettingsCatalog.fallback): String {
+        if (asrProvider == "doubao") return catalog.defaultDoubaoAsrEndpoint
         if (asrProvider == "deepseek") {
             return catalog.defaultDeepseekAsrEndpoint
         }
@@ -249,13 +277,19 @@ data class ModelSettingsDraft(
     fun clearingApiKeyInputs(): ModelSettingsDraft = copy(
         qwenApiKey = "",
         deepseekApiKey = "",
+        doubaoApiKey = "",
     )
 
     fun toConfigureProviderCommand(): HostCommand.ConfigureProvider = HostCommand.ConfigureProvider(
         apiKey = qwenApiKey.trim().ifEmpty { null },
         deepseekApiKey = deepseekApiKey.trim().ifEmpty { null },
         asrProvider = asrProvider,
-        asrModel = if (asrProvider == "deepseek") "" else qwenAsrModel,
+        doubaoApiKey = doubaoApiKey.trim().ifEmpty { null },
+        asrModel = when (asrProvider) {
+            "doubao" -> doubaoAsrModel
+            "qwen" -> qwenAsrModel
+            else -> ""
+        },
         llmProvider = llmProvider,
         model = resolvedLlmModelForSave,
         enableThinking = enableThinking,

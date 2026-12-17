@@ -11,6 +11,27 @@ import org.junit.Test
 
 class ModelSettingsCatalogTest {
     @Test
+    fun doubaoRoundTrip() {
+        val snapshot = kotlinx.serialization.json.Json.decodeFromString<ProviderSnapshot>(
+            """{"asrProvider":"doubao","asrModel":"volc.seedasr.auc","doubaoCredentialState":"ready"}"""
+        )
+        assertEquals("ready", snapshot.doubaoCredentialState)
+        val catalogJson = HostJson.json.encodeToString(ProviderCatalogSnapshot.serializer(), snapshot.effectiveCatalog)
+        val catalog = HostJson.json.decodeFromString<ProviderCatalogSnapshot>(catalogJson)
+        assertEquals(2, catalog.doubaoAsrModels.size)
+        assertEquals("volc.bigasr.auc_turbo", catalog.defaultDoubaoAsrModel)
+        assertTrue(catalog.doubaoAsrModels.all { !it.isRealtime && !it.nonRealtimeWarning.isNullOrEmpty() })
+        val draft = ModelSettingsDraft.from(snapshot).copy(doubaoApiKey = "fixture")
+        assertEquals("volc.seedasr.auc", draft.toConfigureProviderCommand().asrModel)
+        val command = draft.toConfigureProviderCommand().copy(clearDoubaoApiKey = false)
+        val encoded = HostJson.json.parseToJsonElement(command.toJsonString()) as JsonObject
+        assertEquals("fixture", encoded["doubaoApiKey"]?.jsonPrimitive?.content)
+        assertEquals(false, encoded["clearDoubaoApiKey"]?.jsonPrimitive?.boolean)
+        assertEquals("", draft.clearingApiKeyInputs().doubaoApiKey)
+        assertTrue(draft.computedDefaultAsrEndpoint().startsWith("https://openspeech.bytedance.com/"))
+    }
+
+    @Test
     fun syncFromProviderPopulatesFieldsDetectsCustomEndpointsAndPreservesTypedKeys() {
         val provider = ProviderSnapshot(
             asrProvider = "qwen",

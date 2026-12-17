@@ -4,6 +4,7 @@ mod ask;
 mod provider;
 pub use provider::{
     CloudAsrProvider, CredentialBinding, DEEPSEEK_LLM_MODELS, DEEPSEEK_PRO_TEXT_MODEL,
+    DEFAULT_DOUBAO_ASR_MODEL, DEFAULT_DOUBAO_ASR_URL, DOUBAO_ASR_MODELS,
     DEFAULT_ASR_MODEL, DEFAULT_DASHSCOPE_FILETRANS_ASR_URL, DEFAULT_DASHSCOPE_FLASH_ASR_URL,
     DEFAULT_DASHSCOPE_WS_URL, DEFAULT_DEEPSEEK_ASR_URL, DEFAULT_DEEPSEEK_CHAT_URL,
     DEFAULT_DEEPSEEK_TEXT_MODEL, DEFAULT_QWEN_HOST, DEFAULT_TEXT_MODEL, EndpointValidationError,
@@ -463,6 +464,8 @@ pub struct ProductRecord {
     pub all_day: Option<AllDaySegment>,
     /// Engine bound to the most recent speech request, used for safe local recovery.
     pub speech_engine: Option<SpeechEngine>,
+    /// Next uncommitted local window in each track's own audio timeline.
+    pub next_track_window_ms: Option<u64>,
     retention: RecordRetention,
     final_keys: BTreeMap<String, SegmentId>,
     completed_request: Option<RequestKey>,

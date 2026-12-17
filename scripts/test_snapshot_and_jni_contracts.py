@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import re
 from typing import Literal, NamedTuple
 import unittest
@@ -1251,6 +1252,22 @@ class SnapshotAndJniContractsTest(unittest.TestCase):
     ) -> None:
         problems = check_snapshot_dto_parity()
         self.assertEqual(problems, [], '\n'.join(problems))
+
+    def test_doubao_provider_fixtures(self) -> None:
+        for path in ('platforms/android/tests/fixtures/android-rich-snapshot.json',
+                     'platforms/ios/Tests/Fixtures/ios-rich-snapshot.json'):
+            provider = json.loads((REPO_ROOT / path).read_text(encoding='utf-8'))['provider']
+            self.assertFalse(provider['doubaoConfigured'])
+            self.assertEqual(provider['doubaoCredentialState'], 'missing')
+            self.assertNotIn('doubaoApiKey', provider)
+            catalog = provider['catalog']
+            models = catalog['doubaoAsrModels']
+            self.assertEqual([m['id'] for m in models], ['volc.bigasr.auc_turbo', 'volc.seedasr.auc'])
+            self.assertEqual(catalog['defaultDoubaoAsrModel'], models[0]['id'])
+            for model in models:
+                self.assertFalse(model['isRealtime'])
+                self.assertTrue(model['nonRealtimeWarning'])
+                self.assertEqual(catalog['defaultDoubaoAsrEndpoint'], 'https://openspeech.bytedance.com' + model['path'])
 
     def test_jni_receipt_field_index_parity(self) -> None:
         problems = check_jni_receipt_parity(

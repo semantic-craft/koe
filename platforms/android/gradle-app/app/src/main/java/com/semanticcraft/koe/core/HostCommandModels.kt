@@ -255,6 +255,8 @@ sealed interface HostCommand {
     data class ConfigureProvider(
         val apiKey: String? = null,
         val deepseekApiKey: String? = null,
+        val doubaoApiKey: String? = null,
+        val clearDoubaoApiKey: Boolean? = null,
         val asrProvider: String? = null,
         val asrModel: String? = null,
         val llmProvider: String? = null,

@@ -184,6 +184,7 @@ data class ProviderSnapshot(
     val configured: Boolean = false,
     val qwenConfigured: Boolean = false,
     val deepseekConfigured: Boolean = false,
+    val doubaoConfigured: Boolean = false,
     val asrConfigured: Boolean = false,
     val asrIsRealtime: Boolean = true,
     val asrProvider: String = "qwen",
@@ -199,6 +200,7 @@ data class ProviderSnapshot(
     val catalog: ProviderCatalogSnapshot? = null,
     val credentialState: String = "missing",
     val deepseekCredentialState: String = "missing",
+    val doubaoCredentialState: String = "missing",
     val isolated: Boolean = true,
 ) {
     val effectiveCatalog: ProviderCatalogSnapshot

@@ -77,6 +77,8 @@ pub struct PersistedProductRecord {
     pub speech_engine: Option<SpeechEngine>,
     /// Persisted archive/trash retention state.
     pub retention: RecordRetention,
+    /// Next uncommitted local window in each track's own audio timeline.
+    pub next_track_window_ms: Option<u64>,
     /// Deduplicated delivery-key to segment-id map.
     pub final_keys: BTreeMap<String, SegmentId>,
     /// Most recently completed request key, if any.
@@ -160,6 +162,7 @@ impl ProductWorkspace {
                 retention: RecordRetention::Active,
                 final_keys: BTreeMap::new(),
                 completed_request: None,
+                next_track_window_ms: None,
             },
         );
         self.changed();
@@ -450,6 +453,15 @@ impl ProductWorkspace {
 
     /// Completes transcription only after the provider's final completion event.
     pub fn finish_transcription(&mut self, key: &RequestKey) -> Result<(), ProductError> {
+        self.finish_transcription_window(key, None)
+    }
+
+    /// Commits progress only after every physical track in this window has finished.
+    pub fn finish_transcription_window(
+        &mut self,
+        key: &RequestKey,
+        next_track_window_ms: Option<u64>,
+    ) -> Result<(), ProductError> {
         let record = self
             .records
             .get_mut(&key.record_id)
@@ -462,6 +474,7 @@ impl ProductWorkspace {
         }
         record.require_pending(key, AnalysisStage::Transcribing)?;
         record.analysis = AnalysisState::Idle;
+        record.next_track_window_ms = next_track_window_ms;
         record.completed_request = Some(key.clone());
         self.changed();
         Ok(())
@@ -481,6 +494,7 @@ impl ProductWorkspace {
         }
         record.require_pending(key, AnalysisStage::Transcribing)?;
         record.analysis = AnalysisState::NoSpeech { key: key.clone() };
+        record.next_track_window_ms = None;
         record.completed_request = Some(key.clone());
         self.changed();
         Ok(())
@@ -696,6 +710,7 @@ impl ProductRecord {
             retention: _,
             final_keys: _,
             completed_request: _,
+            next_track_window_ms: _,
         } = self;
         [analysis, live_summary]
     }
@@ -718,6 +733,7 @@ impl ProductRecord {
             retention: _,
             final_keys: _,
             completed_request: _,
+            next_track_window_ms: _,
         } = self;
         [analysis, live_summary]
     }
@@ -761,6 +777,20 @@ impl ProductRecord {
     #[must_use]
     pub fn final_keys(&self) -> &BTreeMap<String, SegmentId> {
         &self.final_keys
+    }
+
+    /// Finals delivered through the last completed request, excluding any newer partial attempt.
+    pub fn transcript_through_last_completion(
+        &self,
+    ) -> impl Iterator<Item = &crate::domain::UtteranceSegment> {
+        self.final_keys.iter().filter_map(|(delivery, id)| {
+            let completed = self.completed_request.as_ref()?;
+            let (attempt, _) = delivery.split_once(':')?;
+            if attempt.parse::<u64>().ok()? > completed.attempt {
+                return None;
+            }
+            self.aggregate.spine.get(*id)
+        })
     }
 
     /// Last successfully completed attempt, used for idempotent completion delivery.
@@ -859,6 +889,7 @@ impl ProductRecord {
         record.project = project;
         record.all_day = input.all_day;
         record.speech_engine = input.speech_engine;
+        record.next_track_window_ms = input.next_track_window_ms;
         record.restore_capture_lanes(input.capture_lanes)?;
         record.restore_retention(input.retention);
         Ok(record)
@@ -973,6 +1004,7 @@ impl ProductRecord {
             retention: RecordRetention::Active,
             final_keys,
             completed_request,
+            next_track_window_ms: None,
         })
     }
 }

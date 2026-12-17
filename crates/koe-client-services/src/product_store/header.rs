@@ -37,6 +37,7 @@ pub(super) struct PersistedRecordHeader {
     pub(super) last_segment_preview: String,
     pub(super) capture_lanes: Vec<CaptureLaneRecord>,
     pub(super) completed_request: Option<RequestKey>,
+    pub(super) next_track_window_ms: Option<u64>,
     pub(super) has_highlights: bool,
     pub(super) record_version: u64,
 }
@@ -67,6 +68,7 @@ pub struct RecordHeader {
     has_minutes: bool,
     has_highlights: bool,
     has_completed_request: bool,
+    next_track_window_ms: Option<u64>,
     record_version: u64,
 }
 
@@ -104,6 +106,7 @@ impl RecordHeader {
             has_minutes: a.minutes.is_some(),
             has_highlights: record.has_highlights(),
             has_completed_request: record.completed_request().is_some(),
+            next_track_window_ms: record.next_track_window_ms,
             record_version,
         }
     }
@@ -210,10 +213,17 @@ impl RecordHeader {
                 has_minutes,
                 has_highlights: input.has_highlights,
                 has_completed_request: input.completed_request.is_some(),
+                next_track_window_ms: input.next_track_window_ms,
                 record_version: input.record_version,
             },
             max_attempt,
         ))
+    }
+
+    /// First uncommitted local file window, relative to each physical track.
+    #[must_use]
+    pub const fn next_track_window_ms(&self) -> Option<u64> {
+        self.next_track_window_ms
     }
 
     /// Stable recording identifier.

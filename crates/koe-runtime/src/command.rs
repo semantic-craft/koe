@@ -396,6 +396,10 @@ pub(crate) enum HostIntent {
         #[serde(default)]
         deepseek_api_key: Option<String>,
         #[serde(default)]
+        doubao_api_key: Option<String>,
+        #[serde(default)]
+        clear_doubao_api_key: bool,
+        #[serde(default)]
         asr_provider: Option<String>,
         #[serde(default)]
         asr_model: Option<String>,

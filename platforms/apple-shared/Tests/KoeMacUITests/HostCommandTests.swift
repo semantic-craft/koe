@@ -4,6 +4,16 @@ import Testing
 
 @Suite("HostCommand typed contract")
 struct HostCommandTests {
+    @Test func doubaoCommand() throws {
+        let object = try encodeObject(.configureProvider(
+            doubaoApiKey: "fixture", clearDoubaoApiKey: false, asrProvider: "doubao",
+            asrModel: "volc.seedasr.auc", model: "deepseek-flash"
+        ))
+        #expect(object["doubaoApiKey"] as? String == "fixture")
+        #expect(object["clearDoubaoApiKey"] as? Bool == false)
+        #expect(object["asrProvider"] as? String == "doubao")
+    }
+
     private func encodeObject(_ command: HostCommand) throws -> [String: Any] {
         let data = try JSONEncoder().encode(command)
         return try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])

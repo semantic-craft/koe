@@ -28,6 +28,10 @@ impl SpeakerEnergy {
         }
     }
 
+    pub(crate) fn append_file_window(&mut self, pcm: &[u8]) {
+        self.energy.append_pcm16(pcm);
+    }
+
     pub(crate) fn append_aligned_pcm16(&mut self, offset_ms: u64, pcm: &[u8]) {
         self.energy.advance_to_ms(offset_ms, LIVE_BLEED_WINDOW_MS);
         self.energy.append_pcm16(pcm);

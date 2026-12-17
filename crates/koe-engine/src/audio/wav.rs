@@ -202,6 +202,22 @@ struct PcmWaveLayout {
     channels: u16,
 }
 
+impl PcmWaveLayout {
+    fn window(mut self, start_ms: u64, duration_ms: u64) -> (Self, bool) {
+        let bytes_per_frame = u64::from(self.channels) * 2;
+        let total = (self.data.end - self.data.start) / bytes_per_frame;
+        let rate = u64::from(self.sample_rate);
+        let start = (start_ms.saturating_mul(rate) / 1000).min(total);
+        let frames = duration_ms
+            .saturating_mul(rate)
+            .div_ceil(1000)
+            .min(total - start);
+        self.data.start += start * bytes_per_frame;
+        self.data.end = self.data.start + frames * bytes_per_frame;
+        (self, start + frames < total)
+    }
+}
+
 fn pcm_wave_layout<E>(
     file_len: u64,
     mut read_at: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
@@ -339,23 +355,14 @@ pub fn pcm16_wave_mono_window(
         |offset, out| read_wave_at(reader, offset, out),
         invalid_wave,
     )?;
+    let (layout, _) = layout.window(start_ms, max_duration_ms);
     let frame_bytes = usize::from(layout.channels) * 2;
-    let total_frames = (layout.data.end - layout.data.start) / frame_bytes as u64;
-    let start_frame = start_ms.saturating_mul(u64::from(layout.sample_rate)) / 1_000;
-    if start_frame >= total_frames {
-        return Ok(Vec::new());
-    }
-    let max_frames = max_duration_ms
-        .saturating_mul(u64::from(layout.sample_rate))
-        .div_ceil(1_000);
-    let read_frames = (total_frames - start_frame).min(max_frames);
+    let read_bytes = layout.data.end - layout.data.start;
+    let read_frames = read_bytes / frame_bytes as u64;
     if read_frames == 0 {
         return Ok(Vec::new());
     }
-    let read_bytes = read_frames.saturating_mul(frame_bytes as u64);
-    reader.seek(SeekFrom::Start(
-        layout.data.start + start_frame.saturating_mul(frame_bytes as u64),
-    ))?;
+    reader.seek(SeekFrom::Start(layout.data.start))?;
     let mut buffered = BufReader::with_capacity(STREAM_BUFFER_BYTES, reader.take(read_bytes));
     let dst_rate = target_rate.min(layout.sample_rate);
     let out_len =
@@ -407,18 +414,27 @@ pub fn pcm16_wave_to_mono_16khz(
     reader: &mut (impl Read + Seek),
     file_len: u64,
 ) -> io::Result<Vec<u8>> {
+    pcm16_wave_asr_window(reader, file_len, 0, u64::MAX).map(|(pcm, _)| pcm)
+}
+
+/// Reads a bounded transcription window using the same resampler as whole-file recognition.
+pub fn pcm16_wave_asr_window(
+    reader: &mut (impl Read + Seek),
+    file_len: u64,
+    start_ms: u64,
+    duration_ms: u64,
+) -> io::Result<(Vec<u8>, bool)> {
     let layout = pcm_wave_layout(
         file_len,
         |offset, out| read_wave_at(reader, offset, out),
         invalid_wave,
     )?;
+    let (layout, more) = layout.window(start_ms, duration_ms);
     let frame_bytes = usize::from(layout.channels) * 2;
-    let frame_count = ((layout.data.end - layout.data.start) / frame_bytes as u64) as usize;
+    let read_bytes = layout.data.end - layout.data.start;
+    let frame_count = (read_bytes / frame_bytes as u64) as usize;
     reader.seek(SeekFrom::Start(layout.data.start))?;
-    let mut buffered = BufReader::with_capacity(
-        STREAM_BUFFER_BYTES,
-        reader.take(layout.data.end - layout.data.start),
-    );
+    let mut buffered = BufReader::with_capacity(STREAM_BUFFER_BYTES, reader.take(read_bytes));
     let mut frame = [0; 4];
     let mut next = 0;
     let (mut previous, mut current) = (0.0, 0.0);
@@ -448,7 +464,7 @@ pub fn pcm16_wave_to_mono_16khz(
         },
         |sample| output.extend_from_slice(&sample.to_le_bytes()),
     )?;
-    Ok(output)
+    Ok((output, more))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

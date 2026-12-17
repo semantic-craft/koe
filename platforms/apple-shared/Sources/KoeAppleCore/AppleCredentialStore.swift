@@ -351,7 +351,7 @@ public final class AppleCredentialStore: HostCredentials {
     }
 
     private func isValidIsolatedReadReference(_ reference: String) -> Bool {
-        for prefix in [Self.envQwenPrefix, Self.envDeepSeekPrefix, Self.isolatedPrefix] where reference.hasPrefix(prefix) {
+        for prefix in [Self.envQwenPrefix, Self.envDeepSeekPrefix, "isolated-doubao-", Self.isolatedPrefix] where reference.hasPrefix(prefix) {
             return UUID(uuidString: String(reference.dropFirst(prefix.count))) != nil
         }
         return false
@@ -366,8 +366,7 @@ public final class AppleCredentialStore: HostCredentials {
             guard case .environment(_, let deepseek) = mode, deepseek == value else { return false }
             return UUID(uuidString: String(reference.dropFirst(Self.envDeepSeekPrefix.count))) != nil
         }
-        guard reference.hasPrefix(Self.isolatedPrefix) else { return false }
-        return UUID(uuidString: String(reference.dropFirst(Self.isolatedPrefix.count))) != nil
+        return isValidIsolatedReadReference(reference)
     }
 
     private func isolatedReferencePrefix(slot: String, value: String) -> String {
@@ -378,9 +377,7 @@ public final class AppleCredentialStore: HostCredentials {
             if slot == "deepseek" {
                 return deepseek == value ? Self.envDeepSeekPrefix : Self.isolatedPrefix
             }
-            if deepseek == value { return Self.envDeepSeekPrefix }
-            if qwen == value { return Self.envQwenPrefix }
         }
-        return Self.isolatedPrefix
+        return slot == "doubao" ? "isolated-doubao-" : Self.isolatedPrefix
     }
 }

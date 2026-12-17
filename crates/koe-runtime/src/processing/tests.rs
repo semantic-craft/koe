@@ -1,4 +1,10 @@
+use super::asr_route::BatchAsrRoute;
 use super::*;
+use koe_client_providers::AsrTransportMode;
+use koe_engine::product::{
+    CloudAsrProvider, ProviderConfiguration, DEFAULT_ASR_MODEL, QWEN_FILETRANS_ASR_MODEL,
+    QWEN_FLASH_ASR_MODEL, QWEN_MESSAGE_ASR_MODEL,
+};
 use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
 use koe_client_services::recording_assets;
 use std::path::PathBuf;
@@ -1257,6 +1263,17 @@ fn local_windowed_opus_readiness_drop_mid_window_transitions_directly_to_interru
 #[test]
 fn resolve_batch_asr_route_decouples_canonical_qwen_streaming_while_preserving_realtime_and_overrides()
 {
+    let doubao = ProviderConfiguration {
+        asr_provider: CloudAsrProvider::Doubao,
+        asr_model: "volc.seedasr.auc".into(),
+        asr_endpoint: koe_engine::product::DEFAULT_DOUBAO_ASR_URL.into(),
+        ..Default::default()
+    };
+    assert!(!doubao.is_realtime_cloud_asr());
+    let route = resolve_batch_asr_route(&doubao);
+    assert_eq!(route.mode, AsrTransportMode::DoubaoFlashHttp);
+    assert_eq!(route.model, "volc.seedasr.auc");
+    assert_eq!(route.endpoint, doubao.asr_endpoint);
     let default_cfg = ProviderConfiguration::default();
     assert!(default_cfg.is_realtime_cloud_asr());
     assert_eq!(
@@ -1514,6 +1531,55 @@ fn spawn_tagged_http_asr_server() -> TaggedHttpAsrServer {
     }
 }
 
+#[test]
+fn doubao_saved_key_is_never_selected_for_loopback() {
+    let dir = TempDir::new("doubao-key");
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    for (endpoint, expected) in [("", "db-test"), ("http://127.0.0.1:8811/flash", "")] {
+        let response: Value = serde_json::from_str(&runtime.dispatch_json(
+            &json!({
+                "type": "configure_provider", "model": "deepseek-flash",
+                "apiKey": "qwen-test", "deepseekApiKey": "ds-test", "doubaoApiKey": "db-test",
+                "asrProvider": "doubao", "asrEndpoint": endpoint
+            }).to_string(), 100,
+        )).unwrap();
+        assert!(response["error"].is_null());
+        assert_eq!(runtime.active_asr_key(), expected);
+        assert!(runtime.cloud_asr_configured());
+    }
+}
+
+#[test]
+fn long_wav_uses_bounded_windows_even_with_stale_record_duration() {
+    use std::io::Write;
+    let dir = TempDir::new("long-wav");
+    let runtime = KoeRuntime::open(&dir.0).unwrap();
+    let path = recording_assets::audio_path(&dir.0, "long").unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = std::fs::File::create(path).unwrap();
+    let length = 2_000_000_000;
+    file.write_all(&koe_engine::wav::OpusWave::wav_header_with_rate(
+        length, 16000,
+    ))
+    .unwrap();
+    file.set_len(u64::from(length) + 44).unwrap();
+    assert!(runtime
+        .device
+        .needs_windowed_transcription(&dir.0, "long", 1));
+    let (pcm, more) = runtime
+        .device
+        .decode_transcription_window(&dir.0, "long", 0, 1000)
+        .unwrap();
+    assert_eq!(pcm.len(), 32000);
+    assert!(more);
+    let (pcm, more) = runtime
+        .device
+        .decode_transcription_window(&dir.0, "long", 62_499_500, 1000)
+        .unwrap();
+    assert_eq!(pcm.len(), 16000);
+    assert!(!more);
+}
+
 fn tagged_wav(sample: i16, samples: usize) -> Vec<u8> {
     let pcm: Vec<u8> = (0..samples)
         .flat_map(|_| sample.to_le_bytes())
@@ -1635,6 +1701,14 @@ fn dual_track_cloud_recording_advances_to_track_two_while_two_sibling_audio_slot
         vec!["sample-5001", "sample-6001", "sample-6002"]
     );
 
+    let switched: Value = serde_json::from_str(&runtime.dispatch_json(
+        &json!({
+            "type": "configure_provider", "model": "deepseek-flash",
+            "asrProvider": "doubao", "asrEndpoint": "http://127.0.0.1:1/flash"
+        }).to_string(),
+        1_800_000_001,
+    )).unwrap();
+    assert_eq!(switched["provider"]["asrProvider"], "doubao");
     gates
         .lock()
         .unwrap()
@@ -1677,6 +1751,11 @@ fn dual_track_cloud_recording_advances_to_track_two_while_two_sibling_audio_slot
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let dual_rec = runtime.store.record(dual_id).unwrap();
+    assert!(dual_rec
+        .aggregate
+        .spine
+        .iter()
+        .all(|s| s.provider == "deepseek"));
     let dual_texts: Vec<_> = dual_rec
         .aggregate
         .spine

@@ -132,6 +132,8 @@ fn mcp_twenty_eight_tools_schema_completeness_and_read_only_classification() {
     for forbidden in [
         "api_key",
         "deepseek_api_key",
+        "doubao_api_key",
+        "clear_doubao_api_key",
         "clear_credential",
         "credential",
         "secret",
@@ -1289,6 +1291,8 @@ fn configure_settings_updates_non_secret_domains_and_blocks_secrets() {
     for bad in [
         json!({"domain": "provider", "api_key": "sk-hack", "model": "deepseek-flash"}),
         json!({"domain": "provider", "deepseek_api_key": "sk-hack"}),
+        json!({"domain": "provider", "doubao_api_key": "fixture"}),
+        json!({"domain": "provider", "clear_doubao_api_key": true}),
         json!({"domain": "provider", "clear_credential": "qwen"}),
         json!({"domain": "provider"}),
     ] {

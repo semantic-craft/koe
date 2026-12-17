@@ -180,7 +180,7 @@ struct IOSSettingsView: View {
                     IOSModelPresets(store: store, draft: $draft)
                 }
                 Section("服务商凭据") {
-                    if [provider.credentialState, provider.deepseekCredentialState].contains(where: { ["unavailable", "missing_saved", "reopen_required"].contains($0) }) {
+                    if [provider.credentialState, provider.deepseekCredentialState, provider.doubaoCredentialState].contains(where: { ["unavailable", "missing_saved", "reopen_required"].contains($0) }) {
                         VStack(alignment: .leading, spacing: 8) {
                             Label("服务商凭据需要恢复", systemImage: "exclamationmark.triangle")
                                 .foregroundStyle(IOSColors.warning)
@@ -189,6 +189,8 @@ struct IOSSettingsView: View {
                     }
                     credentialField("Qwen", key: $draft.qwenApiKey, slot: "qwen",
                                     state: provider.credentialState, configured: provider.qwenConfigured)
+                    credentialField("豆包语音识别 2.0", key: $draft.doubaoApiKey, slot: "doubao",
+                                    state: provider.doubaoCredentialState, configured: provider.doubaoConfigured)
                     credentialField("DeepSeek", key: $draft.deepseekApiKey, slot: "deepseek",
                                     state: provider.deepseekCredentialState, configured: provider.deepseekConfigured)
                     settingsField("Qwen 业务空间 ID（可选）", text: $draft.qwenWorkspaceId)
@@ -221,6 +223,7 @@ struct IOSSettingsView: View {
                         }
                     )) {
                         Text("Qwen").tag("qwen")
+                        Text("豆包 2.0").tag("doubao")
                         Text("DeepSeek").tag("deepseek")
                     }
                     if draft.asrProvider == "qwen" {
@@ -234,6 +237,16 @@ struct IOSSettingsView: View {
                             ForEach(catalog.qwenAsrModels) { option in
                                 Text(option.id).tag(option.id)
                             }
+                        }
+                    }
+                    if draft.asrProvider == "doubao" {
+                        Picker("模型", selection: $draft.doubaoAsrModel) {
+                            ForEach(catalog.doubaoAsrModels) { option in
+                                Text(option.id).tag(option.id)
+                            }
+                        }
+                        if let option = catalog.doubaoAsrModels.first(where: { $0.id == draft.doubaoAsrModel }) {
+                            Text(option.note).font(.caption)
                         }
                     }
                     IOSSpeechModeNotice(draft: draft, catalog: catalog)
@@ -369,6 +382,7 @@ struct IOSSettingsView: View {
         .onDisappear {
             draft.qwenApiKey = ""
             draft.deepseekApiKey = ""
+            draft.doubaoApiKey = ""
         }
     }
 
@@ -446,6 +460,7 @@ struct IOSSettingsView: View {
         if store.sendReturningError(draft.configureProviderCommand) == nil {
             draft.qwenApiKey = ""
             draft.deepseekApiKey = ""
+            draft.doubaoApiKey = ""
             dismiss()
         }
     }
@@ -473,7 +488,8 @@ struct IOSSettingsView: View {
                 IOSBadge(credentialLabel(state), tint: configured ? IOSColors.success : IOSColors.textMuted)
             }
             HStack {
-                SecureField(configured ? "留空保留已有密钥" : "输入 API Key", text: key)
+                let hint = slot == "doubao" ? "API Key 或 App Key:Access Key" : "输入 API Key"
+                SecureField(configured ? "留空保留已有密钥" : hint, text: key)
                     .focused($focusedField, equals: slot)
                     .accessibilityLabel("\(name) API Key")
                     .submitLabel(.done)

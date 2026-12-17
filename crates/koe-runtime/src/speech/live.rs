@@ -5,8 +5,7 @@ use koe_client_services::{
     product_store::{ProductStore, StoreError},
     recording_assets,
 };
-use koe_engine::domain::SegmentId;
-use koe_engine::product::{ProductError, RequestKey, TranscriptFinal};
+use koe_engine::product::{ProductError, TranscriptFinal};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -102,26 +101,19 @@ pub(crate) struct SpeechPollOutcome {
     pub error_action: Option<Option<String>>,
 }
 
-fn accept_speech_final(
-    store: &mut ProductStore,
-    key: &RequestKey,
-    delivery: &str,
-    segment: &TranscriptSegment,
-    provider: &str,
-) -> Result<SegmentId, StoreError> {
-    store.transact_record(&key.record_id, |w| {
-        w.accept_transcript_with_speaker(
-            key,
-            TranscriptFinal {
-                final_id: delivery,
-                text: &segment.text,
-                start_ms: segment.start_ms,
-                end_ms: segment.end_ms,
-                provider,
-                speaker: segment.speaker.as_deref(),
-            },
-        )
-    })
+fn speech_final<'a>(
+    delivery: &'a str,
+    segment: &'a TranscriptSegment,
+    provider: &'a str,
+) -> TranscriptFinal<'a> {
+    TranscriptFinal {
+        final_id: delivery,
+        text: &segment.text,
+        start_ms: segment.start_ms,
+        end_ms: segment.end_ms,
+        provider,
+        speaker: segment.speaker.as_deref(),
+    }
 }
 
 impl SpeechState {
@@ -129,7 +121,7 @@ impl SpeechState {
         &mut self,
         store: &mut ProductStore,
         root: &Path,
-        has_pending_local_window: impl Fn(&str) -> bool,
+        next_local_window: impl Fn(&str) -> Option<u64>,
     ) -> SpeechPollOutcome {
         let mut sessions = std::mem::take(&mut self.sessions);
         let active_downloaded_sessions = sessions
@@ -233,65 +225,37 @@ impl SpeechState {
                         {
                             Ok(())
                         } else {
-                            accept_speech_final(
-                                store,
-                                &s.key,
-                                &sequence.to_string(),
-                                segment,
-                                s.provider_label(),
-                            )
-                            .map(|_| ())
+                            store.transact_record(id, |w| {
+                                let delivery = sequence.to_string();
+                                let input = speech_final(&delivery, segment, s.provider_label());
+                                w.accept_transcript_with_speaker(&s.key, input).map(|_| ())
+                            })
                         }
                     }
                     LiveEvent::Finished => {
-                        if !s.track_energy.is_empty() && !s.collected_finals.is_empty() {
-                            let mut ordered = std::mem::take(&mut s.collected_finals);
-                            merge_segments(&s.track_energy, &mut ordered);
-                            let provider = s.provider_label();
-                            let mut commit_res = Ok(());
-                            for (index, segment) in ordered.iter().enumerate() {
-                                if let Err(err) = accept_speech_final(
-                                    store,
-                                    &s.key,
-                                    &index.to_string(),
-                                    segment,
-                                    provider,
-                                ) {
-                                    commit_res = Err(err);
-                                    break;
-                                }
-                            }
-                            match commit_res {
-                                Ok(()) => store
-                                    .transact_record(id, |w| {
-                                        if w.record(id)
-                                            .is_some_and(|r| !r.aggregate.spine.is_empty())
-                                            || has_pending_local_window(id)
-                                        {
-                                            w.finish_transcription(&s.key)
-                                        } else {
-                                            w.finish_transcription_no_speech(&s.key)
-                                        }
-                                    })
-                                    .map(|_| ()),
-                                Err(err) => {
-                                    s.collected_finals = ordered;
-                                    Err(err)
-                                }
-                            }
-                        } else {
-                            store
-                                .transact_record(id, |w| {
-                                    if w.record(id).is_some_and(|r| !r.aggregate.spine.is_empty())
-                                        || has_pending_local_window(id)
-                                    {
-                                        w.finish_transcription(&s.key)
-                                    } else {
-                                        w.finish_transcription_no_speech(&s.key)
-                                    }
-                                })
-                                .map(|_| ())
+                        let next = next_local_window(id);
+                        let physical_tracks = !s.track_energy.is_empty();
+                        if physical_tracks {
+                            merge_segments(&s.track_energy, &mut s.collected_finals);
                         }
+                        // Each retry gets a new attempt. Publish the whole window and its
+                        // next offset in one transaction, including windows with no speech.
+                        store.transact_record(id, |w| {
+                            for (index, segment) in s.collected_finals.iter().enumerate() {
+                                let delivery = index.to_string();
+                                let input = speech_final(&delivery, segment, s.provider_label());
+                                w.accept_transcript_with_speaker(&s.key, input)?;
+                            }
+                            if next.is_none()
+                                && w.record(id).is_some_and(|r| r.aggregate.spine.is_empty())
+                            {
+                                w.finish_transcription_no_speech(&s.key)
+                            } else if physical_tracks {
+                                w.finish_transcription_window(&s.key, next)
+                            } else {
+                                w.finish_transcription(&s.key)
+                            }
+                        })
                     }
                     LiveEvent::Failed(error) => store
                         .transact_record(id, |w| w.fail_analysis(&s.key, error))

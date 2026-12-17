@@ -4,7 +4,6 @@ use koe_client_services::product_store::{ProductStore, StoreError};
 use koe_engine::product::{
     is_loopback_http_endpoint, normalize_minutes_vocabulary, valid_reference, CloudAsrProvider,
     CredentialBinding, LlmProvider, ProductError, ProductWorkspace, ProviderConfiguration,
-    DEFAULT_ASR_MODEL,
 };
 
 const STORAGE_ERROR: &str = "无法读取或保存安全凭据，请重试读取安全配置。";
@@ -71,27 +70,31 @@ impl CredentialSlotState {
 pub(super) struct ProviderSettings {
     qwen: CredentialSlotState,
     deepseek: CredentialSlotState,
+    doubao: CredentialSlotState,
 }
 
 impl ProviderSettings {
     fn mark_all_unavailable(&mut self) {
         self.qwen = CredentialSlotState::Unavailable;
         self.deepseek = CredentialSlotState::Unavailable;
+        self.doubao = CredentialSlotState::Unavailable;
     }
 
     pub(super) fn mark_all_reopen_required(&mut self) {
         self.qwen = CredentialSlotState::ReopenRequired;
         self.deepseek = CredentialSlotState::ReopenRequired;
+        self.doubao = CredentialSlotState::ReopenRequired;
     }
 
     const fn any_unavailable(&self) -> bool {
-        self.qwen.is_unavailable() || self.deepseek.is_unavailable()
+        self.qwen.is_unavailable() || self.deepseek.is_unavailable() || self.doubao.is_unavailable()
     }
 
     fn slot(&self, slot: CredentialSlot) -> &CredentialSlotState {
         match slot {
             CredentialSlot::Qwen => &self.qwen,
             CredentialSlot::DeepSeek => &self.deepseek,
+            CredentialSlot::Doubao => &self.doubao,
         }
     }
 
@@ -99,6 +102,7 @@ impl ProviderSettings {
         match slot {
             CredentialSlot::Qwen => self.qwen = state,
             CredentialSlot::DeepSeek => self.deepseek = state,
+            CredentialSlot::Doubao => self.doubao = state,
         }
     }
 }
@@ -106,6 +110,8 @@ impl ProviderSettings {
 pub(crate) struct ConfigureProviderParams {
     pub api_key: Option<String>,
     pub deepseek_api_key: Option<String>,
+    pub doubao_api_key: Option<String>,
+    pub clear_doubao_api_key: bool,
     pub asr_provider: Option<String>,
     pub asr_model: Option<String>,
     pub llm_provider: Option<String>,
@@ -121,13 +127,34 @@ pub(crate) struct ConfigureProviderParams {
 enum CredentialSlot {
     Qwen,
     DeepSeek,
+    Doubao,
 }
 
 impl CredentialSlot {
+    const ALL: [Self; 3] = [Self::Qwen, Self::DeepSeek, Self::Doubao];
+    fn binding(self, cfg: &ProviderConfiguration) -> &CredentialBinding {
+        match self {
+            Self::Qwen => &cfg.credential,
+            Self::DeepSeek => &cfg.deepseek_credential,
+            Self::Doubao => &cfg.doubao_credential,
+        }
+    }
+    fn replace(self, cfg: &mut ProviderConfiguration, new: CredentialBinding) {
+        let target = match self {
+            Self::Qwen => &mut cfg.credential,
+            Self::DeepSeek => &mut cfg.deepseek_credential,
+            Self::Doubao => &mut cfg.doubao_credential,
+        };
+        if let CredentialBinding::Saved(previous) = std::mem::replace(target, new) {
+            cfg.retired_credentials.push(previous);
+        }
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::Qwen => "qwen",
             Self::DeepSeek => "deepseek",
+            Self::Doubao => "doubao",
         }
     }
 }
@@ -181,6 +208,13 @@ impl ProcessingHub {
         self.settings.deepseek.is_ready()
     }
 
+    pub(super) fn doubao_ready(&self) -> bool {
+        self.settings.doubao.is_ready()
+    }
+    pub(super) fn doubao_credential_state(&self, store: &ProductStore) -> &'static str {
+        self.slot_credential_state(store, CredentialSlot::Doubao)
+    }
+
     pub(super) fn credentials_isolated(&self) -> bool {
         self.credentials.isolated()
     }
@@ -203,6 +237,12 @@ impl ProcessingHub {
 
     pub(super) fn active_asr_key_for(&self, store: &ProductStore) -> &str {
         match store.state().provider.asr_provider {
+            CloudAsrProvider::Doubao
+                if is_loopback_http_endpoint(&store.state().provider.asr_endpoint) =>
+            {
+                ""
+            }
+            CloudAsrProvider::Doubao => self.settings.doubao.secret(),
             CloudAsrProvider::Qwen => self.settings.qwen.secret(),
             CloudAsrProvider::DeepSeek => self.settings.deepseek.secret(),
         }
@@ -242,13 +282,10 @@ impl ProcessingHub {
         }
         self.settings.mark_all_unavailable();
 
-        let (qwen_binding, ds_binding) = {
-            let provider = store.state().provider;
-            (provider.credential.clone(), provider.deepseek_credential.clone())
-        };
-        let need_legacy_qwen = matches!(qwen_binding, CredentialBinding::Uninitialized);
-        let need_legacy_ds =
-            self.credentials.isolated() && matches!(ds_binding, CredentialBinding::Uninitialized);
+        let provider = store.state().provider;
+        let need_legacy_qwen = provider.credential == CredentialBinding::Uninitialized;
+        let need_legacy_ds = self.credentials.isolated()
+            && provider.deepseek_credential == CredentialBinding::Uninitialized;
         let legacy_values: Option<std::collections::BTreeMap<String, Option<String>>> =
             if need_legacy_qwen || need_legacy_ds {
                 match self.credentials.read_legacy().map_err(|_| STORAGE_ERROR)? {
@@ -275,82 +312,44 @@ impl ProcessingHub {
                 None
             };
 
-        match qwen_binding {
-            CredentialBinding::Saved(reference) => {
-                match self.credentials.read(&reference).map_err(|_| STORAGE_ERROR)? {
-                    Some(key) => {
-                        validate_key(&key)?;
-                        self.settings.qwen = CredentialSlotState::Ready { secret: key };
+        for slot in CredentialSlot::ALL {
+            let cfg = store.state().provider;
+            let state = match slot.binding(cfg) {
+                CredentialBinding::Saved(reference) => match self
+                    .credentials
+                    .read(reference)
+                    .map_err(|_| STORAGE_ERROR)?
+                {
+                    Some(secret) => {
+                        validate_key(&secret)?;
+                        CredentialSlotState::Ready { secret }
                     }
-                    None => {
-                        self.settings.qwen = CredentialSlotState::MissingSaved;
-                    }
-                }
-            }
-            CredentialBinding::Cleared => {
-                self.settings.qwen = CredentialSlotState::Cleared;
-            }
-            CredentialBinding::Uninitialized => {
-                match legacy_values.as_ref().and_then(|v| v.get("qwen")) {
-                    Some(Some(key)) if !key.trim().is_empty() => {
-                        validate_key(key)?;
-                        let configuration = store.state().provider.clone();
-                        self.save_credential_slot(
-                            store,
-                            configuration,
-                            CredentialSlot::Qwen,
-                            key.trim(),
-                        )?;
-                    }
-                    Some(None) => {
-                        let mut configuration = store.state().provider.clone();
-                        configuration.credential = CredentialBinding::Cleared;
-                        self.commit_provider(store, |w| w.configure_provider(configuration))?;
-                        self.settings.qwen = CredentialSlotState::Cleared;
-                    }
-                    _ => {
-                        self.settings.qwen = CredentialSlotState::Uninitialized;
-                    }
-                }
-            }
-        }
-
-        match ds_binding {
-            CredentialBinding::Saved(reference) => {
-                match self.credentials.read(&reference).map_err(|_| STORAGE_ERROR)? {
-                    Some(key) => {
-                        validate_key(&key)?;
-                        self.settings.deepseek = CredentialSlotState::Ready { secret: key };
-                    }
-                    None => {
-                        self.settings.deepseek = CredentialSlotState::MissingSaved;
-                    }
-                }
-            }
-            CredentialBinding::Cleared => {
-                self.settings.deepseek = CredentialSlotState::Cleared;
-            }
-            CredentialBinding::Uninitialized => {
-                if self.credentials.isolated() {
-                    match legacy_values.as_ref().and_then(|v| v.get("deepseek")) {
-                        Some(Some(key)) if !key.trim().is_empty() => {
+                    None => CredentialSlotState::MissingSaved,
+                },
+                CredentialBinding::Cleared => CredentialSlotState::Cleared,
+                CredentialBinding::Uninitialized => {
+                    // Legacy Doubao entries were never consent to activate this service.
+                    let migrate = slot == CredentialSlot::Qwen
+                        || (slot == CredentialSlot::DeepSeek && need_legacy_ds);
+                    match legacy_values.as_ref().and_then(|v| v.get(slot.as_str())) {
+                        Some(Some(key)) if migrate && !key.trim().is_empty() => {
                             validate_key(key)?;
-                            let configuration = store.state().provider.clone();
-                            self.save_credential_slot(
+                            self.save_credential_slot(store, cfg.clone(), slot, key.trim())?;
+                            continue;
+                        }
+                        Some(None) if slot == CredentialSlot::Qwen => {
+                            self.clear_credential_slot_with_configuration(
                                 store,
-                                configuration,
-                                CredentialSlot::DeepSeek,
-                                key.trim(),
+                                cfg.clone(),
+                                slot,
                             )?;
+                            continue;
                         }
-                        _ => {
-                            self.settings.deepseek = CredentialSlotState::Uninitialized;
-                        }
+                        _ => CredentialSlotState::Uninitialized,
                     }
-                } else {
-                    self.settings.deepseek = CredentialSlotState::Uninitialized;
                 }
-            }
+            };
+            self.settings.set_slot(slot, state);
         }
         self.cleanup_credentials(store)
     }
@@ -373,28 +372,24 @@ impl ProcessingHub {
                 .next()
                 .cloned();
             let mut targets: Vec<Option<String>> = Vec::new();
-            if self.settings.qwen.is_unavailable() {
-                if let CredentialBinding::Saved(reference) = &configuration.credential {
-                    targets.push(Some(reference.clone()));
-                }
-            }
-            if self.settings.deepseek.is_unavailable() {
-                if let CredentialBinding::Saved(reference) = &configuration.deepseek_credential {
-                    targets.push(Some(reference.clone()));
+            for slot in CredentialSlot::ALL {
+                if self.settings.slot(slot).is_unavailable() {
+                    if let CredentialBinding::Saved(reference) = slot.binding(configuration) {
+                        targets.push(Some(reference.clone()));
+                    }
                 }
             }
             if targets.is_empty() {
-                if let Some(ref rec) = reclaimable {
+                if let Some(rec) = &reclaimable {
                     targets.push(Some(rec.clone()));
                 } else {
-                    if let CredentialBinding::Saved(reference) = &configuration.credential {
-                        targets.push(Some(reference.clone()));
-                    }
-                    if let CredentialBinding::Saved(reference) = &configuration.deepseek_credential {
-                        targets.push(Some(reference.clone()));
+                    for slot in CredentialSlot::ALL {
+                        if let CredentialBinding::Saved(reference) = slot.binding(configuration) {
+                            targets.push(Some(reference.clone()));
+                        }
                     }
                     if targets.is_empty()
-                        && matches!(configuration.credential, CredentialBinding::Uninitialized)
+                        && configuration.credential == CredentialBinding::Uninitialized
                     {
                         targets.push(None);
                     }
@@ -425,21 +420,26 @@ impl ProcessingHub {
         if let Some(ws_id) = params.qwen_workspace_id {
             configuration.qwen_workspace_id = ws_id.trim().into();
         }
+        let previous = configuration.asr_provider;
         let asr_provider_explicit = params.asr_provider.is_some();
-        if let Some(raw_provider) = params.asr_provider {
+        if let Some(raw) = params.asr_provider {
             configuration.asr_provider =
-                CloudAsrProvider::parse(&raw_provider).ok_or("无法识别语音识别服务商")?;
+                CloudAsrProvider::parse(&raw).ok_or("无法识别语音识别服务商")?;
+        } else if let Some(endpoint) = &params.asr_endpoint {
+            let inferred = ProviderConfiguration::infer_asr_provider(endpoint);
+            if inferred != CloudAsrProvider::Qwen {
+                configuration.asr_provider = inferred;
+            }
         }
         let asr_model_explicit = params.asr_model.is_some();
-        if let Some(raw_model) = params.asr_model {
-            configuration.asr_model = raw_model.trim().into();
+        if let Some(raw) = params.asr_model {
+            configuration.asr_model = raw.trim().into();
         }
-        if configuration.asr_provider == CloudAsrProvider::Qwen
-            && configuration.asr_model.trim().is_empty()
+        if (!asr_model_explicit && configuration.asr_provider != previous)
+            || configuration.asr_model.is_empty()
         {
-            configuration.asr_model = DEFAULT_ASR_MODEL.into();
+            configuration.asr_model = configuration.asr_provider.default_model().into();
         }
-
         let llm_provider_explicit = params.llm_provider.is_some();
         if let Some(raw_llm) = params.llm_provider {
             configuration.llm_provider = LlmProvider::parse(&raw_llm)
@@ -463,12 +463,6 @@ impl ProcessingHub {
                     &configuration.qwen_workspace_id,
                 )
             } else {
-                if !asr_provider_explicit
-                    && ProviderConfiguration::infer_asr_provider(trimmed)
-                        == CloudAsrProvider::DeepSeek
-                {
-                    configuration.asr_provider = CloudAsrProvider::DeepSeek;
-                }
                 trimmed.into()
             };
         } else if asr_provider_explicit
@@ -508,51 +502,37 @@ impl ProcessingHub {
             .validate()
             .map_err(|_| "请检查模型名称与服务地址；地址不能包含账户、密码、查询参数或片段。")?;
 
-        if let Some(ref key) = params.api_key {
-            if !key.trim().is_empty() {
-                validate_key(key)?;
+        if params.clear_doubao_api_key && params.doubao_api_key.is_some() {
+            return Err("不能同时设置和清除豆包凭据".into());
+        }
+        let changes = [
+            (CredentialSlot::Qwen, params.api_key),
+            (CredentialSlot::DeepSeek, params.deepseek_api_key),
+            (
+                CredentialSlot::Doubao,
+                if params.clear_doubao_api_key {
+                    Some(String::new())
+                } else {
+                    params.doubao_api_key
+                },
+            ),
+        ];
+        for (_, key) in &changes {
+            if let Some(key) = key {
+                if !key.trim().is_empty() {
+                    validate_key(key)?;
+                }
             }
         }
-        if let Some(ref key) = params.deepseek_api_key {
-            if !key.trim().is_empty() {
-                validate_key(key)?;
-            }
-        }
-
         let mut committed = false;
-        if let Some(key) = params.api_key {
+        for (slot, key) in changes {
+            let Some(key) = key else { continue };
             if key.trim().is_empty() {
-                self.clear_credential_slot_with_configuration(
-                    store,
-                    configuration.clone(),
-                    CredentialSlot::Qwen,
-                )?;
+                self.clear_credential_slot_with_configuration(store, configuration, slot)?;
             } else {
-                self.save_credential_slot(
-                    store,
-                    configuration.clone(),
-                    CredentialSlot::Qwen,
-                    key.trim(),
-                )?;
+                self.save_credential_slot(store, configuration, slot, key.trim())?;
             }
             configuration = store.state().provider.clone();
-            committed = true;
-        }
-        if let Some(ds_key) = params.deepseek_api_key {
-            if ds_key.trim().is_empty() {
-                self.clear_credential_slot_with_configuration(
-                    store,
-                    configuration.clone(),
-                    CredentialSlot::DeepSeek,
-                )?;
-            } else {
-                self.save_credential_slot(
-                    store,
-                    configuration.clone(),
-                    CredentialSlot::DeepSeek,
-                    ds_key.trim(),
-                )?;
-            }
             committed = true;
         }
         if !committed {
@@ -593,14 +573,10 @@ impl ProcessingHub {
             self.discard_pending(store, &candidate);
             return Err(STORAGE_ERROR.into());
         }
-        let binding = match slot {
-            CredentialSlot::Qwen => &mut configuration.credential,
-            CredentialSlot::DeepSeek => &mut configuration.deepseek_credential,
-        };
-        if let CredentialBinding::Saved(previous) = binding {
-            configuration.retired_credentials.push(previous.clone());
-        }
-        *binding = CredentialBinding::Saved(candidate.clone());
+        slot.replace(
+            &mut configuration,
+            CredentialBinding::Saved(candidate.clone()),
+        );
         configuration.pending_credentials = store
             .state()
             .provider
@@ -650,6 +626,7 @@ impl ProcessingHub {
         let slot = match provider.map(str::trim) {
             None | Some("") | Some("qwen") => CredentialSlot::Qwen,
             Some("deepseek") => CredentialSlot::DeepSeek,
+            Some("doubao") => CredentialSlot::Doubao,
             _ => return Err("无法识别要清除的服务商凭据".into()),
         };
         self.clear_credential_slot_with_configuration(
@@ -661,6 +638,7 @@ impl ProcessingHub {
         Ok(match slot {
             CredentialSlot::Qwen => "Qwen 凭据已清除，旧版密钥不会再次恢复。",
             CredentialSlot::DeepSeek => "DeepSeek 凭据已清除。",
+            CredentialSlot::Doubao => "Doubao 凭据已清除。",
         })
     }
 
@@ -670,14 +648,7 @@ impl ProcessingHub {
         mut configuration: ProviderConfiguration,
         slot: CredentialSlot,
     ) -> Result<(), String> {
-        let binding = match slot {
-            CredentialSlot::Qwen => &mut configuration.credential,
-            CredentialSlot::DeepSeek => &mut configuration.deepseek_credential,
-        };
-        if let CredentialBinding::Saved(reference) = binding {
-            configuration.retired_credentials.push(reference.clone());
-        }
-        *binding = CredentialBinding::Cleared;
+        slot.replace(&mut configuration, CredentialBinding::Cleared);
         self.commit_provider(store, |w| w.configure_provider(configuration))?;
         self.settings.set_slot(slot, CredentialSlotState::Cleared);
         Ok(())

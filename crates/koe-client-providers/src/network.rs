@@ -74,6 +74,8 @@ pub enum AsrTransportMode {
     DashScopeFiletransHttp,
     /// DeepSeek official multipart WAV upload (`POST /v1/tools/asr`, auto silence-split <= 110s).
     DeepSeekHttp,
+    /// Volcengine synchronous recording recognition.
+    DoubaoFlashHttp,
 }
 
 /// Per-request connection settings. Credentials are never read from disk or the environment.
@@ -98,6 +100,15 @@ impl ProviderConfig {
             thinking: None,
             asr_mode: AsrTransportMode::DashScopeWebSocket,
             vocabulary: Vec::new(),
+        }
+    }
+
+    /// Stable transcript attribution for the transport actually submitted.
+    pub const fn asr_source(&self) -> &'static str {
+        match self.asr_mode {
+            AsrTransportMode::DoubaoFlashHttp => "doubao",
+            AsrTransportMode::DeepSeekHttp => "deepseek",
+            _ => "dashscope",
         }
     }
 
@@ -517,7 +528,17 @@ fn validate(request: &ProviderRequest) -> Result<(), String> {
                     max_pcm_bytes / (1024 * 1024)
                 ));
             }
+            use koe_engine::product::CloudAsrProvider;
+            let provider = match request.config.asr_mode {
+                AsrTransportMode::DoubaoFlashHttp => CloudAsrProvider::Doubao,
+                AsrTransportMode::DeepSeekHttp => CloudAsrProvider::DeepSeek,
+                _ => CloudAsrProvider::Qwen,
+            };
+            if !provider.accepts_route(&request.config.endpoint, &request.config.model) {
+                return Err("语音服务商、模型和地址不匹配".into());
+            }
             match request.config.asr_mode {
+                AsrTransportMode::DoubaoFlashHttp => ("https", "http", true),
                 AsrTransportMode::DashScopeWebSocket => ("wss", "ws", true),
                 AsrTransportMode::DashScopeFlashHttp | AsrTransportMode::DashScopeFiletransHttp => {
                     ("https", "http", true)
@@ -674,7 +695,10 @@ fn remap_transcript_segments(plan: &SilenceSqueezePlan, segments: &mut [Transcri
 }
 
 const fn should_squeeze_cloud_pcm16(mode: AsrTransportMode) -> bool {
-    !matches!(mode, AsrTransportMode::DashScopeFiletransHttp)
+    !matches!(
+        mode,
+        AsrTransportMode::DashScopeFiletransHttp | AsrTransportMode::DoubaoFlashHttp
+    )
 }
 
 async fn execute(config: ProviderConfig, task: ProviderTask) -> Result<ProviderOutput, String> {
@@ -693,6 +717,9 @@ async fn execute(config: ProviderConfig, task: ProviderTask) -> Result<ProviderO
                 }
                 AsrTransportMode::DashScopeFiletransHttp => {
                     http_asr::transcribe_qwen_filetrans(&config, pcm16).await?
+                }
+                AsrTransportMode::DoubaoFlashHttp => {
+                    http_asr::transcribe_doubao(&config, pcm16).await?
                 }
                 AsrTransportMode::DeepSeekHttp => {
                     http_asr::transcribe_deepseek(&config, pcm16).await?
@@ -858,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn should_squeeze_cloud_pcm16_bypasses_only_dashscope_filetrans() {
+    fn should_squeeze_cloud_pcm16_bypasses_diarized_recording_services() {
         assert!(!should_squeeze_cloud_pcm16(
             AsrTransportMode::DashScopeFiletransHttp
         ));

@@ -27,6 +27,9 @@ struct IOSSpeechModeNotice: View {
     }
 
     private var nonRealtimeWarning: String? {
+        if draft.asrProvider == "doubao" {
+            return catalog.doubaoAsrModels.first { $0.id == draft.doubaoAsrModel }?.nonRealtimeWarning
+        }
         if draft.asrProvider == "deepseek" {
             return "DeepSeek 语音在录音结束后转写，不提供实时字幕。单段最长 120 秒，长录音按静音点切段。"
         }

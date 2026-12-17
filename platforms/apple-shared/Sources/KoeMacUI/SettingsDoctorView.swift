@@ -86,6 +86,7 @@ public struct SettingsDoctorView: View {
         .onDisappear {
             draft.qwenApiKey = ""
             draft.deepseekApiKey = ""
+            draft.doubaoApiKey = ""
         }
     }
 
@@ -154,6 +155,8 @@ public struct SettingsDoctorView: View {
 
     private func summaryLine(speech: SpeechSnapshot) -> String {
         let asrText: String = switch speech.engine {
+        case "cloud" where draft.asrProvider == "doubao":
+            "豆包 ASR（\(draft.doubaoAsrModel)）"
         case "cloud":
             draft.asrProvider == "deepseek"
                 ? "DeepSeek ASR（/v1/tools/asr）"
@@ -177,6 +180,7 @@ public struct SettingsDoctorView: View {
         if store.navigation.effectiveError == nil {
             draft.qwenApiKey = ""
             draft.deepseekApiKey = ""
+            draft.doubaoApiKey = ""
         }
     }
 }

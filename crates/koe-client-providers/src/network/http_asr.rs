@@ -309,6 +309,127 @@ async fn prepare_oss_upload(
     })
 }
 
+const DOUBAO_BODY_LIMIT: usize = 10 * 1024 * 1024;
+
+fn doubao_body(vocabulary: &[String]) -> Value {
+    let mut body = json!({"user":{"uid":"koe"},"audio":{"data":""},"request":{
+        "model_name":"bigmodel","enable_itn":true,"enable_punc":true,"enable_ddc":true,
+        "enable_speaker_info":true,"show_utterances":true
+    }});
+    if !vocabulary.is_empty() {
+        let words: Vec<_> = vocabulary.iter().map(|word| json!({"word":word})).collect();
+        body["request"]["corpus"] = json!({"context":json!({"hotwords":words}).to_string()});
+    }
+    body
+}
+
+fn doubao_segments(
+    bytes: &[u8],
+    offset: u64,
+    keep_speakers: bool,
+) -> Result<Vec<TranscriptSegment>, String> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| "豆包响应格式无效")?;
+    let items = value["result"]["utterances"]
+        .as_array()
+        .ok_or("豆包响应缺少分句")?;
+    let mut segments = Vec::new();
+    for item in items {
+        let text = item["text"].as_str().ok_or("豆包分句缺少文本")?.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let start = item["start_time"].as_u64().ok_or("豆包分句缺少开始时间")?;
+        let end = item["end_time"].as_u64().ok_or("豆包分句缺少结束时间")?;
+        let speaker = match &item["additions"]["speaker"] {
+            Value::String(id) if keep_speakers && !id.trim().is_empty() => {
+                Some(format!("说话人 {id}"))
+            }
+            Value::Number(id) if keep_speakers => Some(format!("说话人 {id}")),
+            _ => None,
+        };
+        segments.push(TranscriptSegment {
+            start_ms: offset.saturating_add(start),
+            end_ms: offset.saturating_add(end.max(start)),
+            text: text.into(),
+            speaker,
+        });
+    }
+    Ok(segments)
+}
+
+pub(super) async fn transcribe_doubao(
+    config: &ProviderConfig,
+    mut pcm16: Vec<u8>,
+) -> Result<ProviderOutput, String> {
+    let client = build_http_client()?;
+    let template = doubao_body(&config.vocabulary);
+    let overhead = template.to_string().len();
+    // Base64 encodes each three WAV bytes into four JSON-safe characters.
+    let limit = ((DOUBAO_BODY_LIMIT.saturating_sub(overhead) / 4 * 3).saturating_sub(44)) & !1;
+    if limit < BYTES_PER_SEC {
+        return Err("豆包热词超过请求限制".into());
+    }
+    let single = pcm16.len() <= limit;
+    let mut remaining = MAX_RESPONSE_BYTES;
+    let mut segments = Vec::new();
+    let mut offset = 0;
+    while offset < pcm16.len() {
+        let mut body = template.clone();
+        let (pcm, end, payload) = map_blocking_result(
+            tokio::task::spawn_blocking(move || {
+                let end = if pcm16.len() - offset <= limit {
+                    pcm16.len()
+                } else {
+                    find_quietest_cut(&pcm16, offset + limit * 9 / 10, offset + limit)
+                };
+                body["audio"]["data"] =
+                    Value::String(encode_base64(&pcm16_to_wav(&pcm16[offset..end])?));
+                let payload = serde_json::to_vec(&body).map_err(|_| "豆包请求编码失败")?;
+                if payload.len() > DOUBAO_BODY_LIMIT {
+                    return Err("豆包请求超过大小限制".into());
+                }
+                Ok((pcm16, end, payload))
+            })
+            .await,
+        )?;
+        pcm16 = pcm;
+        let mut req = client
+            .post(&config.endpoint)
+            .header("Content-Type", "application/json")
+            .header("X-Api-Resource-Id", &config.model)
+            .header("X-Api-Request-Id", uuid::Uuid::new_v4().to_string())
+            .header("X-Api-Sequence", "-1")
+            .body(payload);
+        if let Some((app, access)) = config.api_key.split_once(':') {
+            if app.trim().is_empty() || access.trim().is_empty() {
+                return Err("请检查豆包凭据".into());
+            }
+            req = req
+                .header("X-Api-App-Key", app)
+                .header("X-Api-Access-Key", access);
+        } else if !config.api_key.is_empty() {
+            req = req.header("X-Api-Key", &config.api_key);
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|_| "豆包语音请求失败，未自动重试")?;
+        if !response.status().is_success()
+            || response
+                .headers()
+                .get("X-Api-Status-Code")
+                .is_none_or(|v| v != "20000000")
+        {
+            return Err("豆包语音识别失败，请检查凭据和资源权限".into());
+        }
+        let bytes = read_bounded_bytes(response, remaining).await?;
+        remaining -= bytes.len();
+        segments.extend(doubao_segments(&bytes, pcm_byte_ms(offset), single)?);
+        offset = end;
+    }
+    Ok(ProviderOutput::Transcript { segments })
+}
+
 pub(super) async fn transcribe_deepseek(
     config: &ProviderConfig,
     mut pcm16: Vec<u8>,
@@ -1407,6 +1528,96 @@ mod tests {
         {
             assert_eq!(seg.start_ms, expected_start, "utterance {idx} start drifted");
             assert_eq!(seg.end_ms, expected_end, "utterance {idx} end drifted");
+        }
+    }
+
+    #[test]
+    fn doubao_flash_headers_status_and_unsqueezed_chunks() {
+        use crate::network::{
+            AsrTransportMode, ProviderLane, ProviderPool, ProviderRequest, ProviderTask,
+        };
+        use std::io::Write;
+        for (key, status, count) in [
+            ("single", "20000000", 1),
+            ("app:access", "20000000", 2),
+            ("single", "40000000", 1),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}/flash", listener.local_addr().unwrap());
+            let pcm16 = if count == 2 {
+                five_minute_35_percent_speech_pcm16().0
+            } else {
+                vec![0; 32000]
+            };
+            let expected = pcm16.len();
+            let server = std::thread::spawn(move || {
+                let mut offsets = Vec::new();
+                let mut total = 0;
+                for _ in 0..count {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let (head, body) = read_http_request(&mut stream);
+                    let h = head.to_ascii_lowercase();
+                    assert!(h.contains("x-api-resource-id: volc.bigasr.auc_turbo"));
+                    assert!(h.contains("x-api-request-id: ") && h.contains("x-api-sequence: -1"));
+                    assert_eq!(h.contains("x-api-key: single"), key == "single");
+                    assert_eq!(h.contains("x-api-app-key: app"), key != "single");
+                    assert_eq!(h.contains("x-api-access-key: access"), key != "single");
+                    assert!(body.len() <= 10 * 1024 * 1024);
+                    let req: Value = serde_json::from_slice(&body).unwrap();
+                    assert!(req["request"]["corpus"]["context"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Koe"));
+                    assert_eq!(req["request"]["enable_speaker_info"], true);
+                    let data = req["audio"]["data"].as_str().unwrap();
+                    offsets.push(pcm_byte_ms(total));
+                    total +=
+                        data.len() / 4 * 3 - (data.len() - data.trim_end_matches('=').len()) - 44;
+                    let resp=json!({"result":{"utterances":[{"start_time":5,"end_time":20,"text":"hello","additions":{"speaker":"2"}}]}}).to_string();
+                    write!(stream,"HTTP/1.1 200 OK\r\nX-Api-Status-Code: {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",resp.len()).unwrap();
+                }
+                assert_eq!(total, expected);
+                offsets
+            });
+            let mut pool = ProviderPool::new().unwrap();
+            pool.submit(
+                ProviderLane::Audio,
+                ProviderRequest {
+                    operation_id: 1,
+                    record_id: "db".into(),
+                    config: ProviderConfig::new(
+                        endpoint,
+                        "volc.bigasr.auc_turbo".into(),
+                        key.into(),
+                    )
+                    .with_asr_mode(AsrTransportMode::DoubaoFlashHttp)
+                    .with_vocabulary(&["Koe".into()]),
+                    task: ProviderTask::TranscribePcm16 { pcm16 },
+                    timeout: Duration::from_secs(15),
+                },
+            )
+            .unwrap();
+            let result = wait_http_pool(&mut pool).result;
+            if status != "20000000" {
+                assert!(result.is_err());
+                server.join().unwrap();
+                continue;
+            }
+            let ProviderOutput::Transcript { segments } = result.unwrap() else {
+                panic!()
+            };
+            assert_eq!(segments.len(), count);
+            for (seg, offset) in segments.iter().zip(server.join().unwrap()) {
+                assert_eq!((seg.start_ms, seg.end_ms), (offset + 5, offset + 20));
+                assert_eq!(
+                    seg.speaker.as_deref(),
+                    if count == 1 {
+                        Some("说话人 2")
+                    } else {
+                        None
+                    }
+                );
+            }
         }
     }
 }

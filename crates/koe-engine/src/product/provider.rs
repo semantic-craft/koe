@@ -1,5 +1,11 @@
 use super::{ProductError, ProductWorkspace};
 
+/// Volcengine Flash HTTP recognition endpoint.
+pub const DEFAULT_DOUBAO_ASR_URL: &str =
+    "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash";
+/// Default Volcengine recognition resource.
+pub const DEFAULT_DOUBAO_ASR_MODEL: &str = "volc.bigasr.auc_turbo";
+
 /// Default DashScope host name when no Qwen Beijing workspace ID is set.
 pub const DEFAULT_QWEN_HOST: &str = "dashscope.aliyuncs.com";
 /// Host suffix appended to a Qwen Beijing workspace ID.
@@ -72,6 +78,12 @@ pub struct LlmModelOption {
 /// Authoritative provider model catalog and default endpoint metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderCatalog {
+    /// Volcengine HTTP resources.
+    pub doubao_asr_models: &'static [QwenAsrModelOption],
+    /// Volcengine default endpoint.
+    pub default_doubao_asr_endpoint: &'static str,
+    /// Volcengine default resource.
+    pub default_doubao_asr_model: &'static str,
     /// Supported Qwen cloud ASR model options.
     pub qwen_asr_models: &'static [QwenAsrModelOption],
     /// Supported DeepSeek official LLM model options.
@@ -89,6 +101,32 @@ pub struct ProviderCatalog {
     /// Default DeepSeek LLM model identifier.
     pub default_deepseek_llm_model: &'static str,
 }
+
+/// Non-streaming Doubao recognition resources.
+pub const DOUBAO_ASR_MODELS: &[QwenAsrModelOption] = &[
+    QwenAsrModelOption {
+        id: DEFAULT_DOUBAO_ASR_MODEL,
+        note: "Flash 极速版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
+        badge: Some("默认"),
+        is_realtime: false,
+        endpoint_label: "豆包录音文件识别（HTTP）",
+        path: "/api/v3/auc/bigmodel/recognize/flash",
+        non_realtime_warning: Some(
+            "录音结束后转写，不提供实时字幕。分段上传时不跨段识别同一说话人。",
+        ),
+    },
+    QwenAsrModelOption {
+        id: "volc.seedasr.auc",
+        note: "Seed-ASR 2.0 大模型版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
+        badge: None,
+        is_realtime: false,
+        endpoint_label: "豆包录音文件识别（HTTP）",
+        path: "/api/v3/auc/bigmodel/recognize/flash",
+        non_realtime_warning: Some(
+            "录音结束后转写，不提供实时字幕。分段上传时不跨段识别同一说话人。",
+        ),
+    },
+];
 
 /// Canonical Qwen cloud ASR model options shared across all hosts.
 pub const QWEN_ASR_MODELS: &[QwenAsrModelOption] = &[
@@ -154,6 +192,9 @@ pub const DEEPSEEK_LLM_MODELS: &[LlmModelOption] = &[
 
 /// Canonical provider catalog projected to native hosts.
 pub const PROVIDER_CATALOG: ProviderCatalog = ProviderCatalog {
+    doubao_asr_models: DOUBAO_ASR_MODELS,
+    default_doubao_asr_endpoint: DEFAULT_DOUBAO_ASR_URL,
+    default_doubao_asr_model: DEFAULT_DOUBAO_ASR_MODEL,
     qwen_asr_models: QWEN_ASR_MODELS,
     deepseek_llm_models: DEEPSEEK_LLM_MODELS,
     default_qwen_host: DEFAULT_QWEN_HOST,
@@ -197,11 +238,71 @@ pub enum CloudAsrProvider {
     Qwen,
     /// DeepSeek official `/v1/tools/asr` HTTP service.
     DeepSeek,
+    /// Volcengine recording recognition.
+    Doubao,
 }
 impl CloudAsrProvider {
+    /// Default resource when changing speech provider.
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            Self::Qwen => DEFAULT_ASR_MODEL,
+            Self::DeepSeek => "",
+            Self::Doubao => DEFAULT_DOUBAO_ASR_MODEL,
+        }
+    }
+
+    /// Returns the known ASR service for a vendor host, leaving custom endpoints unclassified.
+    pub fn endpoint_owner(endpoint: &str) -> Option<Self> {
+        let host = endpoint_host(endpoint)?
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        match host.as_str() {
+            "openspeech.bytedance.com" => Some(Self::Doubao),
+            "api.deepseek.com" => Some(Self::DeepSeek),
+            _ if host.ends_with(".maas.aliyuncs.com")
+                || (host.starts_with("dashscope") && host.ends_with(".aliyuncs.com")) =>
+            {
+                Some(Self::Qwen)
+            }
+            _ => None,
+        }
+    }
+
+    /// Checks known vendor ownership independently of transport syntax validation.
+    pub fn accepts_route(self, endpoint: &str, model: &str) -> bool {
+        let Some(host) = endpoint_host(endpoint) else {
+            return false;
+        };
+        // Reject alternate authority spellings before the HTTP URL parser normalizes them.
+        if !host.is_ascii() || host.contains(['%', '\\']) {
+            return false;
+        }
+        if Self::endpoint_owner(endpoint).is_some_and(|owner| owner != self) {
+            return false;
+        }
+        if self == Self::Doubao {
+            let authority = endpoint
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split('/').next())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            return DOUBAO_ASR_MODELS.iter().any(|m| m.id == model)
+                && (is_loopback_http_endpoint(endpoint)
+                    || (validate_provider_endpoint(endpoint, &["https"]).is_ok()
+                        && matches!(
+                            authority.as_str(),
+                            "openspeech.bytedance.com" | "openspeech.bytedance.com:443"
+                        )));
+        }
+        !model.starts_with("volc.")
+            && (self != Self::DeepSeek
+                || validate_provider_endpoint(endpoint, &["https", "http"]).is_ok())
+    }
+
     /// Stable persisted and host-facing identifier.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Doubao => "doubao",
             Self::Qwen => "qwen",
             Self::DeepSeek => "deepseek",
         }
@@ -209,6 +310,7 @@ impl CloudAsrProvider {
     /// Parses a persisted or host-supplied provider identifier.
     pub fn parse(value: &str) -> Option<Self> {
         match value.trim() {
+            "doubao" => Some(Self::Doubao),
             "qwen" => Some(Self::Qwen),
             "deepseek" => Some(Self::DeepSeek),
             _ => None,
@@ -286,7 +388,7 @@ pub struct ProviderConfiguration {
     pub speech_engine: SpeechEngine,
     /// Selected cloud ASR provider when `speech_engine == SpeechEngine::Cloud`.
     pub asr_provider: CloudAsrProvider,
-    /// Selected cloud ASR model identifier (used by Qwen; empty or informational for DeepSeek).
+    /// Qwen model or Doubao resource identifier. DeepSeek ignores this field.
     pub asr_model: String,
     /// Selected LLM provider for minutes and Q&A.
     pub llm_provider: LlmProvider,
@@ -304,10 +406,12 @@ pub struct ProviderConfiguration {
     pub credential: CredentialBinding,
     /// Reference to the independent DeepSeek credential; never the credential itself.
     pub deepseek_credential: CredentialBinding,
+    /// Independent Volcengine secure item.
+    pub doubao_credential: CredentialBinding,
     /// Superseded items awaiting confirmed deletion.
     pub retired_credentials: Vec<String>,
     /// References recorded before their secure item is created. Each is either
-    /// promoted to `credential` / `deepseek_credential` or deleted; a crash leaves it for reclamation.
+    /// promoted to its slot or deleted; a crash leaves it for reclamation.
     pub pending_credentials: Vec<String>,
     /// Persisted normalized hot-word vocabulary terms injected into meeting-minutes prompts.
     pub minutes_vocabulary: Vec<String>,
@@ -327,6 +431,7 @@ impl Default for ProviderConfiguration {
             chat_endpoint: DEFAULT_DEEPSEEK_CHAT_URL.into(),
             credential: CredentialBinding::Uninitialized,
             deepseek_credential: CredentialBinding::Uninitialized,
+            doubao_credential: CredentialBinding::Uninitialized,
             retired_credentials: Vec::new(),
             pending_credentials: Vec::new(),
             minutes_vocabulary: Vec::new(),
@@ -353,6 +458,7 @@ impl ProviderConfiguration {
         workspace_id: &str,
     ) -> String {
         match provider {
+            CloudAsrProvider::Doubao => DEFAULT_DOUBAO_ASR_URL.into(),
             CloudAsrProvider::DeepSeek => DEFAULT_DEEPSEEK_ASR_URL.into(),
             CloudAsrProvider::Qwen => {
                 let host = Self::qwen_host(workspace_id);
@@ -379,6 +485,9 @@ impl ProviderConfiguration {
     #[must_use]
     pub fn infer_asr_provider(endpoint: &str) -> CloudAsrProvider {
         match endpoint_host(endpoint) {
+            Some(host) if host.eq_ignore_ascii_case("openspeech.bytedance.com") => {
+                CloudAsrProvider::Doubao
+            }
             Some(host) if host.eq_ignore_ascii_case("api.deepseek.com") => {
                 CloudAsrProvider::DeepSeek
             }
@@ -432,10 +541,22 @@ impl ProviderConfiguration {
     /// Validates non-sensitive metadata before persistence or restoration.
     pub fn validate(&self) -> Result<(), ProductError> {
         let pending = &self.pending_credentials;
-        let same_saved_ref = matches!(
-            (&self.credential, &self.deepseek_credential),
-            (CredentialBinding::Saved(a), CredentialBinding::Saved(b)) if a == b
-        );
+        let mut active = std::collections::BTreeSet::new();
+        for binding in [
+            &self.credential,
+            &self.deepseek_credential,
+            &self.doubao_credential,
+        ] {
+            if let CredentialBinding::Saved(reference) = binding {
+                if !valid_reference(reference)
+                    || !active.insert(reference)
+                    || pending.contains(reference)
+                    || self.retired_credentials.contains(reference)
+                {
+                    return Err(ProductError::InvalidConfiguration);
+                }
+            }
+        }
         let valid_ws_id = self.qwen_workspace_id.len() <= 128
             && self
                 .qwen_workspace_id
@@ -454,9 +575,10 @@ impl ProviderConfiguration {
             || validate_provider_endpoint(&self.chat_endpoint, &["https", "http"]).is_err()
             || self.retired_credentials.len() > 64
             || self.retired_credentials.iter().any(|s| !valid_reference(s))
-            || matches!(&self.credential, CredentialBinding::Saved(s) if !valid_reference(s) || self.retired_credentials.contains(s) || pending.contains(s))
-            || matches!(&self.deepseek_credential, CredentialBinding::Saved(s) if !valid_reference(s) || self.retired_credentials.contains(s) || pending.contains(s))
-            || same_saved_ref
+            || !self
+                .asr_provider
+                .accepts_route(&self.asr_endpoint, &self.asr_model)
+            || pending.iter().any(|r| self.retired_credentials.contains(r))
             || pending.len() > 64
             || pending
                 .iter()
@@ -723,6 +845,23 @@ impl ProductWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doubao_references_must_be_exclusive_and_live() {
+        let mut config = ProviderConfiguration {
+            credential: CredentialBinding::Saved("first".into()),
+            deepseek_credential: CredentialBinding::Saved("second".into()),
+            pending_credentials: vec!["pending".into()],
+            retired_credentials: vec!["retired".into()],
+            ..Default::default()
+        };
+        for reference in ["first", "second", "pending", "retired"] {
+            config.doubao_credential = CredentialBinding::Saved(reference.into());
+            assert!(config.validate().is_err());
+        }
+        config.doubao_credential = CredentialBinding::Saved("third".into());
+        assert!(config.validate().is_ok());
+    }
 
     #[test]
     fn provider_inference_matches_authority_host_only() {

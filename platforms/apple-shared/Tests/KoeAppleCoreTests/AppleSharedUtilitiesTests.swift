@@ -88,6 +88,22 @@ private final class MockKeychainBackend: AppleKeychainBackend {
 
 @Suite("AppleCredentialStore, ExportFilenameSanitizer, HostAudioInputDescriptor, and ProviderSnapshot")
 struct AppleSharedUtilitiesTests {
+    @Test func doubaoCatalogRoundTrip() throws {
+        let provider = try JSONDecoder().decode(ProviderSnapshot.self, from: Data("""
+        {"configured":false,"model":"deepseek-flash","doubaoCredentialState":"ready",
+         "asrProvider":"doubao","asrModel":"volc.seedasr.auc"}
+        """.utf8))
+        #expect(provider.doubaoCredentialState == "ready")
+        var draft = ModelSettingsDraft()
+        draft.sync(from: provider)
+        #expect(draft.selectedAsrModel == "volc.seedasr.auc")
+        #expect(draft.computedDefaultAsrEndpoint().hasPrefix("https://openspeech.bytedance.com/"))
+        let data = try JSONEncoder().encode(provider.effectiveCatalog)
+        let catalog = try JSONDecoder().decode(ProviderCatalogSnapshot.self, from: data)
+        #expect(catalog.doubaoAsrModels.count == 2)
+        #expect(catalog.defaultDoubaoAsrModel == "volc.bigasr.auc_turbo")
+    }
+
     @Test("AppleCredentialStore isolated and environment modes enforce strict references and allow rewriting deleted references")
     func credentialStoreIsolatedAndEnvironmentMatrix() throws {
         let isolated = AppleCredentialStore(mode: .isolated)
@@ -135,6 +151,11 @@ struct AppleSharedUtilitiesTests {
         #expect(envMode == .environment(qwen: "sk-qwen-env", deepseek: "sk-ds-env"))
 
         let envStore = AppleCredentialStore(mode: envMode)
+        let dbRef = try #require(try envStore.perform(operation: 5, reference: "doubao", value: "sk-qwen-env"))
+        #expect(dbRef.hasPrefix("isolated-doubao-"))
+        #expect(try envStore.perform(operation: 0, reference: dbRef, value: "") == nil)
+        #expect(try envStore.perform(operation: 1, reference: dbRef, value: "fixture") == dbRef)
+        #expect(try envStore.perform(operation: 0, reference: dbRef, value: "") == "fixture")
         let qwenRef = try #require(try envStore.perform(operation: 5, reference: "qwen", value: "sk-qwen-env"))
         #expect(qwenRef.hasPrefix("isolated-environment-qwen-"))
         #expect(try envStore.perform(operation: 0, reference: qwenRef, value: "") == "sk-qwen-env")
