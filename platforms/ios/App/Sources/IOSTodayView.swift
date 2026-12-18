@@ -3,6 +3,7 @@ import SwiftUI
 
 struct IOSTodayView: View {
     let store: HostSessionStore
+    @Environment(DjiStagedVolumeImporter.self) private var importer: DjiStagedVolumeImporter?
     let onOpenWorkspace: (IOSModeWorkspaceRoute) -> Void
 
     var body: some View {
@@ -13,6 +14,9 @@ struct IOSTodayView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 headerSection(today)
+                if let importer, importer.rememberedCount > 0 || importer.busy || !importer.message.isEmpty {
+                    IOSDjiImportShortcut(importer: importer)
+                }
                 IOSQuickNoteComposer(store: store)
                 VStack(spacing: 12) {
                     ForEach(cards) { card in

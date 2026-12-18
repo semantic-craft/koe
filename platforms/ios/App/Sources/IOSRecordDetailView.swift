@@ -109,6 +109,7 @@ struct IOSRecordDetailView: View {
                 }
             }
 
+            IOSDjiPlaybackLanes(store: store, recordId: recordId)
             IOSPlayerBarView(store: store, recordId: recordId)
         }
         .sheet(item: $edit) {
@@ -414,6 +415,44 @@ struct IOSRecordDetailView: View {
                     }
                 }
             }
+        }
+    }
+}
+
+struct IOSDjiPlaybackLanes: View {
+    let store: HostSessionStore
+    let recordId: String
+
+    var body: some View {
+        let playback = store.playback
+        if playback.recordId == recordId, store.navigation.detailId == recordId,
+           playback.lanes.contains(where: { $0.id == "dji_tx1" || $0.id == "dji_tx2" || $0.id.hasPrefix("dji_backup") }) {
+            VStack(alignment: .leading, spacing: 4) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(playback.lanes) { lane in
+                            IOSFilterChip(lane.label, selected: playback.lane == lane.id) {
+                                guard lane.available, store.playback.recordId == recordId,
+                                      store.navigation.detailId == recordId else { return }
+                                store.send(.selectPlaybackLane(lane: lane.id))
+                            }
+                            .disabled(!lane.available)
+                            .accessibilityIdentifier("lane-\(lane.id)")
+                        }
+                    }
+                }
+                ForEach(playback.lanes) { lane in
+                    if let note = lane.interruption, !note.isEmpty {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text(lane.label).font(IOSFonts.captionSemibold)
+                            Text(note).font(IOSFonts.caption)
+                        }
+                        .foregroundStyle(IOSColors.textSecondary)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
         }
     }
 }

@@ -46,6 +46,7 @@ struct KoeiOSApp: App {
             IOSRootTabView(store: session.store)
                 .modifier(IOSFileExportPresentation(actions: session.fileActions))
                 .environment(session.fileActions)
+                .environment(session.coordinator.djiVolumeImporter)
                 .onChange(of: scenePhase, initial: true) { _, nextPhase in
                     session.coordinator.setScenePhase(nextPhase)
                 }
