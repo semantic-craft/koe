@@ -1,4 +1,4 @@
-appId: com.semanticcraft.koe
+appId: com.semanticcraft.koe.debug
 ---
 - extendedWaitUntil:
     visible: "KOE_ANDROID_INTENTIONAL_FAIL_PROBE_DO_NOT_EXIST"

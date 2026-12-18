@@ -101,6 +101,11 @@ class RunMobileE2ETest(unittest.TestCase):
             self.assertTrue(live_cmd[0].endswith('platforms/android/verify-emulator.sh'))
             self.assertIn('--with-audio', live_cmd)
             self.assertIn(str(apk_path.resolve()), live_cmd)
+            self.assertEqual(live_cmd[live_cmd.index('--app-package') + 1], 'com.semanticcraft.koe.debug')
+            self.assertEqual(
+                live_cmd[live_cmd.index('--app-activity') + 1],
+                'com.semanticcraft.koe.debug/com.semanticcraft.koe.MainActivity',
+            )
             self.assertIn('--grant-permission', live_cmd)
             self.assertIn('android.permission.RECORD_AUDIO', live_cmd)
             self.assertTrue(live_cmd[live_cmd.index('--flow') + 1].endswith('e2e-design-purpose-android.yaml'))
