@@ -95,6 +95,67 @@ class MobileWorkflowTest {
         }
     }
 
+    @Test fun queuedHighlightPlayCannotStartFallbackRecordAfterTrash() {
+        checkQueuedHighlightPlay("trash_record", "B") { click("移入回收站") }
+    }
+
+    @Test fun queuedHighlightPlayCannotOverrideNewSeekOnSameRecord() {
+        checkQueuedHighlightPlay("seek", detail.id) { it.send(HostCommand.Seek(12000L)) }
+    }
+
+    private fun checkQueuedHighlightPlay(intervening: String, nextId: String, enqueue: (HostSessionStore) -> Unit) {
+        val pending = ArrayDeque<Runnable>()
+        bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture)
+        val store = HostSessionStore("/tmp/koe-queued-highlight", bridge = bridge, commandExecutor = { pending.add(it) },
+            snapshotDecoder = { json ->
+                val snapshot = HostJson.json.decodeFromString<HostSnapshot>(json)
+                val command = bridge.dispatchedCommands.lastOrNull()?.get("type")?.jsonPrimitive?.content
+                if (command != intervening) snapshot else snapshot.copy(
+                    selectedRecordId = nextId, detail = detail.copy(id = nextId),
+                    playback = snapshot.playback.copy(recordId = nextId, requestId = fixture.playback.requestId + 1),
+                )
+            })
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        tap("record-detail-highlight-chip-seg-2")
+        enqueue(store)
+        ui.runOnIdle {
+            assertEquals(2, pending.size)
+            pending.removeFirst().run() // OpenSource, then let the continuation enqueue playback.
+        }
+        ui.runOnIdle {
+            assertEquals(2, pending.size)
+            pending.removeFirst().run()
+            assertEquals(nextId, store.recordDetail.value.detail?.id)
+            assertEquals(nextId, store.playback.value.recordId)
+            assertEquals(fixture.playback.requestId + 1, store.playback.value.requestId)
+            assertTrue(store.navigation.value.hasPlayableDetailAsset)
+            assertFalse(store.playback.value.isPlaying)
+            pending.removeFirst().run() // No recomposition between the new snapshot and queued play.
+        }
+        assertTrue(pending.isEmpty())
+        assertEquals(listOf("open_source", intervening), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
+    }
+
+    @Test fun queuedHighlightPlayExpiresOnAnotherTapBeforeDispatch() {
+        val pending = ArrayDeque<Runnable>()
+        bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture)
+        val store = HostSessionStore("/tmp/koe-queued-repeat", bridge = bridge, commandExecutor = { pending.add(it) })
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        tap("record-detail-highlight-chip-seg-2")
+        ui.runOnIdle { pending.removeFirst().run() }
+        ui.runOnIdle { assertEquals(1, pending.size) }
+        tap("record-detail-highlight-chip-seg-2")
+        ui.runOnIdle {
+            assertEquals(2, pending.size)
+            pending.removeFirst().run()
+            assertEquals(1, bridge.dispatchedCommands.size)
+            pending.removeFirst().run()
+        }
+        ui.runOnIdle { pending.removeFirst().run() }
+        assertEquals(listOf("open_source", "open_source", "playback"), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
+        assertTrue(pending.isEmpty())
+    }
+
     @Test fun pendingHighlightCannotPlayTheNextRecord() {
         val pending = ArrayDeque<Runnable>()
         bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture)

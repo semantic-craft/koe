@@ -66,6 +66,7 @@ import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
 import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -101,9 +102,13 @@ fun RecordDetailScreen(
     val scope = rememberCoroutineScope()
     var selectedTab by rememberSaveable(recordId) { mutableStateOf(DetailTab.SUMMARY) }
 
+    val highlightToken = remember { AtomicLong(0L) }
     var highlightJump by remember(recordId) { mutableStateOf<Job?>(null) }
     DisposableEffect(recordId) {
-        onDispose { highlightJump?.cancel() }
+        onDispose {
+            highlightToken.incrementAndGet()
+            highlightJump?.cancel()
+        }
     }
 
     LaunchedEffect(recordId) {
@@ -134,16 +139,18 @@ fun RecordDetailScreen(
         if (source.recordId != recordId) return
         val index = detail?.transcriptItemIndex(source.segmentId) ?: return
         val segment = detail.segments.first { it.id == source.segmentId }
+        val token = highlightToken.incrementAndGet()
         highlightJump?.cancel()
         highlightJump = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            if (store.sendReturningErrorAsync(HostCommand.OpenSource(recordId, source.segmentId)) != null) return@launch
-            if (store.recordDetail.value.detail?.id != recordId) return@launch
+            val outcome = store.openHighlightSourceAsync(recordId, source.segmentId)
+            if (outcome.error != null || highlightToken.get() != token || store.recordDetail.value.detail?.id != recordId) return@launch
             scrollToSegment(index)
-            val playback = store.playback.value
-            if (segment.timed != false && playback.recordId == recordId &&
-                store.navigation.value.hasPlayableDetailAsset && !playback.isPlaying
-            ) {
-                store.send(HostCommand.Playback(true))
+            if (segment.timed != false && outcome.canAutoPlay) {
+                store.playRecordIfPaused(
+                    expectedRecordId = recordId,
+                    expectedRequestId = outcome.expectedPlaybackRequestId,
+                    isStillValid = { highlightToken.get() == token },
+                )
             }
         }
     }

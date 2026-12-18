@@ -143,20 +143,63 @@ class HostSessionStore(
         }
     }
 
-    suspend fun sendReturningErrorAsync(command: HostCommand, nowEpochSec: Long = 0L): String? {
-        val executor = commandExecutor ?: return sendReturningError(command, nowEpochSec)
-        val result = CompletableDeferred<String?>()
+    suspend fun sendReturningErrorAsync(command: HostCommand, nowEpochSec: Long = 0L): String? =
+        sendAndCaptureAsync(command, nowEpochSec, "工作区正在关闭。") { it }
+
+    internal data class HighlightOpenOutcome(
+        val error: String?,
+        val expectedPlaybackRequestId: Long,
+        val canAutoPlay: Boolean,
+    )
+
+    internal suspend fun openHighlightSourceAsync(
+        recordId: String, segmentId: String, nowEpochSec: Long = 0L,
+    ): HighlightOpenOutcome = sendAndCaptureAsync(
+        HostCommand.OpenSource(recordId, segmentId), nowEpochSec,
+        HighlightOpenOutcome(error = "工作区正在关闭。", expectedPlaybackRequestId = 0L, canAutoPlay = false),
+    ) { error ->
+        val currentPlayback = playback.value
+        HighlightOpenOutcome(
+            error = error,
+            expectedPlaybackRequestId = currentPlayback.requestId,
+            canAutoPlay = error == null && recordDetail.value.detail?.id == recordId &&
+                currentPlayback.recordId == recordId && navigation.value.hasPlayableDetailAsset && !currentPlayback.isPlaying,
+        )
+    }
+
+    internal fun playRecordIfPaused(
+        expectedRecordId: String, expectedRequestId: Long, nowEpochSec: Long = 0L,
+        isStillValid: () -> Boolean = { true },
+    ) {
+        enqueueOrRun {
+            if (!isStillValid()) return@enqueueOrRun
+            val currentPlayback = playback.value
+            if (recordDetail.value.detail?.id == expectedRecordId && currentPlayback.recordId == expectedRecordId &&
+                currentPlayback.requestId == expectedRequestId && navigation.value.hasPlayableDetailAsset && !currentPlayback.isPlaying
+            ) {
+                sendReturningError(HostCommand.Playback(true), nowEpochSec)
+            }
+        }
+    }
+
+    // Capture the command's snapshot before the executor can advance to the next command.
+    private suspend fun <T> sendAndCaptureAsync(
+        command: HostCommand, nowEpochSec: Long, rejected: T, capture: (String?) -> T,
+    ): T {
+        fun dispatch() = capture(sendReturningError(command, nowEpochSec))
+        val executor = commandExecutor ?: return dispatch()
+        val result = CompletableDeferred<T>()
         try {
             executor.execute {
                 try {
-                    result.complete(sendReturningError(command, nowEpochSec))
+                    result.complete(dispatch())
                 } catch (error: Throwable) {
                     result.completeExceptionally(error)
                 }
             }
         } catch (error: RejectedExecutionException) {
             KoeLogger.w("KoeSession", "send_command_async", "command=${command.commandType}", "executor_rejected", error)
-            result.complete("工作区正在关闭。")
+            result.complete(rejected)
         }
         return result.await()
     }
