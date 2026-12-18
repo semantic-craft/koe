@@ -1,8 +1,8 @@
 import Foundation
 
 public struct AppUpdateSnapshot: Codable, Equatable, Sendable {
-    public static let defaultVersion = "2.8.3"
-    public static let defaultBuild = "21"
+    public static let defaultVersion = "2.8.4"
+    public static let defaultBuild = "22"
     public static let defaultReleasesURL = "https://github.com/semantic-craft/koe/releases"
 
     public let currentVersion: String

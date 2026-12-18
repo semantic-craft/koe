@@ -659,8 +659,8 @@ fn capture_control_and_playback_control_validate_and_dispatch() {
     let _ = rt.dispatch_json(
         &json!({
             "type": "sync_app_metadata",
-            "version": "2.8.3",
-            "build": "21",
+            "version": "2.8.4",
+            "build": "22",
             "platform": "macos",
             "supportsSystemAudio": true
         })
@@ -1697,8 +1697,8 @@ fn get_workspace_view_live_minutes_rejects_other_meeting_during_active_capture()
     let _ = rt.dispatch_json(
         &json!({
             "type": "sync_app_metadata",
-            "version": "2.8.3",
-            "build": "21",
+            "version": "2.8.4",
+            "build": "22",
             "platform": "macos",
             "supportsSystemAudio": true
         })

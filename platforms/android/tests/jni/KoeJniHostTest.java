@@ -668,7 +668,7 @@ public final class KoeJniHostTest {
       String endpoint = "http://127.0.0.1:" + server.getLocalPort() + "/latest";
       dispatch(
           handle,
-          "{\"type\":\"sync_app_metadata\",\"version\":\"2.8.3\",\"build\":\"21\","
+          "{\"type\":\"sync_app_metadata\",\"version\":\"2.8.4\",\"build\":\"22\","
               + "\"updateEndpoint\":\"" + endpoint + "\",\"platform\":\"android\","
               + "\"supportsSelfUpdate\":true}",
           now + 5);

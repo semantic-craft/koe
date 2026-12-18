@@ -2,6 +2,15 @@
 
 ## 未发布
 
+## [2.8.4] - 2026-12-18
+
+- 准备 `2.8.4`（构建 22）三端公开补丁 Release，将 macOS、iOS 与 Android 三端版本号与构建号同步锁步至 `2.8.4`（构建 22），发版后将分发 macOS Apple Silicon 公证包、经 `.github/workflows/release-android.yml` 构建的 Android RSA-4096 正式签名 `arm64-v8a` APK 与 iOS TestFlight 构建 `22`，范围与验收边界见[发行说明](docs/releases/v2.8.4.md)。
+- 千问 Note 级阅读大纲与火山引擎豆包语音识别 2.0（`#939`、`#941`）：新增 `SummaryChapter` 确定性有据章节时间轴、模式感知 `MinutesStyle` 与安全结构化 MCP 元数据；接入豆包语音识别 2.0（`volc.bigasr.auc_turbo` / `volc.seedasr.auc`），收敛 Qwen / DeepSeek / Doubao 三槽凭据全生命周期与严格端点归属（保持 19 个 C ABI/JNI 符号），补齐 `2 GiB` 长 WAV 有界分窗解码、路由冻结与检查点续接。
+- Android 大疆 Mic Mini 2S USB-C 充电仓只读导入与双包共存发版链路（`#940`、`#942`）：新增 Rust `staged_read_only` 只读暂存卷禁删卡门禁与 Android `AndroidDjiVolumeAdapter` OTG 导盘、TX1/TX2 双轨声学合并及分轨回放；隔离 Android Debug 包名为 `com.semanticcraft.koe.debug`（`Koe Debug`）实现与正式版安全共存，新增无线非破坏安装脚本 `scripts/install-android.sh` 与自动化发版工作流 `.github/workflows/release-android.yml`。
+- D3200 Wi-Fi SoftAP 快传、Ogg/Opus 校验归档与离线批转写管线（`#921`、`#923`、`#924`、`#934`、`#935`、`#936`、`#938`）：落地 Rust/CLI Wi-Fi SoftAP WSS 快传与 `03.56+` 固件 `0B/8B` 绑定认证、修复 BLE 5 秒看门狗误报断流、补齐 iOS 中断续录/HFP 保护与 Android 硬件 `ScanFilter`；上线校验后 Ogg/Opus 归档与 `0x01/0xA6` 时区修正、中性 `AnalysisState::NoSpeech` 终态、离线 Qwen `filetrans` 3 槽并发及平稳滑窗自适应 VAD 噪底。
+- 存储去全库水合、两阶段自愈 FTS5、热词/Metal 加速与 macOS 双轨转写及全天回顾（`#920`、`#922`、`#925`、`#926`、`#927`）：以 `O(1)`/`O(K)` 窄事务淘汰生产态 `ProductStore::transact` 全库水合；升级两阶段自愈 FTS5、消除 512 条历史盲区并支持结构化筛选与空闲 `FTS5('optimize')`；打通热词直注 ASR、静音压缩与 macOS Metal 离线加速；完整落地 macOS 系统音/麦克风双轨实时与批转写及全天听记两阶段有据当日 AI 回顾。
+- 跨端 iCloud Drive `KoeInbox` 同步、28 项 Rust MCP 工具、统一签名 `koe` CLI 与 iOS 自动化发版（`#919`、`#928`–`#933`、`#937`）：以安全作用域书签与 `NSFileCoordinator` / `SF_DATALESS` 保护打通跨端 iCloud Drive `KoeInbox` 同步；MCP 扩展至 28 项领域工具并统一随包签装 `koe-cli`（`~/.local/bin/koe`，修复 macOS LTO 链接 `libclang_rt.osx.a`）；新增 `KoeAccessibilityID` 注册表、升级 `scripts/mac-ax`、新增 `scripts/install-ios.sh` 与 `scripts/release-ios-testflight.sh`，并同步 `v2.8.3` 实机进度回执。
+
 ## [2.8.3] - 2026-12-14
 
 - 准备 `2.8.3`（构建 21）三端公开补丁 Release，将 macOS、iOS 与 Android 三端版本号与构建号同步锁步至 `2.8.3`（构建 21），发版后将统一分发 macOS Apple Silicon 公证包、Android RSA-4096 正式签名 `arm64-v8a` APK 与 iOS TestFlight 构建 `21`，范围与验收边界见[发行说明](docs/releases/v2.8.3.md)。
