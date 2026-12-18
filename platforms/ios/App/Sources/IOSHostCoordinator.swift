@@ -12,6 +12,7 @@ final class IOSHostCoordinator {
     private let nowPlaying: IOSNowPlayingController
     private let playback: NativePlayback
     let bluetoothBridge: BluetoothBridge
+    let djiVolumeImporter: DjiStagedVolumeImporter
     let inboxSyncBridge: TextInboxSyncBridge
     var currentPlaybackItem: AVPlayerItem? { playback.currentItem }
     typealias BeginBackgroundTask = @MainActor (String, @escaping @MainActor @Sendable () -> Void) -> UIBackgroundTaskIdentifier
@@ -45,12 +46,15 @@ final class IOSHostCoordinator {
         },
         endBackgroundTask: @escaping EndBackgroundTask = { UIApplication.shared.endBackgroundTask($0) },
         nowNanoseconds: @escaping () throws -> UInt64 = HostAudioClock.nowNanoseconds,
-        inboxBookmarkDefaults: UserDefaults = .standard
+        inboxBookmarkDefaults: UserDefaults = .standard,
+        stagingRoot: URL? = nil,
+        djiBookmarkDefaults: UserDefaults = .standard
     ) {
         self.beginBackgroundTask = beginBackgroundTask
         self.endBackgroundTask = endBackgroundTask
         self.inboxSyncBridge = TextInboxSyncBridge(defaults: inboxBookmarkDefaults)
         self.store = store
+        djiVolumeImporter = DjiStagedVolumeImporter(store: store, stagingRoot: stagingRoot, defaults: djiBookmarkDefaults)
         localTranscription = NativeLocalTranscription(recognizer: recognizer)
         let bridge = bluetoothBridge ?? BluetoothBridge(store: store)
         bridge.store = store
@@ -117,6 +121,7 @@ final class IOSHostCoordinator {
             self.bluetoothBridge.flushOutboundFrames()
             self.localTranscription.apply()
             self.flushPendingInboxOutboxIfNeeded(snapshot.inboxSync)
+            self.djiVolumeImporter.onSnapshotChanged(snapshot)
             guard !self.isTicking else { return }
             rescheduleWakeup()
         }
@@ -280,6 +285,7 @@ final class IOSHostCoordinator {
 
     func shutdown() {
         lastTick = nil
+        djiVolumeImporter.interrupt()
         inboxSyncBridge.stop()
         updateBackgroundTask(needed: false)
         wakeupScheduler.detach(handle: store.handle)

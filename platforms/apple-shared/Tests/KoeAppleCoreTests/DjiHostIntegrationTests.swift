@@ -2,7 +2,13 @@ import Foundation
 @testable import KoeAppleCore
 import Testing
 
+// Keep disk-heavy imports from competing with the paginated import's polling deadline.
+@Suite(.serialized)
 struct DjiHostIntegrationTests {
+    private let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private var stage: URL { root.appendingPathComponent("stage") }
+    private let fm = FileManager.default
+
     @Test func interfaceIsolation() {
         for product in [UInt16(0x4015), 0x4115, 0x4011, 0x4016] {
             for vendor in [UInt16(0x2CA3), 0x1234] {
@@ -283,4 +289,227 @@ struct DjiHostIntegrationTests {
         try #require(store.djiSlice.volumes.first?.importing == false)
     }
 
+}
+
+@MainActor
+extension DjiHostIntegrationTests {
+    @Test(arguments: [false, true])
+    func readOnlyRoundTrip(damaged: Bool) async throws {
+        let defaults = try #require(UserDefaults(suiteName: root.lastPathComponent))
+        let orphan = stage.appendingPathComponent("batch-orphan")
+        try fm.createDirectory(at: orphan, withIntermediateDirectories: true)
+        let store = HostSessionStore(workspacePath: root.appendingPathComponent("workspace").path)
+        let importer = DjiStagedVolumeImporter(store: store, stagingRoot: stage, defaults: defaults)
+        var sources: [URL: Data] = [:]
+        defer {
+            store.shutdown()
+            defaults.removePersistentDomain(forName: root.lastPathComponent)
+            for file in sources.keys {
+                try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.deletingLastPathComponent().path)
+            }
+            try? fm.removeItem(at: root)
+        }
+        #expect(!fm.fileExists(atPath: orphan.path))
+        var sawWithdrawal = false
+        var terminal: [DjiVolumeSnapshot] = []
+        store.onSnapshotChanged = { snapshot in
+            let volumes = snapshot.dji.volumes
+            if !volumes.isEmpty, volumes.allSatisfy({ !$0.importing }) { terminal = volumes }
+            if volumes.isEmpty, !terminal.isEmpty, !sawWithdrawal {
+                sawWithdrawal = true
+                #expect(importer.busy)
+                #expect(terminal.allSatisfy { fm.fileExists(atPath: $0.mountPath) })
+            }
+            importer.onSnapshotChanged(snapshot)
+        }
+        for index in 1...(damaged ? 1 : 2) {
+            let volume = root.appendingPathComponent("tx\(index)")
+            try fm.createDirectory(at: volume, withIntermediateDirectories: true)
+            let file = volume.appendingPathComponent("TX0\(index)_MIC001_20261217_100000_orig.wav")
+            let data = damaged ? Data("bad".utf8) : voice(track: index)
+            try data.write(to: file)
+            sources[file] = data
+            try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: volume.path)
+            try await importer.remember(volume)
+        }
+        try await refresh(importer, store)
+        #expect(sawWithdrawal)
+        #expect(terminal.count == sources.count)
+        #expect(terminal.allSatisfy { $0.stagedReadOnly && $0.cleanConfirmToken == nil })
+        #expect(store.snapshot.dji.volumes.isEmpty)
+        for (file, data) in sources {
+            #expect(try Data(contentsOf: file) == data)
+            #expect(try fm.contentsOfDirectory(atPath: file.deletingLastPathComponent().path) == [file.lastPathComponent])
+        }
+        if damaged {
+            #expect(terminal.first?.lastFailedCount == 1)
+            #expect(importer.message.contains("失败 1 个"))
+        } else {
+            try #require(store.records.count == 1)
+            store.send(.selectRecord(recordId: store.records[0].id))
+            #expect(Set(store.snapshot.playback.lanes.map(\.id)).isSuperset(of: ["dji_tx1", "dji_tx2"]))
+        }
+    }
+
+    private func refresh(_ importer: DjiStagedVolumeImporter, _ store: HostSessionStore) async throws {
+        await importer.refresh()
+        let deadline = ContinuousClock.now + .seconds(30)
+        while importer.busy, ContinuousClock.now < deadline {
+            store.pollTimers(elapsedMs: 0)
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!importer.busy)
+        #expect(try fm.contentsOfDirectory(atPath: stage.path).isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func partialImportAndRepeatRefreshReportOnlyNewFiles(disconnected: Bool) async throws {
+        let defaults = try #require(UserDefaults(suiteName: root.lastPathComponent))
+        let store = HostSessionStore(workspacePath: root.appendingPathComponent("workspace").path)
+        defer {
+            store.onSnapshotChanged = nil
+            store.shutdown()
+            defaults.removePersistentDomain(forName: root.lastPathComponent)
+            try? fm.removeItem(at: root)
+        }
+        let importer = DjiStagedVolumeImporter(store: store, stagingRoot: stage, defaults: defaults)
+        store.onSnapshotChanged = { importer.onSnapshotChanged($0) }
+        let first = root.appendingPathComponent("TX1")
+        let second = root.appendingPathComponent("TX2")
+        for folder in [first, second] { try fm.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let good = first.appendingPathComponent("DJI_20261217_100000.wav")
+        try voice(track: 1).write(to: good)
+        try await importer.remember(first)
+        await #expect(throws: DjiStageError.empty) { try await importer.remember(second) }
+        #expect(importer.rememberedCount == 1)
+        let other = second.appendingPathComponent("DJI_20261217_110000.wav")
+        try Data([1]).write(to: other)
+        try await importer.remember(second)
+        try fm.removeItem(at: disconnected ? second : other)
+        try await refresh(importer, store)
+        #expect(importer.message.contains("已导入 1 个"))
+        #expect(importer.message.contains("另有 1 卷未连接或不可读"))
+        #expect(importer.rememberedCount == 2)
+        try await refresh(importer, store)
+        #expect(importer.message.contains("已导入 0 个，跳过 1 个"))
+        #expect(store.records.count == 1)
+    }
+
+    @Test func zeroByteFilesAreCountedSeparatelyFromRustFailures() async throws {
+        let defaults = try #require(UserDefaults(suiteName: root.lastPathComponent))
+        let store = HostSessionStore(workspacePath: root.appendingPathComponent("workspace").path)
+        defer {
+            store.onSnapshotChanged = nil
+            store.shutdown()
+            defaults.removePersistentDomain(forName: root.lastPathComponent)
+            try? fm.removeItem(at: root)
+        }
+        let importer = DjiStagedVolumeImporter(store: store, stagingRoot: stage, defaults: defaults)
+        store.onSnapshotChanged = { importer.onSnapshotChanged($0) }
+        let volume = root.appendingPathComponent("TX1")
+        try fm.createDirectory(at: volume, withIntermediateDirectories: true)
+        let good = volume.appendingPathComponent("DJI_20261217_100000.wav")
+        let empty = volume.appendingPathComponent("DJI_20261217_090000.wav")
+        let damaged = volume.appendingPathComponent("DJI_20261217_110000.wav")
+        try voice(track: 1).write(to: good)
+        try Data().write(to: empty)
+        try Data("bad".utf8).write(to: damaged)
+        try await importer.remember(volume)
+        try await refresh(importer, store)
+        #expect(store.records.count == 1)
+        #expect(importer.message.contains("已导入 1 个，失败 2 个"))
+        #expect(try Data(contentsOf: empty).isEmpty)
+        try fm.removeItem(at: good)
+        try fm.removeItem(at: damaged)
+        try await refresh(importer, store)
+        #expect(importer.message.contains("失败 1 个"))
+        #expect(store.snapshot.dji.volumes.isEmpty)
+    }
+
+    @Test func swappedBookmarkPathsPreserveBothVolumesAndUnresolvedEntries() async throws {
+        let defaults = try #require(UserDefaults(suiteName: root.lastPathComponent))
+        defer {
+            defaults.removePersistentDomain(forName: root.lastPathComponent)
+            try? fm.removeItem(at: root)
+        }
+        let bookmarks = DjiReadOnlyBookmarkStore(defaults: defaults)
+        for name in ["a", "b"] {
+            let folder = root.appendingPathComponent(name)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data([1]).write(to: folder.appendingPathComponent("DJI_20261217_100000.wav"))
+            try await bookmarks.remember(folder)
+        }
+        let saved = bookmarks.entries
+        let keys = saved.keys.sorted()
+        try #require(keys.count == 2)
+        var swapped = saved
+        swapped[keys[0]] = saved[keys[1]]
+        swapped[keys[1]] = saved[keys[0]]
+        swapped["offline"] = Data([1])
+        let batch = try DjiStage.create(root: stage, bookmarks: swapped)
+        #expect(batch.unavailableVolumeCount == 1)
+        #expect(batch.bookmarks == saved.merging(["offline": Data([1])]) { current, _ in current })
+    }
+
+    @Test nonisolated func rejectsInvalidSources() throws {
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        for name in ["DJI_20260230_120000.wav", "memo.wav", "DJI_20260228_240000.wav"] {
+            try Data([1]).write(to: root.appendingPathComponent(name))
+        }
+        #expect(try DjiStage.scan(root).isEmpty)
+        let link = root.appendingPathComponent("DJI_20260228_120000.wav")
+        try fm.createSymbolicLink(at: link, withDestinationURL: root.appendingPathComponent("memo.wav"))
+        #expect(throws: (any Error).self) { try DjiStage.scan(root) }
+    }
+
+    @Test func rejectedPublicationLeavesBatchUntilNextLaunch() async throws {
+        let defaults = try #require(UserDefaults(suiteName: root.lastPathComponent))
+        defer {
+            defaults.removePersistentDomain(forName: root.lastPathComponent)
+            try? fm.removeItem(at: root)
+        }
+        let volume = root.appendingPathComponent("card")
+        try fm.createDirectory(at: volume, withIntermediateDirectories: true)
+        let file = volume.appendingPathComponent("DJI_20240229120000_0001.WAV")
+        try Data([1]).write(to: file)
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        try fm.setAttributes([.modificationDate: modified], ofItemAtPath: file.path)
+        let store = HostSessionStore(workspacePath: root.appendingPathComponent("workspace").path)
+        let importer = DjiStagedVolumeImporter(store: store, stagingRoot: stage, defaults: defaults)
+        try await importer.remember(volume)
+        try await importer.remember(volume.appendingPathComponent("."))
+        #expect(importer.rememberedCount == 1)
+        store.shutdown()
+        await importer.refresh()
+        #expect(!importer.busy)
+        let batch = try #require(fm.contentsOfDirectory(at: stage, includingPropertiesForKeys: nil).first)
+        let copy = batch.appendingPathComponent("vol-0").appendingPathComponent(file.lastPathComponent)
+        #expect(try copy.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == modified)
+        let restarted = DjiStagedVolumeImporter(store: store, stagingRoot: stage, defaults: defaults)
+        #expect(!fm.fileExists(atPath: batch.path))
+        #expect(restarted.rememberedCount == 1)
+        restarted.clear()
+        #expect(restarted.rememberedCount == 0)
+    }
+
+    private func voice(track: Int) -> Data {
+        var wav = Data("RIFF".utf8)
+        func append(_ value: UInt32) {
+            withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) }
+        }
+        let samples: UInt32 = 80_000
+        append(36 + samples * 3)
+        wav.append(Data("WAVEfmt ".utf8))
+        [16, 65537, 16000, 48000, 24 << 16 | 3].forEach { append(UInt32($0)) }
+        wav.append(Data("data".utf8))
+        append(samples * 3)
+        var seed: UInt32 = 123
+        for _ in 0..<samples {
+            seed = seed &* 1664525 &+ 1013904223
+            let value = Int32(bitPattern: seed) >> (8 + track)
+            withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0.prefix(3)) }
+        }
+        return wav
+    }
 }
