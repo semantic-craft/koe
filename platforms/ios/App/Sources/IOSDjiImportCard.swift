@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 struct IOSDjiImportCard: View {
     let importer: DjiStagedVolumeImporter
-    @State private var expanded = false
+    @Binding var expanded: Bool?
     @State private var choosing = false
     @State private var selectionError = ""
 
@@ -18,21 +18,19 @@ struct IOSDjiImportCard: View {
 
     var body: some View {
         let remembered = importer.rememberedCount > 0
-        let active = remembered || importer.busy || !importer.message.isEmpty
+        let preferredExpansion = expanded ?? (remembered || !importer.message.isEmpty)
+        let isExpanded = importer.busy || preferredExpansion
         VStack(alignment: .leading, spacing: 10) {
             Divider()
-            if active {
-                Label("DJI 充电仓 · USB-C", systemImage: "externaldrive")
-            } else {
-                Button {
-                    expanded.toggle()
-                } label: {
-                    Label("DJI 充电仓 · USB-C", systemImage: expanded ? "chevron.down" : "chevron.right")
-                        .frame(minHeight: 44)
-                }
-                .accessibilityIdentifier("dji-case-card-toggle")
+            Button {
+                expanded = !preferredExpansion
+            } label: {
+                Label("DJI 充电仓 · USB-C", systemImage: isExpanded ? "chevron.down" : "chevron.right")
+                    .frame(minHeight: 44)
             }
-            if expanded || active {
+            .accessibilityIdentifier("dji-case-card-toggle")
+            .accessibilityValue(isExpanded ? "已展开" : "已收起")
+            if isExpanded {
                 Text(instructions)
                     .font(IOSFonts.footnote)
                     .foregroundStyle(IOSColors.textSecondary)
@@ -52,23 +50,26 @@ struct IOSDjiImportCard: View {
                         }
                     }
                     .frame(minHeight: 44)
+                    .disabled(importer.busy)
                 } else {
                     Button("选择充电仓目录") { choosing = true }
                         .frame(minHeight: 44)
+                        .disabled(importer.busy)
                         .accessibilityIdentifier("dji-import-select")
                 }
             }
         }
         .font(IOSFonts.subheadlineMedium)
-        .disabled(importer.busy)
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
-            do {
-                guard let url = try result.get().first else { return }
-                selectionError = ""
-                try importer.remember(url)
-                if importer.rememberedCount > 1 { Task { await importer.refresh() } }
-            } catch {
-                selectionError = error.localizedDescription
+            Task {
+                do {
+                    guard let url = try result.get().first else { return }
+                    selectionError = ""
+                    try await importer.remember(url)
+                    if importer.rememberedCount > 1 { await importer.refresh() }
+                } catch {
+                    selectionError = error.localizedDescription
+                }
             }
         }
     }

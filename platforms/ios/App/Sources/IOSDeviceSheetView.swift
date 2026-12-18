@@ -3,6 +3,7 @@ import SwiftUI
 
 struct IOSDeviceSheetView: View {
     let store: HostSessionStore
+    @State private var djiExpanded: Bool?
     @Environment(DjiStagedVolumeImporter.self) private var importer: DjiStagedVolumeImporter?
     var onOpenRecord: (String) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
@@ -218,7 +219,7 @@ struct IOSDeviceSheetView: View {
                     }
                     .accessibilityIdentifier("device-guide-open")
                 }
-                if let importer { IOSDjiImportCard(importer: importer) }
+                if let importer { IOSDjiImportCard(importer: importer, expanded: $djiExpanded) }
             }
             .padding(.horizontal, 20)
             .padding(.top, 18)

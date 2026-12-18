@@ -1,7 +1,8 @@
 import Foundation
 
-enum DjiStageError: LocalizedError {
+enum DjiStageError: LocalizedError, Equatable {
     case invalid, tooMany, space, empty, offline
+    case noUsableFiles(Int)
 
     var errorDescription: String? {
         switch self {
@@ -9,6 +10,7 @@ enum DjiStageError: LocalizedError {
         case .tooMany: "目录内容过多，请选择内录子目录"
         case .space: "文件过大或本机可用空间不足"
         case .empty: "未找到大疆内录 WAV，请重新选择录音目录"
+        case let .noUsableFiles(count): "暂存失败 \(count) 个，录音文件为空"
         case .offline: "未能访问充电仓，请重新连接或选择目录"
         }
     }
@@ -18,6 +20,8 @@ struct DjiStage: Sendable {
     let directory: URL
     let volumes: [HostDjiVolumeDescriptor]
     let bookmarks: [String: Data]
+    let stagedFailedCount: Int
+    let unavailableVolumeCount: Int
 
     static func create(root: URL, bookmarks: [String: Data]) throws -> Self {
         let fm = FileManager.default
@@ -26,32 +30,43 @@ struct DjiStage: Sendable {
         try validateDirectory(root)
         try fm.createDirectory(at: batch, withIntermediateDirectories: false)
         var volumes: [HostDjiVolumeDescriptor] = []
-        var updated = bookmarks
+        var unresolved = bookmarks
+        var refreshed: [String: Data] = [:]
+        var stagedFailedCount = 0
         var budget = CopyBudget()
-        var seen = Set<String>()
         do {
             for (path, data) in bookmarks.sorted(by: { $0.key < $1.key }) {
                 try DjiReadOnlyBookmarkStore.withLease(data) { source, fresh in
-                    updated.removeValue(forKey: path)
-                    updated[source.path] = fresh
-                    guard seen.insert(source.path).inserted else { return }
-                    let paths = try scan(source)
-                    guard !paths.isEmpty else { return }
+                    unresolved.removeValue(forKey: path)
+                    guard refreshed.updateValue(fresh, forKey: source.path) == nil else { return }
                     let index = volumes.count
                     let mount = batch.appendingPathComponent("vol-\(index)")
-                    for relative in paths {
+                    var stagedPaths: [String] = []
+                    for relative in try scan(source) {
                         let target = mount.appendingPathComponent(relative)
                         try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try budget.copy(source.appendingPathComponent(relative), to: target)
+                        if try budget.copy(source.appendingPathComponent(relative), to: target) {
+                            stagedPaths.append(relative)
+                        } else {
+                            stagedFailedCount += 1
+                        }
                     }
+                    guard !stagedPaths.isEmpty else { return }
                     volumes.append(HostDjiVolumeDescriptor(
                         volumeId: "transient:\(batch.lastPathComponent)-\(index)", label: "NO NAME",
-                        mountPath: mount.path, isRemovable: true, relativeWavPaths: paths, stagedReadOnly: true
+                        mountPath: mount.path, isRemovable: true, relativeWavPaths: stagedPaths, stagedReadOnly: true
                     ))
                 }
             }
-            guard !volumes.isEmpty else { throw seen.isEmpty ? DjiStageError.offline : DjiStageError.empty }
-            return Self(directory: batch, volumes: volumes, bookmarks: updated)
+            guard !volumes.isEmpty else {
+                if stagedFailedCount > 0 { throw DjiStageError.noUsableFiles(stagedFailedCount) }
+                throw refreshed.isEmpty ? DjiStageError.offline : DjiStageError.empty
+            }
+            // A moved bookmark may now occupy another entry's old path.
+            let updated = refreshed.merging(unresolved) { fresh, _ in fresh }
+            return Self(directory: batch, volumes: volumes, bookmarks: updated,
+                        stagedFailedCount: stagedFailedCount,
+                        unavailableVolumeCount: unresolved.count + refreshed.count - volumes.count)
         } catch {
             try? fm.removeItem(at: batch)
             throw error
@@ -138,7 +153,7 @@ struct DjiStage: Sendable {
         private var total: Int64 = 0
         private let reserve: Int64 = 256 << 20
 
-        mutating func copy(_ source: URL, to target: URL) throws {
+        mutating func copy(_ source: URL, to target: URL) throws -> Bool {
             var coordinationError: NSError?
             var result: Result<Int64, Error> = .failure(DjiStageError.invalid)
             let budget = self
@@ -150,7 +165,9 @@ struct DjiStage: Sendable {
                 }
             }
             if let coordinationError { throw coordinationError }
-            total += try result.get()
+            let bytes = try result.get()
+            total += bytes
+            return bytes > 0
         }
 
         private func available(_ folder: URL) throws -> Int64 {
@@ -168,9 +185,10 @@ struct DjiStage: Sendable {
             defer { try? input.close() }
             var info = stat()
             guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw DjiStageError.invalid }
+            if info.st_size == 0 { return 0 }
             let folder = target.deletingLastPathComponent()
             let limit = min(2 << 30, (8 << 30) - total, (try available(folder) - reserve - 2 * total) / 3)
-            guard info.st_size > 0, info.st_size <= limit else { throw DjiStageError.space }
+            guard info.st_size <= limit else { throw DjiStageError.space }
             let temp = folder.appendingPathComponent("\(UUID()).part")
             let fm = FileManager.default
             guard fm.createFile(atPath: temp.path, contents: nil) else { throw DjiStageError.space }

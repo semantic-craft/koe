@@ -17,14 +17,21 @@ struct DjiReadOnlyBookmarkStore {
         nonmutating set { defaults.set(newValue, forKey: Self.key) }
     }
 
-    func remember(_ url: URL) throws {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        try DjiStage.validateDirectory(url)
+    @MainActor
+    func remember(_ url: URL) async throws {
         let path = url.standardizedFileURL.path
         var saved = entries
         guard saved[path] != nil || saved.count < 4 else { throw DjiStageError.tooMany }
-        saved[path] = try url.bookmarkData(options: Self.creation, includingResourceValuesForKeys: nil, relativeTo: nil)
+        saved[path] = try await Task.detached(priority: .userInitiated) {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let paths = try DjiStage.scan(url)
+            guard try paths.contains(where: { relative in
+                let file = url.appendingPathComponent(relative)
+                return try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0 > 0
+            }) else { throw DjiStageError.empty }
+            return try url.bookmarkData(options: Self.creation, includingResourceValuesForKeys: nil, relativeTo: nil)
+        }.value
         entries = saved
     }
 
@@ -78,11 +85,16 @@ public final class DjiStagedVolumeImporter {
         }
     }
 
-    public func remember(_ url: URL) throws {
+    public func remember(_ url: URL) async throws {
         guard !busy else { return }
-        try bookmarks.remember(url)
+        phase = .staging
+        message = "正在检查充电仓目录…"
+        defer {
+            phase = .idle
+            message = ""
+        }
+        try await bookmarks.remember(url)
         rememberedCount = bookmarks.entries.count
-        message = ""
     }
 
     public func clear() {
@@ -150,10 +162,16 @@ public final class DjiStagedVolumeImporter {
             guard volumes.allSatisfy({ $0.importedCount + $0.lastFailedCount == $0.wavCount }) else {
                 return interrupt()
             }
-            let imported = volumes.reduce(0) { $0 + $1.importedCount }
-            let failed = volumes.reduce(0) { $0 + $1.lastFailedCount }
-            let failures = failed > 0 ? "，失败 \(failed) 个" : ""
-            phase = .withdrawing(batch, "已导入 \(imported) 个\(failures) · 实体卡只读，未改动")
+            let imported = volumes.reduce(0) { $0 + $1.lastImportedCount }
+            let skipped = volumes.reduce(0) { $0 + $1.lastSkippedCount }
+            let failed = volumes.reduce(batch.stagedFailedCount) { $0 + $1.lastFailedCount }
+            var summary = "已导入 \(imported) 个"
+            if skipped > 0 { summary += "，跳过 \(skipped) 个" }
+            if failed > 0 { summary += "，失败 \(failed) 个" }
+            if batch.unavailableVolumeCount > 0 {
+                summary += " · 另有 \(batch.unavailableVolumeCount) 卷未连接或不可读"
+            }
+            phase = .withdrawing(batch, summary + " · 实体卡只读，未改动")
             store.djiVolumesChanged([])
             if case .withdrawing = phase, !store.snapshot.dji.volumes.isEmpty { interrupt() }
         }
