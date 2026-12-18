@@ -95,6 +95,52 @@ class MobileWorkflowTest {
         }
     }
 
+    @Test fun pendingHighlightCannotPlayTheNextRecord() {
+        val pending = ArrayDeque<Runnable>()
+        bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture)
+        val store = HostSessionStore("/tmp/koe-highlight-switch", bridge = bridge, commandExecutor = { pending.add(it) })
+        val route = mutableStateOf(detail.id)
+        ui.setContent { KoeTheme { RecordDetailScreen(store, route.value) } }
+        tap("record-detail-highlight-chip-seg-2")
+        ui.runOnIdle {
+            assertEquals(1, pending.size)
+            val next = fixture.copy(
+                generation = fixture.generation + 2, selectedRecordId = "B",
+                detail = detail.copy(id = "B", highlights = emptyList()),
+                playback = fixture.playback.copy(recordId = "B"),
+            )
+            assertTrue(store.applySnapshotJson(HostJson.json.encodeToString(HostSnapshot.serializer(), next)))
+            route.value = "B"
+        }
+        ui.onNodeWithTag("record-detail-highlight-chip-seg-2").assertDoesNotExist()
+        ui.runOnIdle {
+            assertTrue(store.navigation.value.hasPlayableDetailAsset)
+            assertEquals("B", store.playback.value.recordId)
+            pending.removeFirst().run()
+        }
+        ui.waitForIdle()
+        assertEquals(detail.id, command("open_source")["recordId"]!!.jsonPrimitive.content)
+        assertEquals("B", store.recordDetail.value.detail?.id)
+        assertTrue("A must not enqueue playback for B", pending.isEmpty())
+        assertEquals(listOf("open_source"), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
+    }
+
+    @Test fun newerHighlightCancelsThePreviousPlayRequest() {
+        val pending = ArrayDeque<Runnable>()
+        bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture)
+        val store = HostSessionStore("/tmp/koe-highlight-repeat", bridge = bridge, commandExecutor = { pending.add(it) })
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        repeat(2) { tap("record-detail-highlight-chip-seg-2") }
+        ui.runOnIdle { pending.removeFirst().run() }
+        ui.runOnIdle {
+            assertEquals("Only the second OpenSource should be pending", 1, pending.size)
+            pending.removeFirst().run()
+        }
+        ui.runOnIdle { pending.removeFirst().run() }
+        assertEquals(listOf("open_source", "open_source", "playback"), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
+        assertTrue(pending.isEmpty())
+    }
+
     @Test fun failedHighlightKeepsTheCurrentTabAndDoesNotPlay() {
         val store = store(fixture.copy(error = "原文不可用"))
         ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
@@ -165,6 +211,48 @@ class MobileWorkflowTest {
         ui.onNodeWithText(detail.segments[1].text).assertIsDisplayed()
         assertEquals("seg-2", command("open_source")["segmentId"]!!.jsonPrimitive.content)
         assertTrue(pending.isEmpty())
+    }
+
+    @Test fun rapidSliceTapsOnlyPushTheLatestRecordAndPreserveItsFocus() {
+        val card = ModePickerSnapshot.defaultCards.single { it.mode == CaptureMode.ALL_DAY.rawValue }
+        val source = detail.highlights.single()
+        val slices = listOf("A", "B").map { id ->
+            AllDayEventSliceSnapshot(id, firstSegment = source.copy(recordId = id))
+        }
+        val event = slicedDay().spans.single().copy(slices = slices)
+        val spaces = ModeWorkspacesSnapshot(
+            picker = ModePickerSnapshot(cards = listOf(card)),
+            allDay = AllDayWorkspaceSnapshot(spans = listOf(event)),
+        )
+        bridge = KoeComposeUiTest.FakeUiBridgeClient(HostSnapshot.empty.copy(generation = 1, workspaces = spaces))
+        val pending = ArrayDeque<Runnable>()
+        val store = HostSessionStore("/tmp/koe-slice-order", bridge = bridge, commandExecutor = { pending.add(it) },
+            snapshotDecoder = { json ->
+                val snapshot = HostJson.json.decodeFromString<HostSnapshot>(json)
+                val request = bridge.dispatchedCommands.lastOrNull()
+                val id = request?.get("recordId")?.jsonPrimitive?.content
+                if (id == null) snapshot else snapshot.copy(
+                    selectedRecordId = id, focusSegmentId = request["segmentId"]?.jsonPrimitive?.content,
+                    detail = detail.copy(id = id, segments = detail.segments.map { it.copy(text = "$id-${it.id}") }),
+                )
+            })
+        ui.setContent { KoeTheme { KoeRootScreen(store) } }
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("进入工作区"))
+        click("进入工作区")
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("切片直达"))
+        tap("all-day-slice-chip-A")
+        tap("all-day-slice-chip-B")
+        ui.runOnIdle {
+            assertEquals(2, pending.size)
+            pending.removeFirst().run()
+        }
+        ui.onNodeWithText("切片直达").assertIsDisplayed()
+        ui.runOnIdle { pending.removeFirst().run() }
+        ui.onNodeWithText("B-seg-2").assertIsDisplayed()
+        assertEquals("B", store.recordDetail.value.detail?.id)
+        assertEquals("seg-2", store.recordDetail.value.focusSegmentId)
+        assertTrue(pending.isEmpty())
+        assertEquals(listOf("open_source", "open_source"), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
     }
 
     @Test fun chapterAndSourceOffsetsAccountForEveryHeader() {

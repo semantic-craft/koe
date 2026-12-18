@@ -123,7 +123,7 @@ struct IOSQuickNoteCardList: View {
     }
 
     private func previewText(_ card: QuickNoteCardSnapshot) -> String? {
-        if let gist = card.gist?.trimmingCharacters(in: .whitespacesAndNewlines), !gist.isEmpty { return gist }
+        if !card.minutesStale, let gist = card.gist?.trimmingCharacters(in: .whitespacesAndNewlines), !gist.isEmpty { return gist }
         return card.segments.first?.text
     }
 

@@ -34,6 +34,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,6 +67,7 @@ import com.semanticcraft.koe.ui.theme.KoeShapes
 import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 private val highlightWhitespace = Regex("\\s+")
@@ -99,6 +101,11 @@ fun RecordDetailScreen(
     val scope = rememberCoroutineScope()
     var selectedTab by rememberSaveable(recordId) { mutableStateOf(DetailTab.SUMMARY) }
 
+    var highlightJump by remember(recordId) { mutableStateOf<Job?>(null) }
+    DisposableEffect(recordId) {
+        onDispose { highlightJump?.cancel() }
+    }
+
     LaunchedEffect(recordId) {
         if (store.recordDetail.value.detail?.id != recordId) {
             store.send(HostCommand.SelectRecord(recordId))
@@ -127,10 +134,15 @@ fun RecordDetailScreen(
         if (source.recordId != recordId) return
         val index = detail?.transcriptItemIndex(source.segmentId) ?: return
         val segment = detail.segments.first { it.id == source.segmentId }
-        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        highlightJump?.cancel()
+        highlightJump = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             if (store.sendReturningErrorAsync(HostCommand.OpenSource(recordId, source.segmentId)) != null) return@launch
+            if (store.recordDetail.value.detail?.id != recordId) return@launch
             scrollToSegment(index)
-            if (segment.timed != false && store.navigation.value.hasPlayableDetailAsset && !store.playback.value.isPlaying) {
+            val playback = store.playback.value
+            if (segment.timed != false && playback.recordId == recordId &&
+                store.navigation.value.hasPlayableDetailAsset && !playback.isPlaying
+            ) {
                 store.send(HostCommand.Playback(true))
             }
         }

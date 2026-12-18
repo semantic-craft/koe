@@ -47,6 +47,21 @@ final class IOSWorkspaceTests: XCTestCase {
         }
     }
 
+    func testStaleQuickNotePreviewUsesFirstSegmentInsteadOfOldGist() throws {
+        try withWorkspace { store in
+            let original = store.quickNoteWorkspace.cards[0]
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as? [String: Any])
+            json["minutesStale"] = true
+            let card = try JSONDecoder().decode(QuickNoteCardSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
+            let oldGist = try XCTUnwrap(card.gist)
+            let first = try XCTUnwrap(card.segments.first)
+            let list = try IOSQuickNoteCardList(store: store, cards: [card], projects: [], inspectedID: card.id,
+                                                selection: .constant(nil)).inspect()
+            XCTAssertEqual(try list.find(text: first.text).lineLimit(), 2)
+            XCTAssertThrowsError(try list.find(text: oldGist))
+        }
+    }
+
     func testQuickNoteFallsBackToTranscriptAndKeepsQuestionDraft() throws {
         try withWorkspace { store in
             store.send(.createNote(title: "采购", text: "核对明细"))

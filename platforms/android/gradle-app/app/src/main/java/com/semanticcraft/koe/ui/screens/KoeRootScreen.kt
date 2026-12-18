@@ -46,6 +46,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,6 +74,7 @@ import com.semanticcraft.koe.core.SourceSnapshot
 import com.semanticcraft.koe.ui.leaves.AndroidMiniPlayerBar
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeTheme
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
 enum class AndroidAppTab(val label: String, val icon: ImageVector) {
@@ -140,14 +142,17 @@ fun KoeRootScreen(
         mutableStateMapOf<AndroidAppTab, List<AndroidDetailRoute>>()
     }
 
+    var openSourceGeneration by remember(store) { mutableLongStateOf(0L) }
     val currentStack = tabStacks[selectedTab].orEmpty()
     val topRoute = currentStack.lastOrNull()
 
     fun pushRoute(route: AndroidDetailRoute) {
-        tabStacks[selectedTab] = currentStack + route
+        openSourceGeneration++
+        tabStacks[selectedTab] = tabStacks[selectedTab].orEmpty() + route
     }
 
     fun popCurrentTab() {
+        openSourceGeneration++
         if (currentStack.isNotEmpty()) tabStacks[selectedTab] = currentStack.dropLast(1)
     }
 
@@ -164,11 +169,13 @@ fun KoeRootScreen(
     fun openSource(source: SourceSnapshot) {
         val origin = selectedTab
         val destination = AndroidDetailRoute.Record(source.recordId)
-        scope.launch {
+        val request = ++openSourceGeneration
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val error = store.sendReturningErrorAsync(HostCommand.OpenSource(source.recordId, source.segmentId))
-            if (error == null && topRoute != destination && selectedTab == origin && tabStacks[origin].orEmpty() == currentStack) {
-                pushRoute(destination)
-            }
+            if (error != null || request != openSourceGeneration || selectedTab != origin) return@launch
+            if (store.recordDetail.value.detail?.id != source.recordId) return@launch
+            // Read the live stack after suspension, not the one captured by composition.
+            if (tabStacks[origin]?.lastOrNull() != destination) pushRoute(destination)
         }
     }
 
@@ -185,6 +192,7 @@ fun KoeRootScreen(
             compactLandscape && selectedTab == AndroidAppTab.ASK && topRoute == null,
         )
         val openTab: (AndroidAppTab) -> Unit = { tab ->
+            openSourceGeneration++
             if (selectedTab == tab) tabStacks[tab] = emptyList() else selectedTab = tab
         }
 
@@ -283,6 +291,7 @@ fun KoeRootScreen(
                                 store, topRoute.recordId, compact = compactLandscape, onOpenSource = ::openSource, onTrashed = ::popCurrentTab,
                                 onAsk = { question ->
                                     suggestedQuestion = question
+                                    openSourceGeneration++
                                     tabStacks[AndroidAppTab.ASK] = emptyList()
                                     selectedTab = AndroidAppTab.ASK
                                 },
