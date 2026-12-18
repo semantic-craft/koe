@@ -19,6 +19,10 @@ import com.semanticcraft.koe.BuildConfig
 import com.semanticcraft.koe.core.*
 import com.semanticcraft.koe.ui.screens.*
 import com.semanticcraft.koe.ui.theme.KoeTheme
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Rule
@@ -93,6 +97,86 @@ class MobileWorkflowTest {
             assertEquals("true", command("playback")["isPlaying"]!!.jsonPrimitive.content)
             ui.onNodeWithText(detail.segments[1].text).assertIsDisplayed()
         }
+    }
+
+    private fun startBlockedPlay(play: Runnable): FutureTask<Unit> {
+        val task = FutureTask(play, Unit)
+        val worker = thread(name = "highlight-command", isDaemon = true) { task.run() }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+        while (worker.state != Thread.State.BLOCKED && !task.isDone && System.nanoTime() < deadline) {
+            Thread.sleep(1)
+        }
+        assertEquals("Playback must be waiting for the store lock", Thread.State.BLOCKED, worker.state)
+        return task
+    }
+
+    @Test fun blockedHighlightPlayRejectsUncommittedImportGeneration() {
+        val importLocked = CountDownLatch(1)
+        val releaseDispatch = CountDownLatch(1)
+        val decoding = CountDownLatch(1)
+        val releaseDecode = CountDownLatch(1)
+        val pending = ArrayDeque<Runnable>()
+        bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture)
+        val imported = fixture.copy(
+            generation = fixture.generation + 1, selectedRecordId = "B", detail = detail.copy(id = "B"),
+            playback = fixture.playback.copy(recordId = "B"),
+        )
+        val blockingBridge = object : HostBridgeClient by bridge {
+            override fun sessionDispatchJson(handle: Long, commandJson: String, nowEpochSec: Long): String {
+                val response = bridge.sessionDispatchJson(handle, commandJson, nowEpochSec)
+                if (bridge.dispatchedCommands.last()["type"]!!.jsonPrimitive.content != "import_file") return response
+                importLocked.countDown()
+                check(releaseDispatch.await(5, TimeUnit.SECONDS))
+                return HostJson.json.encodeToString(HostSnapshot.serializer(), imported)
+            }
+        }
+        val store = HostSessionStore("/tmp/koe-highlight-import", bridge = blockingBridge,
+            commandExecutor = { pending.add(it) }, snapshotDecoder = { json ->
+                val snapshot = HostJson.json.decodeFromString<HostSnapshot>(json)
+                if (snapshot.detail?.id == "B") {
+                    decoding.countDown()
+                    check(releaseDecode.await(5, TimeUnit.SECONDS))
+                }
+                snapshot
+            })
+        val importTask = FutureTask { store.sendReturningError(HostCommand.ImportFile("B.wav")) }
+        thread(name = "koe-saf-io", isDaemon = true) { importTask.run() }
+        try {
+            assertTrue(importLocked.await(3, TimeUnit.SECONDS))
+            store.playRecordIfPaused(detail.id, fixture.playback.requestId)
+            val play = startBlockedPlay(pending.removeFirst())
+            releaseDispatch.countDown()
+            assertTrue(decoding.await(3, TimeUnit.SECONDS))
+            play.get(3, TimeUnit.SECONDS)
+            assertEquals(listOf("import_file"), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
+            assertEquals(imported.generation, blockingBridge.sessionGeneration(store.handle))
+            assertEquals(detail.id, store.recordDetail.value.detail?.id)
+        } finally {
+            releaseDispatch.countDown()
+            releaseDecode.countDown()
+        }
+        assertNull(importTask.get(3, TimeUnit.SECONDS))
+        assertEquals("B", store.recordDetail.value.detail?.id)
+    }
+
+    @Test fun blockedHighlightPlayExpiresWhenDetailIsDisposed() {
+        val pending = ArrayDeque<Runnable>()
+        bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture)
+        val store = HostSessionStore("/tmp/koe-highlight-dispose", bridge = bridge, commandExecutor = { pending.add(it) })
+        val visible = mutableStateOf(true)
+        ui.setContent { KoeTheme { if (visible.value) RecordDetailScreen(store, detail.id) } }
+        val chip = "record-detail-highlight-chip-seg-2"
+        tap(chip)
+        ui.runOnIdle { pending.removeFirst().run() }
+        ui.waitForIdle()
+        val play = synchronized(store.stateLock) {
+            val blocked = startBlockedPlay(pending.removeFirst())
+            visible.value = false
+            ui.onNodeWithTag(chip).assertDoesNotExist()
+            blocked
+        }
+        play.get(3, TimeUnit.SECONDS)
+        assertEquals(listOf("open_source"), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
     }
 
     @Test fun queuedHighlightPlayCannotStartFallbackRecordAfterTrash() {
