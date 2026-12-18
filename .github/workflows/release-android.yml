@@ -1,0 +1,228 @@
+name: Release Android
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.8.3); optional unless upload_release is true"
+        required: false
+        type: string
+        default: ""
+      upload_release:
+        description: "Upload signed APK and SHA-256 to the GitHub Release for tag"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-android-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Verify signing secrets are configured
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.KOE_ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KOE_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KOE_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KOE_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -n "$KEYSTORE_B64" ]] || missing+=(KOE_ANDROID_KEYSTORE_B64)
+          [[ -n "$KEYSTORE_PASSWORD" ]] || missing+=(KOE_ANDROID_KEYSTORE_PASSWORD)
+          [[ -n "$KEY_ALIAS" ]] || missing+=(KOE_ANDROID_KEY_ALIAS)
+          [[ -n "$KEY_PASSWORD" ]] || missing+=(KOE_ANDROID_KEY_PASSWORD)
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            printf 'error: missing required Android signing secrets: %s\n' "${missing[*]}" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_UPLOAD: ${{ inputs.upload_release }}
+        run: |
+          set -euo pipefail
+          tag=""
+          version=""
+          should_upload="false"
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            tag="$REF_NAME"
+            should_upload="true"
+          else
+            tag="${INPUT_TAG// }"
+            if [[ "$INPUT_UPLOAD" == "true" ]]; then
+              should_upload="true"
+            fi
+          fi
+
+          if [[ -n "$tag" ]]; then
+            if [[ ! "$tag" =~ ^v[A-Za-z0-9._+-]+$ ]]; then
+              printf 'error: invalid release tag (expected v*): %s\n' "$tag" >&2
+              exit 1
+            fi
+            version="${tag#v}"
+          else
+            if [[ "$should_upload" == "true" ]]; then
+              echo "error: upload_release=true requires a valid v* tag input" >&2
+              exit 1
+            fi
+            version="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' platforms/android/gradle-app/app/build.gradle.kts | head -n 1)"
+            if [[ -z "$version" ]]; then
+              echo "error: failed to read versionName from platforms/android/gradle-app/app/build.gradle.kts" >&2
+              exit 1
+            fi
+          fi
+
+          if [[ ! "$version" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            printf 'error: invalid resolved version: %s\n' "$version" >&2
+            exit 1
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "should_upload=$should_upload"
+            echo "apk_name=Koe-${version}-android-arm64.apk"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+          cache-dependency-path: |
+            platforms/android/gradle-app/**/*.gradle.kts
+            platforms/android/gradle-app/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Install Rust target and Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_with_yes() {
+            local status=0
+            set +o pipefail
+            if yes 2>/dev/null | "$@"; then
+              status="${PIPESTATUS[1]:-0}"
+            else
+              status="${PIPESTATUS[1]:-1}"
+            fi
+            set -o pipefail
+            return "$status"
+          }
+
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y cmake make
+          fi
+
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup target add aarch64-linux-android
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          run_with_yes "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          run_with_yes "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+            "platforms;android-36" \
+            "build-tools;35.0.0" \
+            "ndk;28.2.13676358"
+
+      - name: Build Android native libraries (arm64-v8a)
+        shell: bash
+        run: platforms/android/build-native.sh arm64-v8a
+
+      - name: Test, lint, and assemble signed release APK
+        shell: bash
+        env:
+          KOE_ANDROID_KEYSTORE_B64: ${{ secrets.KOE_ANDROID_KEYSTORE_B64 }}
+          KOE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KOE_ANDROID_KEYSTORE_PASSWORD }}
+          KOE_ANDROID_KEY_ALIAS: ${{ secrets.KOE_ANDROID_KEY_ALIAS }}
+          KOE_ANDROID_KEY_PASSWORD: ${{ secrets.KOE_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keystore_path="$RUNNER_TEMP/koe-release.jks"
+          printf '%s' "$KOE_ANDROID_KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$keystore_path"
+          chmod 600 "$keystore_path"
+          export KOE_ANDROID_KEYSTORE_PATH="$keystore_path"
+          cd platforms/android/gradle-app
+          ./gradlew testGithubDebugUnitTest lintGithubRelease assembleGithubRelease --console=plain --max-workers=2
+
+      - name: Clean up release keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/koe-release.jks"
+
+      - name: Verify signature and package release artifacts
+        shell: bash
+        env:
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          built_apk="platforms/android/gradle-app/app/build/outputs/apk/github/release/app-github-release.apk"
+          [[ -f "$built_apk" ]] || { echo "error: built release APK missing at $built_apk" >&2; exit 1; }
+
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$built_apk"
+          pkg="$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$built_apk" | sed -nE "s/^package: name='([^']+)'.*/\1/p" | head -n 1)"
+          if [[ "$pkg" != "com.semanticcraft.koe" ]]; then
+            printf 'error: expected release applicationId com.semanticcraft.koe, got %s\n' "${pkg:-<empty>}" >&2
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "$built_apk" "dist/$APK_NAME"
+          (cd dist && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
+          cat "dist/${APK_NAME}.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.apk_name }}
+          path: |
+            dist/${{ steps.meta.outputs.apk_name }}
+            dist/${{ steps.meta.outputs.apk_name }}.sha256
+          if-no-files-found: error
+
+      - name: Upload APK to GitHub Release
+        if: steps.meta.outputs.should_upload == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "dist/$APK_NAME" \
+              "dist/${APK_NAME}.sha256" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "dist/$APK_NAME" \
+              "dist/${APK_NAME}.sha256" \
+              --generate-notes
+          fi

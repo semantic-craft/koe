@@ -235,7 +235,10 @@ if rest and rest[0] == 'shell':
             Path(app_files, 'active-workspace').write_text(workspace, encoding='utf-8')
         trace_payload = os.environ.get('FAKE_HOST_TRACE_JSON', '')
         if app_root is not None and trace_payload:
-            trace_file = app_root / 'com.semanticcraft.koe' / 'files' / 'koe-trace.json'
+            trace_pkg = 'com.semanticcraft.koe'
+            if '-n' in tokens and tokens.index('-n') + 1 < len(tokens):
+                trace_pkg = tokens[tokens.index('-n') + 1].split('/', 1)[0]
+            trace_file = app_root / trace_pkg / 'files' / 'koe-trace.json'
             trace_file.parent.mkdir(parents=True, exist_ok=True)
             trace_file.write_text(trace_payload, encoding='utf-8')
         print('Status: ok')

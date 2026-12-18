@@ -233,7 +233,11 @@ fi
 if [[ -n "$APP_PACKAGE" ]]; then
   [[ "$APP_PACKAGE" =~ ^[A-Za-z0-9._]+$ ]] || die "invalid --app-package value: $APP_PACKAGE"
   if [[ -z "$APP_ACTIVITY" ]]; then
-    APP_ACTIVITY="${APP_PACKAGE}/.MainActivity"
+    if [[ "$APP_PACKAGE" == "com.semanticcraft.koe.debug" ]]; then
+      APP_ACTIVITY="${APP_PACKAGE}/com.semanticcraft.koe.MainActivity"
+    else
+      APP_ACTIVITY="${APP_PACKAGE}/.MainActivity"
+    fi
   fi
 fi
 

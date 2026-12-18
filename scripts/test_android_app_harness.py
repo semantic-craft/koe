@@ -60,7 +60,7 @@ class AndroidAppHarnessContractTest(unittest.TestCase):
         self.fake_apk = self.root / 'app-github-debug.apk'
         self.fake_apk.write_bytes(b'PK\x03\x04FAKEAPK')
         self.fake_flow = self.root / 'flow.yaml'
-        self.fake_flow.write_text('appId: com.semanticcraft.koe\n---\n- assertVisible: "模式选择"\n', encoding='utf-8')
+        self.fake_flow.write_text('appId: com.semanticcraft.koe.debug\n---\n- assertVisible: "模式选择"\n', encoding='utf-8')
         self.fake_fixture = self.root / 'fixture.json'
         self.fake_fixture.write_text('{"version": 2, "generation": 42}\n', encoding='utf-8')
         self.call_log = self.root / 'calls.jsonl'
@@ -139,7 +139,7 @@ class AndroidAppHarnessContractTest(unittest.TestCase):
             flow_path = MAESTRO_DIR / flow_name
             self.assertTrue(flow_path.is_file(), f'missing Maestro flow: {flow_path}')
             flow_text = flow_path.read_text(encoding='utf-8')
-            self.assertIn('appId: com.semanticcraft.koe', flow_text)
+            self.assertIn('appId: com.semanticcraft.koe.debug', flow_text)
 
     def test_verify_emulator_installs_apk_launches_app_and_embeds_host_intent_trace(self):
         artifacts_dir = self.root / 'live-artifacts'
@@ -148,8 +148,8 @@ class AndroidAppHarnessContractTest(unittest.TestCase):
                 str(VERIFY_SCRIPT),
                 '--reuse-serial', 'emulator-5580',
                 '--apk', str(self.fake_apk),
-                '--app-package', 'com.semanticcraft.koe',
-                '--app-activity', 'com.semanticcraft.koe/.MainActivity',
+                '--app-package', 'com.semanticcraft.koe.debug',
+                '--app-activity', 'com.semanticcraft.koe.debug/com.semanticcraft.koe.MainActivity',
                 '--launch-app',
                 '--flow', str(self.fake_flow),
                 '--keep-artifacts',
@@ -195,7 +195,7 @@ class AndroidAppHarnessContractTest(unittest.TestCase):
             [
                 str(VERIFY_SCRIPT),
                 '--reuse-serial', 'emulator-5580',
-                '--app-package', 'com.semanticcraft.koe',
+                '--app-package', 'com.semanticcraft.koe.debug',
                 '--fixture', str(self.fake_fixture),
                 '--launch-app',
                 '--flow', str(self.fake_flow),
@@ -209,12 +209,13 @@ class AndroidAppHarnessContractTest(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(res_fixture.returncode, 0, res_fixture.stderr)
-        staged = self.sandbox_root / 'app_sandbox' / 'com.semanticcraft.koe' / 'files' / 'koe-active-fixture.json'
+        staged = self.sandbox_root / 'app_sandbox' / 'com.semanticcraft.koe.debug' / 'files' / 'koe-active-fixture.json'
         self.assertTrue(staged.is_file(), 'fixture must be staged into files/koe-active-fixture.json via run-as')
         self.assertEqual(json.loads(staged.read_text(encoding='utf-8'))['generation'], 42)
         calls = self.read_calls()
         am_calls = [' '.join(c) for c in calls if c[0] == 'adb' and 'am start -W -S' in ' '.join(c)]
         self.assertEqual(len(am_calls), 1)
+        self.assertIn('-n com.semanticcraft.koe.debug/com.semanticcraft.koe.MainActivity', am_calls[0])
         self.assertIn('--es koe_snapshot_fixture koe-active-fixture.json', am_calls[0])
 
         fail_artifacts = self.root / 'fail-artifacts'
@@ -332,7 +333,8 @@ class AndroidAppHarnessContractTest(unittest.TestCase):
 
         live_call, fixture_call, fail_call = calls
         self.assertIn('--launch-app', live_call)
-        self.assertIn('com.semanticcraft.koe', live_call)
+        self.assertIn('com.semanticcraft.koe.debug', live_call)
+        self.assertIn('com.semanticcraft.koe.debug/com.semanticcraft.koe.MainActivity', live_call)
         self.assertTrue(any(arg.endswith('smoke-android-live.yaml') for arg in live_call))
         self.assertNotIn('--fixture', live_call)
         self.assertIn('--grant-permission', live_call)

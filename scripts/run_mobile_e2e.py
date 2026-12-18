@@ -88,7 +88,9 @@ def run_e2e(platform_name, evidence, *, udid=None, apk=None, root=ROOT, seeder=s
         harness += ['--udid', udid]
     else:
         harness += ['--with-audio', '--apk', Path(apk).resolve(), '--launch-app',
-                    '--app-package', 'com.semanticcraft.koe', '--grant-permission', 'android.permission.RECORD_AUDIO']
+                    '--app-package', 'com.semanticcraft.koe.debug',
+                    '--app-activity', 'com.semanticcraft.koe.debug/com.semanticcraft.koe.MainActivity',
+                    '--grant-permission', 'android.permission.RECORD_AUDIO']
     runner(['cargo', 'build', '-p', 'koe-host-api'], cwd=root, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)

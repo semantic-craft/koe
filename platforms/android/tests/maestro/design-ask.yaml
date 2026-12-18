@@ -1,4 +1,4 @@
-appId: com.semanticcraft.koe
+appId: com.semanticcraft.koe.debug
 ---
 - tapOn: {id: "tab-ask"}
 - tapOn: {id: "ask-scope-picker"}

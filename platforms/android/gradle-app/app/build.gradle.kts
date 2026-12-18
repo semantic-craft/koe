@@ -37,6 +37,9 @@ android {
     } else null
 
     buildTypes {
+        debug {
+            applicationIdSuffix = ".debug"
+        }
         release {
             signingConfig = releaseSigning
             isMinifyEnabled = false
