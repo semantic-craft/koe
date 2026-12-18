@@ -2,6 +2,7 @@ package com.semanticcraft.koe.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
@@ -56,6 +57,7 @@ import com.semanticcraft.koe.core.TimeLabel
 import com.semanticcraft.koe.ui.components.KoeBadge
 import com.semanticcraft.koe.ui.components.KoeCard
 import com.semanticcraft.koe.ui.components.KoeEmptyState
+import com.semanticcraft.koe.ui.components.KoeFilterChip
 import com.semanticcraft.koe.ui.components.KoePrimaryButton
 import com.semanticcraft.koe.ui.components.StableList
 import com.semanticcraft.koe.ui.leaves.AndroidPlayerBar
@@ -65,6 +67,14 @@ import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
+
+private val highlightWhitespace = Regex("\\s+")
+
+private fun highlightPreview(quote: String): String {
+    val normalized = quote.trim().replace(highlightWhitespace, " ").ifEmpty { "重点段落" }
+    if (normalized.codePointCount(0, normalized.length) <= 24) return normalized
+    return normalized.take(normalized.offsetByCodePoints(0, 24)) + "…"
+}
 
 private enum class DetailTab(val label: String) {
     SUMMARY("纪要"),
@@ -112,6 +122,19 @@ fun RecordDetailScreen(
         store.send(HostCommand.OpenSource(recordId, segmentId))
         scrollToSegment(index)
     }
+    val highlights = remember(detail?.highlights) { detail?.highlights.orEmpty().distinctBy { it.segmentId } }
+    fun jumpToHighlight(source: SourceSnapshot) {
+        if (source.recordId != recordId) return
+        val index = detail?.transcriptItemIndex(source.segmentId) ?: return
+        val segment = detail.segments.first { it.id == source.segmentId }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (store.sendReturningErrorAsync(HostCommand.OpenSource(recordId, source.segmentId)) != null) return@launch
+            scrollToSegment(index)
+            if (segment.timed != false && store.navigation.value.hasPlayableDetailAsset && !store.playback.value.isPlaying) {
+                store.send(HostCommand.Playback(true))
+            }
+        }
+    }
     fun followSource(source: SourceSnapshot) {
         onOpenSource(source)
         if (source.recordId == recordId) {
@@ -145,6 +168,23 @@ fun RecordDetailScreen(
                     ),
                 ) {
                     Text(text = tab.label, fontSize = KoeFontSizes.xs, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+
+        if (highlights.isNotEmpty()) {
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                highlights.forEach { source ->
+                    val preview = remember(source.quote) { highlightPreview(source.quote) }
+                    KoeFilterChip(
+                        "★ ${TimeLabel.duration(source.startMs)} $preview",
+                        source.segmentId == slice.focusSegmentId,
+                        { jumpToHighlight(source) },
+                        Modifier.testTag("record-detail-highlight-chip-${source.segmentId}"),
+                    )
                 }
             }
         }
@@ -318,7 +358,7 @@ fun RecordDetailScreen(
                     }
 
                     DetailTab.HIGHLIGHTS -> {
-                        if (detail.highlights.isEmpty()) {
+                        if (highlights.isEmpty()) {
                             item(key = "highlights-empty") {
                                 KoeEmptyState(
                                     icon = Icons.Outlined.StarOutline,
@@ -327,8 +367,8 @@ fun RecordDetailScreen(
                                 )
                             }
                         } else {
-                            items(detail.highlights, key = { it.id }) { highlight ->
-                                KoeCard {
+                            items(highlights, key = { it.segmentId }) { highlight ->
+                                KoeCard(Modifier.testTag("highlight-card-${highlight.segmentId}").clickable { jumpToHighlight(highlight) }) {
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(
                                             text = TimeLabel.duration(highlight.startMs),

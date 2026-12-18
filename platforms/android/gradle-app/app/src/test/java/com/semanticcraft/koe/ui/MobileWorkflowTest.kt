@@ -76,6 +76,97 @@ class MobileWorkflowTest {
         assertEquals("true", command("playback")["isPlaying"]!!.jsonPrimitive.content)
     }
 
+    @Test fun highlightChipAndCardScrollToTheSameTranscriptItemAndPlay() {
+        val highlight = detail.highlights.single()
+        val marked = detail.copy(highlights = listOf(highlight, highlight))
+        val store = store(fixture.copy(detail = marked))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        assertEquals(3, marked.transcriptItemIndex(highlight.segmentId))
+        val chip = "record-detail-highlight-chip-${highlight.segmentId}"
+        for (tag in listOf(chip, chip, "highlight-card-${highlight.segmentId}")) {
+            if (tag != chip) click("重点")
+            val start = bridge.dispatchedCommands.size
+            tap(tag)
+            ui.waitForIdle()
+            assertEquals(listOf("open_source", "playback"), bridge.dispatchedCommands.drop(start).map { it["type"]!!.jsonPrimitive.content })
+            assertEquals(highlight.segmentId, command("open_source")["segmentId"]!!.jsonPrimitive.content)
+            assertEquals("true", command("playback")["isPlaying"]!!.jsonPrimitive.content)
+            ui.onNodeWithText(detail.segments[1].text).assertIsDisplayed()
+        }
+    }
+
+    @Test fun failedHighlightKeepsTheCurrentTabAndDoesNotPlay() {
+        val store = store(fixture.copy(error = "原文不可用"))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        click("重点")
+        tap("highlight-card-seg-2")
+        ui.onNodeWithTag("highlight-card-seg-2").assertExists()
+        assertEquals("open_source", bridge.dispatchedCommands.last()["type"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun playingHighlightDoesNotSendAnotherPlayCommand() {
+        val store = store(fixture.copy(playback = fixture.playback.copy(isPlaying = true)))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        tap("record-detail-highlight-chip-seg-2")
+        ui.onNodeWithText(detail.segments[1].text).assertIsDisplayed()
+        assertEquals("open_source", bridge.dispatchedCommands.last()["type"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun untimedHighlightOnlyOpensSource() {
+        val store = store(fixture.copy(detail = detail.copy(segments = detail.segments.map { it.copy(timed = false) })))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        tap("record-detail-highlight-chip-seg-2")
+        ui.waitForIdle()
+        assertEquals("open_source", bridge.dispatchedCommands.last()["type"]!!.jsonPrimitive.content)
+    }
+
+    private fun slicedDay(): AllDayWorkspaceSnapshot {
+        val event = fixture.workspaces!!.allDay.spans.first { it.kind == "event" }
+        return AllDayWorkspaceSnapshot(spans = listOf(event.copy(slices = listOf(
+            AllDayEventSliceSnapshot(detail.id, firstSegment = detail.highlights.single()),
+            AllDayEventSliceSnapshot("fallback"),
+        ))))
+    }
+
+    @Test fun slicesOpenTheirOwnSourceOrRecord() {
+        val store = store(fixture.copy(workspaces = ModeWorkspacesSnapshot(allDay = slicedDay())))
+        var record: String? = null
+        var source: SourceSnapshot? = null
+        ui.setContent { KoeTheme { AllDayWorkspaceScreen(store, { record = it }, { source = it }, {}) } }
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("切片直达"))
+        tap("all-day-slice-chip-fallback")
+        assertEquals("fallback", record)
+        assertNull(source)
+        tap("all-day-slice-chip-${detail.id}")
+        assertEquals(detail.highlights.single(), source)
+    }
+
+    @Test fun crossRecordSourceWaitsForFocusBeforePushingDetail() {
+        val card = ModePickerSnapshot.defaultCards.single { it.mode == CaptureMode.ALL_DAY.rawValue }
+        val spaces = ModeWorkspacesSnapshot(picker = ModePickerSnapshot(cards = listOf(card)), allDay = slicedDay())
+        bridge = KoeComposeUiTest.FakeUiBridgeClient(HostSnapshot.empty.copy(generation = 1, workspaces = spaces))
+        val pending = ArrayDeque<Runnable>()
+        val store = HostSessionStore("/tmp/koe-source-order", bridge = bridge, commandExecutor = { pending.add(it) },
+            snapshotDecoder = { json ->
+                val snapshot = HostJson.json.decodeFromString<HostSnapshot>(json)
+                if (bridge.dispatchedCommands.isEmpty()) snapshot else snapshot.copy(
+                    detail = detail, selectedRecordId = detail.id, focusSegmentId = "seg-2",
+                )
+            })
+        ui.setContent { KoeTheme { KoeRootScreen(store) } }
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("进入工作区"))
+        click("进入工作区")
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("定位原文"))
+        tap("all-day-slice-chip-${detail.id}")
+        ui.waitForIdle()
+        ui.onNodeWithText("切片直达").assertExists()
+        assertEquals(1, pending.size)
+        ui.runOnIdle { pending.removeFirst().run() }
+        ui.onNodeWithText(detail.segments[1].text).assertIsDisplayed()
+        assertEquals("seg-2", command("open_source")["segmentId"]!!.jsonPrimitive.content)
+        assertTrue(pending.isEmpty())
+    }
+
     @Test fun chapterAndSourceOffsetsAccountForEveryHeader() {
         val minutes = checkNotNull(detail.structuredMinutes)
         assertEquals(minutes.overview, fixture.records.first().summaryPreview)
@@ -345,6 +436,7 @@ class MobileWorkflowTest {
         permissionState.denyPermissions(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.POST_NOTIFICATIONS)
         store.send(HostCommand.ConfigureProvider(model = "private-provider-data", apiKey = "test-only-marker"))
         ui.setContent { KoeTheme { SettingsSheet(store, {}) } }
+        ui.onNodeWithTag("settings-preset-doubao-hybrid").assertTextEquals("豆包 2.0 语音 + DeepSeek 文本")
         ui.onAllNodesWithText("已授权").assertCountEquals(1)
         ui.onAllNodesWithText("未授权").assertCountEquals(2)
         ui.onNodeWithText("Koe " + fixture.appUpdate.currentVersion + "（构建 " + fixture.appUpdate.currentBuild + "）").assertExists()

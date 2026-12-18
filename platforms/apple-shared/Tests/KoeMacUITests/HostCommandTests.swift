@@ -4,6 +4,25 @@ import Testing
 
 @Suite("HostCommand typed contract")
 struct HostCommandTests {
+    @Test func doubaoHybridPresetRoundTrips() {
+        var draft = ModelSettingsDraft()
+        draft.customAsrEndpoint = "custom"
+        draft.customChatEndpoint = "custom"
+        draft.doubaoAsrModel = "other"
+        draft.deepseekLlmModel = "other"
+        draft.llmProvider = "custom"
+        draft.applyPreset("doubao-hybrid")
+        #expect(draft.customAsrEndpoint.isEmpty && draft.customChatEndpoint.isEmpty)
+        #expect(draft.asrProvider == "doubao")
+        #expect(draft.doubaoAsrModel == ProviderCatalogSnapshot.fallback.defaultDoubaoAsrModel)
+        #expect(draft.llmProvider == "deepseek")
+        #expect(draft.deepseekLlmModel == ProviderCatalogSnapshot.fallback.defaultDeepseekLlmModel)
+        #expect(draft.matchedPreset(speechEngine: "cloud") == "doubao-hybrid")
+        #expect(draft.matchedPreset(speechEngine: "downloaded") == nil)
+        draft.doubaoAsrModel = "other"
+        #expect(draft.matchedPreset(speechEngine: "cloud") == nil)
+    }
+
     @Test func doubaoCommand() throws {
         let object = try encodeObject(.configureProvider(
             doubaoApiKey: "fixture", clearDoubaoApiKey: false, asrProvider: "doubao",

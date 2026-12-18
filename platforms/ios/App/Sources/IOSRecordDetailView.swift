@@ -1,7 +1,7 @@
 import KoeAppleCore
 import SwiftUI
 
-private enum IOSRecordDetailTab: String, CaseIterable, Identifiable {
+enum IOSRecordDetailTab: String, CaseIterable, Identifiable {
     case summary = "纪要"
     case transcript = "原文"
     case highlights = "重点"
@@ -9,15 +9,27 @@ private enum IOSRecordDetailTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private struct TranscriptScrollTrigger: Equatable {
+    let recordId: String
+    let focus: String?
+    let generation: UInt64
+    let targetId: String?
+}
+
 struct IOSRecordDetailView: View {
     let store: HostSessionStore
     let recordId: String
     var onOpenRelatedSource: (SourceSnapshot) -> Void = { _ in }
     var onAsk: () -> Void = {}
+    #if DEBUG
+    var inspectOnAppear: ((Self) -> Void)?
+    #endif
     @Environment(\.dismiss) private var dismiss
     @State private var edit: IOSRecordEdit?
     @Environment(IOSFileActions.self) private var files
 
+    @State private var highlightJumpGeneration: UInt64 = 0
+    @State private var highlightJumpTargetId: String?
     @State private var selectedTab: IOSRecordDetailTab = .summary
 
     var body: some View {
@@ -36,6 +48,28 @@ struct IOSRecordDetailView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .background(IOSColors.bgPanel)
+
+            if let detail {
+                let highlights = RecordDetailSnapshot.deduplicatedHighlights(detail.highlights)
+                if !highlights.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(highlights, id: \.segmentId) { source in
+                                let preview = RecordDetailSnapshot.highlightPreviewQuote(source.quote)
+                                Button("★ \(TimeLabel.duration(source.startMs)) \(preview)") {
+                                    jumpToHighlight(source)
+                                }
+                                .font(.footnote.monospacedDigit())
+                                .lineLimit(1)
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .accessibilityIdentifier("record-detail-highlight-chip-\(source.segmentId)")
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
+            }
 
             ScrollViewReader { proxy in
                 ScrollView {
@@ -95,8 +129,11 @@ struct IOSRecordDetailView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .background(IOSColors.bgPanel)
-                .task(id: [recordId, selectedTab == .transcript ? focus : nil]) {
-                    guard selectedTab == .transcript, let focus else { return }
+                .task(id: TranscriptScrollTrigger(
+                    recordId: recordId, focus: selectedTab == .transcript ? focus : nil,
+                    generation: highlightJumpGeneration, targetId: highlightJumpTargetId
+                )) {
+                    guard selectedTab == .transcript, let focus = focus ?? highlightJumpTargetId else { return }
                     for pass in 0..<2 {
                         if pass == 0 {
                             await Task.yield()
@@ -129,6 +166,9 @@ struct IOSRecordDetailView: View {
             if focus != nil { selectedTab = .transcript }
         }
         .onAppear {
+            #if DEBUG
+            inspectOnAppear?(self)
+            #endif
             if focus != nil { selectedTab = .transcript }
             if store.recordDetail.detail?.id != recordId {
                 store.send(.selectRecord(recordId: recordId))
@@ -306,6 +346,19 @@ struct IOSRecordDetailView: View {
         }
     }
 
+    private func jumpToHighlight(_ source: SourceSnapshot) {
+        guard source.recordId == recordId,
+              let segment = store.recordDetail.detail?.segments.first(where: { $0.id == source.segmentId }),
+              store.sendReturningError(.openSource(recordId: recordId, segmentId: source.segmentId)) == nil else { return }
+        selectedTab = .transcript
+        highlightJumpTargetId = source.segmentId
+        highlightJumpGeneration &+= 1
+        let playback = store.playback
+        if segment.timed != false, playback.recordId == recordId, playback.asset != nil, !playback.isPlaying {
+            store.send(.playback(isPlaying: true))
+        }
+    }
+
     private func openSource(_ source: SourceSnapshot) {
         guard source.recordId == recordId else {
             onOpenRelatedSource(source)
@@ -401,19 +454,27 @@ struct IOSRecordDetailView: View {
                 detail: "在原文页签中点击标重点，将关键句收敛到这里。"
             )
         } else {
-            ForEach(detail.highlights) { highlight in
-                IOSCard {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(TimeLabel.duration(highlight.startMs))
-                            .font(.system(size: AppFontSizes.xs, weight: .medium))
-                            .foregroundStyle(IOSColors.textMuted)
-                            .monospacedDigit()
-                        Text(highlight.quote)
-                            .font(.system(size: AppFontSizes.sm))
-                            .foregroundStyle(IOSColors.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
+            ForEach(RecordDetailSnapshot.deduplicatedHighlights(detail.highlights), id: \.segmentId) { highlight in
+                Button {
+                    jumpToHighlight(highlight)
+                } label: {
+                    IOSCard {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(TimeLabel.duration(highlight.startMs))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(IOSColors.textMuted)
+                            Text(highlight.quote)
+                                .font(.subheadline)
+                                .foregroundStyle(IOSColors.textPrimary)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                 }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("highlight-card-\(highlight.segmentId)")
             }
         }
     }

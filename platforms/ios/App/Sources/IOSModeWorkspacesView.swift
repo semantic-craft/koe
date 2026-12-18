@@ -20,13 +20,14 @@ struct IOSModeWorkspacesView: View {
     let route: IOSModeWorkspaceRoute
     let onSelectRecord: (String) -> Void
     let onOpenSource: (SourceSnapshot) -> Void
+    var onAsk: () -> Void = {}
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 switch route {
                 case .quickNote:
-                    IOSQuickNoteWorkspaceView(store: store, onSelectRecord: onSelectRecord, onOpenSource: onOpenSource)
+                    IOSQuickNoteWorkspaceView(store: store, onSelectRecord: onSelectRecord, onOpenSource: onOpenSource, onAsk: onAsk)
                 case .allDay:
                     IOSAllDayWorkspaceView(store: store, onSelectRecord: onSelectRecord, onOpenSource: onOpenSource)
                 case .liveMinutes:

@@ -49,6 +49,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -72,6 +73,7 @@ import com.semanticcraft.koe.core.SourceSnapshot
 import com.semanticcraft.koe.ui.leaves.AndroidMiniPlayerBar
 import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeTheme
+import kotlinx.coroutines.launch
 
 enum class AndroidAppTab(val label: String, val icon: ImageVector) {
     TODAY("今天", Icons.Outlined.GridView),
@@ -158,9 +160,16 @@ fun KoeRootScreen(
         pushRoute(AndroidDetailRoute.Record(recordId))
     }
 
+    val scope = rememberCoroutineScope()
     fun openSource(source: SourceSnapshot) {
-        store.send(HostCommand.OpenSource(recordId = source.recordId, segmentId = source.segmentId))
-        if (topRoute != AndroidDetailRoute.Record(source.recordId)) pushRoute(AndroidDetailRoute.Record(source.recordId))
+        val origin = selectedTab
+        val destination = AndroidDetailRoute.Record(source.recordId)
+        scope.launch {
+            val error = store.sendReturningErrorAsync(HostCommand.OpenSource(source.recordId, source.segmentId))
+            if (error == null && topRoute != destination && selectedTab == origin && tabStacks[origin].orEmpty() == currentStack) {
+                pushRoute(destination)
+            }
+        }
     }
 
     val topTitle = when (topRoute) {

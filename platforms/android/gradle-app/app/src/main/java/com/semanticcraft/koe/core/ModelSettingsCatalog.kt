@@ -245,26 +245,24 @@ data class ModelSettingsDraft(
     }
 
     fun applyPreset(preset: String, catalog: ProviderCatalogSnapshot = ModelSettingsCatalog.fallback): ModelSettingsDraft =
-        when (preset) {
-            "deepseek-full" -> copy(
-                customAsrEndpoint = "",
-                customChatEndpoint = "",
-                asrProvider = "deepseek",
-                llmProvider = "deepseek",
-                deepseekLlmModel = catalog.defaultDeepseekLlmModel,
-            )
-            else -> copy(
-                customAsrEndpoint = "",
-                customChatEndpoint = "",
-                asrProvider = "qwen",
-                qwenAsrModel = catalog.defaultQwenAsrModel,
-                llmProvider = "deepseek",
-                deepseekLlmModel = catalog.defaultDeepseekLlmModel,
-            )
+        copy(
+            customAsrEndpoint = "",
+            customChatEndpoint = "",
+            llmProvider = "deepseek",
+            deepseekLlmModel = catalog.defaultDeepseekLlmModel,
+        ).let { draft ->
+            when (preset) {
+                "deepseek-full" -> draft.copy(asrProvider = "deepseek")
+                "doubao-hybrid" -> draft.copy(asrProvider = "doubao", doubaoAsrModel = catalog.defaultDoubaoAsrModel)
+                else -> draft.copy(asrProvider = "qwen", qwenAsrModel = catalog.defaultQwenAsrModel)
+            }
         }
 
     fun matchedPreset(speechEngine: String, catalog: ProviderCatalogSnapshot = ModelSettingsCatalog.fallback): String? {
         if (speechEngine != "cloud") return null
+        if (asrProvider == "doubao" && doubaoAsrModel == catalog.defaultDoubaoAsrModel && llmProvider == "deepseek") {
+            return "doubao-hybrid"
+        }
         if (asrProvider == "qwen" && qwenAsrModel == catalog.defaultQwenAsrModel && llmProvider == "deepseek") {
             return "hybrid"
         }

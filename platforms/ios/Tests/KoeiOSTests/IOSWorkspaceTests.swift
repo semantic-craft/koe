@@ -33,6 +33,38 @@ final class IOSWorkspaceTests: XCTestCase {
         }
     }
 
+    func testQuickNotePreviewAndOutlineOpenTheRowRecord() throws {
+        try withWorkspace { store in
+            let card = store.quickNoteWorkspace.cards[0]
+            var opened: String?
+            let root = try IOSModeWorkspacesView(store: store, route: .quickNote, onSelectRecord: { opened = $0 }, onOpenSource: { _ in }).inspect()
+            let list = try root.find(IOSQuickNoteCardList.self)
+            XCTAssertEqual(try list.find(text: XCTUnwrap(card.gist)).lineLimit(), 2)
+            try list.find(viewWithAccessibilityIdentifier: "quick-note-open-detail-\(card.id)").button().tap()
+            XCTAssertEqual(opened, card.id)
+            XCTAssertNoThrow(try root.find(button: "打开完整详情"))
+            XCTAssertNoThrow(try root.find(viewWithAccessibilityIdentifier: "quick-note-next-steps-\(card.id)"))
+        }
+    }
+
+    func testQuickNoteFallsBackToTranscriptAndKeepsQuestionDraft() throws {
+        try withWorkspace { store in
+            store.send(.createNote(title: "采购", text: "核对明细"))
+            let card = try XCTUnwrap(store.quickNoteWorkspace.cards.first)
+            var asked = false
+            store.askDraft = "还没发的问题"
+            let root = try IOSModeWorkspacesView(store: store, route: .quickNote, onSelectRecord: { _ in },
+                                                 onOpenSource: { _ in }, onAsk: { asked = true }).inspect()
+            let list = try root.find(IOSQuickNoteCardList.self)
+            XCTAssertEqual(try list.find(text: "核对明细").lineLimit(), 2)
+            try root.find(viewWithAccessibilityIdentifier: "quick-note-next-steps-\(card.id)").button().tap()
+            XCTAssertTrue(asked)
+            XCTAssertEqual(store.ask.recordId, card.id)
+            XCTAssertEqual(store.askDraft, "还没发的问题")
+            XCTAssertTrue(store.ask.messages.isEmpty)
+        }
+    }
+
     func testQuickNoteShowsSelectedTranscriptAnalysisAndReview() throws {
         try withWorkspace { store in
             let card = store.quickNoteWorkspace.cards[0]
@@ -113,6 +145,23 @@ final class IOSWorkspaceTests: XCTestCase {
             XCTAssertEqual(opened, try XCTUnwrap(event.firstSegment))
             XCTAssertNil(record)
             var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(event)) as? [String: Any])
+            XCTAssertThrowsError(try row(event).inspect().find(text: "切片直达"))
+            let first = try XCTUnwrap(event.firstSegment)
+            let slice: [String: Any] = ["recordId": "fallback", "startEpochSec": 10, "endEpochSec": 20,
+                                        "durationMs": 10000, "title": "后半段", "segmentCount": 0]
+            var sourced = slice
+            sourced["recordId"] = first.recordId
+            sourced["firstSegment"] = json["firstSegment"]
+            json["slices"] = [sourced, slice]
+            let sliced = try JSONDecoder().decode(AllDaySpanSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
+            opened = nil
+            let root = try row(sliced).inspect()
+            try root.find(viewWithAccessibilityIdentifier: "all-day-slice-chip-\(first.recordId)").button().tap()
+            XCTAssertEqual(opened, first)
+            XCTAssertNil(record)
+            try root.find(viewWithAccessibilityIdentifier: "all-day-slice-chip-fallback").button().tap()
+            XCTAssertEqual(record, "fallback")
+            json.removeValue(forKey: "slices")
             json.removeValue(forKey: "firstSegment")
             let legacy = try JSONDecoder().decode(AllDaySpanSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
             try row(legacy).inspect().find(button: "打开记录").tap()
