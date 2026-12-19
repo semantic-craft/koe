@@ -66,8 +66,8 @@ public enum KoeAccessibilityID {
         public static let page = "koe.today.page"
         public static let sourceStrip = "koe.today.source-strip"
         public static let sourceTitleButton = "koe.today.source-title"
-        public static let sourceInlineActionButton = "koe.today.source-inline-action"
-        public static let sourceHintButton = "koe.today.source-hint"
+        public static let beanGuideButton = "koe.today.bean-guide"
+        public static let djiGuideButton = "koe.today.dji-guide"
         public static let startQuickNoteButton = "koe.today.start-quick-note"
         public static let startAllDayButton = "koe.today.start-all-day"
         public static let startMeetingButton = "koe.today.start-meeting"
@@ -93,9 +93,6 @@ public enum KoeAccessibilityID {
     public enum QuickNote {
         public static let page = "koe.quick-note.page"
         public static let captureToggleButton = "koe.quick-note.capture-toggle"
-        public static let draftTitleField = "koe.quick-note.draft-title"
-        public static let draftTextField = "koe.quick-note.draft-text"
-        public static let saveTextButton = "koe.quick-note.save-text"
         public static let filterAll = "koe.quick-note.filter.all"
         public static let filterInbox = "koe.quick-note.filter.inbox"
         public static let inspector = "koe.quick-note.inspector"
@@ -619,6 +616,9 @@ public enum KoeAccessibilityID {
     }
 
     public enum Device {
+        public static let beanConnectButton = "koe.device.bean.connect"
+        public static let beanSelectButton = "koe.device.bean.select"
+        public static let beanFilesButton = "koe.device.bean.files"
         public static let beanPopover = "koe.device.bean.popover"
         public static let beanMacUseToggle = "koe.device.bean.mac-use-toggle"
         public static let beanAutoConnectToggle = "koe.device.bean.auto-connect-toggle"
@@ -632,6 +632,7 @@ public enum KoeAccessibilityID {
     public enum Dji {
         public static let sidebarStatusButton = "koe.dji.sidebar-status"
         public static let popover = "koe.dji.popover"
+        public static let selectSourceButton = "koe.dji.select-source"
         public static let openCaptureButton = "koe.dji.open-capture"
         public static let txQuickNoteSyncToggle = "koe.dji.tx-quick-note-sync-toggle"
         public static let cleanConfirmSheet = "koe.dji.clean-confirm.sheet"
@@ -705,8 +706,8 @@ public enum KoeAccessibilityID {
         Today.page,
         Today.sourceStrip,
         Today.sourceTitleButton,
-        Today.sourceInlineActionButton,
-        Today.sourceHintButton,
+        Today.beanGuideButton,
+        Today.djiGuideButton,
         Today.startQuickNoteButton,
         Today.startAllDayButton,
         Today.startMeetingButton,
@@ -717,9 +718,6 @@ public enum KoeAccessibilityID {
         Today.viewAllTasksButton,
         QuickNote.page,
         QuickNote.captureToggleButton,
-        QuickNote.draftTitleField,
-        QuickNote.draftTextField,
-        QuickNote.saveTextButton,
         QuickNote.filterAll,
         QuickNote.filterInbox,
         QuickNote.inspector,
@@ -895,6 +893,9 @@ public enum KoeAccessibilityID {
         Trash.emptyTrashButton,
         Trash.confirmPurgeButton,
         Trash.confirmEmptyTrashButton,
+        Device.beanConnectButton,
+        Device.beanSelectButton,
+        Device.beanFilesButton,
         Device.beanPopover,
         Device.beanMacUseToggle,
         Device.beanAutoConnectToggle,
@@ -905,6 +906,7 @@ public enum KoeAccessibilityID {
         Device.onboardingNextButton,
         Dji.sidebarStatusButton,
         Dji.popover,
+        Dji.selectSourceButton,
         Dji.openCaptureButton,
         Dji.txQuickNoteSyncToggle,
         Dji.cleanConfirmSheet,

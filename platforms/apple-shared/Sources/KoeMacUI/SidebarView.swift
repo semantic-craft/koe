@@ -161,7 +161,7 @@ public struct SidebarView: View {
         } label: {
             VStack(alignment: .leading, spacing: AppSpacing.xs) {
                 HStack(spacing: 6) {
-                    Circle().fill(dji.statusColor).frame(width: 7, height: 7)
+                    Circle().fill(dji.statusColor(store.today.picker)).frame(width: 7, height: 7)
                     Text(dji.displayName)
                         .font(.system(size: AppFontSizes.xs, weight: .semibold))
                         .foregroundStyle(AppColors.textPrimary)
@@ -171,7 +171,7 @@ public struct SidebarView: View {
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(AppColors.textMuted)
                 }
-                Text(dji.displayStatus)
+                Text(store.today.picker?.djiBadge ?? dji.displayStatus)
                     .foregroundStyle(AppColors.textSecondary)
                     .lineLimit(1)
             }
@@ -188,7 +188,7 @@ public struct SidebarView: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering in isDjiHovered = hovering }
-        .accessibilityLabel("\(dji.displayName)，\(dji.displayStatus)")
+        .accessibilityLabel("\(dji.displayName)，\(store.today.picker?.djiBadge ?? dji.displayStatus)")
         .accessibilityIdentifier(KoeAccessibilityID.Sidebar.djiDockButton)
         .accessibilityValue(dji.audioReady ? "ready" : (dji.connected ? "connected" : "disconnected"))
         .help("DJI 硬件控制与充电仓导入")

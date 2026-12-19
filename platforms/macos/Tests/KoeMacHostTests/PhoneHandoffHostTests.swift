@@ -39,7 +39,7 @@ struct PhoneHandoffHostTests {
         }
         #expect(macMenu.items.first?.title == "本机音源")
         #expect(macMenu.item(withTitle: "开始会议（自动带系统音频）") != nil)
-        #expect(macMenu.item(withTitle: "记一条闪记") != nil)
+        #expect(macMenu.item(withTitle: "开始录音") != nil)
         #expect(macMenu.item(withTitle: "开启全天听记") != nil)
         let initialBeanSubmenu = try #require(macMenu.item(withTitle: "录音豆")?.submenu)
         #expect(initialBeanSubmenu.item(withTitle: "查找录音豆")?.isEnabled == true)

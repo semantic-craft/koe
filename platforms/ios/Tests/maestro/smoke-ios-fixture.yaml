@@ -18,11 +18,9 @@ appId: com.semanticcraft.koe.ios
     notVisible: "让出控制权"
     timeout: 5000
 - scrollUntilVisible:
-    element: "进入工作区"
+    element: {id: "enter-workspace-notes"}
     direction: DOWN
-- tapOn:
-    text: "进入工作区"
-    index: 0
+- tapOn: {id: "enter-workspace-notes"}
 - assertVisible:
     id: "active-capture-bar"
 - assertVisible:

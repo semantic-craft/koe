@@ -51,6 +51,7 @@ struct IOSRootTabView: View {
             tabNavigationStack(tab: .today, path: $todayPath) {
                 IOSTodayView(
                     store: store,
+                    onOpenDevice: { showingDeviceSheet = true },
                     onOpenWorkspace: { route in
                         todayPath.append(IOSDetailRoute.workspace(route))
                     }

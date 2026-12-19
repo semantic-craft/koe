@@ -150,8 +150,8 @@ public struct ConnectGuideSheet: View {
             .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
 
             VStack(alignment: .leading, spacing: 10) {
-                instructionRow(step: "1", text: "将麦克风放入充电仓，确认触点贴合")
-                instructionRow(step: "2", text: "短按充电仓下方按钮开启蓝牙广播完成连接")
+                instructionRow(step: "1", text: "确认 Mac 蓝牙已开启，其他设备已断开连接。")
+                instructionRow(step: "2", text: "如指示灯闪烁提示配对，按一下充电盒按钮确认。")
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -205,13 +205,13 @@ public struct ConnectGuideSheet: View {
                     batteryCard(
                         title: "麦克风",
                         imageName: "guide_connect_device",
-                        percent: device.batteryPercent ?? 100,
+                        percent: device.batteryPercent,
                         charging: device.charging
                     )
                     batteryCard(
                         title: "充电仓",
                         imageName: "guide_connect_case",
-                        percent: device.boxBatteryPercent ?? 100,
+                        percent: device.boxBatteryPercent,
                         charging: device.boxCharging
                     )
                 }
@@ -283,20 +283,28 @@ public struct ConnectGuideSheet: View {
         }
     }
 
-    private func batteryCard(title: String, imageName: String, percent: Int, charging: Bool) -> some View {
-        let clamped = max(0, min(percent, 100))
+    private func batteryCard(title: String, imageName: String, percent: Int?, charging: Bool) -> some View {
+        let clamped = percent.map { max(0, min($0, 100)) }
         return VStack(spacing: 12) {
             ProductAssetImage(name: imageName, size: 104)
             HStack {
                 Text(title)
                     .font(.system(size: AppFontSizes.sm, weight: .medium))
                 Spacer()
-                Text(charging ? "\(clamped)% 充电中" : "\(clamped)%")
-                    .font(.system(size: AppFontSizes.xs, weight: .medium))
-                    .foregroundStyle(clamped <= 20 ? AppColors.warning : AppColors.success)
+                if let clamped {
+                    Text(charging ? "\(clamped)% 充电中" : "\(clamped)%")
+                        .font(.system(size: AppFontSizes.xs, weight: .medium))
+                        .foregroundStyle(clamped <= 20 ? AppColors.warning : AppColors.success)
+                } else {
+                    Text("电量未知")
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textMuted)
+                }
             }
-            ProgressView(value: Double(clamped), total: 100.0)
-                .tint(clamped <= 20 ? AppColors.warning : AppColors.success)
+            if let clamped {
+                ProgressView(value: Double(clamped), total: 100.0)
+                    .tint(clamped <= 20 ? AppColors.warning : AppColors.success)
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity)

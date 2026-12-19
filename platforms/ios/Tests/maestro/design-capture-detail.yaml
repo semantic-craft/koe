@@ -1,7 +1,7 @@
 appId: com.semanticcraft.koe.ios
 ---
 - extendedWaitUntil:
-    visible: "模式选择"
+    visible: {id: "today-bean-device"}
     timeout: 25000
 - assertNotVisible: "这台设备不支持蓝牙连接。"
 - tapOn: {id: "settings-button"}
@@ -25,12 +25,7 @@ appId: com.semanticcraft.koe.ios
     direction: DOWN
     timeout: 15000
 - tapOn: {id: "settings-save-button"}
-- tapOn: {id: "quick-note-input"}
-- inputText: "M9Note"
-- tapOn: {id: "quick-note-submit"}
-- extendedWaitUntil:
-    visible: "记录已保存"
-    timeout: 25000
+# The historical notes are seeded by the Rust host, with M9Note newest.
 - scrollUntilVisible:
     element: {id: "enter-workspace-notes"}
     direction: DOWN
@@ -56,21 +51,8 @@ appId: com.semanticcraft.koe.ios
 - takeScreenshot: project
 - tapOn: "今天"
 - scrollUntilVisible:
-    element: {id: "quick-note-input"}
-    direction: UP
-- tapOn: {id: "quick-note-input"}
-- inputText: "M9Archive"
-- tapOn: {id: "quick-note-submit"}
-- assertVisible: "记录已保存"
-- tapOn: {id: "quick-note-input"}
-- inputText: "M9Disposable"
-- tapOn: {id: "quick-note-submit"}
-- extendedWaitUntil:
-    visible: "记录已保存"
-    timeout: 25000
-- scrollUntilVisible:
     element: {id: "mode-switch-notes"}
-    direction: DOWN
+    direction: UP
     timeout: 15000
 - tapOn: {id: "mode-switch-notes"}
 - extendedWaitUntil:

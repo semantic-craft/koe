@@ -22,29 +22,28 @@ final class IOSDjiImportAndLaneTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: root.lastPathComponent))
         defer { defaults.removePersistentDomain(forName: root.lastPathComponent) }
         let importer = DjiStagedVolumeImporter(store: store, stagingRoot: root.appendingPathComponent("stage"), defaults: defaults)
-        let sheet = IOSDeviceSheetView(store: store).environment(importer)
-        let today = IOSTodayView(store: store, onOpenWorkspace: { _ in }).environment(importer)
-        XCTAssertThrowsError(try today.inspect().find(IOSDjiImportShortcut.self))
-        let initial = try sheet.inspect().find(IOSDjiImportCard.self)
-        XCTAssertNoThrow(try initial.find(viewWithAccessibilityIdentifier: "dji-case-card-toggle"))
-        XCTAssertThrowsError(try initial.find(text: "选择充电仓目录"))
+        let today = IOSTodayView(store: store, onOpenDevice: {}, onOpenWorkspace: { _ in }).environment(importer)
+        let initial = try today.inspect().find(IOSDjiImportCard.self)
+        let toggle = "dji-case-card-toggle"
+        XCTAssertNoThrow(try initial.find(viewWithAccessibilityIdentifier: toggle))
+        XCTAssertThrowsError(try initial.find(viewWithAccessibilityIdentifier: "dji-import-select"))
+        var expanded: Bool?
+        let card = IOSDjiImportCard(importer: importer, expanded: Binding(get: { expanded }, set: { expanded = $0 }))
+        try card.inspect().find(viewWithAccessibilityIdentifier: toggle).button().tap()
+        XCTAssertNoThrow(try card.inspect().find(text: RecordingGuide.dji))
+        XCTAssertNoThrow(try card.inspect().find(viewWithAccessibilityIdentifier: "dji-import-select"))
+        XCTAssertThrowsError(try card.inspect().find(viewWithAccessibilityIdentifier: "dji-import-refresh"))
         let volume = root.appendingPathComponent("TX1")
         try FileManager.default.createDirectory(at: volume, withIntermediateDirectories: true)
         try Data([1]).write(to: volume.appendingPathComponent("DJI_20261217_100000.wav"))
         try await importer.remember(volume)
-        XCTAssertNoThrow(try today.inspect().find(IOSDjiImportShortcut.self))
-        let remembered = try sheet.inspect().find(IOSDjiImportCard.self)
-        XCTAssertNoThrow(try remembered.find(viewWithAccessibilityIdentifier: "dji-case-card-toggle"))
-        XCTAssertNoThrow(try remembered.find(text: "刷新导入"))
-        XCTAssertNoThrow(try remembered.find(text: "再添一卷"))
-
-        var expanded: Bool?
-        let card = IOSDjiImportCard(importer: importer, expanded: Binding(get: { expanded }, set: { expanded = $0 }))
-        let toggle = "dji-case-card-toggle"
+        let remembered = try today.inspect().find(IOSDjiImportCard.self)
+        XCTAssertNoThrow(try remembered.find(viewWithAccessibilityIdentifier: "dji-import-refresh"))
+        XCTAssertNoThrow(try remembered.find(text: "再选第 2 支"))
         try card.inspect().find(viewWithAccessibilityIdentifier: toggle).button().tap()
-        XCTAssertThrowsError(try card.inspect().find(text: "刷新导入"))
+        XCTAssertThrowsError(try card.inspect().find(viewWithAccessibilityIdentifier: "dji-import-refresh"))
         try card.inspect().find(viewWithAccessibilityIdentifier: toggle).button().tap()
-        XCTAssertNoThrow(try card.inspect().find(text: "刷新导入"))
+        XCTAssertNoThrow(try card.inspect().find(viewWithAccessibilityIdentifier: "dji-import-refresh"))
     }
 
     func testDetailSelectsAvailableLaneOnlyForCurrentRecord() throws {

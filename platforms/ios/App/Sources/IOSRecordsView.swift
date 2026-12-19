@@ -163,7 +163,7 @@ struct IOSRecordsView: View {
                         IOSEmptyState(
                             icon: "tray",
                             title: "暂无匹配记录",
-                            detail: "切换筛选条件，或在今天页保存文字闪记与录音。"
+                            detail: "切换筛选条件，或在「今天」录音、取回设备里的录音。"
                         )
                         if store.recordWindow.hasMore {
                             IOSRecordWindowFooter(window: store.recordWindow) {

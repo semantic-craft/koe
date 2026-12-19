@@ -5,8 +5,6 @@ public struct QuickNoteWorkspaceView: View {
     private let onExportWorkspace: (WorkspaceExportRequest) -> Void
 
     @State private var selectedFilter: QuickNoteFilterSelection = .all
-    @State private var draftTitle = ""
-    @State private var draftText = ""
     @State private var includeAnalysis = true
     @State private var includeSources = true
 
@@ -41,7 +39,6 @@ public struct QuickNoteWorkspaceView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: AppSpacing.xl) {
                     headerAndControlStrip
-                    quickInputCard
                     if quickNote.cards.isEmpty {
                         workflowStrip
                     }
@@ -51,7 +48,7 @@ public struct QuickNoteWorkspaceView: View {
                         EmptyState(
                             icon: CaptureMode.quickNote.icon,
                             title: "还没有随心闪记",
-                            detail: "使用上方开始一段语音闪记，或直接输入一段文字想法。"
+                            detail: "点「开始录音」，说出此刻的想法。"
                         )
                     } else if visibleCards.isEmpty {
                         EmptyState(
@@ -98,7 +95,7 @@ public struct QuickNoteWorkspaceView: View {
         HStack(alignment: .top, spacing: AppSpacing.lg) {
             PageHeading(
                 title: "随心闪记",
-                subtitle: "说一段就收一段，完整保留原话，同时给出独立 AI 理解和下一步整理。"
+                subtitle: "录下想法，转写后可以核对原话、整理到项目。"
             )
             Spacer(minLength: AppSpacing.md)
             HStack(spacing: AppSpacing.sm) {
@@ -107,7 +104,7 @@ public struct QuickNoteWorkspaceView: View {
                     KoeBadge("记录中", tint: AppColors.brandAccent)
                 }
                 KoeActionButton(
-                    quickNote.isActive ? "结束当前闪记" : "开始一段闪记",
+                    quickNote.isActive ? "结束录音" : "开始录音",
                     systemImage: quickNote.isActive ? "stop.fill" : "waveform",
                     isPrimary: true
                 ) {
@@ -124,27 +121,6 @@ public struct QuickNoteWorkspaceView: View {
         }
     }
 
-    private var quickInputCard: some View {
-        KoeCard {
-            HStack(spacing: AppSpacing.sm) {
-                TextField("闪记标题（可选）", text: $draftTitle)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 200)
-                    .onSubmit { saveQuickTextNote() }
-                    .accessibilityIdentifier(KoeAccessibilityID.QuickNote.draftTitleField)
-                TextField("随手记下一段想法，回车保存", text: $draftText)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { saveQuickTextNote() }
-                    .accessibilityIdentifier(KoeAccessibilityID.QuickNote.draftTextField)
-                KoeActionButton("保存文字闪记", systemImage: "plus", isPrimary: false) {
-                    saveQuickTextNote()
-                }
-                .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.saveTextButton)
-            }
-        }
-    }
-
     private struct WorkflowStage: Identifiable {
         let step: Int
         let title: String
@@ -153,7 +129,7 @@ public struct QuickNoteWorkspaceView: View {
 
     private var workflowStrip: some View {
         let stages = [
-            "录音或输入", "原文保留", "AI 理解", "收件箱与项目归类", "复查与导出"
+            "录音", "核对原文", "按需整理", "收件箱与项目归类", "复查与导出"
         ].enumerated().map { WorkflowStage(step: $0.offset + 1, title: $0.element) }
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: AppSpacing.sm) {
@@ -288,18 +264,5 @@ public struct QuickNoteWorkspaceView: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier(id)
         .accessibilityValue(isSelected ? "selected" : "unselected")
-    }
-
-    private func saveQuickTextNote() {
-        let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        store.send(.createNote(
-            title: draftTitle,
-            text: trimmed,
-            stayOnPage: true
-        ))
-        guard store.navigation.effectiveError == nil else { return }
-        draftTitle = ""
-        draftText = ""
     }
 }

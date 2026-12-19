@@ -2,6 +2,8 @@ import SwiftUI
 
 struct TodayView: View {
     let store: HostSessionStore
+    @State private var showBeanGuide = false
+    @State private var showDjiGuide = false
 
     var body: some View {
         ScrollView {
@@ -25,200 +27,120 @@ struct TodayView: View {
     }
 
     func sourceStrip(_ today: TodaySlice) -> some View {
-        let picker = today.picker
         let dji = store.djiSlice
-        let primaryKind = picker?.primaryHardwareKind
-            ?? (today.deviceConnected ? "bean" : (dji.isVisible ? "dji" : "system"))
+        let input = today.captureSelectedLabel
+        let studio = store.captureStudio.studio
+        let includesSystem = studio.includeSystemAudio && studio.canIncludeSystemAudio
         return VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            HStack(spacing: AppSpacing.md) {
+                deviceButton("安克录音豆", icon: "waveform.badge.mic", detail: beanDetail(today)) {
+                    showBeanGuide.toggle()
+                }
+                .accessibilityIdentifier(KoeAccessibilityID.Today.beanGuideButton)
+                .popover(isPresented: $showBeanGuide) { BeanDevicePopoverView(store: store) }
+
+                deviceButton("DJI Mic Mini 2S", icon: "mic.badge.plus", detail: djiDetail(dji)) {
+                    showDjiGuide.toggle()
+                }
+                .accessibilityIdentifier(KoeAccessibilityID.Today.djiGuideButton)
+                .popover(isPresented: $showDjiGuide) { DjiDevicePopoverView(store: store) }
+            }
             HStack(spacing: AppSpacing.sm) {
-                Circle()
-                    .fill(primaryStatusColor(primaryKind, today: today, dji: dji))
-                    .frame(width: 8, height: 8)
                 Button {
                     store.send(.navigate(section: "capture"))
                 } label: {
-                    Text(primaryTitle(primaryKind, today: today, picker: picker, dji: dji))
-                        .font(.system(size: AppFontSizes.sm, weight: .semibold))
-                        .foregroundStyle(AppColors.textPrimary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .contentShape(Rectangle())
+                    HStack(spacing: AppSpacing.xs) {
+                        Text(studio.canStart ? "音源" : "暂不可录")
+                            .foregroundStyle(studio.canStart ? AppColors.textMuted : AppColors.warning)
+                        Text(input)
+                            .foregroundStyle(AppColors.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if includesSystem {
+                            Image(systemName: "speaker.wave.2").accessibilityLabel("同时录系统声音")
+                        }
+                        Image(systemName: "chevron.right").foregroundStyle(AppColors.textMuted)
+                    }
+                    .font(.system(size: AppFontSizes.xs, weight: .medium))
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("设置音源")
+                .help("设置音源，当前为「\(input)」" + (includesSystem ? "，同时录系统声音" : ""))
                 .accessibilityIdentifier(KoeAccessibilityID.Today.sourceTitleButton)
-                KoeBadge(
-                    primaryBadge(primaryKind, today: today, picker: picker, dji: dji),
-                    tint: primaryKind == "bean" && today.deviceConnected ? AppColors.success : AppColors.textSecondary
-                )
-                primaryInlineAction(primaryKind, today: today, picker: picker)
+                .accessibilityValue(input)
                 Spacer(minLength: 4)
-                KoeActionButton("记闪记", systemImage: "pencil", isPrimary: true) {
+                KoeActionButton("开始录音", systemImage: "mic.fill", isPrimary: true) {
                     store.startCapture(.quickNote, stayOnPage: true)
                 }
-                .fixedSize()
+                .disabled(!studio.canStart)
                 .accessibilityIdentifier(KoeAccessibilityID.Today.startQuickNoteButton)
                 KoeActionButton("全天听记", systemImage: "clock") {
                     store.startCapture(.allDay, stayOnPage: true)
                 }
-                .fixedSize()
+                .disabled(!studio.canStart)
+                .help("只录麦克风，不录系统声音")
                 .accessibilityIdentifier(KoeAccessibilityID.Today.startAllDayButton)
                 KoeActionButton("开始会议", systemImage: "waveform") {
                     store.send(.startSystemAudioMeeting)
                 }
-                .fixedSize()
+                .help("录制麦克风和系统声音。录音豆不支持双路，会议会另选可用麦克风。")
                 .accessibilityIdentifier(KoeAccessibilityID.Today.startMeetingButton)
             }
-            .lineLimit(1)
-            if let hint = hardwareHint(primaryKind: primaryKind, picker: picker, dji: dji) {
-                Button { store.send(.navigate(section: "capture")) } label: {
-                    Text(hint)
-                        .font(.system(size: AppFontSizes.xs))
-                        .foregroundStyle(AppColors.textSecondary)
-                        .lineLimit(1)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier(KoeAccessibilityID.Today.sourceHintButton)
-            }
         }
-        .padding(AppSpacing.lg)
+        .padding(.horizontal, AppSpacing.md)
+        .padding(.vertical, AppSpacing.sm)
         .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
         .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Today.sourceStrip)
     }
 
-    private func primaryStatusColor(_ kind: String, today: TodaySlice, dji: DjiSnapshot) -> Color {
-        switch kind {
-        case "bean":
-            if today.deviceConnected { return AppColors.success }
-            return today.beanControlState == "released" ? AppColors.textMuted : AppColors.warning
-        case "dji":
-            return dji.statusColor
-        default:
-            return AppColors.textSecondary
-        }
-    }
-
-    private func primaryTitle(
-        _ kind: String,
-        today: TodaySlice,
-        picker: ModePickerSnapshot?,
-        dji: DjiSnapshot
-    ) -> String {
-        switch kind {
-        case "bean":
-            if let title = picker?.primaryHardwareTitle, !title.isEmpty { return title }
-            return today.deviceName.isEmpty ? "Soundcore Work" : today.deviceName
-        case "dji":
-            return dji.displayName
-        default:
-            return picker?.primaryHardwareTitle ?? today.captureSelectedLabel
-        }
-    }
-
-    private func primaryBadge(
-        _ kind: String,
-        today: TodaySlice,
-        picker: ModePickerSnapshot?,
-        dji: DjiSnapshot
-    ) -> String {
-        switch kind {
-        case "bean":
-            if today.deviceConnected {
-                return [
-                    today.deviceState,
-                    today.batteryPercent.map { "\($0)%" },
-                    today.boxBatteryPercent.map { "仓 \($0)%" }
-                ]
-                .compactMap { $0 }
-                .joined(separator: " ")
-            }
-            return picker?.primaryHardwareBadge ?? today.deviceState
-        case "dji":
-            return captureBadge(picker, dji: dji)
-        default:
-            return picker?.primaryHardwareBadge ?? today.captureSelectedBadge
-        }
-    }
-
-    @ViewBuilder
-    private func primaryInlineAction(
-        _ kind: String,
-        today: TodaySlice,
-        picker: ModePickerSnapshot?
+    private func deviceButton(
+        _ name: String, icon: String, detail: String, action: @escaping () -> Void
     ) -> some View {
-        if kind == "bean" {
-            if !today.deviceConnected, picker?.canConnectBean ?? true {
-                KoeInlineActionButton(title: today.beanControlState == "released" ? "连回录音豆" : "连接录音豆") {
-                    store.send(.deviceOpenGuide)
-                    store.bridgeActions.requestBleScan()
+        Button(action: action) {
+            HStack(spacing: AppSpacing.sm) {
+                Image(systemName: icon).foregroundStyle(AppColors.brandAccent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).fontWeight(.semibold).foregroundStyle(AppColors.textPrimary)
+                    Text(detail).foregroundStyle(AppColors.textSecondary)
                 }
-                .fixedSize()
-                .accessibilityIdentifier(KoeAccessibilityID.Today.sourceInlineActionButton)
-            } else if picker?.canSwitchToBean == true {
-                KoeInlineActionButton(title: "切换为录音豆") {
-                    store.send(.selectCaptureSource(source: "bean"))
-                }
-                .fixedSize()
-                .accessibilityIdentifier(KoeAccessibilityID.Today.sourceInlineActionButton)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").foregroundStyle(AppColors.textMuted)
             }
-        } else if kind == "dji" {
-            if picker?.canSwitchToDji == true {
-                KoeInlineActionButton(title: "切换为 DJI") {
-                    store.send(.selectCaptureSource(source: "dji"))
-                }
-                .fixedSize()
-                .accessibilityIdentifier(KoeAccessibilityID.Today.sourceInlineActionButton)
-            }
-        } else if picker?.canConnectBean ?? !today.deviceConnected {
-            KoeInlineActionButton(title: today.beanControlState == "released" ? "连回录音豆" : "连接录音豆") {
-                store.send(.deviceOpenGuide)
-                store.bridgeActions.requestBleScan()
-            }
-            .fixedSize()
-            .accessibilityIdentifier(KoeAccessibilityID.Today.sourceInlineActionButton)
+            .font(.system(size: AppFontSizes.xs))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+            .padding(.horizontal, AppSpacing.md)
+            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel(name)
+        .accessibilityValue(detail)
+        .help(detail)
     }
 
-    private func captureBadge(_ picker: ModePickerSnapshot?, dji: DjiSnapshot) -> String {
-        guard picker?.djiState == "rx_ready" else { return picker?.djiBadge ?? dji.displayStatus }
-        let online = dji.transmitters.filter { $0.connected && !$0.charging }
-        let status = online.count > 1 ? "\(online.count)TX 离仓" : picker?.djiSummary ?? "已就绪"
-        return [status, dji.rxChannelMode.map(DjiHardwareSettingsSection.channelModeBadge)].compactMap { $0 }
-            .joined(separator: "  ")
+    private func beanDetail(_ today: TodaySlice) -> String {
+        if today.deviceConnected {
+            return [today.deviceState, today.batteryPercent.map { "\($0)%" }, today.boxBatteryPercent.map { "仓 \($0)%" }]
+                .compactMap { $0 }
+                .joined(separator: "  ")
+        }
+        if today.beanControlState == "released" { return "Mac 已断开 · 重新连接" }
+        return "按键录音 · 蓝牙取回"
     }
 
-    private func hardwareHint(
-        primaryKind: String,
-        picker: ModePickerSnapshot?,
-        dji: DjiSnapshot
-    ) -> String? {
-        if picker?.djiState == "case_mounted" {
-            let pending = dji.volumes.reduce(0) { $0 + $1.pendingCount }
-            let lowSpace = dji.transmitters.contains { $0.connected && ($0.recordingTimeRemainingTenths ?? .max) < 30 }
-            let base = pending > 0 ? "\(pending) 个文件待导入" : picker?.djiSummary ?? "充电仓已连接"
-            let summary = primaryKind == "bean" ? "DJI 充电仓已连接  \(base)" : base
-            return lowSpace ? "\(summary)  剩余空间不足 3 小时，可查看安全清理" : summary
+    private func djiDetail(_ dji: DjiSnapshot) -> String {
+        if dji.volumes.contains(where: \.importing) { return "正在导入充电仓录音" }
+        let pending = dji.volumes.reduce(0) { $0 + $1.pendingCount }
+        if pending > 0 { return "充电仓 · \(pending) 个文件待导入" }
+        if dji.transmitters.contains(where: { $0.connected && ($0.recordingTimeRemainingTenths ?? .max) < 30 }) {
+            return "发射器剩余可录不足 3 小时"
         }
-        if picker?.secondaryDjiReady == true {
-            if picker?.djiState == "rx_ready" {
-                let stereo2Tx = dji.rxChannelMode == "stereo"
-                    && dji.transmitters.filter({ $0.connected && !$0.charging }).count == 2
-                return stereo2Tx
-                    ? "DJI 双人分轨已就绪  开始会议将自动使用 DJI + 系统音频"
-                    : "DJI Mic Mini 2S 已就绪  开始会议将自动使用 DJI + 系统音频"
-            }
-            if picker?.djiState == "rx_waiting_tx" {
-                return "DJI 接收器已接入  \(picker?.djiBadge ?? dji.displayStatus)"
-            }
-        }
-        if picker?.djiState == "rx_ready", dji.rxChannelMode == "stereo",
-           dji.transmitters.filter({ $0.connected && !$0.charging }).count == 2 {
-            return "双人分轨已就绪"
-        }
-        return nil
+        if dji.isVisible { return store.today.picker?.djiBadge ?? dji.displayStatus }
+        return "接收器收音 · 接盒导入"
     }
 
     var pendingTasks: [TaskSnapshot] {

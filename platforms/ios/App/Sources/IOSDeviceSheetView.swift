@@ -3,8 +3,6 @@ import SwiftUI
 
 struct IOSDeviceSheetView: View {
     let store: HostSessionStore
-    @State private var djiExpanded: Bool?
-    @Environment(DjiStagedVolumeImporter.self) private var importer: DjiStagedVolumeImporter?
     var onOpenRecord: (String) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
 
@@ -33,6 +31,11 @@ struct IOSDeviceSheetView: View {
                     }
                     .accessibilityIdentifier("device-sheet-close")
                 }
+
+                Text(RecordingGuide.bean)
+                    .font(IOSFonts.subheadline)
+                    .foregroundStyle(IOSColors.textPrimary)
+                    .accessibilityIdentifier("bean-recording-guide")
 
                 Text(device.statusDetail)
                     .font(IOSFonts.footnote)
@@ -73,7 +76,7 @@ struct IOSDeviceSheetView: View {
                         .foregroundStyle(IOSColors.textPrimary)
                     HStack(spacing: 4) {
                         controlButton(
-                            title: "当前 \(store.platform.hostDisplayName) 连接",
+                            title: "用本机连接",
                             active: !isReleased
                         ) {
                             if isReleased {
@@ -152,7 +155,7 @@ struct IOSDeviceSheetView: View {
                             IOSPrimaryButton("全部取回", isPrimary: false) {
                                 store.send(.deviceDownloadAll)
                             }
-                            .disabled(device.busy)
+                            .disabled(device.busy || !device.connected)
                         }
                     }
 
@@ -166,7 +169,7 @@ struct IOSDeviceSheetView: View {
                         .accessibilityIdentifier("transfer-progress")
                     }
                     if device.files.isEmpty {
-                        Text("设备内暂无待取回的离线文件。")
+                        Text(device.connected ? "暂未读取到离线录音。" : "连接录音豆后，在这里取回离线录音。")
                             .font(IOSFonts.caption)
                             .foregroundStyle(IOSColors.textMuted)
                     } else {
@@ -197,7 +200,7 @@ struct IOSDeviceSheetView: View {
                                     IOSPrimaryButton(file.downloading ? "取回中" : "取回", isPrimary: false, minimumHeight: 34) {
                                         store.send(.deviceDownload(fileId: file.fileId))
                                     }
-                                    .disabled(file.downloading || device.busy)
+                                    .disabled(file.downloading || device.busy || !device.connected)
                                 }
                             }
                             .padding(.horizontal, 12)
@@ -219,7 +222,6 @@ struct IOSDeviceSheetView: View {
                     }
                     .accessibilityIdentifier("device-guide-open")
                 }
-                if let importer { IOSDjiImportCard(importer: importer, expanded: $djiExpanded) }
             }
             .padding(.horizontal, 20)
             .padding(.top, 18)

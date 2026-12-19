@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -304,6 +305,24 @@ class IOSSimulatorHarnessTest(unittest.TestCase):
         for phase in (live, live.parent / 'restart'):
             state = json.loads((phase / 'workspace/product-workspace.json').read_text())
             self.assertEqual(state['provider']['model'], 'deepseek-v4-pro')
+
+    def test_simulator_stages_sqlite_seed_and_collects_the_saved_model(self):
+        seed = self.root / 'seed.db'
+        with sqlite3.connect(seed) as conn:
+            conn.execute('CREATE TABLE workspace_meta (provider_json, ask_scope_json, ask_session_json)')
+            conn.execute('INSERT INTO workspace_meta VALUES (?, ?, ?)', ('{"model":"deepseek-v4-pro"}', 'null', '{}'))
+            conn.execute('CREATE TABLE records (id,title,origin,project,duration_ms,content_revision,'
+                         'retention_kind,trashed_at_ms,metadata_json)')
+            conn.execute('CREATE TABLE sourced_items (kind,text,review)')
+        artifacts = self.root / 'evidence'
+        workspace = self.root / 'seeded'
+        result = self.run_verify(['--flow', str(SMOKE_LIVE_FLOW), '--workspace', str(workspace),
+                                  '--seed', str(seed), '--keep-artifacts', '--artifacts-dir', str(artifacts)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((workspace / 'workspace.db').is_file())
+        state = json.loads((artifacts / 'workspace/product-workspace.json').read_text())
+        self.assertEqual(state['provider']['model'], 'deepseek-v4-pro')
+        self.assertEqual(state['records'], [])
 
     def test_slim_missing_and_implicit_booted_device(self):
         for tool, state in ((self.root / 'missing', 'Shutdown'), (self.fake_slim(), 'Booted')):

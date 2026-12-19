@@ -6,9 +6,18 @@ appId: com.semanticcraft.koe.ios
     timeout: 15000
 - tapOn:
     id: "device-status-pill"
-- tapOn: "连接引导"
-- tapOn: "重新扫描"
+- scrollUntilVisible:
+    element: {id: "device-guide-open"}
+    direction: DOWN
+- tapOn: {id: "device-guide-open"}
+- scrollUntilVisible:
+    element: {id: "device-guide-next"}
+    direction: DOWN
+- tapOn: {id: "device-guide-next"}
 - assertVisible: "重新扫描"
+- scrollUntilVisible:
+    element: {id: "device-sheet-close"}
+    direction: UP
 - assertVisible: "未连接"
 - takeScreenshot: connect_guide_after_scan
 - tapOn:
@@ -17,8 +26,17 @@ appId: com.semanticcraft.koe.ios
 - tapOn: "知道了"
 - tapOn:
     id: "device-status-pill"
-- tapOn: "关闭引导"
+- scrollUntilVisible:
+    element: {id: "device-guide-close"}
+    direction: DOWN
+- tapOn: {id: "device-guide-close"}
+- scrollUntilVisible:
+    element: "扫描录音豆"
+    direction: UP
 - tapOn: "扫描录音豆"
+- scrollUntilVisible:
+    element: {id: "device-sheet-close"}
+    direction: UP
 - assertVisible: "未连接"
 - assertNotVisible: "重新扫描"
 - takeScreenshot: disconnected_after_scan

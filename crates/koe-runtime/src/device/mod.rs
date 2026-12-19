@@ -60,7 +60,7 @@ const ONBOARDING_STEPS: [OnboardingStepSpec; 5] = [
     OnboardingStepSpec { title: "开始录音", subtitle: "按一下录音豆侧边按键即可开始或结束录音", image_name: "guide_record", highlight_target: "record_button", primary_label: "下一步" },
     OnboardingStepSpec { title: "标记重点", subtitle: "录音过程中双击录音豆正面面板，自动标记关键时刻", image_name: "guide_mark", highlight_target: "center", primary_label: "下一步" },
     OnboardingStepSpec { title: "佩戴麦克风", subtitle: "支持衣领夹持或磁吸佩戴，保持麦克风朝向说话人", image_name: "guide_wear", highlight_target: "none", primary_label: "下一步" },
-    OnboardingStepSpec { title: "下载录音", subtitle: "连接 Koe 后自动同步录音目录并取回音频生成纪要", image_name: "guide_sync", highlight_target: "none", primary_label: "我知道了" },
+    OnboardingStepSpec { title: "下载录音", subtitle: "连接后查看离线录音。取回后到「记录」回听，转写和整理取决于服务设置。", image_name: "guide_sync", highlight_target: "none", primary_label: "我知道了" },
 ];
 
 pub(crate) struct DeviceHub {
@@ -184,7 +184,7 @@ impl DeviceHub {
                 step: 0,
                 total_steps: ONBOARDING_STEPS.len(),
                 title: "连接 Soundcore Work",
-                subtitle: "将麦克风放入充电仓，短按充电仓下方按钮完成连接",
+                subtitle: "将录音豆放入充电盒，靠近本机后扫描。",
                 image_name: "guide_connect_case",
                 highlight_target: "case_button",
                 primary_label: "重新扫描",
@@ -853,7 +853,7 @@ impl DeviceHub {
         let box_battery_pct = telemetry.as_ref().and_then(|t| t.box_battery_percent);
         let status_detail = match device.connection_phase {
             ConnectionPhaseTag::Disconnected => {
-                "将麦克风放入充电仓，短按下方按钮开启广播".to_string()
+                "未连接。请检查蓝牙，确认其他设备没有占用录音豆。".to_string()
             }
             ConnectionPhaseTag::Scanning => "正在等待录音豆蓝牙广播…".to_string(),
             ConnectionPhaseTag::Connecting => "正在建立蓝牙连接…".to_string(),

@@ -37,6 +37,8 @@ class EvidenceTest(unittest.TestCase):
                 entries = [dict(kind='command', name=name, generation=1, section='today',
                                 timestampEpochMs=1, hasError=False) for name in names.split()]
                 if phase == 'live':
+                    if platform == 'ios':
+                        entries = [e for e in entries if e['name'] != 'create_note']
                     transitions = ['microphone_started', 'microphone_paused', 'resume_microphone',
                                    'microphone_started', 'microphone_stopped']
                     entries += [dict(entries[0], kind='event', name=name) for name in transitions]
@@ -102,6 +104,9 @@ class EvidenceTest(unittest.TestCase):
         for rel, data in (
             ('live/maestro_debug/capture.png', png()[:-9]),
             ('live/trace.json', json.dumps(empty_live).encode()),
+            ('live/trace.json', json.dumps(dict(live_trace, host_intent_trace=[
+                e for e in live_trace['host_intent_trace'] if e['name'] != 'create_note'
+            ])).encode()),
             ('live/trace.json', json.dumps(wrong_platform).encode()),
             ('live/trace.json', json.dumps(missing_resume).encode()),
             ('device/trace.json', json.dumps(device).encode()),

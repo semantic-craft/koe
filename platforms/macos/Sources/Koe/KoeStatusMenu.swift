@@ -38,7 +38,7 @@ extension KoeAppDelegate {
                 addAction("结束当前录音", #selector(endCurrentCapture), to: menu)
             }
         } else {
-            addAction("记一条闪记", #selector(startQuickNote), to: menu)
+            addAction("开始录音", #selector(startQuickNote), to: menu)
             addAction("开启全天听记", #selector(startAllDay), to: menu)
             addAction("开始会议（自动带系统音频）", #selector(startSystemAudioMeeting), to: menu)
         }
@@ -79,7 +79,7 @@ extension KoeAppDelegate {
             return djiStatus
         }
         if picker?.beanControlOwner == "phone" {
-            return "录音豆 已让出给手机"
+            return "录音豆 · Mac 已断开"
         }
         return "本机音源"
     }

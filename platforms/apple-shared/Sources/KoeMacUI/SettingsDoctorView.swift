@@ -47,7 +47,12 @@ public struct SettingsDoctorView: View {
                     CaptureView(store: store)
                     RetentionAndInboxSyncSettingsCard(store: store)
                 case .models:
-                    presetBar(speechEngine: speech.engine)
+                    VStack(alignment: .leading, spacing: AppSpacing.sm) {
+                        presetBar(speechEngine: speech.engine)
+                        Text("录音无需配置模型。千问（Qwen）可将音频转成文字，DeepSeek 可接收文字整理。点选组合会立即切到云端识别，服务商配置需点「保存模型设置」。")
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.textSecondary)
+                    }
                     ModelSettingsCredentialsCard(store: store, draft: $draft, onSave: saveConfiguration)
                     SpeechSettingsCard(store: store, draft: $draft)
                     TextServiceSettingsCard(store: store, draft: $draft, onSave: saveConfiguration)
@@ -323,7 +328,7 @@ struct RetentionAndInboxSyncSettingsCard: View {
                         .accessibilityIdentifier(KoeAccessibilityID.Settings.retentionDaysPicker)
                         .accessibilityValue("\(inboxSync.localAudioRetentionDays)")
                     }
-                    Text("到期仅自动清理已完成转写的本机音频（重点标记、归档、回收站及未转写记录严格豁免）；原文与纪要永久保留，绝不触碰录音豆 58.2 GB 闪存。")
+                    Text("默认保留 30 天。设置期限后，本机音频超过 4 GiB 时可能提前清理较早的已转写录音。含重点、已归档、在回收站或未完成转写的录音不自动清理。原文、纪要和设备文件不受影响。即使永久保留，本机音频也可能压缩。")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
                 }

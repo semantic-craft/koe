@@ -137,8 +137,9 @@ class RunMobileE2ETest(unittest.TestCase):
             evidence = Path(tmp) / 'evidence'
             recorded: list[list[str]] = []
 
-            def fake_seeder(directory: Path, **_kwargs) -> str:
-                (directory / 'product-workspace.json').write_text('{}', encoding='utf-8')
+            def fake_seeder(directory: Path, *, history=(), **_kwargs) -> str:
+                self.assertEqual(history, ('M9Archive', 'M9Disposable', 'M9Note'))
+                (directory / 'workspace.db').touch()
                 return 'rec-ios-1'
 
             def fake_runner(cmd, **_kwargs):
@@ -155,6 +156,7 @@ class RunMobileE2ETest(unittest.TestCase):
 
             self.assertEqual(len(recorded), 4)
             self.assertTrue(recorded[1][0].endswith('platforms/ios/verify-simulator.sh'))
+            self.assertTrue(recorded[1][recorded[1].index('--seed') + 1].endswith('workspace.db'))
             self.assertIn('--udid', recorded[1])
             self.assertIn('SIM-UDID-123', recorded[1])
             self.assertTrue(recorded[1][recorded[1].index('--flow') + 1].endswith('e2e-design-purpose-ios.yaml'))
