@@ -565,6 +565,12 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         .unwrap();
     assert_eq!(meeting["summaryPreview"], "安排交付");
     let strip_post_v2_additions = |mut snap: Value, previous_digest: &str| -> Value {
+        // Only the disconnected guidance changed. Preserve the historical snapshot comparison.
+        assert_eq!(
+            snap["device"]["statusDetail"],
+            "未连接。请检查蓝牙，确认其他设备没有占用录音豆。"
+        );
+        snap["device"]["statusDetail"] = json!("将麦克风放入充电仓，短按下方按钮开启广播");
         let obj = snap.as_object_mut().unwrap();
         if let Some(detail) = obj.get_mut("detail").and_then(Value::as_object_mut) {
             detail.remove("structuredMinutes");
@@ -722,17 +728,17 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         (
             "initial",
             digest_initial.as_str(),
-            "ee1afcc656a5de9b6de67d72f7e4c3961d7842de8af921b708c32b34c86ecae7",
+            "f99fd1f5e99cecfe7f046230219064fbc56681e7f56f4d61e7ee947a1179c1bd",
         ),
         (
             "after_trash",
             digest_after_trash.as_str(),
-            "bc7db5580dfc9ce20346b21d056b3784d6d62757cdf6efa6ffccf6e0f9b0d845",
+            "feeffe0ff7461c1e7bc427e886459fe2ff5034bcb0ab0ee6864f86fe80ec7c26",
         ),
         (
             "error_state",
             digest_error.as_str(),
-            "96792cf5a580ee65cdbc982b59ff538777ecc374554eaa1a20b0d8ff4d3981da",
+            "5941999ae0ec43911acc552dcf898d163b7f987c934805907441710ef36799e0",
         ),
     ]
     .into_iter()
