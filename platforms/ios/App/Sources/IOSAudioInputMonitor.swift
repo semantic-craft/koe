@@ -84,7 +84,7 @@ final class IOSAudioInputMonitor {
         let session = AVAudioSession.sharedInstance()
         let current = session.currentRoute.inputs.first?.uid
         return (session.availableInputs ?? []).map { port in
-            HostAudioInputDescriptor(id: port.uid, name: port.portName,
+            HostAudioInputDescriptor(id: port.uid, name: port.portType == .builtInMic ? "内置麦克风" : port.portName,
                                      transport: transport(for: port.portType), isDefault: port.uid == current)
         }
     }

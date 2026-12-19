@@ -4,6 +4,7 @@ appId: com.semanticcraft.koe.ios
     visible: {id: "today-bean-device"}
     timeout: 15000
 - assertNotVisible: {id: "quick-note-input"}
+- assertNotVisible: ".*MicrophoneBuiltIn.*"
 - takeScreenshot: today_devices
 - tapOn: {id: "today-bean-device"}
 - assertVisible: {id: "bean-recording-guide"}

@@ -151,7 +151,7 @@ public struct ConnectGuideSheet: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 instructionRow(step: "1", text: "确认 Mac 蓝牙已开启，其他设备已断开连接。")
-                instructionRow(step: "2", text: "如指示灯闪烁提示配对，按一下充电盒按钮确认。")
+                instructionRow(step: "2", text: RecordingGuide.pairing)
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)

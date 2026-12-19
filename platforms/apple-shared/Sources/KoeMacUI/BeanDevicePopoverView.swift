@@ -147,7 +147,7 @@ public struct BeanDevicePopoverView: View {
 
     private func statusSubtitle(device: DeviceSnapshot, released: Bool) -> String {
         if released {
-            return "Mac 已断开。在 iPhone 打开 Koe，点「扫描录音豆」连接。"
+            return "在 iPhone 的「今天」打开「安克录音豆」。若显示「已让出」，点「用本机连接」，否则点「扫描录音豆」。"
         }
         if device.connected {
             if device.transferPhase == "pulling_offline" { return "正在取回离线录音" }
