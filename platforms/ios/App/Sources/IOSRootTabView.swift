@@ -145,16 +145,14 @@ struct IOSRootTabView: View {
                     .navigationDestination(for: IOSDetailRoute.self) { route in
                         switch route {
                         case .record(let recordId):
-                            IOSRecordDetailView(store: store, recordId: recordId, onOpenRelatedSource: openSource, onAsk: {
-                                askPath.removeAll()
-                                selectedTab = .ask
-                            })
+                            IOSRecordDetailView(store: store, recordId: recordId, onOpenRelatedSource: openSource, onAsk: openAsk)
                         case .workspace(let modeRoute):
                             IOSModeWorkspacesView(
                                 store: store,
                                 route: modeRoute,
                                 onSelectRecord: openRecordInCurrentTab,
-                                onOpenSource: openSource
+                                onOpenSource: openSource,
+                                onAsk: openAsk
                             )
                         }
                     }
@@ -317,6 +315,11 @@ struct IOSRootTabView: View {
         case .actions: actionsPath = []
         case .ask: askPath = []
         }
+    }
+
+    private func openAsk() {
+        askPath.removeAll()
+        selectedTab = .ask
     }
 
     private func openRecordInCurrentTab(_ recordId: String) {

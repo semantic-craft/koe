@@ -97,6 +97,18 @@ class ModelSettingsCatalogTest {
             llmProvider = "custom",
         )
 
+        val catalog = ModelSettingsCatalog.fallback.copy(defaultDoubaoAsrModel = "catalog-asr", defaultDeepseekLlmModel = "catalog-llm")
+        val doubao = base.applyPreset("doubao-hybrid", catalog)
+        assertEquals("doubao", doubao.asrProvider)
+        assertEquals("catalog-asr", doubao.doubaoAsrModel)
+        assertEquals("deepseek", doubao.llmProvider)
+        assertEquals("catalog-llm", doubao.deepseekLlmModel)
+        assertEquals("", doubao.customAsrEndpoint)
+        assertEquals("", doubao.customChatEndpoint)
+        assertEquals("doubao-hybrid", doubao.matchedPreset("cloud", catalog))
+        assertNull(doubao.matchedPreset("downloaded", catalog))
+        assertNull(doubao.copy(doubaoAsrModel = "other").matchedPreset("cloud", catalog))
+
         val deepseekFull = base.applyPreset("deepseek-full")
         assertEquals("deepseek", deepseekFull.asrProvider)
         assertEquals("deepseek", deepseekFull.llmProvider)

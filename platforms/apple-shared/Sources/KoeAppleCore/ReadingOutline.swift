@@ -1,6 +1,18 @@
 import Foundation
 
 extension RecordDetailSnapshot {
+    public static func deduplicatedHighlights(_ highlights: [SourceSnapshot]) -> [SourceSnapshot] {
+        var seenSegmentIds = Set<String>()
+        return highlights.filter { seenSegmentIds.insert($0.segmentId).inserted }
+    }
+
+    public static func highlightPreviewQuote(_ quote: String, maxCharacters: Int = 24) -> String {
+        let normalized = quote.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !normalized.isEmpty else { return "重点段落" }
+        guard normalized.count > maxCharacters else { return normalized }
+        return String(normalized.prefix(maxCharacters)) + "…"
+    }
+
     public var currentMinutes: StructuredMinutesSnapshot? {
         minutesStale ? nil : structuredMinutes
     }

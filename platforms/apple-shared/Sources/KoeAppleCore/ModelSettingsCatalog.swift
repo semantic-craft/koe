@@ -262,21 +262,25 @@ public struct ModelSettingsDraft: Equatable, Sendable {
     public mutating func applyPreset(_ preset: String, catalog: ProviderCatalogSnapshot = .fallback) {
         customAsrEndpoint = ""
         customChatEndpoint = ""
+        llmProvider = "deepseek"
+        deepseekLlmModel = catalog.defaultDeepseekLlmModel
         switch preset {
         case "deepseek-full":
             asrProvider = "deepseek"
-            llmProvider = "deepseek"
-            deepseekLlmModel = catalog.defaultDeepseekLlmModel
+        case "doubao-hybrid":
+            asrProvider = "doubao"
+            doubaoAsrModel = catalog.defaultDoubaoAsrModel
         default:
             asrProvider = "qwen"
             qwenAsrModel = catalog.defaultQwenAsrModel
-            llmProvider = "deepseek"
-            deepseekLlmModel = catalog.defaultDeepseekLlmModel
         }
     }
 
     public func matchedPreset(speechEngine: String, catalog: ProviderCatalogSnapshot = .fallback) -> String? {
         guard speechEngine == "cloud" else { return nil }
+        if asrProvider == "doubao" && doubaoAsrModel == catalog.defaultDoubaoAsrModel && llmProvider == "deepseek" {
+            return "doubao-hybrid"
+        }
         if asrProvider == "qwen" && qwenAsrModel == catalog.defaultQwenAsrModel && llmProvider == "deepseek" {
             return "hybrid"
         }

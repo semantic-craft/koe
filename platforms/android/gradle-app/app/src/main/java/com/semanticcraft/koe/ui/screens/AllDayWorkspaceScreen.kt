@@ -121,6 +121,17 @@ internal fun AllDayWorkspaceScreen(
                     span.sliceBadgeText?.let { KoeBadge(it) }
                     span.summaryPoints.forEach { Text(it, color = colors.textPrimary, fontSize = KoeFontSizes.sm) }
                     if (span.preview.isNotBlank()) Text(span.preview, color = colors.textSecondary, fontSize = KoeFontSizes.xs)
+                    if (span.slices.size > 1) {
+                        Text("切片直达", color = colors.textSecondary, fontSize = KoeFontSizes.xs)
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            span.slices.forEach { slice ->
+                                KoeFilterChip(slice.timeRangeLabel(), false, {
+                                    val first = slice.firstSegment
+                                    if (first != null) onOpenSource(first) else onSelectRecord(slice.recordId)
+                                }, Modifier.testTag("all-day-slice-chip-${slice.recordId}"))
+                            }
+                        }
+                    }
                     val source = span.firstSegment
                     val recordId = span.primaryRecordId ?: span.recordId
                     if (source != null || recordId != null) {

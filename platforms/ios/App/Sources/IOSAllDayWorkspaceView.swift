@@ -135,6 +135,26 @@ struct IOSAllDaySpanRow: View {
                             .font(IOSFonts.footnote)
                             .foregroundStyle(IOSColors.textSecondary)
                     }
+                    if span.slices.count > 1 {
+                        Text("切片直达").font(.caption).foregroundStyle(.secondary)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack {
+                                ForEach(span.slices) { slice in
+                                    Button(slice.timeRangeLabel) {
+                                        if let first = slice.firstSegment {
+                                            onOpenSource(first)
+                                        } else {
+                                            onSelectRecord(slice.recordId)
+                                        }
+                                    }
+                                    .font(.footnote.monospacedDigit())
+                                    .buttonStyle(.bordered)
+                                    .buttonBorderShape(.capsule)
+                                    .accessibilityIdentifier("all-day-slice-chip-\(slice.id)")
+                                }
+                            }
+                        }
+                    }
                     if let source = span.firstSegment {
                         IOSPrimaryButton("回到原文", isPrimary: false) { onOpenSource(source) }
                     } else if let id = span.primaryRecordId ?? span.recordId {

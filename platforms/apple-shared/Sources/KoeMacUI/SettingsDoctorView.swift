@@ -97,14 +97,23 @@ public struct SettingsDoctorView: View {
             Text("快捷组合")
                 .font(.system(size: AppFontSizes.xs))
                 .foregroundStyle(AppColors.textMuted)
-            presetChip("Qwen 语音 + DeepSeek 文本（推荐）", id: "hybrid", active: matched == "hybrid")
-            presetChip("DeepSeek 官方全套", id: "deepseek-full", active: matched == "deepseek-full")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { presetChips(matched) }
+                VStack(alignment: .leading, spacing: 6) { presetChips(matched) }
+            }
             Spacer(minLength: 0)
         }
         .padding(.horizontal, AppSpacing.md)
         .padding(.vertical, AppSpacing.sm)
         .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
         .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
+    }
+
+    @ViewBuilder
+    private func presetChips(_ matched: String?) -> some View {
+        presetChip("Qwen 语音 + DeepSeek 文本（推荐）", id: "hybrid", active: matched == "hybrid")
+        presetChip("豆包 2.0 语音 + DeepSeek 文本", id: "doubao-hybrid", active: matched == "doubao-hybrid")
+        presetChip("DeepSeek 官方全套", id: "deepseek-full", active: matched == "deepseek-full")
     }
 
     private func presetChip(_ title: String, id: String, active: Bool) -> some View {

@@ -226,6 +226,103 @@ final class IOSDetailWorkflowTests: XCTestCase {
         }
     }
 
+    private func timedHighlight() throws -> SourceSnapshot {
+        store.send(.localAsrReadiness(state: "ready", message: "就绪"))
+        store.send(.configureSpeech(engine: "apple_speech", modelId: nil))
+        store.send(.startCaptureMode(mode: .quickNote, stayOnPage: true))
+        let mic = try XCTUnwrap(store.snapshot.microphone)
+        store.send(.microphonePrepared(recordId: mic.recordId, sessionId: mic.sessionId, epoch: mic.epoch, clockNs: 1_000_000_000))
+        store.send(.microphoneStarted(recordId: mic.recordId, sessionId: mic.sessionId, lane: "microphone", sampleRate: 16_000))
+        var operation: UInt64?
+        for seq in UInt64(0)..<32 {
+            let receipt = store.ingestMicrophonePCM(recordId: mic.recordId, sessionId: mic.sessionId, lane: "microphone",
+                sequence: seq, epoch: mic.epoch, capturedStartNs: 1_000_000_000 + seq * 500_000_000,
+                samples: [Int16](repeating: 400, count: 8000))
+            XCTAssertEqual(receipt.status, .accepted)
+            let data = store.drainLocalASREffectsData()
+            if !data.isEmpty {
+                for effect in try LocalSpeechEffect.decodeBinary(data) {
+                    if case let .start(id, _) = effect { operation = id }
+                }
+            }
+            if seq.isMultiple(of: 2), let operation {
+                store.send(.localAsrResult(operationId: operation, text: "测试段落 \(seq)", startMs: seq * 500,
+                                           endMs: seq * 500 + 1000, isFinal: true))
+                store.pollTimers(elapsedMs: 50)
+            }
+        }
+        store.send(.captureAction(action: .end))
+        store.send(.microphoneStopped(recordId: mic.recordId, sessionId: mic.sessionId, lane: "microphone", sequence: 32, epoch: mic.epoch))
+        store.send(.localAsrFinished(operationId: try XCTUnwrap(operation)))
+        store.pollTimers(elapsedMs: 250)
+        store.send(.selectRecord(recordId: mic.recordId))
+        let segment = try XCTUnwrap(store.recordDetail.detail?.segments.dropFirst(10).first)
+        store.send(.addHighlight(recordId: mic.recordId, segmentId: segment.id))
+        return try XCTUnwrap(store.recordDetail.detail?.highlights.first { $0.segmentId == segment.id })
+    }
+
+    func testTimedChipAndCardPlayAndRepeatedTapRecenters() async throws {
+        let source = try timedHighlight()
+        let segments = try XCTUnwrap(store.recordDetail.detail?.segments)
+        let index = try XCTUnwrap(segments.firstIndex { $0.id == source.segmentId })
+        let expected = (CGFloat(index) + 0.5) / CGFloat(segments.count)
+        var mounted: IOSRecordDetailView?
+        var view = IOSRecordDetailView(store: store, recordId: source.recordId)
+        view.inspectOnAppear = { mounted = $0 }
+        let host = UIHostingController(rootView: view.environment(IOSFileActions(store: store, stagingRoot: directory.appendingPathComponent("export"))))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; mounted = nil }
+        window.layoutIfNeeded()
+        let mountDeadline = ContinuousClock.now + .seconds(5)
+        while mounted == nil && ContinuousClock.now < mountDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let detail = try XCTUnwrap(mounted)
+        func verticalScroll(in view: UIView) -> UIScrollView? {
+            if let scroll = view as? UIScrollView, scroll.contentSize.height > scroll.bounds.height { return scroll }
+            return view.subviews.lazy.compactMap { verticalScroll(in: $0) }.first
+        }
+        let chip = "record-detail-highlight-chip-\(source.segmentId)"
+        for tag in [chip, chip, "highlight-card-\(source.segmentId)"] {
+            if tag != chip {
+                try detail.inspect().find(ViewType.Picker.self).select(value: IOSRecordDetailTab.highlights)
+                await Task.yield()
+            }
+            try detail.inspect().find(viewWithAccessibilityIdentifier: tag).button().tap()
+            XCTAssertEqual(store.playback.positionMs, source.startMs)
+            XCTAssertTrue(store.playback.isPlaying)
+            XCTAssertEqual(detail.focusTarget, source.segmentId)
+            let deadline = ContinuousClock.now + .seconds(5)
+            repeat {
+                try await Task.sleep(for: .milliseconds(50))
+                if let scroll = verticalScroll(in: host.view),
+                   abs(scroll.bounds.midY / scroll.contentSize.height - expected) < 0.09 { break }
+            } while ContinuousClock.now < deadline
+            let scroll = try XCTUnwrap(verticalScroll(in: host.view))
+            XCTAssertEqual(scroll.bounds.midY / scroll.contentSize.height, expected, accuracy: 0.09)
+            scroll.setContentOffset(.zero, animated: false)
+            XCTAssertEqual(scroll.contentOffset.y, 0, accuracy: 1)
+            store.send(.playback(isPlaying: false))
+        }
+    }
+
+    func testRepeatedHighlightChipOpensTheSameSource() throws {
+        store.send(.createNote(title: "重点", text: "一条重点"))
+        let detail = try XCTUnwrap(store.recordDetail.detail)
+        let segment = try XCTUnwrap(detail.segments.first)
+        store.send(.addHighlight(recordId: detail.id, segmentId: segment.id))
+        let view = IOSRecordDetailView(store: store, recordId: detail.id)
+        for _ in 0..<2 {
+            try view.inspect().find(viewWithAccessibilityIdentifier: "record-detail-highlight-chip-\(segment.id)").button().tap()
+            XCTAssertEqual(view.focusTarget, segment.id)
+        }
+        XCTAssertEqual(store.recentTraceEntries.filter { $0.name == "open_source" }.count, 2)
+        XCTAssertFalse(store.recentTraceEntries.contains { $0.name == "playback" })
+    }
+
     func testTimedSourceCanSeekWithoutRetainedAudioAndUntimedTextCannot() throws {
         store.send(.createNote(title: "无音频归档", text: "保留的转写"))
         let detail = try XCTUnwrap(store.recordDetail.detail)
@@ -263,6 +360,8 @@ final class IOSDetailWorkflowTests: XCTestCase {
         try view.inspect().find(button: "DeepSeek 官方全套").tap()
         XCTAssertEqual(draft.matchedPreset(speechEngine: store.settings.speech.engine), "deepseek-full")
         XCTAssertNoThrow(try IOSSpeechModeNotice(draft: draft).inspect().find(ViewType.Text.self, where: { try $0.string().contains("120 秒") }))
+        try view.inspect().find(button: "豆包 2.0 语音 + DeepSeek 文本").tap()
+        XCTAssertEqual(draft.matchedPreset(speechEngine: store.settings.speech.engine), "doubao-hybrid")
         try view.inspect().find(button: "Qwen 语音 + DeepSeek 文本").tap()
         XCTAssertEqual(draft.matchedPreset(speechEngine: store.settings.speech.engine), "hybrid")
         for model in ModelSettingsCatalog.qwenAsrModels {

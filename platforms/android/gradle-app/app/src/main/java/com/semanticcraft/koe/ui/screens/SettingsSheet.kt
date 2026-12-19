@@ -388,28 +388,21 @@ fun SettingsSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        KoeFilterChip(
-                            label = "混合主力",
-                            selected = matchedPreset == "hybrid",
-                            onClick = {
-                                if (speech.engine != "cloud") {
-                                    store.send(HostCommand.ConfigureSpeech("cloud"))
-                                }
-                                updateDraft(draft.applyPreset("hybrid", catalog))
-                            },
-                            modifier = Modifier.testTag("settings-preset-hybrid"),
-                        )
-                        KoeFilterChip(
-                            label = "纯 DeepSeek",
-                            selected = matchedPreset == "deepseek-full",
-                            onClick = {
-                                if (speech.engine != "cloud") {
-                                    store.send(HostCommand.ConfigureSpeech("cloud"))
-                                }
-                                updateDraft(draft.applyPreset("deepseek-full", catalog))
-                            },
-                            modifier = Modifier.testTag("settings-preset-deepseek-full"),
-                        )
+                        listOf(
+                            "hybrid" to "混合主力",
+                            "doubao-hybrid" to "豆包 2.0 语音 + DeepSeek 文本",
+                            "deepseek-full" to "纯 DeepSeek",
+                        ).forEach { (id, label) ->
+                            KoeFilterChip(
+                                label = label,
+                                selected = matchedPreset == id,
+                                onClick = {
+                                    if (speech.engine != "cloud") store.send(HostCommand.ConfigureSpeech("cloud"))
+                                    updateDraft(draft.applyPreset(id, catalog))
+                                },
+                                modifier = Modifier.testTag("settings-preset-$id"),
+                            )
+                        }
                     }
                 }
             }

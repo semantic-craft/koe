@@ -143,20 +143,69 @@ class HostSessionStore(
         }
     }
 
-    suspend fun sendReturningErrorAsync(command: HostCommand, nowEpochSec: Long = 0L): String? {
-        val executor = commandExecutor ?: return sendReturningError(command, nowEpochSec)
-        val result = CompletableDeferred<String?>()
+    suspend fun sendReturningErrorAsync(command: HostCommand, nowEpochSec: Long = 0L): String? =
+        sendAndCaptureAsync(command, nowEpochSec, "工作区正在关闭。") { it }
+
+    internal data class HighlightOpenOutcome(
+        val error: String?,
+        val expectedPlaybackRequestId: Long,
+        val canAutoPlay: Boolean,
+    )
+
+    internal suspend fun openHighlightSourceAsync(
+        recordId: String, segmentId: String, nowEpochSec: Long = 0L,
+    ): HighlightOpenOutcome = sendAndCaptureAsync(
+        HostCommand.OpenSource(recordId, segmentId), nowEpochSec,
+        HighlightOpenOutcome(error = "工作区正在关闭。", expectedPlaybackRequestId = 0L, canAutoPlay = false),
+    ) { error ->
+        val currentPlayback = playback.value
+        HighlightOpenOutcome(
+            error = error,
+            expectedPlaybackRequestId = currentPlayback.requestId,
+            canAutoPlay = error == null && recordDetail.value.detail?.id == recordId &&
+                currentPlayback.recordId == recordId && navigation.value.hasPlayableDetailAsset && !currentPlayback.isPlaying,
+        )
+    }
+
+    internal fun playRecordIfPaused(
+        expectedRecordId: String, expectedRequestId: Long, nowEpochSec: Long = 0L,
+        isStillValid: () -> Boolean = { true },
+    ) {
+        enqueueOrRun {
+            if (!isStillValid()) return@enqueueOrRun
+            val command = HostCommand.Playback(true)
+            encodeAndDispatch("command", command.commandType, nowEpochSec, command::toJsonString) {
+                // Rust may have advanced while another thread is decoding its snapshot outside the lock.
+                val currentPlayback = currentSnapshot.playback
+                isStillValid() &&
+                    bridge.sessionGeneration(handle) == currentSnapshot.generation &&
+                    currentSnapshot.detail?.id == expectedRecordId &&
+                    currentPlayback.recordId == expectedRecordId &&
+                    currentPlayback.requestId == expectedRequestId &&
+                    currentPlayback.asset != null &&
+                    !currentPlayback.isPlaying
+            }
+        }
+    }
+
+    // Capture the command's snapshot before the executor can advance to the next command.
+    private suspend fun <T> sendAndCaptureAsync(
+        command: HostCommand, nowEpochSec: Long, rejected: T, capture: (String?) -> T,
+    ): T {
+        fun dispatch() = capture(sendReturningError(command, nowEpochSec))
+        val executor = commandExecutor ?: return dispatch()
+        val result = CompletableDeferred<T>()
         try {
             executor.execute {
                 try {
-                    result.complete(sendReturningError(command, nowEpochSec))
+                    result.complete(dispatch())
                 } catch (error: Throwable) {
                     result.completeExceptionally(error)
                 }
             }
         } catch (error: RejectedExecutionException) {
             KoeLogger.w("KoeSession", "send_command_async", "command=${command.commandType}", "executor_rejected", error)
-            result.complete("工作区正在关闭。")
+            result.complete(rejected)
         }
         return result.await()
     }
@@ -175,7 +224,10 @@ class HostSessionStore(
         encodeAndDispatch("event", event.eventType, nowEpochSec, event::toJsonString)
     }
 
-    private fun encodeAndDispatch(traceKind: String, name: String, nowEpochSec: Long, encode: () -> String): String? {
+    private fun encodeAndDispatch(
+        traceKind: String, name: String, nowEpochSec: Long, encode: () -> String,
+        canDispatchLocked: () -> Boolean = { true },
+    ): String? {
         val json = try {
             encode()
         } catch (error: Exception) {
@@ -188,7 +240,7 @@ class HostSessionStore(
             onTraceUpdated?.invoke()
             return message
         }
-        return dispatchEncodedJson(json, traceKind = traceKind, commandType = name, nowEpochSec = nowEpochSec)
+        return dispatchEncodedJson(json, traceKind, name, nowEpochSec, canDispatchLocked)
     }
 
     val canReleaseToPhone: Boolean get() = today.value.picker?.canReleaseToPhone ?: (device.value.transferPhase != "pulling_offline")
@@ -393,10 +445,14 @@ class HostSessionStore(
         return finishApplyResult(result).accepted
     }
 
-    private fun dispatchEncodedJson(json: String, traceKind: String, commandType: String, nowEpochSec: Long): String? {
+    private fun dispatchEncodedJson(
+        json: String, traceKind: String, commandType: String, nowEpochSec: Long,
+        canDispatchLocked: () -> Boolean = { true },
+    ): String? {
         var nullFailure: ApplySnapshotResult? = null
         val pending = synchronized(stateLock) {
             if (handle == 0L) return "工作区未打开。"
+            if (!canDispatchLocked()) return null
             if (resumeLiveOnCommand && traceKind == "command") {
                 requestGate.reset(0)
                 resumeLiveOnCommand = false

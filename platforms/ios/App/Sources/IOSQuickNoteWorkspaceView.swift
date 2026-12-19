@@ -5,6 +5,7 @@ struct IOSQuickNoteWorkspaceView: View {
     let store: HostSessionStore
     let onSelectRecord: (String) -> Void
     let onOpenSource: (SourceSnapshot) -> Void
+    var onAsk: () -> Void = {}
     @State private var filter: QuickNoteFilterSelection = .all
     @State private var selection: Set<String>?
     private var workspace: QuickNoteWorkspaceSnapshot { store.quickNoteWorkspace }
@@ -23,7 +24,8 @@ struct IOSQuickNoteWorkspaceView: View {
             }
         }
         IOSQuickNoteCardList(store: store, cards: visibleCards, projects: workspace.projects,
-                             inspectedID: workspace.resolvedSelectedCard(for: filter)?.id, selection: $selection)
+                             inspectedID: workspace.resolvedSelectedCard(for: filter)?.id, selection: $selection,
+                             onSelectRecord: onSelectRecord)
         .onChange(of: workspace.projects) {
             if case .project(let name) = filter, !workspace.projects.contains(where: { $0.name == name }) {
                 filter = .all
@@ -76,6 +78,11 @@ struct IOSQuickNoteWorkspaceView: View {
                 }
             }
         }
+        Button("AI 分析下一步") {
+            if store.prepareNextSteps(recordId: card.id) { onAsk() }
+        }
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("quick-note-next-steps-\(card.id)")
         IOSPrimaryButton("打开完整详情", isPrimary: false) { onSelectRecord(card.id) }
         IOSWorkspaceExport(title: "导出闪记 Markdown") { analysis, sources in
             .forQuickNote(card, includeAnalysis: analysis, includeSources: sources)
@@ -89,6 +96,7 @@ struct IOSQuickNoteCardList: View {
     let projects: [QuickNoteProjectCountSnapshot]
     let inspectedID: String?
     @Binding var selection: Set<String>?
+    var onSelectRecord: (String) -> Void = { _ in }
 
     var body: some View {
         HStack {
@@ -114,6 +122,11 @@ struct IOSQuickNoteCardList: View {
         }
     }
 
+    private func previewText(_ card: QuickNoteCardSnapshot) -> String? {
+        if !card.minutesStale, let gist = card.gist?.trimmingCharacters(in: .whitespacesAndNewlines), !gist.isEmpty { return gist }
+        return card.segments.first?.text
+    }
+
     private func cardRow(_ card: QuickNoteCardSnapshot) -> some View {
         IOSCard {
             VStack(alignment: .leading, spacing: 8) {
@@ -133,6 +146,13 @@ struct IOSQuickNoteCardList: View {
                             Text(card.title)
                                 .font(IOSFonts.headline)
                                 .foregroundStyle(IOSColors.textPrimary)
+                            if let preview = previewText(card) {
+                                Text(preview)
+                                    .font(IOSFonts.subheadline)
+                                    .foregroundStyle(IOSColors.textSecondary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
                             Text("\(TimeLabel.date(card.createdAtEpochSec))  ·  \(card.project ?? "收件箱")  ·  \(card.status)")
                                 .font(IOSFonts.caption)
                                 .foregroundStyle(IOSColors.textMuted)
@@ -150,8 +170,15 @@ struct IOSQuickNoteCardList: View {
                     .contentShape(Rectangle())
                 }.buttonStyle(.plain)
                 if selection == nil {
-                    IOSProjectMenu(title: "项目归类", identifier: "project-assign-\(card.id)", projects: projects.map(\.name)) { project in
-                        store.send(.setRecordProject(recordId: card.id, project: project))
+                    HStack {
+                        IOSProjectMenu(title: "项目归类", identifier: "project-assign-\(card.id)", projects: projects.map(\.name)) { project in
+                            store.send(.setRecordProject(recordId: card.id, project: project))
+                        }
+                        Spacer()
+                        Button("阅读大纲") { onSelectRecord(card.id) }
+                            .font(.subheadline)
+                            .frame(minHeight: 44)
+                            .accessibilityIdentifier("quick-note-open-detail-\(card.id)")
                     }
                 }
             }
