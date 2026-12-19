@@ -217,6 +217,34 @@ fn sealed_live_only_refreshes_unedited_speech_when_the_original_is_longer() {
     }
 }
 
+#[test]
+fn sealed_live_distinguishes_provider_speakers_from_manual_renames() {
+    for renamed in [false, true] {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let id = sealed_live(&mut runtime);
+        runtime.store.transact_record(&id, |w| {
+            let key = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
+            w.accept_transcript_with_speaker(&key, koe_engine::product::TranscriptFinal {
+                final_id: "one", text: "短录音", start_ms: 0, end_ms: 500,
+                provider: "dashscope", speaker: Some("说话人 1"),
+            })?;
+            w.finish_transcription(&key)?;
+            if renamed {
+                w.rename_speaker(&id, "说话人 1", "老师")?;
+            }
+            Ok(())
+        }).unwrap();
+        drop(runtime);
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        original(&mut runtime, 471);
+        let record = runtime.record(&id).unwrap();
+        assert_eq!(record.aggregate.spine.len(), usize::from(renamed));
+        assert_eq!(record.aggregate.spine.first().and_then(|s| s.speaker.as_deref()),
+            renamed.then_some("老师"));
+    }
+}
+
 #[cfg(target_vendor = "apple")]
 #[test]
 fn d3200_stop_reports_pause_and_zero_end_but_short_preview_needs_original() {

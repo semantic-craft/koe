@@ -128,8 +128,12 @@ impl ProductWorkspace {
             || record.is_archived()
             || !record.highlighted_segments.is_empty()
             || record.aggregate.spine.len() != record.final_keys.len()
+            // A fresh preview starts at revision zero and each final increments it
+            // once. A manual rename adds a content revision, whereas loading a
+            // provider label from SQLite increments only the segment revision.
+            || record.content_revision != record.final_keys.len() as u64
             || record.aggregate.spine.iter().any(|s| {
-                s.original_text.is_some() || s.revision > 1 || s.translation.is_some()
+                s.original_text.is_some() || s.translation.is_some()
             })
             || self.items.values().any(|item| item.sources.iter().any(|s| s.record_id == id))
             || self.ask_session.messages.iter().any(|message| {
