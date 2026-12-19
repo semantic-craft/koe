@@ -33,6 +33,9 @@ impl TransportSession {
         outcome: &mut SessionIngestOutcome,
     ) {
         match (pkt.cmd_type, pkt.cmd_id) {
+            (RxCmd::TRANSPORT_TYPE | RxCmd::TRANSPORT_TYPE_ALT,
+                RxCmd::FILE_HEAD_ID | RxCmd::FILE_SLICE_ID | RxCmd::FILE_SLICE_MARK_ID | RxCmd::FILE_DONE_ID)
+                if self.offline_reconnect_pending() => {}
             (RxCmd::ENCRYPT_TYPE, RxCmd::ENCRYPT_HANDSHAKE_ID) => {
                 self.handle_handshake_packet(pkt, now_epoch_sec, outcome);
             }
@@ -339,6 +342,10 @@ impl TransportSession {
                         } if file_id == head.secret.file_id
                     )
                 {
+                    return;
+                }
+                if err == 4 && self.suspend_busy_offline_pull(head.secret.file_id) {
+                    outcome.transfer_updated = true;
                     return;
                 }
                 if err != 0 && err != 0xFF {

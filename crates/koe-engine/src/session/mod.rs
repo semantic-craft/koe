@@ -86,6 +86,8 @@ pub struct TransportSession {
     pub(in crate::session) reassembler: FrameReassembler,
     /// Current connection phase.
     pub connection_phase: ConnectionPhaseTag,
+    /// The host can reset its BLE link to resume a rejected offline pull.
+    pub reconnect_on_busy: bool,
     pub(in crate::session) telemetry: Option<DeviceInfoModel>,
     pub(in crate::session) ecdh_private_key: Option<[u8; 32]>,
     pub(in crate::session) session_key: Option<[u8; 32]>,
@@ -176,6 +178,7 @@ impl Clone for TransportSession {
             file_decryption: self.file_decryption.clone(),
             reassembler: self.reassembler.clone(),
             connection_phase: self.connection_phase,
+            reconnect_on_busy: self.reconnect_on_busy,
             telemetry: self.telemetry.clone(),
             ecdh_private_key: self.ecdh_private_key,
             session_key: self.session_key,
@@ -294,6 +297,7 @@ impl TransportSession {
             file_decryption: BTreeMap::new(),
             reassembler: FrameReassembler::default(),
             connection_phase: ConnectionPhaseTag::Disconnected,
+            reconnect_on_busy: false,
             telemetry: None,
             ecdh_private_key: None,
             session_key: None,

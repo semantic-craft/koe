@@ -62,10 +62,15 @@ extension CBCentralManager: BleCentral {
 extension BluetoothBridge {
     static let backgroundScanServiceUUIDs = [d3200ServiceUUID, CBUUID(string: "F5DA")]
 
+    func matchesReconnectTarget(_ peer: any BlePeripheral) -> Bool {
+        pendingAutoReconnectCause != .offlinePull
+            || peer.identifier.uuidString == defaultsStore.string(forKey: Self.savedPeripheralKey)
+    }
+
     func beginDiscoveryAndReconnect(_ central: any BleCentral) {
         guard peripheral == nil, reconnectingPeripheral == nil, !central.isScanning else { return }
         let connectedPeripherals = central.connectedPeripherals(withServices: Self.backgroundScanServiceUUIDs)
-        if let existing = connectedPeripherals.first {
+        if let existing = connectedPeripherals.first(where: { matchesReconnectTarget($0) }) {
             attachAndConnect(existing, on: central, displayName: existing.name ?? "soundcore Work")
             return
         }
@@ -77,6 +82,7 @@ extension BluetoothBridge {
             reconnectingPeripheral = known
             known.delegate = self
             central.connectPeer(known)
+            if pendingAutoReconnectCause == .offlinePull { return }
         }
         Self.logger.info("Starting CoreBluetooth discovery")
         scan(central)

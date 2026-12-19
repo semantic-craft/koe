@@ -277,9 +277,27 @@ struct PreparedOssUpload {
     body: Vec<u8>,
 }
 
+// Filetrans missed quiet opening words from the D3200. Lift only the upload
+// copy, with 6 dB of headroom and at most 8x gain. Never trim or pad samples.
+fn lift_quiet_filetrans_pcm(pcm: &mut [u8]) {
+    let (samples, _) = pcm.as_chunks_mut::<2>();
+    let peak = samples
+        .iter()
+        .map(|&s| i16::from_le_bytes(s).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    let gain = (16_384u16 / peak.max(1)).min(8);
+    if peak == 0 || gain <= 1 {
+        return;
+    }
+    for s in samples {
+        *s = (i16::from_le_bytes(*s) * gain as i16).to_le_bytes();
+    }
+}
+
 async fn prepare_oss_upload(
     policy: &OssUploadPolicy,
-    pcm16: Vec<u8>,
+    mut pcm16: Vec<u8>,
 ) -> Result<PreparedOssUpload, String> {
     let filename = format!("koe-{}.wav", uuid::Uuid::new_v4().simple());
     let obj_key = format!("{}/{filename}", policy.upload_dir.trim_end_matches('/'));
@@ -295,6 +313,7 @@ async fn prepare_oss_upload(
     ];
     let boundary_for_worker = boundary.clone();
     let outcome = tokio::task::spawn_blocking(move || {
+        lift_quiet_filetrans_pcm(&mut pcm16);
         let field_refs = fields
             .each_ref()
             .map(|(name, value)| (*name, value.as_str()));
@@ -311,7 +330,7 @@ async fn prepare_oss_upload(
 
 const DOUBAO_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
-fn doubao_body(vocabulary: &[String]) -> Value {
+pub(super) fn doubao_body(vocabulary: &[String]) -> Value {
     let mut body = json!({"user":{"uid":"koe"},"audio":{"data":""},"request":{
         "model_name":"bigmodel","enable_itn":true,"enable_punc":true,"enable_ddc":true,
         "enable_speaker_info":true,"show_utterances":true
@@ -323,12 +342,11 @@ fn doubao_body(vocabulary: &[String]) -> Value {
     body
 }
 
-fn doubao_segments(
-    bytes: &[u8],
+pub(super) fn doubao_segments(
+    value: &Value,
     offset: u64,
     keep_speakers: bool,
 ) -> Result<Vec<TranscriptSegment>, String> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| "豆包响应格式无效")?;
     let items = value["result"]["utterances"]
         .as_array()
         .ok_or("豆包响应缺少分句")?;
@@ -340,7 +358,11 @@ fn doubao_segments(
         }
         let start = item["start_time"].as_u64().ok_or("豆包分句缺少开始时间")?;
         let end = item["end_time"].as_u64().ok_or("豆包分句缺少结束时间")?;
-        let speaker = match &item["additions"]["speaker"] {
+        let speaker_id = &item["additions"];
+        let speaker = match speaker_id
+            .get("speaker_id")
+            .unwrap_or(&speaker_id["speaker"])
+        {
             Value::String(id) if keep_speakers && !id.trim().is_empty() => {
                 Some(format!("说话人 {id}"))
             }
@@ -393,23 +415,12 @@ pub(super) async fn transcribe_doubao(
             .await,
         )?;
         pcm16 = pcm;
-        let mut req = client
+        let req = client
             .post(&config.endpoint)
+            .headers(super::doubao::headers(config)?)
             .header("Content-Type", "application/json")
-            .header("X-Api-Resource-Id", &config.model)
-            .header("X-Api-Request-Id", uuid::Uuid::new_v4().to_string())
             .header("X-Api-Sequence", "-1")
             .body(payload);
-        if let Some((app, access)) = config.api_key.split_once(':') {
-            if app.trim().is_empty() || access.trim().is_empty() {
-                return Err("请检查豆包凭据".into());
-            }
-            req = req
-                .header("X-Api-App-Key", app)
-                .header("X-Api-Access-Key", access);
-        } else if !config.api_key.is_empty() {
-            req = req.header("X-Api-Key", &config.api_key);
-        }
         let response = req
             .send()
             .await
@@ -424,7 +435,8 @@ pub(super) async fn transcribe_doubao(
         }
         let bytes = read_bounded_bytes(response, remaining).await?;
         remaining -= bytes.len();
-        segments.extend(doubao_segments(&bytes, pcm_byte_ms(offset), single)?);
+        let value = serde_json::from_slice(&bytes).map_err(|_| "豆包响应格式无效")?;
+        segments.extend(doubao_segments(&value, pcm_byte_ms(offset), single)?);
         offset = end;
     }
     Ok(ProviderOutput::Transcript { segments })
@@ -1376,6 +1388,40 @@ mod tests {
             "on-disk WAV file must not be modified"
         );
         let _ = std::fs::remove_file(wav_path);
+    }
+
+    #[test]
+    fn qwen_filetrans_lifts_quiet_upload_only_without_changing_timing() {
+        let policy = OssUploadPolicy {
+            upload_host: "https://example.invalid".parse().unwrap(),
+            oss_access_key_id: String::new(),
+            signature: String::new(),
+            policy: String::new(),
+            upload_dir: String::new(),
+            acl: String::new(),
+            forbid_overwrite: String::new(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (source, expected) in [
+            ([0i16, -1500, 680, 0], [0i16, -12000, 5440, 0]),
+            ([0, 0, 0, 0], [0, 0, 0, 0]),
+            ([0, i16::MIN, 680, i16::MAX], [0, i16::MIN, 680, i16::MAX]),
+        ] {
+            let pcm = source.into_iter().flat_map(i16::to_le_bytes).collect();
+            let upload = rt.block_on(prepare_oss_upload(&policy, pcm)).unwrap();
+            let start = upload.body.windows(4).position(|w| w == b"RIFF").unwrap();
+            let wave = &upload.body[start..];
+            assert_eq!(&wave[40..44], &8u32.to_le_bytes());
+            assert_eq!(
+                &wave[44..52],
+                expected
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]

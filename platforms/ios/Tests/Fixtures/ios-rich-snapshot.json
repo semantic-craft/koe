@@ -345,27 +345,27 @@
       "defaultDeepseekAsrEndpoint": "https://api.deepseek.com/v1/tools/asr",
       "defaultDeepseekChatEndpoint": "https://api.deepseek.com/chat/completions",
       "defaultDeepseekLlmModel": "deepseek-flash",
-      "defaultDoubaoAsrEndpoint": "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
-      "defaultDoubaoAsrModel": "volc.bigasr.auc_turbo",
+      "defaultDoubaoAsrEndpoint": "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream",
+      "defaultDoubaoAsrModel": "volc.seedasr.sauc.duration",
       "defaultQwenAsrModel": "qwen-audio-3.1-asr-flash-streaming",
       "defaultQwenHost": "dashscope.aliyuncs.com",
       "doubaoAsrModels": [
         {
           "badge": "默认",
+          "endpointLabel": "豆包录音转写（WebSocket）",
+          "id": "volc.seedasr.sauc.duration",
+          "isRealtime": false,
+          "nonRealtimeWarning": "录音结束后转写，不提供实时字幕。分段上传时不跨段识别同一说话人。",
+          "note": "Seed-ASR 2.0 · 录音结束后转写 · 说话人分离、ITN、标点、热词",
+          "path": "/api/v3/sauc/bigmodel_nostream"
+        },
+        {
+          "badge": null,
           "endpointLabel": "豆包录音文件识别（HTTP）",
           "id": "volc.bigasr.auc_turbo",
           "isRealtime": false,
           "nonRealtimeWarning": "录音结束后转写，不提供实时字幕。分段上传时不跨段识别同一说话人。",
           "note": "Flash 极速版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
-          "path": "/api/v3/auc/bigmodel/recognize/flash"
-        },
-        {
-          "badge": null,
-          "endpointLabel": "豆包录音文件识别（HTTP）",
-          "id": "volc.seedasr.auc",
-          "isRealtime": false,
-          "nonRealtimeWarning": "录音结束后转写，不提供实时字幕。分段上传时不跨段识别同一说话人。",
-          "note": "Seed-ASR 2.0 大模型版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
           "path": "/api/v3/auc/bigmodel/recognize/flash"
         }
       ],

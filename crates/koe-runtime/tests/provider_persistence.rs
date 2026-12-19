@@ -1746,7 +1746,7 @@ fn doubao_three_slots_survive_replacement_restart_and_independent_clear() {
         let expected: Vec<_> = vault.items.keys().cloned().map(Some).collect();
         assert_eq!(vault.authorized, expected);
     }
-    assert_eq!(p["asrModel"], "volc.bigasr.auc_turbo");
+    assert_eq!(p["asrModel"], "volc.seedasr.sauc.duration");
     assert_eq!(p["catalog"]["doubaoAsrModels"].as_array().unwrap().len(), 2);
     let result = send(
         &mut runtime,
@@ -1772,9 +1772,11 @@ fn doubao_switch_resets_override_and_rejects_cross_provider_routes() {
         )
     };
     assert!(configure("qwen", Some("wss://custom.example/asr"))["error"].is_null());
-    let url = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash";
+    let url = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream";
     assert_eq!(configure("doubao", None)["provider"]["asrEndpoint"], url);
     for bad in [
+        "wss://openspeech.bytedance.com.evil.org/asr",
+        "wss://openspeech.bytedance.com:8443/asr",
         "https://dashscope.aliyuncs.com/asr",
         "https://api.deepseek.com/asr",
         "https://openspeech.bytedance.com.evil.org/asr",

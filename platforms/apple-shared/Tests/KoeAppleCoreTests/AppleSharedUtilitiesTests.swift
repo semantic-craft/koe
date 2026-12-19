@@ -91,17 +91,23 @@ struct AppleSharedUtilitiesTests {
     @Test func doubaoCatalogRoundTrip() throws {
         let provider = try JSONDecoder().decode(ProviderSnapshot.self, from: Data("""
         {"configured":false,"model":"deepseek-flash","doubaoCredentialState":"ready",
-         "asrProvider":"doubao","asrModel":"volc.seedasr.auc"}
+         "asrProvider":"doubao","asrModel":"volc.seedasr.sauc.duration"}
         """.utf8))
         #expect(provider.doubaoCredentialState == "ready")
         var draft = ModelSettingsDraft()
         draft.sync(from: provider)
-        #expect(draft.selectedAsrModel == "volc.seedasr.auc")
-        #expect(draft.computedDefaultAsrEndpoint().hasPrefix("https://openspeech.bytedance.com/"))
+        #expect(draft.selectedAsrModel == "volc.seedasr.sauc.duration")
+        #expect(draft.computedDefaultAsrEndpoint() == "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream")
         let data = try JSONEncoder().encode(provider.effectiveCatalog)
         let catalog = try JSONDecoder().decode(ProviderCatalogSnapshot.self, from: data)
         #expect(catalog.doubaoAsrModels.count == 2)
-        #expect(catalog.defaultDoubaoAsrModel == "volc.bigasr.auc_turbo")
+        #expect(catalog.defaultDoubaoAsrModel == "volc.seedasr.sauc.duration")
+        #expect(catalog.doubaoAsrModels.allSatisfy { !$0.isRealtime && $0.nonRealtimeWarning != nil })
+        draft.doubaoAsrModel = "volc.bigasr.auc_turbo"
+        #expect(draft.effectiveAsrEndpoint(catalog: catalog) == "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash")
+        draft.applyPreset("doubao-hybrid", catalog: catalog)
+        #expect(draft.selectedAsrModel == "volc.seedasr.sauc.duration")
+        #expect(draft.effectiveAsrEndpoint(catalog: catalog) == catalog.defaultDoubaoAsrEndpoint)
     }
 
     @Test("AppleCredentialStore isolated and environment modes enforce strict references and allow rewriting deleted references")

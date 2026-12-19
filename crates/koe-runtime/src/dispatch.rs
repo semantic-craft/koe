@@ -622,7 +622,7 @@ impl KoeRuntime {
                 let processing = &mut self.processing;
                 let retention = &mut self.retention;
                 let root = &self.root;
-                self.device.download_ble_file(file_id, quitting, |fid| {
+                self.device.download_ble_file(file_id, quitting, eff_now, |fid| {
                     if store.state().is_bean_file_purged(fid) {
                         store
                             .transact_meta_and_items(|w| {

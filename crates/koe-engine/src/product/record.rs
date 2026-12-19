@@ -118,6 +118,44 @@ impl ProductWorkspace {
         Ok(())
     }
 
+    /// Retires machine finals from a short BLE preview before transcribing its
+    /// complete original. Never reassign edited, highlighted or cited segments.
+    pub fn reset_bean_preview_transcript(&mut self, id: &str) -> Result<bool, ProductError> {
+        let record = self.records.get(id).ok_or(ProductError::UnknownRecord)?;
+        record.ensure_live()?;
+        if record.origin != RecordOrigin::Bean
+            || !id.starts_with("live-")
+            || record.is_archived()
+            || !record.highlighted_segments.is_empty()
+            || record.aggregate.spine.len() != record.final_keys.len()
+            // A fresh preview starts at revision zero and each final increments it
+            // once. A manual rename adds a content revision, whereas loading a
+            // provider label from SQLite increments only the segment revision.
+            || record.content_revision != record.final_keys.len() as u64
+            || record.aggregate.spine.iter().any(|s| {
+                s.original_text.is_some() || s.translation.is_some()
+            })
+            || self.items.values().any(|item| item.sources.iter().any(|s| s.record_id == id))
+            || self.ask_session.messages.iter().any(|message| {
+                message.sources.iter().any(|line| line.source.recording_key == id)
+            })
+        {
+            return Ok(false);
+        }
+        let record = self.records.get_mut(id).ok_or(ProductError::UnknownRecord)?;
+        record.aggregate.spine = UtteranceSpine::new(id);
+        record.final_keys.clear();
+        record.completed_request = None;
+        record.next_track_window_ms = None;
+        record.aggregate.minutes = None;
+        record.minutes_revision = None;
+        record.live_summary = AnalysisState::Idle;
+        record.analysis = AnalysisState::Idle;
+        record.content_changed();
+        self.changed();
+        Ok(true)
+    }
+
     /// Registers factual recording metadata without replacing an existing record's content.
     pub fn insert_record(
         &mut self,

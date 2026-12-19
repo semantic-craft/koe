@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 mod asr;
 mod chat;
+mod doubao;
 mod http_asr;
 mod live;
 mod update;
@@ -76,6 +77,8 @@ pub enum AsrTransportMode {
     DeepSeekHttp,
     /// Volcengine synchronous recording recognition.
     DoubaoFlashHttp,
+    /// Seed-ASR 2.0 WebSocket post-recording recognition.
+    DoubaoSeedWebSocket,
 }
 
 /// Per-request connection settings. Credentials are never read from disk or the environment.
@@ -106,7 +109,7 @@ impl ProviderConfig {
     /// Stable transcript attribution for the transport actually submitted.
     pub const fn asr_source(&self) -> &'static str {
         match self.asr_mode {
-            AsrTransportMode::DoubaoFlashHttp => "doubao",
+            AsrTransportMode::DoubaoFlashHttp | AsrTransportMode::DoubaoSeedWebSocket => "doubao",
             AsrTransportMode::DeepSeekHttp => "deepseek",
             _ => "dashscope",
         }
@@ -530,7 +533,9 @@ fn validate(request: &ProviderRequest) -> Result<(), String> {
             }
             use koe_engine::product::CloudAsrProvider;
             let provider = match request.config.asr_mode {
-                AsrTransportMode::DoubaoFlashHttp => CloudAsrProvider::Doubao,
+                AsrTransportMode::DoubaoFlashHttp | AsrTransportMode::DoubaoSeedWebSocket => {
+                    CloudAsrProvider::Doubao
+                }
                 AsrTransportMode::DeepSeekHttp => CloudAsrProvider::DeepSeek,
                 _ => CloudAsrProvider::Qwen,
             };
@@ -539,7 +544,9 @@ fn validate(request: &ProviderRequest) -> Result<(), String> {
             }
             match request.config.asr_mode {
                 AsrTransportMode::DoubaoFlashHttp => ("https", "http", true),
-                AsrTransportMode::DashScopeWebSocket => ("wss", "ws", true),
+                AsrTransportMode::DashScopeWebSocket | AsrTransportMode::DoubaoSeedWebSocket => {
+                    ("wss", "ws", true)
+                }
                 AsrTransportMode::DashScopeFlashHttp | AsrTransportMode::DashScopeFiletransHttp => {
                     ("https", "http", true)
                 }
@@ -597,8 +604,10 @@ fn validate_endpoint_inner(
         return Err("云端地址不能包含账户、密码、查询参数或片段".into());
     }
     let loopback = validated_loopback && is_loopback_host(&url);
-    let keyless_local_http = secure == "https" && url.scheme() == "http" && loopback;
-    if config.api_key.trim().is_empty() && !keyless_local_http {
+    let keyless_local = loopback
+        && ((secure == "https" && url.scheme() == "http")
+            || config.asr_mode == AsrTransportMode::DoubaoSeedWebSocket);
+    if config.api_key.trim().is_empty() && !keyless_local {
         return Err("尚未配置云端 API Key".into());
     }
     if url.scheme() != secure && !(url.scheme() == local && loopback) {
@@ -697,7 +706,9 @@ fn remap_transcript_segments(plan: &SilenceSqueezePlan, segments: &mut [Transcri
 const fn should_squeeze_cloud_pcm16(mode: AsrTransportMode) -> bool {
     !matches!(
         mode,
-        AsrTransportMode::DashScopeFiletransHttp | AsrTransportMode::DoubaoFlashHttp
+        AsrTransportMode::DashScopeFiletransHttp
+            | AsrTransportMode::DoubaoFlashHttp
+            | AsrTransportMode::DoubaoSeedWebSocket
     )
 }
 
@@ -717,6 +728,9 @@ async fn execute(config: ProviderConfig, task: ProviderTask) -> Result<ProviderO
                 }
                 AsrTransportMode::DashScopeFiletransHttp => {
                     http_asr::transcribe_qwen_filetrans(&config, pcm16).await?
+                }
+                AsrTransportMode::DoubaoSeedWebSocket => {
+                    doubao::transcribe(&config, &pcm16).await?
                 }
                 AsrTransportMode::DoubaoFlashHttp => {
                     http_asr::transcribe_doubao(&config, pcm16).await?

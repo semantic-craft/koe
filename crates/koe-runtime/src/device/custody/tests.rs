@@ -129,6 +129,186 @@ fn plain_slices(runtime: &mut KoeRuntime, start: u32, count: u32) {
 
 const SYNCED_PREFIX_FILE_ID: u32 = 1_800_000_090;
 
+fn sealed_live(runtime: &mut KoeRuntime) -> String {
+    runtime.device.test_session_mut().set_session_key([1; 32]);
+    file_head(runtime, SYNCED_PREFIX_FILE_ID, u32::MAX);
+    plain_slices(runtime, 0, 300);
+    plain_slices(runtime, 300, 111);
+    let id = runtime.query_records(RecordQuery::All)[0]
+        .aggregate
+        .recording_id
+        .clone();
+    runtime.ingest_ble_chunk(&rx(0x0a, &SYNCED_PREFIX_FILE_ID.to_le_bytes()), 101);
+    assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 8_220);
+    id
+}
+
+fn original(runtime: &mut KoeRuntime, count: u32) {
+    use koe_engine::transport::SLICE_RECORD_BYTES;
+    file_head(runtime, SYNCED_PREFIX_FILE_ID, count * SLICE_RECORD_BYTES as u32);
+    plain_slices(runtime, 0, 300);
+    plain_slices(runtime, 300, count - 300);
+    runtime.ingest_ble_chunk(&rx(0x0a, &SYNCED_PREFIX_FILE_ID.to_le_bytes()), 102);
+}
+
+#[test]
+fn sealed_live_waits_for_original_and_reuses_one_record() {
+    use koe_engine::commands::DeviceCommands;
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let id = sealed_live(&mut runtime);
+    assert!(!runtime.device.test_session().has_disk_custody(SYNCED_PREFIX_FILE_ID));
+    runtime.ingest_ble_chunk(
+        &catalog_rx(&[(SYNCED_PREFIX_FILE_ID, 9_420, Some(200))]),
+        102,
+    );
+    assert!(!runtime.catalog_record_index()[&SYNCED_PREFIX_FILE_ID].synced);
+    runtime.poll_timers(0, 102);
+    assert!(runtime.drain_outbound_ble_frames().contains(
+        &DeviceCommands::start_transport_audio_file(SYNCED_PREFIX_FILE_ID, 0, 0)
+    ));
+    original(&mut runtime, 471);
+    assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 9_420);
+    assert!(runtime.catalog_record_index()[&SYNCED_PREFIX_FILE_ID].synced);
+    original(&mut runtime, 471);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+    assert_eq!(fs::metadata(recording_assets::audio_path(&dir.0, &id).unwrap()).unwrap().len(), 44 + 471 * 1920);
+}
+
+#[test]
+fn sealed_live_manual_pull_without_catalog_is_idempotent_after_restart() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let id = sealed_live(&mut runtime);
+    drop(runtime);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    original(&mut runtime, 471);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+    assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 9_420);
+    original(&mut runtime, 471);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+}
+
+#[test]
+fn sealed_live_only_refreshes_unedited_speech_when_the_original_is_longer() {
+    for edited in [false, true] {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let id = sealed_live(&mut runtime);
+        drop(runtime);
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.store.transact_record(&id, |w| {
+            let key = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
+            let segment_id = w.accept_transcript(&key, "one", "短录音", 0, 500, "dashscope")?;
+            w.finish_transcription(&key)?;
+            if edited {
+                w.edit_segment_text(
+                    &koe_engine::product::SourceRef { record_id: id.clone(), segment_id },
+                    "手工校对",
+                )?;
+            }
+            Ok(())
+        }).unwrap();
+        original(&mut runtime, 471);
+        let record = runtime.record(&id).unwrap();
+        assert_eq!(record.aggregate.duration_ms, 9_420);
+        assert_eq!(record.aggregate.spine.first().map(|s| s.text.as_str()), edited.then_some("手工校对"));
+        assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+    }
+}
+
+#[test]
+fn sealed_live_distinguishes_provider_speakers_from_manual_renames() {
+    for renamed in [false, true] {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let id = sealed_live(&mut runtime);
+        runtime.store.transact_record(&id, |w| {
+            let key = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
+            w.accept_transcript_with_speaker(&key, koe_engine::product::TranscriptFinal {
+                final_id: "one", text: "短录音", start_ms: 0, end_ms: 500,
+                provider: "dashscope", speaker: Some("说话人 1"),
+            })?;
+            w.finish_transcription(&key)?;
+            if renamed {
+                w.rename_speaker(&id, "说话人 1", "老师")?;
+            }
+            Ok(())
+        }).unwrap();
+        drop(runtime);
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        original(&mut runtime, 471);
+        let record = runtime.record(&id).unwrap();
+        assert_eq!(record.aggregate.spine.len(), usize::from(renamed));
+        assert_eq!(record.aggregate.spine.first().and_then(|s| s.speaker.as_deref()),
+            renamed.then_some("老师"));
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn d3200_stop_reports_pause_and_zero_end_but_short_preview_needs_original() {
+    use koe_engine::{commands::DeviceCommands, frame::{ProtocolFrame, RX_MAGIC}};
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let fid = SYNCED_PREFIX_FILE_ID;
+    let session = runtime.device.test_session_mut();
+    session.set_session_key([1; 32]);
+    session.connection_phase = koe_engine::session::ConnectionPhaseTag::Connected;
+    runtime.ingest_ble_chunk(&rx(6, &fid.to_le_bytes()), 100);
+    file_head(&mut runtime, fid, u32::MAX);
+    plain_slices(&mut runtime, 0, 300);
+    plain_slices(&mut runtime, 300, 114);
+    let id = runtime.query_records(RecordQuery::All)[0].aggregate.recording_id.clone();
+    let mut stop = RX_MAGIC.to_vec();
+    stop.extend_from_slice(&[1, 0x18, 0x82, 11, 0, 2]);
+    stop.push(ProtocolFrame::checksum(&stop));
+    runtime.ingest_ble_chunk(&stop, 110);
+    runtime.poll_timers(2_100, 113);
+    assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 8_280);
+    assert!(runtime.device.awaiting_bean_original(&runtime.store, &id),
+        "do not summarize a preview before the stop catalog arrives");
+    runtime.store.transact_record(&id, |w| {
+        let key = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
+        w.finish_transcription_no_speech(&key)
+    }).unwrap();
+    let detail = runtime.record_detail_json(&id).unwrap();
+    assert_eq!(detail["status"], "核对原音中");
+    assert_eq!(detail["canRetranscribe"], false);
+    assert_eq!(detail["isProcessing"], true);
+    assert!(runtime.start_transcription(&id).unwrap_err().contains("原音"));
+    runtime.drain_outbound_ble_frames();
+    runtime.ingest_ble_chunk(&catalog_rx(&[(fid, 9_480, Some(0)), (fid - 1, 9_000, Some(0))]), 114);
+    assert!(!runtime.catalog_record_index()[&fid].synced);
+    let request = DeviceCommands::start_transport_audio_file(fid, 0, 0);
+    assert!(runtime.drain_outbound_ble_frames().contains(&request));
+    runtime.poll_timers(5_694, 114);
+    assert!(!runtime.drain_outbound_ble_frames().contains(&request));
+    let mut head = fid.to_le_bytes().to_vec();
+    head.extend_from_slice(&u32::MAX.to_le_bytes());
+    head.push(4);
+    for _ in 0..2 {
+        runtime.ingest_ble_chunk(&rx(7, &head), 115);
+        assert!(runtime.device.test_session().offline_reconnect_pending());
+    }
+    let session = runtime.device.test_session_mut();
+    session.on_transport_interrupted();
+    session.set_session_key([1; 32]);
+    assert_eq!(session.resume_offline_pull(), Some(request));
+    assert!(runtime.device.awaiting_bean_original(&runtime.store, &id));
+    assert_eq!(runtime.record_detail_json(&id).unwrap()["status"], "核对原音中");
+    original(&mut runtime, 474);
+    assert!(!runtime.device.awaiting_bean_original(&runtime.store, &id));
+    assert_ne!(runtime.record_detail_json(&id).unwrap()["status"], "核对原音中");
+    assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 9_480);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+    assert!(runtime.catalog_record_index()[&fid].synced);
+    assert!(!runtime.device.test_session().has_disk_custody(fid));
+    assert!(!runtime.drain_outbound_ble_frames().contains(
+        &DeviceCommands::start_transport_audio_file(fid - 1, 0, 0)
+    ));
+}
+
 fn interrupted_prefix(runtime: &mut KoeRuntime) -> String {
     runtime.device.test_session_mut().set_session_key([1; 32]);
     file_head(runtime, SYNCED_PREFIX_FILE_ID, u32::MAX);

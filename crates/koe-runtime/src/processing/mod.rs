@@ -241,6 +241,7 @@ impl ProcessingHub {
             .iter()
             .any(|id| {
                 !self.local_opus_windows.contains_key(id)
+                    && !device.awaiting_bean_original(store, id)
                     && store.record_header(id).is_none_or(|r| !r.is_analysis_pending())
             })
             && self.text_provider_configured_for(store)
@@ -278,7 +279,7 @@ impl ProcessingHub {
         let active_asr_key_empty = self.active_asr_key_for(store).is_empty();
         let dji_importing = device.view().dji_case_importing;
         self.auto_transcribe.iter().any(|id| {
-            if self.has_pending_transcription(id) {
+            if self.has_pending_transcription(id) || device.awaiting_bean_original(store, id) {
                 return false;
             }
             let engine = store.record_header(id).map_or(configured, |record| {
@@ -556,12 +557,13 @@ impl ProcessingHub {
         self.local_opus_windows.contains_key(id)
     }
 
-    fn next_auto_summarize_id(&self, store: &ProductStore) -> Option<String> {
+    fn next_auto_summarize_id(&self, store: &ProductStore, device: &DeviceHub) -> Option<String> {
         if self.text_provider_configured_for(store) && !self.has_pending_in_lane(ProviderLane::Summary) {
             self.auto_summarize
                 .iter()
                 .find(|id| {
                     !self.local_opus_windows.contains_key(*id)
+                        && !device.awaiting_bean_original(store, id)
                         && store.record_header(id).is_none_or(|r| !r.is_analysis_pending())
                 })
                 .cloned()
@@ -1498,6 +1500,9 @@ impl KoeRuntime {
     }
 
     pub(crate) fn start_transcription(&mut self, id: &str) -> Result<(), String> {
+        if self.device.awaiting_bean_original(&self.store, id) {
+            return Err("正在核对录音豆原音，请稍后再转写".into());
+        }
         self.try_start_transcription(id).map_err(|e| e.message())
     }
 
@@ -1780,12 +1785,12 @@ impl KoeRuntime {
         }
         let mut progressed = self.drive_local_opus_windows();
         let _ = self.reclaim_stale_summaries();
-        if let Some(id) = self.processing.next_auto_summarize_id(&self.store) {
+        if let Some(id) = self.processing.next_auto_summarize_id(&self.store, &self.device) {
             progressed |= self.drive_next_auto_item(&id, true);
         }
         let active_asr_key_empty = self.active_asr_key().is_empty();
         let cloud_upload_err = self.ensure_meeting_audio_upload().is_err();
-        let candidates = {
+        let mut candidates = {
             let store = &self.store;
             let device = &self.device;
             self.processing.retain_and_list_auto_transcribe(|id| {
@@ -1803,6 +1808,13 @@ impl KoeRuntime {
             })
         };
         if !candidates.is_empty() {
+            // Imported IDs are content hashes. Prefer the latest audio, leaving in-flight jobs alone.
+            candidates.sort_by_cached_key(|id| {
+                self.store
+                    .record_header(id)
+                    .filter(|r| r.origin() == RecordOrigin::ImportedAudio)
+                    .map(|r| std::cmp::Reverse(r.created_at_epoch_sec()))
+            });
             let dji_importing = self.device.view().dji_case_importing;
             let mut started_local = false;
             for id in candidates {
@@ -1810,7 +1822,9 @@ impl KoeRuntime {
                     // The other TX may still be joining this record.
                     continue;
                 }
-                if self.processing.has_pending_transcription(&id) {
+                if self.processing.has_pending_transcription(&id)
+                    || self.device.awaiting_bean_original(&self.store, &id)
+                {
                     continue;
                 }
                 let engine = self.record_speech_engine(&id);
