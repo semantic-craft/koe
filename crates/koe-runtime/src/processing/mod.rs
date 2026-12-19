@@ -1805,7 +1805,10 @@ impl KoeRuntime {
         if !candidates.is_empty() {
             // Imported IDs are content hashes. Prefer the latest audio, leaving in-flight jobs alone.
             candidates.sort_by_cached_key(|id| {
-                std::cmp::Reverse(self.store.record_header(id).map(|r| r.created_at_epoch_sec()))
+                self.store
+                    .record_header(id)
+                    .filter(|r| r.origin() == RecordOrigin::ImportedAudio)
+                    .map(|r| std::cmp::Reverse(r.created_at_epoch_sec()))
             });
             let dji_importing = self.device.view().dji_case_importing;
             let mut started_local = false;
