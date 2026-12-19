@@ -1870,8 +1870,8 @@ impl KoeRuntime {
                 &self.store,
                 evicted_bean_ids,
                 quitting,
-                active,
-                targets,
+                (active, targets),
+                self.last_now_sec,
             )
         });
         if let Some(error) = skip_error {

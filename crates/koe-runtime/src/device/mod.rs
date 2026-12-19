@@ -736,6 +736,7 @@ impl DeviceHub {
         &mut self,
         file_id: u32,
         quitting: bool,
+        now: u64,
         on_catalog_match: impl FnOnce(u32) -> Result<(), String>,
     ) -> Result<(), String> {
         if !self.is_connected() {
@@ -754,7 +755,7 @@ impl DeviceHub {
         on_catalog_match(file_id)?;
         let frame = self
             .session
-            .begin_offline_pull(file_id, entry.duration_ms);
+            .begin_offline_pull_at(file_id, entry.duration_ms, now);
         self.outbound.push(frame);
         Ok(())
     }

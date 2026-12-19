@@ -547,7 +547,7 @@ impl DeviceHub {
         record.duration_ms() > 0
             && (!id.starts_with("live-")
                 || file.is_none_or(|file| {
-                    file.end_time == Some(0)
+                    (file.end_time == Some(0) && !is_synced_epoch_file_id(file.file_id))
                         || !file.has_duration()
                         || record.duration_ms() >= u64::from(file.duration_ms)
                 }))
@@ -1252,9 +1252,10 @@ impl DeviceHub {
         store: &ProductStore,
         evicted_bean_file_ids: &BTreeSet<u32>,
         quitting: bool,
-        active: &BTreeMap<u32, String>,
-        targets: &VecDeque<(u32, String)>,
+        queues: (&BTreeMap<u32, String>, &VecDeque<(u32, String)>),
+        now: u64,
     ) -> (bool, Option<String>) {
+        let (active, targets) = queues;
         let staging = self.ensure_offline_staging(root);
         let transfer = self.session.transfer;
         let skip_oversized = !quitting
@@ -1285,6 +1286,18 @@ impl DeviceHub {
             .iter_catalog()
             .enumerate()
             .filter(|(_, entry)| {
+                // D3200 acknowledges app Stop as pause (18/82 02) and keeps
+                // end_time=0 even after reconnect. Recover only a known short
+                // preview, never unrelated open files or an in-session pause.
+                let short_preview = is_synced_epoch_file_id(entry.file_id)
+                    && !active.contains_key(&entry.file_id)
+                    && index.get(&entry.file_id).and_then(|c| c.latest_record).is_some_and(|r| {
+                        r.id().starts_with("live-")
+                            && !r.is_archived()
+                            && !r.is_all_day_grouped()
+                            && r.duration_ms() < u64::from(entry.duration_ms)
+                            && self.has_saved_audio_with_inventory(root, inventory.as_deref(), r, None)
+                    });
                 (!quitting
                     || self
                         .unsaved_bean_capture_record_id_with_inventory(
@@ -1297,8 +1310,8 @@ impl DeviceHub {
                         )
                         .is_some())
                     && entry.has_duration()
-                    && entry.end_time != Some(0)
-                    && !self.session.is_file_paused_on_device(entry.file_id)
+                    && (short_preview || (entry.end_time != Some(0)
+                        && !self.session.is_file_paused_on_device(entry.file_id)))
                     && !self.auto_pull_attempted.contains(&entry.file_id)
                     && !store.state().is_bean_file_purged(entry.file_id)
                     && !evicted_bean_file_ids.contains(&entry.file_id)
@@ -1335,7 +1348,7 @@ impl DeviceHub {
             let skip_error = skip_oversized
                 .then(|| format!("录音豆文件 {} 超过单档缓冲上限，已跳过", transfer.file_id));
             self.auto_pull_attempted.insert(file_id);
-            let frame = self.session.begin_offline_pull(file_id, duration_ms);
+            let frame = self.session.begin_offline_pull_at(file_id, duration_ms, now);
             self.outbound.push(frame);
             return (true, skip_error);
         }
@@ -1376,10 +1389,9 @@ impl DeviceHub {
             let entry = self.finalized[0].entry.clone();
             let is_complete = self.finalized[0].is_complete;
             let base_slice_offset = self.finalized[0].base_slice_offset;
-            // A live stream may join after the first syllable. A sealed original
+            // A live stream may join after the first syllable. A finite original
             // belongs to that same capture even if the catalog has not arrived.
             let original_target = (!is_realtime
-                && is_complete
                 && base_slice_offset == 0
                 && is_synced_epoch_file_id(entry.id))
                 .then(|| {

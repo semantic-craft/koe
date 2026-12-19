@@ -361,6 +361,12 @@ impl TransportSession {
 
     /// Prepares an offline file pull for `file_id` and returns the encoded `1A/07` TX frame.
     pub fn begin_offline_pull(&mut self, file_id: u32, duration_ms: u32) -> Vec<u8> {
+        self.begin_offline_pull_at(file_id, duration_ms, 0)
+    }
+
+    /// Anchor the first watchdog deadline to request time. A coarse host tick
+    /// can include seconds of idle time from before the user tapped Download.
+    pub fn begin_offline_pull_at(&mut self, file_id: u32, duration_ms: u32, now: u64) -> Vec<u8> {
         if !self.active_is_realtime {
             if let (Some(prev_fid), Some(staging)) = (self.active_file_id, self.offline_staging()) {
                 if prev_fid != file_id && self.staged_offline_slices > 0 {
@@ -403,7 +409,7 @@ impl TransportSession {
             inactivity_ms: 0,
             retries_used: 0,
             head_confirmed: false,
-            activity_epoch_sec: None,
+            activity_epoch_sec: (now > 0).then_some(now),
         };
         self.transfer = TransferProgress {
             phase: TransferPhaseTag::PullingOffline,
