@@ -5,7 +5,7 @@
 ## [2.8.5] - 2026-12-19
 
 - macOS、iOS 与 Android 三端同步至 `2.8.5`（构建 23），准备发布 macOS Apple Silicon 公证包、Android 正式签名 `arm64-v8a` APK 与 iOS TestFlight 构建 `23`。分发方式与验收边界见[发行说明](docs/releases/v2.8.5.md)。
-- iOS 支持通过 USB-C 只读暂存大疆 Mic Mini 2S 充电仓录音（`#944`）。单个安全作用域书签记住目录，按实际结果刷新，`stagedReadOnly` 禁止清卡。详情页可切换 TX1、TX2 与备份轨回放。
+- iOS 支持通过 USB-C 只读暂存大疆 Mic Mini 2S 充电仓录音（`#944`）。按目录保存安全作用域书签（最多记住 4 卷），按实际结果刷新，`stagedReadOnly` 禁止清卡。详情页可切换 TX1、TX2 与备份轨回放。
 - 三端对齐千问 Note 体验（`#945`）。macOS 与 iOS 共用重点去重与预览，iOS 与 Android 新增顶部重点跳播、防误播校验及全天听记子切片直达胶囊。iOS 随心闪记新增过滤过期摘要的两行预览和阅读大纲入口。三端新增 `doubao-hybrid` 豆包语音识别 2.0 + DeepSeek 一键预设。
 
 ## [2.8.4] - 2026-12-18
