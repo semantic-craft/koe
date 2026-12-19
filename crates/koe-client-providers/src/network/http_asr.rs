@@ -277,9 +277,27 @@ struct PreparedOssUpload {
     body: Vec<u8>,
 }
 
+// Filetrans missed quiet opening words from the D3200. Lift only the upload
+// copy, with 6 dB of headroom and at most 8x gain. Never trim or pad samples.
+fn lift_quiet_filetrans_pcm(pcm: &mut [u8]) {
+    let (samples, _) = pcm.as_chunks_mut::<2>();
+    let peak = samples
+        .iter()
+        .map(|&s| i16::from_le_bytes(s).unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    let gain = (16_384u16 / peak.max(1)).min(8);
+    if peak == 0 || gain <= 1 {
+        return;
+    }
+    for s in samples {
+        *s = (i16::from_le_bytes(*s) * gain as i16).to_le_bytes();
+    }
+}
+
 async fn prepare_oss_upload(
     policy: &OssUploadPolicy,
-    pcm16: Vec<u8>,
+    mut pcm16: Vec<u8>,
 ) -> Result<PreparedOssUpload, String> {
     let filename = format!("koe-{}.wav", uuid::Uuid::new_v4().simple());
     let obj_key = format!("{}/{filename}", policy.upload_dir.trim_end_matches('/'));
@@ -295,6 +313,7 @@ async fn prepare_oss_upload(
     ];
     let boundary_for_worker = boundary.clone();
     let outcome = tokio::task::spawn_blocking(move || {
+        lift_quiet_filetrans_pcm(&mut pcm16);
         let field_refs = fields
             .each_ref()
             .map(|(name, value)| (*name, value.as_str()));
@@ -1369,6 +1388,40 @@ mod tests {
             "on-disk WAV file must not be modified"
         );
         let _ = std::fs::remove_file(wav_path);
+    }
+
+    #[test]
+    fn qwen_filetrans_lifts_quiet_upload_only_without_changing_timing() {
+        let policy = OssUploadPolicy {
+            upload_host: "https://example.invalid".parse().unwrap(),
+            oss_access_key_id: String::new(),
+            signature: String::new(),
+            policy: String::new(),
+            upload_dir: String::new(),
+            acl: String::new(),
+            forbid_overwrite: String::new(),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for (source, expected) in [
+            ([0i16, -1500, 680, 0], [0i16, -12000, 5440, 0]),
+            ([0, 0, 0, 0], [0, 0, 0, 0]),
+            ([0, i16::MIN, 680, i16::MAX], [0, i16::MIN, 680, i16::MAX]),
+        ] {
+            let pcm = source.into_iter().flat_map(i16::to_le_bytes).collect();
+            let upload = rt.block_on(prepare_oss_upload(&policy, pcm)).unwrap();
+            let start = upload.body.windows(4).position(|w| w == b"RIFF").unwrap();
+            let wave = &upload.body[start..];
+            assert_eq!(&wave[40..44], &8u32.to_le_bytes());
+            assert_eq!(
+                &wave[44..52],
+                expected
+                    .into_iter()
+                    .flat_map(i16::to_le_bytes)
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
