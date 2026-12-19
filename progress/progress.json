@@ -375,7 +375,7 @@
         "updated_at": "2026-12-14T00:44:36Z"
       }
     ],
-    "main": "9034640c088e5db6f09b08bbc2f2c6e562109624",
+    "main": "b405cff2bd348204b54f5dd0312302b9c6313b63",
     "open_pulls": [],
     "pulls": [
       {
@@ -1889,9 +1889,255 @@
         "merged": true,
         "number": 918,
         "state": "closed"
+      },
+      {
+        "base": "989e7dabb740e8495f9f500054caa2c3b0a54d82",
+        "head": "b61ce647e5076fb3a79a0a0af4c77033235df21e",
+        "merge_commit": "7963a5997dc524f5c667a57e6a21c17be4ca9e6f",
+        "merged": true,
+        "number": 919,
+        "state": "closed"
+      },
+      {
+        "base": "7963a5997dc524f5c667a57e6a21c17be4ca9e6f",
+        "head": "4b12c5ce1a8c766bd756d074864b1b725bae516f",
+        "merge_commit": "13b94c4bff703234042e374049c96071978fbdb2",
+        "merged": true,
+        "number": 920,
+        "state": "closed"
+      },
+      {
+        "base": "13b94c4bff703234042e374049c96071978fbdb2",
+        "head": "d2c90ae7dc9377b6e3c283200b953e80c16e5897",
+        "merge_commit": "d4b9903d55898ae2383cb6bcd3b0d5112409dbb7",
+        "merged": true,
+        "number": 921,
+        "state": "closed"
+      },
+      {
+        "base": "d4b9903d55898ae2383cb6bcd3b0d5112409dbb7",
+        "head": "c0e20bd2c06380dc0f3c74df20f8cead3d6776d3",
+        "merge_commit": "f8ba4702012f127249adac221d4af686d135c53c",
+        "merged": true,
+        "number": 922,
+        "state": "closed"
+      },
+      {
+        "base": "f8ba4702012f127249adac221d4af686d135c53c",
+        "head": "cd978f5052ca2d8b1036c239c8dcd282f1615052",
+        "merge_commit": "7651f709593df241862422ffeddca91f27bb1c49",
+        "merged": true,
+        "number": 923,
+        "state": "closed"
+      },
+      {
+        "base": "7651f709593df241862422ffeddca91f27bb1c49",
+        "head": "cb97474d5e242e0c5fec75b71338bc5928837bfd",
+        "merge_commit": "e982739078f1fc1d7cebe045bb04e437f06a1834",
+        "merged": true,
+        "number": 924,
+        "state": "closed"
+      },
+      {
+        "base": "7651f709593df241862422ffeddca91f27bb1c49",
+        "head": "065be8716c9cb92cac77480bef8e79a64673432f",
+        "merge_commit": "e5779a864b18c10f20d498208ad9ad9b223b3dcd",
+        "merged": true,
+        "number": 925,
+        "state": "closed"
+      },
+      {
+        "base": "7651f709593df241862422ffeddca91f27bb1c49",
+        "head": "221efde9564355c8ec0ecfd5a89243ae3b4bd37d",
+        "merge_commit": "343ca2aceb9530918c5213249e6b316e920d2bd1",
+        "merged": true,
+        "number": 926,
+        "state": "closed"
+      },
+      {
+        "base": "e5779a864b18c10f20d498208ad9ad9b223b3dcd",
+        "head": "c700aea49b5736eddd0ade59eea5cb7e8be9e305",
+        "merge_commit": "6a0f344d7f1db81a59a113c21dfe51f886fa1864",
+        "merged": true,
+        "number": 927,
+        "state": "closed"
+      },
+      {
+        "base": "6a0f344d7f1db81a59a113c21dfe51f886fa1864",
+        "head": "1211f70e1d6c141a14b30558d2955e830482bc81",
+        "merge_commit": "4d212831cef0dbe4557b8f23240cec44fcdc0ada",
+        "merged": true,
+        "number": 928,
+        "state": "closed"
+      },
+      {
+        "base": "4d212831cef0dbe4557b8f23240cec44fcdc0ada",
+        "head": "1d839a5d86987375555f3198496f7cc32ee9c104",
+        "merge_commit": "36f705ff84595df50b719a0a67a1ba20b103a477",
+        "merged": true,
+        "number": 929,
+        "state": "closed"
+      },
+      {
+        "base": "4d212831cef0dbe4557b8f23240cec44fcdc0ada",
+        "head": "54099194edbe1d1e1f001d49fc51fee521fb4d8e",
+        "merge_commit": "9034640c088e5db6f09b08bbc2f2c6e562109624",
+        "merged": true,
+        "number": 930,
+        "state": "closed"
+      },
+      {
+        "base": "9034640c088e5db6f09b08bbc2f2c6e562109624",
+        "head": "45c699fbf88060452b3cec2475f137822c42a87c",
+        "merge_commit": "d53cc5cf3fda0102731621a6c5e27bf73b2e29ec",
+        "merged": true,
+        "number": 931,
+        "state": "closed"
+      },
+      {
+        "base": "d53cc5cf3fda0102731621a6c5e27bf73b2e29ec",
+        "head": "84d1c6674835d093f67c5fdca33580615949708d",
+        "merge_commit": "0466c5626a8caa930866f16ea384682681e18226",
+        "merged": true,
+        "number": 932,
+        "state": "closed"
+      },
+      {
+        "base": "0466c5626a8caa930866f16ea384682681e18226",
+        "head": "51ed64600fd752f1f567601d4fdc7ad867016873",
+        "merge_commit": "48fcb4ef393b7d4fe12e8dd53fd64fa4b21fc75b",
+        "merged": true,
+        "number": 933,
+        "state": "closed"
+      },
+      {
+        "base": "48fcb4ef393b7d4fe12e8dd53fd64fa4b21fc75b",
+        "head": "3733784d1b1513d2f766c0207cda20acd9a55825",
+        "merge_commit": "8ac579b24a56799233728d0e364e4a44bc984419",
+        "merged": true,
+        "number": 934,
+        "state": "closed"
+      },
+      {
+        "base": "8ac579b24a56799233728d0e364e4a44bc984419",
+        "head": "b8a13e9c88849992f501580c4b1c64b0915b0ff0",
+        "merge_commit": "e5f07707a6bd5383fb57260f3b06b36e365f9349",
+        "merged": true,
+        "number": 935,
+        "state": "closed"
+      },
+      {
+        "base": "e5f07707a6bd5383fb57260f3b06b36e365f9349",
+        "head": "9c9f0e06106d127008359e3c3188caf64bf6b97e",
+        "merge_commit": "b4f3a40c55ee237de6bb424e63228bc640474350",
+        "merged": true,
+        "number": 936,
+        "state": "closed"
+      },
+      {
+        "base": "b4f3a40c55ee237de6bb424e63228bc640474350",
+        "head": "f5bd4d6433a7a5438d89bd13e8d8f594f72bd0b8",
+        "merge_commit": "e8eb04a746ac0c5ecd5cb9e1402ee1e7963284a8",
+        "merged": true,
+        "number": 937,
+        "state": "closed"
+      },
+      {
+        "base": "e8eb04a746ac0c5ecd5cb9e1402ee1e7963284a8",
+        "head": "1f0d97ed7e836f693c8fe2556df161eb4be9e6f2",
+        "merge_commit": "d1aa0d5712efa3c10612931833a6ac5c005a2276",
+        "merged": true,
+        "number": 938,
+        "state": "closed"
+      },
+      {
+        "base": "d1aa0d5712efa3c10612931833a6ac5c005a2276",
+        "head": "d2a86fd4b3e781aeb396debf5a494bb156674f22",
+        "merge_commit": "cc8c0e7c196dcc9354207a0cdf8c1ed9037fde93",
+        "merged": true,
+        "number": 939,
+        "state": "closed"
+      },
+      {
+        "base": "cc8c0e7c196dcc9354207a0cdf8c1ed9037fde93",
+        "head": "c3da14a000471a5e7234f4656eaea12649db0b16",
+        "merge_commit": "37718e591e130ecb69b0881e142b4a99ab516e92",
+        "merged": true,
+        "number": 940,
+        "state": "closed"
+      },
+      {
+        "base": "cc8c0e7c196dcc9354207a0cdf8c1ed9037fde93",
+        "head": "8c2b91bddfe864fee88eca4f8058280e655906b5",
+        "merge_commit": "85b368110433044935a0c5b04256aa4f512a2417",
+        "merged": true,
+        "number": 941,
+        "state": "closed"
+      },
+      {
+        "base": "37718e591e130ecb69b0881e142b4a99ab516e92",
+        "head": "31605edd3699dbd2ee7d141f7f8863b1dda95adb",
+        "merge_commit": "daffc9aa1acf51cd41231e0f66ebc0476e5d4ce5",
+        "merged": true,
+        "number": 942,
+        "state": "closed"
+      },
+      {
+        "base": "daffc9aa1acf51cd41231e0f66ebc0476e5d4ce5",
+        "head": "e69662033598c6b3ea0de727a34ca6b63010685b",
+        "merge_commit": "9df2ffdc8b797ff10389cca72cc0ce2a19cd363f",
+        "merged": true,
+        "number": 943,
+        "state": "closed"
+      },
+      {
+        "base": "9df2ffdc8b797ff10389cca72cc0ce2a19cd363f",
+        "head": "475c8ad728a96c389a5bd668a22eb33538233a57",
+        "merge_commit": "473e8a42987138ada7af89405edf8296f7468a05",
+        "merged": true,
+        "number": 944,
+        "state": "closed"
+      },
+      {
+        "base": "473e8a42987138ada7af89405edf8296f7468a05",
+        "head": "5151a85246e7300e7c2f5dde509654bf1422dc5a",
+        "merge_commit": "a4095b562e860c57d85388b62e2fa9c186a1698f",
+        "merged": true,
+        "number": 945,
+        "state": "closed"
+      },
+      {
+        "base": "a4095b562e860c57d85388b62e2fa9c186a1698f",
+        "head": "e011889d4f9442751c4fed2d3df2f718f5161e02",
+        "merge_commit": "4405ef07a0c5215e79369524aefd4c98f223d331",
+        "merged": true,
+        "number": 946,
+        "state": "closed"
+      },
+      {
+        "base": "4405ef07a0c5215e79369524aefd4c98f223d331",
+        "head": "b6b3704a028be36585fcb10fd74ed072562eba89",
+        "merge_commit": "b405cff2bd348204b54f5dd0312302b9c6313b63",
+        "merged": true,
+        "number": 947,
+        "state": "closed"
       }
     ],
     "releases": [
+      {
+        "draft": false,
+        "id": 488648535,
+        "prerelease": false,
+        "published_at": "2026-12-19T00:48:41Z",
+        "tag": "v2.8.5"
+      },
+      {
+        "draft": false,
+        "id": 487584933,
+        "prerelease": false,
+        "published_at": "2026-12-18T08:23:24Z",
+        "tag": "v2.8.4"
+      },
       {
         "draft": false,
         "id": 480956440,
@@ -1947,25 +2193,11 @@
         "prerelease": false,
         "published_at": "2026-11-19T03:14:13Z",
         "tag": "v2.5.0"
-      },
-      {
-        "draft": false,
-        "id": 450659888,
-        "prerelease": false,
-        "published_at": "2026-11-18T22:58:21Z",
-        "tag": "v2.4.0"
-      },
-      {
-        "draft": false,
-        "id": 450377853,
-        "prerelease": false,
-        "published_at": "2026-11-18T18:16:20Z",
-        "tag": "v2.3.0"
       }
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-14T23:42:33.075631Z",
+  "observed_at": "2026-12-19T14:27:14.831843Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -3171,6 +3403,95 @@
           "status": "done",
           "summary": "基于 ADR 0007 分五波完成 Soundcore-First 双栖演进并全部合入 main（778cd7c）：PR-1（#911，b505e92）入库 ADR 0007，落地 D3200 PausedOnDevice 托管隔离与偏移续录、BLE 内存暂让态与 DarkWake/锁屏过滤及 scripts/install-macos.sh AppleEvent 优雅重装；PR-2（#912，a256c2a）恢复三端 Soundcore Work 默认主力音源与静默按键启录，将未接入 DJI 折叠至次席并保留全部 6 项双向 DUML 控制与双轨合成零回退；PR-3（#913，77746c8）落地 .part 流式盘断点续传、超长分段解码、防饥饿快车道、< 3m 闪记 / >= 3m 全天智能分流与机身双击 [S# ★ 重点标记] 注入有据纪要；PR-4（#914，c5b2c56）新增 local_audio_retention_days 本地原声自动过期（永久保留原文与纪要）、移动端 iCloud KoeInbox / Android SAF 纯文字 .koepack v2 零重扣费幂等入库及 MCP 字段扩展；PR-5（#916，778cd7c）补齐 HostDiagnostics 3 条紧凑脱敏事件（ble_auto_reconnected、ble_yield_clean_60s、inbox_pack_ingested）、299 行只读验收探针 scripts/koe-accept.py（含进程二进制 SHA-256 + inode 防伪绿与 ?mode=ro 零写入校验）及 dji-smoke-check.py 兼容转发层，并将全仓 13 张历史分散真机工单统一收编至唯一滚动总单 #915。",
           "title": "Soundcore-First 架构演进、离线快车道、纯文字收件箱桥接与无感验收（ADR 0007 · PR-1 至 PR-5）"
+        },
+        {
+          "evidence": [
+            {
+              "kind": "release",
+              "note": "Koe 2.8.4（构建 22）三端正式发版。",
+              "ref": "v2.8.4"
+            },
+            {
+              "kind": "release",
+              "note": "Koe 2.8.5（构建 23）三端正式发版。",
+              "ref": "v2.8.5"
+            },
+            {
+              "kind": "pull",
+              "note": "生产态淘汰 ProductStore::transact 全库水合（13b94c4）。",
+              "ref": 920
+            },
+            {
+              "kind": "pull",
+              "note": "macOS 双轨转写、全天每日有据回顾与 System 1 探针升级（6a0f344）。",
+              "ref": 927
+            },
+            {
+              "kind": "pull",
+              "note": "Rust MCP 深度领域工具由 17 项扩展至 28 项（9034640）。",
+              "ref": 930
+            },
+            {
+              "kind": "pull",
+              "note": "统一签名 koe CLI、macOS 窗口请求联动与 docs/agent-api.md（d53cc5c）。",
+              "ref": 931
+            },
+            {
+              "kind": "pull",
+              "note": "跨端 iCloud Drive KoeInbox 安全书签与文件协调同步（48fcb4e）。",
+              "ref": 933
+            },
+            {
+              "kind": "pull",
+              "note": "千问 Note 级阅读大纲、有据章节导航与安全 MCP 结构化元数据（cc8c0e7）。",
+              "ref": 939
+            },
+            {
+              "kind": "pull",
+              "note": "Android 大疆 Mic Mini 2S 充电仓 USB-C 只读导盘与 stagedReadOnly 门禁（37718e5）。",
+              "ref": 940
+            },
+            {
+              "kind": "pull",
+              "note": "火山引擎豆包 ASR 2.0、三槽凭据生命周期与长 WAV 冻结分窗续接（85b3681）。",
+              "ref": 941
+            },
+            {
+              "kind": "pull",
+              "note": "Android Debug/Release 双包隔离、install-android.sh 与 release-android.yml（daffc9a）。",
+              "ref": 942
+            },
+            {
+              "kind": "pull",
+              "note": "iOS 大疆 Mic Mini 2S 充电仓 USB-C 只读导盘与 TX/备份分轨切换回听（473e8a4）。",
+              "ref": 944
+            },
+            {
+              "kind": "pull",
+              "note": "三端重点跳播、闪记/全天子切片对齐与 doubao-hybrid 一键预设（a4095b5）。",
+              "ref": 945
+            },
+            {
+              "kind": "pull",
+              "note": "Koe 2.8.5（构建 23）三端版本锁步与发行说明（4405ef0）。",
+              "ref": 946
+            },
+            {
+              "kind": "pull",
+              "note": "同步 ROADMAP 至 v2.8.5 三端现状（b405cff）。",
+              "ref": 947
+            },
+            {
+              "kind": "issue",
+              "note": "持续跟踪四端物理硬件、充电仓实测与跨设备日常使用验收。",
+              "ref": 915
+            }
+          ],
+          "id": "v2-8-4-v2-8-5-tri-platform-delivery",
+          "next": "在 Karios 跨端主力开发机同步环境后继续迭代，三端实体硬件与签装验收统一在滚动总单 #915 留痕。",
+          "status": "done",
+          "summary": "完成 v2.8.4（构建 22，#943）与 v2.8.5（构建 23，#946）三端发版及全部前置特性（#919–#947）：淘汰 ProductStore::transact 全库水合（#920），落地 Ogg/Opus 校验归档（#921）、两阶段自愈 FTS5 与结构化筛选（#922/#926）、热词直注与 macOS Metal 加速（#925）、双轨转写与全天每日汇总（#927）、D3200 Wi-Fi SoftAP 快传与 03.56+ 绑定认证（#923）、BLE 5s 看门狗修复与移动端中断/ScanFilter 加固（#924/#934）、AnalysisState::NoSpeech 中性终态（#935）、离线 Qwen filetrans 3 槽并发批转写与平稳滑窗自适应 VAD（#936/#938）；交付 28 项 Rust MCP 工具（#930）、统一签名 koe CLI（#931/#932）、KoeAccessibilityID / mac-ax 升级（#928/#929）与跨端 iCloud Drive KoeInbox 同步（#933）；交付千问 Note 级阅读大纲与有据章节（#939）、火山引擎豆包 ASR 2.0 三槽凭据与 doubao-hybrid 预设（#941/#945）、Android 与 iOS 大疆 Mic Mini 2S 充电仓 USB-C 只读导盘与分轨回听（#940/#944）、iOS/Android 自动化真机签装与发版链路（#937/#942）并对齐 ROADMAP（#947）。",
+          "title": "v2.8.4–v2.8.5 三端对齐交付：千问 Note 大纲、豆包 ASR 2.0、移动端 DJI 导盘、28 项 MCP 与存储性能重构"
         }
       ],
       "title": "当前产品实现"
@@ -3722,7 +4043,7 @@
         {
           "evidence": [
             {
-              "kind": "release",
+              "kind": "note",
               "note": "私有 GitHub Release v2.3.0（775d9fb）已上传经 xw-notary 公证（81a0e45e-a21c-4646-a512-7087876208dc Accepted）的 Koe-2.3.0-macos-arm64.zip、SHA256SUMS.txt 与 Koe-2.3.0-release-receipt.json。",
               "ref": "v2.3.0"
             },
@@ -3770,7 +4091,7 @@
         {
           "evidence": [
             {
-              "kind": "release",
+              "kind": "note",
               "note": "私有 GitHub Release v2.4.0（f87a1ec）已上传经 xw-notary 公证（cc6cdc9f-eafb-43db-b8ff-4505d6d6cf1b Accepted）的 Koe-2.4.0-macos-arm64.zip、SHA256SUMS.txt 与 Koe-2.4.0-release-receipt.json。",
               "ref": "v2.4.0"
             },
@@ -5227,7 +5548,36 @@
       914,
       916,
       917,
-      918
+      918,
+      919,
+      920,
+      921,
+      922,
+      923,
+      924,
+      925,
+      926,
+      927,
+      928,
+      929,
+      930,
+      931,
+      932,
+      933,
+      934,
+      935,
+      936,
+      937,
+      938,
+      939,
+      940,
+      941,
+      942,
+      943,
+      944,
+      945,
+      946,
+      947
     ],
     "reviewed_pulls": [
       904,
