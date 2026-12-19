@@ -1052,7 +1052,9 @@ impl KoeRuntime {
             })
             .collect();
         let has_pending_local_window = self.has_active_local_opus_window(header);
+        let checking_original = self.checking_bean_original(header);
         let can_retranscribe = audio.is_some()
+            && !checking_original
             && !has_pending_local_window
             && (header.is_analysis_failed()
                 || header.is_analysis_interrupted()
@@ -1080,13 +1082,21 @@ impl KoeRuntime {
             highlights,
             audio_path: audio.map(|p| p.to_string_lossy().to_string()),
             can_retranscribe,
-            is_processing: header.is_analysis_pending() || has_pending_local_window,
+            is_processing: checking_original || header.is_analysis_pending() || has_pending_local_window,
             can_trash: self.record_can_trash(header),
         }
     }
 
+    fn checking_bean_original(&self, record: &RecordHeader) -> bool {
+        record.duration_ms() > 0
+            && record.is_analysis_no_speech()
+            && self.device.awaiting_bean_original(&self.store, record.id())
+    }
+
     pub(crate) fn record_status(&self, record: &RecordHeader) -> &'static str {
-        if record.is_transcribing_pending() || self.has_active_local_opus_window(record) {
+        if self.checking_bean_original(record) {
+            "核对原音中"
+        } else if record.is_transcribing_pending() || self.has_active_local_opus_window(record) {
             "转写中"
         } else if record.is_summarizing_pending() {
             "整理中"

@@ -1500,6 +1500,9 @@ impl KoeRuntime {
     }
 
     pub(crate) fn start_transcription(&mut self, id: &str) -> Result<(), String> {
+        if self.device.awaiting_bean_original(&self.store, id) {
+            return Err("正在核对录音豆原音，请稍后再转写".into());
+        }
         self.try_start_transcription(id).map_err(|e| e.message())
     }
 

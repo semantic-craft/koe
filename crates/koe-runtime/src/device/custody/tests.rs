@@ -240,6 +240,15 @@ fn d3200_stop_reports_pause_and_zero_end_but_short_preview_needs_original() {
     assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 8_280);
     assert!(runtime.device.awaiting_bean_original(&runtime.store, &id),
         "do not summarize a preview before the stop catalog arrives");
+    runtime.store.transact_record(&id, |w| {
+        let key = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
+        w.finish_transcription_no_speech(&key)
+    }).unwrap();
+    let detail = runtime.record_detail_json(&id).unwrap();
+    assert_eq!(detail["status"], "核对原音中");
+    assert_eq!(detail["canRetranscribe"], false);
+    assert_eq!(detail["isProcessing"], true);
+    assert!(runtime.start_transcription(&id).unwrap_err().contains("原音"));
     runtime.drain_outbound_ble_frames();
     runtime.ingest_ble_chunk(&catalog_rx(&[(fid, 9_480, Some(0)), (fid - 1, 9_000, Some(0))]), 114);
     assert!(!runtime.catalog_record_index()[&fid].synced);
@@ -259,8 +268,10 @@ fn d3200_stop_reports_pause_and_zero_end_but_short_preview_needs_original() {
     session.set_session_key([1; 32]);
     assert_eq!(session.resume_offline_pull(), Some(request));
     assert!(runtime.device.awaiting_bean_original(&runtime.store, &id));
+    assert_eq!(runtime.record_detail_json(&id).unwrap()["status"], "核对原音中");
     original(&mut runtime, 474);
     assert!(!runtime.device.awaiting_bean_original(&runtime.store, &id));
+    assert_ne!(runtime.record_detail_json(&id).unwrap()["status"], "核对原音中");
     assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 9_480);
     assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
     assert!(runtime.catalog_record_index()[&fid].synced);
