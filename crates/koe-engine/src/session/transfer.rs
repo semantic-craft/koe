@@ -26,10 +26,39 @@ impl TransportSession {
     }
 
 
+    // The D3200 can stay busy after realtime capture until the BLE link resets.
+    // Only a single unconfirmed request can own an error head with no file ID.
+    pub(super) fn suspend_busy_offline_pull(&mut self, response_id: u32) -> bool {
+        let TransferRuntimeState::PullingOffline {
+            file_id, expected_wire_bytes, head_confirmed: false, retries_used: 0, ..
+        } = self.runtime_state else {
+            return false;
+        };
+        if !self.reconnect_on_busy
+            || self.connection_phase != ConnectionPhaseTag::Connected
+            || self.device_recording_active
+            || self.pending_realtime_subscribe
+            || (response_id != 0 && response_id != file_id)
+        {
+            return false;
+        }
+        self.runtime_state = TransferRuntimeState::Suspended {
+            file_id, expected_wire_bytes, retries_used: 1,
+        };
+        self.transfer.retry_count = 1;
+        self.transfer.error_code = 4;
+        true
+    }
+
+    /// A rejected first head is waiting for a link reset, not a retry on the old connection.
+    pub fn offline_reconnect_pending(&self) -> bool {
+        self.is_offline_pull_suspended() && self.transfer.error_code == 4
+    }
+
     /// Resumes a suspended or active offline pull from `received_slice_count() * 166` wire bytes,
     /// returning the `1A/07` TX frame when an offline file is active.
     pub fn resume_offline_pull(&mut self) -> Option<Vec<u8>> {
-        if self.active_is_realtime {
+        if self.active_is_realtime || self.offline_reconnect_pending() {
             return None;
         }
         let (file_id, expected_wire_bytes, retries_used) = match self.runtime_state {
@@ -332,6 +361,12 @@ impl TransportSession {
 
     /// Prepares an offline file pull for `file_id` and returns the encoded `1A/07` TX frame.
     pub fn begin_offline_pull(&mut self, file_id: u32, duration_ms: u32) -> Vec<u8> {
+        self.begin_offline_pull_at(file_id, duration_ms, 0)
+    }
+
+    /// Anchor the first watchdog deadline to request time. A coarse host tick
+    /// can include seconds of idle time from before the user tapped Download.
+    pub fn begin_offline_pull_at(&mut self, file_id: u32, duration_ms: u32, now: u64) -> Vec<u8> {
         if !self.active_is_realtime {
             if let (Some(prev_fid), Some(staging)) = (self.active_file_id, self.offline_staging()) {
                 if prev_fid != file_id && self.staged_offline_slices > 0 {
@@ -374,7 +409,7 @@ impl TransportSession {
             inactivity_ms: 0,
             retries_used: 0,
             head_confirmed: false,
-            activity_epoch_sec: None,
+            activity_epoch_sec: (now > 0).then_some(now),
         };
         self.transfer = TransferProgress {
             phase: TransferPhaseTag::PullingOffline,

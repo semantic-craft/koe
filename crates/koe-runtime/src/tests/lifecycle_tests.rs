@@ -807,6 +807,31 @@ fn poll_timers_during_quit_does_not_purge_expired_trash() {
     );
 }
 
+#[cfg(target_vendor = "apple")]
+#[test]
+fn offline_busy_requests_one_link_reset_then_waits_for_reconnect() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    dispatch(
+        &mut runtime,
+        json!({"type":"device_event","event":"connecting","connectionId":"c-1"}),
+    );
+    let session = runtime.device.test_session_mut();
+    session.set_session_key(SESSION_KEY);
+    session.connection_phase = koe_engine::session::ConnectionPhaseTag::Connected;
+    session.begin_offline_pull(501, 4_000);
+    runtime.ingest_ble_chunk(&rx(0x1A, 7, &[0, 0, 0, 0, 0, 0, 0, 0, 4]), NOW);
+    let snap = runtime.snapshot(NOW);
+    assert_eq!(snap["device"]["transferPhase"], "reconnecting");
+    assert_eq!(snap["device"]["busy"], true);
+    dispatch(
+        &mut runtime,
+        json!({"type":"device_event","event":"disconnected","connectionId":"c-1"}),
+    );
+    assert_eq!(runtime.snapshot(NOW)["device"]["transferPhase"], "suspended");
+    assert!(runtime.ensure_device_idle().is_err());
+}
+
 #[test]
 fn suspended_offline_pull_reports_device_busy_consistently() {
     let dir = Sandbox::new();
@@ -1311,4 +1336,24 @@ fn retry_microphone_save_while_producer_active_sets_waiting_error_and_blocker() 
     assert!(stopped["microphone"].is_null());
     assert!(stopped["activeCapture"].is_null());
     assert_eq!(runtime.quit_blocker_codes(), Vec::<&str>::new());
+}
+
+#[test]
+fn newest_import_starts_before_older_hash_sorted_recordings() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime.configure_speech("apple_speech", None).unwrap();
+    runtime.local_asr_readiness(crate::command::Readiness::Ready, "ready".into()).unwrap();
+    let mut wav = koe_engine::wav::OpusWave::wav_header_with_rate(32_000, 16_000).to_vec();
+    wav.resize(wav.len() + 32_000, 0);
+    for (id, created) in [("dji-a", NOW - 100), ("dji-z", NOW)] {
+        recording_assets::save_audio(&dir.0, id, &wav).unwrap();
+        runtime.store.transact_record(id, |w| {
+            w.insert_record(id.into(), id.into(), RecordOrigin::ImportedAudio, 0, created, 1_000)
+        }).unwrap();
+        runtime.processing.enqueue_auto_transcribe([id.into()]);
+    }
+    runtime.drive_analysis_queue();
+    assert_eq!(runtime.active_local_speech_jobs()[0].record_id, "dji-z");
+    assert!(runtime.processing.is_auto_transcribe_queued("dji-a"));
 }

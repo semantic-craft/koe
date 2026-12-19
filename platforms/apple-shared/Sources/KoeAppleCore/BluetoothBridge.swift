@@ -371,7 +371,7 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
         ) else { return }
         onMainActorIsolated {
             guard self.central === central, self.store?.runtimeDevice.autoConnect != false else { return }
-            guard self.isScanRequested, self.peripheral == nil else { return }
+            guard self.isScanRequested, self.peripheral == nil, self.matchesReconnectTarget(discovered) else { return }
             #if os(iOS)
             guard self.reconnectingPeripheral !== discovered else { return }
             #endif

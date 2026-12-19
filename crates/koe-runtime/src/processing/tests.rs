@@ -1265,15 +1265,24 @@ fn resolve_batch_asr_route_decouples_canonical_qwen_streaming_while_preserving_r
 {
     let doubao = ProviderConfiguration {
         asr_provider: CloudAsrProvider::Doubao,
-        asr_model: "volc.seedasr.auc".into(),
+        asr_model: "volc.seedasr.sauc.duration".into(),
         asr_endpoint: koe_engine::product::DEFAULT_DOUBAO_ASR_URL.into(),
         ..Default::default()
     };
     assert!(!doubao.is_realtime_cloud_asr());
     let route = resolve_batch_asr_route(&doubao);
-    assert_eq!(route.mode, AsrTransportMode::DoubaoFlashHttp);
-    assert_eq!(route.model, "volc.seedasr.auc");
+    assert_eq!(route.mode, AsrTransportMode::DoubaoSeedWebSocket);
+    assert_eq!(route.model, "volc.seedasr.sauc.duration");
     assert_eq!(route.endpoint, doubao.asr_endpoint);
+    let turbo = ProviderConfiguration {
+        asr_model: "volc.bigasr.auc_turbo".into(),
+        asr_endpoint: "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash".into(),
+        ..doubao
+    };
+    assert_eq!(
+        resolve_batch_asr_route(&turbo).mode,
+        AsrTransportMode::DoubaoFlashHttp
+    );
     let default_cfg = ProviderConfiguration::default();
     assert!(default_cfg.is_realtime_cloud_asr());
     assert_eq!(
@@ -1535,14 +1544,23 @@ fn spawn_tagged_http_asr_server() -> TaggedHttpAsrServer {
 fn doubao_saved_key_is_never_selected_for_loopback() {
     let dir = TempDir::new("doubao-key");
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    for (endpoint, expected) in [("", "db-test"), ("http://127.0.0.1:8811/flash", "")] {
-        let response: Value = serde_json::from_str(&runtime.dispatch_json(
-            &json!({
-                "type": "configure_provider", "model": "deepseek-flash",
-                "apiKey": "qwen-test", "deepseekApiKey": "ds-test", "doubaoApiKey": "db-test",
-                "asrProvider": "doubao", "asrEndpoint": endpoint
-            }).to_string(), 100,
-        )).unwrap();
+    for (endpoint, expected) in [
+        ("", "db-test"),
+        ("ws://127.0.0.1:8811/asr", ""),
+        ("http://127.0.0.1:8811/flash", ""),
+    ] {
+        let response: Value = serde_json::from_str(
+            &runtime.dispatch_json(
+                &json!({
+                    "type": "configure_provider", "model": "deepseek-flash",
+                    "apiKey": "qwen-test", "deepseekApiKey": "ds-test", "doubaoApiKey": "db-test",
+                    "asrProvider": "doubao", "asrEndpoint": endpoint
+                })
+                .to_string(),
+                100,
+            ),
+        )
+        .unwrap();
         assert!(response["error"].is_null());
         assert_eq!(runtime.active_asr_key(), expected);
         assert!(runtime.cloud_asr_configured());

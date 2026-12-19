@@ -196,6 +196,36 @@ struct BluetoothReconnectTests {
         #expect(resumed == .scanning(windowAttempt: 0) && resumeEffect == .startImmediate)
     }
 
+    @Test("An offline recovery request resets the link once without issuing a stop")
+    func offlineRecoveryResetsLinkOnce() {
+        let peer = ReconnectTestPeer()
+        let (store, bridge, central, clock, directory) = makeHarness(savedPeer: peer)
+        defer {
+            store.onSnapshotChanged = nil; bridge.shutdown(); store.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        bridge.activateHost(allowsCoreBluetooth: true)
+        bridge.centralStateDidChange(.poweredOn)
+        markPeerReady(peer, on: bridge, central: central)
+        let connections = central.connectCalls.count
+        var device = store.snapshot.device
+        device.transferPhase = "suspended"
+        bridge.syncWithRuntimeDevice(device)
+        #expect(bridge.reportedReady)
+
+        central.connectedPeers = [ReconnectTestPeer()]
+        device.transferPhase = "reconnecting"
+        bridge.syncWithRuntimeDevice(device)
+        bridge.syncWithRuntimeDevice(device)
+        #expect(!bridge.reportedReady)
+        #expect(central.cancelCalls == [peer.identifier])
+        #expect(bridge.lastTeardownStopFrames.isEmpty)
+        #expect(clock.activeCount == 1)
+        clock.advance(by: 1)
+        #expect(central.connectCalls.count == connections + 1)
+        #expect(central.connectCalls.last == peer.identifier)
+    }
+
     @Test("Unexpected mid-session disconnect schedules backoff reconnect and resets schedule after peerReady")
     func unexpectedDisconnectSchedulesBackoffAndResetsOnReady() {
         let peer = ReconnectTestPeer()

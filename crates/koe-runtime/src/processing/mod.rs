@@ -1785,7 +1785,7 @@ impl KoeRuntime {
         }
         let active_asr_key_empty = self.active_asr_key().is_empty();
         let cloud_upload_err = self.ensure_meeting_audio_upload().is_err();
-        let candidates = {
+        let mut candidates = {
             let store = &self.store;
             let device = &self.device;
             self.processing.retain_and_list_auto_transcribe(|id| {
@@ -1803,6 +1803,13 @@ impl KoeRuntime {
             })
         };
         if !candidates.is_empty() {
+            // Imported IDs are content hashes. Prefer the latest audio, leaving in-flight jobs alone.
+            candidates.sort_by_cached_key(|id| {
+                self.store
+                    .record_header(id)
+                    .filter(|r| r.origin() == RecordOrigin::ImportedAudio)
+                    .map(|r| std::cmp::Reverse(r.created_at_epoch_sec()))
+            });
             let dji_importing = self.device.view().dji_case_importing;
             let mut started_local = false;
             for id in candidates {

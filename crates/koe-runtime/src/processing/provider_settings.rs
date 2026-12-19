@@ -2,8 +2,9 @@ use super::ProcessingHub;
 use crate::KoeRuntime;
 use koe_client_services::product_store::{ProductStore, StoreError};
 use koe_engine::product::{
-    is_loopback_http_endpoint, normalize_minutes_vocabulary, valid_reference, CloudAsrProvider,
-    CredentialBinding, LlmProvider, ProductError, ProductWorkspace, ProviderConfiguration,
+    is_loopback_http_endpoint, normalize_minutes_vocabulary, valid_reference,
+    validate_provider_endpoint, CloudAsrProvider, CredentialBinding, LlmProvider, ProductError,
+    ProductWorkspace, ProviderConfiguration, DOUBAO_FLASH_ASR_MODEL, DOUBAO_FLASH_ASR_URL,
 };
 
 const STORAGE_ERROR: &str = "无法读取或保存安全凭据，请重试读取安全配置。";
@@ -238,7 +239,10 @@ impl ProcessingHub {
     pub(super) fn active_asr_key_for(&self, store: &ProductStore) -> &str {
         match store.state().provider.asr_provider {
             CloudAsrProvider::Doubao
-                if is_loopback_http_endpoint(&store.state().provider.asr_endpoint) =>
+                if validate_provider_endpoint(
+                    &store.state().provider.asr_endpoint,
+                    &["ws", "wss", "http", "https"],
+                ) == Ok(true) =>
             {
                 ""
             }
@@ -265,7 +269,10 @@ impl ProcessingHub {
         if !self.active_asr_key_for(store).is_empty() {
             return true;
         }
-        is_loopback_http_endpoint(&store.state().provider.asr_endpoint)
+        let cfg = store.state().provider;
+        is_loopback_http_endpoint(&cfg.asr_endpoint)
+            || (cfg.asr_provider == CloudAsrProvider::Doubao
+                && validate_provider_endpoint(&cfg.asr_endpoint, &["ws", "wss"]) == Ok(true))
     }
 
     pub(super) fn text_provider_configured_for(&self, store: &ProductStore) -> bool {
@@ -439,6 +446,15 @@ impl ProcessingHub {
             || configuration.asr_model.is_empty()
         {
             configuration.asr_model = configuration.asr_provider.default_model().into();
+        }
+        if !asr_model_explicit
+            && configuration.asr_provider == CloudAsrProvider::Doubao
+            && params.asr_endpoint.as_deref().is_some_and(|endpoint| {
+                endpoint.trim() == DOUBAO_FLASH_ASR_URL
+                    || is_loopback_http_endpoint(endpoint.trim())
+            })
+        {
+            configuration.asr_model = DOUBAO_FLASH_ASR_MODEL.into();
         }
         let llm_provider_explicit = params.llm_provider.is_some();
         if let Some(raw_llm) = params.llm_provider {

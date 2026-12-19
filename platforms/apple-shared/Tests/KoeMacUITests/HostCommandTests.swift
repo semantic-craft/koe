@@ -26,11 +26,12 @@ struct HostCommandTests {
     @Test func doubaoCommand() throws {
         let object = try encodeObject(.configureProvider(
             doubaoApiKey: "fixture", clearDoubaoApiKey: false, asrProvider: "doubao",
-            asrModel: "volc.seedasr.auc", model: "deepseek-flash"
+            asrModel: "volc.seedasr.sauc.duration", model: "deepseek-flash"
         ))
         #expect(object["doubaoApiKey"] as? String == "fixture")
         #expect(object["clearDoubaoApiKey"] as? Bool == false)
         #expect(object["asrProvider"] as? String == "doubao")
+        #expect(object["asrModel"] as? String == "volc.seedasr.sauc.duration")
     }
 
     private func encodeObject(_ command: HostCommand) throws -> [String: Any] {

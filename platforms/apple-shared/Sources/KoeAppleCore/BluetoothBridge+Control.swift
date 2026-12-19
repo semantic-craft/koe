@@ -50,6 +50,7 @@ public enum BleAutoReconnectCause: String, Equatable, Sendable {
     case backoff
     case radio
     case restoration
+    case offlinePull
 }
 
 public enum BleYieldCleanReason: String, Equatable, Sendable {
@@ -215,6 +216,16 @@ extension BluetoothBridge {
                 beginTeardown(for: device, disconnectRuntime: false)
             }
             armYieldCleanTimer(reason: .userRelease)
+            return
+        }
+        if device.transferPhase == "reconnecting", device.autoConnect, reportedReady,
+           isHostActivated, hostYieldState == .active, !isScreenLocked,
+           !device.recording, !device.stopping {
+            // Only reset our link. A user disconnect would discard the suspended pull.
+            teardownLocalBleLink()
+            emit("disconnected")
+            pendingAutoReconnectCause = .offlinePull
+            applyReconnectTrigger(.unexpectedDisconnect)
             return
         }
         // Rust clears the projection when it accepts a disconnect or a release.

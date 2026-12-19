@@ -13,22 +13,28 @@ class ModelSettingsCatalogTest {
     @Test
     fun doubaoRoundTrip() {
         val snapshot = kotlinx.serialization.json.Json.decodeFromString<ProviderSnapshot>(
-            """{"asrProvider":"doubao","asrModel":"volc.seedasr.auc","doubaoCredentialState":"ready"}"""
+            """{"asrProvider":"doubao","asrModel":"volc.seedasr.sauc.duration","doubaoCredentialState":"ready",
+                "asrEndpoint":"wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream","asrIsRealtime":false}"""
         )
         assertEquals("ready", snapshot.doubaoCredentialState)
         val catalogJson = HostJson.json.encodeToString(ProviderCatalogSnapshot.serializer(), snapshot.effectiveCatalog)
         val catalog = HostJson.json.decodeFromString<ProviderCatalogSnapshot>(catalogJson)
         assertEquals(2, catalog.doubaoAsrModels.size)
-        assertEquals("volc.bigasr.auc_turbo", catalog.defaultDoubaoAsrModel)
+        assertEquals("volc.seedasr.sauc.duration", catalog.defaultDoubaoAsrModel)
         assertTrue(catalog.doubaoAsrModels.all { !it.isRealtime && !it.nonRealtimeWarning.isNullOrEmpty() })
         val draft = ModelSettingsDraft.from(snapshot).copy(doubaoApiKey = "fixture")
-        assertEquals("volc.seedasr.auc", draft.toConfigureProviderCommand().asrModel)
+        assertEquals("volc.seedasr.sauc.duration", draft.toConfigureProviderCommand().asrModel)
         val command = draft.toConfigureProviderCommand().copy(clearDoubaoApiKey = false)
         val encoded = HostJson.json.parseToJsonElement(command.toJsonString()) as JsonObject
         assertEquals("fixture", encoded["doubaoApiKey"]?.jsonPrimitive?.content)
         assertEquals(false, encoded["clearDoubaoApiKey"]?.jsonPrimitive?.boolean)
         assertEquals("", draft.clearingApiKeyInputs().doubaoApiKey)
-        assertTrue(draft.computedDefaultAsrEndpoint().startsWith("https://openspeech.bytedance.com/"))
+        assertEquals("wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream", draft.computedDefaultAsrEndpoint(catalog))
+        val flash = draft.copy(doubaoAsrModel = "volc.bigasr.auc_turbo")
+        assertEquals("https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash", flash.effectiveAsrEndpoint(catalog))
+        val preset = flash.applyPreset("doubao-hybrid", catalog)
+        assertEquals("volc.seedasr.sauc.duration", preset.doubaoAsrModel)
+        assertEquals(catalog.defaultDoubaoAsrEndpoint, preset.effectiveAsrEndpoint(catalog))
     }
 
     @Test

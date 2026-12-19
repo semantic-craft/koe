@@ -554,10 +554,12 @@ pub(crate) struct BeanCaptureStepInfo {
 
 impl DeviceHub {
     pub(crate) fn open(root: &Path, wakeup: WakeupSignal) -> Result<Self, String> {
+        let mut session = TransportSession::with_decoder_factory(Some(koe_opus::create_libopus_decoder));
+        session.reconnect_on_busy = cfg!(target_vendor = "apple");
         Ok(Self {
             dji_case: dji_case::DjiCase::open(root, wakeup)?,
             dji: dji::DjiRuntime::default(),
-            session: TransportSession::with_decoder_factory(Some(koe_opus::create_libopus_decoder)),
+            session,
             awaiting_stop: false,
             connection: None,
             device_name: None,
@@ -734,6 +736,7 @@ impl DeviceHub {
         &mut self,
         file_id: u32,
         quitting: bool,
+        now: u64,
         on_catalog_match: impl FnOnce(u32) -> Result<(), String>,
     ) -> Result<(), String> {
         if !self.is_connected() {
@@ -752,7 +755,7 @@ impl DeviceHub {
         on_catalog_match(file_id)?;
         let frame = self
             .session
-            .begin_offline_pull(file_id, entry.duration_ms);
+            .begin_offline_pull_at(file_id, entry.duration_ms, now);
         self.outbound.push(frame);
         Ok(())
     }
@@ -898,7 +901,9 @@ impl DeviceHub {
         } else {
             0.0
         };
-        let transfer_phase = if device.is_offline_pull_suspended() {
+        let transfer_phase = if device.offline_reconnect_pending() {
+            "reconnecting"
+        } else if device.is_offline_pull_suspended() {
             "suspended"
         } else {
             match device.transfer.phase {

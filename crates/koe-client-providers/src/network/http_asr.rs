@@ -311,7 +311,7 @@ async fn prepare_oss_upload(
 
 const DOUBAO_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
-fn doubao_body(vocabulary: &[String]) -> Value {
+pub(super) fn doubao_body(vocabulary: &[String]) -> Value {
     let mut body = json!({"user":{"uid":"koe"},"audio":{"data":""},"request":{
         "model_name":"bigmodel","enable_itn":true,"enable_punc":true,"enable_ddc":true,
         "enable_speaker_info":true,"show_utterances":true
@@ -323,12 +323,11 @@ fn doubao_body(vocabulary: &[String]) -> Value {
     body
 }
 
-fn doubao_segments(
-    bytes: &[u8],
+pub(super) fn doubao_segments(
+    value: &Value,
     offset: u64,
     keep_speakers: bool,
 ) -> Result<Vec<TranscriptSegment>, String> {
-    let value: Value = serde_json::from_slice(bytes).map_err(|_| "豆包响应格式无效")?;
     let items = value["result"]["utterances"]
         .as_array()
         .ok_or("豆包响应缺少分句")?;
@@ -340,7 +339,11 @@ fn doubao_segments(
         }
         let start = item["start_time"].as_u64().ok_or("豆包分句缺少开始时间")?;
         let end = item["end_time"].as_u64().ok_or("豆包分句缺少结束时间")?;
-        let speaker = match &item["additions"]["speaker"] {
+        let speaker_id = &item["additions"];
+        let speaker = match speaker_id
+            .get("speaker_id")
+            .unwrap_or(&speaker_id["speaker"])
+        {
             Value::String(id) if keep_speakers && !id.trim().is_empty() => {
                 Some(format!("说话人 {id}"))
             }
@@ -393,23 +396,12 @@ pub(super) async fn transcribe_doubao(
             .await,
         )?;
         pcm16 = pcm;
-        let mut req = client
+        let req = client
             .post(&config.endpoint)
+            .headers(super::doubao::headers(config)?)
             .header("Content-Type", "application/json")
-            .header("X-Api-Resource-Id", &config.model)
-            .header("X-Api-Request-Id", uuid::Uuid::new_v4().to_string())
             .header("X-Api-Sequence", "-1")
             .body(payload);
-        if let Some((app, access)) = config.api_key.split_once(':') {
-            if app.trim().is_empty() || access.trim().is_empty() {
-                return Err("请检查豆包凭据".into());
-            }
-            req = req
-                .header("X-Api-App-Key", app)
-                .header("X-Api-Access-Key", access);
-        } else if !config.api_key.is_empty() {
-            req = req.header("X-Api-Key", &config.api_key);
-        }
         let response = req
             .send()
             .await
@@ -424,7 +416,8 @@ pub(super) async fn transcribe_doubao(
         }
         let bytes = read_bounded_bytes(response, remaining).await?;
         remaining -= bytes.len();
-        segments.extend(doubao_segments(&bytes, pcm_byte_ms(offset), single)?);
+        let value = serde_json::from_slice(&bytes).map_err(|_| "豆包响应格式无效")?;
+        segments.extend(doubao_segments(&value, pcm_byte_ms(offset), single)?);
         offset = end;
     }
     Ok(ProviderOutput::Transcript { segments })
