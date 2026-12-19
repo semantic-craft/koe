@@ -997,6 +997,19 @@ impl DeviceHub {
         self.captures.len()
     }
 
+    // A generated task can cite a preview and pin its incomplete text.
+    // Wait for this recording's catalog check and transfer before batch work.
+    pub(crate) fn awaiting_bean_original(&self, store: &ProductStore, id: &str) -> bool {
+        id.starts_with("live-") && store.record_header(id).is_some_and(|r| {
+            r.origin() == RecordOrigin::Bean
+                && is_synced_epoch_file_id(r.file_id())
+                && !r.is_all_day_grouped()
+                && (self.session.is_file_in_flight(r.file_id())
+                    || (self.session.is_catalog_loading()
+                        && !self.session.has_disk_custody(r.file_id())))
+        })
+    }
+
     pub(crate) fn adopt_pending_catalog_for_salvage(&mut self, file_id: u32) {
         if !self.session.is_catalog_loading()
             && !self.catalog_can_salvage(file_id)
@@ -1857,6 +1870,9 @@ impl DeviceHub {
             }
             self.auto_pull_idle_key = None;
             self.finalized.remove(0);
+            if is_realtime && is_synced_epoch_file_id(entry.id) && base_slice_offset == 0 {
+                self.adopt_pending_catalog_for_salvage(entry.id);
+            }
             if is_realtime && ctx.targets.front().is_some_and(|(fid, _)| *fid == entry.id) {
                 ctx.targets.pop_front();
             }
