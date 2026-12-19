@@ -323,11 +323,12 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
         teardownLocalBleLink()
         emit("disconnected")
         reportError(message, error: error)
-        #if !os(iOS)
+        #if os(iOS)
+        guard pendingAutoReconnectCause == .offlinePull else { return }
+        #endif
         if !wasTeardownPending {
             applyReconnectTrigger(reconnectTrigger)
         }
-        #endif
     }
 
     public static func decodeHex(_ hex: String) -> Data? {
@@ -403,7 +404,8 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
             central.stopScan()
         }
         guard peripheral === connected else { return }
-        cancelScanWindowTimerOnly()
+        // Offline recovery needs a usable GATT channel. checkReady ends the window.
+        if pendingAutoReconnectCause != .offlinePull { cancelScanWindowTimerOnly() }
         connected.delegate = self
         Self.logger.info("Connected to D3200, discovering GATT services")
         connected.discoverServices(nil)

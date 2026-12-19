@@ -69,6 +69,13 @@ extension BluetoothBridge {
 
     func beginDiscoveryAndReconnect(_ central: any BleCentral) {
         guard peripheral == nil, reconnectingPeripheral == nil, !central.isScanning else { return }
+        // A cached handle can stay silent. Alternate direct attempts with a real
+        // scan for the same recorder, without racing two connections.
+        if pendingAutoReconnectCause == .offlinePull,
+           case let .scanning(attempt) = reconnectState, attempt > 0, attempt.isMultiple(of: 2) {
+            scan(central)
+            return
+        }
         let connectedPeripherals = central.connectedPeripherals(withServices: Self.backgroundScanServiceUUIDs)
         if let existing = connectedPeripherals.first(where: { matchesReconnectTarget($0) }) {
             attachAndConnect(existing, on: central, displayName: existing.name ?? "soundcore Work")

@@ -399,7 +399,9 @@ extension BluetoothBridge {
     }
 
     func armScanWindowIfNeeded() {
-        #if !os(iOS)
+        #if os(iOS)
+        guard pendingAutoReconnectCause == .offlinePull else { return }
+        #endif
         let shouldBound: Bool
         if case let .scanning(windowAttempt) = reconnectState {
             shouldBound = isBoundedReconnectScan || windowAttempt > 0
@@ -407,12 +409,11 @@ extension BluetoothBridge {
             shouldBound = false
         }
         guard shouldBound, !scanInitiatedByUser, isHostActivated, isScanRequested,
-              peripheral == nil, !reportedReady, !teardownPending,
+              peripheral == nil || pendingAutoReconnectCause == .offlinePull, !reportedReady, !teardownPending,
               central?.state == .poweredOn else { return }
         scheduleTimer(after: reconnectScanWindowSeconds, slot: .scanWindow) { [weak self] in
             self?.handleScanWindowTimerFired()
         }
-        #endif
     }
 
     private func scheduleTimer(
@@ -460,13 +461,9 @@ extension BluetoothBridge {
 
     private func handleScanWindowTimerFired() {
         cancelScanWindowTimerOnly()
-        guard isHostActivated, isScanRequested, peripheral == nil, !reportedReady, !teardownPending else { return }
-        stopScanning()
-        if let pending = reconnectingPeripheral {
-            central?.cancelPeer(pending)
-            reconnectingPeripheral = nil
-        }
-        isScanRequested = false
+        guard isHostActivated, isScanRequested, !reportedReady, !teardownPending,
+              peripheral == nil || pendingAutoReconnectCause == .offlinePull else { return }
+        teardownLocalBleLink()
         emit("disconnected")
         applyReconnectTrigger(.connectFailed)
     }
@@ -556,20 +553,23 @@ extension BluetoothBridge {
         if reconnectingPeripheral === failed {
             reconnectingPeripheral = nil
             #if os(iOS)
-            if isHostActivated, hostYieldState == .active, !isScreenLocked, store?.runtimeDevice.autoConnect != false, central.state == .poweredOn, !central.isScanning {
-                isScanRequested = true
-                emit("scanning")
-                scan(central)
+            if pendingAutoReconnectCause != .offlinePull {
+                if isHostActivated, hostYieldState == .active, !isScreenLocked,
+                   store?.runtimeDevice.autoConnect != false, central.state == .poweredOn, !central.isScanning {
+                    isScanRequested = true
+                    emit("scanning")
+                    scan(central)
+                }
+                reportError("未能重连上次的录音豆，仍在扫描附近设备。", error: error)
+                return
             }
-            reportError("未能重连上次的录音豆，仍在扫描附近设备。", error: error)
-            #else
+            #endif
             stopScanning()
             cancelScanWindowTimerOnly()
             isScanRequested = false
             emit("disconnected")
             reportError("未能重连上次的录音豆，将在稍后自动重试。", error: error)
             applyReconnectTrigger(.connectFailed)
-            #endif
             return
         }
         guard peripheral === failed else { return }
@@ -592,8 +592,9 @@ extension BluetoothBridge {
         if let error {
             reportError("录音豆连接中断。", error: error)
         }
-        #if !os(iOS)
-        applyReconnectTrigger(.unexpectedDisconnect)
+        #if os(iOS)
+        guard pendingAutoReconnectCause == .offlinePull else { return }
         #endif
+        applyReconnectTrigger(.unexpectedDisconnect)
     }
 }
