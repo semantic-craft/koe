@@ -1695,6 +1695,82 @@
     }
 
     #[test]
+    fn offline_busy_head_waits_for_link_reset_and_retries_only_once() {
+        let mut session = TransportSession::new();
+        session.reconnect_on_busy = true;
+        session.connection_phase = ConnectionPhaseTag::Connected;
+        session.set_session_key([1; 32]);
+        let request = session.begin_offline_pull(556, 4_000);
+        let busy = build_test_head_frame_with_err(&[1; 32], 556, 3 * 166, &[2; 32], &[3; 16], 4);
+        let rejected = session.ingest_ble_chunk(&busy, 1_700_000_205);
+        assert!(rejected.transfer_updated);
+        assert!(session.is_offline_pull_suspended());
+        assert_eq!(session.transfer.retry_count, 1);
+
+        // A late duplicate or telemetry on the old link must not restart the pull.
+        let info = build_telemetry_frame_with_recording_status(0);
+        session.ingest_ble_chunk(&busy, 1_700_000_206);
+        let stale = session.ingest_ble_chunk(&info, 1_700_000_206);
+        assert!(!stale.outbound_tx_frames.contains(&request));
+        assert!(session.is_offline_pull_suspended());
+
+        session.on_transport_interrupted();
+        session.set_session_key([1; 32]);
+        let resumed = session.ingest_ble_chunk(&info, 1_700_000_207);
+        assert_eq!(resumed.outbound_tx_frames.iter().filter(|f| **f == request).count(), 1);
+        assert!(!session.is_offline_pull_suspended());
+        session.ingest_ble_chunk(&busy, 1_700_000_208);
+        assert_eq!(session.transfer.phase, TransferPhaseTag::Failed);
+        assert_eq!(session.transfer.error_code, 4);
+    }
+
+    #[test]
+    fn offline_busy_zero_id_response_preserves_staged_offset_and_mark() {
+        let mut session = TransportSession::new();
+        session.reconnect_on_busy = true;
+        session.set_offline_staging(Some(std::sync::Arc::new(MockMemoryStaging::default())));
+        session.connection_phase = ConnectionPhaseTag::Connected;
+        session.set_session_key([1; 32]);
+        let file = 556;
+        session.begin_offline_pull(file, 60);
+        let head = build_test_head_frame(&[1; 32], file, 3 * 166, &[2; 32], &[3; 16]);
+        session.ingest_ble_chunk(&head, 1_700_000_201);
+        let first = build_test_slice_frame(&[2; 32], &[3; 16], &[(0, 0), (1, 1)]);
+        session.ingest_ble_chunk(&first, 1_700_000_202);
+        let request = session.begin_offline_pull(file, 60);
+        assert_eq!(request, DeviceCommands::start_transport_audio_file(file, 2 * 166, 0));
+        let busy = TransportSession::build_rx_frame(0x1A, 0x07, &[0, 0, 0, 0, 0, 0, 0, 0, 4]);
+        session.ingest_ble_chunk(&busy, 1_700_000_203);
+        assert!(session.offline_reconnect_pending());
+        session.on_transport_interrupted();
+        session.set_session_key([1; 32]);
+        assert_eq!(session.resume_offline_pull(), Some(request));
+        session.ingest_ble_chunk(&head, 1_700_000_204);
+        assert_eq!(session.received_slice_count(), 2);
+        assert_eq!(session.marks_ms, vec![20]);
+        let last = build_test_slice_frame(&[2; 32], &[3; 16], &[(2, 0)]);
+        session.ingest_ble_chunk(&last, 1_700_000_205);
+        let done = TransportSession::build_rx_frame(0x1A, 0x0A, &file.to_le_bytes());
+        assert_eq!(session.ingest_ble_chunk(&done, 1_700_000_206).finalized_file_id, Some(file));
+    }
+
+    #[test]
+    fn offline_busy_reconnect_requires_idle_device_and_matching_file() {
+        for (fid, recording, error) in [(555, false, 4), (556, true, 4), (556, false, 1)] {
+            let mut session = TransportSession::new();
+            session.reconnect_on_busy = true;
+            session.connection_phase = ConnectionPhaseTag::Connected;
+            session.set_session_key([1; 32]);
+            session.begin_offline_pull(556, 4_000);
+            session.device_recording_active = recording;
+            let head = build_test_head_frame_with_err(&[1; 32], fid, 3 * 166, &[2; 32], &[3; 16], error);
+            session.ingest_ble_chunk(&head, 1_700_000_205);
+            assert!(!session.is_offline_pull_suspended());
+            assert_eq!(session.transfer.phase, TransferPhaseTag::Failed);
+        }
+    }
+
+    #[test]
     fn offline_pull_duplicate_busy_head_for_active_confirmed_file_keeps_transfer_alive() {
         let mut session = TransportSession::new();
         let sk = [0x77u8; 32];

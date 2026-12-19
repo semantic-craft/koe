@@ -26,10 +26,39 @@ impl TransportSession {
     }
 
 
+    // The D3200 can stay busy after realtime capture until the BLE link resets.
+    // Only a single unconfirmed request can own an error head with no file ID.
+    pub(super) fn suspend_busy_offline_pull(&mut self, response_id: u32) -> bool {
+        let TransferRuntimeState::PullingOffline {
+            file_id, expected_wire_bytes, head_confirmed: false, retries_used: 0, ..
+        } = self.runtime_state else {
+            return false;
+        };
+        if !self.reconnect_on_busy
+            || self.connection_phase != ConnectionPhaseTag::Connected
+            || self.device_recording_active
+            || self.pending_realtime_subscribe
+            || (response_id != 0 && response_id != file_id)
+        {
+            return false;
+        }
+        self.runtime_state = TransferRuntimeState::Suspended {
+            file_id, expected_wire_bytes, retries_used: 1,
+        };
+        self.transfer.retry_count = 1;
+        self.transfer.error_code = 4;
+        true
+    }
+
+    /// A rejected first head is waiting for a link reset, not a retry on the old connection.
+    pub fn offline_reconnect_pending(&self) -> bool {
+        self.is_offline_pull_suspended() && self.transfer.error_code == 4
+    }
+
     /// Resumes a suspended or active offline pull from `received_slice_count() * 166` wire bytes,
     /// returning the `1A/07` TX frame when an offline file is active.
     pub fn resume_offline_pull(&mut self) -> Option<Vec<u8>> {
-        if self.active_is_realtime {
+        if self.active_is_realtime || self.offline_reconnect_pending() {
             return None;
         }
         let (file_id, expected_wire_bytes, retries_used) = match self.runtime_state {

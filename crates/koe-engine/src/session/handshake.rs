@@ -235,6 +235,7 @@ impl TransportSession {
                     .received_slice_count()
                     .saturating_mul(SLICE_RECORD_BYTES as u32);
                 self.transfer.quiet_draining = false;
+                self.transfer.error_code = 0;
             }
             TransferRuntimeState::Failed { .. } => {
                 self.transfer.quiet_draining = false;

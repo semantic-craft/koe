@@ -1267,12 +1267,16 @@ class SnapshotAndJniContractsTest(unittest.TestCase):
             self.assertNotIn('doubaoApiKey', provider)
             catalog = provider['catalog']
             models = catalog['doubaoAsrModels']
-            self.assertEqual([m['id'] for m in models], ['volc.bigasr.auc_turbo', 'volc.seedasr.auc'])
+            self.assertEqual([m['id'] for m in models], ['volc.seedasr.sauc.duration', 'volc.bigasr.auc_turbo'])
             self.assertEqual(catalog['defaultDoubaoAsrModel'], models[0]['id'])
             for model in models:
                 self.assertFalse(model['isRealtime'])
                 self.assertTrue(model['nonRealtimeWarning'])
-                self.assertEqual(catalog['defaultDoubaoAsrEndpoint'], 'https://openspeech.bytedance.com' + model['path'])
+            self.assertEqual(models[0]['path'], '/api/v3/sauc/bigmodel_nostream')
+            self.assertEqual(models[0]['endpointLabel'], '豆包录音转写（WebSocket）')
+            self.assertEqual(models[1]['path'], '/api/v3/auc/bigmodel/recognize/flash')
+            self.assertEqual(models[1]['endpointLabel'], '豆包录音文件识别（HTTP）')
+            self.assertEqual(catalog['defaultDoubaoAsrEndpoint'], 'wss://openspeech.bytedance.com' + models[0]['path'])
 
     def test_jni_receipt_field_index_parity(self) -> None:
         problems = check_jni_receipt_parity(

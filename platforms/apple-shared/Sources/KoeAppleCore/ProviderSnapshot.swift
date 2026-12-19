@@ -15,8 +15,8 @@ public struct ProviderCatalogSnapshot: Codable, Equatable, Sendable {
 
     public init(
         doubaoAsrModels: [QwenAsrModelOption] = ModelSettingsCatalog.doubaoAsrModels,
-        defaultDoubaoAsrEndpoint: String = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash",
-        defaultDoubaoAsrModel: String = "volc.bigasr.auc_turbo",
+        defaultDoubaoAsrEndpoint: String = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream",
+        defaultDoubaoAsrModel: String = "volc.seedasr.sauc.duration",
         qwenAsrModels: [QwenAsrModelOption],
         deepseekLlmModels: [LlmModelOption],
         defaultQwenHost: String,

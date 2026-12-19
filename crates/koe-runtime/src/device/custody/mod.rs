@@ -397,6 +397,7 @@ pub(crate) struct SavedBeanRecording {
     pub(crate) id: String,
     pub(crate) was_trashed: bool,
     pub(crate) should_auto_transcribe: bool,
+    pub(crate) reset_live_speech: bool,
     pub(crate) notice: &'static str,
 }
 
@@ -1375,7 +1376,30 @@ impl DeviceHub {
             let entry = self.finalized[0].entry.clone();
             let is_complete = self.finalized[0].is_complete;
             let base_slice_offset = self.finalized[0].base_slice_offset;
-            let capture_id = if is_realtime {
+            // A live stream may join after the first syllable. A sealed original
+            // belongs to that same capture even if the catalog has not arrived.
+            let original_target = (!is_realtime
+                && is_complete
+                && base_slice_offset == 0
+                && is_synced_epoch_file_id(entry.id))
+                .then(|| {
+                    ctx.store
+                        .query_headers(RecordQuery::Live)
+                        .into_iter()
+                        .find(|r| {
+                            r.origin() == RecordOrigin::Bean
+                                && r.file_id() == entry.id
+                                && r.id().starts_with("live-")
+                                && !r.id().contains("-retry-")
+                                && !r.is_all_day_grouped()
+                                && !r.is_archived()
+                                && Self::has_saved_audio(ctx.root, r, None)
+                        })
+                })
+                .flatten();
+            let capture_id = if let Some(target) = original_target {
+                Some(target.id().to_owned())
+            } else if is_realtime {
                 ctx.targets
                     .front()
                     .filter(|(fid, _)| *fid == entry.id)
@@ -1602,6 +1626,7 @@ impl DeviceHub {
                     saved_items.push_back(SavedBeanRecording {
                         id: seg.id,
                         was_trashed: seg.was_trashed,
+                        reset_live_speech: false,
                         should_auto_transcribe: seg.has_audio && seg.is_new,
                         notice: if seg.has_audio {
                             "录音已取回并保存"
@@ -1652,7 +1677,11 @@ impl DeviceHub {
                 .unwrap_or_else(|| format!("bean-{}-{}", entry.id, &digest[..16]));
             let saved_record = ctx.store.record_header(&id);
             let is_new = saved_record.is_none();
-            let reused_audio = if !is_disk_staged
+            let repairing = original_target.is_some_and(|r| r.duration_ms() < entry.duration_ms);
+            let reused_audio = if original_target.is_some() && !repairing {
+                // Never shorten an existing recording or schedule another transcription.
+                Some(true)
+            } else if !is_disk_staged
                 && base_slice_offset > 0
                 && saved_record.is_some_and(|r| r.duration_ms() > 0)
             {
@@ -1674,12 +1703,6 @@ impl DeviceHub {
             let has_audio = if let Some(has_audio) = reused_audio {
                 has_audio
             } else {
-                let repairing = !is_realtime
-                    && is_synced_epoch_file_id(entry.id)
-                    && saved_record.is_some_and(|r| {
-                        r.duration_ms() < entry.duration_ms
-                            && Self::has_saved_audio(ctx.root, r, None)
-                    });
                 let preview_id = if repairing {
                     format!("{id}-{}", &digest[..16])
                 } else {
@@ -1704,6 +1727,9 @@ impl DeviceHub {
                         )?
                     };
                     let cold_ok = !decoded && exceeds_wav_limit && Self::has_decodable_part_file(&part_path, factory);
+                    if repairing && !decoded && !cold_ok {
+                        return Err("取回的原音无法解码，已保留实时录音".into());
+                    }
                     let opus_res =
                         save_staged_opus_slice_range(ctx.root, &id, &part_path, 0, total_slices)
                             .map(|_| ());
@@ -1728,6 +1754,9 @@ impl DeviceHub {
                             WAV_SAMPLE_RATE,
                             factory,
                         );
+                    if repairing && !decoded && !cold_ok {
+                        return Err("取回的原音无法解码，已保留实时录音".into());
+                    }
                     let opus_res =
                         recording_assets::save_opus(ctx.root, &id, &recording.ogg_opus_bytes)
                             .map(|_| ())
@@ -1775,7 +1804,7 @@ impl DeviceHub {
             } else {
                 None
             };
-            transact_store_record(ctx.store, &mut reopen_required, &id, |w| {
+            let reset_live_speech = transact_store_record(ctx.store, &mut reopen_required, &id, |w| {
                 w.insert_record(
                     id.clone(),
                     format!("录音 {}", entry.id),
@@ -1792,9 +1821,12 @@ impl DeviceHub {
                 } else if let Some(cm) = realtime_mode {
                     w.set_record_mode(&id, cm)?;
                 }
-                w.finish_capture(&id, entry.duration_ms, &entry.marks_ms)
+                w.finish_capture(&id, entry.duration_ms, &entry.marks_ms)?;
+                Ok(repairing && w.reset_bean_preview_transcript(&id)?)
             })?;
+            // Streaming completion alone cannot prove that the beginning arrived.
             if is_complete
+                && !(is_realtime && is_synced_epoch_file_id(entry.id))
                 && base_slice_offset == 0
                 && !self.session.is_file_paused_on_device(entry.id)
                 && !self.session.is_device_recording_paused()
@@ -1819,7 +1851,8 @@ impl DeviceHub {
             Ok(Some(SavedBeanRecording {
                 id,
                 was_trashed,
-                should_auto_transcribe: has_audio && (is_new || capture_id.is_some()),
+                reset_live_speech,
+                should_auto_transcribe: has_audio && reused_audio.is_none() && (is_new || capture_id.is_some()),
                 notice: if has_audio {
                     "录音已取回并保存"
                 } else {

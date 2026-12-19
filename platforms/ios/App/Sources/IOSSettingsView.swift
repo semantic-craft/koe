@@ -243,7 +243,13 @@ struct IOSSettingsView: View {
                         }
                     }
                     if draft.asrProvider == "doubao" {
-                        Picker("模型", selection: $draft.doubaoAsrModel) {
+                        Picker("模型", selection: Binding(
+                            get: { draft.doubaoAsrModel },
+                            set: {
+                                draft.doubaoAsrModel = $0
+                                draft.customAsrEndpoint = ""
+                            }
+                        )) {
                             ForEach(catalog.doubaoAsrModels) { option in
                                 Text(option.id).tag(option.id)
                             }

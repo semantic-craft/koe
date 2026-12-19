@@ -130,14 +130,25 @@ impl From<ProviderDto> for ProviderConfiguration {
                 .unwrap_or_else(|| ProviderConfiguration::infer_llm_provider(&p.chat_endpoint));
             (llm_provider, p.model, p.chat_endpoint)
         };
-        let asr_model = p
+        let mut asr_model = p
             .asr_model
             .unwrap_or_else(|| asr_provider.default_model().into());
+        // The old Seed option paired an async URL-only resource with the Flash API.
+        // Never replace a local endpoint with a remote service.
+        let mut asr_endpoint = p.asr_endpoint;
+        if asr_provider == CloudAsrProvider::Doubao && asr_model == "volc.seedasr.auc" {
+            if asr_endpoint == DOUBAO_FLASH_ASR_URL {
+                asr_model = DEFAULT_DOUBAO_ASR_MODEL.into();
+                asr_endpoint = DEFAULT_DOUBAO_ASR_URL.into();
+            } else {
+                asr_model = DOUBAO_FLASH_ASR_MODEL.into();
+            }
+        }
         // Older workspaces could save another vendor's endpoint beside an explicit provider.
         // Keep the provider and its binding authoritative, never infer a new credential slot.
-        let asr_endpoint = if CloudAsrProvider::endpoint_owner(&p.asr_endpoint)
+        let asr_endpoint = if CloudAsrProvider::endpoint_owner(&asr_endpoint)
             .is_some_and(|owner| owner != asr_provider)
-            && validate_provider_endpoint(&p.asr_endpoint, &["wss", "ws", "https", "http"]).is_ok()
+            && validate_provider_endpoint(&asr_endpoint, &["wss", "ws", "https", "http"]).is_ok()
         {
             ProviderConfiguration::default_asr_endpoint(
                 asr_provider,
@@ -145,7 +156,7 @@ impl From<ProviderDto> for ProviderConfiguration {
                 &p.qwen_workspace_id,
             )
         } else {
-            p.asr_endpoint
+            asr_endpoint
         };
         Self {
             meeting_audio_policy: match p.meeting_audio_policy {
@@ -1789,4 +1800,40 @@ fn decode_scope(scope: Option<String>) -> SearchScope {
 
 fn invalid(message: impl Into<String>) -> StoreError {
     StoreError::InvalidData(message.into())
+}
+
+#[test]
+fn doubao_migrates_only_incompatible_seed_flash_pair_without_upload_consent() {
+    let flash = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash";
+    let load = |model: &str, endpoint: &str| {
+        let dto: ProviderDto = serde_json::from_value(serde_json::json!({
+            "asr_provider": "doubao", "asr_model": model, "asr_endpoint": endpoint,
+            "model": DEFAULT_TEXT_MODEL, "chat_endpoint": DEFAULT_DEEPSEEK_CHAT_URL,
+            "retired_credentials": [], "credential": {"state":"uninitialized"},
+            "doubao_credential": {"state":"saved", "reference":"test-ref"}
+        }))
+        .unwrap();
+        let cfg = ProviderConfiguration::from(dto);
+        assert_eq!(cfg.meeting_audio_policy, MeetingAudioPolicy::LocalOnly);
+        assert_eq!(cfg.speech_engine, SpeechEngine::AppleSpeech);
+        assert_eq!(
+            cfg.doubao_credential,
+            CredentialBinding::Saved("test-ref".into())
+        );
+        assert!(cfg.validate().is_ok());
+        (cfg.asr_model, cfg.asr_endpoint)
+    };
+    assert_eq!(
+        load("volc.seedasr.auc", flash),
+        (
+            "volc.seedasr.sauc.duration".into(),
+            "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream".into()
+        )
+    );
+    assert_eq!(
+        load("volc.bigasr.auc_turbo", flash),
+        ("volc.bigasr.auc_turbo".into(), flash.into())
+    );
+    let local = "http://127.0.0.1:1234/flash";
+    assert_eq!(load("volc.seedasr.auc", local).1, local);
 }

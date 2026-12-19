@@ -129,6 +129,94 @@ fn plain_slices(runtime: &mut KoeRuntime, start: u32, count: u32) {
 
 const SYNCED_PREFIX_FILE_ID: u32 = 1_800_000_090;
 
+fn sealed_live(runtime: &mut KoeRuntime) -> String {
+    runtime.device.test_session_mut().set_session_key([1; 32]);
+    file_head(runtime, SYNCED_PREFIX_FILE_ID, u32::MAX);
+    plain_slices(runtime, 0, 300);
+    plain_slices(runtime, 300, 111);
+    let id = runtime.query_records(RecordQuery::All)[0]
+        .aggregate
+        .recording_id
+        .clone();
+    runtime.ingest_ble_chunk(&rx(0x0a, &SYNCED_PREFIX_FILE_ID.to_le_bytes()), 101);
+    assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 8_220);
+    id
+}
+
+fn original(runtime: &mut KoeRuntime, count: u32) {
+    use koe_engine::transport::SLICE_RECORD_BYTES;
+    file_head(runtime, SYNCED_PREFIX_FILE_ID, count * SLICE_RECORD_BYTES as u32);
+    plain_slices(runtime, 0, 300);
+    plain_slices(runtime, 300, count - 300);
+    runtime.ingest_ble_chunk(&rx(0x0a, &SYNCED_PREFIX_FILE_ID.to_le_bytes()), 102);
+}
+
+#[test]
+fn sealed_live_waits_for_original_and_reuses_one_record() {
+    use koe_engine::commands::DeviceCommands;
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let id = sealed_live(&mut runtime);
+    assert!(!runtime.device.test_session().has_disk_custody(SYNCED_PREFIX_FILE_ID));
+    runtime.ingest_ble_chunk(
+        &catalog_rx(&[(SYNCED_PREFIX_FILE_ID, 9_420, Some(200))]),
+        102,
+    );
+    assert!(!runtime.catalog_record_index()[&SYNCED_PREFIX_FILE_ID].synced);
+    runtime.poll_timers(0, 102);
+    assert!(runtime.drain_outbound_ble_frames().contains(
+        &DeviceCommands::start_transport_audio_file(SYNCED_PREFIX_FILE_ID, 0, 0)
+    ));
+    original(&mut runtime, 471);
+    assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 9_420);
+    assert!(runtime.catalog_record_index()[&SYNCED_PREFIX_FILE_ID].synced);
+    original(&mut runtime, 471);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+    assert_eq!(fs::metadata(recording_assets::audio_path(&dir.0, &id).unwrap()).unwrap().len(), 44 + 471 * 1920);
+}
+
+#[test]
+fn sealed_live_manual_pull_without_catalog_is_idempotent_after_restart() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let id = sealed_live(&mut runtime);
+    drop(runtime);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    original(&mut runtime, 471);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+    assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 9_420);
+    original(&mut runtime, 471);
+    assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+}
+
+#[test]
+fn sealed_live_only_refreshes_unedited_speech_when_the_original_is_longer() {
+    for edited in [false, true] {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let id = sealed_live(&mut runtime);
+        drop(runtime);
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.store.transact_record(&id, |w| {
+            let key = w.begin_analysis(&id, AnalysisStage::Transcribing)?;
+            let segment_id = w.accept_transcript(&key, "one", "短录音", 0, 500, "dashscope")?;
+            w.finish_transcription(&key)?;
+            if edited {
+                w.edit_segment_text(
+                    &koe_engine::product::SourceRef { record_id: id.clone(), segment_id },
+                    "手工校对",
+                )?;
+            }
+            Ok(())
+        }).unwrap();
+        original(&mut runtime, 471);
+        let record = runtime.record(&id).unwrap();
+        assert_eq!(record.aggregate.duration_ms, 9_420);
+        assert_eq!(record.aggregate.spine.first().map(|s| s.text.as_str()), edited.then_some("手工校对"));
+        assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
+    }
+}
+
 fn interrupted_prefix(runtime: &mut KoeRuntime) -> String {
     runtime.device.test_session_mut().set_session_key([1; 32]);
     file_head(runtime, SYNCED_PREFIX_FILE_ID, u32::MAX);

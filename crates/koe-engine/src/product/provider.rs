@@ -1,10 +1,15 @@
 use super::{ProductError, ProductWorkspace};
 
-/// Volcengine Flash HTTP recognition endpoint.
+/// Volcengine Seed-ASR 2.0, used after recording stops.
 pub const DEFAULT_DOUBAO_ASR_URL: &str =
-    "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash";
+    "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream";
 /// Default Volcengine recognition resource.
-pub const DEFAULT_DOUBAO_ASR_MODEL: &str = "volc.bigasr.auc_turbo";
+pub const DEFAULT_DOUBAO_ASR_MODEL: &str = "volc.seedasr.sauc.duration";
+/// Volcengine Flash HTTP recognition endpoint.
+pub const DOUBAO_FLASH_ASR_URL: &str =
+    "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash";
+/// Resource specific to the Flash HTTP endpoint.
+pub const DOUBAO_FLASH_ASR_MODEL: &str = "volc.bigasr.auc_turbo";
 
 /// Default DashScope host name when no Qwen Beijing workspace ID is set.
 pub const DEFAULT_QWEN_HOST: &str = "dashscope.aliyuncs.com";
@@ -78,7 +83,7 @@ pub struct LlmModelOption {
 /// Authoritative provider model catalog and default endpoint metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProviderCatalog {
-    /// Volcengine HTTP resources.
+    /// Volcengine post-recording transcription resources.
     pub doubao_asr_models: &'static [QwenAsrModelOption],
     /// Volcengine default endpoint.
     pub default_doubao_asr_endpoint: &'static str,
@@ -102,22 +107,22 @@ pub struct ProviderCatalog {
     pub default_deepseek_llm_model: &'static str,
 }
 
-/// Non-streaming Doubao recognition resources.
+/// Doubao resources for post-recording transcription.
 pub const DOUBAO_ASR_MODELS: &[QwenAsrModelOption] = &[
     QwenAsrModelOption {
         id: DEFAULT_DOUBAO_ASR_MODEL,
-        note: "Flash 极速版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
+        note: "Seed-ASR 2.0 · 录音结束后转写 · 说话人分离、ITN、标点、热词",
         badge: Some("默认"),
         is_realtime: false,
-        endpoint_label: "豆包录音文件识别（HTTP）",
-        path: "/api/v3/auc/bigmodel/recognize/flash",
+        endpoint_label: "豆包录音转写（WebSocket）",
+        path: "/api/v3/sauc/bigmodel_nostream",
         non_realtime_warning: Some(
             "录音结束后转写，不提供实时字幕。分段上传时不跨段识别同一说话人。",
         ),
     },
     QwenAsrModelOption {
-        id: "volc.seedasr.auc",
-        note: "Seed-ASR 2.0 大模型版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
+        id: DOUBAO_FLASH_ASR_MODEL,
+        note: "Flash 极速版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
         badge: None,
         is_realtime: false,
         endpoint_label: "豆包录音文件识别（HTTP）",
@@ -286,13 +291,18 @@ impl CloudAsrProvider {
                 .and_then(|(_, rest)| rest.split('/').next())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            return DOUBAO_ASR_MODELS.iter().any(|m| m.id == model)
-                && (is_loopback_http_endpoint(endpoint)
-                    || (validate_provider_endpoint(endpoint, &["https"]).is_ok()
-                        && matches!(
-                            authority.as_str(),
-                            "openspeech.bytedance.com" | "openspeech.bytedance.com:443"
-                        )));
+            let schemes = match model {
+                DEFAULT_DOUBAO_ASR_MODEL => ["wss", "ws"],
+                DOUBAO_FLASH_ASR_MODEL => ["https", "http"],
+                _ => return false,
+            };
+            return validate_provider_endpoint(endpoint, &schemes).is_ok_and(|local| {
+                local
+                    || matches!(
+                        authority.as_str(),
+                        "openspeech.bytedance.com" | "openspeech.bytedance.com:443"
+                    )
+            });
         }
         !model.starts_with("volc.")
             && (self != Self::DeepSeek
@@ -458,6 +468,9 @@ impl ProviderConfiguration {
         workspace_id: &str,
     ) -> String {
         match provider {
+            CloudAsrProvider::Doubao if asr_model.trim() == DOUBAO_FLASH_ASR_MODEL => {
+                DOUBAO_FLASH_ASR_URL.into()
+            }
             CloudAsrProvider::Doubao => DEFAULT_DOUBAO_ASR_URL.into(),
             CloudAsrProvider::DeepSeek => DEFAULT_DEEPSEEK_ASR_URL.into(),
             CloudAsrProvider::Qwen => {
@@ -845,6 +858,27 @@ impl ProductWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doubao_resource_selects_compatible_transport() {
+        let provider = CloudAsrProvider::Doubao;
+        let seed = "volc.seedasr.sauc.duration";
+        let turbo = "volc.bigasr.auc_turbo";
+        let ws = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream";
+        let flash = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash";
+        assert_eq!(provider.default_model(), seed);
+        for (model, endpoint, wrong) in [(seed, ws, flash), (turbo, flash, ws)] {
+            assert_eq!(
+                ProviderConfiguration::default_asr_endpoint(provider, model, ""),
+                endpoint
+            );
+            assert!(provider.accepts_route(endpoint, model));
+            assert!(!provider.accepts_route(wrong, model));
+        }
+        assert!(!provider.accepts_route(flash, "volc.seedasr.auc"));
+        assert!(!provider.accepts_route("ws://openspeech.bytedance.com/asr", seed));
+        assert!(!provider.accepts_route("wss://openspeech.bytedance.com:8443/asr", seed));
+    }
 
     #[test]
     fn doubao_references_must_be_exclusive_and_live() {

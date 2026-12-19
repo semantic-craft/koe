@@ -590,7 +590,11 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
             models[0]["id"],
             catalog.remove("defaultDoubaoAsrModel").unwrap()
         );
-        assert_eq!(models[1]["id"], "volc.seedasr.auc");
+        assert_eq!(models[0]["id"], "volc.seedasr.sauc.duration");
+        assert_eq!(models[0]["path"], "/api/v3/sauc/bigmodel_nostream");
+        assert_eq!(models[0]["isRealtime"], false);
+        assert_eq!(models[1]["id"], "volc.bigasr.auc_turbo");
+        assert_eq!(models[1]["path"], "/api/v3/auc/bigmodel/recognize/flash");
         assert_eq!(
             catalog.remove("defaultDoubaoAsrEndpoint").unwrap(),
             koe_engine::product::DEFAULT_DOUBAO_ASR_URL
@@ -728,17 +732,17 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         (
             "initial",
             digest_initial.as_str(),
-            "f99fd1f5e99cecfe7f046230219064fbc56681e7f56f4d61e7ee947a1179c1bd",
+            "1302191b20e430bd1eae05b6c9afdf26e0f7a06f0ca5d87b0bd88d1bc735cbf6",
         ),
         (
             "after_trash",
             digest_after_trash.as_str(),
-            "feeffe0ff7461c1e7bc427e886459fe2ff5034bcb0ab0ee6864f86fe80ec7c26",
+            "05a38098a3b232a7a717b035a472ab41ac1dbe90f341e55a9c8e18d9a3df90c3",
         ),
         (
             "error_state",
             digest_error.as_str(),
-            "5941999ae0ec43911acc552dcf898d163b7f987c934805907441710ef36799e0",
+            "80e2908222f43fd52e705c43d4886a7b145a7acfd912ddfb5f85c8b2a6eb88f8",
         ),
     ]
     .into_iter()

@@ -53,17 +53,17 @@ public struct LlmModelOption: Codable, Identifiable, Equatable, Sendable {
 public enum ModelSettingsCatalog {
     public static let doubaoAsrModels: [QwenAsrModelOption] = [
         QwenAsrModelOption(
-            id: "volc.bigasr.auc_turbo",
-            note: "Flash 极速版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
+            id: "volc.seedasr.sauc.duration",
+            note: "Seed-ASR 2.0 · 录音结束后转写 · 说话人分离、ITN、标点、热词",
             badge: "默认",
             isRealtime: false,
-            endpointLabel: "豆包录音文件识别（HTTP）",
-            path: "/api/v3/auc/bigmodel/recognize/flash",
+            endpointLabel: "豆包录音转写（WebSocket）",
+            path: "/api/v3/sauc/bigmodel_nostream",
             nonRealtimeWarning: "录音结束后转写，不提供实时字幕。分段上传时不跨段识别同一说话人。"
         ),
         QwenAsrModelOption(
-            id: "volc.seedasr.auc",
-            note: "Seed-ASR 2.0 大模型版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
+            id: "volc.bigasr.auc_turbo",
+            note: "Flash 极速版 · HTTP 非实时 · 说话人分离、ITN、标点、热词",
             badge: nil,
             isRealtime: false,
             endpointLabel: "豆包录音文件识别（HTTP）",
@@ -233,7 +233,13 @@ public struct ModelSettingsDraft: Equatable, Sendable {
     }
 
     public func computedDefaultAsrEndpoint(catalog: ProviderCatalogSnapshot = .fallback) -> String {
-        if asrProvider == "doubao" { return catalog.defaultDoubaoAsrEndpoint }
+        if asrProvider == "doubao" {
+            guard doubaoAsrModel != catalog.defaultDoubaoAsrModel,
+                  let option = catalog.doubaoAsrModels.first(where: { $0.id == doubaoAsrModel }) else {
+                return catalog.defaultDoubaoAsrEndpoint
+            }
+            return "https://openspeech.bytedance.com" + option.path
+        }
         if asrProvider == "deepseek" {
             return catalog.defaultDeepseekAsrEndpoint
         }

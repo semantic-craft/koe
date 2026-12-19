@@ -1915,6 +1915,10 @@ impl KoeRuntime {
             }
             self.clear_error();
             self.notice = Some(saved.notice.into());
+            if saved.reset_live_speech {
+                self.processing.cancel_all_transcriptions_for_record(&saved.id);
+                self.cancel_capture_speech(&saved.id);
+            }
             let had_live = self.capture_saved(&saved.id);
             self.reclaim_cold_opus_wavs_protecting(&saved.id);
             self.refresh_audio_storage_summary();

@@ -154,7 +154,8 @@ fun SettingsAsrCard(
 
                 EndpointPreviewBox(
                     label = when (draft.asrProvider) {
-                        "doubao" -> "豆包录音文件识别（HTTP）"
+                        "doubao" -> catalog.doubaoAsrModels.firstOrNull { it.id == draft.doubaoAsrModel }
+                            ?.endpointLabel ?: "豆包录音转写"
                         "deepseek" -> "当前 ASR 接口（HTTP 整段上传 <=120s）"
                         else -> qwenOption.endpointLabel
                     },

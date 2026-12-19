@@ -1,7 +1,7 @@
 use koe_client_providers::AsrTransportMode;
 use koe_engine::product::{
-    CloudAsrProvider, ProviderConfiguration, DEFAULT_ASR_MODEL, QWEN_FILETRANS_ASR_MODEL,
-    QWEN_FLASH_ASR_MODEL, QWEN_MESSAGE_ASR_MODEL,
+    CloudAsrProvider, ProviderConfiguration, DEFAULT_ASR_MODEL, DEFAULT_DOUBAO_ASR_MODEL,
+    QWEN_FILETRANS_ASR_MODEL, QWEN_FLASH_ASR_MODEL, QWEN_MESSAGE_ASR_MODEL,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,7 +16,11 @@ pub(crate) fn resolve_batch_asr_route(cfg: &ProviderConfiguration) -> BatchAsrRo
         return BatchAsrRoute {
             endpoint: cfg.asr_endpoint.clone(),
             model: cfg.asr_model.clone(),
-            mode: AsrTransportMode::DoubaoFlashHttp,
+            mode: if cfg.asr_model == DEFAULT_DOUBAO_ASR_MODEL {
+                AsrTransportMode::DoubaoSeedWebSocket
+            } else {
+                AsrTransportMode::DoubaoFlashHttp
+            },
         };
     }
     if cfg.asr_provider == CloudAsrProvider::DeepSeek {

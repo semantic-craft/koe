@@ -554,10 +554,12 @@ pub(crate) struct BeanCaptureStepInfo {
 
 impl DeviceHub {
     pub(crate) fn open(root: &Path, wakeup: WakeupSignal) -> Result<Self, String> {
+        let mut session = TransportSession::with_decoder_factory(Some(koe_opus::create_libopus_decoder));
+        session.reconnect_on_busy = cfg!(target_vendor = "apple");
         Ok(Self {
             dji_case: dji_case::DjiCase::open(root, wakeup)?,
             dji: dji::DjiRuntime::default(),
-            session: TransportSession::with_decoder_factory(Some(koe_opus::create_libopus_decoder)),
+            session,
             awaiting_stop: false,
             connection: None,
             device_name: None,
@@ -898,7 +900,9 @@ impl DeviceHub {
         } else {
             0.0
         };
-        let transfer_phase = if device.is_offline_pull_suspended() {
+        let transfer_phase = if device.offline_reconnect_pending() {
+            "reconnecting"
+        } else if device.is_offline_pull_suspended() {
             "suspended"
         } else {
             match device.transfer.phase {
