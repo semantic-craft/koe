@@ -14,7 +14,7 @@ import uuid
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def seed(directory, *, title='行动页测试', speakers=(), root=ROOT):
+def seed(directory, *, title='行动页测试', speakers=(), history=(), root=ROOT):
     library = 'libkoe_host_api.dylib' if sys.platform == 'darwin' else 'libkoe_host_api.so'
     api = ctypes.CDLL(str(Path(root) / 'target/debug' / library))
     api.koe_host_session_create.argtypes = [ctypes.c_char_p]
@@ -29,8 +29,8 @@ def seed(directory, *, title='行动页测试', speakers=(), root=ROOT):
     if not handle:
         raise RuntimeError('Failed to open test workspace')
 
-    def send(command, **fields):
-        raw = api.koe_host_session_dispatch_json(handle, json.dumps(dict(type=command, **fields)).encode(), 1)
+    def send(command, *, now=1, **fields):
+        raw = api.koe_host_session_dispatch_json(handle, json.dumps(dict(type=command, **fields)).encode(), now)
         if not raw:
             raise RuntimeError(command)
         try:
@@ -50,6 +50,9 @@ def seed(directory, *, title='行动页测试', speakers=(), root=ROOT):
                 snapshot = send(command, recordId=detail['id'], segmentId=segment['id'])
                 item = next(item for item in snapshot[collection] if item['text'] == segment['text'])
                 send('review_item', itemId=item['id'], decision='reset')
+        # iOS still supports existing notes, but no longer creates them from Today.
+        for now, name in enumerate(history, start=2):
+            send('create_note', title=name, text=name, now=now)
         return detail['id']
     finally:
         api.koe_host_session_destroy(handle)
@@ -94,11 +97,11 @@ def run_e2e(platform_name, evidence, *, udid=None, apk=None, root=ROOT, seeder=s
     runner(['cargo', 'build', '-p', 'koe-host-api'], cwd=root, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
-        if seeder is seed:
-            record_id = seed(directory, title='M9Synced', speakers=('Alice', 'Bob'), root=root)
-        else:
-            record_id = seeder(directory, title='M9Synced', speakers=('Alice', 'Bob'))
-        product = directory / 'product-workspace.json'
+        options = {'root': root} if seeder is seed else {}
+        if ios:
+            options['history'] = ('M9Archive', 'M9Disposable', 'M9Note')
+        record_id = seeder(directory, title='M9Synced', speakers=('Alice', 'Bob'), **options)
+        product = directory / ('workspace.db' if ios else 'product-workspace.json')
         workspace = 'journeys-' + uuid.uuid4().hex
         runner([*harness, '--flow', flows / f'e2e-design-purpose-{platform_name}.yaml',
                 '--workspace', workspace, '--seed', product, '--restart-flow', flows / 'design-restart.yaml',

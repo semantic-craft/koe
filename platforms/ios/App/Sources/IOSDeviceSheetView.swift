@@ -3,8 +3,6 @@ import SwiftUI
 
 struct IOSDeviceSheetView: View {
     let store: HostSessionStore
-    @State private var djiExpanded: Bool?
-    @Environment(DjiStagedVolumeImporter.self) private var importer: DjiStagedVolumeImporter?
     var onOpenRecord: (String) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
 
@@ -34,73 +32,62 @@ struct IOSDeviceSheetView: View {
                     .accessibilityIdentifier("device-sheet-close")
                 }
 
-                Text(device.statusDetail)
+                Text(RecordingGuide.bean)
+                    .font(IOSFonts.subheadline)
+                    .foregroundStyle(IOSColors.textPrimary)
+                    .accessibilityIdentifier("bean-recording-guide")
+
+                Text(connectionHint)
                     .font(IOSFonts.footnote)
                     .foregroundStyle(IOSColors.textSecondary)
+                if !device.connected && !isReleased {
+                    Text("将录音豆放入充电盒，靠近本机后扫描。\(RecordingGuide.pairing)")
+                        .font(IOSFonts.footnote)
+                        .foregroundStyle(IOSColors.textSecondary)
+                }
 
                 IOSHostErrorBar(store: store, identifier: "device-error")
                 disconnectedScanButton
                     .accessibilityIdentifier("device-connect-button")
 
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 10, alignment: .top),
-                        GridItem(.flexible(), spacing: 10, alignment: .top),
-                    ],
-                    spacing: 10
-                ) {
-                    telemetryTile(
-                        label: "录音豆电量",
-                        value: device.batteryPercent.map { device.charging ? "\($0)% 充电中" : "\($0)%" } ?? "—"
-                    )
-                    telemetryTile(
-                        label: "充电仓电量",
-                        value: device.boxBatteryPercent.map { device.boxCharging ? "\($0)% 充电中" : "\($0)%" } ?? "—"
-                    )
-                    telemetryTile(
-                        label: "固件版本",
-                        value: device.firmwareVersion.isEmpty ? "—" : device.firmwareVersion
-                    )
-                    telemetryTile(
-                        label: "设备存储",
-                        value: device.storageLabel, ratio: device.storageUsedRatio
-                    )
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("蓝牙控制权")
-                        .font(IOSFonts.captionSemibold)
-                        .foregroundStyle(IOSColors.textPrimary)
-                    HStack(spacing: 4) {
-                        controlButton(
-                            title: "当前 \(store.platform.hostDisplayName) 连接",
-                            active: !isReleased
-                        ) {
-                            if isReleased {
-                                store.send(.deviceOpenGuide)
-                                store.bridgeActions.requestBleScan()
-                            }
-                        }
-                        .disabled(device.busy)
-                        .accessibilityIdentifier("device-control-acquire")
-
-                        controlButton(
-                            title: "让出控制权",
-                            active: isReleased
-                        ) {
-                            if !isReleased {
-                                store.send(.deviceRelease)
-                            }
-                        }
-                        .disabled(isReleased || !store.canReleaseToPhone)
-                        .accessibilityIdentifier("device-control-release")
+                if isReleased {
+                    IOSPrimaryButton("用本机连接", systemImage: "antenna.radiowaves.left.and.right") {
+                        store.send(.deviceOpenGuide)
+                        store.bridgeActions.requestBleScan()
                     }
-                    .padding(4)
-                    .background(IOSColors.bgSubtle, in: RoundedRectangle(cornerRadius: IOSRadii.control))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: IOSRadii.control)
-                            .stroke(IOSColors.border, lineWidth: 1)
-                    )
+                    .disabled(device.busy)
+                    .accessibilityIdentifier("device-control-acquire")
+                } else if device.connected {
+                    LazyVGrid(
+                        columns: [
+                            GridItem(.flexible(), spacing: 10, alignment: .top),
+                            GridItem(.flexible(), spacing: 10, alignment: .top),
+                        ],
+                        spacing: 10
+                    ) {
+                        telemetryTile(
+                            label: "录音豆电量",
+                            value: device.batteryPercent.map { device.charging ? "\($0)% 充电中" : "\($0)%" } ?? "—"
+                        )
+                        telemetryTile(
+                            label: "充电仓电量",
+                            value: device.boxBatteryPercent.map { device.boxCharging ? "\($0)% 充电中" : "\($0)%" } ?? "—"
+                        )
+                        telemetryTile(
+                            label: "固件版本",
+                            value: device.firmwareVersion.isEmpty ? "—" : device.firmwareVersion
+                        )
+                        telemetryTile(
+                            label: "设备存储",
+                            value: device.storageLabel, ratio: device.storageUsedRatio
+                        )
+                    }
+
+                    IOSPrimaryButton("让出控制权", systemImage: "arrow.right.arrow.left", isPrimary: false) {
+                        store.send(.deviceRelease)
+                    }
+                    .disabled(!store.canReleaseToPhone)
+                    .accessibilityIdentifier("device-control-release")
                 }
 
                 Toggle(
@@ -152,7 +139,7 @@ struct IOSDeviceSheetView: View {
                             IOSPrimaryButton("全部取回", isPrimary: false) {
                                 store.send(.deviceDownloadAll)
                             }
-                            .disabled(device.busy)
+                            .disabled(device.busy || !device.connected)
                         }
                     }
 
@@ -166,7 +153,7 @@ struct IOSDeviceSheetView: View {
                         .accessibilityIdentifier("transfer-progress")
                     }
                     if device.files.isEmpty {
-                        Text("设备内暂无待取回的离线文件。")
+                        Text(device.connected ? "暂未读取到离线录音。" : "连接录音豆后，在这里取回离线录音。")
                             .font(IOSFonts.caption)
                             .foregroundStyle(IOSColors.textMuted)
                     } else {
@@ -197,7 +184,7 @@ struct IOSDeviceSheetView: View {
                                     IOSPrimaryButton(file.downloading ? "取回中" : "取回", isPrimary: false, minimumHeight: 34) {
                                         store.send(.deviceDownload(fileId: file.fileId))
                                     }
-                                    .disabled(file.downloading || device.busy)
+                                    .disabled(file.downloading || device.busy || !device.connected)
                                 }
                             }
                             .padding(.horizontal, 12)
@@ -219,12 +206,15 @@ struct IOSDeviceSheetView: View {
                     }
                     .accessibilityIdentifier("device-guide-open")
                 }
-                if let importer { IOSDjiImportCard(importer: importer, expanded: $djiExpanded) }
             }
             .padding(.horizontal, 20)
             .padding(.top, 18)
             .padding(.bottom, 12)
         }
+    }
+
+    var connectionHint: String {
+        isReleased ? "已让出蓝牙连接。其他设备断开后，点「用本机连接」重新连接。" : store.device.statusDetail
     }
 
     var disconnectedScanButton: IOSPrimaryButton? {
@@ -266,22 +256,5 @@ struct IOSDeviceSheetView: View {
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(IOSColors.bgSubtle, in: RoundedRectangle(cornerRadius: IOSRadii.control))
-    }
-
-    private func controlButton(title: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(active ? IOSFonts.footnoteSemibold : IOSFonts.footnoteMedium)
-                .foregroundStyle(active ? IOSColors.onAccent : IOSColors.textSecondary)
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 38)
-                .background(
-                    active ? IOSColors.accent : Color.clear,
-                    in: RoundedRectangle(cornerRadius: IOSRadii.controlInner)
-                )
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 }

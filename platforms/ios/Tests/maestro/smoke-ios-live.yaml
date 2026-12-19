@@ -1,18 +1,23 @@
 appId: com.semanticcraft.koe.ios
 ---
 - extendedWaitUntil:
-    visible: "模式选择"
+    visible: {id: "today-bean-device"}
     timeout: 15000
-- tapOn:
-    id: "quick-note-input"
-- inputText: "SimulatorSmokeNote"
-- tapOn:
-    id: "quick-note-submit"
-- waitForAnimationToEnd
+- assertNotVisible: {id: "quick-note-input"}
+- assertNotVisible: ".*MicrophoneBuiltIn.*"
+- takeScreenshot: today_devices
+- tapOn: {id: "today-bean-device"}
+- assertVisible: {id: "bean-recording-guide"}
+- takeScreenshot: bean_guide
+- tapOn: {id: "device-sheet-close"}
+- tapOn: {id: "dji-case-card-toggle"}
+- assertVisible: {id: "dji-recording-guide"}
+- assertVisible: {id: "dji-import-select"}
+- takeScreenshot: dji_guide
+- tapOn: {id: "dji-case-card-toggle"}
+- assertVisible: {id: "mode-switch-notes"}
 - tapOn: "记录"
-- extendedWaitUntil:
-    visible: "SimulatorSmokeNote"
-    timeout: 10000
+- assertVisible: {id: "records-search-input"}
 - tapOn: "行动"
 - extendedWaitUntil:
     visible: "待办"

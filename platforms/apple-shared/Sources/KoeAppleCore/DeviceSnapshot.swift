@@ -152,7 +152,7 @@ public struct DeviceSnapshot: Codable, Equatable, Sendable {
     public static let empty = DeviceSnapshot(
         phase: "disconnected",
         state: "未连接",
-        statusDetail: "将麦克风放入充电仓，短按下方按钮开启广播",
+        statusDetail: "未连接。请检查蓝牙，确认其他设备没有占用录音豆。",
         connected: false,
         busy: false,
         recording: false,
@@ -194,7 +194,7 @@ extension DeviceSnapshot {
         phase = try c.decodeIfPresent(String.self, forKey: .phase) ?? (connected ? "connected" : "disconnected")
         state = try c.decode(String.self, forKey: .state)
         statusDetail = try c.decodeIfPresent(String.self, forKey: .statusDetail)
-            ?? (connected ? "已就绪" : "将麦克风放入充电仓，短按下方按钮开启广播")
+            ?? (connected ? "已就绪" : "未连接。请检查蓝牙，确认其他设备没有占用录音豆。")
         self.connected = connected
         busy = try c.decode(Bool.self, forKey: .busy)
         recording = try c.decodeIfPresent(Bool.self, forKey: .recording) ?? false

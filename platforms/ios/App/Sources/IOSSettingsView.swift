@@ -129,7 +129,7 @@ struct IOSSettingsView: View {
                     }
                     .accessibilityIdentifier("settings-audio-retention-picker")
 
-                    Text("到期仅自动清理已完成转写的本机音频（重点标记、归档、回收站及未转写记录严格豁免）；原文与纪要永久保留，绝不触碰录音豆 58.2 GB 闪存。")
+                    Text("本机录音默认保留 7 天。设定天数时，音频超过 1 GiB 可能提前清理较早且已转写的录音。含重点、已归档、回收站内及未完成转写的录音不自动清理。原文、纪要和设备原件不受影响。即使永久保留，本机音频也可能被压缩。")
                         .font(IOSFonts.footnote)
                         .foregroundStyle(IOSColors.textSecondary)
 
@@ -178,6 +178,9 @@ struct IOSSettingsView: View {
 
                 Section("官方模型组合") {
                     IOSModelPresets(store: store, draft: $draft)
+                    Text("选择组合会立即切换到云端识别。配置对应服务后点「保存」。用千问转写时，音频会发送给 Qwen。用 DeepSeek 整理时，会发送转写文字。")
+                        .font(IOSFonts.footnote)
+                        .foregroundStyle(IOSColors.textSecondary)
                 }
                 Section("服务商凭据") {
                     if [provider.credentialState, provider.deepseekCredentialState, provider.doubaoCredentialState].contains(where: { ["unavailable", "missing_saved", "reopen_required"].contains($0) }) {
@@ -260,8 +263,8 @@ struct IOSSettingsView: View {
                         set: { store.send(.setMeetingAudioPolicy(policy: $0 ? "cloud_allowed" : "local_only")) }
                     )) {
                         HStack {
-                            Text("允许会议音频上传")
-                            IOSInfoTip("此开关即时保存。关闭后会议音频留在本机，文本整理服务仍可处理转写文字。", title: "会议音频上传策略")
+                            Text("允许上传音频用于云端转写")
+                            IOSInfoTip("此开关即时保存。关闭后不向云端转写服务发送音频，文本整理服务仍可处理转写文字。", title: "音频上传许可")
                         }
                     }
                     if let message = provider.meetingAudioPolicyError ?? provider.meetingAudioStatus {

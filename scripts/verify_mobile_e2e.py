@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Verify the ios/{live,device,device-link,restart} and android/{live,device,device-link,restart} evidence bundles."""
 import argparse
+from contextlib import closing
 import filecmp
 import json
 from pathlib import Path
 import re
+import sqlite3
 import struct
 import wave
 import zlib
@@ -115,6 +117,8 @@ def verify_phase(directory, platform, phase):
         if entry.get('kind') == 'command' or (phase == 'restart' and entry.get('kind') == 'event'):
             observed.append(entry['name'])
     missing = COMMANDS[phase] - set(observed)
+    if platform == 'ios' and phase == 'live':
+        missing.discard('create_note')
     require(not missing, f'{directory}: missing commands {sorted(missing)}')
 
     if phase == 'live':
@@ -130,8 +134,34 @@ def verify_phase(directory, platform, phase):
                 f'{directory}: invalid trash/undo/purge sequence {lifecycle}')
 
 
+def read_workspace(directory):
+    db = directory / 'workspace.db'
+    if not db.is_file():
+        return json.loads((directory / 'product-workspace.json').read_text())
+    # Read only the columns checked below, in one consistent SQLite snapshot.
+    with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute('BEGIN')
+        provider, scope, session = conn.execute(
+            'SELECT provider_json, ask_scope_json, ask_session_json FROM workspace_meta'
+        ).fetchone()
+        records = []
+        for row in conn.execute('SELECT id, title, origin, project, duration_ms, content_revision, '
+                                'retention_kind, trashed_at_ms, metadata_json FROM records'):
+            record = dict(row)
+            record['archived'] = record.pop('retention_kind') == 'archived'
+            record['highlighted_segments'] = json.loads(record.pop('metadata_json'))['highlighted_segments']
+            record['segments'] = [dict(s) for s in conn.execute(
+                'SELECT segment_id AS id, speaker, text, original_text FROM record_segments '
+                'WHERE record_id = ? ORDER BY segment_id', (row['id'],))]
+            records.append(record)
+        items = [dict(r) for r in conn.execute('SELECT kind, text, review FROM sourced_items')]
+        return dict(provider=json.loads(provider), records=records, items=items,
+                    ask=dict(json.loads(session), scope=json.loads(scope)))
+
+
 def verify_workspace(directory, before):
-    state = json.loads((directory / 'product-workspace.json').read_text())
+    state = read_workspace(directory)
     require(state['provider']['model'] == 'deepseek-v4-pro' and state['provider']['speech_engine'] == 'cloud', f'{directory}: model did not survive restart')
     records = state['records']
     notes = [r for r in records if r.get('project') == 'M9Project' and r.get('title') == 'M9Note'
@@ -156,7 +186,7 @@ def verify_workspace(directory, before):
             f'{directory}: expected both original speakers to merge into Bob')
     microphones = [r for r in records if r.get('origin') == 'microphone' and r.get('duration_ms', 0) > 0]
     require(microphones, f'{directory}: missing captured microphone record')
-    previous = json.loads((before / 'product-workspace.json').read_text())
+    previous = read_workspace(before)
     records_by_persisted_id = {r['id']: r for r in previous['records']}
     require(state['provider'] == previous['provider'], f'{directory}: provider settings changed on restart')
     for survivor in [*notes, *synced, *archived, *microphones]:
@@ -188,5 +218,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError, KeyError, TypeError, EOFError, wave.Error, zlib.error) as error:
+    except (OSError, ValueError, KeyError, TypeError, EOFError, wave.Error, zlib.error, sqlite3.Error) as error:
         raise SystemExit(f'Evidence verification failed: {error}') from error

@@ -48,7 +48,7 @@ Options:
   --fixture <path.json>   Inject a DEBUG HostSnapshot fixture JSON into the app
   --slim                  Apply simslim on an owned or explicitly selected simulator; retain metrics
   --slim-profile <path>   Select a simslim JSON profile
-  --seed <file.json>      Initialize a new verification workspace from Rust product-store data
+  --seed <file.db|json>   Initialize a new verification workspace from Rust product-store data
   --restart-flow <yaml>   Force-stop and relaunch in the same workspace, collect sibling restart bundle
   --workspace <dir>       Reuse a workspace (absolute or under Documents/verify-workspaces)
   --udid <udid>           Target a specific available iOS Simulator UDID
@@ -505,8 +505,13 @@ run_single_flow() {
   "$XCRUN_BIN" simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
   mkdir -p "$workspace_dir"
   if [[ -n "$SEED" ]]; then
-    [[ ! -e "$workspace_dir/product-workspace.json" ]] || die "refusing to overwrite seeded workspace"
-    cp "$SEED" "$workspace_dir/product-workspace.json"
+    [[ ! -e "$workspace_dir/product-workspace.json" && ! -e "$workspace_dir/workspace.db" ]] \
+      || die "refusing to overwrite seeded workspace"
+    if [[ "$SEED" == *.db ]]; then
+      cp "$SEED" "$workspace_dir/workspace.db"
+    else
+      cp "$SEED" "$workspace_dir/product-workspace.json"
+    fi
   fi
   local log_start=$SECONDS
   local trace_file="$docs_dir/koe-trace.json"
@@ -538,12 +543,12 @@ run_single_flow() {
   run_maestro_with_timeout "$MAESTRO_BIN" "$UDID" "$debug_dir" "$flow" "$FLOW_TIMEOUT" || flow_exit=$?
 
   if [[ "$flow_exit" -eq 0 && "$flow" -ef "$LIVE_FLOW" ]]; then
-    python3 - "$workspace_dir/product-workspace.json" <<'PYTHON' || flow_exit=$?
-import json
+    PYTHONPATH="$ROOT/scripts" python3 - "$workspace_dir" <<'PYTHON' || flow_exit=$?
+from pathlib import Path
 import sys
+from verify_mobile_e2e import read_workspace
 
-with open(sys.argv[1], encoding="utf-8") as workspace:
-    saved_model = json.load(workspace)["provider"]["model"]
+saved_model = read_workspace(Path(sys.argv[1]))["provider"]["model"]
 if saved_model != "deepseek-v4-pro":
     sys.exit(f"iOS live settings persistence failed: saved model is {saved_model!r}")
 print(f"iOS live settings persisted: {saved_model}")
@@ -563,7 +568,14 @@ PYTHON
       "$((SECONDS - log_start + 1))" "$flow" "$flow_exit" "$outcome"
     if [[ -n "$WORKSPACE" && -z "$fixture" ]]; then
       mkdir -p "$out_dir/workspace"
-      cp "$workspace_dir/product-workspace.json" "$out_dir/workspace/"
+      PYTHONPATH="$ROOT/scripts" python3 - "$workspace_dir" "$out_dir/workspace/product-workspace.json" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+from verify_mobile_e2e import read_workspace
+
+Path(sys.argv[2]).write_text(json.dumps(read_workspace(Path(sys.argv[1]))), encoding="utf-8")
+PYTHON
       if [[ -d "$workspace_dir/audio" ]]; then cp -R "$workspace_dir/audio" "$out_dir/workspace/"; fi
     fi
   fi

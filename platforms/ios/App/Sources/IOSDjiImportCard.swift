@@ -10,40 +10,58 @@ struct IOSDjiImportCard: View {
 
     private var instructions: String {
         switch importer.rememberedCount {
-        case 0: "用 USB-C 连接充电仓，在「文件」中选择内录目录。只读导入，不会清理实体卡。"
-        case 1: "已记住 1 卷。单麦点「刷新导入」，双麦点「再添一卷」一起导入。"
-        default: "已记住 \(importer.rememberedCount) 卷。刷新时会一起导入已连接的卷。"
+        case 0: "在「文件」里选择发射器上存放 WAV 的文件夹。找不到磁盘时，检查充电盒是否支持导出、线缆能否传数据。"
+        case 1: "选择文件夹不会自动导入第一支。单麦点「导入录音」，双麦再选另一支的文件夹，选好后一起导入。"
+        default: "导入时会读取已连接的录音文件夹。添加文件夹后会自动一起导入。"
         }
     }
 
     var body: some View {
-        let remembered = importer.rememberedCount > 0
-        let preferredExpansion = expanded ?? (remembered || !importer.message.isEmpty)
+        let count = importer.rememberedCount
+        let preferredExpansion = expanded ?? (count > 0 || !importer.message.isEmpty)
         let isExpanded = importer.busy || preferredExpansion
         VStack(alignment: .leading, spacing: 10) {
-            Divider()
             Button {
                 expanded = !preferredExpansion
             } label: {
-                Label("DJI 充电仓 · USB-C", systemImage: isExpanded ? "chevron.down" : "chevron.right")
-                    .frame(minHeight: 44)
+                IOSRecordingDeviceLabel(
+                    title: "DJI Mic Mini 2S",
+                    icon: "externaldrive",
+                    detail: count == 0 ? "发射器内录，接充电盒导入" : "已记住 \(count) 个录音文件夹",
+                    chevron: isExpanded ? "chevron.up" : "chevron.down"
+                )
             }
+            .buttonStyle(.plain)
+            .disabled(importer.busy)
             .accessibilityIdentifier("dji-case-card-toggle")
             .accessibilityValue(isExpanded ? "已展开" : "已收起")
             if isExpanded {
+                Text(RecordingGuide.dji)
+                    .accessibilityIdentifier("dji-recording-guide")
                 Text(instructions)
                     .font(IOSFonts.footnote)
                     .foregroundStyle(IOSColors.textSecondary)
-                if !selectionError.isEmpty { Text(selectionError) }
+                Text("只读导入，保留设备原件。导入后到「记录」回听。")
+                    .font(IOSFonts.footnote)
+                    .foregroundStyle(IOSColors.textSecondary)
+                if !selectionError.isEmpty { Text(selectionError).foregroundStyle(IOSColors.danger) }
                 if !importer.message.isEmpty { Text(importer.message) }
-                if remembered {
-                    DjiRefreshButton(importer: importer)
-                    HStack(spacing: 20) {
-                        if importer.rememberedCount < 4 {
-                            Button("再添一卷") { choosing = true }
+                if count > 0 {
+                    IOSPrimaryButton("导入录音", systemImage: "square.and.arrow.down", fillsWidth: true) {
+                        Task {
+                            selectionError = ""
+                            await importer.refresh()
+                        }
+                    }
+                    .disabled(importer.busy)
+                    .accessibilityIdentifier("dji-import-refresh")
+                    HStack(spacing: 12) {
+                        if count < 4 {
+                            Button(count == 1 ? "再选第 2 支" : "添加文件夹") { choosing = true }
                                 .accessibilityIdentifier("dji-import-select")
                         }
-                        Button("清除记忆") {
+                        Spacer(minLength: 0)
+                        Button("忘记文件夹") {
                             selectionError = ""
                             expanded = false
                             importer.clear()
@@ -52,10 +70,11 @@ struct IOSDjiImportCard: View {
                     .frame(minHeight: 44)
                     .disabled(importer.busy)
                 } else {
-                    Button("选择充电仓目录") { choosing = true }
-                        .frame(minHeight: 44)
-                        .disabled(importer.busy)
-                        .accessibilityIdentifier("dji-import-select")
+                    IOSPrimaryButton("选择录音文件夹", systemImage: "folder", fillsWidth: true) {
+                        choosing = true
+                    }
+                    .disabled(importer.busy)
+                    .accessibilityIdentifier("dji-import-select")
                 }
             }
         }
@@ -72,35 +91,5 @@ struct IOSDjiImportCard: View {
                 }
             }
         }
-    }
-}
-
-struct IOSDjiImportShortcut: View {
-    let importer: DjiStagedVolumeImporter
-
-    var body: some View {
-        IOSCard {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Label("DJI 充电仓", systemImage: "externaldrive")
-                    Spacer()
-                    DjiRefreshButton(importer: importer)
-                }
-                if !importer.message.isEmpty {
-                    Text(importer.message).font(IOSFonts.footnote)
-                }
-            }
-        }
-    }
-}
-
-private struct DjiRefreshButton: View {
-    let importer: DjiStagedVolumeImporter
-
-    var body: some View {
-        Button("刷新导入") { Task { await importer.refresh() } }
-            .frame(minHeight: 44)
-            .disabled(importer.busy)
-            .accessibilityIdentifier("dji-import-refresh")
     }
 }

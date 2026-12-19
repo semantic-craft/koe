@@ -1,3 +1,4 @@
+import KoeAppleCore
 import SwiftUI
 
 public struct CaptureView: View {
@@ -105,11 +106,11 @@ public struct CaptureView: View {
     private var djiSourceCard: some View {
         let selected = capture.selectedSource == "dji"
         let description: String = if !dji.volumes.isEmpty {
-            "充电仓已挂载，可在下方只读导入离线 WAV 录音；发射器在仓期间桌面实时录音自动防录空。"
-        } else if dji.audioReady {
-            "48 kHz 实时 USB 收音，支持同步采集系统音频；离桌可按 TX 独立内录，回仓即导入。"
+            "充电仓已连接。请在下方检查导入结果，或点「导入新录音」。"
+        } else if store.today.picker?.djiState == "rx_ready" {
+            "选择接收器作为 Mac 音源后，回到「今天」开始录音。"
         } else if dji.connected {
-            "已连接 DJI 接收器，请取出并开启 TX 发射器开始实时收音（在仓中时自动防录空）。"
+            "已接入接收器。请开启发射器，等 Mac 识别出 USB 音频输入。"
         } else {
             "插入 DJI 接收器实时收音，或插入充电仓导入离线录音。"
         }
@@ -120,7 +121,7 @@ public struct CaptureView: View {
                     HStack(spacing: 8) {
                         Text(dji.displayName).font(.system(size: AppFontSizes.sm, weight: .medium))
                         KoeBadge("DJI 专属", tint: AppColors.accent)
-                        KoeBadge(dji.displayStatus, tint: dji.statusColor)
+                        KoeBadge(store.today.picker?.djiBadge ?? dji.displayStatus, tint: dji.statusColor(store.today.picker))
                     }
                     Text(description)
                         .font(.system(size: AppFontSizes.xs))
@@ -186,7 +187,7 @@ public struct CaptureView: View {
         return KoeCard {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
-                    Label("主用硬件（Soundcore Work 录音豆）", systemImage: "waveform.badge.mic")
+                    Label("安克录音豆 · Soundcore Work", systemImage: "waveform.badge.mic")
                         .font(.system(size: AppFontSizes.md, weight: .semibold))
                         .foregroundStyle(AppColors.textPrimary)
                     KoeBadge(device.state, tint: device.connected ? AppColors.success : AppColors.textMuted)
@@ -217,10 +218,10 @@ public struct CaptureView: View {
                 .padding(.top, 12)
             } label: {
                 HStack(spacing: 8) {
-                    Label("桌面与双人硬件（DJI Mic Mini 2S）", systemImage: "mic.badge.plus")
+                    Label("大疆 · DJI Mic Mini 2S", systemImage: "mic.badge.plus")
                         .font(.system(size: AppFontSizes.md, weight: .medium))
                         .foregroundStyle(AppColors.textPrimary)
-                    KoeBadge(dji.displayStatus, tint: dji.statusColor)
+                    KoeBadge(store.today.picker?.djiBadge ?? dji.displayStatus, tint: dji.statusColor(store.today.picker))
                     if !dji.volumes.isEmpty {
                         let pending = dji.volumes.reduce(0) { $0 + $1.pendingCount }
                         if pending > 0 {
@@ -247,7 +248,7 @@ public struct CaptureView: View {
                         KoeBadge("录音豆", tint: AppColors.accent)
                         KoeBadge(device.state, tint: device.connected ? AppColors.success : AppColors.textMuted)
                     }
-                    Text("随身一等硬件：连接且空闲时默认优先使用，单按侧键静默启录，支持机载离线录音同步。")
+                    Text(RecordingGuide.bean)
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
                 }
@@ -381,7 +382,7 @@ public struct CaptureView: View {
                 }
             } else {
                 HStack {
-                    Text("未连接录音豆。放入充电仓长按 2 秒可在此发起蓝牙连接。")
+                    Text("打开蓝牙，让录音豆靠近 Mac，再点「连接录音豆」。")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
                     Spacer()

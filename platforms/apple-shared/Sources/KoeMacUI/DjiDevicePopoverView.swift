@@ -1,3 +1,4 @@
+import KoeAppleCore
 import SwiftUI
 
 extension DjiSnapshot {
@@ -17,7 +18,8 @@ extension DjiSnapshot {
         return "未连接"
     }
 
-    var statusColor: Color {
+    func statusColor(_ picker: ModePickerSnapshot?) -> Color {
+        if picker?.djiState == "rx_waiting_tx" { return AppColors.warning }
         if !volumes.isEmpty { return AppColors.info }
         if audioReady { return AppColors.success }
         if connected { return AppColors.warning }
@@ -57,7 +59,7 @@ struct DjiSidebarStatusView: View {
         Button { store.send(.navigate(section: "capture")) } label: {
             VStack(alignment: .leading, spacing: AppSpacing.xs) {
                 HStack(spacing: 6) {
-                    Circle().fill(dji.statusColor).frame(width: 7, height: 7)
+                    Circle().fill(dji.statusColor(store.today.picker)).frame(width: 7, height: 7)
                     Text(dji.displayName)
                         .font(.system(size: AppFontSizes.xs, weight: .semibold))
                         .foregroundStyle(AppColors.textPrimary)
@@ -67,7 +69,7 @@ struct DjiSidebarStatusView: View {
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(AppColors.textMuted)
                 }
-                Text(dji.displayStatus)
+                Text(store.today.picker?.djiBadge ?? dji.displayStatus)
                     .foregroundStyle(AppColors.textSecondary)
                     .lineLimit(1)
             }
@@ -84,7 +86,7 @@ struct DjiSidebarStatusView: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering in isHovered = hovering }
-        .accessibilityLabel("\(dji.displayName)，\(dji.displayStatus)")
+        .accessibilityLabel("\(dji.displayName)，\(store.today.picker?.djiBadge ?? dji.displayStatus)")
         .accessibilityIdentifier(KoeAccessibilityID.Dji.sidebarStatusButton)
         .accessibilityValue(dji.audioReady ? "ready" : (dji.connected ? "connected" : "disconnected"))
         .help("设置，硬件与音频")
@@ -164,6 +166,7 @@ private struct DjiSafeCleanConfirmSheet: View {
 }
 
 struct DjiDeviceDetails: View {
+    @Environment(\.dismiss) private var dismiss
     let store: HostSessionStore
     let dji: DjiSnapshot
     var showHeader: Bool = true
@@ -178,19 +181,31 @@ struct DjiDeviceDetails: View {
                         .font(.system(size: AppFontSizes.md, weight: .semibold))
                         .foregroundStyle(AppColors.textPrimary)
                     HStack(spacing: 6) {
-                        Circle().fill(dji.statusColor).frame(width: 8, height: 8)
-                        Text(dji.displayStatus)
+                        Circle().fill(dji.statusColor(store.today.picker)).frame(width: 8, height: 8)
+                        Text(store.today.picker?.djiBadge ?? dji.displayStatus)
                             .font(.system(size: AppFontSizes.sm))
                             .foregroundStyle(AppColors.textSecondary)
                     }
                 }
             }
-            if !dji.isVisible {
-                Text("插入 DJI 接收器即可 48 kHz 实时收音，或插入充电仓以只读方式导入离线录音。")
-                    .font(.system(size: AppFontSizes.xs))
-                    .foregroundStyle(AppColors.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                KoeActionButton("打开录音管理", systemImage: "slider.horizontal.3") {
+            if dji.volumes.isEmpty {
+                VStack(alignment: .leading, spacing: AppSpacing.sm) {
+                    Text(RecordingGuide.dji)
+                    Text(RecordingGuide.receiver)
+                }
+                .font(.system(size: AppFontSizes.xs))
+                .foregroundStyle(AppColors.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            if showHeader && store.today.picker?.canSwitchToDji == true {
+                KoeActionButton("用大疆接收器收音", systemImage: "mic", isPrimary: true) {
+                    store.send(.selectCaptureSource(source: "dji"))
+                    dismiss()
+                }
+                .accessibilityIdentifier(KoeAccessibilityID.Dji.selectSourceButton)
+            } else if showHeader && !dji.isVisible {
+                KoeActionButton("查看音源设置", systemImage: "slider.horizontal.3") {
+                    dismiss()
                     store.send(.navigate(section: "capture"))
                 }
                 .accessibilityIdentifier(KoeAccessibilityID.Dji.openCaptureButton)
@@ -200,12 +215,12 @@ struct DjiDeviceDetails: View {
                     get: { dji.txQuickNoteSyncEnabled },
                     set: { store.configureDji(DjiConfigPatch(txQuickNoteSync: $0)) }
                 )) {
-                    Text("按 TX 内录键联动桌面随心闪记")
+                    Text("用发射器按键同步启停 Mac 录音")
                         .font(.system(size: AppFontSizes.sm, weight: .medium))
                         .foregroundStyle(AppColors.textPrimary)
                 }
                 .accessibilityIdentifier(KoeAccessibilityID.Dji.txQuickNoteSyncToggle)
-                Text("桌面空闲且接收器就绪时，短按 TX 内录键启停随心闪记；不打断进行中的会议或全天听记。")
+                Text("Mac 空闲且接收器就绪时，短按发射器电源键可同步启停录音。会议和全天听记不受影响。")
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -222,7 +237,7 @@ struct DjiDeviceDetails: View {
                 ForEach(dji.volumes, id: \.volumeId) { volume in
                     volumeRow(volume)
                 }
-                Text("默认只读，不自动删卡；仅经二次确认并逐文件三重核验后才清理已入库 WAV。")
+                Text("导入不删除设备文件。请在「记录」中回听。Mac 上的副本可能经过转码或压缩，如需保真请另存原始 WAV。")
                     .font(.system(size: AppFontSizes.xs))
                     .foregroundStyle(AppColors.textMuted)
                     .fixedSize(horizontal: false, vertical: true)

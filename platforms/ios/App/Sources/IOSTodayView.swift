@@ -3,8 +3,10 @@ import SwiftUI
 
 struct IOSTodayView: View {
     let store: HostSessionStore
-    @Environment(DjiStagedVolumeImporter.self) private var importer: DjiStagedVolumeImporter?
+    let onOpenDevice: () -> Void
     let onOpenWorkspace: (IOSModeWorkspaceRoute) -> Void
+    @Environment(DjiStagedVolumeImporter.self) private var importer: DjiStagedVolumeImporter?
+    @State private var djiExpanded: Bool?
 
     var body: some View {
         let today = store.today
@@ -13,16 +15,39 @@ struct IOSTodayView: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                headerSection(today)
-                if let importer, importer.rememberedCount > 0 || importer.busy || !importer.message.isEmpty {
-                    IOSDjiImportShortcut(importer: importer)
-                }
-                IOSQuickNoteComposer(store: store)
-                VStack(spacing: 12) {
-                    ForEach(cards) { card in
-                        modeCard(card)
+                IOSCard {
+                    VStack(spacing: 12) {
+                        Button(action: onOpenDevice) {
+                            IOSRecordingDeviceLabel(
+                                title: "安克录音豆",
+                                icon: "dot.radiowaves.left.and.right",
+                                detail: today.deviceConnected ? "已连接 · 查看或取回录音" : "按键录音，靠近后蓝牙取回"
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("today-bean-device")
+
+                        if let importer {
+                            Divider()
+                            IOSDjiImportCard(importer: importer, expanded: $djiExpanded)
+                        }
                     }
                 }
+
+                recordingSection(today, quickNote: cards.first { $0.id == HostSection.notes.rawValue })
+
+                IOSCard {
+                    VStack(spacing: 10) {
+                        ForEach(cards) { card in
+                            if card.id != cards.first?.id { Divider() }
+                            workspaceRow(card)
+                        }
+                    }
+                }
+                Text("共 \(today.recordCount) 条记录  ·  待确认行动 \(today.proposedActionCount) 项")
+                    .font(IOSFonts.caption)
+                    .foregroundStyle(IOSColors.textMuted)
+                    .monospacedDigit()
             }
             .frame(maxWidth: 820)
             .padding(16)
@@ -33,103 +58,88 @@ struct IOSTodayView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func headerSection(_ today: TodaySlice) -> some View {
-        IOSCard {
+    private func recordingSection(_ today: TodaySlice, quickNote: ModePickerCardSnapshot?) -> some View {
+        let capture = store.activeCapture
+        return IOSCard {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 4) {
-                    Text("模式选择")
-                        .font(IOSFonts.title3)
-                        .foregroundStyle(IOSColors.textPrimary)
-                    IOSInfoTip(
-                        "三种模式共享本地录音与转写引擎，按场景独立组织内容。进入工作区不会自动开始录音。",
-                        title: "模式说明"
-                    )
+                HStack(spacing: 8) {
+                    Text(capture == nil ? "录音来源" : "本次录音")
+                        .font(IOSFonts.headline)
                     Spacer(minLength: 4)
-                    IOSCaptureSourceButton(store: store, title: today.picker?.sourceBadge ?? today.captureSelectedBadge)
+                    IOSCaptureSourceButton(store: store, title: capture?.sourceLabel ?? today.captureSelectedLabel)
                 }
-                Text(today.picker?.sourceLabel ?? today.captureSelectedLabel)
-                    .font(IOSFonts.subheadlineMedium)
-                    .foregroundStyle(IOSColors.textSecondary)
-                Text("共 \(today.recordCount) 条记录  ·  待确认行动 \(today.proposedActionCount) 项")
-                    .font(IOSFonts.caption)
-                    .foregroundStyle(IOSColors.textMuted)
-                    .monospacedDigit()
+                if let capture {
+                    if capture.phase == "recording" {
+                        HStack(spacing: 12) {
+                            if let level = capture.level {
+                                ProgressView(value: level)
+                                    .tint(IOSColors.live)
+                                    .accessibilityLabel("输入电平")
+                            }
+                            if capture.actions.contains(.end) {
+                                IOSPrimaryButton("标记重点", systemImage: "bookmark", isPrimary: false, minimumHeight: 44) {
+                                    store.send(.markActiveCapture)
+                                }
+                                .accessibilityIdentifier("today-mark-highlight")
+                            }
+                        }
+                    }
+                } else if let quickNote {
+                    IOSPrimaryButton("开始录音", systemImage: "mic.fill", fillsWidth: true, minimumHeight: 46) {
+                        store.toggleModeSession(quickNote)
+                    }
+                    .disabled(!quickNote.canToggleSession || quickNote.isSessionActive)
+                    .accessibilityIdentifier("mode-switch-\(quickNote.id)")
+                    if !quickNote.canToggleSession {
+                        Text(today.captureSelectedSource == "bean" && !today.deviceConnected
+                            ? "请先连接安克录音豆，或切换录音来源。"
+                            : "暂时无法录音，请检查录音来源和设备状态。")
+                            .font(IOSFonts.footnote)
+                            .foregroundStyle(IOSColors.textSecondary)
+                    }
+                }
             }
         }
     }
 
-    private func modeCard(_ card: ModePickerCardSnapshot) -> some View {
+    private func workspaceRow(_ card: ModePickerCardSnapshot) -> some View {
         let route = workspaceRoute(for: card.id)
-        let iconName = HostSection(rawValue: card.id)?.icon ?? "waveform"
-        return IOSCard(borderColor: card.isSessionActive ? IOSColors.live.opacity(0.4) : IOSColors.border) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    Image(systemName: iconName)
-                        .font(IOSFonts.headline)
-                        .foregroundStyle(card.isSessionActive ? IOSColors.live : IOSColors.accent)
-                        .frame(width: 38, height: 38)
-                        .background(
-                            card.isSessionActive ? IOSColors.brandSoft : IOSColors.bgSubtle,
-                            in: RoundedRectangle(cornerRadius: IOSRadii.control)
-                        )
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(card.title)
-                                .font(IOSFonts.headline)
-                                .foregroundStyle(IOSColors.textPrimary)
-                            IOSBadge(
-                                card.statusBadge,
-                                tint: card.isSessionActive ? IOSColors.brand : IOSColors.textSecondary
-                            )
-                        }
-                        Text(card.metricText)
-                            .font(IOSFonts.caption)
-                            .foregroundStyle(IOSColors.textMuted)
-                            .monospacedDigit()
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 4)
-                }
-
-                Text(card.subtitle)
-                    .font(IOSFonts.footnote)
-                    .foregroundStyle(IOSColors.textSecondary)
-                    .lineLimit(2)
-
+        return HStack(spacing: 10) {
+            Button {
+                onOpenWorkspace(route)
+            } label: {
                 HStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        Toggle(
-                            "\(card.title)录音开关",
-                            isOn: Binding(
-                                get: { card.isSessionActive },
-                                set: { _ in store.toggleModeSession(card) }
-                            )
-                        )
-                        .labelsHidden()
-                        .tint(IOSColors.brand)
-                        .disabled(!card.canToggleSession)
-                        .accessibilityIdentifier("mode-switch-\(card.id)")
-
-                        Text(card.isSessionActive ? "录音中" : "待机")
-                            .font(IOSFonts.footnoteMedium)
+                    Image(systemName: HostSection(rawValue: card.id)?.icon ?? "waveform")
+                        .foregroundStyle(card.isSessionActive ? IOSColors.brand : IOSColors.accent)
+                        .frame(width: 24)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(card.title)
+                            .font(IOSFonts.subheadlineSemibold)
+                            .foregroundStyle(IOSColors.textPrimary)
+                        Text(card.isSessionActive ? card.statusBadge : card.metricText)
+                            .font(IOSFonts.caption)
                             .foregroundStyle(card.isSessionActive ? IOSColors.brand : IOSColors.textSecondary)
-                            .accessibilityHidden(true)
+                            .monospacedDigit()
                     }
-
-                    Spacer(minLength: 8)
-
-                    IOSPrimaryButton(
-                        "进入工作区",
-                        systemImage: "arrow.right",
-                        isPrimary: card.isSessionActive,
-                        trailingImage: true
-                    ) {
-                        onOpenWorkspace(route)
-                    }
-                    .accessibilityIdentifier("enter-workspace-\(card.id)")
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(IOSFonts.captionSemibold)
+                        .foregroundStyle(IOSColors.textMuted)
                 }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("打开\(card.title)")
+            .accessibilityIdentifier("enter-workspace-\(card.id)")
+
+            if route != .quickNote, !card.isSessionActive, store.activeCapture == nil {
+                IOSPrimaryButton("开始", isPrimary: false) {
+                    store.toggleModeSession(card)
+                }
+                .disabled(!card.canToggleSession)
+                .accessibilityLabel("开始\(card.title)")
+                .accessibilityIdentifier("mode-switch-\(card.id)")
             }
         }
     }
@@ -141,13 +151,35 @@ struct IOSTodayView: View {
         default: .quickNote
         }
     }
+}
 
-    static func submitQuickNote(draft: inout String, store: HostSessionStore) {
-        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let title = String(trimmed.prefix(24))
-        if store.sendReturningError(.createNote(title: title, text: trimmed, stayOnPage: true)) == nil {
-            draft = ""
+struct IOSRecordingDeviceLabel: View {
+    let title: String
+    let icon: String
+    let detail: String
+    var chevron = "chevron.right"
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(IOSFonts.title3)
+                .foregroundStyle(IOSColors.accent)
+                .frame(width: 38, height: 38)
+                .background(IOSColors.bgSubtle, in: RoundedRectangle(cornerRadius: IOSRadii.control))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(IOSFonts.headline)
+                    .foregroundStyle(IOSColors.textPrimary)
+                Text(detail)
+                    .font(IOSFonts.footnote)
+                    .foregroundStyle(IOSColors.textSecondary)
+            }
+            Spacer(minLength: 4)
+            Image(systemName: chevron)
+                .font(IOSFonts.captionSemibold)
+                .foregroundStyle(IOSColors.textMuted)
         }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
     }
 }

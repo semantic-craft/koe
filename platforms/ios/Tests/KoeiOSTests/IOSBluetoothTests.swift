@@ -77,6 +77,7 @@ final class IOSBluetoothTests: XCTestCase {
 
             store.send(.deviceRelease)
             XCTAssertNil(sheet.disconnectedScanButton)
+            XCTAssertTrue(sheet.connectionHint.contains("用本机连接"))
             store.send(.deviceOpenGuide)
             let guide = try XCTUnwrap(store.snapshot.device.guide)
             XCTAssertEqual(guide.mode, "connect_guide")

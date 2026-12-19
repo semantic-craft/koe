@@ -102,22 +102,30 @@ final class IOSWorkspaceTests: XCTestCase {
         }
     }
 
-    func testSavingTodayDraftIgnoresAnUnrelatedObserverError() throws {
+    func testTodayOpensDeviceControlsWithoutOfferingTextCapture() throws {
         try withWorkspace { store in
-            // The native adapter may report an unrelated error as the Rust snapshot arrives.
-            store.onSnapshotChanged = { [weak store] _ in store?.reportNativeError("旧的麦克风错误") }
-            var draft = "保留本次保存结果"
-            let saved = draft
-            IOSTodayView.submitQuickNote(draft: &draft, store: store)
-            XCTAssertTrue(draft.isEmpty)
-            XCTAssertEqual(store.quickNoteWorkspace.cards.first?.segments.first?.text, saved)
-            XCTAssertNotNil(store.navigation.effectiveError)
+            var opened = false
+            let home = try IOSTodayView(store: store, onOpenDevice: { opened = true },
+                                        onOpenWorkspace: { _ in XCTFail() }).inspect()
+            let notes = try IOSModeWorkspacesView(store: store, route: .quickNote, onSelectRecord: { _ in },
+                                                  onOpenSource: { _ in }).inspect()
+            XCTAssertThrowsError(try home.find(viewWithAccessibilityIdentifier: "quick-note-input"))
+            XCTAssertThrowsError(try notes.find(viewWithAccessibilityIdentifier: "quick-note-submit"))
+            try home.find(viewWithAccessibilityIdentifier: "today-bean-device").button().tap()
+            XCTAssertTrue(opened)
+            XCTAssertThrowsError(try home.find(viewWithAccessibilityIdentifier: "mode-switch-notes"))
+            let mark = try home.find(viewWithAccessibilityIdentifier: "today-mark-highlight")
+            try mark.find(ViewType.Button.self).tap()
+            XCTAssertTrue(store.recentTraceEntries.contains { $0.name == "mark_active_capture" })
+            let sheet = try IOSDeviceSheetView(store: store).inspect()
+            XCTAssertNoThrow(try sheet.find(text: RecordingGuide.bean))
+            XCTAssertThrowsError(try sheet.find(viewWithAccessibilityIdentifier: "dji-case-card-toggle"))
         }
     }
 
     func testTodayOffersCaptureSourceSelection() throws {
         try withWorkspace { store in
-            let root = try IOSTodayView(store: store, onOpenWorkspace: { _ in }).inspect()
+            let root = try IOSTodayView(store: store, onOpenDevice: {}, onOpenWorkspace: { _ in }).inspect()
             XCTAssertNoThrow(try root.find(viewWithAccessibilityIdentifier: "capture-source-picker"))
             let sheet = try IOSCaptureSourceSheet(store: store).inspect()
             for input in store.captureStudio.studio.inputs {

@@ -221,6 +221,10 @@ struct AccessibilityContractsTests {
         #expect(recordsNav.description?.contains("0") == true)
         _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Workspace.root)
         _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Workspace.backButton)
+        _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Today.beanGuideButton)
+        _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Today.djiGuideButton)
+        _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Today.sourceTitleButton,
+                                    expectedValue: store.today.captureSelectedLabel)
         _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Today.startQuickNoteButton)
         _ = try await waitForAXNode(host: host, identifier: KoeAccessibilityID.Today.startMeetingButton)
 
@@ -312,6 +316,29 @@ struct AccessibilityContractsTests {
         )
         #expect(chatField.role == kAXTextFieldRole as String)
         #expect(asrField.role == kAXTextFieldRole as String)
+    }
+
+    @Test("Both device guides open from Today before any hardware is connected")
+    @MainActor
+    func todayDeviceGuides() async throws {
+        ensureAppLaunched()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+        for (button, action) in [
+            (KoeAccessibilityID.Today.beanGuideButton, KoeAccessibilityID.Device.beanConnectButton),
+            (KoeAccessibilityID.Today.djiGuideButton, KoeAccessibilityID.Dji.openCaptureButton)
+        ] {
+            let (window, host) = makeOffscreenWindow(rootView: TodayView(store: store))
+            defer { tearDownWindow(window) }
+            if isSelfAXApiDisabled() { return }
+            _ = try await waitForAXNode(host: host, identifier: button)
+            try #require(SelfProcessAXReader.pressElement(pid: getpid(), identifier: button))
+            _ = try await waitForAXNode(host: host, identifier: action)
+            #expect(store.activeCapture == nil)
+            #expect(store.device.guide == nil)
+        }
     }
 
     @Test("Nested DJI DisclosureGroups expose single AXDisclosureTriangle IDs and keep child identifiers")

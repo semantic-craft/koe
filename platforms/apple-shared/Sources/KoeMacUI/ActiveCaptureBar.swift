@@ -40,10 +40,10 @@ struct ActiveCaptureBar: View {
                         .monospacedDigit()
                         .lineLimit(1)
                 }
-                if !compact, let level = capture.level {
+                if let level = capture.level {
                     ProgressView(value: level)
                         .tint(AppColors.brandLive)
-                        .frame(width: 68)
+                        .frame(width: compact ? 44 : 68)
                         .accessibilityLabel("麦克风电平")
                 }
                 Spacer(minLength: 4)

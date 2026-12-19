@@ -15,7 +15,6 @@ struct IOSQuickNoteWorkspaceView: View {
         IOSWorkspaceCaptureHeader(store: store, mode: .quickNote, title: "收件箱 \(workspace.inboxCount)  |  共 \(workspace.totalCount) 条",
                                   source: workspace.sourceLabel, status: workspace.isActive ? "记录中" : "就绪",
                                   isActive: workspace.isActive, canStart: workspace.canStart)
-        IOSQuickNoteComposer(store: store)
         ScrollView(.horizontal, showsIndicators: false) {
             HStack {
                 filterButton("全部", .all)

@@ -60,11 +60,11 @@ struct SpeechSettingsCard: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text("允许将录音音频上传到云端")
+                            Text("允许上传音频用于云端转写")
                                 .font(.system(size: AppFontSizes.sm, weight: .medium))
-                            InfoTip("这是独立的音频上传授权。切换识别引擎或下载模型不会改变此授权。关闭后音频保存在本机，文字整理服务仍可接收转写文字。")
+                            InfoTip("切换识别引擎或下载模型不会改变音频上传许可。")
                         }
-                        Text("独立音频上传授权。关闭后音频仅保留在本机，文本整理服务仍可处理转写文字。")
+                        Text("开关立即生效。关闭后不向云端转写服务发送音频，云端整理服务仍可接收转写文字。")
                             .font(.system(size: AppFontSizes.xs))
                             .foregroundStyle(AppColors.textMuted)
                     }
@@ -75,7 +75,7 @@ struct SpeechSettingsCard: View {
                     ))
                     .labelsHidden()
                     .toggleStyle(.switch)
-                    .accessibilityLabel("允许将录音音频上传到云端")
+                    .accessibilityLabel("允许上传音频用于云端转写")
                     .accessibilityIdentifier(KoeAccessibilityID.Settings.speechCloudUploadToggle)
                 }
 

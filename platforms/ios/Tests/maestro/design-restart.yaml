@@ -1,7 +1,7 @@
 appId: com.semanticcraft.koe.ios
 ---
 - extendedWaitUntil:
-    visible: "模式选择"
+    visible: {id: "today-bean-device"}
     timeout: 25000
 - tapOn: {id: "settings-button"}
 - scrollUntilVisible:
