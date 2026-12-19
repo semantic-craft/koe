@@ -409,12 +409,12 @@ extension BluetoothBridge {
             timeout = 25
         } else {
             #if os(iOS)
-            return // Preserve passive background discovery and state restoration.
-            #else
+            // Keep passive discovery unbounded, but time out an active retry.
+            guard reconnectingPeripheral != nil else { return }
+            #endif
             guard !scanInitiatedByUser, case let .scanning(attempt) = reconnectState,
                   isBoundedReconnectScan || attempt > 0 else { return }
             timeout = reconnectScanWindowSeconds
-            #endif
         }
         scheduleTimer(after: timeout, slot: .scanWindow) { [weak self] in
             self?.handleScanWindowTimerFired()
