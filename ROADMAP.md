@@ -6,17 +6,17 @@ macOS、iOS 与 Android 原生宿主已交付，共用 Rust 领域、服务与�
 
 | 部分 | 范围 |
 | --- | --- |
-| 输入 | **Soundcore Work（D3200）录音豆为主力硬件**：三端 BLE GATT 零配对直连、166 字节精准断点续传、双击书签与 `CustodyReceipt` 落盘删档保护，按时长智能分流（闪记 / 全天），并在 Rust/CLI 层提供 Wi-Fi SoftAP 快传（`koe device wifi-sync`）与 `03.56+` 固件 `0B/8B` 绑定认证（GUI 保持 BLE-first）。**DJI Mic Mini 2S 为兼容扩展**：支持桌面 RX 48 kHz 收音（不碰 Responsay IF0 HID）、TX 充电仓只读导入与 2TX NCC 对齐合轨。另支持 Mac 麦克风 + 系统音频双路、三端麦克风（iOS 中断自动续录与 HFP 规避、Android `PARTIAL_WAKE_LOCK` + BLE `ScanFilter` + 媒体回放避让）、手动文字与 WAV/TXT/Markdown/`.koepack` 导入 |
+| 输入 | **Soundcore Work（D3200）录音豆为主力硬件**：三端 BLE GATT 零配对直连、166 字节精准断点续传、双击书签与 `CustodyReceipt` 落盘删档保护，按时长智能分流（闪记 / 全天），并在 Rust/CLI 层提供 Wi-Fi SoftAP 快传（`koe device wifi-sync`）与 `03.56+` 固件 `0B/8B` 绑定认证（GUI 保持 BLE-first）。**DJI Mic Mini 2S 为兼容扩展**：支持桌面 RX 48 kHz 收音（不碰 Responsay IF0 HID）、macOS/Android/iOS 三端充电仓 USB-C 只读导盘（`stagedReadOnly` 零清卡门禁）、2TX NCC 对齐合轨与详情页 TX1/TX2/备份轨切换回听。另支持 Mac 麦克风 + 系统音频双路、三端麦克风（iOS 中断自动续录与 HFP 规避、Android `PARTIAL_WAKE_LOCK` + BLE `ScanFilter` + 媒体回放避让）、手动文字与 WAV/TXT/Markdown/`.koepack` 导入 |
 | 硬件与音频 | 统一收拢至「设置 → 硬件与音频」，优先展示 Soundcore Work 录音豆连接/控制/释放手机与音频保留配额，兼容展示 DJI 自动化导入与精简双向 DUML 控制（零格式化入口）以及本机音频路径 |
-| 转写与模型 | 收拢至「设置 → 转写与模型」，阿里云 DashScope（千问）和 DeepSeek 凭据分别由平台安全存储保管。云端 ASR 默认 `qwen-audio-3.1-asr-flash-streaming`（热词直注 ASR 阶段并支持云端/本地静音压缩），另有千问文件转写、DeepSeek ASR、Apple 本机识别及 macOS Metal 加速离线模型（失败自动回退 CPU）。文字整理与问答默认 `deepseek-flash`，可选 `deepseek-v4-pro` 或自定义 OpenAI 兼容服务 |
-| 处理 | Rust 管理音频与记录归属；共享 SpeechSession 接 Apple、下载模型与云端识别（含 Mac 系统音频「对方」+ 麦克风「我」双路实时与录后批转写、6 dB 双轨串音抑制、静音压缩时间轴回映与长音频有界背压）；全天听记采用自适应 VAD 静音切段（120 秒软窗 + 2 秒静音谷 + 300 秒硬上限），提供合并事件子切片直达与校验 `[record_id + S#]` 引用的二阶段当日 AI 回顾（受 `RequestKey` 防重扣费保护） |
+| 转写与模型 | 收拢至「设置 → 转写与模型」，阿里云 DashScope（千问）、DeepSeek 与火山引擎豆包三槽凭据分别由平台安全存储保管并严格隔离端点。云端 ASR 默认 `qwen-audio-3.1-asr-flash-streaming`（热词直注 ASR 阶段并支持云端/本地静音压缩），另有千问文件转写（离线批转写 3 槽并发且绕过静音压缩）、火山引擎豆包语音识别 2.0（含 `doubao-hybrid` 豆包转写 + DeepSeek 分析一键预设与 `2 GiB` 长 WAV 有界分窗续接）、DeepSeek ASR、Apple 本机识别及 macOS Metal 加速离线模型（失败自动回退 CPU），纯静音进入中性 `AnalysisState::NoSpeech` 终态。文字整理与问答默认 `deepseek-flash`，可选 `deepseek-v4-pro` 或自定义 OpenAI 兼容服务 |
+| 处理 | Rust 管理音频与记录归属；共享 SpeechSession 接 Apple、下载模型与云端识别（含 Mac 系统音频「对方」+ 麦克风「我」双路实时与录后批转写、6 dB 双轨串音抑制、静音压缩时间轴回映与长音频有界背压）；全天听记采用平稳滑窗最小噪底自适应 VAD 静音切段（120 秒软窗 + 2 秒静音谷 + 300 秒硬上限），提供三端合并事件子切片直达与校验 `[record_id + S#]` 引用的二阶段当日 AI 回顾（受 `RequestKey` 防重扣费保护） |
 | 首页与导航 | macOS 默认「今天」活首页（顶部捕获条支持一键开始双路会议与记闪记、优先展示录音豆状态、下方直显今日时间轴与待确认行动，支持事后一键「转为会议纪要」）；侧栏精简为 4+1，状态栏提供录音豆/采集实时态、一键开双路会议、记闪记与录音中「标记重点」（`slice_marks`）；记录页支持全文与结构化筛选（说话人/模式/日期区间）并保留工作区入口与深链 |
-| 记录详情 | 单条记录的纪要与过期重算提示、原文分段编辑与说话人改名合并、重点、音频播放、重命名、归档防误删与移到回收站、Markdown 导出 |
+| 记录详情 | 单条记录的千问 Note 级阅读大纲、有据章节导航、三端重点跳播与过期重算提示、原文分段编辑与说话人改名合并、分轨回听、重命名、归档防误删与移到回收站、Markdown 导出 |
 | 回收站 | 30 天保留期软删除、底部可撤销提示、恢复、单条彻底清除与清空回收站；先提交元数据再清理本机音频 |
 | 待办与记忆 | 候选审核、编辑、忽略、恢复与待办完成；保留真实来源 |
 | 实时纪要 | 独立页面展示本次采集原文与已有 AI 纪要，全天按已完成分段更新，普通会议停录后整理；停止后保持范围，历史转写不会抢占 |
 | 问答 | 独立主导航，指定记录或全库检索；有配置时调用模型；无配置时明确展示原文检索 |
-| 本地 AI 接口 | macOS 运行中经属主私有 `koe.sock` 提供本地 RPC，CLI/MCP 支持默认回退单写或 `--bridge-only` 零抢锁模式；MCP stdio 提供 17 项检索、`get_record` 分段分页、审核、修订、`manage_vocabulary` 纪要热词与设备工具，macOS 断链/唤醒自动重连已落地（真机验收跟踪 [#834](https://github.com/semantic-craft/koe/issues/834) / [#757](https://github.com/semantic-craft/koe/issues/757)）；无人值守采集与外部代理边界见 [ADR 0004](docs/adr/0004-autonomous-ingest-and-agent-boundary.md) |
+| 本地 AI 接口 | macOS 运行中经属主私有 `koe.sock` 提供本地 RPC，统一签名 `koe` CLI（随 `Koe.app` 打包）与 MCP stdio 支持默认回退单写或 `--bridge-only` 零抢锁模式；MCP stdio 提供 28 项深度领域工具（含检索、`get_record` 分段分页与安全结构化元数据、审核、修订、`manage_vocabulary` 纪要热词、设备控制及两步 `confirm_token` 永久销毁门控），并支持跨端 iCloud Drive `KoeInbox` 纯文字同步；macOS 断链/唤醒自动重连已落地（真机验收归口 [#915](https://github.com/semantic-craft/koe/issues/915)）；无人值守采集与外部代理边界见 [ADR 0004](docs/adr/0004-autonomous-ingest-and-agent-boundary.md) |
 | 诊断 | 三端分享或保存脱敏飞行记录，CLI 使用 `koe doctor --bundle` 导出并用 `--replay` 在隔离工作区确定性回放 |
 | 版本与更新 | 侧栏顶部版本胶囊、状态栏/Dock 菜单、关于面板与 CLI（`version` / `doctor`）同源展示版本号与构建号；点击侧栏版本胶囊、应用菜单或状态栏/Dock 菜单支持按需手动连接 GitHub Releases 检查正式版更新、展示发行说明与架构匹配安装包下载入口，后台不自动联网 |
 
@@ -37,7 +37,7 @@ macOS、iOS 与 Android 原生宿主已交付，共用 Rust 领域、服务与�
 
 ## 后续产品
 
-- **DJI Mic Mini 2S 移动端延伸。** Mac 桌面实时收音、充电仓 0 点击导入、2TX 精对齐合轨、6 项双向 DUML 控制与 System 1 减法重构均已合入 `main`（实机收口见 [#871](https://github.com/semantic-craft/koe/issues/871)、[#877](https://github.com/semantic-craft/koe/issues/877)、[#879](https://github.com/semantic-craft/koe/issues/879)）；后续按需补齐移动端 BLE 轻量遥测（`0xFFF4`/`0xFFF5`）与移动端 USB-C 导盘。
+- **DJI Mic Mini 2S 移动端延伸。** Mac 桌面实时收音、充电仓 0 点击导入、2TX 精对齐合轨、6 项双向 DUML 控制、System 1 减法重构以及 Android（[#940](https://github.com/semantic-craft/koe/pull/940)）与 iOS（[#944](https://github.com/semantic-craft/koe/pull/944)）充电仓 USB-C 只读导盘与分轨回听均已合入 `main`（实机收口归口 [#915](https://github.com/semantic-craft/koe/issues/915)）；后续按需补齐移动端 BLE 轻量遥测（`0xFFF4`/`0xFFF5`）。
 
 - **iOS ActivityKit 扩展。** 已有锁屏媒控，灵动岛与实时活动另行评估。
 - **跨设备资料同步。** 先确定身份、冲突、原始音频归档和撤销规则，再接真实传输与备份。当前单写本机库不充当同步协议。
