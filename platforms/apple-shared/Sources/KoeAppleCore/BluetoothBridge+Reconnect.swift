@@ -399,19 +399,24 @@ extension BluetoothBridge {
     }
 
     func armScanWindowIfNeeded() {
-        #if os(iOS)
-        guard pendingAutoReconnectCause == .offlinePull else { return }
-        #endif
-        let shouldBound: Bool
-        if case let .scanning(windowAttempt) = reconnectState {
-            shouldBound = isBoundedReconnectScan || windowAttempt > 0
-        } else {
-            shouldBound = false
-        }
-        guard shouldBound, !scanInitiatedByUser, isHostActivated, isScanRequested,
-              peripheral == nil || pendingAutoReconnectCause == .offlinePull, !reportedReady, !teardownPending,
+        guard isHostActivated, isScanRequested, !reportedReady, !teardownPending,
               central?.state == .poweredOn else { return }
-        scheduleTimer(after: reconnectScanWindowSeconds, slot: .scanWindow) { [weak self] in
+        let timeout: TimeInterval
+        if pendingAutoReconnectCause == .offlinePull {
+            timeout = reconnectScanWindowSeconds
+        } else if peripheral != nil || (scanInitiatedByUser && reconnectingPeripheral != nil) {
+            // CoreBluetooth may never complete a connect. Allow time for pairing.
+            timeout = 25
+        } else {
+            #if os(iOS)
+            return // Preserve passive background discovery and state restoration.
+            #else
+            guard !scanInitiatedByUser, case let .scanning(attempt) = reconnectState,
+                  isBoundedReconnectScan || attempt > 0 else { return }
+            timeout = reconnectScanWindowSeconds
+            #endif
+        }
+        scheduleTimer(after: timeout, slot: .scanWindow) { [weak self] in
             self?.handleScanWindowTimerFired()
         }
     }
@@ -461,8 +466,7 @@ extension BluetoothBridge {
 
     private func handleScanWindowTimerFired() {
         cancelScanWindowTimerOnly()
-        guard isHostActivated, isScanRequested, !reportedReady, !teardownPending,
-              peripheral == nil || pendingAutoReconnectCause == .offlinePull else { return }
+        guard isHostActivated, isScanRequested, !reportedReady, !teardownPending else { return }
         teardownLocalBleLink()
         emit("disconnected")
         applyReconnectTrigger(.connectFailed)

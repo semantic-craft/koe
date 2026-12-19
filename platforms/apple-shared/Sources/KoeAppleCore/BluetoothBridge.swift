@@ -240,6 +240,7 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
         target.delegate = self
         central.stopScan()
         central.connectPeer(target)
+        armScanWindowIfNeeded()
     }
 
     func announceConnection(_ target: any BlePeripheral, name: String? = nil) {
@@ -404,8 +405,8 @@ public final class BluetoothBridge: NSObject, CBPeripheralDelegate {
             central.stopScan()
         }
         guard peripheral === connected else { return }
-        // Offline recovery needs a usable GATT channel. checkReady ends the window.
-        if pendingAutoReconnectCause != .offlinePull { cancelScanWindowTimerOnly() }
+        // A connection is only usable after GATT discovery and subscription.
+        armScanWindowIfNeeded()
         connected.delegate = self
         Self.logger.info("Connected to D3200, discovering GATT services")
         connected.discoverServices(nil)
