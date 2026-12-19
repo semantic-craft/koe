@@ -36,8 +36,8 @@ struct KoeAppleCorePlatformTests {
 
         store.send(
             .syncAppMetadata(
-                version: "2.8.4",
-                build: "22",
+                version: "2.8.5",
+                build: "23",
                 platform: "ios",
                 hostDisplayName: "iPhone",
                 supportsSystemAudio: false,
@@ -109,8 +109,8 @@ struct KoeAppleCorePlatformTests {
         defer { sourceStore.shutdown() }
         sourceStore.send(
             .syncAppMetadata(
-                version: "2.8.4",
-                build: "22",
+                version: "2.8.5",
+                build: "23",
                 platform: "ios",
                 hostDisplayName: "iPhone",
                 supportsSystemAudio: false,
