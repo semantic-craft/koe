@@ -17,6 +17,19 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 
+#[derive(Clone, Copy)]
+struct LiveTimeouts {
+    keepalive_interval: Duration,
+    idle_timeout: Duration,
+}
+
+impl LiveTimeouts {
+    const PRODUCTION: Self = Self {
+        keepalive_interval: KEEPALIVE_INTERVAL,
+        idle_timeout: IDLE_TIMEOUT,
+    };
+}
+
 /// A live result for the recording bound to this stream by its caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LiveEvent {
@@ -64,6 +77,22 @@ impl LiveTranscription {
         config: ProviderConfig,
         wakeup: WakeupSignal,
     ) -> Result<Self, String> {
+        Self::start_with_wakeup_and_timeouts(config, wakeup, LiveTimeouts::PRODUCTION)
+    }
+
+    #[cfg(test)]
+    fn start_with_timeouts(
+        config: ProviderConfig,
+        timeouts: LiveTimeouts,
+    ) -> Result<Self, String> {
+        Self::start_with_wakeup_and_timeouts(config, WakeupSignal::new(), timeouts)
+    }
+
+    fn start_with_wakeup_and_timeouts(
+        config: ProviderConfig,
+        wakeup: WakeupSignal,
+        timeouts: LiveTimeouts,
+    ) -> Result<Self, String> {
         super::validate_endpoint(&config, "wss", "ws")?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -80,7 +109,14 @@ impl LiveTranscription {
                     _ = cancellation.changed() => None,
                     result = tokio::time::timeout(
                         SESSION_TIMEOUT,
-                        stream(config, input, &mut finish, output.clone(), wakeup.clone()),
+                        stream(
+                            config,
+                            input,
+                            &mut finish,
+                            output.clone(),
+                            wakeup.clone(),
+                            timeouts,
+                        ),
                     ) => {
                         Some(result.unwrap_or_else(|_| Err("实时转写已达到四小时会话上限".into())))
                     }
@@ -183,6 +219,7 @@ async fn stream(
     finish: &mut watch::Receiver<bool>,
     output: mpsc::Sender<LiveEvent>,
     wakeup: WakeupSignal,
+    timeouts: LiveTimeouts,
 ) -> Result<(), String> {
     let ready = tokio::time::timeout(CONNECT_TIMEOUT, asr::connect(&config, true))
         .await
@@ -211,7 +248,7 @@ async fn stream(
                 break;
             };
             for bytes in chunk.chunks(3_200) {
-                tokio::time::timeout(IDLE_TIMEOUT, async {
+                tokio::time::timeout(timeouts.idle_timeout, async {
                     sink.lock()
                         .await
                         .send(Message::Binary(bytes.to_vec().into()))
@@ -223,7 +260,7 @@ async fn stream(
             }
         }
         finished_sending.store(true, Ordering::Release);
-        tokio::time::timeout(IDLE_TIMEOUT, async {
+        tokio::time::timeout(timeouts.idle_timeout, async {
             sink.lock().await.send(asr::finish_message(&task_id)).await
         })
         .await
@@ -234,8 +271,8 @@ async fn stream(
     };
     let receive = async {
         let mut keepalive = tokio::time::interval_at(
-            tokio::time::Instant::now() + KEEPALIVE_INTERVAL,
-            KEEPALIVE_INTERVAL,
+            tokio::time::Instant::now() + timeouts.keepalive_interval,
+            timeouts.keepalive_interval,
         );
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -252,9 +289,11 @@ async fn stream(
                     started += now.saturating_duration_since(blocked_since.max(started));
                     finish_started.set(Some(started));
                 }
-                IDLE_TIMEOUT.saturating_sub(now.saturating_duration_since(started))
+                timeouts
+                    .idle_timeout
+                    .saturating_sub(now.saturating_duration_since(started))
             });
-            let read_timeout = finish_remaining.unwrap_or(IDLE_TIMEOUT);
+            let read_timeout = finish_remaining.unwrap_or(timeouts.idle_timeout);
             if read_timeout.is_zero() {
                 return Err("实时转写超过一分钟未收到任务结束响应".into());
             }
@@ -308,10 +347,12 @@ async fn stream(
                 }
                 // Reading a Ping queued its Pong; flush even with no outbound audio.
                 Message::Ping(_) => {
-                    tokio::time::timeout(IDLE_TIMEOUT, async { sink.lock().await.flush().await })
-                        .await
-                        .map_err(|_| "实时转写保活发送超时")?
-                        .map_err(|_| "实时转写保活发送失败")?
+                    tokio::time::timeout(timeouts.idle_timeout, async {
+                        sink.lock().await.flush().await
+                    })
+                    .await
+                    .map_err(|_| "实时转写保活发送超时")?
+                    .map_err(|_| "实时转写保活发送失败")?
                 }
                 Message::Pong(_) => {}
                 _ => return Err("实时转写连接提前断开或返回无效数据".into()),
@@ -326,7 +367,69 @@ async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DASHSCOPE_ASR_MODEL;
     use serde_json::{json, Value};
+    use std::time::Instant;
+
+    // Preserves the 1:3 ratio of production defaults (20s keepalive / 60s idle)
+    // while giving CI scheduling enough headroom to avoid timing flakes.
+    const TEST_TIMEOUTS: LiveTimeouts = LiveTimeouts {
+        keepalive_interval: Duration::from_millis(100),
+        idle_timeout: Duration::from_millis(300),
+    };
+
+    const _: () = {
+        assert!(LiveTimeouts::PRODUCTION.keepalive_interval.as_secs() == 20);
+        assert!(LiveTimeouts::PRODUCTION.idle_timeout.as_secs() == 60);
+    };
+
+    type ServerSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    fn test_config(endpoint: String) -> ProviderConfig {
+        ProviderConfig::new(endpoint, DASHSCOPE_ASR_MODEL.into(), "unit-test-key".into())
+    }
+
+    async fn ready(stream: tokio::net::TcpStream) -> (ServerSocket, String) {
+        let (socket, id, _) = ready_with_request(stream).await;
+        (socket, id)
+    }
+
+    async fn ready_with_request(stream: tokio::net::TcpStream) -> (ServerSocket, String, Value) {
+        let mut socket = tokio_tungstenite::accept_async(stream).await.expect("ws");
+        let run_text = socket
+            .next()
+            .await
+            .expect("run frame")
+            .expect("ok")
+            .into_text()
+            .expect("text");
+        let run: Value = serde_json::from_str(&run_text).expect("run json");
+        assert_eq!(run["payload"]["model"], "qwen-audio-3.1-asr-flash-streaming");
+        let id = run["header"]["task_id"].as_str().expect("id").to_owned();
+        socket
+            .send(event(&id, "task-started"))
+            .await
+            .expect("started");
+        (socket, id, run)
+    }
+
+    fn event(id: &str, name: &str) -> Message {
+        Message::Text(
+            json!({"header":{"task_id":id,"event":name},"payload":{}})
+                .to_string()
+                .into(),
+        )
+    }
+
+    fn final_sentence(id: &str, text: &str) -> Message {
+        Message::Text(
+            json!({"header":{"task_id":id,"event":"result-generated"},
+                "payload":{"output":{"sentence":{"sentence_id":7,"sentence_end":true,"begin_time":0,"end_time":100,"text":text}}}
+            })
+            .to_string()
+            .into(),
+        )
+    }
 
     #[test]
     fn live_transcription_sends_sanitized_qwen_vocabulary_in_run_task() {
@@ -407,6 +510,226 @@ mod tests {
             }
             assert!(std::time::Instant::now() < deadline, "live finish timeout");
             std::thread::sleep(Duration::from_millis(5));
+        }
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn live_ws_keeps_healthy_connection_without_audio_for_over_a_minute() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let endpoint = format!("ws://{}", listener.local_addr().expect("addr"));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (pause_tx, pause_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt")
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+                    let (tcp, _) = listener.accept().await.expect("accept");
+                    let (mut socket, id, request) = ready_with_request(tcp).await;
+                    assert!(matches!(
+                        socket.next().await.expect("binary").expect("ok"),
+                        Message::Binary(_)
+                    ));
+                    let mut probes = 0;
+                    let mut saw_pong = false;
+                    socket
+                        .send(Message::Ping(vec![6, 1].into()))
+                        .await
+                        .expect("ping");
+                    ready_tx.send(()).expect("ready");
+                    // Pause longer than TEST_TIMEOUTS.idle_timeout (300ms) and >= 2 keepalive ticks (100ms).
+                    let pause = tokio::time::sleep(Duration::from_millis(350));
+                    tokio::pin!(pause);
+                    let paused = loop {
+                        tokio::select! {
+                            _ = &mut pause => break true,
+                            frame = socket.next() => match frame {
+                                Some(Ok(Message::Ping(_))) => {
+                                    probes += 1;
+                                    socket.flush().await.expect("flush pong");
+                                }
+                                Some(Ok(Message::Pong(data))) if data.as_ref() == [6, 1] => saw_pong = true,
+                                _ => break false,
+                            },
+                        }
+                    };
+                    pause_tx.send(paused).expect("pause result");
+                    if !paused {
+                        return;
+                    }
+                    assert!(saw_pong && probes >= 2, "keepalives must work in both directions");
+                    assert_eq!(request["payload"]["parameters"]["heartbeat"], true);
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        loop {
+                            match socket.next().await.expect("post-pause frame").expect("ok") {
+                                Message::Ping(_) => socket.flush().await.expect("flush pong"),
+                                Message::Text(text) => {
+                                    let command: Value = serde_json::from_str(&text).expect("command");
+                                    assert_eq!(command["header"]["action"], "finish-task");
+                                    break;
+                                }
+                                other => panic!("unexpected frame after pause: {other:?}"),
+                            }
+                        }
+                        socket
+                            .send(final_sentence(&id, "after pause"))
+                            .await
+                            .expect("final");
+                        socket
+                            .send(event(&id, "task-finished"))
+                            .await
+                            .expect("finished");
+                    })
+                    .await
+                    .expect("finish sequence after pause");
+                });
+        });
+        let mut live =
+            LiveTranscription::start_with_timeouts(test_config(endpoint), TEST_TIMEOUTS)
+                .expect("start live");
+        live.push_audio(vec![1; 3200]).expect("push audio");
+        ready_rx.recv_timeout(Duration::from_secs(2)).expect("ready");
+        assert!(
+            pause_rx.recv_timeout(Duration::from_secs(2)).expect("paused"),
+            "healthy socket closed during the audio pause: {:?}",
+            live.poll()
+        );
+        live.finish().expect("finish");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while !events
+            .iter()
+            .any(|e| matches!(e, LiveEvent::Finished | LiveEvent::Failed(_)))
+        {
+            events.extend(live.poll());
+            assert!(Instant::now() < deadline, "missing final/terminal after pause");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            matches!(&events[..], [LiveEvent::Final { segment, .. }, LiveEvent::Finished] if segment.text == "after pause"),
+            "{events:?}"
+        );
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn live_ws_times_out_when_open_server_stops_responding() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let endpoint = format!("ws://{}", listener.local_addr().expect("addr"));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let server = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt")
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+                    let (tcp, _) = listener.accept().await.expect("accept");
+                    let (mut socket, _) = ready(tcp).await;
+                    assert!(matches!(
+                        socket.next().await.expect("binary").expect("ok"),
+                        Message::Binary(_)
+                    ));
+                    ready_tx.send(()).expect("ready");
+                    // A TCP socket that stays open but never reads or answers keepalive probes.
+                    let _ = hold.await;
+                    drop(socket);
+                });
+        });
+        let mut live =
+            LiveTranscription::start_with_timeouts(test_config(endpoint), TEST_TIMEOUTS)
+                .expect("start live");
+        live.push_audio(vec![1; 3200]).expect("push audio");
+        ready_rx.recv_timeout(Duration::from_secs(2)).expect("ready");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let event = loop {
+            if let Some(event) = live.poll().pop() {
+                break event;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "sending probes must not reset the receive timeout"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(matches!(event, LiveEvent::Failed(message) if message.contains("未收到服务端响应")));
+        release.send(()).expect("release");
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn final_backpressure_survives_more_than_a_minute_after_finish() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let endpoint = format!("ws://{}", listener.local_addr().expect("addr"));
+        let (sent, received) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt")
+                .block_on(async {
+                    let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+                    let (tcp, _) = listener.accept().await.expect("accept");
+                    let (mut socket, id) = ready(tcp).await;
+                    assert!(matches!(
+                        socket.next().await.expect("binary").expect("ok"),
+                        Message::Binary(_)
+                    ));
+                    let finish = socket.next().await.expect("finish").expect("ok");
+                    let finish: Value =
+                        serde_json::from_str(finish.to_text().expect("text")).expect("json");
+                    assert_eq!(finish["header"]["action"], "finish-task");
+                    for n in 0..80 {
+                        socket
+                            .send(final_sentence(&id, &format!("tail {n}")))
+                            .await
+                            .expect("final");
+                    }
+                    socket
+                        .send(event(&id, "task-finished"))
+                        .await
+                        .expect("finished");
+                    sent.send(()).expect("sent");
+                });
+        });
+        let mut live =
+            LiveTranscription::start_with_timeouts(test_config(endpoint), TEST_TIMEOUTS)
+                .expect("start live");
+        live.push_audio(vec![1; 3200]).expect("push audio");
+        live.finish().expect("finish");
+        received
+            .recv_timeout(Duration::from_secs(2))
+            .expect("received");
+
+        // Simulate a store consumer unable to drain more finals than its bounded channel can hold
+        // for longer than TEST_TIMEOUTS.idle_timeout (300ms).
+        std::thread::sleep(Duration::from_millis(360));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while !events
+            .iter()
+            .any(|event| matches!(event, LiveEvent::Finished | LiveEvent::Failed(_)))
+        {
+            events.extend(live.poll());
+            assert!(
+                Instant::now() < deadline,
+                "stream did not complete after polling resumed"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(events.pop(), Some(LiveEvent::Finished));
+        assert_eq!(events.len(), 80);
+        for (n, event) in events.into_iter().enumerate() {
+            assert!(
+                matches!(event, LiveEvent::Final { segment, .. } if segment.text == format!("tail {n}"))
+            );
         }
         server.join().expect("server");
     }

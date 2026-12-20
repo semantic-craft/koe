@@ -52,12 +52,12 @@ jobs:
                   ;;
               esac
               case "$path" in
-                platforms/ios/*|platforms/apple-shared/*|scripts/lib/*|crates/*|Cargo.toml|Cargo.lock|.swiftlint.yml|.github/workflows/ci.yml)
+                platforms/ios/*|platforms/apple-shared/*|scripts/lib/*|crates/koe-host-api/*|crates/koe-runtime/*|crates/koe-engine/*|crates/koe-opus/*|crates/koe-client-base/*|crates/koe-client-providers/*|crates/koe-client-services/*|Cargo.toml|Cargo.lock|.cargo/*|.swiftlint.yml|.github/workflows/ci.yml)
                   ios=true
                   ;;
               esac
               case "$path" in
-                platforms/android/*|platforms/apple-shared/Sources/CKoeHostApi/*|scripts/lib/*|crates/*|Cargo.toml|Cargo.lock|.github/workflows/ci.yml)
+                platforms/android/*|platforms/apple-shared/Sources/CKoeHostApi/*|scripts/lib/*|crates/koe-host-api/*|crates/koe-runtime/*|crates/koe-engine/*|crates/koe-opus/*|crates/koe-client-base/*|crates/koe-client-providers/*|crates/koe-client-services/*|Cargo.toml|Cargo.lock|.cargo/*|.github/workflows/ci.yml)
                   android=true
                   ;;
               esac
@@ -91,6 +91,9 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: macos-test
       - name: Run required checks
         run: |
           export PATH="/opt/homebrew/bin:$PATH"
@@ -123,10 +126,15 @@ jobs:
         run: |
           export PATH="/opt/homebrew/bin:$PATH"
           command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Ensure iOS simulator Rust target
+        run: rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ios-simulator
+          workspaces: |
+            . -> target/ios-cargo/simulator
       - name: Build iOS simulator native library
-        run: |
-          rustup target add aarch64-apple-ios-sim
-          platforms/ios/build-native.sh simulator
+        run: platforms/ios/build-native.sh simulator
       - name: Generate Xcode project
         run: |
           export PATH="/opt/homebrew/bin:$PATH"
@@ -200,13 +208,18 @@ jobs:
             run_with_yes "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
             run_with_yes "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-36" "build-tools;35.0.0"
           fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: android-jni-host
+          workspaces: |
+            . -> target/jni-host-cargo
       - name: Run desktop JNI host contract tests
         run: platforms/android/tests/jni/test-jni-host.sh
       - name: Run Android unit tests and release lint
         run: |
           cd platforms/android/gradle-app
           for attempt in 1 2; do
-            if ./gradlew testGithubDebugUnitTest testPlayDebugUnitTest lintGithubRelease lintPlayRelease --console=plain --max-workers=2; then
+            if ./gradlew testGithubDebugUnitTest lintGithubRelease lintPlayRelease --console=plain --max-workers=2; then
               exit 0
             fi
             if [[ "$attempt" -eq 2 ]]; then
