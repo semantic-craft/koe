@@ -1296,7 +1296,7 @@ mod tests {
             now,
         );
 
-        let fid = 1_763_200_555u32;
+        let fid = now as u32 - 60;
         let (_, pack_bytes) = build_sample_pack(Some(fid), "bean-dedup-555", "先传文本再补蓝牙音频");
         let first_drop = inbox_dir.join("first.koepack");
         fs::write(&first_drop, &pack_bytes).unwrap();

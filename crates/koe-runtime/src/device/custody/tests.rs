@@ -170,7 +170,9 @@ fn sealed_live_waits_for_original_and_reuses_one_record() {
     original(&mut runtime, 471);
     assert_eq!(runtime.record(&id).unwrap().aggregate.duration_ms, 9_420);
     assert!(runtime.catalog_record_index()[&SYNCED_PREFIX_FILE_ID].synced);
+    runtime.processing.dequeue_auto_transcribe(&id);
     original(&mut runtime, 471);
+    assert!(!runtime.processing.is_auto_transcribe_queued(&id));
     assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
     assert_eq!(fs::metadata(recording_assets::audio_path(&dir.0, &id).unwrap()).unwrap().len(), 44 + 471 * 1920);
 }
@@ -1223,4 +1225,106 @@ fn ensure_opus_preview_short_circuits_ogg_above_riff_wav_4gib_ceiling() {
 
     assert!(!rt.device.ensure_opus_preview(&dir.0, id, &[]).unwrap());
     assert!(!recording_assets::audio_path(&dir.0, id).unwrap().exists());
+}
+
+#[test]
+fn offline_priority_preview_preempts_history_and_restores_prefix_after_original() {
+    use koe_engine::commands::DeviceCommands;
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let id = sealed_live(&mut rt);
+    let preview = SYNCED_PREFIX_FILE_ID;
+    let history = preview + 1;
+    let now = u64::from(preview) + 40 * 86_400;
+    rt.device.test_set_connection(Some("bean".into()));
+    rt.ingest_ble_chunk(&catalog_rx(&[(history, 3_600_000, Some(200))]), 102);
+    assert!(rt
+        .drain_outbound_ble_frames()
+        .contains(&DeviceCommands::start_transport_audio_file(history, 0, 0)));
+    file_head(&mut rt, history, 100 * 166);
+    plain_slices(&mut rt, 0, 25);
+    rt.device.audio_inventory_cache.fast_lane_streak.set(3);
+    let catalog = catalog_rx(&[
+        (history, 3_600_000, Some(200)),
+        (preview, 9_420, Some(0)),
+        (now as u32, 1_000, Some(300)),
+        (now as u32 + 1, 3_600_000, Some(300)),
+    ]);
+    rt.ingest_ble_chunk(&catalog, now);
+    assert!(rt.device.test_session().offline_reconnect_pending());
+    assert!(rt.drain_outbound_ble_frames().is_empty());
+    let _ = rt.dispatch_json(
+        r#"{"type":"device_event","event":"disconnected","connectionId":"bean"}"#,
+        now,
+    );
+    rt.device.test_session_mut().set_session_key([1; 32]);
+    rt.device.test_session_mut().request_full_catalog();
+    rt.poll_timers(0, now);
+    assert_eq!(
+        rt.drain_outbound_ble_frames(),
+        [DeviceCommands::start_transport_audio_file(preview, 0, 0)]
+    );
+    rt.ingest_ble_chunk(&catalog, now);
+    assert!(!rt.device.test_session().offline_reconnect_pending());
+    original(&mut rt, 471);
+    assert_eq!(
+        rt.drain_outbound_ble_frames(),
+        [DeviceCommands::start_transport_audio_file(
+            history,
+            25 * 166,
+            0
+        )]
+    );
+    assert_eq!(rt.query_records(RecordQuery::All).len(), 1);
+    assert_eq!(rt.record(&id).unwrap().aggregate.duration_ms, 9_420);
+    assert_eq!(
+        fs::metadata(recording_assets::audio_path(&dir.0, &id).unwrap())
+            .unwrap()
+            .len(),
+        44 + 471 * 1920
+    );
+    assert!(rt.catalog_record_index()[&preview].synced);
+}
+
+#[test]
+fn offline_priority_idle_preview_beats_fast_lane_debt_and_checkpoint() {
+    use koe_engine::commands::DeviceCommands;
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let id = sealed_live(&mut rt);
+    let preview = SYNCED_PREFIX_FILE_ID;
+    let history = preview + 1;
+    rt.device
+        .test_session_mut()
+        .begin_offline_pull(history, 3_600_000);
+    file_head(&mut rt, history, 100 * 166);
+    plain_slices(&mut rt, 0, 20);
+    rt.device.test_session_mut().on_disconnected();
+    drop(rt);
+
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.device.test_session_mut().set_session_key([1; 32]);
+    rt.device.audio_inventory_cache.fast_lane_streak.set(3);
+    rt.ingest_ble_chunk(
+        &catalog_rx(&[
+            (history, 3_600_000, Some(200)),
+            (preview + 2, 3_600_000, Some(200)),
+            (preview, 9_420, Some(0)),
+        ]),
+        103,
+    );
+    assert_eq!(
+        rt.drain_outbound_ble_frames(),
+        [DeviceCommands::start_transport_audio_file(preview, 0, 0)]
+    );
+    original(&mut rt, 471);
+    assert_eq!(rt.record(&id).unwrap().aggregate.duration_ms, 9_420);
+    assert_eq!(
+        rt.drain_outbound_ble_frames(),
+        [DeviceCommands::start_transport_audio_file(
+            history,
+            20 * 166,
+            0
+        )]
+    );
 }

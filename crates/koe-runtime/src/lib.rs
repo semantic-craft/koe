@@ -361,6 +361,7 @@ impl KoeRuntime {
         self.quit = observability::lifecycle::QuitState::Draining;
         self.cancel_app_update_check();
         self.device.cancel_queued_dji_imports();
+        self.device.clear_pull_requests();
         let _ = self.stop_microphone(false);
         let _ = self
             .device
@@ -1218,24 +1219,13 @@ impl KoeRuntime {
 
 
     pub(crate) fn release_to_phone_block_reason(&self) -> Option<&'static str> {
-        use koe_engine::session::TransferPhaseTag;
         let is_macos = self.platform.kind == host::platform::HostPlatformKind::Macos;
         if self.is_quitting() || self.store.requires_reopen() {
             return Some("当前状态暂不可释放录音豆蓝牙控制权");
         }
         let dev = self.device.view();
-        if matches!(dev.ble_transfer_phase, TransferPhaseTag::PullingOffline)
-            || dev.ble_offline_pull_suspended
-        {
-            return Some(if is_macos {
-                "正在从录音豆拉取离线录音，请等待完成后再切回手机"
-            } else {
-                "正在从录音豆拉取离线录音，请等待完成后再释放蓝牙控制"
-            });
-        }
         let cap = self.capture.view();
         if self.is_bean_meeting_recording()
-            || dev.ble_recording_active
             || cap.bean_single_shot_mode.is_some()
             || cap.all_day_is_bean
             || dev.ble_pending_realtime_subscribe
@@ -1863,12 +1853,16 @@ impl KoeRuntime {
 
     pub(crate) fn maybe_start_auto_offline_pull(&mut self) -> bool {
         let quitting = self.is_quitting();
+        let window = u64::from(self.effective_audio_retention_days()) * 86_400;
+        let auto_sync_cutoff_epoch_sec = (window > 0 && self.last_now_sec > window)
+            .then(|| self.last_now_sec - window);
         let evicted_bean_ids = self.retention.evicted_bean_file_ids();
         let (started, skip_error) = self.capture.with_bean_queues_mut(|active, targets| {
             self.device.maybe_start_auto_offline_pull(
                 &self.root,
                 &self.store,
                 evicted_bean_ids,
+                auto_sync_cutoff_epoch_sec,
                 quitting,
                 (active, targets),
                 self.last_now_sec,

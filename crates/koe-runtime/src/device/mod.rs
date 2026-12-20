@@ -35,7 +35,12 @@ use koe_engine::{
     transport::OPUS_FRAME_BYTES,
 };
 use serde::Serialize;
-use std::path::Path;
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+};
+
+const MAX_MANUAL_PULL_QUEUE: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum DeviceModalState {
@@ -77,8 +82,13 @@ pub(crate) struct DeviceHub {
     finalized: Vec<FinalizedRecording>,
     explicitly_disconnected: bool,
     explicit_disconnect_count: u64,
-    captures: std::collections::VecDeque<CaptureEvent>,
+    captures: VecDeque<CaptureEvent>,
     auto_pull_attempted: std::collections::BTreeSet<u32>,
+    manual_pull_queue: VecDeque<u32>,
+    manual_pull_durations: HashMap<u32, u32>,
+    active_pull_is_manual: bool,
+    resume_after_disconnect: bool,
+    allow_historical_auto_pull: bool,
     throttle_ble_progress: bool,
     immediate_ble_change: bool,
     pending_start_ms: u64,
@@ -106,6 +116,7 @@ impl DeviceHub {
             )
         {
             self.session.reset_active_transfer();
+            self.active_pull_is_manual = false;
         }
     }
 
@@ -158,7 +169,16 @@ impl DeviceHub {
         self.outbound.extend(self.session.refresh_frames_at(now));
     }
 
+    pub(crate) fn clear_pull_requests(&mut self) {
+        self.manual_pull_queue.clear();
+        self.manual_pull_durations.clear();
+        self.active_pull_is_manual = false;
+        self.allow_historical_auto_pull = false;
+        self.auto_pull_idle_key = None;
+    }
+
     fn disconnect(&mut self) {
+        self.clear_pull_requests();
         self.explicitly_disconnected = true;
         self.explicit_disconnect_count = self.explicit_disconnect_count.saturating_add(1);
         self.connection = None;
@@ -166,11 +186,11 @@ impl DeviceHub {
         self.pending_start_ms = 0;
         self.outbound.clear();
         self.auto_pull_attempted.clear();
-        self.auto_pull_idle_key = None;
         self.handshake_retry_ms = 0;
         self.handshake_retried = false;
         self.status_poll_elapsed_ms = 0;
         self.session.on_disconnected();
+        self.resume_after_disconnect = false;
         self.collect_finalized();
         self.modal = DeviceModalState::Hidden;
         self.guide_user_requested = false;
@@ -258,7 +278,10 @@ impl DeviceHub {
                 self.handshake_retry_ms = 0;
                 self.handshake_retried = false;
                 self.status_poll_elapsed_ms = 0;
+                // A preemption uses this same link event. Keep the FIFO and its durations.
+                self.allow_historical_auto_pull = false;
                 self.session.on_transport_interrupted();
+                self.resume_after_disconnect = self.session.is_offline_pull_suspended();
                 self.collect_finalized();
             }
             "ready" | "disconnected" => return Ok(()),
@@ -367,13 +390,16 @@ impl DeviceHub {
                 self.guide_user_requested = false;
             }
         }
-        if outcome.session_key_established
-            && self.is_connected()
-            && self.session.is_offline_pull_suspended()
+        if (self.session.device_recording_active || self.session.active_is_realtime)
+            && (!self.manual_pull_queue.is_empty() || self.allow_historical_auto_pull)
         {
-            if let Some(frame) = self.session.resume_offline_pull() {
-                self.outbound.push(frame);
-            }
+            self.clear_pull_requests();
+        }
+        if !self.session.is_offline_pull_suspended() {
+            self.resume_after_disconnect = false;
+        }
+        if self.session.active_offline_file_id().is_none() {
+            self.active_pull_is_manual = false;
         }
         if outcome.catalog_updated
             || outcome.finalized_file_id.is_some()
@@ -450,6 +476,7 @@ struct DeviceFileDto<'a> {
     duration_ms: u32,
     synced: bool,
     downloading: bool,
+    queued: bool,
     record_id: Option<&'a str>,
 }
 
@@ -539,7 +566,7 @@ pub(crate) enum BleCommand<'a> {
         only_if_active: bool,
     },
     SetRealtimePaused(bool),
-    ClearAutoPullAttempts,
+    DownloadAll,
     SetProgressThrottling(bool),
 }
 
@@ -555,6 +582,7 @@ pub(crate) struct BeanCaptureStepInfo {
 impl DeviceHub {
     pub(crate) fn open(root: &Path, wakeup: WakeupSignal) -> Result<Self, String> {
         let mut session = TransportSession::with_decoder_factory(Some(koe_opus::create_libopus_decoder));
+        session.set_defer_auto_resume(true);
         session.reconnect_on_busy = cfg!(target_vendor = "apple");
         Ok(Self {
             dji_case: dji_case::DjiCase::open(root, wakeup)?,
@@ -572,6 +600,11 @@ impl DeviceHub {
             explicit_disconnect_count: 0,
             captures: Default::default(),
             auto_pull_attempted: Default::default(),
+            manual_pull_queue: VecDeque::new(),
+            manual_pull_durations: HashMap::new(),
+            active_pull_is_manual: false,
+            resume_after_disconnect: false,
+            allow_historical_auto_pull: false,
             throttle_ble_progress: true,
             immediate_ble_change: false,
             pending_start_ms: 0,
@@ -699,6 +732,7 @@ impl DeviceHub {
                 if self.is_busy() {
                     return Err("请等待当前录音取回或录制结束".into());
                 }
+                self.clear_pull_requests();
                 let outcome = self
                     .session
                     .start_realtime_recording(None, now.saturating_mul(1000));
@@ -721,7 +755,8 @@ impl DeviceHub {
                     .ok_or("当前录音豆状态无法暂停或继续")?;
                 self.outbound.push(frame);
             }
-            BleCommand::ClearAutoPullAttempts => {
+            BleCommand::DownloadAll => {
+                self.allow_historical_auto_pull = true;
                 self.auto_pull_attempted.clear();
                 self.auto_pull_idle_key = None;
             }
@@ -732,31 +767,74 @@ impl DeviceHub {
         Ok(())
     }
 
+    fn realtime_busy(&self) -> bool {
+        self.awaiting_stop
+            || self.session.device_recording_active
+            || self.session.active_is_realtime
+            || self.session.pending_realtime_subscribe
+    }
+
+    fn preempt_background_pull(&mut self) -> bool {
+        let Some(previous) = self.session.suspend_offline_pull_for_preemption() else {
+            return false;
+        };
+        self.auto_pull_attempted.remove(&previous);
+        self.auto_pull_idle_key = None;
+        true
+    }
+
+    fn begin_manual_pull(&mut self, file_id: u32, duration_ms: u32, now: u64) {
+        self.active_pull_is_manual = true;
+        self.auto_pull_idle_key = None;
+        self.outbound.push(
+            self.session
+                .begin_offline_pull_at(file_id, duration_ms, now),
+        );
+    }
+
     pub(crate) fn download_ble_file(
         &mut self,
         file_id: u32,
         quitting: bool,
+        auto_connect: bool,
         now: u64,
         on_catalog_match: impl FnOnce(u32) -> Result<(), String>,
     ) -> Result<(), String> {
         if !self.is_connected() {
             return Err("请先连接录音豆".into());
         }
-        self.reset_failed_transfer_if_idle(quitting);
-        if self.is_busy() {
-            return Err("请等待当前录音取回或录制结束".into());
+        if self.realtime_busy() {
+            return Err("请等待当前录制结束".into());
         }
-        let entry = self
+        self.reset_failed_transfer_if_idle(quitting);
+        let duration_ms = self
             .session
             .iter_catalog()
             .find(|v| v.file_id == file_id)
-            .cloned()
+            .map(|v| v.duration_ms)
+            .or_else(|| self.manual_pull_durations.get(&file_id).copied())
             .ok_or("设备上没有这条录音")?;
+        let active = self.session.active_offline_file_id();
+        let promote = active == Some(file_id) && !self.session.offline_reconnect_pending();
+        let queued = self.manual_pull_queue.contains(&file_id);
+        if !promote && !queued && self.manual_pull_queue.len() >= MAX_MANUAL_PULL_QUEUE {
+            return Err("取回队列已满，请稍后重试".into());
+        }
         on_catalog_match(file_id)?;
-        let frame = self
-            .session
-            .begin_offline_pull_at(file_id, entry.duration_ms, now);
-        self.outbound.push(frame);
+        if promote {
+            self.active_pull_is_manual = true;
+        } else if !queued {
+            if active.is_none() {
+                self.begin_manual_pull(file_id, duration_ms, now);
+            } else {
+                self.manual_pull_queue.push_back(file_id);
+                self.manual_pull_durations.insert(file_id, duration_ms);
+                if !self.active_pull_is_manual && auto_connect && self.session.is_pulling_offline()
+                {
+                    self.preempt_background_pull();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -886,6 +964,9 @@ impl DeviceHub {
                     duration_ms: file.duration_ms,
                     synced,
                     downloading: session_status.downloading_file_id == Some(file.file_id),
+                    queued: !synced
+                        && session_status.downloading_file_id != Some(file.file_id)
+                        && self.manual_pull_queue.contains(&file.file_id),
                     record_id: entry
                         .filter(|entry| entry.synced)
                         .and_then(|entry| entry.latest_record)

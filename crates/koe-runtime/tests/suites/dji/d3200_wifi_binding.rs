@@ -802,7 +802,7 @@ fn firmware_0368_binding_auth_btsnoop_extract_1a0e_fallback_and_rejection_guards
         "empty 1B/0E on 03.68 must fall back to 1A/0E"
     );
 
-    let file_id = 1_792_500_001u32;
+    let file_id = NOW as u32 - 60;
     let total_slices = 20u32;
     let mut legacy_cat = Vec::new();
     legacy_cat.extend_from_slice(&1u16.to_le_bytes());
@@ -886,7 +886,7 @@ fn firmware_0492_zero_regression_emits_zero_binding_and_zero_auto_wifi_frames() 
 
     // Advertise a 10-minute recording (> 300s Wi-Fi eligibility threshold) to prove
     // background BLE sync NEVER automatically triggers 1A/05 SoftAP open.
-    let file_id = 1_792_600_001u32;
+    let file_id = NOW as u32 - 600;
     let mut cat_payload = Vec::new();
     cat_payload.extend_from_slice(&1u16.to_le_bytes());
     cat_payload.extend_from_slice(&file_id.to_le_bytes());

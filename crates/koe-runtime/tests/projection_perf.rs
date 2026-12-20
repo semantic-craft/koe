@@ -799,7 +799,7 @@ fn catalog_custody_and_latest_live_record_match_disk_and_detail_stays_fresh() {
     let files = state["device"]["files"].as_array().unwrap();
     assert_eq!(
         files[0],
-        json!({"id":11,"title":"录音 11","durationMs":60000,"synced":true,"downloading":false,"recordId":"live-newest"})
+        json!({"id":11,"title":"录音 11","durationMs":60000,"synced":true,"downloading":false,"queued":false,"recordId":"live-newest"})
     );
     assert_eq!(files[1]["synced"], false);
     assert!(files[1]["recordId"].is_null());
@@ -1632,7 +1632,7 @@ fn snapshot_preserves_item_multiplicity_independent_minutes_and_trashed_bean_cus
     assert_eq!(
         state["device"]["files"][0],
         json!({"id":915,"title":"录音 915",
-        "durationMs":60_000,"synced":true,"downloading":false,"recordId":null})
+        "durationMs":60_000,"synced":true,"downloading":false,"queued":false,"recordId":null})
     );
 }
 

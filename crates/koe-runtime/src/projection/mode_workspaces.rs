@@ -323,9 +323,9 @@ impl KoeRuntime {
 
         let guidance_text: String = if is_pulling_offline {
             if is_macos {
-                "正在从录音豆拉取离线录音，请等待完成后再切回手机，避免传输中断。".into()
+                "切回手机会暂停取回，重新连接后将从断点继续。".into()
             } else {
-                "正在从录音豆拉取离线录音，请等待完成后再释放蓝牙控制，避免传输中断。".into()
+                "释放蓝牙控制会暂停取回，重新连接后将从断点继续。".into()
             }
         } else if capture_selection.source == "bean" {
             if !dev.ble_connected {
