@@ -184,26 +184,10 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Ensure xcodegen
+      - name: Select and pre-boot iOS simulator
         run: |
-          export PATH="/opt/homebrew/bin:$PATH"
-          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
-      - name: Ensure iOS simulator Rust target
-        run: rustup target add aarch64-apple-ios-sim
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: ios-simulator
-          workspaces: |
-            . -> target/ios-cargo/simulator
-      - name: Build iOS simulator native library
-        run: platforms/ios/build-native.sh simulator
-      - name: Generate Xcode project
-        run: |
-          export PATH="/opt/homebrew/bin:$PATH"
-          xcodegen generate --spec platforms/ios/project.yml
-      - name: Run iOS simulator unit tests
-        run: |
-          SIM_ID="$(xcrun simctl list devices available -j | python3 -c '
+          set -euo pipefail
+          SIM_INFO="$(xcrun simctl list devices available -j | python3 -c '
           import json, re, sys
           data = json.load(sys.stdin)
           def runtime_version(key):
@@ -213,18 +197,98 @@ jobs:
               key=runtime_version,
               reverse=True,
           )
+          candidates = []
           for runtime in runtimes:
               for device in data["devices"][runtime]:
                   if device.get("isAvailable") and "iPhone" in device.get("name", ""):
-                      print(device["udid"])
-                      sys.exit(0)
-          sys.exit("no available iPhone simulator found")
+                      candidates.append((runtime, device))
+          if not candidates:
+              sys.exit("no available iPhone simulator found")
+          selected = next((item for item in candidates if item[1].get("state") == "Booted"), None)
+          if selected is None:
+              latest_runtime = candidates[0][0]
+              latest = [item for item in candidates if item[0] == latest_runtime]
+              selected = next(
+                  (item for item in latest if not re.search(r"\b(Pro|Max|Plus|Air)\b", item[1].get("name", ""))),
+                  latest[0],
+              )
+          runtime, device = selected
+          udid = device["udid"]
+          name = device.get("name", "")
+          state = device.get("state", "")
+          print(f"{udid}\t{name}\t{state}\t{runtime}")
           ')"
-          xcodebuild test \
+          IFS=$'\t' read -r SIM_ID SIM_NAME SIM_STATE SIM_RUNTIME <<< "$SIM_INFO"
+          if [[ -z "$SIM_ID" ]]; then
+            echo "error: failed to select iOS simulator" >&2
+            exit 1
+          fi
+          SIM_BOOT_START_EPOCH="$(date +%s)"
+          {
+            echo "SIM_ID=$SIM_ID"
+            echo "SIM_BOOT_START_EPOCH=$SIM_BOOT_START_EPOCH"
+          } >> "$GITHUB_ENV"
+          echo "Selected iOS simulator: name=$SIM_NAME udid=$SIM_ID state=$SIM_STATE runtime=$SIM_RUNTIME"
+          if [[ "$SIM_STATE" != "Booted" ]]; then
+            nohup xcrun simctl boot "$SIM_ID" >/tmp/koe-sim-boot.log 2>&1 </dev/null &
+          fi
+      - name: Ensure xcodegen
+        run: |
+          export PATH="/opt/homebrew/bin:$PATH"
+          command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - name: Ensure iOS simulator Rust target
+        run: rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ios-simulator-dev
+          workspaces: |
+            . -> target/ios-cargo/simulator
+      - name: Cache iOS SwiftPM source packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/koe-ios-spm
+          key: ios-spm-${{ runner.os }}-${{ hashFiles('platforms/ios/project.yml') }}
+          restore-keys: |
+            ios-spm-${{ runner.os }}-
+      - name: Build iOS simulator native library
+        run: platforms/ios/build-native.sh --simulator --debug
+      - name: Generate Xcode project
+        run: |
+          export PATH="/opt/homebrew/bin:$PATH"
+          xcodegen generate --spec platforms/ios/project.yml
+      - name: Build iOS simulator tests
+        run: |
+          set -euo pipefail
+          xcodebuild build-for-testing \
             -project platforms/ios/KoeiOS.xcodeproj \
             -scheme KoeiOSApp \
-            -destination "id=$SIM_ID" \
-            -parallel-testing-enabled NO
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath "$RUNNER_TEMP/koe-ios-dd" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/koe-ios-spm" \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf
+      - name: Run iOS simulator unit tests
+        run: |
+          set -euo pipefail
+          BOOT_WAIT_START_EPOCH="$(date +%s)"
+          xcrun simctl bootstatus "$SIM_ID" -b
+          BOOT_READY_EPOCH="$(date +%s)"
+          BOOT_WAIT_SEC=$((BOOT_READY_EPOCH - BOOT_WAIT_START_EPOCH))
+          BOOT_TOTAL_SEC=$((BOOT_READY_EPOCH - SIM_BOOT_START_EPOCH))
+          echo "iOS simulator ready: udid=$SIM_ID residual_wait=${BOOT_WAIT_SEC}s total_since_kickoff=${BOOT_TOTAL_SEC}s"
+          rm -rf "$RUNNER_TEMP/koe-ios.xcresult"
+          xcodebuild test-without-building \
+            -project platforms/ios/KoeiOS.xcodeproj \
+            -scheme KoeiOSApp \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath "$RUNNER_TEMP/koe-ios-dd" \
+            -clonedSourcePackagesDirPath "$RUNNER_TEMP/koe-ios-spm" \
+            -parallel-testing-enabled NO \
+            -disable-concurrent-destination-testing \
+            -collect-test-diagnostics never \
+            -enableCodeCoverage NO \
+            -enablePerformanceTestsDiagnostics NO \
+            -resultBundlePath "$RUNNER_TEMP/koe-ios.xcresult"
 
   android:
     needs: [changes]
