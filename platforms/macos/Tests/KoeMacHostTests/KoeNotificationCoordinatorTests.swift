@@ -425,6 +425,7 @@ struct KoeNotificationCoordinatorTests {
         let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         delegate.statusItem = statusItem
         defer {
+            KoeWindowPresenter.hideWorkspaceWindows()
             NSStatusBar.system.removeStatusItem(statusItem)
             delegate.store = nil
             store.shutdown()
