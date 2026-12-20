@@ -1,6 +1,6 @@
 package com.semanticcraft.koe.core
 
-import com.semanticcraft.koe.bridge.KoeNativeBridge
+import com.semanticcraft.koe.ui.KoeComposeUiTest.FakeUiBridgeClient
 import java.nio.charset.StandardCharsets
 import kotlinx.serialization.Serializable
 import org.junit.After
@@ -14,45 +14,6 @@ import org.junit.Test
 class KoeLoggerTest {
     @Serializable
     private data class RequiredPayload(val title: String, val count: Int)
-
-    private class SingleSnapshotBridge(private val snapshotJson: String) : HostBridgeClient {
-        override fun apiVersion(): Int = 2
-        override fun sessionCreate(directory: String): Long = 501L
-        override fun sessionCreateWithCredentials(
-            directory: String,
-            credentialBridge: KoeNativeBridge.CredentialBridge,
-            isolated: Boolean,
-        ): Long = 501L
-        override fun sessionDestroy(handle: Long): Boolean = true
-        override fun sessionGeneration(handle: Long): Long = 0L
-        override fun sessionSnapshotJson(handle: Long, nowEpochSec: Long): String = snapshotJson
-        override fun sessionDispatchJson(handle: Long, commandJson: String, nowEpochSec: Long): String = snapshotJson
-        override fun sessionIngestBle(handle: Long, bytes: ByteArray, nowEpochSec: Long): Long = 0L
-        override fun sessionIngestPcm(
-            handle: Long,
-            recordId: String,
-            sessionId: String,
-            lane: String,
-            sequence: Long,
-            epoch: Long,
-            capturedStartNs: Long?,
-            samples: ShortArray,
-            sampleCount: Int,
-            lastProjectedNowSec: Long, nowEpochSec: Long,
-        ): PcmIngestReceipt = PcmIngestReceipt(0L, 0L, PcmIngestStatus.REJECTED)
-        override fun sessionReportPlaybackProgress(
-            handle: Long,
-            recordId: String,
-            requestId: Long,
-            positionMs: Long,
-            isPlaying: Boolean,
-            lastProjectedNowSec: Long,
-            nowEpochSec: Long,
-        ): PlaybackProgressReceipt = PlaybackProgressReceipt(0L, 0L, 0L, 0L, false, false, false)
-        override fun sessionDrainBleTx(handle: Long): ByteArray = ByteArray(0)
-        override fun sessionDrainLocalAsr(handle: Long): ByteArray = ByteArray(0)
-        override fun sessionPollTimers(handle: Long, elapsedMs: Long, nowEpochSec: Long): Long = 0L
-    }
 
     @Before
     fun setUp() {
@@ -156,7 +117,7 @@ class KoeLoggerTest {
             .use { String(it.readBytes(), StandardCharsets.UTF_8) }
         val store = HostSessionStore(
             workspacePath = "/tmp/koe-diag-android",
-            bridge = SingleSnapshotBridge(richJson),
+            bridge = FakeUiBridgeClient(snapshotJsonOverride = { richJson }),
             allowDebugFixture = true,
         )
 

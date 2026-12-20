@@ -1,6 +1,6 @@
 package com.semanticcraft.koe.core
 
-import com.semanticcraft.koe.bridge.KoeNativeBridge
+import com.semanticcraft.koe.ui.KoeComposeUiTest.FakeUiBridgeClient
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -21,85 +21,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HostSessionStoreTest {
-    private class FakeHostBridgeClient(
-        var version: Int = 2,
-        var nextHandle: Long = 1001L,
-        var snapshotJson: String? = null,
-        var dispatchHandler: (String, Long) -> String? = { _, _ -> snapshotJson },
-        var outboundBleBytes: ByteArray = ByteArray(0),
-    ) : HostBridgeClient {
-        val dispatchedCommands = mutableListOf<String>()
-        var destroyedHandle: Long? = null
-        var diagnosticsJson: String? = null
-        var lastDiagnosticsEpochSec: Long? = null
-
-        override fun apiVersion(): Int = version
-
-        override fun sessionCreate(directory: String): Long = nextHandle
-
-        override fun sessionCreateWithCredentials(
-            directory: String,
-            credentialBridge: KoeNativeBridge.CredentialBridge,
-            isolated: Boolean,
-        ): Long = nextHandle
-
-        override fun sessionDestroy(handle: Long): Boolean {
-            destroyedHandle = handle
-            return true
-        }
-
-        override fun sessionGeneration(handle: Long): Long = 0L
-
-        override fun sessionSnapshotJson(handle: Long, nowEpochSec: Long): String? = snapshotJson
-
-        override fun sessionDispatchJson(handle: Long, commandJson: String, nowEpochSec: Long): String? {
-            dispatchedCommands.add(commandJson)
-            return dispatchHandler(commandJson, nowEpochSec)
-        }
-
-        override fun sessionIngestBle(handle: Long, bytes: ByteArray, nowEpochSec: Long): Long = 0L
-
-        override fun sessionIngestPcm(
-            handle: Long,
-            recordId: String,
-            sessionId: String,
-            lane: String,
-            sequence: Long,
-            epoch: Long,
-            capturedStartNs: Long?,
-            samples: ShortArray,
-            sampleCount: Int,
-            lastProjectedNowSec: Long, nowEpochSec: Long,
-        ): PcmIngestReceipt = PcmIngestReceipt(1L, sequence + 1L, PcmIngestStatus.ACCEPTED)
-
-        override fun sessionReportPlaybackProgress(
-            handle: Long,
-            recordId: String,
-            requestId: Long,
-            positionMs: Long,
-            isPlaying: Boolean,
-            lastProjectedNowSec: Long,
-            nowEpochSec: Long,
-        ): PlaybackProgressReceipt = PlaybackProgressReceipt(
-            generation = 43L,
-            prevGeneration = 42L,
-            positionMs = positionMs,
-            nowEpochSec = nowEpochSec,
-            isPlaying = isPlaying,
-            applied = true,
-            needsFullSnapshot = false,
-        )
-
-        override fun sessionDrainBleTx(handle: Long): ByteArray = outboundBleBytes
-
-        override fun sessionDrainLocalAsr(handle: Long): ByteArray = ByteArray(0)
-
-        override fun sessionPollTimers(handle: Long, elapsedMs: Long, nowEpochSec: Long): Long = 0L
-
-        override fun sessionExportDiagnosticsJson(handle: Long, nowEpochSec: Long): String? {
-            lastDiagnosticsEpochSec = nowEpochSec
-            return diagnosticsJson
-        }
+    private fun FakeHostBridgeClient(
+        snapshotJson: String? = null,
+        outboundBleBytes: ByteArray = ByteArray(0),
+    ) = FakeUiBridgeClient(snapshotJsonOverride = { snapshotJson }).also {
+        it.outboundBleBytes = outboundBleBytes
     }
 
     private fun loadRichAndroidSnapshot(): String {
@@ -430,9 +356,7 @@ class HostSessionStoreTest {
 
         assertEquals(1, resumeCount)
         assertEquals(5, flushCount)
-        val parsed = bridge.dispatchedCommands.map {
-            HostJson.json.parseToJsonElement(it) as JsonObject
-        }
+        val parsed = bridge.dispatchedCommands
         assertEquals(5, parsed.size)
         assertEquals("capture_action", parsed[0]["type"]?.jsonPrimitive?.content)
         assertEquals("pause", parsed[0]["action"]?.jsonPrimitive?.content)

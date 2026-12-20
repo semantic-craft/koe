@@ -7,20 +7,14 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
-import com.semanticcraft.koe.bridge.KoeNativeBridge
-import com.semanticcraft.koe.core.HostBridgeClient
 import com.semanticcraft.koe.core.HostJson
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.HostSnapshot
 import com.semanticcraft.koe.core.InboxSyncSnapshot
-import com.semanticcraft.koe.core.PcmIngestReceipt
-import com.semanticcraft.koe.core.PcmIngestStatus
-import com.semanticcraft.koe.core.PlaybackProgressReceipt
 import com.semanticcraft.koe.platform.TextInboxSyncBridge
 import com.semanticcraft.koe.ui.screens.SettingsSheet
 import com.semanticcraft.koe.ui.theme.KoeTheme
 import java.nio.charset.StandardCharsets
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonPrimitive
@@ -39,85 +33,22 @@ class InboxRetentionSettingsUiTest {
     @get:Rule
     val composeRule = createRobolectricComposeRule()
 
-    private class SettingsInboxBridgeClient(
-        private var currentSnapshot: HostSnapshot,
-    ) : HostBridgeClient {
-        val dispatchedCommands = mutableListOf<JsonObject>()
-
-        override fun apiVersion(): Int = 2
-        override fun sessionCreate(directory: String): Long = 601L
-        override fun sessionCreateWithCredentials(
-            directory: String,
-            credentialBridge: KoeNativeBridge.CredentialBridge,
-            isolated: Boolean,
-        ): Long = 601L
-
-        override fun sessionDestroy(handle: Long): Boolean = true
-        override fun sessionGeneration(handle: Long): Long = currentSnapshot.generation
-        override fun sessionSnapshotJson(handle: Long, nowEpochSec: Long): String =
-            HostJson.json.encodeToString(HostSnapshot.serializer(), currentSnapshot)
-
-        override fun sessionDispatchJson(handle: Long, commandJson: String, nowEpochSec: Long): String {
-            val obj = HostJson.json.parseToJsonElement(commandJson) as JsonObject
-            dispatchedCommands.add(obj)
-            val prev = currentSnapshot.inboxSync
-            currentSnapshot = when (obj["type"]?.jsonPrimitive?.content) {
-                "set_local_audio_retention_days" -> {
-                    val days = obj["days"]?.jsonPrimitive?.int ?: prev.localAudioRetentionDays
-                    currentSnapshot.copy(
-                        generation = currentSnapshot.generation + 1L,
-                        inboxSync = prev.copy(localAudioRetentionDays = days),
-                    )
-                }
-                "configure_inbox_sync" -> {
-                    val enabled = obj["enabled"]?.jsonPrimitive?.boolean ?: prev.enabled
-                    val inboxDir = obj["inboxDir"]?.jsonPrimitive?.content ?: prev.inboxDir
-                    currentSnapshot.copy(
-                        generation = currentSnapshot.generation + 1L,
-                        inboxSync = prev.copy(enabled = enabled, inboxDir = inboxDir),
-                    )
-                }
-                else -> currentSnapshot.copy(generation = currentSnapshot.generation + 1L)
-            }
-            return sessionSnapshotJson(handle, nowEpochSec)
+    private fun settingsInboxBridge(initial: HostSnapshot) = KoeComposeUiTest.FakeUiBridgeClient(initial) { current, obj ->
+        val prev = current.inboxSync
+        when (obj["type"]?.jsonPrimitive?.content) {
+            "set_local_audio_retention_days" -> current.copy(
+                generation = current.generation + 1L,
+                inboxSync = prev.copy(localAudioRetentionDays = obj["days"]?.jsonPrimitive?.int ?: prev.localAudioRetentionDays),
+            )
+            "configure_inbox_sync" -> current.copy(
+                generation = current.generation + 1L,
+                inboxSync = prev.copy(
+                    enabled = obj["enabled"]?.jsonPrimitive?.boolean ?: prev.enabled,
+                    inboxDir = obj["inboxDir"]?.jsonPrimitive?.content ?: prev.inboxDir,
+                ),
+            )
+            else -> current.copy(generation = current.generation + 1L)
         }
-
-        override fun sessionIngestBle(handle: Long, bytes: ByteArray, nowEpochSec: Long): Long = currentSnapshot.generation
-        override fun sessionIngestPcm(
-            handle: Long,
-            recordId: String,
-            sessionId: String,
-            lane: String,
-            sequence: Long,
-            epoch: Long,
-            capturedStartNs: Long?,
-            samples: ShortArray,
-            sampleCount: Int,
-            lastProjectedNowSec: Long,
-            nowEpochSec: Long,
-        ): PcmIngestReceipt = PcmIngestReceipt(currentSnapshot.generation, 0L, PcmIngestStatus.REJECTED)
-
-        override fun sessionReportPlaybackProgress(
-            handle: Long,
-            recordId: String,
-            requestId: Long,
-            positionMs: Long,
-            isPlaying: Boolean,
-            lastProjectedNowSec: Long,
-            nowEpochSec: Long,
-        ): PlaybackProgressReceipt = PlaybackProgressReceipt(
-            currentSnapshot.generation,
-            currentSnapshot.generation,
-            positionMs,
-            nowEpochSec,
-            isPlaying,
-            true,
-            false,
-        )
-
-        override fun sessionDrainBleTx(handle: Long): ByteArray = ByteArray(0)
-        override fun sessionDrainLocalAsr(handle: Long): ByteArray = ByteArray(0)
-        override fun sessionPollTimers(handle: Long, elapsedMs: Long, nowEpochSec: Long): Long = currentSnapshot.generation
     }
 
     private fun loadRichFixture(): HostSnapshot {
@@ -133,7 +64,7 @@ class InboxRetentionSettingsUiTest {
         assertTrue(fixture.inboxSync.enabled)
         assertEquals(2L, fixture.inboxSync.exportedCount)
 
-        val bridge = SettingsInboxBridgeClient(fixture)
+        val bridge = settingsInboxBridge(fixture)
         val store = HostSessionStore(workspacePath = "/tmp/koe-settings-inbox-ui", bridge = bridge)
 
         composeRule.setContent {
@@ -194,7 +125,7 @@ class InboxRetentionSettingsUiTest {
                 lastError = "SAF 目录不可访问",
             ),
         )
-        val bridge = SettingsInboxBridgeClient(snapshot)
+        val bridge = settingsInboxBridge(snapshot)
         val store = HostSessionStore(workspacePath = "/tmp/koe-settings-inbox-fallback", bridge = bridge)
 
         composeRule.setContent {
