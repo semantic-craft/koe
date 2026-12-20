@@ -266,4 +266,106 @@ struct KoeAppleCorePlatformTests {
         #expect(WorkspaceExportRequest.forMeeting(recordId: "m-5", title: "架构/周会").suggestedFilename == "架构-周会.md")
         #expect(WorkspaceExportRequest.forAllDay(date: "2026/11:15\\0").suggestedFilename == "全天听记-2026-11-15-0.md")
     }
+
+    @Test("performCaptureAction routes Bean resume through Rust captureAction and BLE flush on shared Apple store")
+    @MainActor
+    func performCaptureActionRoutesBeanResumeThroughRustAndBleFlush() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path, verificationTrace: true)
+        defer { store.shutdown() }
+
+        var resumeMicCalls = 0
+        var flushBleCalls = 0
+        store.bridgeActions = HostBridgeActions(
+            flushBleOutbound: { flushBleCalls += 1 },
+            resumeMicrophone: { resumeMicCalls += 1 }
+        )
+        defer { store.bridgeActions = HostBridgeActions() }
+
+        store.performCaptureAction(.resume)
+        #expect(resumeMicCalls == 1)
+        #expect(flushBleCalls == 0)
+
+        func rxFrame(group: UInt8, command: UInt8, payload: [UInt8]) -> Data {
+            var bytes: [UInt8] = [0x09, 0xFF, 0x00, 0x00, 0x01, group, command]
+            let total = UInt16(bytes.count + 2 + payload.count + 1)
+            bytes += [UInt8(total & 0xFF), UInt8(total >> 8)]
+            bytes += payload
+            bytes.append(UInt8(bytes.reduce(0) { $0 + Int($1) } & 0xFF))
+            return Data(bytes)
+        }
+
+        store.send(.deviceEvent(event: "scanning", connectionId: "c-bean-resume"))
+        store.ingestBleChunk(
+            rxFrame(group: 0x18, command: 0x81, payload: [0x93, 0x03, 0, 0]),
+            nowEpochSec: 1_800_000_000
+        )
+        store.ingestBleChunk(
+            rxFrame(group: 0x18, command: 0x82, payload: [2]),
+            nowEpochSec: 1_800_000_001
+        )
+        #expect(store.snapshot.microphone == nil)
+        #expect(store.snapshot.capture.activeSource == "bean")
+
+        let traceCountBefore = store.recentTraceEntries.count
+        store.performCaptureAction(.resume)
+        #expect(resumeMicCalls == 1)
+        #expect(flushBleCalls == 1)
+        let newTraceCommands = store.recentTraceEntries.dropFirst(traceCountBefore).map(\.name)
+        #expect(newTraceCommands.contains("capture_action"))
+    }
+
+    @Test("RecordSortOrder, RecordProjectFilter, and RecordListFormatting handle sorting, window pagination, and 256-scalar search caps")
+    func recordSortingFilteringAndFormattingTable() {
+        let records = [
+            RecordSnapshot(
+                id: "r1", title: "Beta 会议", createdAtEpochSec: 200, durationMs: 3_000,
+                source: "录音豆", status: "已整理", segmentCount: 1, preview: "短试音",
+                archived: false, mode: "quick_note", project: nil
+            ),
+            RecordSnapshot(
+                id: "r2", title: "Alpha 评审", createdAtEpochSec: 100, durationMs: 900_000,
+                source: "麦克风", status: "已整理", segmentCount: 5, preview: "长会议",
+                archived: true, mode: "meeting", project: "Q4 规划"
+            ),
+            RecordSnapshot(
+                id: "r3", title: "Gamma 随记", createdAtEpochSec: 300, durationMs: 45_000,
+                source: "麦克风", status: "已整理", segmentCount: 2, preview: "中等",
+                archived: false, mode: "quick_note", project: "学术写作"
+            ),
+        ]
+
+        let expectedByOrder: [(RecordSortOrder, [String])] = [
+            (.newest, ["r3", "r1", "r2"]),
+            (.oldest, ["r2", "r1", "r3"]),
+            (.longest, ["r2", "r3", "r1"]),
+            (.shortest, ["r1", "r3", "r2"]),
+            (.title, ["r2", "r1", "r3"]),
+        ]
+        for (order, expectedIds) in expectedByOrder {
+            #expect(order.sort(records).map(\.id) == expectedIds)
+        }
+        #expect(records.filter { $0.matches(filter: .all, projectFilter: .unassigned, query: "") }.map(\.id) == ["r1"])
+        #expect(records.filter { $0.matches(filter: .all, projectFilter: .project("Q4 规划"), query: "") }.map(\.id) == ["r2"])
+
+        for (current, next) in [(UInt32(7), UInt32?(30)), (30, 90), (90, nil)] {
+            #expect(RecordWindowSnapshot.nextWindowDays(after: current) == next)
+        }
+        #expect(RecordWindowSnapshot.nextWindowDays(after: nil) == nil)
+        let windowed = RecordWindowSnapshot(windowDays: 7, loadedCount: 26, totalLiveCount: 3000, hasMore: true)
+        #expect(RecordListFormatting.windowFooterSummary(windowed) == "已显示最近 7 天，共 3000 条")
+        let allWindow = RecordWindowSnapshot(windowDays: nil, loadedCount: 50, totalLiveCount: 100, hasMore: true)
+        #expect(RecordListFormatting.windowFooterSummary(allWindow) == "已加载 50 / 100 条")
+        #expect(
+            RecordListFormatting.mergedDistinctProjects(windowProjects: ["旧项目", "新项目"], records: records)
+                == ["旧项目", "新项目"]
+        )
+        #expect(RecordListFormatting.mergedDistinctProjects(windowProjects: [], records: records) == ["Q4 规划", "学术写作"])
+        #expect(RecordListFormatting.normalizedSearchQuery("   \n\t  ").isEmpty)
+        let chineseCap = RecordListFormatting.normalizedSearchQuery("  " + String(repeating: "预", count: 300) + "  ")
+        #expect(chineseCap.unicodeScalars.count == 256 && chineseCap == String(repeating: "预", count: 256))
+        let asciiCap = RecordListFormatting.normalizedSearchQuery(" " + String(repeating: "a", count: 300) + "\n")
+        #expect(asciiCap.unicodeScalars.count == 256 && asciiCap == String(repeating: "a", count: 256))
+    }
 }

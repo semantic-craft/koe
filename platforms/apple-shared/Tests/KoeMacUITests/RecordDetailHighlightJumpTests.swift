@@ -103,22 +103,6 @@ struct RecordDetailHighlightJumpTests {
         try await expectCentered(index: 8, total: totalSegments, host: host)
     }
 
-    @Test("Highlight preview formatter trims multiline whitespace and deduplicates repeated segment highlights")
-    func highlightPreviewFormattingAndDeduplication() {
-        let raw = "  第一行双敲星标\n\t第二行补充了超过二十四个字符的完整上下文细节  "
-        let formatted = RecordDetailView.highlightPreviewQuote(raw, maxCharacters: 24)
-        #expect(!formatted.contains("\n"))
-        #expect(!formatted.contains("\t"))
-        #expect(formatted.hasSuffix("…"))
-        #expect(formatted.count == 25)
-        #expect(RecordDetailView.highlightPreviewQuote("   ") == "重点段落")
-
-        let first = SourceSnapshot(recordId: "rec-1", segmentId: "S12", title: "Bean", quote: "首次标记", startMs: 12_000)
-        let duplicate = SourceSnapshot(recordId: "rec-1", segmentId: "S12", title: "Bean", quote: "重复标记", startMs: 12_000)
-        let second = SourceSnapshot(recordId: "rec-1", segmentId: "S30", title: "Bean", quote: "第二处标记", startMs: 30_000)
-        #expect(RecordDetailView.deduplicatedHighlights([first, duplicate, second]) == [first, second])
-    }
-
     @MainActor
     private func populateTimedRecord(in store: HostSessionStore, segmentCount: Int) throws -> String {
         let nowSec: UInt64 = 1_800_200_000

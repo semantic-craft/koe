@@ -8,22 +8,16 @@ import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
-import com.semanticcraft.koe.bridge.KoeNativeBridge
 import com.semanticcraft.koe.core.DeviceGuideSnapshot
 import com.semanticcraft.koe.core.DeviceSnapshot
 import com.semanticcraft.koe.core.HostBridgeActions
-import com.semanticcraft.koe.core.HostBridgeClient
 import com.semanticcraft.koe.core.HostJson
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.HostSnapshot
-import com.semanticcraft.koe.core.PcmIngestReceipt
-import com.semanticcraft.koe.core.PcmIngestStatus
-import com.semanticcraft.koe.core.PlaybackProgressReceipt
 import com.semanticcraft.koe.core.PlaybackLaneSnapshot
 import com.semanticcraft.koe.ui.screens.RecordDetailScreen
 import com.semanticcraft.koe.ui.screens.DeviceSheet
 import com.semanticcraft.koe.ui.theme.KoeTheme
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -40,63 +34,13 @@ class DeviceSheetBleActionsTest {
     @get:Rule
     val composeRule = createRobolectricComposeRule()
 
-    private class RecordingBridgeClient(
-        private var current: HostSnapshot,
-    ) : HostBridgeClient {
-        val selectedLanes = mutableListOf<String>()
-        val dispatchedTypes = mutableListOf<String>()
+    private fun RecordingBridgeClient(initial: HostSnapshot) = KoeComposeUiTest.FakeUiBridgeClient(initial)
 
-        override fun apiVersion(): Int = 2
-        override fun sessionCreate(directory: String): Long = 202L
-        override fun sessionCreateWithCredentials(
-            directory: String,
-            credentialBridge: KoeNativeBridge.CredentialBridge,
-            isolated: Boolean,
-        ): Long = 202L
+    private fun KoeComposeUiTest.FakeUiBridgeClient.dispatchedTypes() =
+        dispatchedCommands.mapNotNull { it["type"]?.jsonPrimitive?.content }
 
-        override fun sessionDestroy(handle: Long): Boolean = true
-        override fun sessionGeneration(handle: Long): Long = current.generation
-        override fun sessionSnapshotJson(handle: Long, nowEpochSec: Long): String =
-            HostJson.json.encodeToString(HostSnapshot.serializer(), current)
-
-        override fun sessionDispatchJson(handle: Long, commandJson: String, nowEpochSec: Long): String {
-            val obj = HostJson.json.parseToJsonElement(commandJson) as JsonObject
-            obj["lane"]?.jsonPrimitive?.content?.let { selectedLanes.add(it) }
-            obj["type"]?.jsonPrimitive?.content?.let { dispatchedTypes.add(it) }
-            current = current.copy(generation = current.generation + 1L)
-            return sessionSnapshotJson(handle, nowEpochSec)
-        }
-
-        override fun sessionIngestBle(handle: Long, bytes: ByteArray, nowEpochSec: Long): Long = current.generation
-        override fun sessionIngestPcm(
-            handle: Long,
-            recordId: String,
-            sessionId: String,
-            lane: String,
-            sequence: Long,
-            epoch: Long,
-            capturedStartNs: Long?,
-            samples: ShortArray,
-            sampleCount: Int,
-            lastProjectedNowSec: Long, nowEpochSec: Long,
-        ): PcmIngestReceipt = PcmIngestReceipt(current.generation, 0L, PcmIngestStatus.REJECTED)
-
-        override fun sessionReportPlaybackProgress(
-            handle: Long,
-            recordId: String,
-            requestId: Long,
-            positionMs: Long,
-            isPlaying: Boolean,
-            lastProjectedNowSec: Long,
-            nowEpochSec: Long,
-        ): PlaybackProgressReceipt = PlaybackProgressReceipt(
-            current.generation, current.generation, positionMs, nowEpochSec, isPlaying, true, false,
-        )
-
-        override fun sessionDrainBleTx(handle: Long): ByteArray = ByteArray(0)
-        override fun sessionDrainLocalAsr(handle: Long): ByteArray = ByteArray(0)
-        override fun sessionPollTimers(handle: Long, elapsedMs: Long, nowEpochSec: Long): Long = current.generation
-    }
+    private fun KoeComposeUiTest.FakeUiBridgeClient.selectedLanes() =
+        dispatchedCommands.mapNotNull { it["lane"]?.jsonPrimitive?.content }
 
     @Test
     fun disconnectedDeviceSheetConnectAndRescanButtonsTriggerBleScan() {
@@ -122,7 +66,7 @@ class DeviceSheetBleActionsTest {
             .performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
 
-        assertTrue("device_open_guide" in bridge.dispatchedTypes)
+        assertTrue("device_open_guide" in bridge.dispatchedTypes())
         assertEquals(1, scanRequests)
 
         composeRule.onNodeWithTag("device-rescan-button")
@@ -166,7 +110,7 @@ class DeviceSheetBleActionsTest {
         composeRule.waitForIdle()
 
         assertEquals(1, scanRequests)
-        assertFalse("device_onboarding_next" in bridge.dispatchedTypes)
+        assertFalse("device_onboarding_next" in bridge.dispatchedTypes())
     }
 
     @Test
@@ -202,7 +146,7 @@ class DeviceSheetBleActionsTest {
         composeRule.waitForIdle()
 
         assertEquals(0, scanRequests)
-        assertTrue("device_onboarding_next" in bridge.dispatchedTypes)
+        assertTrue("device_onboarding_next" in bridge.dispatchedTypes())
     }
 
     @Test
@@ -233,7 +177,7 @@ class DeviceSheetBleActionsTest {
         for (id in lanes) {
             composeRule.onNodeWithTag("lane-$id").performSemanticsAction(SemanticsActions.OnClick)
         }
-        assertEquals(3, bridge.dispatchedTypes.count { it == "select_playback_lane" })
-        assertEquals(lanes, bridge.selectedLanes)
+        assertEquals(3, bridge.dispatchedTypes().count { it == "select_playback_lane" })
+        assertEquals(lanes, bridge.selectedLanes())
     }
 }

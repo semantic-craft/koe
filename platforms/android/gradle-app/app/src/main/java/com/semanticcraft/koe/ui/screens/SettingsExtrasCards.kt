@@ -34,7 +34,12 @@ import com.semanticcraft.koe.ui.theme.KoeTheme
 import kotlinx.serialization.json.*
 
 @Composable
-internal fun SettingsExtrasCards(store: HostSessionStore, update: AppUpdateSnapshot, supportsSelfUpdate: Boolean) {
+internal fun SettingsExtrasCards(
+    store: HostSessionStore,
+    update: AppUpdateSnapshot,
+    supportsSelfUpdate: Boolean,
+    allowSelfUpdate: Boolean = BuildConfig.ALLOW_SELF_UPDATE,
+) {
     val context = LocalContext.current
     val colors = KoeTheme.colors
     fun launch(intent: Intent) {
@@ -57,7 +62,7 @@ internal fun SettingsExtrasCards(store: HostSessionStore, update: AppUpdateSnaps
                 fontSize = KoeFontSizes.sm,
                 style = TextStyle(fontFeatureSettings = KoeTabularDigits),
             )
-            if (BuildConfig.ALLOW_SELF_UPDATE && supportsSelfUpdate) {
+            if (allowSelfUpdate && supportsSelfUpdate) {
                 KoePrimaryButton(if (update.isChecking) "正在检查…" else "检查更新",
                     { store.send(HostCommand.CheckAppUpdate) }, enabled = !update.isChecking)
                 update.message?.takeIf { it.isNotBlank() }?.let { message ->
@@ -83,7 +88,7 @@ internal fun SettingsExtrasCards(store: HostSessionStore, update: AppUpdateSnaps
                         KoePrimaryButton("下载更新", { launch(Intent(Intent.ACTION_VIEW, uri)) })
                     }
                 }
-            } else if (!BuildConfig.ALLOW_SELF_UPDATE) {
+            } else if (!allowSelfUpdate) {
                 Text("由 Google Play 管理更新", color = colors.textMuted, fontSize = KoeFontSizes.xs)
             }
         }

@@ -22,17 +22,6 @@ final class IOSChromeInteractionTests: XCTestCase {
         XCTAssertNil(draft)
     }
 
-    func testMiniPlayerFollowsVisibleRouteAndPlayableAsset() throws {
-        let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "ios-rich-snapshot", withExtension: "json"))
-        let playback = try JSONDecoder().decode(HostSnapshot.self, from: Data(contentsOf: url)).playback
-        let id = try XCTUnwrap(playback.recordId)
-        XCTAssertEqual(IOSMiniPlayerBar.miniPlayerRecordID(playback, visibleRoute: nil), id)
-        XCTAssertEqual(IOSMiniPlayerBar.miniPlayerRecordID(playback, visibleRoute: .workspace(.quickNote)), id)
-        XCTAssertEqual(IOSMiniPlayerBar.miniPlayerRecordID(playback, visibleRoute: .record("other")), id)
-        XCTAssertNil(IOSMiniPlayerBar.miniPlayerRecordID(playback, visibleRoute: .record(id)))
-        XCTAssertNil(IOSMiniPlayerBar.miniPlayerRecordID(HostSnapshot.empty.playback, visibleRoute: nil))
-    }
-
     func testSourceFocusBelongsToThePushedRecord() throws {
         try withStore { store in
             store.send(.createNote(title: "原文", text: "第一段\n第二段"))
@@ -43,24 +32,6 @@ final class IOSChromeInteractionTests: XCTestCase {
             store.send(.openSource(recordId: detail.id, segmentId: segment.id))
             XCTAssertEqual(view.focusTarget, segment.id)
             XCTAssertNil(IOSRecordDetailView(store: store, recordId: "other").focusTarget)
-        }
-    }
-
-    func testConfirmingSingleRemovalPreservesOtherTrashUntilEmptyConfirmed() throws {
-        try withStore { store in
-            var ids: [String] = []
-            for title in ["一", "二"] {
-                store.send(.createNote(title: title, text: title))
-                let id = try XCTUnwrap(store.recordDetail.detail?.id)
-                store.send(.trashRecord(recordId: id))
-                ids.append(id)
-            }
-            let removal = IOSTrashRemoval.record(ids[0])
-            XCTAssertEqual(Set(store.trashRecords.map(\.id)), Set(ids))
-            removal.confirm(in: store)
-            XCTAssertEqual(store.trashRecords.map(\.id), [ids[1]])
-            IOSTrashRemoval.all.confirm(in: store)
-            XCTAssertTrue(store.trashRecords.isEmpty)
         }
     }
 

@@ -57,8 +57,14 @@ class KoeComposeUiTest {
 
     internal class FakeUiBridgeClient(
         private var currentSnapshot: HostSnapshot = HostSnapshot.empty.copy(generation = 1L),
+        private val snapshotJsonOverride: (() -> String?)? = null,
+        private val onDispatch: ((HostSnapshot, JsonObject) -> HostSnapshot)? = null,
     ) : HostBridgeClient {
         val dispatchedCommands = mutableListOf<JsonObject>()
+        var dispatchHandler: ((String, Long) -> String?)? = null
+        var outboundBleBytes: ByteArray = ByteArray(0)
+        var diagnosticsJson: String? = null
+        var lastDiagnosticsEpochSec: Long? = null
 
         override fun apiVersion(): Int = 2
 
@@ -74,14 +80,17 @@ class KoeComposeUiTest {
 
         override fun sessionGeneration(handle: Long): Long = currentSnapshot.generation
 
-        override fun sessionSnapshotJson(handle: Long, nowEpochSec: Long): String =
-            HostJson.json.encodeToString(HostSnapshot.serializer(), currentSnapshot)
+        override fun sessionSnapshotJson(handle: Long, nowEpochSec: Long): String? =
+            if (snapshotJsonOverride != null) snapshotJsonOverride.invoke()
+            else HostJson.json.encodeToString(HostSnapshot.serializer(), currentSnapshot)
 
-        override fun sessionDispatchJson(handle: Long, commandJson: String, nowEpochSec: Long): String {
+        override fun sessionDispatchJson(handle: Long, commandJson: String, nowEpochSec: Long): String? {
             val obj = HostJson.json.parseToJsonElement(commandJson) as JsonObject
             dispatchedCommands.add(obj)
-            val cmdType = obj["type"]?.jsonPrimitive?.content
-            currentSnapshot = when (cmdType) {
+            dispatchHandler?.let { return it(commandJson, nowEpochSec) }
+            if (snapshotJsonOverride != null) return snapshotJsonOverride.invoke()
+            val custom = onDispatch?.invoke(currentSnapshot, obj)
+            currentSnapshot = custom ?: when (cmdType(obj)) {
                 "create_note" -> {
                     val title = obj["title"]?.jsonPrimitive?.content.orEmpty()
                     val text = obj["text"]?.jsonPrimitive?.content.orEmpty()
@@ -178,12 +187,19 @@ class KoeComposeUiTest {
             needsFullSnapshot = false,
         )
 
-        override fun sessionDrainBleTx(handle: Long): ByteArray = ByteArray(0)
+        override fun sessionDrainBleTx(handle: Long): ByteArray = outboundBleBytes
 
         override fun sessionDrainLocalAsr(handle: Long): ByteArray = ByteArray(0)
 
         override fun sessionPollTimers(handle: Long, elapsedMs: Long, nowEpochSec: Long): Long =
             currentSnapshot.generation
+
+        override fun sessionExportDiagnosticsJson(handle: Long, nowEpochSec: Long): String? {
+            lastDiagnosticsEpochSec = nowEpochSec
+            return diagnosticsJson
+        }
+
+        private fun cmdType(obj: JsonObject): String? = obj["type"]?.jsonPrimitive?.content
     }
 
     private fun loadRichFixtureJson(): String {
@@ -330,15 +346,6 @@ class KoeComposeUiTest {
     }
 
     @Test
-    fun proposedTasksHaveNoCompletionButton() {
-        val snapshot = HostSnapshot.empty.copy(tasks = listOf(TaskSnapshot("t", "评审待办", "proposed")))
-        val store = HostSessionStore("/tmp/koe-actions", bridge = FakeUiBridgeClient(snapshot))
-        composeRule.setContent { KoeTheme { ActionsScreen(store, onOpenSource = {}) } }
-        composeRule.onNodeWithText("评审待办").assertExists()
-        composeRule.onNodeWithContentDescription("标记已完成").assertDoesNotExist()
-    }
-
-    @Test
     fun proposedItemsDispatchRustReviewDecisions() {
         val snapshot = HostSnapshot.empty.copy(
             tasks = listOf(TaskSnapshot("t", "评审待办", "proposed")),
@@ -348,6 +355,8 @@ class KoeComposeUiTest {
         val store = HostSessionStore("/tmp/koe-actions", bridge = bridge)
         composeRule.setContent { KoeTheme { ActionsScreen(store, onOpenSource = {}) } }
 
+        composeRule.onNodeWithText("评审待办").assertExists()
+        composeRule.onNodeWithContentDescription("标记已完成").assertDoesNotExist()
         composeRule.onNodeWithText("采纳").performClick()
         composeRule.onNodeWithText("忽略").performClick()
         composeRule.onNodeWithText("记忆").performClick()

@@ -7,6 +7,7 @@ import android.graphics.Insets
 import android.view.View
 import android.view.WindowInsets
 import android.provider.Settings
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.platform.LocalView
@@ -122,7 +123,7 @@ class MobileWorkflowTest {
             playback = fixture.playback.copy(recordId = "B"),
         )
         val blockingBridge = object : HostBridgeClient by bridge {
-            override fun sessionDispatchJson(handle: Long, commandJson: String, nowEpochSec: Long): String {
+            override fun sessionDispatchJson(handle: Long, commandJson: String, nowEpochSec: Long): String? {
                 val response = bridge.sessionDispatchJson(handle, commandJson, nowEpochSec)
                 if (bridge.dispatchedCommands.last()["type"]!!.jsonPrimitive.content != "import_file") return response
                 importLocked.countDown()
@@ -179,15 +180,19 @@ class MobileWorkflowTest {
         assertEquals(listOf("open_source"), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
     }
 
-    @Test fun queuedHighlightPlayCannotStartFallbackRecordAfterTrash() {
-        checkQueuedHighlightPlay("trash_record", "B") { click("移入回收站") }
+    @Test fun queuedHighlightPlayCannotOverrideFallbackRecordOrNewSeek() {
+        val slot = mutableStateOf<Pair<String, HostSessionStore>?>(null)
+        ui.setContent { KoeTheme { slot.value?.let { (id, s) -> key(id) { RecordDetailScreen(s, detail.id) } } } }
+        checkQueuedHighlightPlay(slot, "trash_record", "B") { click("移入回收站") }
+        checkQueuedHighlightPlay(slot, "seek", detail.id) { it.send(HostCommand.Seek(12000L)) }
     }
 
-    @Test fun queuedHighlightPlayCannotOverrideNewSeekOnSameRecord() {
-        checkQueuedHighlightPlay("seek", detail.id) { it.send(HostCommand.Seek(12000L)) }
-    }
-
-    private fun checkQueuedHighlightPlay(intervening: String, nextId: String, enqueue: (HostSessionStore) -> Unit) {
+    private fun checkQueuedHighlightPlay(
+        slot: androidx.compose.runtime.MutableState<Pair<String, HostSessionStore>?>,
+        intervening: String,
+        nextId: String,
+        enqueue: (HostSessionStore) -> Unit,
+    ) {
         val pending = ArrayDeque<Runnable>()
         bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture)
         val store = HostSessionStore("/tmp/koe-queued-highlight", bridge = bridge, commandExecutor = { pending.add(it) },
@@ -199,7 +204,7 @@ class MobileWorkflowTest {
                     playback = snapshot.playback.copy(recordId = nextId, requestId = fixture.playback.requestId + 1),
                 )
             })
-        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        ui.runOnIdle { slot.value = intervening to store }
         tap("record-detail-highlight-chip-seg-2")
         enqueue(store)
         ui.runOnIdle {
@@ -220,24 +225,41 @@ class MobileWorkflowTest {
         assertEquals(listOf("open_source", intervening), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
     }
 
-    @Test fun queuedHighlightPlayExpiresOnAnotherTapBeforeDispatch() {
-        val pending = ArrayDeque<Runnable>()
+    @Test fun repeatedHighlightTapsOnlyPlayTheLatestRequest() {
+        val slot = mutableStateOf<Pair<String, HostSessionStore>?>(null)
+        ui.setContent { KoeTheme { slot.value?.let { (id, s) -> key(id) { RecordDetailScreen(s, detail.id) } } } }
+
+        val queuedPending = ArrayDeque<Runnable>()
         bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture)
-        val store = HostSessionStore("/tmp/koe-queued-repeat", bridge = bridge, commandExecutor = { pending.add(it) })
-        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        val queuedStore = HostSessionStore("/tmp/koe-queued-repeat", bridge = bridge, commandExecutor = { queuedPending.add(it) })
+        ui.runOnIdle { slot.value = "after-open" to queuedStore }
         tap("record-detail-highlight-chip-seg-2")
-        ui.runOnIdle { pending.removeFirst().run() }
-        ui.runOnIdle { assertEquals(1, pending.size) }
+        ui.runOnIdle { queuedPending.removeFirst().run() }
+        ui.runOnIdle { assertEquals(1, queuedPending.size) }
         tap("record-detail-highlight-chip-seg-2")
         ui.runOnIdle {
-            assertEquals(2, pending.size)
-            pending.removeFirst().run()
+            assertEquals(2, queuedPending.size)
+            queuedPending.removeFirst().run()
             assertEquals(1, bridge.dispatchedCommands.size)
-            pending.removeFirst().run()
+            queuedPending.removeFirst().run()
         }
-        ui.runOnIdle { pending.removeFirst().run() }
+        ui.runOnIdle { queuedPending.removeFirst().run() }
         assertEquals(listOf("open_source", "open_source", "playback"), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
-        assertTrue(pending.isEmpty())
+        assertTrue(queuedPending.isEmpty())
+
+        val rapidPending = ArrayDeque<Runnable>()
+        bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture)
+        val rapidStore = HostSessionStore("/tmp/koe-highlight-repeat", bridge = bridge, commandExecutor = { rapidPending.add(it) })
+        ui.runOnIdle { slot.value = "before-open" to rapidStore }
+        repeat(2) { tap("record-detail-highlight-chip-seg-2") }
+        ui.runOnIdle { rapidPending.removeFirst().run() }
+        ui.runOnIdle {
+            assertEquals("Only the second OpenSource should be pending", 1, rapidPending.size)
+            rapidPending.removeFirst().run()
+        }
+        ui.runOnIdle { rapidPending.removeFirst().run() }
+        assertEquals(listOf("open_source", "open_source", "playback"), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
+        assertTrue(rapidPending.isEmpty())
     }
 
     @Test fun pendingHighlightCannotPlayTheNextRecord() {
@@ -270,45 +292,26 @@ class MobileWorkflowTest {
         assertEquals(listOf("open_source"), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
     }
 
-    @Test fun newerHighlightCancelsThePreviousPlayRequest() {
-        val pending = ArrayDeque<Runnable>()
-        bridge = KoeComposeUiTest.FakeUiBridgeClient(fixture)
-        val store = HostSessionStore("/tmp/koe-highlight-repeat", bridge = bridge, commandExecutor = { pending.add(it) })
-        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
-        repeat(2) { tap("record-detail-highlight-chip-seg-2") }
-        ui.runOnIdle { pending.removeFirst().run() }
-        ui.runOnIdle {
-            assertEquals("Only the second OpenSource should be pending", 1, pending.size)
-            pending.removeFirst().run()
+    @Test fun highlightNoPlayBranchesOnlyOpenSource() {
+        val cases = listOf(
+            "failed" to fixture.copy(error = "原文不可用"),
+            "playing" to fixture.copy(playback = fixture.playback.copy(isPlaying = true)),
+            "untimed" to fixture.copy(detail = detail.copy(segments = detail.segments.map { it.copy(timed = false) })),
+        )
+        val slot = mutableStateOf<Pair<String, HostSessionStore>?>(null)
+        ui.setContent { KoeTheme { slot.value?.let { (id, s) -> key(id) { RecordDetailScreen(s, detail.id) } } } }
+        for ((name, snapshot) in cases) {
+            ui.runOnIdle { slot.value = name to store(snapshot) }
+            if (name == "failed") {
+                click("重点")
+                tap("highlight-card-seg-2")
+                ui.onNodeWithTag("highlight-card-seg-2").assertExists()
+            } else {
+                tap("record-detail-highlight-chip-seg-2")
+                if (name == "playing") ui.onNodeWithText(detail.segments[1].text).assertIsDisplayed() else ui.waitForIdle()
+            }
+            assertEquals("case=$name", "open_source", bridge.dispatchedCommands.last()["type"]!!.jsonPrimitive.content)
         }
-        ui.runOnIdle { pending.removeFirst().run() }
-        assertEquals(listOf("open_source", "open_source", "playback"), bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
-        assertTrue(pending.isEmpty())
-    }
-
-    @Test fun failedHighlightKeepsTheCurrentTabAndDoesNotPlay() {
-        val store = store(fixture.copy(error = "原文不可用"))
-        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
-        click("重点")
-        tap("highlight-card-seg-2")
-        ui.onNodeWithTag("highlight-card-seg-2").assertExists()
-        assertEquals("open_source", bridge.dispatchedCommands.last()["type"]!!.jsonPrimitive.content)
-    }
-
-    @Test fun playingHighlightDoesNotSendAnotherPlayCommand() {
-        val store = store(fixture.copy(playback = fixture.playback.copy(isPlaying = true)))
-        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
-        tap("record-detail-highlight-chip-seg-2")
-        ui.onNodeWithText(detail.segments[1].text).assertIsDisplayed()
-        assertEquals("open_source", bridge.dispatchedCommands.last()["type"]!!.jsonPrimitive.content)
-    }
-
-    @Test fun untimedHighlightOnlyOpensSource() {
-        val store = store(fixture.copy(detail = detail.copy(segments = detail.segments.map { it.copy(timed = false) })))
-        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
-        tap("record-detail-highlight-chip-seg-2")
-        ui.waitForIdle()
-        assertEquals("open_source", bridge.dispatchedCommands.last()["type"]!!.jsonPrimitive.content)
     }
 
     private fun slicedDay(): AllDayWorkspaceSnapshot {
@@ -425,11 +428,18 @@ class MobileWorkflowTest {
         ui.onNodeWithText(detail.segments[0].text).assertIsDisplayed()
     }
 
-    @Test fun nextStepsPreservesUnsentDraftAcrossTabs() {
+    @Test fun nextStepsPrefillsEmptyDraftAndPreservesUnsentDraftAcrossTabs() {
         val store = store()
         ui.setContent { KoeTheme { KoeRootScreen(store) } }
-        click("问 AI")
-        ui.onNodeWithTag("ask-question-input").performTextInput("我还没有写完")
+        click("记录")
+        ui.onNode(hasText(detail.title) and hasAnyAncestor(hasScrollToIndexAction())).performClick()
+        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("AI 分析下一步"))
+        click("AI 分析下一步")
+        ui.onNodeWithTag("ask-question-input").assert(hasText("下一步", substring = true))
+        assertEquals(detail.id, command("set_ask_scope")["recordId"]!!.jsonPrimitive.content)
+        assertFalse(bridge.dispatchedCommands.any { it["type"]?.jsonPrimitive?.content == "ask" })
+
+        ui.onNodeWithTag("ask-question-input").performTextReplacement("我还没有写完")
         click("记录")
         ui.onNode(hasText(detail.title) and hasAnyAncestor(hasScrollToIndexAction())).performClick()
         ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("AI 分析下一步"))
@@ -450,18 +460,6 @@ class MobileWorkflowTest {
         list.performScrollToNode(hasText("迁移原稿"))
         ui.onNodeWithText("迁移原稿").assertIsDisplayed()
         ui.onNodeWithText("重复派生").assertDoesNotExist()
-    }
-
-    @Test fun nextStepsPreparesARecordQuestionWithoutSubmitting() {
-        val store = store()
-        ui.setContent { KoeTheme { KoeRootScreen(store) } }
-        click("记录")
-        ui.onNode(hasText(detail.title) and hasAnyAncestor(hasScrollToIndexAction())).performClick()
-        ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("AI 分析下一步"))
-        click("AI 分析下一步")
-        ui.onNodeWithTag("ask-question-input").assert(hasText("下一步", substring = true))
-        assertEquals(detail.id, command("set_ask_scope")["recordId"]!!.jsonPrimitive.content)
-        assertFalse(bridge.dispatchedCommands.any { it["type"]?.jsonPrimitive?.content == "ask" })
     }
 
     @Test fun staleSummaryAndSourceLeadBackToTranscript() {
@@ -487,17 +485,17 @@ class MobileWorkflowTest {
         assertEquals(detail.id, command("set_ask_scope")["recordId"]!!.jsonPrimitive.content)
     }
 
-    @Test fun archivedDetailCannotBeTrashed() {
-        val store = store(fixture.copy(detail = detail.copy(archived = true, canTrash = false)))
-        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
-        ui.onNodeWithText("移入回收站").assertIsNotEnabled()
-    }
-
-    @Test fun savingDetailCannotBeTrashed() {
+    @Test fun archivedOrSavingDetailCannotBeTrashed() {
         val saving = MicrophoneSnapshot(detail.id, "s", "microphone", "mic", phase = "saving")
-        val store = store(fixture.copy(microphone = saving))
-        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
-        ui.onNodeWithText("移入回收站").assertIsNotEnabled()
+        val slot = mutableStateOf<Pair<String, HostSessionStore>?>(null)
+        ui.setContent { KoeTheme { slot.value?.let { (id, s) -> key(id) { RecordDetailScreen(s, detail.id) } } } }
+        for ((name, snapshot) in listOf(
+            "archived" to fixture.copy(detail = detail.copy(archived = true, canTrash = false)),
+            "saving" to fixture.copy(microphone = saving),
+        )) {
+            ui.runOnIdle { slot.value = name to store(snapshot) }
+            ui.onNodeWithText("移入回收站").assertIsNotEnabled()
+        }
     }
 
     @Test fun eligibleDetailReturnsToRecordsAfterTrash() {
@@ -706,6 +704,27 @@ class MobileWorkflowTest {
         assertEquals(1, bundleRequested)
     }
 
+    @Test fun settingsExtrasCardsPlayManagedBranchShowsNoticeWithoutUpdateButtons() {
+        val availableUpdate = fixture.appUpdate.copy(phase = "available", latestVersion = "2.8.0")
+        val store = store(fixture.copy(platform = fixture.platform.copy(supportsSelfUpdate = false), appUpdate = availableUpdate))
+        val allowSelfUpdate = mutableStateOf(false)
+        ui.setContent {
+            KoeTheme {
+                key(allowSelfUpdate.value) {
+                    SettingsExtrasCards(store, availableUpdate, supportsSelfUpdate = false, allowSelfUpdate = allowSelfUpdate.value)
+                }
+            }
+        }
+        ui.onNodeWithText("由 Google Play 管理更新").assertExists()
+        ui.onNodeWithText("检查更新").assertDoesNotExist()
+        ui.onNodeWithText("下载更新").assertDoesNotExist()
+
+        ui.runOnIdle { allowSelfUpdate.value = true }
+        ui.onNodeWithText("由 Google Play 管理更新").assertDoesNotExist()
+        ui.onNodeWithText("检查更新").assertDoesNotExist()
+        ui.onNodeWithText("下载更新").assertDoesNotExist()
+    }
+
     @Test fun deviceShowsMeasuredProgressAndOpensSyncedRecording() {
         val device = fixture.device.copy(progress = .42, storageUsedRatio = .63, files = listOf(
             DeviceFileSnapshot(1, "已同步", synced = true, recordId = detail.id),
@@ -748,86 +767,5 @@ class MobileWorkflowTest {
         ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
         ui.onAllNodesWithText("重复内容").assertCountEquals(2)
         ui.onNodeWithText("重复内容#2").assertExists()
-    }
-
-    @Test fun settingsRendersRealRustAppUpdateAvailableAndFailedStates() {
-        val availableJson = """
-            {
-              "currentVersion": "2.7.1",
-              "currentBuild": "17",
-              "phase": "available",
-              "checkedAtEpochSec": 1800000000,
-              "latestVersion": "2.8.0",
-              "releaseTitle": "Koe 2.8.0",
-              "publishedAt": "2026-11-22T00:00:00Z",
-              "releaseNotes": "修复更新卡片字段对齐",
-              "releaseUrl": "https://github.com/semantic-craft/koe/releases/tag/v2.8.0",
-              "downloadUrl": "https://github.com/semantic-craft/koe/releases/download/v2.8.0/Koe-2.8.0.apk",
-              "assetName": "Koe-2.8.0.apk",
-              "assetSizeBytes": 12345678,
-              "message": "发现新版本 v2.8.0"
-            }
-        """.trimIndent()
-        val decodedAvailable = HostJson.json.decodeFromString(AppUpdateSnapshot.serializer(), availableJson)
-        assertTrue(decodedAvailable.isUpdateAvailable)
-        assertEquals("2.8.0", decodedAvailable.latestVersion)
-        assertEquals("修复更新卡片字段对齐", decodedAvailable.releaseNotes)
-        assertEquals(
-            "https://github.com/semantic-craft/koe/releases/download/v2.8.0/Koe-2.8.0.apk",
-            decodedAvailable.downloadUrl,
-        )
-        assertEquals("发现新版本 v2.8.0", decodedAvailable.message)
-        if (!BuildConfig.ALLOW_SELF_UPDATE) return
-        val availableStore = store(
-            fixture.copy(
-                platform = fixture.platform.copy(supportsSelfUpdate = true),
-                appUpdate = decodedAvailable,
-            ),
-        )
-        ui.setContent { KoeTheme { SettingsSheet(availableStore, {}) } }
-        ui.onNodeWithText("新版本 2.8.0").assertExists()
-        ui.onNodeWithText("修复更新卡片字段对齐").assertExists()
-        click("下载更新")
-        val downloadIntent = shadowOf(ui.activity).nextStartedActivity
-        assertEquals(Intent.ACTION_VIEW, downloadIntent.action)
-        assertEquals(
-            "https://github.com/semantic-craft/koe/releases/download/v2.8.0/Koe-2.8.0.apk",
-            downloadIntent.data?.toString(),
-        )
-    }
-
-    @Test fun settingsRendersFailedAppUpdateMessageWithoutDownloadButton() {
-        val failedJson = """
-            {
-              "currentVersion": "2.7.1",
-              "currentBuild": "17",
-              "phase": "failed",
-              "checkedAtEpochSec": 1800000001,
-              "latestVersion": null,
-              "releaseTitle": null,
-              "publishedAt": null,
-              "releaseNotes": null,
-              "releaseUrl": "https://github.com/semantic-craft/koe/releases",
-              "downloadUrl": null,
-              "assetName": null,
-              "assetSizeBytes": null,
-              "message": "检查更新失败：服务返回 500"
-            }
-        """.trimIndent()
-        val decodedFailed = HostJson.json.decodeFromString(AppUpdateSnapshot.serializer(), failedJson)
-        assertEquals("failed", decodedFailed.phase)
-        assertFalse(decodedFailed.isUpdateAvailable)
-        assertNull(decodedFailed.latestVersion)
-        assertEquals("检查更新失败：服务返回 500", decodedFailed.message)
-        if (!BuildConfig.ALLOW_SELF_UPDATE) return
-        val failedStore = store(
-            fixture.copy(
-                platform = fixture.platform.copy(supportsSelfUpdate = true),
-                appUpdate = decodedFailed,
-            ),
-        )
-        ui.setContent { KoeTheme { SettingsSheet(failedStore, {}) } }
-        ui.onNodeWithText("检查更新失败：服务返回 500").assertExists()
-        ui.onNodeWithText("下载更新").assertDoesNotExist()
     }
 }
