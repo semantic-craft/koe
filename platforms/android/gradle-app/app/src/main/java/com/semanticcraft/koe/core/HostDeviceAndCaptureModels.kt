@@ -126,6 +126,7 @@ data class DeviceFileSnapshot(
     val synced: Boolean = false,
     val downloading: Boolean = false,
     val recordId: String? = null,
+    val queued: Boolean = false,
 )
 
 @Serializable

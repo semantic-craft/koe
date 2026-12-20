@@ -9,6 +9,7 @@ import Testing
 
 private struct AXSnapshotNode: Sendable {
     let role: String
+    let enabled: Bool?
     let identifier: String
     let value: String?
     let description: String?
@@ -92,7 +93,11 @@ private enum SelfProcessAXReader {
         }
         let description = descObj as? String
         if !identifier.isEmpty {
-            out.append(AXSnapshotNode(role: role, identifier: identifier, value: value, description: description))
+            var enabledObj: AnyObject?
+            if role == kAXButtonRole {
+                _ = AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabledObj)
+            }
+            out.append(AXSnapshotNode(role: role, enabled: enabledObj as? Bool, identifier: identifier, value: value, description: description))
         }
         if let children = childrenObj as? [AXUIElement] {
             for child in children {
@@ -557,6 +562,40 @@ struct AccessibilityContractsTests {
         try await Task.sleep(for: .milliseconds(80))
         #expect(evaluateCount == countBeforeManualScan + 1)
         #expect(evaluatedStates.last?.accessibilityValue == "unavailable")
+    }
+
+    @Test("A busy offline pull leaves other recordings available for priority retrieval")
+    @MainActor
+    func offlinePriorityRetrieval() async throws {
+        ensureAppLaunched()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+        let json = """
+        {"state":"已连接","connected":true,"busy":true,"transferPhase":"pulling_offline","progress":0.25,
+         "files":[{"id":1,"title":"历史录音","durationMs":3600000,"downloading":true},
+                  {"id":2,"title":"新录音","durationMs":30000},
+                  {"id":3,"title":"会议","durationMs":60000,"queued":true}]}
+        """
+        store.device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(json.utf8))
+        let (window, host) = makeOffscreenWindow(rootView: CaptureView(store: store))
+        defer { tearDownWindow(window) }
+        if isSelfAXApiDisabled() {
+            host.layoutSubtreeIfNeeded()
+            return
+        }
+        let action = KoeAccessibilityID.Capture.offlineFileAction
+        let pending = try await waitForAXNode(host: host, identifier: action(2))
+        #expect(pending.enabled == true)
+        let downloading = try await waitForAXNode(host: host, identifier: action(1))
+        #expect(downloading.enabled == false)
+        let queued = try await waitForAXNode(host: host, identifier: action(3))
+        #expect(queued.value == "queued")
+        #expect(queued.enabled == false)
+        store.device.transferPhase = "reconnecting"
+        let reconnecting = try await waitForAXNode(host: host, identifier: action(2))
+        #expect(reconnecting.enabled == true)
     }
 
     @MainActor
