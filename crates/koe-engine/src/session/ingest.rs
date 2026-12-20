@@ -354,6 +354,17 @@ impl TransportSession {
                     return;
                 }
 
+                if !self.active_is_realtime
+                    && !head.unfinished
+                    && matches!(
+                        self.runtime_state,
+                        TransferRuntimeState::PullingOffline { file_id, .. }
+                            if file_id != head.secret.file_id
+                    )
+                {
+                    return;
+                }
+
                 let was_realtime_for_file = self.active_is_realtime
                     && self.active_file_id == Some(head.secret.file_id);
                 let starting_realtime_for_file = self.device_recording_active
@@ -577,6 +588,17 @@ impl TransportSession {
             let Some(fid) = self.active_file_id else {
                 return;
             };
+            // Slices carry no file ID. Only a matching head can authorize this pull.
+            if !self.active_is_realtime
+                && !matches!(
+                    self.runtime_state,
+                    TransferRuntimeState::PullingOffline {
+                        file_id, head_confirmed: true, ..
+                    } if file_id == fid
+                )
+            {
+                return;
+            }
             if matches!(
                 self.file_decryption.get(&fid),
                 Some(FileDecryption::AwaitingKey)
@@ -944,6 +966,7 @@ mod tests {
         assert_eq!(session.opus_buffer, expected_a);
         assert_eq!(session.decryptor_builds, 1);
 
+        session.begin_offline_pull(102, 40);
         let head_b = build_head_frame(&session_key, 102, 2 * SLICE_RECORD_BYTES as u32, &file_key_b, &file_nonce_b);
         session.ingest_ble_chunk(&head_b, 1_020);
         let plain_b0 = make_plain_frame(99);
@@ -1059,6 +1082,9 @@ mod tests {
     fn opus_buffer_accepts_recording_beyond_previous_64_mib_limit() {
         let mut session = TransportSession::new();
         let _ = session.begin_offline_pull(300, 10_000_000);
+        let mut head = 300u32.to_le_bytes().to_vec();
+        head.extend_from_slice(&session.transfer.expected_wire_bytes.to_le_bytes());
+        session.ingest_ble_chunk(&TransportSession::build_rx_frame(0x1A, 0x07, &head), 3_000);
         let old_cap_slices = (64 * 1024 * 1024) / OPUS_FRAME_BYTES;
         session.opus_buffer = vec![0; old_cap_slices * OPUS_FRAME_BYTES];
         let mut payload = (old_cap_slices as u32).to_le_bytes().to_vec();

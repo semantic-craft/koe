@@ -118,7 +118,7 @@ impl TransportSession {
         self.time_synced_in_connection = false;
     }
 
-    fn flush_active_offline_staging_checkpoint(&self) {
+    pub(super) fn flush_active_offline_staging_checkpoint(&self) {
         if !self.active_is_realtime {
             if let (Some(fid), Some(staging)) = (self.active_file_id, self.offline_staging()) {
                 let _ = staging.flush_checkpoint(
@@ -486,6 +486,16 @@ impl TransportSession {
         true
     }
 
+    fn maybe_auto_resume_offline_pull(&mut self, outcome: &mut SessionIngestOutcome) {
+        if self.defer_auto_resume || !self.is_offline_pull_suspended() {
+            return;
+        }
+        if let Some(resume_tx) = self.resume_offline_pull() {
+            outcome.outbound_tx_frames.push(resume_tx);
+            outcome.transfer_updated = true;
+        }
+    }
+
     pub(super) fn handle_binding_auth_packet(
         &mut self,
         pkt: &DecodedPacket,
@@ -503,13 +513,8 @@ impl TransportSession {
                 if !tx.is_empty() {
                     outcome.outbound_tx_frames.push(tx);
                 }
-                if self.is_offline_pull_suspended()
-                    && self.connection_phase == ConnectionPhaseTag::Connected
-                {
-                    if let Some(resume_tx) = self.resume_offline_pull() {
-                        outcome.outbound_tx_frames.push(resume_tx);
-                        outcome.transfer_updated = true;
-                    }
+                if self.connection_phase == ConnectionPhaseTag::Connected {
+                    self.maybe_auto_resume_offline_pull(outcome);
                 }
             }
             BindingAuthResult::Rejected => {
@@ -554,14 +559,8 @@ impl TransportSession {
                         }
                         self.maybe_emit_sync_time(now_epoch_sec, outcome);
                         let gated = self.maybe_trigger_binding_auth(now_epoch_sec, outcome, false);
-                        if !gated
-                            && self.is_offline_pull_suspended()
-                            && self.connection_phase == ConnectionPhaseTag::Connected
-                        {
-                            if let Some(resume_tx) = self.resume_offline_pull() {
-                                outcome.outbound_tx_frames.push(resume_tx);
-                                outcome.transfer_updated = true;
-                            }
+                        if !gated && self.connection_phase == ConnectionPhaseTag::Connected {
+                            self.maybe_auto_resume_offline_pull(outcome);
                         }
                     }
                 }
@@ -614,11 +613,8 @@ impl TransportSession {
                 if !tx.is_empty() {
                     outcome.outbound_tx_frames.push(tx);
                 }
-                if self.is_offline_pull_suspended() && self.session_key.is_some() {
-                    if let Some(resume_tx) = self.resume_offline_pull() {
-                        outcome.outbound_tx_frames.push(resume_tx);
-                        outcome.transfer_updated = true;
-                    }
+                if self.session_key.is_some() {
+                    self.maybe_auto_resume_offline_pull(outcome);
                 }
             }
     }
