@@ -1,3 +1,4 @@
+use super::common;
 pub(super) use crate::{KoeRuntime, MicrophonePcmChunk, PcmIngestStatus, RecordQuery};
 pub(super) use koe_client_services::recording_assets;
 pub(super) use koe_engine::product::AnalysisState;
@@ -5,11 +6,9 @@ pub(super) use serde_json::Value;
 pub(super) use std::fs;
 use std::net::{TcpListener, TcpStream};
 pub(super) use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-pub(super) use koe_engine::crypto::{AesCtrStreamDecrypt, DeviceCrypto};
 pub(super) use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
 pub(super) use koe_engine::models::OfflineFileEntry;
 pub(super) use koe_engine::session::REAL_OPUS_20MS_440HZ_PACKET;
@@ -17,7 +16,7 @@ pub(super) use koe_engine::transport::OPUS_FRAME_BYTES;
 pub(super) use serde_json::json;
 use tokio_tungstenite::tungstenite::{Message, accept};
 
-pub(super) const NOW: u64 = 1_800_000_000;
+pub(super) const NOW: u64 = common::NOW;
 pub(super) const SESSION_KEY: [u8; 32] = [0x55; 32];
 pub(super) const FILE_KEY: [u8; 32] = [0x22; 32];
 pub(super) const FILE_NONCE: [u8; 16] = [0x23; 16];
@@ -36,13 +35,9 @@ fn workspace_disk_contains(dir: &std::path::Path, needle: &str) -> bool {
 pub(super) struct Sandbox(pub(super) PathBuf);
 impl Sandbox {
     pub(super) fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let path = std::env::temp_dir().join(format!(
-            "koe-capture-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
+        let dir = common::Sandbox::new("koe-capture");
+        let path = dir.0.clone();
+        std::mem::forget(dir);
         Self(path)
     }
 }
@@ -53,43 +48,15 @@ impl Drop for Sandbox {
 }
 
 pub(super) fn command(runtime: &mut KoeRuntime, value: Value) -> Value {
-    if value["type"] == "configure_provider" {
-        runtime.dispatch_json(r#"{"type":"configure_speech","engine":"cloud"}"#, NOW);
-        runtime.dispatch_json(
-            r#"{"type":"set_meeting_audio_policy","policy":"cloud_allowed"}"#,
-            NOW,
-        );
-    }
-    let value: Value =
-        serde_json::from_str(&runtime.dispatch_json(&value.to_string(), NOW)).unwrap();
-    assert!(value["error"].is_null(), "{}", value["error"]);
-    value
+    common::command_at(runtime, value, NOW)
 }
 
 pub(super) fn poll_until(runtime: &mut KoeRuntime, done: impl Fn(&KoeRuntime) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        runtime.poll_timers(0, NOW);
-        let snapshot = runtime.snapshot(NOW);
-        assert!(snapshot["error"].is_null(), "{}", snapshot["error"]);
-        if done(runtime) {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "capture did not finish: {snapshot}"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    common::poll_until(runtime, 0, NOW, Duration::from_secs(5), done);
 }
 
 pub(super) fn rx(command: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = RX_MAGIC.to_vec();
-    frame.extend_from_slice(&[1, 0x1a, command]);
-    frame.extend_from_slice(&u16::try_from(payload.len() + 10).unwrap().to_le_bytes());
-    frame.extend_from_slice(payload);
-    frame.push(ProtocolFrame::checksum(&frame));
-    frame
+    common::build_rx_frame(0x1a, command, payload)
 }
 
 pub(super) fn slices(sequences: std::ops::Range<u32>) -> Vec<u8> {
@@ -461,43 +428,22 @@ fn recovering_disk_write_during_idle_poll_publishes_a_new_generation() {
 }
 
 pub(super) fn rx_cmd(group: u8, command: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = RX_MAGIC.to_vec();
-    frame.extend_from_slice(&[1, group, command]);
-    frame.extend_from_slice(&u16::try_from(payload.len() + 10).unwrap().to_le_bytes());
-    frame.extend_from_slice(payload);
-    frame.push(ProtocolFrame::checksum(&frame));
-    frame
+    common::build_rx_frame(group, command, payload)
 }
 
 pub(super) fn encrypted_slices(sequences: std::ops::Range<u32>) -> Vec<u8> {
-    let cipher = AesCtrStreamDecrypt::new(&FILE_KEY, &FILE_NONCE).unwrap();
-    let mut payload = Vec::new();
-    for sequence in sequences {
-        payload.extend_from_slice(&sequence.to_le_bytes());
-        payload.push(0);
-        let mut opus = [0; OPUS_FRAME_BYTES];
-        opus[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
-        cipher.decrypt_contiguous_in_place(&mut opus, sequence);
-        payload.extend_from_slice(&opus);
-        payload.push(0);
-    }
-    rx(0x08, &payload)
+    common::build_encrypted_slices_rx(&FILE_KEY, &FILE_NONCE, sequences)
 }
 
 pub(super) fn file_head_rx(file_id: u32, file_size: u32) -> Vec<u8> {
-    let session_nonce = [0x33; 16];
-    let mut key_material = b"soundcored3200".to_vec();
-    key_material.extend_from_slice(&FILE_KEY);
-    let wrapped_key =
-        DeviceCrypto::aes_ctr_decrypt(&key_material, &SESSION_KEY, &session_nonce).unwrap();
-    let mut payload = Vec::with_capacity(87);
-    payload.extend_from_slice(&file_id.to_le_bytes());
-    payload.extend_from_slice(&file_size.to_le_bytes());
-    payload.extend_from_slice(&FILE_NONCE);
-    payload.extend_from_slice(&wrapped_key);
-    payload.extend_from_slice(&session_nonce);
-    payload.push(0);
-    rx_cmd(0x1a, 0x07, &payload)
+    common::build_head_rx(
+        &SESSION_KEY,
+        file_id,
+        file_size,
+        &FILE_KEY,
+        &FILE_NONCE,
+        &[0x33; 16],
+    )
 }
 
 pub(super) fn catalog_1b0e_rx(file_id: u32, duration_ms: u32, end_time: u32) -> Vec<u8> {
@@ -1107,19 +1053,10 @@ fn local_result_queue_overflow_keeps_accepted_finals_until_storage_recovers() {
 }
 
 #[test]
-fn realtime_error_head_before_stop_finishes_all_day_and_preserves_audio() {
-    assert_realtime_error_head_finishes_all_day(false, true);
-}
-
-#[test]
-fn realtime_error_head_during_quiet_drain_finishes_all_day_and_preserves_audio() {
-    assert_realtime_error_head_finishes_all_day(true, true);
-}
-
-#[test]
-fn realtime_error_head_without_audio_finishes_all_day_without_audio_asset() {
-    assert_realtime_error_head_finishes_all_day(false, false);
-    assert_realtime_error_head_finishes_all_day(true, false);
+fn realtime_error_head_matrix_finishes_all_day() {
+    for (after_stop, with_audio) in [(false, true), (true, true), (false, false), (true, false)] {
+        assert_realtime_error_head_finishes_all_day(after_stop, with_audio);
+    }
 }
 
 fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: bool) {
@@ -1231,19 +1168,26 @@ fn assert_realtime_error_head_finishes_all_day(after_stop: bool, with_audio: boo
 fn all_day_bean_segments_keep_distinct_assets_and_partial_custody_after_reopen() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime.set_all_day_vad_config(koe_engine::VadSegmenterConfig {
+        soft_min_ms: 400,
+        hard_max_ms: 1_000,
+        min_silence_ms: 200,
+        frame_ms: 20,
+        speech_onset_ms: 160,
+        hangover_ms: 400,
+    });
+    const CAP_SLICES: u32 = 50; // 1_000ms / 20ms
     runtime.capture.test_set_all_day_bean("bean-run");
     prepare_capture(&mut runtime, 950, true);
-    for start in (0..15000).step_by(100) {
-        runtime.ingest_ble_chunk(&slices(start..start + 100), NOW);
-    }
+    runtime.ingest_ble_chunk(&slices(0..CAP_SLICES), NOW);
     assert_eq!(runtime.query_records(RecordQuery::All).len(), 1);
     let first = runtime.query_records(RecordQuery::All).into_iter().next().unwrap();
     let first_id = first.aggregate.recording_id.clone();
     assert_eq!(first.all_day.as_ref().unwrap().ordinal, 1);
     assert!(!runtime.is_device_file_synced(950));
     assert!(runtime.device.test_session().is_file_in_flight(950));
-    assert_eq!(runtime.device.test_session().total_slice_offset(), 15000);
-    runtime.ingest_ble_chunk(&slices(15000..15002), NOW);
+    assert_eq!(runtime.device.test_session().total_slice_offset(), CAP_SLICES);
+    runtime.ingest_ble_chunk(&slices(CAP_SLICES..CAP_SLICES + 2), NOW);
     runtime.ingest_ble_chunk(&rx(0x0a, &950u32.to_le_bytes()), NOW);
     assert_eq!(runtime.query_records(RecordQuery::All).len(), 2);
     let second = runtime
@@ -1255,7 +1199,7 @@ fn all_day_bean_segments_keep_distinct_assets_and_partial_custody_after_reopen()
     let second_id = second.aggregate.recording_id.clone();
     let first_audio = recording_assets::transcription_pcm(&dir.0, &first_id).unwrap();
     let second_audio = recording_assets::transcription_pcm(&dir.0, &second_id).unwrap();
-    assert_eq!(first_audio.len(), 300000 * 32);
+    assert_eq!(first_audio.len(), 1_000 * 32);
     assert_eq!(second_audio.len(), 40 * 32);
     drop(runtime);
     let runtime = KoeRuntime::open(&dir.0).unwrap();
@@ -1272,112 +1216,125 @@ fn all_day_bean_segments_keep_distinct_assets_and_partial_custody_after_reopen()
 }
 
 #[test]
-fn physical_record_start_defaults_to_quick_note_and_preserves_saved_audio() {
-    let dir = Sandbox::new();
-    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.test_session_mut().set_session_key(SESSION_KEY);
-    runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x81, &[1]), NOW);
-    runtime.ingest_ble_chunk(&file_head_rx(960, 0), NOW);
-    let started = runtime.snapshot(NOW);
-    assert_eq!(started["activeCapture"]["mode"], "quick_note");
-    assert_eq!(started["workspaces"]["liveMinutes"]["isActive"], false);
-    let id = started["device"]["liveRecordId"].as_str().unwrap().to_owned();
-    runtime.ingest_ble_chunk(&encrypted_slices(0..2), NOW);
-    runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[2]), NOW);
-    runtime.poll_timers(2_000, NOW + 2);
-    assert!(runtime.snapshot(NOW + 2)["activeCapture"].is_null());
-    let audio = recording_assets::transcription_pcm(&dir.0, &id).unwrap();
-    assert_eq!(audio.len(), 1280);
-    assert!(audio.iter().any(|b| *b != 0));
-    drop(runtime);
-    let reopened = KoeRuntime::open(&dir.0).unwrap();
-    assert!(reopened.record(&id).is_some());
-    assert!(reopened.snapshot(NOW + 3)["activeCapture"].is_null());
-}
-
-#[test]
-fn explicit_bean_meeting_owns_only_its_session_and_next_physical_record_is_quick_note() {
-    let dir = Sandbox::new();
-    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.test_session_mut().set_session_key(SESSION_KEY);
-    let started = command(&mut runtime, json!({"type":"start_capture_mode","mode":"meeting"}));
-    assert_eq!(started["activeCapture"]["mode"], "meeting");
-    assert_eq!(started["workspaces"]["liveMinutes"]["isActive"], true);
-    assert_eq!(started["workspaces"]["liveMinutes"]["phase"], "starting");
-    runtime.ingest_ble_chunk(&file_head_rx(961, 0), NOW);
-    runtime.ingest_ble_chunk(&encrypted_slices(0..2), NOW);
-    let meeting = runtime.snapshot(NOW);
-    assert_eq!(
-        meeting["workspaces"]["liveMinutes"]["activeRecordId"],
-        meeting["device"]["liveRecordId"]
-    );
-    let duplicate: Value = serde_json::from_str(&runtime.dispatch_json(r#"{"type":"device_start"}"#, NOW)).unwrap();
-    assert!(duplicate["error"].is_string());
-    assert_eq!(duplicate["activeCapture"]["mode"], "meeting");
-    runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[2]), NOW);
-    runtime.poll_timers(2_000, NOW + 2);
-    assert!(runtime.snapshot(NOW + 2)["activeCapture"].is_null());
-    runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x81, &[1]), NOW + 3);
-    runtime.ingest_ble_chunk(&file_head_rx(962, 0), NOW + 3);
-    let next = runtime.snapshot(NOW + 3);
-    assert_eq!(next["activeCapture"]["mode"], "quick_note");
-    assert_eq!(
-        next["workspaces"]["liveMinutes"]["selectedRecordId"],
-        meeting["workspaces"]["liveMinutes"]["selectedRecordId"]
-    );
-}
-
-#[test]
-fn ordinary_microphone_start_defaults_to_quick_note_after_explicit_meeting() {
-    let dir = Sandbox::new();
-    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    let first = command(&mut runtime, json!({"type":"start_capture_mode","mode":"meeting"}));
-    let ticket = &first["microphone"];
-    assert_eq!(first["activeCapture"]["mode"], "meeting");
-    command(
-        &mut runtime,
-        json!({"type":"microphone_started","recordId":ticket["recordId"],"sessionId":ticket["sessionId"],"lane":"microphone","sampleRate":16000}),
-    );
-    let receipt = runtime.ingest_microphone_pcm(MicrophonePcmChunk {
-        record_id: ticket["recordId"].as_str().unwrap(),
-        session_id: ticket["sessionId"].as_str().unwrap(),
-        lane: "microphone",
-        sequence: 0,
-        samples: &vec![100i16; 320],
-        timing: None,
-        last_projected_now_sec: 0,
-        now: NOW,
-    });
-    assert_eq!(receipt.status, PcmIngestStatus::Accepted);
-    command(&mut runtime, json!({"type":"stop_microphone"}));
-    command(&mut runtime, json!({"type":"microphone_stopped","recordId":ticket["recordId"],"sessionId":ticket["sessionId"],"lane":"microphone","sequence":1}));
-    let next = command(&mut runtime, json!({"type":"start_microphone","inputId":""}));
-    assert_eq!(next["activeCapture"]["mode"], "quick_note");
-    assert_eq!(
-        next["workspaces"]["liveMinutes"]["selectedRecordId"],
-        ticket["recordId"]
-    );
-}
-
-#[test]
-fn all_day_end_restores_quick_note_for_next_physical_recording() {
-    let dir = Sandbox::new();
-    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.test_session_mut().set_session_key(SESSION_KEY);
-    command(&mut runtime, json!({"type":"start_all_day","source":"bean"}));
-    runtime.ingest_ble_chunk(&file_head_rx(963, 0), NOW);
-    runtime.ingest_ble_chunk(&encrypted_slices(0..2), NOW);
-    assert_eq!(runtime.snapshot(NOW)["activeCapture"]["mode"], "all_day");
-    command(&mut runtime, json!({"type":"stop_all_day"}));
-    runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[2]), NOW);
-    runtime.poll_timers(2_000, NOW + 2);
-    assert_eq!(
-        runtime.snapshot(NOW + 2)["workspaces"]["allDay"]["isActive"],
-        false
-    );
-    runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x81, &[1]), NOW + 3);
-    runtime.ingest_ble_chunk(&file_head_rx(964, 0), NOW + 3);
-    assert_eq!(runtime.snapshot(NOW + 3)["activeCapture"]["mode"], "quick_note");
+fn default_mode_resets_to_quick_note_after_explicit_modes() {
+    enum Case {
+        PhysicalDefault,
+        BeanMeetingThenPhysical,
+        MicMeetingThenOrdinaryMic,
+        AllDayEndThenPhysical,
+    }
+    for case in [
+        Case::PhysicalDefault,
+        Case::BeanMeetingThenPhysical,
+        Case::MicMeetingThenOrdinaryMic,
+        Case::AllDayEndThenPhysical,
+    ] {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        match case {
+            Case::PhysicalDefault => {
+                runtime.device.test_session_mut().set_session_key(SESSION_KEY);
+                runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x81, &[1]), NOW);
+                runtime.ingest_ble_chunk(&file_head_rx(960, 0), NOW);
+                let started = runtime.snapshot(NOW);
+                assert_eq!(started["activeCapture"]["mode"], "quick_note");
+                assert_eq!(started["workspaces"]["liveMinutes"]["isActive"], false);
+                let id = started["device"]["liveRecordId"].as_str().unwrap().to_owned();
+                runtime.ingest_ble_chunk(&encrypted_slices(0..2), NOW);
+                runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[2]), NOW);
+                runtime.poll_timers(2_000, NOW + 2);
+                assert!(runtime.snapshot(NOW + 2)["activeCapture"].is_null());
+                let audio = recording_assets::transcription_pcm(&dir.0, &id).unwrap();
+                assert_eq!(audio.len(), 1280);
+                assert!(audio.iter().any(|b| *b != 0));
+                drop(runtime);
+                let reopened = KoeRuntime::open(&dir.0).unwrap();
+                assert!(reopened.record(&id).is_some());
+                assert!(reopened.snapshot(NOW + 3)["activeCapture"].is_null());
+            }
+            Case::BeanMeetingThenPhysical => {
+                runtime.device.test_session_mut().set_session_key(SESSION_KEY);
+                let started =
+                    command(&mut runtime, json!({"type":"start_capture_mode","mode":"meeting"}));
+                assert_eq!(started["activeCapture"]["mode"], "meeting");
+                assert_eq!(started["workspaces"]["liveMinutes"]["isActive"], true);
+                assert_eq!(started["workspaces"]["liveMinutes"]["phase"], "starting");
+                runtime.ingest_ble_chunk(&file_head_rx(961, 0), NOW);
+                runtime.ingest_ble_chunk(&encrypted_slices(0..2), NOW);
+                let meeting = runtime.snapshot(NOW);
+                assert_eq!(
+                    meeting["workspaces"]["liveMinutes"]["activeRecordId"],
+                    meeting["device"]["liveRecordId"]
+                );
+                let duplicate: Value = serde_json::from_str(
+                    &runtime.dispatch_json(r#"{"type":"device_start"}"#, NOW),
+                )
+                .unwrap();
+                assert!(duplicate["error"].is_string());
+                assert_eq!(duplicate["activeCapture"]["mode"], "meeting");
+                runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[2]), NOW);
+                runtime.poll_timers(2_000, NOW + 2);
+                assert!(runtime.snapshot(NOW + 2)["activeCapture"].is_null());
+                runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x81, &[1]), NOW + 3);
+                runtime.ingest_ble_chunk(&file_head_rx(962, 0), NOW + 3);
+                let next = runtime.snapshot(NOW + 3);
+                assert_eq!(next["activeCapture"]["mode"], "quick_note");
+                assert_eq!(
+                    next["workspaces"]["liveMinutes"]["selectedRecordId"],
+                    meeting["workspaces"]["liveMinutes"]["selectedRecordId"]
+                );
+            }
+            Case::MicMeetingThenOrdinaryMic => {
+                let first =
+                    command(&mut runtime, json!({"type":"start_capture_mode","mode":"meeting"}));
+                let ticket = &first["microphone"];
+                assert_eq!(first["activeCapture"]["mode"], "meeting");
+                command(
+                    &mut runtime,
+                    json!({"type":"microphone_started","recordId":ticket["recordId"],"sessionId":ticket["sessionId"],"lane":"microphone","sampleRate":16000}),
+                );
+                let receipt = runtime.ingest_microphone_pcm(MicrophonePcmChunk {
+                    record_id: ticket["recordId"].as_str().unwrap(),
+                    session_id: ticket["sessionId"].as_str().unwrap(),
+                    lane: "microphone",
+                    sequence: 0,
+                    samples: &vec![100i16; 320],
+                    timing: None,
+                    last_projected_now_sec: 0,
+                    now: NOW,
+                });
+                assert_eq!(receipt.status, PcmIngestStatus::Accepted);
+                command(&mut runtime, json!({"type":"stop_microphone"}));
+                command(
+                    &mut runtime,
+                    json!({"type":"microphone_stopped","recordId":ticket["recordId"],"sessionId":ticket["sessionId"],"lane":"microphone","sequence":1}),
+                );
+                let next = command(&mut runtime, json!({"type":"start_microphone","inputId":""}));
+                assert_eq!(next["activeCapture"]["mode"], "quick_note");
+                assert_eq!(
+                    next["workspaces"]["liveMinutes"]["selectedRecordId"],
+                    ticket["recordId"]
+                );
+            }
+            Case::AllDayEndThenPhysical => {
+                runtime.device.test_session_mut().set_session_key(SESSION_KEY);
+                command(&mut runtime, json!({"type":"start_all_day","source":"bean"}));
+                runtime.ingest_ble_chunk(&file_head_rx(963, 0), NOW);
+                runtime.ingest_ble_chunk(&encrypted_slices(0..2), NOW);
+                assert_eq!(runtime.snapshot(NOW)["activeCapture"]["mode"], "all_day");
+                command(&mut runtime, json!({"type":"stop_all_day"}));
+                runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x82, &[2]), NOW);
+                runtime.poll_timers(2_000, NOW + 2);
+                assert_eq!(
+                    runtime.snapshot(NOW + 2)["workspaces"]["allDay"]["isActive"],
+                    false
+                );
+                runtime.ingest_ble_chunk(&rx_cmd(0x18, 0x81, &[1]), NOW + 3);
+                runtime.ingest_ble_chunk(&file_head_rx(964, 0), NOW + 3);
+                assert_eq!(runtime.snapshot(NOW + 3)["activeCapture"]["mode"], "quick_note");
+            }
+        }
+    }
 }
 
 #[test]

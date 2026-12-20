@@ -180,12 +180,13 @@ fn charging_case_routes_short_to_quicknote_and_long_to_allday_and_promotes_to_me
     let long_name_1 = "TX01_MIC002_20260101_081500_orig.wav";
     let long_name_2 = "TX01_MIC003_20260101_090000_orig.wav";
 
-    // 5 seconds (< 3 min) -> QuickNote; 180 seconds (>= 3 min) -> AllDay.
-    fs::write(case.0.join(short_name), make_pcm16_wav(8_000, 5, 100)).unwrap();
-    fs::write(case.0.join(long_name_1), make_pcm16_wav(8_000, 180, 200)).unwrap();
-    fs::write(case.0.join(long_name_2), make_pcm16_wav(8_000, 185, 300)).unwrap();
+    // Threshold overridden to 2_000 ms: 1s -> QuickNote; 2s and 3s -> AllDay.
+    fs::write(case.0.join(short_name), make_pcm16_wav(8_000, 1, 100)).unwrap();
+    fs::write(case.0.join(long_name_1), make_pcm16_wav(8_000, 2, 200)).unwrap();
+    fs::write(case.0.join(long_name_2), make_pcm16_wav(8_000, 3, 300)).unwrap();
 
     let mut rt = open_rt(&tmp.0);
+    rt.set_dji_import_all_day_threshold_ms(2_000);
     send(
         &mut rt,
         json!({

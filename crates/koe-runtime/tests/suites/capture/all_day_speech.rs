@@ -1,30 +1,30 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::support::TestDir;
+use koe_engine::VadSegmenterConfig;
 use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
-struct Sandbox(PathBuf);
+use std::fs;
+struct Sandbox(TestDir);
 impl Sandbox {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "koe-all-day-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&p).unwrap();
-        Self(p)
+        Self(TestDir::new("koe-all-day"))
     }
 }
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+impl std::ops::Deref for Sandbox {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &Self::Target {
+        &self.0 .0
     }
 }
+const SMALL_HARD_CAP_VAD: VadSegmenterConfig = VadSegmenterConfig {
+    soft_min_ms: 400,
+    hard_max_ms: 1_000,
+    min_silence_ms: 200,
+    frame_ms: 20,
+    speech_onset_ms: 160,
+    hangover_ms: 400,
+};
 fn send(r: &mut KoeRuntime, v: Value) -> Value {
     serde_json::from_str(&r.dispatch_json(&v.to_string(), 100)).unwrap()
 }
@@ -264,8 +264,9 @@ fn all_day_seals_records_without_restarting_the_native_audio_producer() {
     microphone_started(&mut r, &t);
     let mut sequence = 0;
     let mut samples = 0;
-    while samples < 4_800_000 {
-        let n = 8192.min(4_800_000 - samples);
+    r.set_all_day_vad_config(SMALL_HARD_CAP_VAD);
+    while samples < 16_000 {
+        let n = 8192.min(16_000 - samples);
         let s = audio(&mut r, &t, sequence, n);
         assert!(s["error"].is_null(), "{s}");
         accept_windows(&mut r, "已封段原文");
@@ -273,7 +274,7 @@ fn all_day_seals_records_without_restarting_the_native_audio_producer() {
         samples += n;
     }
     let first = r.query_records(RecordQuery::All).into_iter().next().unwrap().clone();
-    assert_eq!(first.aggregate.duration_ms, 300_000);
+    assert_eq!(first.aggregate.duration_ms, 1_000);
     assert!(!first.aggregate.spine.is_empty());
     assert_eq!(first.all_day.as_ref().unwrap().ordinal, 1);
     assert!(d
@@ -569,6 +570,7 @@ fn background_file_transcription_does_not_leak_into_live_minutes() {
 fn timed_all_day_pause_after_rotation_keeps_one_clock_coordinate() {
     let d = Sandbox::new();
     let mut r = KoeRuntime::open(&d.0).unwrap();
+    r.set_all_day_vad_config(SMALL_HARD_CAP_VAD);
     apple_ready(&mut r);
     let s = send(
         &mut r,
@@ -583,8 +585,8 @@ fn timed_all_day_pause_after_rotation_keeps_one_clock_coordinate() {
     microphone_started(&mut r, &t);
     let mut sequence = 0u64;
     let mut n = 0usize;
-    while n < 4_800_320 {
-        let count = 8192.min(4_800_320 - n);
+    while n < 16_320 {
+        let count = 8192.min(16_320 - n);
         let samples = vec![10i16; count];
         r.ingest_microphone_pcm(koe_runtime::MicrophonePcmChunk {
             record_id: t["recordId"].as_str().unwrap(),

@@ -4,6 +4,8 @@ mod dji_case;
 mod replay;
 
 pub(crate) use custody::SaveRecordingContext;
+#[cfg(test)]
+pub(crate) use custody::OFFLINE_ALL_DAY_MIN_DURATION_MS;
 pub(crate) use dji::{
     DjiConfigPatch, DjiSnapshotDto, DjiTxRecordingIntent, DjiUsbAdapterEvent,
     DjiUsbIngestOutcome, DjiUsbInput,
@@ -99,6 +101,12 @@ pub(crate) struct DeviceHub {
     status_poll_elapsed_ms: u64,
     audio_inventory_cache: custody::AudioInventoryCache,
     auto_pull_idle_key: Option<custody::AutoPullIdleKey>,
+    #[cfg(any(test, feature = "test-support"))]
+    offline_all_day_min_duration_ms_override: Option<u64>,
+    #[cfg(any(test, feature = "test-support"))]
+    offline_all_day_vad_config_override: Option<koe_engine::VadSegmenterConfig>,
+    #[cfg(any(test, feature = "test-support"))]
+    transcription_window_ms_override: Option<u64>,
     #[cfg(test)]
     auto_pull_evals: std::cell::Cell<usize>,
 }
@@ -622,9 +630,59 @@ impl DeviceHub {
             status_poll_elapsed_ms: 0,
             audio_inventory_cache: custody::AudioInventoryCache::default(),
             auto_pull_idle_key: None,
+            #[cfg(any(test, feature = "test-support"))]
+            offline_all_day_min_duration_ms_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            offline_all_day_vad_config_override: None,
+            #[cfg(any(test, feature = "test-support"))]
+            transcription_window_ms_override: None,
             #[cfg(test)]
             auto_pull_evals: std::cell::Cell::new(0),
         })
+    }
+
+    pub(super) fn effective_offline_all_day_min_duration_ms(&self) -> u64 {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(ms) = self.offline_all_day_min_duration_ms_override {
+            return ms;
+        }
+        custody::OFFLINE_ALL_DAY_MIN_DURATION_MS
+    }
+
+    pub(super) fn effective_offline_all_day_vad_config(&self) -> koe_engine::VadSegmenterConfig {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(cfg) = self.offline_all_day_vad_config_override {
+            return cfg;
+        }
+        koe_engine::VadSegmenterConfig::default()
+    }
+
+    pub(super) fn effective_transcription_window_ms(&self) -> u64 {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(ms) = self.transcription_window_ms_override {
+            return ms;
+        }
+        koe_engine::wav::TRANSCRIPTION_WINDOW_MS
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_offline_all_day_min_duration_ms(&mut self, ms: u64) {
+        self.offline_all_day_min_duration_ms_override = Some(ms);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_offline_all_day_vad_config(&mut self, cfg: koe_engine::VadSegmenterConfig) {
+        self.offline_all_day_vad_config_override = Some(cfg);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_dji_import_all_day_threshold_ms(&mut self, ms: u64) {
+        self.dji_case.set_import_all_day_threshold_ms(ms);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_transcription_window_ms(&mut self, ms: u64) {
+        self.transcription_window_ms_override = Some(ms);
     }
 
     pub(crate) fn next_timer_delay_ms(&self, dji_recording_active: bool) -> Option<u64> {

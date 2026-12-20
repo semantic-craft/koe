@@ -10,6 +10,7 @@ workspace = true
 [features]
 default = ["offline-speech"]
 offline-speech = ["koe-client-providers/offline-speech"]
+test-support = []
 
 [dependencies]
 koe-client-base = { path = "../koe-client-base" }
@@ -23,6 +24,7 @@ chrono = "0.4"
 
 [dev-dependencies]
 koe-client-services = { path = "../koe-client-services", features = ["test-support"] }
+koe-runtime = { path = ".", features = ["test-support"] }
 libc = "0.2"
 futures-util = { version = "0.3", features = ["sink"] }
 ring = "0.17"

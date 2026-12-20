@@ -1,4 +1,4 @@
-use super::{is_free_local_speech_engine, StartError, TRANSCRIPTION_WINDOW_MS};
+use super::{is_free_local_speech_engine, StartError};
 use crate::{KoeRuntime, SpeechEngine};
 use koe_client_services::product_store::RecordHeader;
 use koe_engine::audio::silence_squeeze::SilenceSqueezePlan;
@@ -145,12 +145,13 @@ impl KoeRuntime {
         mut win_start: u64,
         skip_to_ms: u64,
     ) -> Result<bool, StartError> {
+        let window_ms = self.processing.effective_transcription_window_ms();
         loop {
             let (mut pcm, has_more) = self.device.decode_transcription_window(
                 &self.root,
                 id,
                 win_start,
-                TRANSCRIPTION_WINDOW_MS,
+                window_ms,
             )?;
             if pcm.is_empty() {
                 self.processing.clear_local_opus_window(id);
@@ -163,7 +164,7 @@ impl KoeRuntime {
                 pcm.drain(..skip_bytes);
                 track_offset_ms = skip_to_ms;
             }
-            let next_start = win_start.saturating_add(TRANSCRIPTION_WINDOW_MS);
+            let next_start = win_start.saturating_add(window_ms);
             if pcm.is_empty() {
                 if !has_more {
                     self.processing.clear_local_opus_window(id);
@@ -340,6 +341,7 @@ fn build_squeezed_local_tracks_with_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use koe_engine::wav::TRANSCRIPTION_WINDOW_MS;
     use std::f64::consts::PI;
 
     fn tone_le(duration_ms: u64, amp: f64) -> Vec<u8> {

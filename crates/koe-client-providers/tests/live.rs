@@ -63,8 +63,12 @@ fn interim_sentence(id: &str, text: &str, begin_time: u64, end_time: u64) -> Mes
     }).to_string().into())
 }
 
-#[test]
-fn interim_sentences_stream_as_live_events_before_sentence_end() {
+fn spawn_ws_server<F, Fut, R>(serve: F) -> (String, std::thread::JoinHandle<R>)
+where
+    F: FnOnce(ServerSocket, String) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = R>,
+    R: Send + 'static,
+{
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("ws://{}", listener.local_addr().unwrap());
@@ -76,33 +80,40 @@ fn interim_sentences_stream_as_live_events_before_sentence_end() {
             .block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let (stream, _) = listener.accept().await.unwrap();
-                let (mut socket, id) = ready(stream).await;
-                assert!(matches!(
-                    socket.next().await.unwrap().unwrap(),
-                    Message::Binary(_)
-                ));
-                socket
-                    .send(interim_sentence(&id, "   ", 0, 20))
-                    .await
-                    .unwrap();
-                socket
-                    .send(interim_sentence(&id, "partial words", 0, 60))
-                    .await
-                    .unwrap();
-                assert!(matches!(
-                    socket.next().await.unwrap().unwrap(),
-                    Message::Binary(_)
-                ));
-                socket
-                    .send(final_sentence(&id, "partial words complete"))
-                    .await
-                    .unwrap();
-                let finish: Value =
-                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
-                        .unwrap();
-                assert_eq!(finish["header"]["action"], "finish-task");
-                socket.send(event(&id, "task-finished")).await.unwrap();
-            });
+                let (socket, id) = ready(stream).await;
+                serve(socket, id).await
+            })
+    });
+    (endpoint, server)
+}
+
+#[test]
+fn interim_sentences_stream_as_live_events_before_sentence_end() {
+    let (endpoint, server) = spawn_ws_server(|mut socket, id| async move {
+        assert!(matches!(
+            socket.next().await.unwrap().unwrap(),
+            Message::Binary(_)
+        ));
+        socket
+            .send(interim_sentence(&id, "   ", 0, 20))
+            .await
+            .unwrap();
+        socket
+            .send(interim_sentence(&id, "partial words", 0, 60))
+            .await
+            .unwrap();
+        assert!(matches!(
+            socket.next().await.unwrap().unwrap(),
+            Message::Binary(_)
+        ));
+        socket
+            .send(final_sentence(&id, "partial words complete"))
+            .await
+            .unwrap();
+        let finish: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(finish["header"]["action"], "finish-task");
+        socket.send(event(&id, "task-finished")).await.unwrap();
     });
     let mut live = LiveTranscription::start(config(endpoint)).unwrap();
     live.push_audio(vec![1; 3200]).unwrap();
@@ -132,40 +143,27 @@ fn interim_sentences_stream_as_live_events_before_sentence_end() {
 
 #[test]
 fn finalized_sentences_and_corrections_arrive_before_finish() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                let (stream, _) = listener.accept().await.unwrap();
-                let (mut socket, id) = ready(stream).await;
-                assert!(matches!(
-                    socket.next().await.unwrap().unwrap(),
-                    Message::Binary(_)
-                ));
-                socket
-                    .send(final_sentence(&id, "first sentence"))
-                    .await
-                    .unwrap();
-                assert!(matches!(
-                    socket.next().await.unwrap().unwrap(),
-                    Message::Binary(_)
-                ));
-                socket
-                    .send(final_sentence(&id, "corrected sentence"))
-                    .await
-                    .unwrap();
-                let finish: Value =
-                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
-                        .unwrap();
-                assert_eq!(finish["header"]["action"], "finish-task");
-                socket.send(event(&id, "task-finished")).await.unwrap();
-            });
+    let (endpoint, server) = spawn_ws_server(|mut socket, id| async move {
+        assert!(matches!(
+            socket.next().await.unwrap().unwrap(),
+            Message::Binary(_)
+        ));
+        socket
+            .send(final_sentence(&id, "first sentence"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            socket.next().await.unwrap().unwrap(),
+            Message::Binary(_)
+        ));
+        socket
+            .send(final_sentence(&id, "corrected sentence"))
+            .await
+            .unwrap();
+        let finish: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(finish["header"]["action"], "finish-task");
+        socket.send(event(&id, "task-finished")).await.unwrap();
     });
     let mut live = LiveTranscription::start(config(endpoint)).unwrap();
     live.push_audio(vec![1; 3200]).unwrap();
@@ -241,31 +239,19 @@ fn full_audio_queue_reports_backpressure_and_finish_drains_accepted_audio() {
 #[test]
 fn disconnect_reports_failure_and_drop_cancels_socket() {
     for drop_client in [false, true] {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let server = std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                    let (stream, _) = listener.accept().await.unwrap();
-                    let (mut socket, _) = ready(stream).await;
-                    assert!(matches!(
-                        socket.next().await.unwrap().unwrap(),
-                        Message::Binary(_)
-                    ));
-                    ready_tx.send(()).unwrap();
-                    if drop_client {
-                        let result = tokio::time::timeout(Duration::from_secs(2), socket.next())
-                            .await
-                            .expect("drop did not cancel connection");
-                        assert!(!matches!(result, Some(Ok(Message::Binary(_)))));
-                    }
-                });
+        let (endpoint, server) = spawn_ws_server(move |mut socket, _| async move {
+            assert!(matches!(
+                socket.next().await.unwrap().unwrap(),
+                Message::Binary(_)
+            ));
+            ready_tx.send(()).unwrap();
+            if drop_client {
+                let result = tokio::time::timeout(Duration::from_secs(2), socket.next())
+                    .await
+                    .expect("drop did not cancel connection");
+                assert!(!matches!(result, Some(Ok(Message::Binary(_)))));
+            }
         });
         let mut live = LiveTranscription::start(config(endpoint)).unwrap();
         live.push_audio(vec![0; 640]).unwrap();
@@ -281,49 +267,36 @@ fn disconnect_reports_failure_and_drop_cancels_socket() {
 
 #[test]
 fn burst_sentences_right_before_finish_arrive_in_fifo_order_before_finished() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                let (stream, _) = listener.accept().await.unwrap();
-                let (mut socket, id) = ready(stream).await;
-                assert!(matches!(
-                    socket.next().await.unwrap().unwrap(),
-                    Message::Binary(_)
-                ));
-                let finish: Value =
-                    serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
-                        .unwrap();
-                assert_eq!(finish["header"]["action"], "finish-task");
-                for seq in 1..=80u64 {
-                    socket
-                        .send(Message::Text(
-                            json!({
-                                "header": {"task_id": id, "event": "result-generated"},
-                                "payload": {"output": {"sentence": {
-                                    "sentence_id": seq,
-                                    "sentence_end": true,
-                                    "begin_time": seq * 10,
-                                    "end_time": seq * 10 + 5,
-                                    "text": format!("sentence-{seq}")
-                                }}}
-                            })
-                            .to_string()
-                            .into(),
-                        ))
-                        .await
-                        .unwrap();
-                }
-                socket.send(event(&id, "task-finished")).await.unwrap();
-                done_tx.send(()).unwrap();
-            });
+    let (endpoint, server) = spawn_ws_server(move |mut socket, id| async move {
+        assert!(matches!(
+            socket.next().await.unwrap().unwrap(),
+            Message::Binary(_)
+        ));
+        let finish: Value =
+            serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(finish["header"]["action"], "finish-task");
+        for seq in 1..=80u64 {
+            socket
+                .send(Message::Text(
+                    json!({
+                        "header": {"task_id": id, "event": "result-generated"},
+                        "payload": {"output": {"sentence": {
+                            "sentence_id": seq,
+                            "sentence_end": true,
+                            "begin_time": seq * 10,
+                            "end_time": seq * 10 + 5,
+                            "text": format!("sentence-{seq}")
+                        }}}
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+        }
+        socket.send(event(&id, "task-finished")).await.unwrap();
+        done_tx.send(()).unwrap();
     });
 
     let mut live = LiveTranscription::start(config(endpoint)).unwrap();
@@ -365,53 +338,41 @@ fn unpolled_server_flood_applies_backpressure() {
         Arc,
     };
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
     let sent_count = Arc::new(AtomicUsize::new(0));
     let sent_for_server = Arc::clone(&sent_count);
     let (flushed_tx, flushed_rx) = std::sync::mpsc::channel();
-    let server = std::thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                let (stream, _) = listener.accept().await.unwrap();
-                let (mut socket, id) = ready(stream).await;
-                assert!(matches!(
-                    socket.next().await.unwrap().unwrap(),
-                    Message::Binary(_)
-                ));
-                let payload_text = "a".repeat(60 * 1024);
-                let mut sent = 0usize;
-                for seq in 1..=256u64 {
-                    let msg = Message::Text(
-                        json!({
-                            "header": {"task_id": id, "event": "result-generated"},
-                            "payload": {"output": {"sentence": {
-                                "sentence_id": seq,
-                                "sentence_end": true,
-                                "begin_time": seq * 10,
-                                "end_time": seq * 10 + 5,
-                                "text": payload_text
-                            }}}
-                        })
-                        .to_string()
-                        .into(),
-                    );
-                    match tokio::time::timeout(Duration::from_secs(5), socket.send(msg)).await {
-                        Ok(Ok(())) => {
-                            sent += 1;
-                            sent_for_server.store(sent, Ordering::Release);
-                        }
-                        _ => break,
-                    }
+    let (endpoint, server) = spawn_ws_server(move |mut socket, id| async move {
+        assert!(matches!(
+            socket.next().await.unwrap().unwrap(),
+            Message::Binary(_)
+        ));
+        let payload_text = "a".repeat(60 * 1024);
+        let mut sent = 0usize;
+        for seq in 1..=256u64 {
+            let msg = Message::Text(
+                json!({
+                    "header": {"task_id": id, "event": "result-generated"},
+                    "payload": {"output": {"sentence": {
+                        "sentence_id": seq,
+                        "sentence_end": true,
+                        "begin_time": seq * 10,
+                        "end_time": seq * 10 + 5,
+                        "text": payload_text
+                    }}}
+                })
+                .to_string()
+                .into(),
+            );
+            match tokio::time::timeout(Duration::from_secs(5), socket.send(msg)).await {
+                Ok(Ok(())) => {
+                    sent += 1;
+                    sent_for_server.store(sent, Ordering::Release);
                 }
-                let _ = flushed_tx.send(sent);
-                sent
-            })
+                _ => break,
+            }
+        }
+        let _ = flushed_tx.send(sent);
+        sent
     });
 
     let live = LiveTranscription::start(config(endpoint)).unwrap();

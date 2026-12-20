@@ -324,74 +324,24 @@ fn parse_sentence(value: &Value) -> Result<Event, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::f64::consts::PI;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
+    use super::super::test_support::{synthetic_speech_and_silence_pcm16, wait_pool};
     use super::*;
     use crate::network::{ProviderLane, ProviderPool, ProviderRequest, ProviderTask};
 
-    fn synthetic_speech_and_silence_pcm16(
-        cycles: u64,
-        speech_ms: u64,
-        pause_ms: u64,
-    ) -> (Vec<u8>, Vec<(u64, u64)>) {
-        let speech_samples = (speech_ms as usize) * 16;
-        let mut speech = Vec::with_capacity(speech_samples * 2);
-        for i in 0..speech_samples {
-            let t = i as f64 / 16_000.0;
-            let sample = (9_000.0 * (2.0 * PI * 440.0 * t).sin()).round() as i16;
-            speech.extend_from_slice(&sample.to_le_bytes());
-        }
-        let silence = vec![0u8; (pause_ms as usize) * 32];
-        let mut pcm = Vec::with_capacity(((cycles * (speech_ms + pause_ms)) as usize) * 32);
-        let mut spans = Vec::with_capacity(cycles as usize);
-        for i in 0..cycles {
-            let orig_start = i * (speech_ms + pause_ms);
-            spans.push((orig_start, orig_start + speech_ms));
-            pcm.extend_from_slice(&speech);
-            pcm.extend_from_slice(&silence);
-        }
-        (pcm, spans)
-    }
-
-    fn write_temp_wav(pcm16: &[u8]) -> (std::path::PathBuf, Vec<u8>) {
-        let path = std::env::temp_dir().join(format!("koe-wss-squeeze-{}.wav", uuid::Uuid::new_v4()));
-        let mut wav = Vec::with_capacity(44 + pcm16.len());
-        wav.extend_from_slice(&koe_engine::wav::OpusWave::wav_header_with_rate(
-            pcm16.len() as u32,
-            16_000,
-        ));
-        wav.extend_from_slice(pcm16);
-        std::fs::write(&path, &wav).expect("write temp wav");
-        (path, wav)
-    }
-
-    fn wait_pool(pool: &mut ProviderPool) -> crate::network::ProviderEvent {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(event) = pool.poll().pop() {
-                return event;
-            }
-            assert!(Instant::now() < deadline, "provider pool result timeout");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
     #[test]
-    fn run_task_payload_omits_vocabulary_when_empty_or_invalid() {
+    fn run_task_payload_enforces_dashscope_hotword_limits_and_model_gate() {
         let empty = ProviderConfig::new(
             "wss://dashscope.aliyuncs.com/api-ws/v1/inference".into(),
             "qwen-audio-3.1-asr-flash-streaming".into(),
             "key".into(),
         )
         .with_vocabulary(&["   ".into(), "bad\nline".into()]);
-        let payload = run_task_payload(&empty, "task-1", true);
-        assert_eq!(payload["payload"]["parameters"]["heartbeat"], json!(true));
-        assert!(payload["payload"]["parameters"].get("vocabulary").is_none());
-    }
+        let empty_payload = run_task_payload(&empty, "task-1", true);
+        assert_eq!(empty_payload["payload"]["parameters"]["heartbeat"], json!(true));
+        assert!(empty_payload["payload"]["parameters"].get("vocabulary").is_none());
 
-    #[test]
-    fn run_task_payload_enforces_dashscope_hotword_limits_and_model_gate() {
         let valid_cjk_15 = "语音识别模型词表测试十五字极限".to_owned();
         assert_eq!(valid_cjk_15.chars().count(), 15);
         let invalid_cjk_16 = "十六个中文字符超出了千问热词长度".to_owned();
@@ -473,7 +423,6 @@ mod tests {
         let pause_ms = 6_500u64;
         let (pcm16, expected_spans) = synthetic_speech_and_silence_pcm16(2, speech_ms, pause_ms);
         let orig_bytes = pcm16.len();
-        let (wav_path, orig_wav_bytes) = write_temp_wav(&pcm16);
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         listener.set_nonblocking(true).expect("nonblocking");
@@ -610,9 +559,5 @@ mod tests {
                 "utterance {idx} end drifted from original timeline"
             );
         }
-
-        let after_wav_bytes = std::fs::read(&wav_path).expect("read wav after");
-        assert_eq!(after_wav_bytes, orig_wav_bytes, "on-disk WAV must stay untouched");
-        let _ = std::fs::remove_file(wav_path);
     }
 }

@@ -1,10 +1,9 @@
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
+use crate::support::{
+    build_catalog_1b0e_rx, build_encrypted_slice_rx, build_file_head_rx, build_rx_frame,
+    build_telemetry_rx_with, connect_bean_with_telemetry, BeanConnect, TestDir as Sandbox,
+};
 use koe_engine::{
     crypto::DeviceCrypto,
-    frame::{ProtocolFrame, RX_MAGIC},
     models::OfflineFileEntry,
     session::{
         CatalogLoadPhase, ConnectionPhaseTag, CustodyReceipt, PausedOnDevice, SliceRange,
@@ -12,28 +11,8 @@ use koe_engine::{
     },
 };
 use koe_runtime::{KoeRuntime, RecordQuery};
-use serde_json::{json, Value};
-
-struct Sandbox(PathBuf);
-
-impl Sandbox {
-    fn new(tag: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let path = std::env::temp_dir().join(format!(
-            "koe-ble-reg-{tag}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
+use serde_json::Value;
+use std::fs;
 
 #[derive(Clone, Copy)]
 struct FileCrypto {
@@ -57,50 +36,19 @@ const CAT_CRYPTO: FileCrypto = FileCrypto {
 const NOW: u64 = 1_800_000_000;
 
 fn rx_cmd(cmd_type: u8, cmd_id: u8, payload: &[u8]) -> Vec<u8> {
-    let mut pkt = RX_MAGIC.to_vec();
-    pkt.extend_from_slice(&[0x01, cmd_type, cmd_id]);
-    let total = u16::try_from(10 + payload.len()).unwrap().to_le_bytes();
-    pkt.extend_from_slice(&total);
-    pkt.extend_from_slice(payload);
-    let csum = ProtocolFrame::checksum(&pkt);
-    pkt.push(csum);
-    pkt
+    build_rx_frame(cmd_type, cmd_id, payload)
 }
 
 fn telemetry_rx(recording_status: u8) -> Vec<u8> {
-    let mut pkt = RX_MAGIC.to_vec();
-    pkt.extend_from_slice(&[0x01, 0x01, 0x01, 0x00, 0x00]);
-    pkt.push(1);
-    pkt.push(8);
-    pkt.push(recording_status);
-    pkt.extend_from_slice(b"04.92");
-    pkt.extend_from_slice(b"D3200MODEL000001");
-    pkt.extend_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
-    pkt.extend_from_slice(&(60u32 * 1024 * 1024).to_le_bytes());
-    pkt.push(0);
-    pkt.extend_from_slice(b"2.1.0");
-    pkt.push(9);
-    pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0x63, 0x9D]);
-    pkt.extend_from_slice(&[0, 0, 0, 0, 0]);
-    pkt.push(0);
-    pkt.extend_from_slice(b"1.0.0");
-    let total = u16::try_from(pkt.len() + 1).unwrap().to_le_bytes();
-    pkt[7] = total[0];
-    pkt[8] = total[1];
-    let csum = ProtocolFrame::checksum(&pkt);
-    pkt.push(csum);
-    pkt
+    build_telemetry_rx_with(b"D3200MODEL000001", 8, recording_status, 0)
 }
 
 fn catalog_1b0e_rx(entries: &[OfflineFileEntry]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(2 + entries.len() * 12);
-    payload.extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
-    for e in entries {
-        payload.extend_from_slice(&e.file_id.to_le_bytes());
-        payload.extend_from_slice(&e.end_time.unwrap_or(0).to_le_bytes());
-        payload.extend_from_slice(&e.duration_ms.to_le_bytes());
-    }
-    rx_cmd(0x1B, 0x0E, &payload)
+    let raw: Vec<_> = entries
+        .iter()
+        .map(|e| (e.file_id, e.end_time.unwrap_or(0), e.duration_ms))
+        .collect();
+    build_catalog_1b0e_rx(&raw)
 }
 
 fn wrapped_file_head_rx(
@@ -109,18 +57,14 @@ fn wrapped_file_head_rx(
     file_id: u32,
     file_size: u32,
 ) -> Vec<u8> {
-    let mut key_material = b"soundcored3200".to_vec();
-    key_material.extend_from_slice(&crypto.key);
-    let wrapped =
-        DeviceCrypto::aes_ctr_decrypt(&key_material, session_key, &crypto.wrap_nonce).unwrap();
-    let mut payload = Vec::with_capacity(87);
-    payload.extend_from_slice(&file_id.to_le_bytes());
-    payload.extend_from_slice(&file_size.to_le_bytes());
-    payload.extend_from_slice(&crypto.nonce);
-    payload.extend_from_slice(&wrapped);
-    payload.extend_from_slice(&crypto.wrap_nonce);
-    payload.push(0);
-    rx_cmd(0x1A, 0x07, &payload)
+    build_file_head_rx(
+        session_key,
+        file_id,
+        file_size,
+        &crypto.key,
+        &crypto.nonce,
+        &crypto.wrap_nonce,
+    )
 }
 
 fn short_file_head_rx(file_id: u32, file_size: u32) -> Vec<u8> {
@@ -132,47 +76,21 @@ fn short_file_head_rx(file_id: u32, file_size: u32) -> Vec<u8> {
 }
 
 fn encrypted_slice_rx(crypto: FileCrypto, seq: u32) -> Vec<u8> {
-    let dec = koe_engine::crypto::AesCtrStreamDecrypt::new(&crypto.key, &crypto.nonce).unwrap();
-    let mut plain = [0u8; 160];
-    plain[0..3].copy_from_slice(&[0xF8, 0xFF, 0xFE]);
-    let cipher = dec.decrypt_chunk(&plain, seq);
-    let mut payload = Vec::with_capacity(166);
-    payload.extend_from_slice(&seq.to_le_bytes());
-    payload.extend_from_slice(&cipher);
-    payload.extend_from_slice(&[0u8, 0u8]);
-    rx_cmd(0x1A, 0x08, &payload)
+    build_encrypted_slice_rx(seq, &crypto.key, &crypto.nonce, &[0xF8, 0xFF, 0xFE])
 }
 
 fn connect_runtime_bean(rt: &mut KoeRuntime, conn_id: &str) -> [u8; 32] {
-    rt.dispatch_json(
-        &json!({"type":"device_event","event":"connecting","connectionId":conn_id,"deviceName":"Soundcore Work"})
-            .to_string(),
+    let telemetry = telemetry_rx(0);
+    connect_bean_with_telemetry(
+        rt,
+        conn_id,
         NOW,
-    );
-    rt.dispatch_json(
-        &json!({"type":"device_event","event":"ready","connectionId":conn_id,"deviceName":"Soundcore Work"})
-            .to_string(),
-        NOW,
-    );
-    let tx = rt.drain_outbound_ble_frames();
-    let ecdh = tx
-        .iter()
-        .find(|f| f.len() >= 75 && f[5] == 0x2E && f[6] == 0x01)
-        .expect("2E/01 public key frame");
-    let bean_priv = [0x24u8; 32];
-    let bean_pub = DeviceCrypto::p256_public_key(&bean_priv).unwrap();
-    let shared = DeviceCrypto::p256_ecdh_shared_secret(&bean_priv, &ecdh[9..74]).unwrap();
-    let mut payload = Vec::with_capacity(97);
-    payload.extend_from_slice(&bean_pub);
-    payload.extend_from_slice(&shared);
-    rt.ingest_ble_chunk(&rx_cmd(0x2E, 0x01, &payload), NOW);
-    rt.ingest_ble_chunk(&telemetry_rx(0), NOW);
-    rt.ingest_ble_chunk(&rx_cmd(0x1B, 0x0E, &[0, 0]), NOW);
-    rt.drain_outbound_ble_frames();
-    let derived = DeviceCrypto::hkdf_sha256(&shared, &[1, 2, 3], &[1, 2, 3], 32);
-    let mut sk = [0u8; 32];
-    sk.copy_from_slice(&derived);
-    sk
+        BeanConnect {
+            telemetry_rx: Some(&telemetry),
+            drain_after: true,
+            ..Default::default()
+        },
+    )
 }
 
 #[test]

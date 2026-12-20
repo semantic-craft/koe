@@ -1,34 +1,26 @@
+use super::common;
 use crate::{credentials, KoeRuntime, MicrophonePcmChunk, PcmIngestStatus, RecordQuery, RuntimeEnv};
 use koe_client_providers::{ProviderEvent, ProviderOutput, TranscriptSegment};
 use koe_client_services::recording_assets;
 use koe_engine::{
     crypto::{AesCtrStreamDecrypt, DeviceCrypto},
-    frame::{ProtocolFrame, RX_MAGIC},
     product::{AnalysisStage, RecordOrigin},
     session::REAL_OPUS_20MS_440HZ_PACKET,
     transport::OPUS_FRAME_BYTES,
 };
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{fs, path::PathBuf};
 
-const NOW: u64 = 1_800_000_000;
+const NOW: u64 = common::NOW;
 const SESSION_KEY: [u8; 32] = [0x55; 32];
 const FILE_KEY: [u8; 32] = [0x22; 32];
 const FILE_NONCE: [u8; 16] = [0x23; 16];
 struct Sandbox(PathBuf);
 impl Sandbox {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let path = std::env::temp_dir().join(format!(
-            "koe-lifecycle-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
+        let dir = common::Sandbox::new("koe-lifecycle");
+        let path = dir.0.clone();
+        std::mem::forget(dir);
         Self(path)
     }
 }
@@ -41,12 +33,7 @@ fn dispatch(runtime: &mut KoeRuntime, command: Value) -> Value {
     serde_json::from_str(&runtime.dispatch_json(&command.to_string(), NOW)).unwrap()
 }
 fn rx(group: u8, command: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = RX_MAGIC.to_vec();
-    frame.extend_from_slice(&[1, group, command]);
-    frame.extend_from_slice(&u16::try_from(payload.len() + 10).unwrap().to_le_bytes());
-    frame.extend_from_slice(payload);
-    frame.push(ProtocolFrame::checksum(&frame));
-    frame
+    common::build_rx_frame(group, command, payload)
 }
 fn audio(sequence: u32) -> Vec<u8> {
     let mut payload = sequence.to_le_bytes().to_vec();
@@ -285,21 +272,67 @@ fn cancelling_quit_allows_work_and_keeps_late_results_on_original_record() {
 }
 
 #[test]
-fn quit_during_unconfirmed_start_waits_for_device_stop_confirmation() {
-    let dir = Sandbox::new();
-    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime.device.test_session_mut().set_session_key([0x55; 32]);
-    dispatch(&mut runtime, json!({"type":"device_start"}));
-    dispatch(&mut runtime, json!({"type":"request_quit"}));
-    runtime.drain_outbound_ble_frames();
-    runtime.poll_timers(5_000, NOW + 5);
-    assert_ne!(
-        quit_phase(&runtime),
-        "ready",
-        "sending stop is not confirmation that pending recording stopped"
-    );
-    runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW + 5);
-    assert_eq!(quit_phase(&runtime), "ready");
+fn quit_and_stop_always_wait_for_device_stop_confirmation() {
+    enum Case {
+        UnconfirmedStart,
+        ManualStop,
+        RetryUnconfirmedStop,
+    }
+    for case in [
+        Case::UnconfirmedStart,
+        Case::ManualStop,
+        Case::RetryUnconfirmedStop,
+    ] {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        match case {
+            Case::UnconfirmedStart => {
+                runtime.device.test_session_mut().set_session_key([0x55; 32]);
+                dispatch(&mut runtime, json!({"type":"device_start"}));
+                dispatch(&mut runtime, json!({"type":"request_quit"}));
+                runtime.drain_outbound_ble_frames();
+                runtime.poll_timers(5_000, NOW + 5);
+                assert_ne!(
+                    quit_phase(&runtime),
+                    "ready",
+                    "sending stop is not confirmation that pending recording stopped"
+                );
+                runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW + 5);
+                assert_eq!(quit_phase(&runtime), "ready");
+            }
+            Case::ManualStop => {
+                live(&mut runtime);
+                dispatch(&mut runtime, json!({"type":"device_stop"}));
+                dispatch(&mut runtime, json!({"type":"request_quit"}));
+                runtime.poll_timers(2_000, NOW + 2);
+                assert_ne!(
+                    quit_phase(&runtime),
+                    "ready",
+                    "manual stop must not bypass stop confirmation"
+                );
+                runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW + 2);
+                assert_eq!(quit_phase(&runtime), "ready");
+            }
+            Case::RetryUnconfirmedStop => {
+                live(&mut runtime);
+                dispatch(&mut runtime, json!({"type":"device_stop"}));
+                runtime.drain_outbound_ble_frames();
+                runtime.poll_timers(1_500, NOW + 1);
+                dispatch(&mut runtime, json!({"type":"device_stop"}));
+                let frames = runtime.drain_outbound_ble_frames();
+                assert!(frames.iter().any(|f| f.get(5..7) == Some(&[0x18, 0x82])));
+                runtime.poll_timers(500, NOW + 2);
+                assert!(
+                    !runtime.device.test_session().has_disk_custody(912),
+                    "18/82 [02] device pause without state == 0 seal must not earn disk custody"
+                );
+                dispatch(&mut runtime, json!({"type":"request_quit"}));
+                assert_ne!(quit_phase(&runtime), "ready");
+                runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW + 2);
+                assert_eq!(quit_phase(&runtime), "ready");
+            }
+        }
+    }
 }
 
 fn encrypted_audio(sequence: u32) -> Vec<u8> {
@@ -581,23 +614,6 @@ fn uncertain_commit_never_grants_quit_even_after_cancel_and_error_clear() {
 }
 
 #[test]
-fn quit_after_manual_stop_still_waits_for_device_confirmation() {
-    let dir = Sandbox::new();
-    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    live(&mut runtime);
-    dispatch(&mut runtime, json!({"type":"device_stop"}));
-    dispatch(&mut runtime, json!({"type":"request_quit"}));
-    runtime.poll_timers(2_000, NOW + 2);
-    assert_ne!(
-        quit_phase(&runtime),
-        "ready",
-        "manual stop must not bypass stop confirmation"
-    );
-    runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW + 2);
-    assert_eq!(quit_phase(&runtime), "ready");
-}
-
-#[test]
 fn lost_stop_reply_is_retried_after_reconnect_and_cancel_remains_usable() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
@@ -643,28 +659,6 @@ fn lost_stop_reply_is_retried_after_reconnect_and_cancel_remains_usable() {
     runtime.ingest_ble_chunk(&rx(0x1a, 0x0a, &999u32.to_le_bytes()), NOW);
     let started = dispatch(&mut runtime, json!({"type":"device_start"}));
     assert!(started["error"].is_null(), "{started}");
-}
-
-#[test]
-fn retrying_unconfirmed_stop_does_not_reset_audio_drain() {
-    let dir = Sandbox::new();
-    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    live(&mut runtime);
-    dispatch(&mut runtime, json!({"type":"device_stop"}));
-    runtime.drain_outbound_ble_frames();
-    runtime.poll_timers(1_500, NOW + 1);
-    dispatch(&mut runtime, json!({"type":"device_stop"}));
-    let frames = runtime.drain_outbound_ble_frames();
-    assert!(frames.iter().any(|f| f.get(5..7) == Some(&[0x18, 0x82])));
-    runtime.poll_timers(500, NOW + 2);
-    assert!(
-        !runtime.device.test_session().has_disk_custody(912),
-        "18/82 [02] device pause without state == 0 seal must not earn disk custody"
-    );
-    dispatch(&mut runtime, json!({"type":"request_quit"}));
-    assert_ne!(quit_phase(&runtime), "ready");
-    runtime.ingest_ble_chunk(&rx(0x18, 0x82, &[0]), NOW + 2);
-    assert_eq!(quit_phase(&runtime), "ready");
 }
 
 #[test]

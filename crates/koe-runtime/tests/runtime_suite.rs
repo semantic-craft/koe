@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/mod.rs"]
+mod support;
 #[path = "suites/runtime/ble_protocol_regressions.rs"]
 mod ble_protocol_regressions;
 #[path = "suites/runtime/flight_recorder_replay.rs"]

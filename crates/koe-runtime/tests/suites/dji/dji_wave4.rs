@@ -990,12 +990,20 @@ fn all_day_rollover_attaches_dji_backup_to_sealed_segment1_and_skips_active_segm
     );
     assert!(started["error"].is_null(), "{started}");
 
-    // Feed 300s (hard cap = 4,800,000 samples at 16 kHz) to seal AllDay segment 1 and rotate to segment 2.
+    rt.set_all_day_vad_config(koe_engine::VadSegmenterConfig {
+        soft_min_ms: 1_000,
+        hard_max_ms: 6_000,
+        min_silence_ms: 500,
+        frame_ms: 20,
+        speech_onset_ms: 160,
+        hangover_ms: 400,
+    });
+    // Feed 6s (96,000 samples at 16 kHz) to hit the injected hard cap and keep 5s seg2 active.
     let mut sequence = 0u64;
     let mut samples = 0usize;
     let filler = vec![100i16; 8192];
-    while samples < 4_800_000 {
-        let n = 8192.min(4_800_000 - samples);
+    while samples < 96_000 {
+        let n = 8192.min(96_000 - samples);
         let receipt = rt.ingest_microphone_pcm(MicrophonePcmChunk {
             record_id: &seg1_id,
             session_id: &session_id,
@@ -1033,7 +1041,7 @@ fn all_day_rollover_attaches_dji_backup_to_sealed_segment1_and_skips_active_segm
     assert_eq!(marked["microphone"]["recordId"], seg1_id);
 
     let seg1 = rt.record(&seg1_id).unwrap().clone();
-    assert_eq!(seg1.aggregate.duration_ms, 300_000);
+    assert_eq!(seg1.aggregate.duration_ms, 6_000);
     assert_eq!(seg1.all_day.as_ref().map(|g| g.ordinal), Some(1));
     let seg2 = rt
         .query_records(RecordQuery::All)

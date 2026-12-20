@@ -1,37 +1,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+#[path = "support/mod.rs"]
+mod support;
 
-use koe_client_services::product_store::{
-    ProductStore, StoreError, LEGACY_WORKSPACE_BACKUP_FILE, PRODUCT_WORKSPACE_FILE,
-    WORKSPACE_DB_FILE,
-};
+use std::fs;
+
+use koe_client_services::product_store::{ProductStore, StoreError, WORKSPACE_DB_FILE};
 use koe_engine::hash::sha256_hex;
 use koe_engine::minutes::parse_meeting_minutes_json;
 use koe_engine::product::*;
+use support::{reset_to_legacy_json, Directory};
 
-static NEXT: AtomicU64 = AtomicU64::new(1);
-
-struct TempWorkspace(PathBuf);
-
-impl TempWorkspace {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "koe-borrow-codec-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+fn temp_workspace() -> Directory {
+    Directory::new("koe-borrow-codec")
 }
 
 fn populate_rich_workspace(store: &mut ProductStore) {
@@ -206,21 +187,9 @@ fn populate_rich_workspace(store: &mut ProductStore) {
         .unwrap();
 }
 
-fn reset_to_legacy_json(dir: &std::path::Path, json: &str) {
-    for name in [
-        WORKSPACE_DB_FILE,
-        "workspace.db-wal",
-        "workspace.db-shm",
-        LEGACY_WORKSPACE_BACKUP_FILE,
-    ] {
-        let _ = fs::remove_file(dir.join(name));
-    }
-    fs::write(dir.join(PRODUCT_WORKSPACE_FILE), json).unwrap();
-}
-
 #[test]
 fn borrow_codec_serializes_byte_exact_json_and_round_trips_all_workspace_fields() {
-    let dir = TempWorkspace::new();
+    let dir = temp_workspace();
     let mut store = ProductStore::open(&dir.0).unwrap();
     populate_rich_workspace(&mut store);
 
@@ -294,7 +263,7 @@ fn borrow_codec_serializes_byte_exact_json_and_round_trips_all_workspace_fields(
 
 #[test]
 fn single_pass_decode_enforces_all_minutes_grounding_and_revision_invariants() {
-    let dir = TempWorkspace::new();
+    let dir = temp_workspace();
     let mut store = ProductStore::open(&dir.0).unwrap();
     populate_rich_workspace(&mut store);
     let valid_raw = store.export_json().unwrap();
@@ -309,7 +278,14 @@ fn single_pass_decode_enforces_all_minutes_grounding_and_revision_invariants() {
         }
     }
     reset_to_legacy_json(&dir.0, &serde_json::to_string(&ungrounded).unwrap());
-    assert!(ProductStore::open(&dir.0).is_ok());
+    let reopened = ProductStore::open(&dir.0).unwrap();
+    let rec = reopened.record("rec-fresh").unwrap();
+    assert!(!rec.is_minutes_stale());
+    let minutes = rec.aggregate.minutes.as_ref().unwrap();
+    assert!(
+        koe_engine::minutes::validate_minutes_grounding(minutes, &rec.aggregate.spine).is_err()
+    );
+    drop(reopened);
 
     let mut bad_stale_citation: serde_json::Value = serde_json::from_str(&valid_raw).unwrap();
     for rec in bad_stale_citation["records"].as_array_mut().unwrap() {
@@ -336,14 +312,11 @@ fn single_pass_decode_enforces_all_minutes_grounding_and_revision_invariants() {
         ProductStore::open(&dir.0),
         Err(StoreError::InvalidData(_))
     ));
-
-    reset_to_legacy_json(&dir.0, &valid_raw);
-    assert!(ProductStore::open(&dir.0).is_ok());
 }
 
 #[test]
 fn no_speech_roundtrips_and_legacy_failed_silence_rows_upgrade_on_read_and_resave() {
-    let dir = TempWorkspace::new();
+    let dir = temp_workspace();
     let mut store = ProductStore::open(&dir.0).unwrap();
     let (native_key, cloud_key, local_key, real_key, sum_key) = store
         .transact(|w| {

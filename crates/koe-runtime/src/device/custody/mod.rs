@@ -22,7 +22,7 @@ use koe_engine::session::{
 };
 use koe_engine::transport::OPUS_FRAME_BYTES;
 use koe_engine::wav::{
-    OpusWave, ASR_SAMPLE_RATE, SAFE_WAV_DURATION_MS, TRANSCRIPTION_WINDOW_MS, WAV_SAMPLE_RATE,
+    OpusWave, ASR_SAMPLE_RATE, SAFE_WAV_DURATION_MS, WAV_SAMPLE_RATE,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -37,7 +37,7 @@ const HAS_OPUS: u8 = 1;
 const HAS_WAV: u8 = 2;
 const FAST_LANE_MAX_DURATION_MS: u32 = 15 * 60 * 1_000;
 const MAX_FAST_LANE_STREAK: u8 = 3;
-const OFFLINE_ALL_DAY_MIN_DURATION_MS: u64 = 180_000;
+pub(crate) const OFFLINE_ALL_DAY_MIN_DURATION_MS: u64 = 180_000;
 const OFFLINE_EAGER_WAV_MAX_DURATION_MS: u64 = 15 * 60 * 1_000;
 
 type AudioInventory = Arc<HashMap<String, u8>>;
@@ -780,6 +780,7 @@ impl DeviceHub {
         asset_id: &str,
         duration_ms: u64,
     ) -> bool {
+        let window_ms = self.effective_transcription_window_ms();
         if let Ok(path) = recording_assets::audio_path(root, asset_id) {
             if path.is_file() {
                 return File::open(path)
@@ -787,10 +788,10 @@ impl DeviceHub {
                         let len = file.metadata()?.len();
                         koe_engine::wav::pcm_wave_duration(&mut file, len)
                     })
-                    .map_or(true, |ms| ms > TRANSCRIPTION_WINDOW_MS);
+                    .map_or(true, |ms| ms > window_ms);
             }
         }
-        duration_ms > TRANSCRIPTION_WINDOW_MS
+        duration_ms > window_ms
             && recording_assets::opus_path(root, asset_id).is_ok_and(|p| p.is_file())
     }
 
@@ -1649,9 +1650,11 @@ impl DeviceHub {
             };
             let factory = self.session.decoder_factory();
 
+            let offline_min_ms = self.effective_offline_all_day_min_duration_ms();
+            let offline_vad_cfg = self.effective_offline_all_day_vad_config();
             if !is_realtime
                 && capture_id.is_none()
-                && entry.duration_ms >= OFFLINE_ALL_DAY_MIN_DURATION_MS
+                && entry.duration_ms >= offline_min_ms
             {
                 let (segments, any_decoded) = if is_disk_staged {
                     let Some(st) = staging.as_ref() else {
@@ -1659,13 +1662,13 @@ impl DeviceHub {
                     };
                     let total_slices = entry.byte_count / (OPUS_FRAME_BYTES as u32);
                     let mut reader = st.open_part_reader(entry.id)?;
-                    split_offline_all_day_stream(&mut reader, total_slices, factory)?
+                    split_offline_all_day_stream(&mut reader, total_slices, factory, offline_vad_cfg)?
                 } else {
                     let raw = &self.finalized[0].raw_opus_frames;
                     let total_slices =
                         u32::try_from(raw.len() / OPUS_FRAME_BYTES).unwrap_or(u32::MAX);
                     let mut cursor = Cursor::new(raw.as_slice());
-                    split_offline_all_day_stream(&mut cursor, total_slices, factory)?
+                    split_offline_all_day_stream(&mut cursor, total_slices, factory, offline_vad_cfg)?
                 };
 
                 let total_segments = segments.len();

@@ -1,21 +1,22 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::time::{Duration, Instant};
 
 use koe_client_providers::{
     ProviderConfig, ProviderLane, ProviderOutput, ProviderPool, ProviderRequest, ProviderTask,
     DASHSCOPE_ASR_MODEL,
 };
+use support::{
+    accept_with_timeout, chat_req, filetrans_req, read_http_headers, read_http_request,
+    read_streamed_http_head, spawn_filetrans_policy_server, wait_pool_event, write_empty_ok,
+    write_json_response,
+};
 
 fn wait_result(pool: &mut ProviderPool) -> koe_client_providers::ProviderEvent {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(event) = pool.poll().pop() {
-            return event;
-        }
-        assert!(Instant::now() < deadline, "provider result deadline");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    wait_pool_event(pool, 5, "provider result deadline")
 }
 
 fn asr_request(endpoint: String) -> ProviderRequest {
@@ -128,39 +129,31 @@ fn timeout_is_terminal_and_drop_closes_pending_socket() {
             assert!(listener.accept().is_err(), "request retried automatically");
         });
         let mut pool = ProviderPool::new().unwrap();
-        let request = ProviderRequest {
-            operation_id: 3,
-            record_id: "timeout".into(),
-            config: ProviderConfig::new(
-                endpoint.clone(),
-                "test-model".into(),
-                "unit-test-key".into(),
-            ),
-            task: ProviderTask::Chat {
-                system: "system".into(),
-                user: "user".into(),
-            },
-            timeout: Duration::from_millis(250),
-        };
+        let request = chat_req(
+            endpoint.clone(),
+            3,
+            "timeout",
+            "test-model",
+            "unit-test-key",
+            "system",
+            "user",
+            Duration::from_millis(250),
+        );
         pool.submit(ProviderLane::Ask, request).unwrap();
         wait_connected.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(
             pool.submit(
                 ProviderLane::Ask,
-                ProviderRequest {
-                    operation_id: 4,
-                    record_id: "timeout-2".into(),
-                    config: ProviderConfig::new(
-                        endpoint.clone(),
-                        "test-model".into(),
-                        "unit-test-key".into(),
-                    ),
-                    task: ProviderTask::Chat {
-                        system: "system".into(),
-                        user: "user-2".into(),
-                    },
-                    timeout: Duration::from_millis(250),
-                },
+                chat_req(
+                    endpoint.clone(),
+                    4,
+                    "timeout-2",
+                    "test-model",
+                    "unit-test-key",
+                    "system",
+                    "user-2",
+                    Duration::from_millis(250),
+                ),
             )
             .is_err(),
             "unbounded concurrent request accepted on same lane"
@@ -195,21 +188,21 @@ fn http_errors_do_not_echo_response_or_credential() {
         )
         .unwrap();
     });
-    let config = ProviderConfig::new(endpoint, "test-model".into(), "unit-test-key".into());
+    let config = ProviderConfig::new(endpoint.clone(), "test-model".into(), "unit-test-key".into());
     assert!(!format!("{config:?}").contains("unit-test-key"));
     let mut pool = ProviderPool::new().unwrap();
     pool.submit(
         ProviderLane::Summary,
-        ProviderRequest {
-            operation_id: 1,
-            record_id: "errors".into(),
-            config,
-            task: ProviderTask::Chat {
-                system: "system".into(),
-                user: "user".into(),
-            },
-            timeout: Duration::from_secs(3),
-        },
+        chat_req(
+            endpoint,
+            1,
+            "errors",
+            "test-model",
+            "unit-test-key",
+            "system",
+            "user",
+            Duration::from_secs(3),
+        ),
     )
     .unwrap();
     let error = wait_result(&mut pool).result.unwrap_err();
@@ -235,16 +228,16 @@ fn oversized_http_response_is_rejected_before_body_download() {
     let mut pool = ProviderPool::new().unwrap();
     pool.submit(
         ProviderLane::Summary,
-        ProviderRequest {
-            operation_id: 1,
-            record_id: "oversize".into(),
-            config: ProviderConfig::new(endpoint, "test-model".into(), "unit-test-key".into()),
-            task: ProviderTask::Chat {
-                system: "system".into(),
-                user: "user".into(),
-            },
-            timeout: Duration::from_secs(3),
-        },
+        chat_req(
+            endpoint,
+            1,
+            "oversize",
+            "test-model",
+            "unit-test-key",
+            "system",
+            "user",
+            Duration::from_secs(3),
+        ),
     )
     .unwrap();
     assert!(wait_result(&mut pool)
@@ -309,66 +302,35 @@ fn asr_rejects_task_failure_and_foreign_task_result() {
 
 #[test]
 fn chat_worker_sends_request_and_delivers_tagged_response() {
-    use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut bytes = Vec::new();
-        let mut buf = [0; 4096];
-        loop {
-            let n = stream.read(&mut buf).unwrap();
-            assert!(n > 0);
-            bytes.extend_from_slice(&buf[..n]);
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some((headers, body)) = text.split_once("\r\n\r\n") {
-                let len: usize = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_lowercase()
-                            .strip_prefix("content-length: ")
-                            .map(str::parse)
-                    })
-                    .unwrap()
-                    .unwrap();
-                if body.len() >= len {
-                    break;
-                }
-            }
-        }
-        let request = String::from_utf8(bytes).unwrap();
-        assert!(request.starts_with("POST /chat/completions HTTP/1.1"));
-        assert!(request.contains("Bearer unit-test-key"));
-        assert!(request.contains("explain the decision"));
-        let body = r#"{"choices":[{"message":{"content":"Only the recorded evidence."}}]}"#;
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        let (head, body) = read_http_request(&mut stream);
+        assert!(head.starts_with("POST /chat/completions HTTP/1.1"));
+        assert!(head.contains("Bearer unit-test-key"));
+        assert!(String::from_utf8(body).unwrap().contains("explain the decision"));
+        write_json_response(
+            &mut stream,
+            r#"{"choices":[{"message":{"content":"Only the recorded evidence."}}]}"#,
+        );
     });
     let mut pool = ProviderPool::new().unwrap();
     pool.submit(
         ProviderLane::Summary,
-        ProviderRequest {
-            operation_id: 42,
-            record_id: "record-one".into(),
-            config: ProviderConfig::new(endpoint, "qwen-plus".into(), "unit-test-key".into()),
-            task: ProviderTask::Chat {
-                system: "Use evidence".into(),
-                user: "explain the decision".into(),
-            },
-            timeout: Duration::from_secs(3),
-        },
+        chat_req(
+            endpoint,
+            42,
+            "record-one",
+            "qwen-plus",
+            "unit-test-key",
+            "Use evidence",
+            "explain the decision",
+            Duration::from_secs(3),
+        ),
     )
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let event = loop {
-        if let Some(event) = pool.poll().pop() {
-            break event;
-        }
-        assert!(Instant::now() < deadline, "pool did not complete");
-        std::thread::sleep(Duration::from_millis(5));
-    };
+    let event = wait_result(&mut pool);
     assert_eq!(event.operation_id, 42);
     assert_eq!(event.record_id, "record-one");
     assert_eq!(
@@ -382,7 +344,6 @@ fn chat_worker_sends_request_and_delivers_tagged_response() {
 
 #[test]
 fn loopback_chat_without_key_omits_authorization_and_returns_real_response() {
-    use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!(
@@ -390,67 +351,30 @@ fn loopback_chat_without_key_omits_authorization_and_returns_real_response() {
         listener.local_addr().unwrap()
     );
     let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "local chat request never arrived"
-                    );
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("{error}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut bytes = Vec::new();
-        let mut buffer = [0; 4096];
-        loop {
-            let n = stream.read(&mut buffer).unwrap();
-            assert!(n > 0);
-            bytes.extend_from_slice(&buffer[..n]);
-            let request = String::from_utf8_lossy(&bytes);
-            if let Some((headers, body)) = request.split_once("\r\n\r\n") {
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| {
-                        line.to_lowercase()
-                            .strip_prefix("content-length: ")
-                            .map(str::parse)
-                    })
-                    .unwrap()
-                    .unwrap();
-                if body.len() >= length {
-                    assert!(!headers.to_lowercase().contains("authorization:"));
-                    let json: serde_json::Value = serde_json::from_str(body).unwrap();
-                    assert_eq!(json["model"], "local-model");
-                    assert_eq!(json["messages"][1]["content"], "Use this recorded evidence");
-                    break;
-                }
-            }
-        }
-        let body =
-            r#"{"choices":[{"finish_reason":"stop","message":{"content":"Local model answer"}}]}"#;
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        let mut stream = accept_with_timeout(&listener, "local chat");
+        let (headers, body) = read_http_request(&mut stream);
+        assert!(!headers.to_lowercase().contains("authorization:"));
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["model"], "local-model");
+        assert_eq!(json["messages"][1]["content"], "Use this recorded evidence");
+        write_json_response(
+            &mut stream,
+            r#"{"choices":[{"finish_reason":"stop","message":{"content":"Local model answer"}}]}"#,
+        );
     });
     let mut pool = ProviderPool::new().unwrap();
     pool.submit(
         ProviderLane::Ask,
-        ProviderRequest {
-            operation_id: 73,
-            record_id: "local-chat-record".into(),
-            config: ProviderConfig::new(endpoint, "local-model".into(), String::new()),
-            task: ProviderTask::Chat {
-                system: "Keep the facts".into(),
-                user: "Use this recorded evidence".into(),
-            },
-            timeout: Duration::from_secs(3),
-        },
+        chat_req(
+            endpoint,
+            73,
+            "local-chat-record",
+            "local-model",
+            "",
+            "Keep the facts",
+            "Use this recorded evidence",
+            Duration::from_secs(3),
+        ),
     )
     .unwrap();
     let event = wait_result(&mut pool);
@@ -474,16 +398,16 @@ fn keyless_chat_is_rejected_for_cloud_and_lan_endpoints() {
     ] {
         let result = pool.submit(
             ProviderLane::Ask,
-            ProviderRequest {
-                operation_id: 74,
-                record_id: "local-chat-record".into(),
-                config: ProviderConfig::new(endpoint.into(), "local-model".into(), String::new()),
-                task: ProviderTask::Chat {
-                    system: "Keep the facts".into(),
-                    user: "Use this recorded evidence".into(),
-                },
-                timeout: Duration::from_secs(3),
-            },
+            chat_req(
+                endpoint.into(),
+                74,
+                "local-chat-record",
+                "local-model",
+                "",
+                "Keep the facts",
+                "Use this recorded evidence",
+                Duration::from_secs(3),
+            ),
         );
         assert!(result.is_err(), "accepted keyless endpoint {endpoint}");
     }
@@ -491,7 +415,7 @@ fn keyless_chat_is_rejected_for_cloud_and_lan_endpoints() {
 
 #[test]
 fn provider_pool_isolates_lanes_and_cancels_stale_summary_without_blocking() {
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::sync::mpsc;
 
     let ask_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -510,14 +434,10 @@ fn provider_pool_isolates_lanes_and_cancels_stale_summary_without_blocking() {
         assert!(stream.read(&mut buf).unwrap() > 0);
         ask_seen.send(()).unwrap();
         hold_ask.recv_timeout(Duration::from_secs(5)).unwrap();
-        let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"ask-ok"}}]}"#;
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        )
-        .unwrap();
+        write_json_response(
+            &mut stream,
+            r#"{"choices":[{"finish_reason":"stop","message":{"content":"ask-ok"}}]}"#,
+        );
     });
 
     let (sum1_seen, wait_sum1) = mpsc::channel();
@@ -540,29 +460,25 @@ fn provider_pool_isolates_lanes_and_cancels_stale_summary_without_blocking() {
 
         let (mut s2, _) = summary_listener.accept().unwrap();
         assert!(s2.read(&mut buf).unwrap() > 0);
-        let body = r#"{"choices":[{"finish_reason":"stop","message":{"content":"summary-ok"}}]}"#;
-        write!(
-            s2,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        )
-        .unwrap();
+        write_json_response(
+            &mut s2,
+            r#"{"choices":[{"finish_reason":"stop","message":{"content":"summary-ok"}}]}"#,
+        );
     });
 
     let mut pool = ProviderPool::new().unwrap();
     pool.submit(
         ProviderLane::Ask,
-        ProviderRequest {
-            operation_id: 1,
-            record_id: "ask".into(),
-            config: ProviderConfig::new(ask_endpoint, "model".into(), "key".into()),
-            task: ProviderTask::Chat {
-                system: "sys".into(),
-                user: "question".into(),
-            },
-            timeout: Duration::from_secs(5),
-        },
+        chat_req(
+            ask_endpoint,
+            1,
+            "ask",
+            "model",
+            "key",
+            "sys",
+            "question",
+            Duration::from_secs(5),
+        ),
     )
     .unwrap();
     wait_ask.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -570,31 +486,31 @@ fn provider_pool_isolates_lanes_and_cancels_stale_summary_without_blocking() {
     assert!(pool
         .submit(
             ProviderLane::Ask,
-            ProviderRequest {
-                operation_id: 2,
-                record_id: "ask".into(),
-                config: ProviderConfig::new(summary_endpoint.clone(), "model".into(), "key".into()),
-                task: ProviderTask::Chat {
-                    system: "sys".into(),
-                    user: "q2".into(),
-                },
-                timeout: Duration::from_secs(5),
-            }
+            chat_req(
+                summary_endpoint.clone(),
+                2,
+                "ask",
+                "model",
+                "key",
+                "sys",
+                "q2",
+                Duration::from_secs(5),
+            ),
         )
         .is_err());
 
     pool.submit(
         ProviderLane::Summary,
-        ProviderRequest {
-            operation_id: 3,
-            record_id: "rec-1".into(),
-            config: ProviderConfig::new(summary_endpoint.clone(), "model".into(), "key".into()),
-            task: ProviderTask::Chat {
-                system: "sys".into(),
-                user: "stale-summary".into(),
-            },
-            timeout: Duration::from_secs(5),
-        },
+        chat_req(
+            summary_endpoint.clone(),
+            3,
+            "rec-1",
+            "model",
+            "key",
+            "sys",
+            "stale-summary",
+            Duration::from_secs(5),
+        ),
     )
     .unwrap();
     wait_sum1.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -608,16 +524,16 @@ fn provider_pool_isolates_lanes_and_cancels_stale_summary_without_blocking() {
 
     pool.submit(
         ProviderLane::Summary,
-        ProviderRequest {
-            operation_id: 4,
-            record_id: "rec-2".into(),
-            config: ProviderConfig::new(summary_endpoint, "model".into(), "key".into()),
-            task: ProviderTask::Chat {
-                system: "sys".into(),
-                user: "fresh-summary".into(),
-            },
-            timeout: Duration::from_secs(5),
-        },
+        chat_req(
+            summary_endpoint,
+            4,
+            "rec-2",
+            "model",
+            "key",
+            "sys",
+            "fresh-summary",
+            Duration::from_secs(5),
+        ),
     )
     .unwrap();
 
@@ -733,20 +649,6 @@ fn update_lane_validates_endpoints_redirects_payloads_and_sanitizes_untrusted_ur
         UpdateCheckOutcome::Unavailable { .. }
     ));
 
-    fn read_http_headers(stream: &mut std::net::TcpStream) {
-        use std::io::Read;
-        let mut req_bytes = Vec::new();
-        let mut buf = [0u8; 2048];
-        loop {
-            let n = stream.read(&mut buf).unwrap();
-            assert!(n > 0, "unexpected EOF before HTTP headers");
-            req_bytes.extend_from_slice(&buf[..n]);
-            if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-    }
-
     let redirect_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     redirect_listener.set_nonblocking(true).unwrap();
     let target_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -759,21 +661,7 @@ fn update_lane_validates_endpoints_redirects_payloads_and_sanitizes_untrusted_ur
 
     let target_url_for_redirect = target_url.clone();
     let redirect_srv = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
-            match redirect_listener.accept() {
-                Ok((s, _)) => break s,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "redirect accept timeout");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => panic!("{e}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        let mut stream = accept_with_timeout(&redirect_listener, "redirect");
         read_http_headers(&mut stream);
         write!(
             stream,
@@ -783,30 +671,12 @@ fn update_lane_validates_endpoints_redirects_payloads_and_sanitizes_untrusted_ur
     });
 
     let target_srv = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
-            match target_listener.accept() {
-                Ok((s, _)) => break s,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "target accept timeout");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => panic!("{e}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        let mut stream = accept_with_timeout(&target_listener, "target");
         read_http_headers(&mut stream);
-        let body = r#"{"tag_name":"v2.4.0","name":"Koe 2.4.0","html_url":"https://github.com/semantic-craft/koe/releases/tag/v2.4.0","assets":[]}"#;
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        )
-        .unwrap();
+        write_json_response(
+            &mut stream,
+            r#"{"tag_name":"v2.4.0","name":"Koe 2.4.0","html_url":"https://github.com/semantic-craft/koe/releases/tag/v2.4.0","assets":[]}"#,
+        );
     });
 
     let mut pool = ProviderPool::new().unwrap();
@@ -927,39 +797,11 @@ fn update_lane_blocks_dot_segment_traversal_matches_universal_fallback_and_caps_
         other => panic!("expected Release, got {other:?}"),
     }
 
-    fn read_http_headers(stream: &mut std::net::TcpStream) {
-        use std::io::Read;
-        let mut req_bytes = Vec::new();
-        let mut buf = [0u8; 2048];
-        loop {
-            let n = stream.read(&mut buf).unwrap();
-            assert!(n > 0, "unexpected EOF before HTTP headers");
-            req_bytes.extend_from_slice(&buf[..n]);
-            if req_bytes.windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-    }
-
     let chunked_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     chunked_listener.set_nonblocking(true).unwrap();
     let chunked_url = format!("http://{}/chunked", chunked_listener.local_addr().unwrap());
     let chunked_srv = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
-            match chunked_listener.accept() {
-                Ok((s, _)) => break s,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < deadline, "chunked accept timeout");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(e) => panic!("{e}"),
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
+        let mut stream = accept_with_timeout(&chunked_listener, "chunked");
         read_http_headers(&mut stream);
         write!(
             stream,
@@ -1005,22 +847,8 @@ fn update_lane_blocks_dot_segment_traversal_matches_universal_fallback_and_caps_
     let loop_addr = loop_listener.local_addr().unwrap();
     let loop_url = format!("http://{loop_addr}/hop0");
     let loop_srv = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
         for hop in 1..=4 {
-            let mut stream = loop {
-                match loop_listener.accept() {
-                    Ok((s, _)) => break s,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "redirect loop accept timeout");
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(e) => panic!("{e}"),
-                }
-            };
-            stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
+            let mut stream = accept_with_timeout(&loop_listener, "redirect loop");
             read_http_headers(&mut stream);
             write!(
                 stream,
@@ -1051,58 +879,8 @@ fn update_lane_blocks_dot_segment_traversal_matches_universal_fallback_and_caps_
     loop_srv.join().unwrap();
 }
 
-fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
-    use std::io::Read;
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 8192];
-    let header_end = loop {
-        let n = stream.read(&mut buf).unwrap();
-        assert!(n > 0, "unexpected EOF reading HTTP headers");
-        raw.extend_from_slice(&buf[..n]);
-        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos + 4;
-        }
-    };
-    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-    let content_length = head
-        .lines()
-        .find_map(|line| {
-            let (name, val) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| val.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    while raw.len() < header_end + content_length {
-        let n = stream.read(&mut buf).unwrap();
-        assert!(n > 0, "unexpected EOF reading HTTP body");
-        raw.extend_from_slice(&buf[..n]);
-    }
-    (head, raw[header_end..header_end + content_length].to_vec())
-}
-
-fn read_streamed_http_head(reader: &mut impl std::io::BufRead) -> (String, usize) {
-    let mut head = String::new();
-    loop {
-        assert!(reader.read_line(&mut head).unwrap() > 0);
-        if head.ends_with("\r\n\r\n") {
-            break;
-        }
-    }
-    let length = head
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse().unwrap())
-        })
-        .unwrap();
-    (head, length)
-}
-
 #[test]
 fn deepseek_asr_auto_splits_over_120s_at_silence_and_stitches_segments() {
-    use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1/tools/asr", listener.local_addr().unwrap());
 
@@ -1110,9 +888,6 @@ fn deepseek_asr_auto_splits_over_120s_at_silence_and_stitches_segments() {
         let mut received_chunks = 0usize;
         for reply_text in ["第一段语音内容", "第二段语音内容"] {
             let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
             let (head, body) = read_http_request(&mut stream);
             assert!(head.starts_with("POST /v1/tools/asr HTTP/1.1"));
             assert!(head.contains("authorization: Bearer ds-test-key") || head.contains("Authorization: Bearer ds-test-key"));
@@ -1121,14 +896,10 @@ fn deepseek_asr_auto_splits_over_120s_at_silence_and_stitches_segments() {
             assert!(body.windows(4).any(|w| w == b"WAVE"));
             assert!(body.len() < 8 * 1024 * 1024);
             received_chunks += 1;
-            let resp_body = serde_json::json!({ "text": reply_text }).to_string();
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                resp_body.len(),
-                resp_body
-            )
-            .unwrap();
+            write_json_response(
+                &mut stream,
+                &serde_json::json!({ "text": reply_text }).to_string(),
+            );
         }
         received_chunks
     });
@@ -1169,7 +940,7 @@ fn deepseek_asr_auto_splits_over_120s_at_silence_and_stitches_segments() {
 
 #[test]
 fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
     const OSS_PCM_BYTES: usize = 60 * 1024 * 1024;
     let flash_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let flash_url = format!(
@@ -1196,13 +967,7 @@ fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
             }
         })
         .to_string();
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            resp.len(),
-            resp
-        )
-        .unwrap();
+        write_json_response(&mut stream, &resp);
     });
 
     let mut pool = ProviderPool::new().unwrap();
@@ -1253,13 +1018,7 @@ fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
             }
         })
         .to_string();
-        write!(
-            s1,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            pol.len(),
-            pol
-        )
-        .unwrap();
+        write_json_response(&mut s1, &pol);
 
         let (mut s2, _) = ft_listener.accept().unwrap();
         let mut upload = BufReader::new(&mut s2);
@@ -1311,11 +1070,7 @@ fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
             body_len,
             prefix.len() + wav.len() + OSS_PCM_BYTES + tail.len()
         );
-        write!(
-            s2,
-            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
+        write_empty_ok(&mut s2);
 
         let (mut s3, _) = ft_listener.accept().unwrap();
         let (h3, b3) = read_http_request(&mut s3);
@@ -1331,13 +1086,7 @@ fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
 
         let sub = serde_json::json!({"output": {"task_id": "task-ft-1", "task_status": "PENDING"}})
             .to_string();
-        write!(
-            s3,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            sub.len(),
-            sub
-        )
-        .unwrap();
+        write_json_response(&mut s3, &sub);
 
         for (status, url) in [
             ("RUNNING", None),
@@ -1351,13 +1100,7 @@ fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
             } else {
                 serde_json::json!({"output": {"task_status": status}}).to_string()
             };
-            write!(
-                sp,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            )
-            .unwrap();
+            write_json_response(&mut sp, &body);
         }
 
         let (mut s5, _) = ft_listener.accept().unwrap();
@@ -1374,31 +1117,19 @@ fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
             }]
         })
         .to_string();
-        write!(
-            s5,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            res.len(),
-            res
-        )
-        .unwrap();
+        write_json_response(&mut s5, &res);
     });
 
     pool.submit(
         ProviderLane::Audio,
-        ProviderRequest {
-            operation_id: 203,
-            record_id: "rec-qwen-ft".into(),
-            config: ProviderConfig::new(
-                ft_url,
-                "qwen-audio-3.1-asr-flash-filetrans".into(),
-                "qwen-test-key".into(),
-            )
-            .with_asr_mode(koe_client_providers::AsrTransportMode::DashScopeFiletransHttp),
-            task: ProviderTask::TranscribePcm16 {
-                pcm16: [0xA5, 0x5A].repeat(OSS_PCM_BYTES / 2),
-            },
-            timeout: Duration::from_secs(10),
-        },
+        filetrans_req(
+            ft_url,
+            203,
+            "rec-qwen-ft",
+            "qwen-test-key",
+            [0xA5, 0x5A].repeat(OSS_PCM_BYTES / 2),
+            Duration::from_secs(10),
+        ),
     )
     .unwrap();
     let ProviderOutput::Transcript { segments } = wait_result(&mut pool).result.unwrap() else {
@@ -1414,7 +1145,6 @@ fn qwen_flash_and_filetrans_http_asr_parse_diarized_speakers() {
 
 #[test]
 fn chat_requests_encode_provider_specific_thinking_controls() {
-    use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
 
@@ -1425,17 +1155,10 @@ fn chat_requests_encode_provider_specific_thinking_controls() {
             let (_head, body) = read_http_request(&mut stream);
             let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
             seen.push(req);
-            let resp = serde_json::json!({
-                "choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]
-            })
-            .to_string();
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                resp.len(),
-                resp
-            )
-            .unwrap();
+            write_json_response(
+                &mut stream,
+                r#"{"choices":[{"finish_reason":"stop","message":{"content":"ok"}}]}"#,
+            );
         }
         seen
     });
@@ -1474,109 +1197,8 @@ fn chat_requests_encode_provider_specific_thinking_controls() {
 }
 
 #[test]
-fn qwen_filetrans_fails_fast_on_unknown_status_and_subtask_failure() {
-    use std::io::Write;
-    for (case_idx, poll_body, expected_substr) in [
-        (
-            0u64,
-            serde_json::json!({"output": {"task_status": "UNKNOWN"}}).to_string(),
-            "UNKNOWN",
-        ),
-        (
-            1u64,
-            serde_json::json!({
-                "output": {
-                    "task_status": "SUCCEEDED",
-                    "results": [{"subtask_status": "FAILED", "code": "InvalidAudioFormat"}]
-                }
-            })
-            .to_string(),
-            "InvalidAudioFormat",
-        ),
-    ] {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let ft_url = format!("{origin}/api/v1/services/audio/asr/transcription");
-        let origin_srv = origin.clone();
-        let srv = std::thread::spawn(move || {
-            let (mut s1, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut s1);
-            let pol = serde_json::json!({
-                "data": {
-                    "upload_host": format!("{origin_srv}/oss"),
-                    "oss_access_key_id": "ak",
-                    "signature": "sig",
-                    "policy": "pol",
-                    "upload_dir": "dir"
-                }
-            })
-            .to_string();
-            write!(
-                s1,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                pol.len(),
-                pol
-            )
-            .unwrap();
-
-            let (mut s2, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut s2);
-            write!(s2, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-
-            let (mut s3, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut s3);
-            let sub = serde_json::json!({"output": {"task_id": "task-err-1"}}).to_string();
-            write!(
-                s3,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                sub.len(),
-                sub
-            )
-            .unwrap();
-
-            let (mut s4, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut s4);
-            write!(
-                s4,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                poll_body.len(),
-                poll_body
-            )
-            .unwrap();
-        });
-
-        let mut pool = ProviderPool::new().unwrap();
-        pool.submit(
-            ProviderLane::Audio,
-            ProviderRequest {
-                operation_id: 400 + case_idx,
-                record_id: format!("rec-ft-err-{case_idx}"),
-                config: ProviderConfig::new(
-                    ft_url,
-                    "qwen-audio-3.1-asr-flash-filetrans".into(),
-                    "qwen-test-key".into(),
-                )
-                .with_asr_mode(koe_client_providers::AsrTransportMode::DashScopeFiletransHttp),
-                task: ProviderTask::TranscribePcm16 {
-                    pcm16: vec![0u8; 32_000],
-                },
-                timeout: Duration::from_secs(5),
-            },
-        )
-        .unwrap();
-        let err = wait_result(&mut pool).result.unwrap_err();
-        assert!(
-            err.contains(expected_substr),
-            "expected error containing {expected_substr}, got: {err}"
-        );
-        srv.join().unwrap();
-    }
-}
-
-#[test]
 fn remote_http_url_validator_blocks_loopback_aliases_and_non_global_ips() {
     use koe_client_providers::validate_remote_http_url;
-    use std::io::Write;
 
     assert!(validate_remote_http_url("https://oss.aliyuncs.com/path/result.json", false).is_ok());
     assert!(validate_remote_http_url("http://127.0.0.1:8080/mock", true).is_ok());
@@ -1584,13 +1206,18 @@ fn remote_http_url_validator_blocks_loopback_aliases_and_non_global_ips() {
     assert!(validate_remote_http_url("http://[::ffff:127.0.0.1]:8080/mock", true).is_ok());
 
     for blocked in [
+        "http://127.0.0.1:8080/ssrf",
+        "https://localhost/ssrf",
         "https://localhost./x",
+        "https://LOCALHOST./x",
         "https://a.localhost/x",
         "https://a.localhost./x",
         "https://169.254.169.254/latest/meta-data",
         "https://10.0.0.1/x",
+        "https://[::1]/x",
         "https://[::ffff:127.0.0.1]/x",
         "https://[::ffff:169.254.169.254]/x",
+        "https://[::ffff:10.0.0.1]/x",
         "https://[::ffff:0:127.0.0.1]/x",
         "https://[64:ff9b::169.254.169.254]/latest/meta-data",
         "https://[64:ff9b:1::1]/x",
@@ -1626,49 +1253,22 @@ fn remote_http_url_validator_blocks_loopback_aliases_and_non_global_ips() {
     .into_iter()
     .enumerate()
     {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let ft_url = format!("{origin}/api/v1/services/audio/asr/transcription");
-        let host_for_srv = bad_upload_host.to_owned();
-        let srv = std::thread::spawn(move || {
-            let (mut s1, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut s1);
-            let pol = serde_json::json!({
-                "data": {
-                    "upload_host": host_for_srv,
-                    "oss_access_key_id": "ak",
-                    "signature": "sig",
-                    "policy": "pol",
-                    "upload_dir": "dir"
-                }
-            })
-            .to_string();
-            write!(
-                s1,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                pol.len(),
-                pol
-            )
-            .unwrap();
-        });
-
+        assert!(
+            validate_remote_http_url(bad_upload_host, true).is_err(),
+            "expected loopback mode to still reject non-loopback non-global {bad_upload_host}"
+        );
+        let (ft_url, srv) = spawn_filetrans_policy_server(bad_upload_host.to_owned());
         let mut pool = ProviderPool::new().unwrap();
         pool.submit(
             ProviderLane::Audio,
-            ProviderRequest {
-                operation_id: 500 + idx as u64,
-                record_id: format!("rec-ssrf-{idx}"),
-                config: ProviderConfig::new(
-                    ft_url,
-                    "qwen-audio-3.1-asr-flash-filetrans".into(),
-                    "qwen-test-key".into(),
-                )
-                .with_asr_mode(koe_client_providers::AsrTransportMode::DashScopeFiletransHttp),
-                task: ProviderTask::TranscribePcm16 {
-                    pcm16: vec![0u8; 32_000],
-                },
-                timeout: Duration::from_secs(5),
-            },
+            filetrans_req(
+                ft_url,
+                500 + idx as u64,
+                &format!("rec-ssrf-{idx}"),
+                "qwen-test-key",
+                vec![0u8; 32_000],
+                Duration::from_secs(5),
+            ),
         )
         .unwrap();
         let err = wait_result(&mut pool).result.unwrap_err();
@@ -1941,7 +1541,7 @@ fn batch_ws_caps_total_wire_bytes_even_for_discarded_interims() {
 #[test]
 fn deepseek_caps_total_transcript_text_across_chunks() {
     use koe_client_providers::AsrTransportMode;
-    use std::io::{BufReader, Read, Write};
+    use std::io::{BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}/asr", listener.local_addr().unwrap());
@@ -1956,7 +1556,7 @@ fn deepseek_caps_total_transcript_text_across_chunks() {
                 std::io::copy(&mut reader.take(len as u64), &mut std::io::sink()).unwrap(),
                 len as u64
             );
-            write!(tcp, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            write_json_response(&mut tcp, &body);
         }
     });
     let mut request = asr_request(endpoint);

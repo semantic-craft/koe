@@ -1,6 +1,14 @@
 use koe_client_services::capture_asset::CaptureAsset;
 use std::{fs, path::PathBuf, process::Command};
 struct Sandbox(PathBuf);
+impl Sandbox {
+    fn new(tag: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        assert!(fs::create_dir_all(&path).is_ok(), "create sandbox directory");
+        Self(path)
+    }
+}
 impl Drop for Sandbox {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -18,9 +26,7 @@ fn failed_first_write_can_be_cancelled_and_restarted() {
         asset.discard().unwrap();
         return;
     }
-    let root =
-        Sandbox(std::env::temp_dir().join(format!("koe-capture-limit-{}", std::process::id())));
-    fs::create_dir_all(&root.0).unwrap();
+    let root = Sandbox::new("koe-capture-limit");
     let script = "import os,resource,signal,sys\nsignal.signal(signal.SIGXFSZ,signal.SIG_IGN)\nresource.setrlimit(resource.RLIMIT_FSIZE,(16,resource.getrlimit(resource.RLIMIT_FSIZE)[1]))\nos.execv(sys.argv[1],[sys.argv[1],'--exact','failed_first_write_can_be_cancelled_and_restarted','--nocapture'])";
     let result = Command::new("python3")
         .arg("-c")
@@ -44,9 +50,7 @@ fn failed_first_write_can_be_cancelled_and_restarted() {
 
 #[test]
 fn recovered_audio_keeps_the_checkpoint_until_metadata_owner_releases_it() {
-    let root =
-        Sandbox(std::env::temp_dir().join(format!("koe-capture-recovery-{}", std::process::id())));
-    fs::create_dir_all(&root.0).unwrap();
+    let root = Sandbox::new("koe-capture-recovery");
     let mut capture = CaptureAsset::create(&root.0, "interrupted", 16000).unwrap();
     capture.append(&[7; 320]).unwrap();
     drop(capture);
@@ -67,12 +71,7 @@ fn recovered_audio_keeps_the_checkpoint_until_metadata_owner_releases_it() {
 
 #[test]
 fn throttled_header_recovers_full_trailing_pcm_mid_second_with_zero_bytes_lost() {
-    let root = Sandbox(std::env::temp_dir().join(format!(
-        "koe-capture-throttle-recover-{}",
-        std::process::id()
-    )));
-    let _ = fs::remove_dir_all(&root.0);
-    fs::create_dir_all(&root.0).unwrap();
+    let root = Sandbox::new("koe-capture-throttle-recover");
 
     let mut capture = CaptureAsset::create(&root.0, "mid-second", 48_000).unwrap();
     let mut expected_pcm = Vec::new();
@@ -114,12 +113,7 @@ fn throttled_header_recovers_full_trailing_pcm_mid_second_with_zero_bytes_lost()
 fn capture_create_enforces_disk_space_floor_before_creating_spool() {
     use koe_client_services::capture_asset::MIN_CAPTURE_FREE_DISK_BYTES;
 
-    let root = Sandbox(std::env::temp_dir().join(format!(
-        "koe-capture-disk-floor-{}",
-        std::process::id()
-    )));
-    let _ = fs::remove_dir_all(&root.0);
-    fs::create_dir_all(&root.0).unwrap();
+    let root = Sandbox::new("koe-capture-disk-floor");
 
     let err = CaptureAsset::create_with_disk_floor(&root.0, "low-disk", 48_000, u64::MAX)
         .err()
@@ -137,12 +131,7 @@ fn capture_create_enforces_disk_space_floor_before_creating_spool() {
 fn append_retry_after_fault_rewinds_incomplete_bytes_without_corrupting_prefix() {
     use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
 
-    let root = Sandbox(std::env::temp_dir().join(format!(
-        "koe-capture-retry-rewind-{}",
-        std::process::id()
-    )));
-    let _ = fs::remove_dir_all(&root.0);
-    fs::create_dir_all(&root.0).unwrap();
+    let root = Sandbox::new("koe-capture-retry-rewind");
 
     let mut asset = CaptureAsset::create(&root.0, "retry-rewind", 48_000).unwrap();
     let b1 = vec![101i16; 1_024];

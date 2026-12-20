@@ -249,6 +249,8 @@ pub(super) struct DjiCase {
     cleanup_deferred: bool,
     next_clean_token_nonce: u64,
     wakeup: WakeupSignal,
+    #[cfg(any(test, feature = "test-support"))]
+    import_all_day_threshold_ms_override: Option<u64>,
 }
 fn volume_clean_confirm_token(volume: &Volume) -> Option<String> {
     if volume.descriptor.staged_read_only
@@ -279,6 +281,21 @@ impl DjiCase {
             wakeup,
             ..Self::default()
         })
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn set_import_all_day_threshold_ms(&mut self, ms: u64) {
+        self.import_all_day_threshold_ms_override = Some(ms);
+    }
+    fn effective_import_mode(&self, duration_ms: u64) -> RecordMode {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(threshold_ms) = self.import_all_day_threshold_ms_override {
+            return if duration_ms >= threshold_ms {
+                RecordMode::AllDay
+            } else {
+                RecordMode::QuickNote
+            };
+        }
+        import::route_dji_import_mode(duration_ms)
     }
     fn save_preferences(&mut self, root: &Path, next: Preferences) -> Result<(), String> {
         let bytes = serde_json::to_vec(&next).map_err(|e| e.to_string())?;
@@ -1187,7 +1204,7 @@ impl DjiCase {
         if local {
             self.remember_local_import(ctx.root, id)?;
         }
-        let target_mode = import::route_dji_import_mode(record.duration_ms);
+        let target_mode = self.effective_import_mode(record.duration_ms);
         let all_day_segment = (target_mode == RecordMode::AllDay).then(|| {
             let date_tag = crate::observability::env::local_date_with_offset(created, ctx.tz_offset)
                 .map(|d| d.format("%Y%m%d").to_string())

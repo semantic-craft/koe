@@ -1,13 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use crate::support::{dispatch_ok, poll_until, spawn_chat_server, TestDir};
+use std::sync::mpsc::Receiver;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use koe_client_services::product_store::ProductStore;
 use koe_engine::product::{AnalysisState, ProductWorkspace, RecordOrigin, SearchScope};
@@ -17,89 +13,29 @@ use serde_json::{json, Value};
 const NOW: u64 = 100;
 const WAIT: Duration = Duration::from_secs(5);
 
-struct Directory(PathBuf);
-
+struct Directory(TestDir);
 impl Directory {
     fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "koe-minutes-ask-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        Self(TestDir::new("koe-minutes-ask"))
     }
 }
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+impl std::ops::Deref for Directory {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &Self::Target {
+        &self.0 .0
     }
 }
 
 fn send(runtime: &mut KoeRuntime, command: Value) -> Value {
-    let result: Value =
-        serde_json::from_str(&runtime.dispatch_json(&command.to_string(), NOW)).unwrap();
-    assert!(result["error"].is_null(), "{result}");
-    result
+    dispatch_ok(runtime, command, NOW)
 }
 
 fn wait_for(runtime: &mut KoeRuntime, done: impl Fn(&KoeRuntime) -> bool) {
-    let deadline = Instant::now() + WAIT;
-    loop {
-        runtime.poll_timers(5, NOW);
-        if done(runtime) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "{}", runtime.snapshot(NOW));
-        thread::sleep(Duration::from_millis(5));
-    }
+    poll_until(runtime, 5, NOW, WAIT, done);
 }
 
 fn chat_fixture(answers: Vec<String>) -> (String, Receiver<Value>, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("http://{}/chat", listener.local_addr().unwrap());
-    let (send_request, requests) = mpsc::channel();
-    let worker = thread::spawn(move || {
-        for answer in answers {
-            let deadline = Instant::now() + WAIT;
-            let mut socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "no chat request");
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            };
-            socket.set_nonblocking(false).unwrap();
-            socket.set_read_timeout(Some(WAIT)).unwrap();
-            socket.set_write_timeout(Some(WAIT)).unwrap();
-            let mut reader = BufReader::new(&mut socket);
-            let mut length = None;
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = Some(value.trim().parse::<usize>().unwrap());
-                }
-            }
-            let mut body = vec![0; length.unwrap()];
-            reader.read_exact(&mut body).unwrap();
-            send_request
-                .send(serde_json::from_slice(&body).unwrap())
-                .unwrap();
-            let body = json!({"choices":[{"message":{"content":answer}}]}).to_string();
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-        }
-    });
-    (endpoint, requests, worker)
+    spawn_chat_server(answers, "/chat", WAIT, None)
 }
 
 fn minutes(overview: &str, text: &str, source: &str) -> String {
@@ -526,35 +462,37 @@ fn workspace_ask_normalizes_zero_padded_grouped_citations() {
 }
 
 #[test]
-fn workspace_ask_orders_cross_record_evidence_by_time() {
-    let mut workspace = ProductWorkspace::default();
-    for (id, created) in [("a", 200), ("z", 100)] {
-        workspace
-            .insert_record(
-                id.into(),
-                "Delivery".into(),
-                RecordOrigin::Note,
-                0,
-                created,
-                0,
-            )
+fn workspace_ask_orders_cross_record_evidence_by_time_and_offset() {
+    for (created_a, offset_a, created_z, offset_z) in [(200, 0, 100, 0), (100, 900, 100, 100)] {
+        let mut workspace = ProductWorkspace::default();
+        for (id, created, offset) in [("a", created_a, offset_a), ("z", created_z, offset_z)] {
+            workspace
+                .insert_record(
+                    id.into(),
+                    "Delivery".into(),
+                    RecordOrigin::Note,
+                    0,
+                    created,
+                    0,
+                )
+                .unwrap();
+            workspace
+                .append_transcript(id, "delivery Friday", offset, offset + 50, "manual")
+                .unwrap();
+        }
+        let request = workspace
+            .begin_ask(SearchScope::All, "delivery", NOW)
+            .unwrap()
             .unwrap();
-        workspace
-            .append_transcript(id, "delivery Friday", 0, 100, "manual")
-            .unwrap();
+        assert_eq!(
+            request
+                .evidence
+                .iter()
+                .map(|ev| ev.source.record_id.as_str())
+                .collect::<Vec<_>>(),
+            ["z", "a"]
+        );
     }
-    let request = workspace
-        .begin_ask(SearchScope::All, "delivery", NOW)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        request
-            .evidence
-            .iter()
-            .map(|ev| ev.source.record_id.as_str())
-            .collect::<Vec<_>>(),
-        ["z", "a"]
-    );
 }
 
 #[test]
@@ -612,31 +550,6 @@ fn scoped_cloud_ask_does_not_send_purged_quotes_from_local_all_history() {
     assert!(prompt.contains(retained));
     assert!(prompt.contains("用户：delivery"));
     assert!(!prompt.contains(private), "purged quote was sent to cloud");
-}
-
-#[test]
-fn workspace_ask_orders_cross_record_evidence_within_the_same_second() {
-    let mut workspace = ProductWorkspace::default();
-    for (id, offset) in [("a", 900), ("z", 100)] {
-        workspace
-            .insert_record(id.into(), "Delivery".into(), RecordOrigin::Note, 0, 100, 0)
-            .unwrap();
-        workspace
-            .append_transcript(id, "delivery Friday", offset, offset + 50, "manual")
-            .unwrap();
-    }
-    let request = workspace
-        .begin_ask(SearchScope::All, "delivery", NOW)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        request
-            .evidence
-            .iter()
-            .map(|ev| ev.source.record_id.as_str())
-            .collect::<Vec<_>>(),
-        ["z", "a"]
-    );
 }
 
 #[test]

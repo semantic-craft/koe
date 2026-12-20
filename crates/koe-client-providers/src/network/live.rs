@@ -445,29 +445,13 @@ mod tests {
             rt.block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
                 let (stream, _) = listener.accept().await.expect("accept");
-                let mut ws = tokio_tungstenite::accept_async(stream).await.expect("ws");
-                let run_text = ws
-                    .next()
-                    .await
-                    .expect("run frame")
-                    .expect("ok")
-                    .into_text()
-                    .expect("text");
-                let run: Value = serde_json::from_str(&run_text).expect("json");
-                let id = run["header"]["task_id"].as_str().expect("id").to_owned();
+                let (mut ws, id, run) = ready_with_request(stream).await;
                 let vocab = run["payload"]["parameters"]["vocabulary"]
                     .as_object()
                     .expect("parameters.vocabulary object");
                 assert_eq!(vocab.get("Antigravity"), Some(&json!(4)));
                 assert_eq!(vocab.get("DashScope"), Some(&json!(4)));
                 assert_eq!(vocab.len(), 2);
-                ws.send(Message::Text(
-                    json!({"header":{"event":"task-started","task_id":id},"payload":{}})
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .expect("started");
                 let finish_text = ws
                     .next()
                     .await
@@ -477,13 +461,9 @@ mod tests {
                     .expect("text");
                 let finish: Value = serde_json::from_str(&finish_text).expect("finish json");
                 assert_eq!(finish["header"]["action"], "finish-task");
-                ws.send(Message::Text(
-                    json!({"header":{"event":"task-finished","task_id":id},"payload":{}})
-                        .to_string()
-                        .into(),
-                ))
-                .await
-                .expect("finished");
+                ws.send(event(&id, "task-finished"))
+                    .await
+                    .expect("finished");
             })
         });
 

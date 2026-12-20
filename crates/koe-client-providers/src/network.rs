@@ -14,6 +14,8 @@ mod chat;
 mod doubao;
 mod http_asr;
 mod live;
+#[cfg(test)]
+mod test_support;
 mod update;
 
 use crate::http_client::is_loopback_host;

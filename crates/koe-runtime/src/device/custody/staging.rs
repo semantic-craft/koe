@@ -782,12 +782,13 @@ pub(super) fn split_offline_all_day_stream<R: Read>(
     raw_reader: &mut R,
     total_slices: u32,
     factory: Option<OpusDecoderFactory>,
+    vad_config: VadSegmenterConfig,
 ) -> Result<(Vec<(u32, u32)>, bool), String> {
     if total_slices == 0 {
         return Ok((Vec::new(), false));
     }
     let mut segmenter =
-        AllDayVadSegmenter::new(ASR_SAMPLE_RATE, VadSegmenterConfig::default())
+        AllDayVadSegmenter::new(ASR_SAMPLE_RATE, vad_config)
             .map_err(str::to_owned)?;
     let mut decoder = factory.and_then(|f| f(ASR_SAMPLE_RATE));
     let mut frame_buf = [0u8; OPUS_FRAME_BYTES];

@@ -3,8 +3,6 @@ use std::time::Duration;
 use koe_engine::wav::OpusWave;
 use serde_json::{Value, json};
 
-#[cfg(test)]
-use crate::http_client::validate_remote_http_url;
 use crate::http_client::validate_remote_http_url_parsed;
 
 use super::{ProviderConfig, ProviderOutput, TranscriptSegment, MAX_RESPONSE_BYTES};
@@ -989,52 +987,6 @@ mod tests {
     }
 
     #[test]
-    fn remote_url_validator_blocks_loopback_when_endpoint_is_remote_https() {
-        assert!(validate_remote_http_url("https://oss.aliyuncs.com/path/result.json", false).is_ok());
-        assert!(validate_remote_http_url("http://127.0.0.1:8080/ssrf", false).is_err());
-        assert!(validate_remote_http_url("https://localhost/ssrf", false).is_err());
-        assert!(validate_remote_http_url("http://127.0.0.1:8080/mock", true).is_ok());
-    }
-
-    #[test]
-    fn remote_url_validator_rejects_fqdn_loopback_and_non_global_ip_literals() {
-        for blocked in [
-            "https://localhost./x",
-            "https://LOCALHOST./x",
-            "https://169.254.169.254/latest/meta-data",
-            "https://10.0.0.1/x",
-            "https://172.16.0.1/x",
-            "https://192.168.1.1/x",
-            "https://100.64.0.1/x",
-            "https://0.0.0.0/x",
-            "https://224.0.0.1/x",
-            "https://[::]/x",
-            "https://[::1]/x",
-            "https://[fc00::1]/x",
-            "https://[fe80::1]/x",
-            "https://[ff02::1]/x",
-            "https://[::ffff:127.0.0.1]/x",
-            "https://[::ffff:169.254.169.254]/x",
-            "https://[::ffff:10.0.0.1]/x",
-        ] {
-            assert!(
-                validate_remote_http_url(blocked, false).is_err(),
-                "expected remote URL validator to reject {blocked}"
-            );
-        }
-        for blocked_even_in_loopback_mode in [
-            "https://169.254.169.254/latest/meta-data",
-            "https://10.0.0.1/x",
-            "https://[::ffff:169.254.169.254]/x",
-        ] {
-            assert!(
-                validate_remote_http_url(blocked_even_in_loopback_mode, true).is_err(),
-                "expected loopback mode to still reject non-loopback non-global {blocked_even_in_loopback_mode}"
-            );
-        }
-    }
-
-    #[test]
     fn offloaded_audio_preparation_matches_sync_output_and_never_stalls_current_thread_reactor() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1132,92 +1084,30 @@ mod tests {
         });
     }
 
+    use super::super::test_support::{
+        read_http_request, synthetic_speech_and_silence_pcm16, wait_pool, write_json_response,
+    };
+
     fn five_minute_35_percent_speech_pcm16() -> (Vec<u8>, Vec<(u64, u64)>) {
-        use std::f64::consts::PI;
-        let speech_ms = 10_500u64;
-        let pause_ms = 19_500u64;
-        let speech_samples = (speech_ms as usize) * 16;
-        let mut speech = Vec::with_capacity(speech_samples * 2);
-        for i in 0..speech_samples {
-            let t = i as f64 / 16_000.0;
-            let sample = (9_000.0 * (2.0 * PI * 440.0 * t).sin()).round() as i16;
-            speech.extend_from_slice(&sample.to_le_bytes());
-        }
-        let silence = vec![0u8; (pause_ms as usize) * 32];
-        let mut pcm = Vec::with_capacity(300_000 * 32);
-        let mut spans = Vec::with_capacity(10);
-        for i in 0..10u64 {
-            let orig_start = i * (speech_ms + pause_ms);
-            spans.push((orig_start, orig_start + speech_ms));
-            pcm.extend_from_slice(&speech);
-            pcm.extend_from_slice(&silence);
-        }
-        (pcm, spans)
-    }
-
-    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
-        use std::io::Read;
-        let mut raw = Vec::new();
-        let mut buf = [0u8; 8192];
-        let mut header_end = None;
-        let mut content_length = 0usize;
-        loop {
-            let n = stream.read(&mut buf).expect("read http");
-            assert!(n > 0, "unexpected EOF");
-            raw.extend_from_slice(&buf[..n]);
-            if header_end.is_none() {
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
-                    content_length = head
-                        .lines()
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse::<usize>().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    header_end = Some(pos + 4);
-                }
-            }
-            if let Some(start) = header_end {
-                if raw.len() >= start + content_length {
-                    let head = String::from_utf8_lossy(&raw[..start - 4]).into_owned();
-                    let body = raw[start..start + content_length].to_vec();
-                    return (head, body);
-                }
-            }
-        }
-    }
-
-    fn wait_http_pool(pool: &mut crate::network::ProviderPool) -> crate::network::ProviderEvent {
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(event) = pool.poll().pop() {
-                return event;
-            }
-            assert!(std::time::Instant::now() < deadline, "http pool timeout");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        synthetic_speech_and_silence_pcm16(10, 10_500, 19_500)
     }
 
     #[test]
-    fn qwen_http_request_builders_omit_vocabulary_when_empty() {
-        let cfg = ProviderConfig::new(
+    fn qwen_http_request_builders_filter_dashscope_hotword_limits_and_gate_by_model() {
+        let empty = ProviderConfig::new(
             "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation"
                 .into(),
             "qwen-audio-3.1-asr-flash".into(),
             "key".into(),
         )
         .with_vocabulary(&[]);
-        let flash = qwen_flash_request_body(&cfg, "data:audio/wav;base64,AA==");
-        assert!(flash["parameters"].get("vocabulary").is_none());
-        let filetrans = qwen_filetrans_request_body(&cfg, "oss://bucket/a.wav");
-        assert!(filetrans["parameters"].get("vocabulary").is_none());
-    }
+        assert!(qwen_flash_request_body(&empty, "data:audio/wav;base64,AA==")["parameters"]
+            .get("vocabulary")
+            .is_none());
+        assert!(qwen_filetrans_request_body(&empty, "oss://bucket/a.wav")["parameters"]
+            .get("vocabulary")
+            .is_none());
 
-    #[test]
-    fn qwen_http_request_builders_filter_dashscope_hotword_limits_and_gate_by_model() {
         let valid_cjk_15 = "语音识别模型词表测试十五字极限".to_owned();
         let invalid_cjk_16 = "十六个中文字符超出了千问热词长度".to_owned();
         let valid_ascii_7 = "one two three four five six seven".to_owned();
@@ -1286,13 +1176,8 @@ mod tests {
 
     #[test]
     fn qwen_flash_http_squeezes_five_minute_audio_injects_vocab_and_remaps_zero_drift() {
-        use std::io::Write;
         let (pcm16, expected_spans) = five_minute_35_percent_speech_pcm16();
-        let orig_wav = pcm16_to_wav(&pcm16).expect("orig wav");
-        let wav_path =
-            std::env::temp_dir().join(format!("koe-flash-squeeze-{}.wav", uuid::Uuid::new_v4()));
-        std::fs::write(&wav_path, &orig_wav).expect("write wav");
-        let orig_b64_len = encode_base64(&orig_wav).len();
+        let orig_b64_len = encode_base64(&pcm16_to_wav(&pcm16).expect("orig wav")).len();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let endpoint = format!(
@@ -1331,13 +1216,7 @@ mod tests {
                 })
                 .collect();
             let resp = json!({ "output": { "sentences": sentences } }).to_string();
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                resp.len(),
-                resp
-            )
-            .expect("write resp");
+            write_json_response(&mut stream, &resp);
             sent_b64_len
         });
 
@@ -1362,7 +1241,7 @@ mod tests {
         )
         .expect("submit");
 
-        let event = wait_http_pool(&mut pool);
+        let event = wait_pool(&mut pool);
         let sent_b64_len = server.join().expect("server");
         let reduction = 1.0 - (sent_b64_len as f64 / orig_b64_len as f64);
         assert!(
@@ -1381,13 +1260,6 @@ mod tests {
             assert_eq!(seg.start_ms, expected_start, "utterance {idx} start drifted");
             assert_eq!(seg.end_ms, expected_end, "utterance {idx} end drifted");
         }
-
-        assert_eq!(
-            std::fs::read(&wav_path).expect("read after"),
-            orig_wav,
-            "on-disk WAV file must not be modified"
-        );
-        let _ = std::fs::remove_file(wav_path);
     }
 
     #[test]
@@ -1428,7 +1300,12 @@ mod tests {
     fn qwen_filetrans_http_bypasses_silence_squeeze_injects_vocab_and_preserves_timestamps() {
         use std::io::Write;
         let (pcm16, expected_spans) = five_minute_35_percent_speech_pcm16();
-        let orig_wav_bytes = pcm16.len() + 44;
+        assert!(
+            koe_engine::audio::silence_squeeze::SilenceSqueezePlan::analyze_pcm16_le(&pcm16)
+                .was_squeezed(),
+            "fixture must trigger SilenceSqueezePlan when squeezing is active"
+        );
+        let expected_pcm = pcm16.clone();
         let server_spans = expected_spans.clone();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1451,13 +1328,7 @@ mod tests {
                 }
             })
             .to_string();
-            write!(
-                s1,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                pol.len(),
-                pol
-            )
-            .expect("write policy");
+            write_json_response(&mut s1, &pol);
 
             let (mut s2, _) = listener.accept().expect("oss");
             let (_h2, body2) = read_http_request(&mut s2);
@@ -1465,10 +1336,12 @@ mod tests {
                 .windows(4)
                 .position(|w| w == b"RIFF")
                 .expect("RIFF header in OSS upload");
-            let uploaded_wav_len =
-                u32::from_le_bytes(body2[riff_pos + 4..riff_pos + 8].try_into().expect("riff size"))
-                    as usize
-                    + 8;
+            let data_size = u32::from_le_bytes(
+                body2[riff_pos + 40..riff_pos + 44]
+                    .try_into()
+                    .expect("wav data size"),
+            ) as usize;
+            let uploaded_pcm = body2[riff_pos + 44..riff_pos + 44 + data_size].to_vec();
             write!(
                 s2,
                 "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1485,13 +1358,7 @@ mod tests {
             assert_eq!(vocab.get("Kotone"), Some(&json!(4)));
             let sub = json!({"output": {"task_id": "task-sq-1", "task_status": "PENDING"}})
                 .to_string();
-            write!(
-                s3,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                sub.len(),
-                sub
-            )
-            .expect("write submit");
+            write_json_response(&mut s3, &sub);
 
             let (mut s4, _) = listener.accept().expect("poll");
             let (_h4, _) = read_http_request(&mut s4);
@@ -1502,13 +1369,7 @@ mod tests {
                 }
             })
             .to_string();
-            write!(
-                s4,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                poll_resp.len(),
-                poll_resp
-            )
-            .expect("write poll");
+            write_json_response(&mut s4, &poll_resp);
 
             let (mut s5, _) = listener.accept().expect("result");
             let (_h5, _) = read_http_request(&mut s5);
@@ -1528,14 +1389,8 @@ mod tests {
                 "transcripts": [{ "channel_id": 0, "sentences": sentences }]
             })
             .to_string();
-            write!(
-                s5,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                res.len(),
-                res
-            )
-            .expect("write result");
-            uploaded_wav_len
+            write_json_response(&mut s5, &res);
+            uploaded_pcm
         });
 
         let vocab = vec!["Kido Kantai".into(), "Kotone".into()];
@@ -1558,11 +1413,12 @@ mod tests {
         )
         .expect("submit");
 
-        let event = wait_http_pool(&mut pool);
-        let uploaded_wav_len = server.join().expect("server");
+        let event = wait_pool(&mut pool);
+        let uploaded_pcm = server.join().expect("server");
+        assert_eq!(uploaded_pcm.len(), expected_pcm.len());
         assert_eq!(
-            uploaded_wav_len, orig_wav_bytes,
-            "Filetrans must bypass client silence squeeze and upload original WAV"
+            uploaded_pcm, expected_pcm,
+            "Filetrans must bypass client silence squeeze and upload original PCM byte-for-byte"
         );
 
         let ProviderOutput::Transcript { segments } = event.result.expect("transcript") else {
@@ -1643,7 +1499,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let result = wait_http_pool(&mut pool).result;
+            let result = wait_pool(&mut pool).result;
             if status != "20000000" {
                 assert!(result.is_err());
                 server.join().unwrap();

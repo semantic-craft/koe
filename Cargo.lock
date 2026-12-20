@@ -700,6 +700,7 @@ dependencies = [
  "koe-client-services",
  "koe-engine",
  "koe-opus",
+ "koe-runtime",
  "libc",
  "ring",
  "rustls",

@@ -1,9 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 use std::time::Instant;
 
 use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
@@ -18,53 +20,13 @@ use koe_engine::product::{
     AnalysisStage, AnalysisState, ProductError, ProductWorkspace, RecordMode, RecordOrigin,
     SearchScope, SourceRef, TranscriptFinal,
 };
+use support::{insert, reset_to_legacy_json, source};
 
-struct Directory(PathBuf);
-
+struct Directory;
 impl Directory {
-    fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "koe-store-index-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn open(&self) -> ProductStore {
-        ProductStore::open(&self.0).unwrap()
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn reset_to_legacy_json(dir: &Path, json: &str) {
-    for name in [
-        WORKSPACE_DB_FILE,
-        "workspace.db-wal",
-        "workspace.db-shm",
-        LEGACY_WORKSPACE_BACKUP_FILE,
-    ] {
-        let _ = fs::remove_file(dir.join(name));
-    }
-    fs::write(dir.join(PRODUCT_WORKSPACE_FILE), json).unwrap();
-}
-
-fn insert(workspace: &mut ProductWorkspace, id: &str) -> Result<(), ProductError> {
-    workspace.insert_record(id.into(), id.into(), RecordOrigin::Note, 0, 100, 0)?;
-    Ok(())
-}
-
-fn source(id: &str) -> SourceRef {
-    SourceRef {
-        record_id: id.into(),
-        segment_id: SegmentId::new(1).unwrap(),
+    #[allow(clippy::new_ret_no_self)]
+    fn new() -> support::Directory {
+        support::Directory::new("koe-store-index")
     }
 }
 
@@ -75,7 +37,7 @@ fn replace(store: &mut ProductStore, text: &str) -> Result<(), StoreError> {
     })
 }
 
-fn seed(dir: &Directory) -> ProductStore {
+fn seed(dir: &support::Directory) -> ProductStore {
     let mut store = dir.open();
     store
         .transact(|workspace| {
@@ -554,13 +516,13 @@ fn chinese_unigram_bigram_boundary_camelcase_stem_stop_pair_and_hostile_fts5_que
 }
 
 #[test]
-fn existing_periodic_wage_ratio_minutes_migrate_and_reopen_cleanly() {
-    assert_existing_ratio_minutes_migrate_cleanly("按工资的 15% 这一比例逐月缴纳");
-}
-
-#[test]
-fn existing_ticket_reimbursement_minutes_migrate_and_reopen_cleanly() {
-    assert_existing_ratio_minutes_migrate_cleanly("按票价的80%计算机票报销金额，随工资发放。");
+fn existing_ratio_minutes_migrate_and_reopen_cleanly() {
+    for text in [
+        "按工资的 15% 这一比例逐月缴纳",
+        "按票价的80%计算机票报销金额，随工资发放。",
+    ] {
+        assert_existing_ratio_minutes_migrate_cleanly(text);
+    }
 }
 
 fn assert_existing_ratio_minutes_migrate_cleanly(text: &str) {
@@ -1476,87 +1438,63 @@ fn resolve_live_source_uses_pk_lookup_without_hydrating_lru_cache() {
 
 #[test]
 fn open_rejects_record_minutes_presence_and_segment_count_mismatch() {
-    let missing_minutes_dir = Directory::new();
-    {
-        let mut store = missing_minutes_dir.open();
-        store
-            .transact_record("sum-rec", |w| {
-                insert(w, "sum-rec")?;
-                w.append_transcript("sum-rec", "alpha decision", 0, 1_000, "manual")?;
-                let key = w.begin_analysis("sum-rec", AnalysisStage::Summarizing)?;
-                let spine = w.record("sum-rec").unwrap().aggregate.spine.clone();
-                let minutes = parse_meeting_minutes_json(
-                    r#"{"schemaVersion":2,"title":"sum-rec","overview":"alpha decision","topics":[{"text":"alpha","summary":"alpha decision","sources":["S1"]}],"decisions":[{"text":"alpha decision","sources":["S1"]}],"actions":[],"questions":[],"terms":[],"reviewItems":[]}"#,
-                    &spine,
-                )
-                .unwrap();
-                w.complete_summary(&key, minutes)?;
-                Ok(())
-            })
-            .unwrap();
-    }
-    {
-        let conn = rusqlite::Connection::open(missing_minutes_dir.0.join(WORKSPACE_DB_FILE)).unwrap();
-        conn.execute("DELETE FROM record_minutes WHERE record_id = 'sum-rec'", [])
-            .unwrap();
-    }
-    let err = ProductStore::open(&missing_minutes_dir.0).unwrap_err();
-    assert!(
-        matches!(err, StoreError::InvalidData(ref msg) if msg.contains("record_minutes")),
-        "expected record_minutes presence mismatch error, got {err:?}"
-    );
-
-    let extra_minutes_dir = Directory::new();
-    {
-        let mut store = extra_minutes_dir.open();
-        store
-            .transact_record("plain-rec", |w| {
-                insert(w, "plain-rec")?;
-                w.append_transcript("plain-rec", "plain utterance", 0, 1_000, "manual")?;
-                Ok(())
-            })
-            .unwrap();
-    }
-    {
-        let conn = rusqlite::Connection::open(extra_minutes_dir.0.join(WORKSPACE_DB_FILE)).unwrap();
-        conn.execute(
+    let cases: &[(&str, &str, bool, &str, &str)] = &[
+        (
+            "sum-rec",
+            "missing record_minutes",
+            true,
+            "DELETE FROM record_minutes WHERE record_id = 'sum-rec'",
+            "record_minutes",
+        ),
+        (
+            "plain-rec",
+            "unexpected record_minutes",
+            false,
             "INSERT INTO record_minutes (record_id, minutes_json) VALUES ('plain-rec', '{}')",
-            [],
-        )
-        .unwrap();
-    }
-    let err = ProductStore::open(&extra_minutes_dir.0).unwrap_err();
-    assert!(
-        matches!(err, StoreError::InvalidData(ref msg) if msg.contains("record_minutes")),
-        "expected unexpected record_minutes mismatch error, got {err:?}"
-    );
-
-    let seg_mismatch_dir = Directory::new();
-    {
-        let mut store = seg_mismatch_dir.open();
-        store
-            .transact_record("seg-rec", |w| {
-                insert(w, "seg-rec")?;
-                w.append_transcript("seg-rec", "first line", 0, 500, "manual")?;
-                w.append_transcript("seg-rec", "second line", 500, 1_000, "manual")?;
-                w.trash_record("seg-rec", 2_000)?;
-                Ok(())
-            })
-            .unwrap();
-    }
-    {
-        let conn = rusqlite::Connection::open(seg_mismatch_dir.0.join(WORKSPACE_DB_FILE)).unwrap();
-        conn.execute(
+            "record_minutes",
+        ),
+        (
+            "seg-rec",
+            "record_segments count mismatch",
+            false,
             "DELETE FROM record_segments WHERE record_id = 'seg-rec' AND segment_id = 2",
-            [],
-        )
-        .unwrap();
+            "record_segments",
+        ),
+    ];
+    for &(id, label, with_minutes, tamper_sql, expected_substr) in cases {
+        let dir = Directory::new();
+        {
+            let mut store = dir.open();
+            store
+                .transact_record(id, |w| {
+                    insert(w, id)?;
+                    w.append_transcript(id, "alpha decision", 0, 500, "manual")?;
+                    if with_minutes {
+                        let key = w.begin_analysis(id, AnalysisStage::Summarizing)?;
+                        let spine = w.record(id).unwrap().aggregate.spine.clone();
+                        let minutes = parse_meeting_minutes_json(
+                            r#"{"schemaVersion":2,"title":"sum-rec","overview":"alpha decision","topics":[{"text":"alpha","summary":"alpha decision","sources":["S1"]}],"decisions":[{"text":"alpha decision","sources":["S1"]}],"actions":[],"questions":[],"terms":[],"reviewItems":[]}"#,
+                            &spine,
+                        )
+                        .unwrap();
+                        w.complete_summary(&key, minutes)?;
+                    } else if id == "seg-rec" {
+                        w.append_transcript(id, "second line", 500, 1_000, "manual")?;
+                        w.trash_record(id, 2_000)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let conn = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        conn.execute(tamper_sql, []).unwrap();
+        drop(conn);
+        let err = ProductStore::open(&dir.0).unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidData(ref msg) if msg.contains(expected_substr)),
+            "expected {label} error containing {expected_substr}, got {err:?}"
+        );
     }
-    let err = ProductStore::open(&seg_mismatch_dir.0).unwrap_err();
-    assert!(
-        matches!(err, StoreError::InvalidData(ref msg) if msg.contains("record_segments")),
-        "expected record_segments count mismatch error, got {err:?}"
-    );
 }
 
 #[test]

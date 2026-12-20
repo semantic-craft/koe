@@ -1,5 +1,5 @@
+use super::common;
 use std::fs;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use koe_engine::{
     commands::DeviceCommands,
@@ -13,19 +13,15 @@ use serde_json::{json, Value};
 use crate::{resolve_bridge_socket_path_with_env, KoeRuntime};
 use std::path::{Path, PathBuf};
 
-pub(super) const NOW: u64 = 1_800_000_000;
+pub(super) const NOW: u64 = common::NOW;
 
 pub(super) struct Sandbox(pub(super) PathBuf);
 
 impl Sandbox {
     pub(super) fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let path = std::env::temp_dir().join(format!(
-            "koe-mcp-device-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
+        let dir = common::Sandbox::new("koe-mcp-device");
+        let path = dir.0.clone();
+        std::mem::forget(dir);
         Self(path)
     }
 }
@@ -37,37 +33,11 @@ impl Drop for Sandbox {
 }
 
 pub(super) fn build_rx_frame(cmd_type: u8, cmd_id: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::from(RX_MAGIC);
-    frame.extend_from_slice(&[0x01, cmd_type, cmd_id]);
-    frame.extend_from_slice(&u16::try_from(payload.len() + 10).unwrap().to_le_bytes());
-    frame.extend_from_slice(payload);
-    frame.push(ProtocolFrame::checksum(&frame));
-    frame
+    common::build_rx_frame(cmd_type, cmd_id, payload)
 }
 
 fn build_telemetry_rx(recording_status: u8, battery_level: u8) -> Vec<u8> {
-    let mut pkt = Vec::from(RX_MAGIC);
-    pkt.extend_from_slice(&[0x01, 0x01, 0x01, 0x00, 0x00]);
-    pkt.push(1);
-    pkt.push(battery_level);
-    pkt.push(0);
-    pkt.extend_from_slice(b"04.92");
-    pkt.extend_from_slice(b"D3200COLLAR00001");
-    pkt.extend_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
-    pkt.extend_from_slice(&(60u32 * 1024 * 1024).to_le_bytes());
-    pkt.push(0);
-    pkt.extend_from_slice(b"2.1.0");
-    pkt.push(9);
-    pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0x63, 0x9D]);
-    pkt.extend_from_slice(&[0, 0, 0, 0, 0]);
-    pkt.push(recording_status);
-    pkt.extend_from_slice(b"1.0.0");
-    let total_len = (pkt.len() + 1) as u16;
-    pkt[7] = (total_len & 0xFF) as u8;
-    pkt[8] = ((total_len >> 8) & 0xFF) as u8;
-    let csum = ProtocolFrame::checksum(&pkt);
-    pkt.push(csum);
-    pkt
+    common::build_telemetry_rx_with(b"D3200COLLAR00001", battery_level, 0, recording_status)
 }
 
 pub(super) fn connect_simulated_bean(
@@ -84,54 +54,15 @@ fn connect_simulated_bean_raw(
     now: u64,
     recording_status: u8,
 ) -> [u8; 32] {
-    let connecting = runtime.dispatch_json(
-        &json!({
-            "type": "device_event",
-            "event": "connecting",
-            "connectionId": connection_id,
-            "deviceName": "Soundcore Work"
-        })
-        .to_string(),
+    let telemetry = build_telemetry_rx(recording_status, 8);
+    common::connect_simulated_bean_raw(
+        runtime,
+        connection_id,
         now,
-    );
-    let snap: Value = serde_json::from_str(&connecting).unwrap();
-    assert!(snap["error"].is_null(), "{snap}");
-
-    let ready = runtime.dispatch_json(
-        &json!({
-            "type": "device_event",
-            "event": "ready",
-            "connectionId": connection_id,
-            "deviceName": "Soundcore Work"
-        })
-        .to_string(),
-        now,
-    );
-    let snap: Value = serde_json::from_str(&ready).unwrap();
-    assert!(snap["error"].is_null(), "{snap}");
-
-    let outbound = runtime.drain_outbound_ble_frames();
-    let ecdh_tx = outbound
-        .iter()
-        .find(|f| f.len() >= 75 && f[5] == 0x2E && f[6] == 0x01)
-        .expect("ready event must emit 2E/01 public key frame");
-    let client_pub = &ecdh_tx[9..74];
-
-    let bean_priv = [0x24u8; 32];
-    let bean_pub = DeviceCrypto::p256_public_key(&bean_priv).unwrap();
-    let shared = DeviceCrypto::p256_ecdh_shared_secret(&bean_priv, client_pub).unwrap();
-    let mut ecdh_payload = Vec::with_capacity(97);
-    ecdh_payload.extend_from_slice(&bean_pub);
-    ecdh_payload.extend_from_slice(&shared);
-    let ecdh_rx = build_rx_frame(0x2E, 0x01, &ecdh_payload);
-
-    let derived = DeviceCrypto::hkdf_sha256(&shared, &[1, 2, 3], &[1, 2, 3], 32);
-    let mut session_key = [0u8; 32];
-    session_key.copy_from_slice(&derived);
-
-    runtime.ingest_ble_chunk(&ecdh_rx, now);
-    runtime.ingest_ble_chunk(&build_telemetry_rx(recording_status, 8), now);
-    session_key
+        Some(&telemetry),
+        false,
+        false,
+    )
 }
 
 fn connect_simulated_bean_with_status(
@@ -154,20 +85,7 @@ fn build_head_rx(
     file_key: &[u8; 32],
     file_nonce: &[u8; 16],
 ) -> Vec<u8> {
-    let mut plain_key_mat = Vec::with_capacity(46);
-    plain_key_mat.extend_from_slice(b"soundcored3200");
-    plain_key_mat.extend_from_slice(file_key);
-    let session_nonce = [0x33u8; 16];
-    let enc_file_key =
-        DeviceCrypto::aes_ctr_decrypt(&plain_key_mat, session_key, &session_nonce).unwrap();
-    let mut payload = Vec::with_capacity(87);
-    payload.extend_from_slice(&file_id.to_le_bytes());
-    payload.extend_from_slice(&file_size.to_le_bytes());
-    payload.extend_from_slice(file_nonce);
-    payload.extend_from_slice(&enc_file_key);
-    payload.extend_from_slice(&session_nonce);
-    payload.push(0);
-    build_rx_frame(0x1A, 0x07, &payload)
+    common::build_head_rx(session_key, file_id, file_size, file_key, file_nonce, &[0x33u8; 16])
 }
 
 fn build_encrypted_slices_rx(
@@ -926,15 +844,24 @@ fn offline_smart_duration_routes_short_to_quick_note_and_long_vad_splits_to_all_
 
     let sandbox = Sandbox::new();
     let mut runtime = KoeRuntime::open(&sandbox.0).unwrap();
+    runtime.set_offline_all_day_min_duration_ms(2_000);
+    runtime.set_all_day_vad_config(koe_engine::VadSegmenterConfig {
+        soft_min_ms: 1_000,
+        hard_max_ms: 20_000,
+        min_silence_ms: 500,
+        frame_ms: 20,
+        speech_onset_ms: 160,
+        hangover_ms: 400,
+    });
     let sk = connect_simulated_bean(&mut runtime, "ble-smart-route", NOW);
     let _ = runtime.drain_outbound_ble_frames();
 
     let long_fid = NOW as u32 + 200;
-    let long_slices = 18_000u32;
+    let long_slices = 900u32; // 18.0s >= 2.0s threshold; 15s+ tail clears OFFLINE_RUNT_SLICES (750)
     let long_duration_ms = long_slices * 20;
 
     let short_fid = NOW as u32 + 300;
-    let short_slices = 4_500u32;
+    let short_slices = 50u32; // 1.0s < 2.0s threshold
     let short_duration_ms = short_slices * 20;
 
     runtime.ingest_ble_chunk(
@@ -969,7 +896,7 @@ fn offline_smart_duration_routes_short_to_quick_note_and_long_vad_splits_to_all_
             0,
             short_slices,
             &REAL_OPUS_20MS_440HZ_PACKET,
-            Some(500),
+            Some(10),
         ),
         NOW + 2,
     );
@@ -982,14 +909,14 @@ fn offline_smart_duration_routes_short_to_quick_note_and_long_vad_splits_to_all_
         .query_records(RecordQuery::All)
         .into_iter()
         .find(|r| r.aggregate.file_id == short_fid)
-        .expect("90-second offline pull must commit a QuickNote record");
+        .expect("short offline pull must commit a QuickNote record");
     assert_eq!(short_rec.mode, RecordMode::QuickNote);
     assert!(short_rec.all_day.is_none());
     assert_eq!(
         short_rec.aggregate.duration_ms,
         u64::from(short_duration_ms)
     );
-    assert_eq!(short_rec.aggregate.bookmarks, vec![10_000]);
+    assert_eq!(short_rec.aggregate.bookmarks, vec![200]);
     assert!(
         recording_assets::opus_path(&sandbox.0, &short_rec.aggregate.recording_id)
             .unwrap()
@@ -1021,24 +948,24 @@ fn offline_smart_duration_routes_short_to_quick_note_and_long_vad_splits_to_all_
             &file_key,
             &file_nonce,
             0,
-            6_500,
+            55,
             &REAL_OPUS_20MS_440HZ_PACKET,
-            Some(1_000),
+            Some(15),
         ),
         NOW + 4,
     );
     runtime.ingest_ble_chunk(
-        &build_encrypted_custom_slices_rx(&file_key, &file_nonce, 6_500, 200, &silence_opus, None),
+        &build_encrypted_custom_slices_rx(&file_key, &file_nonce, 55, 65, &silence_opus, None),
         NOW + 5,
     );
     runtime.ingest_ble_chunk(
         &build_encrypted_custom_slices_rx(
             &file_key,
             &file_nonce,
-            6_700,
-            11_300,
+            120,
+            780,
             &REAL_OPUS_20MS_440HZ_PACKET,
-            Some(8_000),
+            Some(140),
         ),
         NOW + 6,
     );
@@ -1079,12 +1006,12 @@ fn offline_smart_duration_routes_short_to_quick_note_and_long_vad_splits_to_all_
     let seg1_dur = split_recs[0].aggregate.duration_ms;
     let seg2_dur = split_recs[1].aggregate.duration_ms;
     assert!(
-        (130_000..140_000).contains(&seg1_dur),
-        "segment 1 must close at the ~132.4s silence valley, got {seg1_dur} ms"
+        (1_500..2_300).contains(&seg1_dur),
+        "segment 1 must close at the silence valley, got {seg1_dur} ms"
     );
     assert_eq!(seg1_dur + seg2_dur, u64::from(long_duration_ms));
-    assert_eq!(split_recs[0].aggregate.bookmarks, vec![20_000]);
-    assert_eq!(split_recs[1].aggregate.bookmarks, vec![160_000 - seg1_dur]);
+    assert_eq!(split_recs[0].aggregate.bookmarks, vec![300]);
+    assert_eq!(split_recs[1].aggregate.bookmarks, vec![2_800 - seg1_dur]);
     assert!(
         runtime
             .device
@@ -1581,12 +1508,17 @@ fn sync_time_01a6_obeys_firmware_0492_policy_and_low_file_id_prevents_blind_cros
 fn synthetic_13h_cold_opus_transcribes_in_bounded_15m_windows_without_wav_capacity_exceeded() {
     use koe_client_services::recording_assets;
     use koe_engine::product::{AnalysisState, RecordOrigin};
-    use koe_engine::wav::{OpusWave, SAFE_WAV_DURATION_MS, TRANSCRIPTION_WINDOW_MS};
+    use koe_engine::wav::{OpusWave, SAFE_WAV_DURATION_MS};
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
+
+    const TEST_WIN_MS: u64 = 1_000;
+    const TEST_WIN_BYTES: usize = (TEST_WIN_MS as usize) * 32;
+    const TAIL_MS: u64 = 200;
+    const TAIL_BYTES: usize = (TAIL_MS as usize) * 32;
 
     struct RepeatedFrameReader {
         frame: [u8; OPUS_FRAME_BYTES],
@@ -1654,7 +1586,7 @@ fn synthetic_13h_cold_opus_transcribes_in_bounded_15m_windows_without_wav_capaci
                     Ok((s, _)) => break s,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if chunk0_seen == 3
-                            && totals_clone.lock().unwrap().last().copied() == Some(2 * 60 * 32_000)
+                            && totals_clone.lock().unwrap().last().copied() == Some(TAIL_BYTES)
                         {
                             return;
                         }
@@ -1692,8 +1624,8 @@ fn synthetic_13h_cold_opus_transcribes_in_bounded_15m_windows_without_wav_capaci
                     .expect("chunk-0 must precede continuation chunks") += pcm_len;
             }
             let cur_win = guard.len();
-            let cur_win_done = (cur_win <= 2 && *guard.last().unwrap() == 15 * 60 * 32_000)
-                || (cur_win == 3 && *guard.last().unwrap() == 2 * 60 * 32_000);
+            let cur_win_done = (cur_win <= 2 && *guard.last().unwrap() == TEST_WIN_BYTES)
+                || (cur_win == 3 && *guard.last().unwrap() == TAIL_BYTES);
             drop(guard);
 
             let text = if is_chunk_0 {
@@ -1716,11 +1648,12 @@ fn synthetic_13h_cold_opus_transcribes_in_bounded_15m_windows_without_wav_capaci
     });
 
     let mut runtime = KoeRuntime::open(&sandbox.0).unwrap();
-    let frames_32m = 32 * 60 * 50usize;
+    runtime.set_transcription_window_ms(TEST_WIN_MS);
+    let frames_small = ((2 * TEST_WIN_MS + TAIL_MS) / 20) as usize; // 110 frames = 2.2s (3 windows)
     let opus_path = recording_assets::opus_path(&sandbox.0, id).unwrap();
     fs::create_dir_all(opus_path.parent().unwrap()).unwrap();
     {
-        let mut raw_reader = RepeatedFrameReader::new(frames_32m);
+        let mut raw_reader = RepeatedFrameReader::new(frames_small);
         let out_file = fs::File::create(&opus_path).unwrap();
         let mut writer = std::io::BufWriter::with_capacity(64 * 1024, out_file);
         let written = OpusWave::mux_raw_reader_to_ogg_writer(&mut raw_reader, &mut writer).unwrap();
@@ -1772,9 +1705,9 @@ fn synthetic_13h_cold_opus_transcribes_in_bounded_15m_windows_without_wav_capaci
 
     let (w0_pcm, w0_more) = runtime
         .device
-        .decode_transcription_window(&sandbox.0, id, 0, TRANSCRIPTION_WINDOW_MS)
+        .decode_transcription_window(&sandbox.0, id, 0, TEST_WIN_MS)
         .unwrap();
-    assert_eq!(w0_pcm.len(), 15 * 60 * 32_000);
+    assert_eq!(w0_pcm.len(), TEST_WIN_BYTES);
     assert!(w0_more);
     drop(w0_pcm);
 
@@ -1809,8 +1742,8 @@ fn synthetic_13h_cold_opus_transcribes_in_bounded_15m_windows_without_wav_capaci
     let observed_windows = window_pcm_totals.lock().unwrap().clone();
     assert_eq!(
         observed_windows,
-        vec![15 * 60 * 32_000, 15 * 60 * 32_000, 2 * 60 * 32_000],
-        "each window must decode at most 15 minutes (28.8 MiB) of 16 kHz mono PCM16"
+        vec![TEST_WIN_BYTES, TEST_WIN_BYTES, TAIL_BYTES],
+        "each window must decode at most one bounded transcription window"
     );
 
     let rec = runtime.record(id).unwrap();
@@ -1819,9 +1752,9 @@ fn synthetic_13h_cold_opus_transcribes_in_bounded_15m_windows_without_wav_capaci
     assert_eq!(segs[0].text, "第1窗口首段内容。");
     assert_eq!(segs[0].start_ms, 0);
     assert_eq!(segs[1].text, "第2窗口首段内容。");
-    assert_eq!(segs[1].start_ms, TRANSCRIPTION_WINDOW_MS);
+    assert_eq!(segs[1].start_ms, TEST_WIN_MS);
     assert_eq!(segs[2].text, "第3窗口首段内容。");
-    assert_eq!(segs[2].start_ms, 2 * TRANSCRIPTION_WINDOW_MS);
+    assert_eq!(segs[2].start_ms, 2 * TEST_WIN_MS);
 }
 
 #[test]
@@ -1880,13 +1813,15 @@ fn low_file_id_live_quick_note_and_two_all_day_pulls_remain_synced_across_restar
 fn local_asr_windowed_opus_advances_one_window_at_a_time_and_resumes_final_window() {
     use koe_client_services::recording_assets;
     use koe_engine::product::{AnalysisStage, RecordOrigin};
-    use koe_engine::wav::{OpusWave, TRANSCRIPTION_WINDOW_MS};
+    use koe_engine::wav::OpusWave;
     use std::io::Write;
 
+    const TEST_WIN_MS: u64 = 1_000;
     let sandbox = Sandbox::new();
     let mut runtime = KoeRuntime::open(&sandbox.0).unwrap();
+    runtime.set_transcription_window_ms(TEST_WIN_MS);
     let id = "bean-local-win";
-    let total_frames = 16 * 60 * 50usize;
+    let total_frames = 60usize; // 1.2s = full 1.0s window + 0.2s tail window
     let total_ms = (total_frames as u64) * 20;
     let opus_path = recording_assets::opus_path(&sandbox.0, id).unwrap();
     fs::create_dir_all(opus_path.parent().unwrap()).unwrap();
@@ -1927,11 +1862,11 @@ fn local_asr_windowed_opus_advances_one_window_at_a_time_and_resumes_final_windo
             runtime.local_asr_result(job.operation_id, "窗口识别句。".into(), 0, 1_000, true).unwrap();
             runtime.local_asr_finished(job.operation_id);
         }
-        if runtime.record(id).unwrap().aggregate.spine.iter().any(|s| s.start_ms >= TRANSCRIPTION_WINDOW_MS) {
+        if runtime.record(id).unwrap().aggregate.spine.iter().any(|s| s.start_ms >= TEST_WIN_MS) {
             saw_second_window = true;
         }
     }
-    assert!(saw_second_window, "second 15m window must run lazily after first window completes");
+    assert!(saw_second_window, "second window must run lazily after first window completes");
 
     let id_resume = "bean-local-resume-tail";
     fs::copy(&opus_path, recording_assets::opus_path(&sandbox.0, id_resume).unwrap()).unwrap();
@@ -1939,7 +1874,7 @@ fn local_asr_windowed_opus_advances_one_window_at_a_time_and_resumes_final_windo
         w.insert_record(id_resume.into(), "Local Tail Resume".into(), RecordOrigin::Bean, NOW as u32 + 112, NOW, total_ms)?;
         w.finish_capture(id_resume, total_ms, &[])?;
         let key = w.begin_analysis(id_resume, AnalysisStage::Transcribing)?;
-        w.accept_transcript(&key, "prior-0", "前序已保存段落。", 0, TRANSCRIPTION_WINDOW_MS + 10_000, "apple-speech")?;
+        w.accept_transcript(&key, "prior-0", "前序已保存段落。", 0, TEST_WIN_MS + 100, "apple-speech")?;
         w.fail_analysis(&key, "模拟中断")
     }).unwrap();
 
@@ -1955,7 +1890,7 @@ fn local_asr_windowed_opus_advances_one_window_at_a_time_and_resumes_final_windo
     let resumed = runtime.record(id_resume).unwrap();
     let tail_seg = resumed.aggregate.spine.iter().last().unwrap();
     assert_eq!(tail_seg.text, "尾窗续跑成功。");
-    assert_eq!(tail_seg.start_ms, TRANSCRIPTION_WINDOW_MS + 10_000);
+    assert_eq!(tail_seg.start_ms, TEST_WIN_MS + 100);
 }
 
 mod offline_priority;

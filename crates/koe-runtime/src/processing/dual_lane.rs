@@ -261,7 +261,7 @@ impl KoeRuntime {
         // Before window checkpoints, completed local batches only persisted their finals.
         // Subtract the lane origin before locating the window, even for a late-starting mic.
         let record = self.store.try_record(header.id())?.ok_or("记录不存在")?;
-        let window = super::TRANSCRIPTION_WINDOW_MS;
+        let window = self.processing.effective_transcription_window_ms();
         Ok(record
             .transcript_through_last_completion()
             .filter(|s| matches!(s.provider.as_str(), "apple-speech" | "downloaded-speech"))
@@ -283,12 +283,13 @@ impl KoeRuntime {
     ) -> Result<bool, super::StartError> {
         let mut tracks = Vec::with_capacity(specs.len());
         let mut has_more = false;
+        let window_ms = self.processing.effective_transcription_window_ms();
         for spec in specs {
             let (pcm, more) = self.device.decode_transcription_window(
                 &self.root,
                 &spec.asset_id,
                 start_ms,
-                super::TRANSCRIPTION_WINDOW_MS,
+                window_ms,
             )?;
             has_more |= more;
             if !pcm.is_empty() {
@@ -307,7 +308,7 @@ impl KoeRuntime {
         if has_more {
             self.processing.set_local_opus_window(
                 id.to_owned(),
-                start_ms.saturating_add(super::TRANSCRIPTION_WINDOW_MS),
+                start_ms.saturating_add(window_ms),
             );
         }
         Ok(true)

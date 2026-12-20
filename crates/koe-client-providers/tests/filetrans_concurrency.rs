@@ -1,75 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use koe_client_providers::{
-    AsrTransportMode, ProviderConfig, ProviderEvent, ProviderLane, ProviderOutput, ProviderPool,
-    ProviderRequest, ProviderTask, MAX_AUDIO_CONCURRENCY,
+    AsrTransportMode, ProviderConfig, ProviderLane, ProviderOutput, ProviderPool, ProviderRequest,
+    ProviderTask, MAX_AUDIO_CONCURRENCY,
 };
 use serde_json::json;
-
-fn read_http_request(stream: &mut TcpStream) -> (String, Vec<u8>) {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 8192];
-    let mut header_end = None;
-    let mut content_length = 0usize;
-    loop {
-        let n = stream.read(&mut buf).unwrap();
-        assert!(n > 0, "unexpected EOF while reading HTTP request");
-        raw.extend_from_slice(&buf[..n]);
-        if header_end.is_none() {
-            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
-                content_length = head
-                    .lines()
-                    .find_map(|line| {
-                        let (k, v) = line.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse::<usize>().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                header_end = Some(pos + 4);
-            }
-        }
-        if let Some(start) = header_end {
-            if raw.len() >= start + content_length {
-                let head = String::from_utf8_lossy(&raw[..start - 4]).into_owned();
-                let body = raw[start..start + content_length].to_vec();
-                return (head, body);
-            }
-        }
-    }
-}
-
-fn write_json_response(stream: &mut TcpStream, body: &str) {
-    let _ = write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    let _ = stream.flush();
-}
-
-fn wait_event(pool: &mut ProviderPool) -> ProviderEvent {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(event) = pool.poll().pop() {
-            return event;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for provider event");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
 
 #[test]
 fn qwen_filetrans_maps_no_valid_fragment_to_empty_transcript_and_keeps_real_failures_as_err() {
@@ -118,75 +62,45 @@ fn qwen_filetrans_maps_no_valid_fragment_to_empty_transcript_and_keeps_real_fail
             }),
             Some("CANCELED"),
         ),
+        (
+            "unknown-status",
+            json!({"output": {"task_status": "UNKNOWN"}}),
+            Some("UNKNOWN"),
+        ),
+        (
+            "invalid-audio-format-subtask",
+            json!({
+                "output": {
+                    "task_status": "SUCCEEDED",
+                    "results": [{"subtask_status": "FAILED", "code": "InvalidAudioFormat"}]
+                }
+            }),
+            Some("InvalidAudioFormat"),
+        ),
     ];
 
     for (idx, (label, poll_payload, expected_err)) in cases.into_iter().enumerate() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let endpoint = format!("{origin}/api/v1/services/audio/asr/transcription");
-        let origin_srv = origin.clone();
-        let poll_body = poll_payload.to_string();
-
-        let server = std::thread::spawn(move || {
-            let (mut s1, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut s1);
-            let policy = json!({
-                "data": {
-                    "upload_host": format!("{origin_srv}/oss"),
-                    "oss_access_key_id": "ak",
-                    "signature": "sig",
-                    "policy": "pol",
-                    "upload_dir": "dashscope-instant/test"
-                }
-            })
-            .to_string();
-            write_json_response(&mut s1, &policy);
-
-            let (mut s2, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut s2);
-            let _ = write!(
-                s2,
-                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
-
-            let (mut s3, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut s3);
-            let submit = json!({"output": {"task_id": format!("task-{idx}")}}).to_string();
-            write_json_response(&mut s3, &submit);
-
-            let (mut s4, _) = listener.accept().unwrap();
-            let _ = read_http_request(&mut s4);
-            write_json_response(&mut s4, &poll_body);
-
-            listener.set_nonblocking(true).unwrap();
-            assert_eq!(
-                listener.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock,
-                "{label}: no extra download request expected after terminal poll"
-            );
-        });
-
+        let (endpoint, server) = support::spawn_filetrans_poll_server(
+            label.into(),
+            format!("task-{idx}"),
+            poll_payload.to_string(),
+            true,
+        );
         let mut pool = ProviderPool::new().unwrap();
         pool.submit(
             ProviderLane::Audio,
-            ProviderRequest {
-                operation_id: 700 + idx as u64,
-                record_id: format!("rec-{label}"),
-                config: ProviderConfig::new(
-                    endpoint,
-                    "qwen-audio-3.1-asr-flash-filetrans".into(),
-                    "test-key".into(),
-                )
-                .with_asr_mode(AsrTransportMode::DashScopeFiletransHttp),
-                task: ProviderTask::TranscribePcm16 {
-                    pcm16: vec![0u8; 32_000],
-                },
-                timeout: Duration::from_secs(5),
-            },
+            support::filetrans_req(
+                endpoint,
+                700 + idx as u64,
+                &format!("rec-{label}"),
+                "test-key",
+                vec![0u8; 32_000],
+                Duration::from_secs(5),
+            ),
         )
         .unwrap();
 
-        let event = wait_event(&mut pool);
+        let event = support::wait_pool_event(&mut pool, 10, "timed out waiting for provider event");
         server.join().unwrap();
 
         match expected_err {
@@ -382,20 +296,16 @@ fn audio_req(origin: &str, op_id: u64, slot_name: &str) -> ProviderRequest {
 }
 
 fn chat_req(origin: &str, op_id: u64, tag: &str) -> ProviderRequest {
-    ProviderRequest {
-        operation_id: op_id,
-        record_id: format!("rec-{tag}"),
-        config: ProviderConfig::new(
-            format!("{origin}/chat/{tag}"),
-            "deepseek-flash".into(),
-            "test-key".into(),
-        ),
-        task: ProviderTask::Chat {
-            system: "sys".into(),
-            user: tag.into(),
-        },
-        timeout: Duration::from_secs(10),
-    }
+    support::chat_req(
+        format!("{origin}/chat/{tag}"),
+        op_id,
+        &format!("rec-{tag}"),
+        "deepseek-flash",
+        "test-key",
+        "sys",
+        tag,
+        Duration::from_secs(10),
+    )
 }
 
 fn release_tag(state: &HeldServerState, tag: &str, body: String) {
@@ -591,139 +501,4 @@ fn provider_pool_runs_three_audio_tasks_concurrently_rejects_fourth_and_isolates
 
     let _ = stop_tx.send(());
     server.join().unwrap();
-}
-
-#[test]
-fn qwen_filetrans_bypasses_client_silence_squeeze_and_preserves_original_pcm_and_timestamps() {
-    use std::f64::consts::PI;
-
-    let speech_ms = 2_000usize;
-    let pause_ms = 5_000usize;
-    let mut pcm = Vec::with_capacity((speech_ms * 2 + pause_ms) * 32);
-    for i in 0..(speech_ms * 16) {
-        let s = (10_000.0 * (2.0 * PI * 440.0 * (i as f64 / 16_000.0)).sin()).round() as i16;
-        pcm.extend_from_slice(&s.to_le_bytes());
-    }
-    pcm.extend(std::iter::repeat_n(0u8, pause_ms * 32));
-    for i in 0..(speech_ms * 16) {
-        let s = (10_000.0 * (2.0 * PI * 440.0 * (i as f64 / 16_000.0)).sin()).round() as i16;
-        pcm.extend_from_slice(&s.to_le_bytes());
-    }
-    assert!(
-        koe_engine::audio::silence_squeeze::SilenceSqueezePlan::analyze_pcm16_le(&pcm)
-            .was_squeezed(),
-        "fixture must trigger SilenceSqueezePlan when squeezing is active"
-    );
-    let expected_pcm = pcm.clone();
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let ft_url = format!("{origin}/api/v1/services/audio/asr/transcription");
-    let origin_srv = origin.clone();
-
-    let server = std::thread::spawn(move || {
-        let (mut s1, _) = listener.accept().unwrap();
-        let _ = read_http_request(&mut s1);
-        write_json_response(
-            &mut s1,
-            &json!({
-                "data": {
-                    "upload_host": format!("{origin_srv}/oss"),
-                    "oss_access_key_id": "ak",
-                    "signature": "sig",
-                    "policy": "pol",
-                    "upload_dir": "dir"
-                }
-            })
-            .to_string(),
-        );
-
-        let (mut s2, _) = listener.accept().unwrap();
-        let (_, upload_body) = read_http_request(&mut s2);
-        let riff_pos = upload_body
-            .windows(4)
-            .position(|w| w == b"RIFF")
-            .expect("uploaded multipart body must contain RIFF WAV header");
-        let data_size = u32::from_le_bytes([
-            upload_body[riff_pos + 40],
-            upload_body[riff_pos + 41],
-            upload_body[riff_pos + 42],
-            upload_body[riff_pos + 43],
-        ]) as usize;
-        let uploaded_pcm = upload_body[riff_pos + 44..riff_pos + 44 + data_size].to_vec();
-        write!(
-            s2,
-            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .unwrap();
-
-        let (mut s3, _) = listener.accept().unwrap();
-        let _ = read_http_request(&mut s3);
-        write_json_response(
-            &mut s3,
-            &json!({"output": {"task_id": "task-bypass-1"}}).to_string(),
-        );
-
-        let (mut s4, _) = listener.accept().unwrap();
-        let _ = read_http_request(&mut s4);
-        write_json_response(
-            &mut s4,
-            &json!({
-                "output": {
-                    "task_status": "SUCCEEDED",
-                    "results": [{"transcription_url": format!("{origin_srv}/result.json")}]
-                }
-            })
-            .to_string(),
-        );
-
-        let (mut s5, _) = listener.accept().unwrap();
-        let _ = read_http_request(&mut s5);
-        write_json_response(
-            &mut s5,
-            &json!({
-                "transcripts": [{
-                    "channel_id": 0,
-                    "sentences": [
-                        {"begin_time": 0, "end_time": 2000, "text": "第一句", "speaker_id": 0},
-                        {"begin_time": 7000, "end_time": 9000, "text": "第二句", "speaker_id": 1}
-                    ]
-                }]
-            })
-            .to_string(),
-        );
-
-        uploaded_pcm
-    });
-
-    let mut pool = ProviderPool::new().unwrap();
-    pool.submit(
-        ProviderLane::Audio,
-        ProviderRequest {
-            operation_id: 901,
-            record_id: "rec-filetrans-bypass".into(),
-            config: ProviderConfig::new(
-                ft_url,
-                "qwen-audio-3.1-asr-flash-filetrans".into(),
-                "qwen-test-key".into(),
-            )
-            .with_asr_mode(AsrTransportMode::DashScopeFiletransHttp),
-            task: ProviderTask::TranscribePcm16 { pcm16: pcm },
-            timeout: Duration::from_secs(10),
-        },
-    )
-    .unwrap();
-
-    let ProviderOutput::Transcript { segments } = wait_event(&mut pool).result.unwrap() else {
-        panic!("expected transcript");
-    };
-    let uploaded_pcm = server.join().unwrap();
-
-    assert_eq!(uploaded_pcm.len(), expected_pcm.len());
-    assert_eq!(uploaded_pcm, expected_pcm);
-    assert_eq!(segments.len(), 2);
-    assert_eq!(segments[0].start_ms, 0);
-    assert_eq!(segments[0].end_ms, 2_000);
-    assert_eq!(segments[1].start_ms, 7_000);
-    assert_eq!(segments[1].end_ms, 9_000);
 }

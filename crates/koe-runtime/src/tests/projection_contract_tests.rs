@@ -1,3 +1,4 @@
+use super::common;
 use crate::{KoeRuntime, McpToolCallState, MicrophonePcmChunk, PcmIngestStatus, MAX_COMMAND_JSON_BYTES};
 use koe_engine::product::{
     AnalysisStage, CaptureLaneRecord, RecordOrigin, SearchScope, DEFAULT_ASR_MODEL,
@@ -6,17 +7,14 @@ use koe_engine::product::{
 };
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Sandbox(PathBuf);
 impl Sandbox {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(std::env::temp_dir().join(format!(
-            "koe-projection-contract-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )))
+        let dir = common::Sandbox::new("koe-projection-contract");
+        let path = dir.0.clone();
+        std::mem::forget(dir);
+        Self(path)
     }
 }
 impl Drop for Sandbox {
@@ -26,7 +24,7 @@ impl Drop for Sandbox {
 }
 
 fn dispatch(runtime: &mut KoeRuntime, cmd: Value) -> Value {
-    serde_json::from_str(&runtime.dispatch_json(&cmd.to_string(), 1_800_000_000)).unwrap()
+    serde_json::from_str(&runtime.dispatch_json(&cmd.to_string(), common::NOW)).unwrap()
 }
 
 fn find_row<'a>(snapshot: &'a Value, id: &str) -> &'a Value {
@@ -702,55 +700,67 @@ fn projection_cache_invalidates_when_dji_verified_local_sha256_updates() {
     );
 }
 
-#[test]
-fn record_window_defaults_to_seven_days_with_global_totals_and_projects() {
-    use koe_engine::product::{AllDaySegment, RecordMode};
+const WINDOW_DAY: u64 = 86_400;
 
-    const NOW: u64 = 1_800_000_000;
-    const DAY: u64 = 86_400;
-
-    let dir = Sandbox::new();
-    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+fn seed_window_records(
+    runtime: &mut KoeRuntime,
+    specs: impl IntoIterator<Item = (String, u64, koe_engine::product::RecordMode, Option<String>, Option<String>)>,
+) {
     runtime
         .commit(|w| {
-            for i in 0..100u64 {
-                let id = format!("rec-{i:03}");
-                let days_ago = (i * 30) / 100;
-                let created = NOW - days_ago * DAY - (i % 10);
-                w.insert_record(
-                    id.clone(),
-                    format!("Record {i}"),
-                    RecordOrigin::Note,
-                    0,
-                    created,
-                    15_000,
-                )?;
-                let mode = match i % 3 {
-                    0 => RecordMode::QuickNote,
-                    1 => RecordMode::Meeting,
-                    _ => RecordMode::AllDay,
-                };
+            for (i, (id, created, mode, run_id, project)) in specs.into_iter().enumerate() {
+                w.insert_record(id.clone(), id.clone(), RecordOrigin::Note, 0, created, 5_000)?;
                 w.set_record_mode(&id, mode)?;
-                if mode == RecordMode::AllDay {
+                if let Some(run_id) = run_id {
                     w.group_all_day(
                         &id,
-                        AllDaySegment {
-                            run_id: format!("run-{days_ago}"),
-                            ordinal: i + 1,
+                        koe_engine::product::AllDaySegment {
+                            run_id,
+                            ordinal: i as u64 + 1,
                         },
                     )?;
                 }
-                if i == 5 {
-                    w.set_record_project(&id, Some("近期项目"))?;
+                if let Some(project) = project {
+                    w.set_record_project(&id, Some(&project))?;
                 }
-                if i == 90 {
-                    w.set_record_project(&id, Some("旧项目"))?;
-                }
-                w.append_transcript(&id, &format!("内容 {i}"), 0, 5_000, "manual")?;
+                w.append_transcript(&id, "window item", 0, 1_000, "manual")?;
             }
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn record_window_defaults_to_seven_days_with_global_totals_and_projects() {
+    use koe_engine::product::RecordMode;
+
+    const NOW: u64 = common::NOW;
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    seed_window_records(
+        &mut runtime,
+        (0..100u64).map(|i| {
+            let days_ago = (i * 30) / 100;
+            let mode = match i % 3 {
+                0 => RecordMode::QuickNote,
+                1 => RecordMode::Meeting,
+                _ => RecordMode::AllDay,
+            };
+            let run_id = (mode == RecordMode::AllDay).then(|| format!("run-{days_ago}"));
+            let project = match i {
+                5 => Some("近期项目".to_owned()),
+                90 => Some("旧项目".to_owned()),
+                _ => None,
+            };
+            (
+                format!("rec-{i:03}"),
+                NOW - days_ago * WINDOW_DAY - (i % 10),
+                mode,
+                run_id,
+                project,
+            )
+        }),
+    );
 
     let snap = runtime.snapshot(NOW);
     let rows = snap["records"].as_array().unwrap();
@@ -799,45 +809,18 @@ fn record_window_defaults_to_seven_days_with_global_totals_and_projects() {
 fn record_window_pins_selected_playback_and_ask_scoped_old_records() {
     use koe_engine::product::RecordMode;
 
-    const NOW: u64 = 1_800_000_000;
-    const DAY: u64 = 86_400;
-
+    const NOW: u64 = common::NOW;
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime
-        .commit(|w| {
-            for i in 0..25u64 {
-                let id = format!("recent-{i:02}");
-                w.insert_record(
-                    id.clone(),
-                    format!("Recent {i}"),
-                    RecordOrigin::Note,
-                    0,
-                    NOW - i * 60,
-                    5_000,
-                )?;
-                w.append_transcript(&id, "recent", 0, 1_000, "manual")?;
-            }
-            for (id, mode) in [
-                ("old-selected", RecordMode::QuickNote),
-                ("old-playback", RecordMode::QuickNote),
-                ("old-ask", RecordMode::Meeting),
-                ("old-unpinned", RecordMode::QuickNote),
-            ] {
-                w.insert_record(
-                    id.into(),
-                    id.into(),
-                    RecordOrigin::Note,
-                    0,
-                    NOW - 60 * DAY,
-                    5_000,
-                )?;
-                w.set_record_mode(id, mode)?;
-                w.append_transcript(id, "old content", 0, 1_000, "manual")?;
-            }
-            Ok(())
-        })
-        .unwrap();
+    let specs = (0..25u64)
+        .map(|i| (format!("recent-{i:02}"), NOW - i * 60, RecordMode::QuickNote, None, None))
+        .chain([
+            ("old-selected".into(), NOW - 60 * WINDOW_DAY, RecordMode::QuickNote, None, None),
+            ("old-playback".into(), NOW - 60 * WINDOW_DAY, RecordMode::QuickNote, None, None),
+            ("old-ask".into(), NOW - 60 * WINDOW_DAY, RecordMode::Meeting, None, None),
+            ("old-unpinned".into(), NOW - 60 * WINDOW_DAY, RecordMode::QuickNote, None, None),
+        ]);
+    seed_window_records(&mut runtime, specs);
 
     let has_record = |snap: &Value, id: &str| {
         snap["records"]
@@ -880,28 +863,15 @@ fn record_window_pins_selected_playback_and_ask_scoped_old_records() {
 
 #[test]
 fn set_record_window_steps_ranges_and_rejects_out_of_bounds_values() {
-    const NOW: u64 = 1_800_000_000;
-    const DAY: u64 = 86_400;
+    use koe_engine::product::RecordMode;
 
+    const NOW: u64 = common::NOW;
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    runtime
-        .commit(|w| {
-            for i in 0..50u64 {
-                let id = format!("win-{i:02}");
-                w.insert_record(
-                    id.clone(),
-                    format!("Window {i}"),
-                    RecordOrigin::Note,
-                    0,
-                    NOW - i * 2 * DAY,
-                    5_000,
-                )?;
-                w.append_transcript(&id, "window item", 0, 1_000, "manual")?;
-            }
-            Ok(())
-        })
-        .unwrap();
+    seed_window_records(
+        &mut runtime,
+        (0..50u64).map(|i| (format!("win-{i:02}"), NOW - i * 2 * WINDOW_DAY, RecordMode::QuickNote, None, None)),
+    );
 
     let seven = runtime.snapshot(NOW);
     assert_eq!(seven["recordWindow"]["windowDays"], json!(7));
