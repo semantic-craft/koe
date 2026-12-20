@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fs,
-    io::{BufRead, BufReader, ErrorKind, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read},
     net::Shutdown,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -299,6 +299,14 @@ fn unlink_matching_socket(path: &Path, expected_ino: Option<u64>) {
     }
 }
 
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
 fn set_nosigpipe(stream: &UnixStream) {
     let one: libc::c_int = 1;
     // SAFETY: `stream` owns a valid AF_UNIX socket file descriptor.
@@ -314,6 +322,26 @@ fn set_nosigpipe(stream: &UnixStream) {
     }
 }
 
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn set_nosigpipe(_stream: &UnixStream) {
+    // Linux/Android have no SO_NOSIGPIPE socket option; SIGPIPE is suppressed per-send via MSG_NOSIGNAL.
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
 fn verify_same_uid(stream: &UnixStream) -> bool {
     let mut euid: libc::uid_t = u32::MAX;
     let mut egid: libc::gid_t = u32::MAX;
@@ -325,13 +353,101 @@ fn verify_same_uid(stream: &UnixStream) -> bool {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn verify_same_uid(stream: &UnixStream) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: libc::uid_t::MAX,
+        gid: libc::gid_t::MAX,
+    };
+    let expected_len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let mut len = expected_len;
+    // SAFETY: `stream` owns an active connected AF_UNIX socket descriptor, `cred` points to a
+    // valid writable `libc::ucred` with `len == size_of::<libc::ucred>()`, and `geteuid` has no preconditions.
+    #[allow(unsafe_code)]
+    unsafe {
+        let rc = libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        );
+        rc == 0 && len == expected_len && cred.uid == libc::geteuid()
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "linux",
+    target_os = "android"
+)))]
+fn verify_same_uid(_stream: &UnixStream) -> bool {
+    false
+}
+
+fn write_response_line(writer: &UnixStream, value: &Value) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(value)
+        .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?;
+    bytes.push(b'\n');
+    write_all_nosigpipe(writer, &bytes)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn write_all_nosigpipe(writer: &UnixStream, mut bytes: &[u8]) -> std::io::Result<()> {
+    let fd = writer.as_raw_fd();
+    while !bytes.is_empty() {
+        // SAFETY: `fd` is a valid connected AF_UNIX socket descriptor owned by `writer` and
+        // `bytes` is a readable slice of `bytes.len()` bytes for the duration of `send(2)`.
+        #[allow(unsafe_code)]
+        let sent = unsafe {
+            libc::send(
+                fd,
+                bytes.as_ptr().cast::<libc::c_void>(),
+                bytes.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
+        if sent < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let Ok(written) = usize::try_from(sent) else {
+            return Err(std::io::Error::other("unexpected negative send length"));
+        };
+        if written == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::WriteZero,
+                "failed to write whole buffer to local bridge socket",
+            ));
+        }
+        bytes = &bytes[written..];
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn write_all_nosigpipe(mut writer: &UnixStream, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    writer.write_all(bytes)?;
+    writer.flush()
+}
+
 fn serve_client(
     entry: &Mutex<Option<KoeRuntime>>,
     wakeup: &WakeupSignal,
     stream: UnixStream,
     shutdown: Arc<AtomicBool>,
 ) {
-    let Ok(mut writer) = stream.try_clone() else {
+    let Ok(writer) = stream.try_clone() else {
         return;
     };
     set_nosigpipe(&writer);
@@ -354,8 +470,7 @@ fn serve_client(
         }
         if read as u64 > MAX_LINE_BYTES {
             let resp = jsonrpc_error(Value::Null, -32600, "请求超过 2 MiB 限制");
-            let _ = writeln!(writer, "{resp}");
-            let _ = writer.flush();
+            let _ = write_response_line(&writer, &resp);
             break;
         }
         if line.trim().is_empty() {
@@ -365,7 +480,7 @@ fn serve_client(
             Ok(val) => val,
             Err(_) => {
                 let resp = jsonrpc_error(Value::Null, -32700, "无效 JSON");
-                if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+                if write_response_line(&writer, &resp).is_err() {
                     break;
                 }
                 continue;
@@ -375,7 +490,7 @@ fn serve_client(
         let Some(method) = request.get("method").and_then(Value::as_str) else {
             let id = request.get("id").cloned().unwrap_or(Value::Null);
             let resp = jsonrpc_error(id, -32600, "无效 JSON-RPC 请求");
-            if writeln!(writer, "{resp}").is_err() || writer.flush().is_err() {
+            if write_response_line(&writer, &resp).is_err() {
                 break;
             }
             continue;
@@ -386,7 +501,7 @@ fn serve_client(
             Ok(result) => jsonrpc_result(id, result),
             Err((code, message)) => jsonrpc_error(id, code, &message),
         };
-        if writeln!(writer, "{response}").is_err() || writer.flush().is_err() {
+        if write_response_line(&writer, &response).is_err() {
             break;
         }
     }

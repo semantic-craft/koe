@@ -175,3 +175,33 @@ impl WorkspaceSelection {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DEFAULT_RECORD_SEARCH_LIMIT, MAX_RECORD_SEARCH_LIMIT, MAX_RECORD_SEARCH_QUERY_CHARS,
+        WorkspaceSelection,
+    };
+
+    #[test]
+    fn set_record_search_trims_truncates_unicode_and_clamps_limit() {
+        assert_eq!(MAX_RECORD_SEARCH_QUERY_CHARS, 256);
+
+        let mut selection = WorkspaceSelection::default();
+        let long_cjk = format!("  {}  ", "音".repeat(300));
+        selection.set_record_search(&long_cjk, None);
+        assert_eq!(selection.record_search_query().chars().count(), 256);
+        assert_eq!(selection.record_search_query(), "音".repeat(256));
+        assert_eq!(selection.record_search_limit(), DEFAULT_RECORD_SEARCH_LIMIT);
+        assert_eq!(selection.record_search_limit(), 40);
+
+        selection.set_record_search(" \t\n  ", Some(0));
+        assert!(selection.record_search_query().is_empty());
+        assert_eq!(selection.record_search_limit(), 1);
+
+        selection.set_record_search("  hello  ", Some(999));
+        assert_eq!(selection.record_search_query(), "hello");
+        assert_eq!(selection.record_search_limit(), MAX_RECORD_SEARCH_LIMIT);
+        assert_eq!(selection.record_search_limit(), 100);
+    }
+}
