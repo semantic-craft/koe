@@ -26,6 +26,68 @@ impl TransportSession {
     }
 
 
+    /// Whether an offline request is awaiting its head or receiving slices.
+    #[must_use]
+    pub fn is_pulling_offline(&self) -> bool {
+        !self.active_is_realtime
+            && matches!(self.runtime_state, TransferRuntimeState::PullingOffline { .. })
+    }
+
+    /// The offline file being pulled or held for a reconnect decision.
+    #[must_use]
+    pub fn active_offline_file_id(&self) -> Option<u32> {
+        match self.runtime_state {
+            TransferRuntimeState::PullingOffline { file_id, .. }
+            | TransferRuntimeState::Suspended { file_id, .. } if !self.active_is_realtime => {
+                Some(file_id)
+            }
+            _ => None,
+        }
+    }
+
+    /// Leave suspended pulls to the host after reconnect. Explicit resume remains available.
+    pub fn set_defer_auto_resume(&mut self, defer: bool) {
+        self.defer_auto_resume = defer;
+    }
+
+    /// Checkpoint the current download and request a link reset before switching files.
+    pub fn suspend_offline_pull_for_preemption(&mut self) -> Option<u32> {
+        let TransferRuntimeState::PullingOffline {
+            file_id, expected_wire_bytes, ..
+        } = self.runtime_state else {
+            return None;
+        };
+        if self.active_is_realtime || self.device_recording_active || self.pending_realtime_subscribe {
+            return None;
+        }
+        self.flush_active_offline_staging_checkpoint();
+        self.runtime_state = TransferRuntimeState::Suspended {
+            file_id,
+            expected_wire_bytes,
+            retries_used: 1,
+        };
+        self.transfer.received_wire_bytes = self
+            .received_slice_count()
+            .saturating_mul(SLICE_RECORD_BYTES as u32);
+        self.transfer.error_code = 4;
+        self.transfer.retry_count = 1;
+        self.transfer.quiet_draining = false;
+        Some(file_id)
+    }
+
+    /// Release a suspended download while retaining its staged slices for a later pull.
+    pub fn clear_suspended_offline_pull(&mut self) -> Option<u32> {
+        let TransferRuntimeState::Suspended { file_id, .. } = self.runtime_state else {
+            return None;
+        };
+        if self.active_is_realtime {
+            return None;
+        }
+        self.flush_active_offline_staging_checkpoint();
+        self.reset_active_transfer();
+        Some(file_id)
+    }
+
     // The D3200 can stay busy after realtime capture until the BLE link resets.
     // Only a single unconfirmed request can own an error head with no file ID.
     pub(super) fn suspend_busy_offline_pull(&mut self, response_id: u32) -> bool {
@@ -50,7 +112,7 @@ impl TransportSession {
         true
     }
 
-    /// A rejected first head is waiting for a link reset, not a retry on the old connection.
+    /// A busy or preempted pull is waiting for a link reset.
     pub fn offline_reconnect_pending(&self) -> bool {
         self.is_offline_pull_suspended() && self.transfer.error_code == 4
     }

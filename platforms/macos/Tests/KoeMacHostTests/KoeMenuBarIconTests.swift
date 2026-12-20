@@ -258,6 +258,12 @@ struct KoeMenuBarIconTests {
         let pullingOffline = makeSnapshot(device: makeDevice(transferPhase: "pulling_offline"))
         #expect(KoeMenuBarIconState.resolve(from: pullingOffline, now: noon, calendar: Self.utcCalendar) == .syncing)
 
+        let reconnecting = makeSnapshot(device: makeDevice(transferPhase: "reconnecting"))
+        #expect(KoeMenuBarIconState.resolve(from: reconnecting) == .syncing)
+
+        let queued = DeviceFileSnapshot(id: 2, title: "next", durationMs: 4_000, queued: true)
+        #expect(KoeMenuBarIconState.resolve(from: makeSnapshot(device: makeDevice(files: [queued]))) == .syncing)
+
         let downloadingFile = makeSnapshot(
             device: makeDevice(
                 files: [DeviceFileSnapshot(id: 1, title: "clip", durationMs: 4_000, synced: false, downloading: true)]

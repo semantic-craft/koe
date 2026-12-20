@@ -678,7 +678,9 @@ fn active_microphone_ble_and_cloud_guards_block_trash_and_preserve_staging_asset
     connect_bean(&mut runtime, "ble-guard", NOW);
     dispatch_ok(&mut runtime, json!({"type": "device_start"}), NOW);
     runtime.drain_outbound_ble_frames();
-    runtime.ingest_ble_chunk(&unencrypted_file_head_rx(611, 0xFFFF_FFFF), NOW);
+    // A synced epoch ID lets the device supply a longer original after live capture.
+    let fid = NOW as u32;
+    runtime.ingest_ble_chunk(&unencrypted_file_head_rx(fid, 0xFFFF_FFFF), NOW);
     runtime.ingest_ble_chunk(&slices_rx(0..1), NOW);
     let live_id = runtime.snapshot(NOW)["device"]["liveRecordId"]
         .as_str()
@@ -701,17 +703,18 @@ fn active_microphone_ble_and_cloud_guards_block_trash_and_preserve_staging_asset
     runtime.poll_timers(2_000, NOW + 3);
     assert!(recording_assets::audio_path(&dir.0, &live_id).unwrap().exists());
 
-    runtime.ingest_ble_chunk(&catalog_1b0e_rx(611, 40, NOW as u32 + 1), NOW + 3);
     dispatch_ok(
         &mut runtime,
         json!({"type": "trash_record", "recordId": live_id}),
         NOW + 3,
     );
-    dispatch_ok(
+    runtime.ingest_ble_chunk(&catalog_1b0e_rx(fid, 2_000, fid + 2), NOW + 3);
+    let pulling = dispatch_ok(
         &mut runtime,
-        json!({"type": "device_download", "fileId": 611}),
+        json!({"type": "device_download", "fileId": fid}),
         NOW + 3,
     );
+    assert_eq!(pulling["device"]["transferPhase"], "pulling_offline");
     assert!(
         dispatch_raw(
             &mut runtime,

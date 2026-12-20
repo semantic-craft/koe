@@ -218,7 +218,8 @@ extension BluetoothBridge {
             armYieldCleanTimer(reason: .userRelease)
             return
         }
-        if device.transferPhase == "reconnecting", device.autoConnect, reportedReady,
+        // GATT is ready before the new link authenticates. Only reset the old, connected link.
+        if device.transferPhase == "reconnecting", device.connected, device.autoConnect, reportedReady,
            isHostActivated, hostYieldState == .active, !isScreenLocked,
            !device.recording, !device.stopping {
             // Only reset our link. A user disconnect would discard the suspended pull.

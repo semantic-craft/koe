@@ -6,11 +6,12 @@ public struct DeviceFileSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let durationMs: UInt64
     public var synced: Bool = false
     public var downloading: Bool = false
+    public var queued: Bool = false
     public var recordId: String?
     public var fileId: UInt32 { id }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, durationMs, synced, downloading, recordId
+        case id, title, durationMs, synced, downloading, queued, recordId
     }
 
     public init(
@@ -19,6 +20,7 @@ public struct DeviceFileSnapshot: Codable, Equatable, Identifiable, Sendable {
         durationMs: UInt64,
         synced: Bool = false,
         downloading: Bool = false,
+        queued: Bool = false,
         recordId: String? = nil
     ) {
         self.id = id
@@ -26,6 +28,7 @@ public struct DeviceFileSnapshot: Codable, Equatable, Identifiable, Sendable {
         self.durationMs = durationMs
         self.synced = synced
         self.downloading = downloading
+        self.queued = queued
         self.recordId = recordId
     }
 
@@ -36,6 +39,7 @@ public struct DeviceFileSnapshot: Codable, Equatable, Identifiable, Sendable {
         durationMs = try c.decode(UInt64.self, forKey: .durationMs)
         synced = try c.decodeIfPresent(Bool.self, forKey: .synced) ?? false
         downloading = try c.decodeIfPresent(Bool.self, forKey: .downloading) ?? false
+        queued = try c.decodeIfPresent(Bool.self, forKey: .queued) ?? false
         recordId = try c.decodeIfPresent(String.self, forKey: .recordId)
     }
 }
@@ -179,6 +183,19 @@ public struct DeviceSnapshot: Codable, Equatable, Sendable {
         explicitDisconnectCount: 0,
         teardownStopFramesHex: []
     )
+
+    public func canDownloadOfflineFile(_ file: DeviceFileSnapshot) -> Bool {
+        connected && !recording && !stopping && transferPhase != "streaming_realtime"
+            && !file.synced && !file.downloading && !file.queued
+    }
+
+    public var isReconnectingOffline: Bool { transferPhase == "reconnecting" }
+
+    public var isSyncingOfflineFiles: Bool {
+        transferPhase == "pulling_offline" || isReconnectingOffline
+            || files.contains { $0.downloading || $0.queued }
+    }
+
     public var isActivelyStreaming: Bool {
         recording
             || stopping

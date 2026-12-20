@@ -828,7 +828,7 @@ fn mode_picker_projects_bean_badge_guidance_and_one_click_switch() {
 }
 
 #[test]
-fn mode_picker_projects_phone_handoff_fallback_and_offline_pull_guard() {
+fn mode_picker_projects_phone_handoff_and_offline_resume_guidance() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
 
@@ -845,17 +845,17 @@ fn mode_picker_projects_phone_handoff_fallback_and_offline_pull_guard() {
 
     runtime.ingest_ble_chunk(&catalog_1b0e_rx(901, 20, NOW as u32 + 1), NOW + 1);
     let _ = runtime.drain_outbound_ble_frames();
-    complete_offline_pull(&mut runtime, &session_key, 901, NOW + 1);
 
     let pulling = dispatch_ok(
         &mut runtime,
         json!({"type": "device_download", "fileId": 901}),
         NOW + 2,
     );
-    assert_eq!(pulling["workspaces"]["picker"]["canReleaseToPhone"], false);
+    assert_eq!(pulling["device"]["transferPhase"], "pulling_offline");
+    assert_eq!(pulling["workspaces"]["picker"]["canReleaseToPhone"], true);
     assert_eq!(
         pulling["workspaces"]["picker"]["guidanceText"],
-        "正在从录音豆拉取离线录音，请等待完成后再切回手机，避免传输中断。"
+        "切回手机会暂停取回，重新连接后将从断点继续。"
     );
 
     complete_offline_pull(&mut runtime, &session_key, 901, NOW + 2);
@@ -888,7 +888,7 @@ fn mode_picker_projects_phone_handoff_fallback_and_offline_pull_guard() {
 }
 
 #[test]
-fn device_release_rejected_during_pull_and_bean_recording_and_auto_connect_syncs_preference() {
+fn device_release_allows_offline_pull_but_protects_recording_and_syncs_preference() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
 
@@ -903,8 +903,7 @@ fn device_release_rejected_during_pull_and_bean_recording_and_auto_connect_syncs
     );
     assert_eq!(scanning["workspaces"]["picker"]["beanBadgeTone"], "warning");
 
-    let session_key =
-        connect_bean_with_session_key(&mut runtime, "c-guard", "soundcore Work (63:9D)", NOW);
+    connect_bean(&mut runtime, "c-guard", "soundcore Work (63:9D)", NOW);
     assert_eq!(
         runtime.snapshot(NOW)["workspaces"]["picker"]["beanBadgeTone"],
         "success"
@@ -917,28 +916,27 @@ fn device_release_rejected_during_pull_and_bean_recording_and_auto_connect_syncs
     );
     runtime.ingest_ble_chunk(&catalog_1b0e_rx(902, 20, NOW as u32 + 1), NOW + 1);
     let _ = runtime.drain_outbound_ble_frames();
-    complete_offline_pull(&mut runtime, &session_key, 902, NOW + 1);
 
     let pulling = dispatch_ok(
         &mut runtime,
         json!({"type": "device_download", "fileId": 902}),
         NOW + 2,
     );
-    assert_eq!(pulling["workspaces"]["picker"]["canReleaseToPhone"], false);
-    let rejected_pull = dispatch(&mut runtime, json!({"type": "device_release"}), NOW + 2);
-    assert!(rejected_pull["error"].is_string());
-    assert_eq!(rejected_pull["device"]["connected"], true);
-    assert_eq!(rejected_pull["device"]["autoConnect"], true);
-    assert_eq!(rejected_pull["device"]["transferPhase"], "pulling_offline");
-    assert_eq!(rejected_pull["capture"]["selectedSource"], "bean");
-    assert_eq!(
-        rejected_pull["workspaces"]["picker"]["beanControlOwner"],
-        "mac"
+    assert_eq!(pulling["device"]["transferPhase"], "pulling_offline");
+    assert_eq!(pulling["workspaces"]["picker"]["canReleaseToPhone"], true);
+    let handoff = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 2);
+    assert_eq!(handoff["device"]["connected"], false);
+    assert_eq!(handoff["device"]["autoConnect"], false);
+    assert_eq!(handoff["device"]["transferPhase"], "idle");
+    assert_ne!(handoff["capture"]["selectedSource"], "bean");
+    assert_eq!(handoff["workspaces"]["picker"]["beanControlOwner"], "phone");
+
+    dispatch_ok(
+        &mut runtime,
+        json!({"type": "set_ble_auto_connect", "enabled": true}),
+        NOW + 2,
     );
-
-    complete_offline_pull(&mut runtime, &session_key, 902, NOW + 2);
-    assert_eq!(runtime.snapshot(NOW + 2)["device"]["transferPhase"], "idle");
-
+    connect_bean(&mut runtime, "c-record", "soundcore Work (63:9D)", NOW + 3);
     let started = dispatch_ok(&mut runtime, json!({"type": "device_start"}), NOW + 3);
     assert_eq!(started["device"]["recording"], true);
     assert_eq!(started["workspaces"]["picker"]["canReleaseToPhone"], false);
@@ -992,12 +990,11 @@ fn device_release_rejected_during_pull_and_bean_recording_and_auto_connect_syncs
 }
 
 #[test]
-fn set_ble_auto_connect_false_and_device_release_rejected_during_active_or_suspended_pull_and_bean_recording() {
+fn disable_auto_connect_and_release_during_offline_pull_but_not_recording() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
 
-    let session_key =
-        connect_bean_with_session_key(&mut runtime, "c-guard2", "soundcore Work (63:9D)", NOW);
+    connect_bean(&mut runtime, "c-guard2", "soundcore Work (63:9D)", NOW);
     dispatch_ok(
         &mut runtime,
         json!({"type": "select_capture_source", "source": "bean"}),
@@ -1005,24 +1002,20 @@ fn set_ble_auto_connect_false_and_device_release_rejected_during_active_or_suspe
     );
     runtime.ingest_ble_chunk(&catalog_1b0e_rx(903, 20, NOW as u32 + 1), NOW + 1);
     let _ = runtime.drain_outbound_ble_frames();
-    complete_offline_pull(&mut runtime, &session_key, 903, NOW + 1);
 
     dispatch_ok(
         &mut runtime,
         json!({"type": "device_download", "fileId": 903}),
         NOW + 2,
     );
-    let rejected_auto_during_pull = dispatch(
+    let disabled = dispatch_ok(
         &mut runtime,
         json!({"type": "set_ble_auto_connect", "enabled": false}),
         NOW + 2,
     );
-    assert!(rejected_auto_during_pull["error"].is_string());
-    assert_eq!(rejected_auto_during_pull["device"]["autoConnect"], true);
-    assert_eq!(
-        rejected_auto_during_pull["capture"]["selectedSource"],
-        "bean"
-    );
+    assert_eq!(disabled["device"]["autoConnect"], false);
+    assert_eq!(disabled["device"]["transferPhase"], "pulling_offline");
+    assert_ne!(disabled["capture"]["selectedSource"], "bean");
 
     let suspended = dispatch_ok(
         &mut runtime,
@@ -1030,33 +1023,17 @@ fn set_ble_auto_connect_false_and_device_release_rejected_during_active_or_suspe
         NOW + 3,
     );
     assert_eq!(suspended["device"]["transferPhase"], "suspended");
-    assert_eq!(
-        suspended["workspaces"]["picker"]["canReleaseToPhone"],
-        false
-    );
+    assert_eq!(suspended["workspaces"]["picker"]["canReleaseToPhone"], true);
+    let handoff = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 3);
+    assert_eq!(handoff["device"]["autoConnect"], false);
+    assert_eq!(handoff["device"]["transferPhase"], "idle");
 
-    let rejected_auto_suspended = dispatch(
+    dispatch_ok(
         &mut runtime,
-        json!({"type": "set_ble_auto_connect", "enabled": false}),
-        NOW + 3,
+        json!({"type": "set_ble_auto_connect", "enabled": true}),
+        NOW + 4,
     );
-    assert!(rejected_auto_suspended["error"].is_string());
-    assert_eq!(rejected_auto_suspended["device"]["autoConnect"], true);
-
-    let rejected_release_suspended =
-        dispatch(&mut runtime, json!({"type": "device_release"}), NOW + 3);
-    assert!(rejected_release_suspended["error"].is_string());
-    assert_eq!(rejected_release_suspended["device"]["autoConnect"], true);
-    assert_eq!(
-        rejected_release_suspended["device"]["transferPhase"],
-        "suspended"
-    );
-
-    let session_key_2 =
-        connect_bean_with_session_key(&mut runtime, "c-guard3", "soundcore Work (63:9D)", NOW + 4);
-    complete_offline_pull(&mut runtime, &session_key_2, 903, NOW + 4);
-    assert_eq!(runtime.snapshot(NOW + 4)["device"]["transferPhase"], "idle");
-
+    connect_bean(&mut runtime, "c-guard3", "soundcore Work (63:9D)", NOW + 4);
     dispatch_ok(&mut runtime, json!({"type": "device_start"}), NOW + 5);
     let rejected_auto_recording = dispatch(
         &mut runtime,

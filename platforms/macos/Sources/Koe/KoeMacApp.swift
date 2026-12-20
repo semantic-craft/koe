@@ -535,7 +535,8 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                 addAction("连回 Mac 录音豆", #selector(scanFromMenu), to: beanMenu)
             } else {
                 let scanTitle = device?.connected == true ? "重新扫描录音豆" : "查找录音豆"
-                addAction(scanTitle, #selector(scanFromMenu), to: beanMenu)
+                let scanItem = addAction(scanTitle, #selector(scanFromMenu), to: beanMenu)
+                scanItem.isEnabled = device?.transferPhase != "reconnecting"
                 let release = addAction("切回手机（释放控制权）", #selector(releaseBleControl), to: beanMenu)
                 release.isEnabled = store?.canReleaseToPhone == true
             }
@@ -600,6 +601,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         bluetoothBridge.requestScan()
     }
     @objc private func scanFromMenu() {
+        guard store?.snapshot.device.transferPhase != "reconnecting" else { return }
         prepareManualScan()
         bluetoothBridge.startScanningIfPoweredOn(initiatedByUser: true)
         KoeWindowPresenter.presentPrimaryWorkspaceWindow()

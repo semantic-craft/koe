@@ -1,6 +1,7 @@
 import CoreBluetooth
 import CryptoKit
 @testable import KoeAppleCore
+import ViewInspector
 import XCTest
 @testable import KoeiOSApp
 
@@ -94,6 +95,54 @@ final class IOSBluetoothTests: XCTestCase {
             try XCTUnwrap(sheet.guidePrimaryButton(onboarding)).action()
             XCTAssertEqual(store.snapshot.device.guide?.step, onboarding.step + 1)
             XCTAssertTrue(store.snapshot.device.connected)
+        }
+    }
+
+    func testOfflinePriorityRetrievalDuringBusyPull() async throws {
+        try await withHost { store, _ in
+            let json = """
+            {"state":"已连接","connected":true,"busy":true,"transferPhase":"pulling_offline","progress":0.25,
+             "files":[{"id":1,"title":"历史录音","durationMs":3600000,"downloading":true},
+                      {"id":2,"title":"新录音","durationMs":30000},
+                      {"id":3,"title":"会议","durationMs":60000,"queued":true}]}
+            """
+            store.device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(json.utf8))
+            let sheet = try IOSDeviceSheetView(store: store).inspect()
+            let pending = try sheet.find(button: "取回")
+            XCTAssertFalse(pending.isDisabled())
+            XCTAssertTrue(try sheet.find(button: "取回中").isDisabled())
+            XCTAssertTrue(try sheet.find(button: "等待取回").isDisabled())
+            XCTAssertTrue(try sheet.find(button: "全部取回").isDisabled())
+
+            store.device.transferPhase = "reconnecting"
+            let reconnecting = try IOSDeviceSheetView(store: store).inspect()
+            XCTAssertFalse(try reconnecting.find(button: "取回").isDisabled())
+            XCTAssertNoThrow(try reconnecting.find(viewWithAccessibilityIdentifier: "transfer-progress"))
+            store.device.transferPhase = "pulling_offline"
+
+            var flushedAfterDownload = false
+            store.bridgeActions.flushBleOutbound = { [weak store] in
+                flushedAfterDownload = store?.recentTraceEntries.last?.name == "device_download"
+            }
+            try pending.tap()
+            XCTAssertTrue(flushedAfterDownload)
+        }
+    }
+
+    func testOfflineRecoveryHidesBothScanActions() async throws {
+        try await withHost { store, _ in
+            store.send(.deviceOpenGuide)
+            let guide = try XCTUnwrap(store.snapshot.device.guide)
+            let recovery = """
+            {"state":"正在重新连接","statusDetail":"连接后将继续取回离线录音。","connected":false,
+             "busy":true,"transferPhase":"reconnecting","files":[{"id":3,"title":"会议","durationMs":60000,"queued":true}]}
+            """
+            store.device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(recovery.utf8))
+            let recovering = IOSDeviceSheetView(store: store)
+            XCTAssertNil(recovering.disconnectedScanButton)
+            XCTAssertNil(recovering.guidePrimaryButton(guide))
+            XCTAssertTrue(try recovering.inspect().find(button: "连接引导").isDisabled())
+            XCTAssertNoThrow(try recovering.inspect().find(viewWithAccessibilityIdentifier: "transfer-progress"))
         }
     }
 

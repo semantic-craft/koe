@@ -1397,6 +1397,7 @@
     #[derive(Default)]
     struct MockMemoryStaging {
         files: std::sync::Mutex<std::collections::BTreeMap<u32, (Vec<u8>, StagedOfflineMeta)>>,
+        checkpoints: std::sync::Mutex<Vec<u32>>,
         fail_next_append: std::sync::atomic::AtomicBool,
     }
 
@@ -1491,6 +1492,7 @@
             expected_wire_bytes: u32,
             marks_ms: &[u64],
         ) -> Result<(), String> {
+            self.checkpoints.lock().unwrap().push(file_id);
             let mut guard = self.files.lock().unwrap();
             if let Some(entry) = guard.get_mut(&file_id) {
                 if expected_wire_bytes > 0 {
@@ -1506,6 +1508,186 @@
             self.files.lock().unwrap().remove(&file_id);
             Ok(())
         }
+    }
+
+    #[test]
+    fn offline_pull_ignores_slices_until_matching_head() {
+        let staging = std::sync::Arc::new(MockMemoryStaging::default());
+        let mut session = TransportSession::new();
+        session.set_offline_staging(Some(staging.clone()));
+        session.set_session_key([1; 32]);
+        session.begin_offline_pull_at(202, 40, 10);
+
+        let stale = build_test_slice_frame(&[2; 32], &[3; 16], &[(0, 1)]);
+        let out = session.ingest_ble_chunk(&stale, 11);
+        assert_eq!(out.slices_unpacked_count, 0);
+        assert!(!out.transfer_updated);
+        assert_eq!(session.transfer.received_wire_bytes, 0);
+        assert!(session.marks_ms.is_empty());
+        assert!(staging.load(202).unwrap().is_none());
+
+        let head = build_test_head_frame(&[1; 32], 202, 332, &[4; 32], &[5; 16]);
+        session.ingest_ble_chunk(&head, 12);
+        let first = build_test_slice_frame(&[4; 32], &[5; 16], &[(0, 0)]);
+        assert_eq!(session.ingest_ble_chunk(&first, 13).slices_unpacked_count, 1);
+        assert_eq!(staging.load(202).unwrap().unwrap().received_slices, 1);
+    }
+
+    #[test]
+    fn offline_pull_ignores_other_files_success_heads_before_and_after_confirmation() {
+        let mut session = TransportSession::new();
+        session.set_session_key([1; 32]);
+        session.begin_offline_pull_at(202, 40, 10);
+        for now in [11, 14] {
+            if now == 14 {
+                let head = build_test_head_frame(&[1; 32], 202, 332, &[4; 32], &[5; 16]);
+                session.ingest_ble_chunk(&head, 12);
+                let first = build_test_slice_frame(&[4; 32], &[5; 16], &[(0, 0)]);
+                assert_eq!(session.ingest_ble_chunk(&first, 13).slices_unpacked_count, 1);
+            }
+            let state = session.runtime_state.clone();
+            let progress = session.transfer;
+            for err in [0, 0xFF] {
+                let stale = build_test_head_frame_with_err(
+                    &[1; 32], 101, 498, &[2; 32], &[3; 16], err,
+                );
+                let out = session.ingest_ble_chunk(&stale, now);
+                assert!(!out.transfer_updated);
+                assert_eq!(session.active_file_id, Some(202));
+                assert_eq!(session.transfer, progress);
+                assert_eq!(session.runtime_state, state);
+            }
+        }
+    }
+
+    fn staged_partial_pull(staging: std::sync::Arc<MockMemoryStaging>) -> TransportSession {
+        let mut session = TransportSession::new();
+        session.set_offline_staging(Some(staging));
+        session.set_session_key([1; 32]);
+        session.begin_offline_pull_at(101, 60, 10);
+        let head = build_test_head_frame(&[1; 32], 101, 498, &[2; 32], &[3; 16]);
+        session.ingest_ble_chunk(&head, 11);
+        let first = build_test_slice_frame(&[2; 32], &[3; 16], &[(0, 0), (1, 1)]);
+        assert_eq!(session.ingest_ble_chunk(&first, 12).slices_unpacked_count, 2);
+        session
+    }
+
+    #[test]
+    fn offline_preemption_checkpoints_and_blocks_late_packets_across_link_reset() {
+        let staging = std::sync::Arc::new(MockMemoryStaging::default());
+        let mut session = staged_partial_pull(staging.clone());
+        assert!(session.is_pulling_offline());
+        assert_eq!(session.active_offline_file_id(), Some(101));
+        assert_eq!(session.clear_suspended_offline_pull(), None);
+        assert_eq!(session.suspend_offline_pull_for_preemption(), Some(101));
+        assert_eq!(*staging.checkpoints.lock().unwrap(), [101]);
+        assert!(session.offline_reconnect_pending());
+        assert!(!session.is_pulling_offline());
+        assert_eq!(session.active_offline_file_id(), Some(101));
+        assert_eq!(session.transfer.received_wire_bytes, 332);
+        assert_eq!(session.transfer.retry_count, 1);
+        assert!(!session.transfer.quiet_draining);
+        assert_eq!(session.suspend_offline_pull_for_preemption(), None);
+        assert_eq!(session.resume_offline_pull(), None);
+
+        let tail = build_test_slice_frame(&[2; 32], &[3; 16], &[(2, 1)]);
+        let late_head = build_test_head_frame(&[1; 32], 101, 498, &[2; 32], &[3; 16]);
+        assert!(!session.ingest_ble_chunk(&late_head, 13).transfer_updated);
+        assert!(!session.ingest_ble_chunk(&tail, 14).transfer_updated);
+        session.on_transport_interrupted();
+        assert!(!session.offline_reconnect_pending());
+        assert_eq!(session.ingest_ble_chunk(&tail, 15).slices_unpacked_count, 0);
+        assert_eq!(session.runtime_state, TransferRuntimeState::Suspended {
+            file_id: 101, expected_wire_bytes: 498, retries_used: 1,
+        });
+        assert_eq!(staging.load(101).unwrap().unwrap().received_slices, 2);
+    }
+
+    #[test]
+    fn offline_preemption_requires_an_offline_pull_and_no_realtime_activity() {
+        let mut session = TransportSession::new();
+        assert_eq!(session.suspend_offline_pull_for_preemption(), None);
+        session.begin_offline_pull(101, 60);
+        session.device_recording_active = true;
+        assert_eq!(session.suspend_offline_pull_for_preemption(), None);
+        session.device_recording_active = false;
+        session.pending_realtime_subscribe = true;
+        assert_eq!(session.suspend_offline_pull_for_preemption(), None);
+        session.pending_realtime_subscribe = false;
+        session.active_is_realtime = true;
+        assert!(!session.is_pulling_offline());
+        assert_eq!(session.active_offline_file_id(), None);
+        assert_eq!(session.suspend_offline_pull_for_preemption(), None);
+        session.active_is_realtime = false;
+        assert_eq!(session.suspend_offline_pull_for_preemption(), Some(101));
+    }
+
+    #[test]
+    fn deferred_resume_preserves_staging_across_priority_download() {
+        let staging = std::sync::Arc::new(MockMemoryStaging::default());
+        let mut session = staged_partial_pull(staging.clone());
+        session.set_defer_auto_resume(true);
+        assert_eq!(session.suspend_offline_pull_for_preemption(), Some(101));
+        session.on_transport_interrupted();
+        session.set_session_key([6; 32]);
+        let info = build_telemetry_frame_with_recording_status(0);
+        let out = session.ingest_ble_chunk(&info, 20);
+        assert!(session.status().handshake_complete);
+        assert!(out.outbound_tx_frames.iter().all(|f| f[5..7] != [0x1A, 0x07]));
+        assert!(session.is_offline_pull_suspended());
+        let before_clear = staging.checkpoints.lock().unwrap().len();
+        assert_eq!(session.clear_suspended_offline_pull(), Some(101));
+        assert_eq!(staging.checkpoints.lock().unwrap().len(), before_clear + 1);
+        assert_eq!(session.runtime_state, TransferRuntimeState::Idle);
+        assert_eq!(session.transfer, TransferProgress::default());
+        assert_eq!(session.active_offline_file_id(), None);
+        assert_eq!(staging.load(101).unwrap().unwrap().received_slices, 2);
+
+        assert_eq!(session.begin_offline_pull_at(202, 20, 21),
+            DeviceCommands::start_transport_audio_file(202, 0, 0));
+        let head = build_test_head_frame(&[6; 32], 202, 166, &[4; 32], &[5; 16]);
+        session.ingest_ble_chunk(&head, 22);
+        let data = build_test_slice_frame(&[4; 32], &[5; 16], &[(0, 0)]);
+        session.ingest_ble_chunk(&data, 23);
+        let done = TransportSession::build_rx_frame(0x1A, 0x0A, &202u32.to_le_bytes());
+        assert_eq!(session.ingest_ble_chunk(&done, 24).finalized_file_id, Some(202));
+        assert!(take_finalized(&mut session, Some(202)).entry.marks_ms.is_empty());
+
+        assert_eq!(session.begin_offline_pull_at(101, 60, 25),
+            DeviceCommands::start_transport_audio_file(101, 332, 0));
+        let head = build_test_head_frame(&[6; 32], 101, 498, &[2; 32], &[3; 16]);
+        session.ingest_ble_chunk(&head, 26);
+        let tail = build_test_slice_frame(&[2; 32], &[3; 16], &[(2, 0)]);
+        session.ingest_ble_chunk(&tail, 27);
+        let done = TransportSession::build_rx_frame(0x1A, 0x0A, &101u32.to_le_bytes());
+        assert_eq!(session.ingest_ble_chunk(&done, 28).finalized_file_id, Some(101));
+        let old = take_finalized(&mut session, Some(101));
+        assert_eq!(old.slice_range(), SliceRange::new(0, 3));
+        assert_eq!(old.entry.marks_ms, [20]);
+    }
+
+    #[test]
+    fn deferred_resume_waits_for_explicit_choice_after_ecdh_and_binding_auth() {
+        let mut session = TransportSession::new();
+        let request = session.begin_offline_pull(101, 60);
+        session.set_defer_auto_resume(true);
+        session.on_transport_interrupted();
+        let init = session.on_gatt_ready([1; 32]).unwrap();
+        session.ingest_ble_chunk(&build_telemetry_frame_with_recording_status(0), 20);
+        let mut reply = DeviceCrypto::p256_public_key(&[2; 32]).unwrap().to_vec();
+        let shared = DeviceCrypto::p256_ecdh_shared_secret(&[2; 32], &init[0][9..74]).unwrap();
+        reply.extend_from_slice(&shared);
+        let ecdh = TransportSession::build_rx_frame(0x2E, 0x01, &reply);
+        let out = session.ingest_ble_chunk(&ecdh, 21);
+        assert!(out.session_key_established);
+        assert!(!out.outbound_tx_frames.contains(&request));
+        assert!(session.is_offline_pull_suspended());
+        let auth = TransportSession::build_rx_frame(0x0B, 0x8B, &[0]);
+        let out = session.ingest_ble_chunk(&auth, 22);
+        assert!(out.binding_auth_updated);
+        assert!(!out.outbound_tx_frames.contains(&request));
+        assert!(session.is_offline_pull_suspended());
+        assert_eq!(session.resume_offline_pull(), Some(request));
     }
 
     #[test]

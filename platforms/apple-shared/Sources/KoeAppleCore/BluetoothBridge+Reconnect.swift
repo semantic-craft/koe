@@ -597,7 +597,13 @@ extension BluetoothBridge {
             reportError("录音豆连接中断。", error: error)
         }
         #if os(iOS)
-        guard pendingAutoReconnectCause == .offlinePull else { return }
+        if pendingAutoReconnectCause != .offlinePull {
+            if store?.runtimeDevice.transferPhase == "reconnecting" {
+                pendingAutoReconnectCause = .offlinePull
+            } else {
+                return
+            }
+        }
         #endif
         applyReconnectTrigger(.unexpectedDisconnect)
     }

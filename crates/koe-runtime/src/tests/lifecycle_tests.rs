@@ -828,7 +828,10 @@ fn offline_busy_requests_one_link_reset_then_waits_for_reconnect() {
         &mut runtime,
         json!({"type":"device_event","event":"disconnected","connectionId":"c-1"}),
     );
-    assert_eq!(runtime.snapshot(NOW)["device"]["transferPhase"], "suspended");
+    let after = runtime.snapshot(NOW);
+    assert_eq!(after["device"]["connected"], false);
+    assert_eq!(after["device"]["transferPhase"], "reconnecting");
+    assert_eq!(after["device"]["transferErrorCode"], 0);
     assert!(runtime.ensure_device_idle().is_err());
 }
 

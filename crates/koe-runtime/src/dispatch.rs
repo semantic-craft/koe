@@ -591,7 +591,9 @@ impl KoeRuntime {
                 if let Some(reason) = self.release_to_phone_block_reason() {
                     return Err(reason.into());
                 }
-                if self.bean_control_owner() != BeanControlOwner::Released {
+                if self.bean_control_owner() != BeanControlOwner::Released
+                    || self.device.view().ble_offline_pull_suspended
+                {
                     self.commit_meta_and_items(|w| {
                         w.set_ble_auto_connect(false);
                         Ok(())
@@ -613,6 +615,11 @@ impl KoeRuntime {
                 })?;
                 if !enabled {
                     self.reset_bean_preference_if_needed();
+                    if self.device.view().ble_offline_pull_suspended {
+                        self.disconnect_device_session(now)?;
+                    } else {
+                        self.device.clear_pull_requests();
+                    }
                 }
             }
             HostIntent::DeviceDownload { file_id } => {
@@ -622,7 +629,7 @@ impl KoeRuntime {
                 let processing = &mut self.processing;
                 let retention = &mut self.retention;
                 let root = &self.root;
-                self.device.download_ble_file(file_id, quitting, eff_now, |fid| {
+                self.device.download_ble_file(file_id, quitting, root, store, eff_now, |store, fid| {
                     if store.state().is_bean_file_purged(fid) {
                         store
                             .transact_meta_and_items(|w| {
@@ -659,7 +666,7 @@ impl KoeRuntime {
                     .apply_ble_command(BleCommand::ResetFailedIfIdle { quitting }, &self.env)?;
                 self.ensure_device_idle()?;
                 self.device
-                    .apply_ble_command(BleCommand::ClearAutoPullAttempts, &self.env)?;
+                    .apply_ble_command(BleCommand::DownloadAll, &self.env)?;
                 if self.maybe_start_auto_offline_pull() {
                     self.notice = Some("已开始取回录音豆离线文件".into());
                 } else {

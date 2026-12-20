@@ -154,6 +154,28 @@ struct KoeNotificationCoordinatorTests {
         #expect(backend.payloads.isEmpty)
     }
 
+    @Test("An offline reconnect holds a ready notification until sync finishes")
+    @MainActor
+    func offlineReconnectHoldsNotification() throws {
+        let backend = SpyNotificationBackend()
+        let coordinator = KoeNotificationCoordinator(backend: backend)
+        coordinator.process(snapshot: makeSnapshot(generation: 1, records: []))
+        let ready = makeRecord(
+            id: "bean-ready", title: "会议", createdAtEpochSec: 1_800_010_100, status: "已整理", isTranscribing: false
+        )
+        coordinator.process(snapshot: makeSnapshot(
+            generation: 2, records: [ready], device: makeDevice(transferPhase: "reconnecting")
+        ))
+        #expect(backend.payloads.isEmpty)
+        let queued = DeviceFileSnapshot(id: 2, title: "next", durationMs: 4_000, queued: true)
+        coordinator.process(snapshot: makeSnapshot(
+            generation: 3, records: [ready], device: makeDevice(files: [queued])
+        ))
+        #expect(backend.payloads.isEmpty)
+        coordinator.process(snapshot: makeSnapshot(generation: 4, records: [ready]))
+        #expect(backend.payloads.count == 1)
+    }
+
     @Test("Background multi-file Bean sync wave consolidates into one quiet notification without stealing focus or re-notifying")
     @MainActor
     func multiFileBeanSyncWaveConsolidatesToOneQuietNotification() throws {

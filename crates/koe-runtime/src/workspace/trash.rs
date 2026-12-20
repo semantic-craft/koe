@@ -3,7 +3,7 @@ use koe_client_services::{
     product_store::{RecordHeader, RecordQuery},
     recording_assets,
 };
-use koe_engine::product::PurgeReceipt;
+use koe_engine::product::{PurgeReceipt, RecordOrigin};
 use std::collections::BTreeSet;
 
 pub(crate) const UNDO_TRASH_WINDOW_MS: u64 = 8_000;
@@ -88,6 +88,18 @@ impl KoeRuntime {
         }
     }
 
+    fn bean_file_ids_for_records<'a>(
+        &self,
+        record_ids: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeSet<u32> {
+        record_ids
+            .into_iter()
+            .filter_map(|id| self.store.record_header(id))
+            .filter(|r| r.origin() == RecordOrigin::Bean && r.file_id() != 0)
+            .map(RecordHeader::file_id)
+            .collect()
+    }
+
     pub(crate) fn detach_records_from_session(&mut self, removed_ids: &BTreeSet<String>) {
         if removed_ids.is_empty() {
             return;
@@ -100,6 +112,7 @@ impl KoeRuntime {
             });
             let purged_bean_ids = store.state().purged_bean_file_ids;
             self.device.retain_custody_receipts(purged_bean_ids);
+            self.device.discard_purged_pulls(store);
             self.selection
                 .location
                 .record
@@ -162,6 +175,7 @@ impl KoeRuntime {
     pub(crate) fn handle_trash_record(&mut self, record_id: &str, now: u64) -> Result<(), String> {
         let _ = self.reclaim_stale_summaries();
         self.ensure_record_deletable(record_id)?;
+        let affected_bean_ids = self.bean_file_ids_for_records([record_id]);
         let now_ms = now.max(1).saturating_mul(1000);
         let title = self.commit_record(record_id, |w| {
             w.trash_record(record_id, now_ms)?;
@@ -169,6 +183,7 @@ impl KoeRuntime {
                 .map(|r| r.title.clone())
                 .unwrap_or_default())
         })?;
+        self.device.cancel_manual_pulls(&affected_bean_ids);
         self.detach_records_from_session(&BTreeSet::from([record_id.to_string()]));
         self.undo_trash = Some(UndoTrashBanner {
             record_id: record_id.to_string(),
@@ -211,6 +226,7 @@ impl KoeRuntime {
                 "没有可移入回收站的记录".into()
             });
         }
+        let affected_bean_ids = self.bean_file_ids_for_records(deletable.iter().map(String::as_str));
         let now_ms = now.max(1).saturating_mul(1000);
         let first_title = self.commit_records(&deletable, |w| {
             for id in &deletable {
@@ -220,6 +236,7 @@ impl KoeRuntime {
                 .map(|r| r.title.clone())
                 .unwrap_or_default())
         })?;
+        self.device.cancel_manual_pulls(&affected_bean_ids);
         let trashed_set: BTreeSet<String> = deletable.iter().cloned().collect();
         self.detach_records_from_session(&trashed_set);
         let trashed_count = deletable.len();
@@ -287,7 +304,9 @@ impl KoeRuntime {
     pub(crate) fn handle_purge_record(&mut self, record_id: &str) -> Result<(), String> {
         let _ = self.reclaim_stale_summaries();
         self.ensure_record_deletable(record_id)?;
+        let affected_bean_ids = self.bean_file_ids_for_records([record_id]);
         let receipt = self.commit_purge(&[record_id], |w| w.purge_record(record_id))?;
+        self.device.cancel_manual_pulls(&affected_bean_ids);
         self.detach_records_from_session(&receipt.purged_record_ids);
         self.clear_undo_trash_in(&receipt.purged_record_ids);
         if let Err(e) = self.try_reconcile_orphan_audio() {
@@ -308,7 +327,9 @@ impl KoeRuntime {
         for id in &trashed_ids {
             self.ensure_record_deletable(id)?;
         }
+        let affected_bean_ids = self.bean_file_ids_for_records(trashed_ids.iter().map(String::as_str));
         let receipt = self.commit_purge(&trashed_ids, |w| w.empty_trash())?;
+        self.device.cancel_manual_pulls(&affected_bean_ids);
         self.detach_records_from_session(&receipt.purged_record_ids);
         self.clear_undo_trash_in(&receipt.purged_record_ids);
         if let Err(e) = self.try_reconcile_orphan_audio() {
@@ -386,6 +407,8 @@ impl KoeRuntime {
         if deletable_expired.is_empty() {
             return false;
         }
+        let affected_bean_ids =
+            self.bean_file_ids_for_records(deletable_expired.iter().map(String::as_str));
         let commit_res = if !any_runtime_blocked {
             self.commit_purge(&deletable_expired, |w| w.purge_expired_trash(now_ms))
         } else {
@@ -408,6 +431,7 @@ impl KoeRuntime {
         if receipt.purged_record_ids.is_empty() {
             return false;
         }
+        self.device.cancel_manual_pulls(&affected_bean_ids);
         self.detach_records_from_session(&receipt.purged_record_ids);
         self.clear_undo_trash_in(&receipt.purged_record_ids);
         if let Err(e) = self.try_reconcile_orphan_audio() {

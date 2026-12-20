@@ -1,4 +1,5 @@
 import CoreBluetooth
+import CryptoKit
 @testable import KoeAppleCore
 import os
 import UIKit
@@ -268,7 +269,7 @@ final class IOSBluetoothRestorationTests: XCTestCase {
     }
 
     func testBusyTransferRetriesKnownPeerThenUsesBoundedBackgroundScan() throws {
-        try withBridge { bridge, central, store in
+        try withBridge { bridge, central, _ in
             let peer = TestPeer(notifying: true)
             bridge.restoreCentralIfNeeded(restoreIdentifiers: [BluetoothBridge.iosRestoreIdentifier])
             bridge.stageRestoration(peripherals: [peer], scanServices: [])
@@ -280,8 +281,8 @@ final class IOSBluetoothRestorationTests: XCTestCase {
                 tick = action
                 return { tick = nil }
             }
-            var device = store.snapshot.device
-            device.transferPhase = "reconnecting"
+            let json = #"{"state":"已连接","connected":true,"busy":true,"transferPhase":"reconnecting","transferErrorCode":4}"#
+            let device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(json.utf8))
             bridge.syncWithRuntimeDevice(device)
             try XCTUnwrap(tick)()
             XCTAssertEqual(central.connections, [peer.identifier])
@@ -334,6 +335,61 @@ final class IOSBluetoothRestorationTests: XCTestCase {
             XCTAssertNil(central.scans.last?.services)
             XCTAssertEqual(central.scans.last?.options?[CBCentralManagerScanOptionAllowDuplicatesKey] as? Bool, true)
             XCTAssertTrue(central.connections.isEmpty)
+        }
+    }
+
+    func testUnexpectedDisconnectDuringReconnectingTransferSchedulesIOSReconnect() throws {
+        try withBridge { bridge, central, store in
+            let peer = TestPeer(notifying: true)
+            bridge.restoreCentralIfNeeded(restoreIdentifiers: [BluetoothBridge.iosRestoreIdentifier])
+            bridge.stageRestoration(peripherals: [peer], scanServices: [])
+            bridge.centralStateDidChange(.poweredOn)
+            central.known = [peer]
+
+            // Complete real ECDH handshake + telemetry + 2-file catalog so Rust enters active manual pull + queued item.
+            let exchange = try XCTUnwrap(peer.writes.first { $0.count >= 75 && $0[5] == 0x2E && $0[6] == 1 })
+            let hostKey = try P256.KeyAgreement.PublicKey(x963Representation: exchange[9..<74])
+            let bean = P256.KeyAgreement.PrivateKey()
+            let secret = try bean.sharedSecretFromKeyAgreement(with: hostKey)
+            let reply = bean.publicKey.x963Representation + secret.withUnsafeBytes { Data($0) }
+            func rx(_ group: UInt8, _ command: UInt8, _ payload: [UInt8]) -> Data {
+                var bytes: [UInt8] = [9, 0xFF, 0, 0, 1, group, command, UInt8(payload.count + 10), 0]
+                bytes.append(contentsOf: payload)
+                bytes.append(bytes.reduce(0, &+))
+                return Data(bytes)
+            }
+            var telemetry = [UInt8](repeating: 0, count: 40)
+            telemetry[1] = 8
+            store.ingestBleChunk(rx(0x01, 0x01, telemetry))
+            store.ingestBleChunk(rx(0x2E, 0x01, Array(reply)))
+            XCTAssertTrue(store.snapshot.device.connected)
+
+            let fileA: UInt32 = 1_790_000_010
+            let fileB: UInt32 = 1_790_000_011
+            var catalog: [UInt8] = [2, 0]
+            for fid in [fileA, fileB] {
+                let endId = fid + 10
+                let durationMs: UInt32 = 10_000
+                withUnsafeBytes(of: fid.littleEndian) { catalog.append(contentsOf: $0) }
+                withUnsafeBytes(of: endId.littleEndian) { catalog.append(contentsOf: $0) }
+                withUnsafeBytes(of: durationMs.littleEndian) { catalog.append(contentsOf: $0) }
+            }
+            store.ingestBleChunk(rx(0x1B, 0x0E, catalog))
+            store.send(.deviceDownload(fileId: fileA))
+            store.send(.deviceDownload(fileId: fileB))
+            XCTAssertTrue(store.snapshot.device.files.contains { $0.id == fileB && $0.queued })
+
+            var tick: (@MainActor @Sendable () -> Void)?
+            bridge.scheduleReconnectTimer = { _, action in
+                tick = action
+                return { tick = nil }
+            }
+            bridge.didDisconnect(peer, on: central, error: nil)
+            XCTAssertEqual(store.snapshot.device.transferPhase, "reconnecting")
+            XCTAssertNotNil(tick)
+            try XCTUnwrap(tick)()
+            XCTAssertEqual(central.connections, [peer.identifier])
+            bridge.disconnect()
         }
     }
 }

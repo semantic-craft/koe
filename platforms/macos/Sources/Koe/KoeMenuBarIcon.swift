@@ -54,9 +54,7 @@ public enum KoeMenuBarIconState: Equatable, Sendable {
         if device.recording || device.transferPhase == "streaming_realtime" {
             return .recording
         }
-        if dji.volumes.contains(where: \.importing)
-            || device.transferPhase == "pulling_offline"
-            || device.files.contains(where: \.downloading) {
+        if dji.volumes.contains(where: \.importing) || device.isSyncingOfflineFiles {
             return .syncing
         }
         return .idle

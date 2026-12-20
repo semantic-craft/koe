@@ -12,6 +12,7 @@ use koe_engine::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -46,6 +47,8 @@ pub(super) struct DiskBeanPullStaging {
     root: PathBuf,
     active: Mutex<Option<ActivePartWriter>>,
     revision: AtomicU64,
+    #[cfg(test)]
+    pub(super) loads: AtomicU64,
 }
 
 impl DiskBeanPullStaging {
@@ -54,6 +57,8 @@ impl DiskBeanPullStaging {
             root,
             active: Mutex::new(None),
             revision: AtomicU64::new(1),
+            #[cfg(test)]
+            loads: AtomicU64::new(0),
         }
     }
 
@@ -76,6 +81,21 @@ impl DiskBeanPullStaging {
 
     fn staging_dir(&self) -> PathBuf {
         self.root.join(STAGING_DIR_NAME)
+    }
+
+    pub(super) fn part_ids(&self) -> BTreeSet<u32> {
+        let dir = self.staging_dir();
+        if reject_symlink_path(&dir).is_err() {
+            return BTreeSet::new();
+        }
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name();
+                name.to_str()?.strip_suffix(".part")?.parse().ok()
+            })
+            .collect()
     }
 
     pub(super) fn part_path(&self, file_id: u32) -> PathBuf {
@@ -159,6 +179,8 @@ impl DiskBeanPullStaging {
 
 impl OfflinePullStaging for DiskBeanPullStaging {
     fn load(&self, file_id: u32) -> Result<Option<StagedOfflineMeta>, String> {
+        #[cfg(test)]
+        self.loads.fetch_add(1, Ordering::Relaxed);
         if file_id == 0 {
             return Ok(None);
         }
