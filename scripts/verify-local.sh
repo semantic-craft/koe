@@ -118,7 +118,7 @@ fi
 
 note "test: rust workspace"
 if command -v cargo-nextest >/dev/null 2>&1; then
-  cargo nextest run --workspace ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --status-level fail
+  cargo nextest run --workspace ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --no-fail-fast --status-level fail
   cargo test --workspace --doc ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --quiet
 else
   cargo test --workspace ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --quiet

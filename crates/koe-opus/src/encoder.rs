@@ -255,17 +255,20 @@ mod tests {
     fn synthetic_voice_signal(sample_rate: u32, seconds: usize) -> Vec<i16> {
         let total = (sample_rate as usize) * seconds;
         let mut pcm = Vec::with_capacity(total);
+        let dt = 1.0 / f64::from(sample_rate);
+        let mut phase = 0.0_f64;
         for i in 0..total {
-            let t = (i as f64) / f64::from(sample_rate);
+            let t = (i as f64) * dt;
             let cycle_pos = t % 2.0;
             let sample = if cycle_pos < 0.7 {
                 let env = (std::f64::consts::PI * cycle_pos / 0.7).sin();
                 let f0 = 180.0 + 35.0 * (2.0 * std::f64::consts::PI * 1.5 * t).sin();
-                let sig = 0.55 * (2.0 * std::f64::consts::PI * f0 * t).sin()
-                    + 0.30 * (2.0 * std::f64::consts::PI * (2.0 * f0) * t).sin()
-                    + 0.15 * (2.0 * std::f64::consts::PI * (3.0 * f0) * t).sin();
+                phase += 2.0 * std::f64::consts::PI * f0 * dt;
+                let sig =
+                    0.55 * phase.sin() + 0.30 * (2.0 * phase).sin() + 0.15 * (3.0 * phase).sin();
                 (sig * env * 14_000.0).round() as i16
             } else {
+                phase = 0.0;
                 0i16
             };
             pcm.push(sample);
