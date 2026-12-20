@@ -3,11 +3,16 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: platforms/ios/build-native.sh [device|simulator]
+Usage: platforms/ios/build-native.sh [device|simulator|--device|--simulator] [--release|--debug]
 
 Cross-compiles libkoe_host_api.a (--no-default-features) for iOS arm64
 (device: aarch64-apple-ios, simulator: aarch64-apple-ios-sim) and verifies
 arm64 architecture and all 19 exported C ABI v2 symbols.
+
+Environment:
+  KOE_IOS_CARGO_PROFILE  Cargo profile: release (default) or dev/debug.
+                         Explicit --release / --debug flags override this.
+                         Device builds strictly require release profile.
 USAGE
 }
 
@@ -16,27 +21,68 @@ die() {
   exit 1
 }
 
-if [[ $# -gt 1 ]]; then
-  usage >&2
-  exit 2
-fi
+VARIANT=""
+PROFILE_CLI=""
 
-case "${1:-simulator}" in
-  -h|--help) usage; exit 0 ;;
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    device|--device)
+      [[ -z "$VARIANT" ]] || die "variant already specified as '$VARIANT' (unexpected '$1')"
+      VARIANT="device"
+      ;;
+    simulator|--simulator)
+      [[ -z "$VARIANT" ]] || die "variant already specified as '$VARIANT' (unexpected '$1')"
+      VARIANT="simulator"
+      ;;
+    --release)
+      [[ -z "$PROFILE_CLI" ]] || die "profile flag already specified as '$PROFILE_CLI' (unexpected '$1')"
+      PROFILE_CLI="release"
+      ;;
+    --debug)
+      [[ -z "$PROFILE_CLI" ]] || die "profile flag already specified as '$PROFILE_CLI' (unexpected '$1')"
+      PROFILE_CLI="dev"
+      ;;
+    *)
+      die "unsupported argument '$1' (expected device|simulator|--device|--simulator|--release|--debug)"
+      ;;
+  esac
+  shift
+done
+
+VARIANT="${VARIANT:-simulator}"
+case "$VARIANT" in
   device)
-    VARIANT="device"
     RUST_TARGET="aarch64-apple-ios"
     SDK="iphoneos"
     ;;
   simulator)
-    VARIANT="simulator"
     RUST_TARGET="aarch64-apple-ios-sim"
     SDK="iphonesimulator"
     ;;
+esac
+
+RAW_PROFILE="${PROFILE_CLI:-${KOE_IOS_CARGO_PROFILE:-release}}"
+case "$RAW_PROFILE" in
+  release)
+    CARGO_PROFILE="release"
+    CARGO_PROFILE_DIR="release"
+    ;;
+  dev|debug)
+    CARGO_PROFILE="dev"
+    CARGO_PROFILE_DIR="debug"
+    ;;
   *)
-    die "unsupported variant '$1' (expected device or simulator)"
+    die "unsupported cargo profile '$RAW_PROFILE' (expected release or dev)"
     ;;
 esac
+
+if [[ "$VARIANT" == "device" && "$CARGO_PROFILE" != "release" ]]; then
+  die "device builds strictly require release profile (refused profile='$CARGO_PROFILE')"
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || (cd "$SCRIPT_DIR/../.." && pwd))"
@@ -60,16 +106,18 @@ cargo_args=(
   -p koe-host-api
   --no-default-features
   --target "$RUST_TARGET"
-  --release
   --locked
 )
+if [[ "$CARGO_PROFILE" == "release" ]]; then
+  cargo_args+=(--release)
+fi
 if [[ "${KOE_CARGO_OFFLINE:-0}" == "1" ]]; then
   cargo_args+=(--offline)
 fi
 
 cargo "${cargo_args[@]}"
 
-BUILT_LIB="$CARGO_TARGET_DIR/$RUST_TARGET/release/libkoe_host_api.a"
+BUILT_LIB="$CARGO_TARGET_DIR/$RUST_TARGET/$CARGO_PROFILE_DIR/libkoe_host_api.a"
 [[ -f "$BUILT_LIB" ]] || die "expected Rust staticlib missing: $BUILT_LIB"
 
 OUTPUT_DIR="$REPO_ROOT/target/ios/$VARIANT"
@@ -110,5 +158,5 @@ for sym in "${REQUIRED_SYMBOLS[@]}"; do
   fi
 done
 
-printf 'ios build-native passed: variant=%s target=%s lib=%s (%d symbols, arm64)\n' \
-  "$VARIANT" "$RUST_TARGET" "$OUTPUT_LIB" "${#REQUIRED_SYMBOLS[@]}"
+printf 'ios build-native passed: variant=%s profile=%s target=%s lib=%s (%d symbols, arm64)\n' \
+  "$VARIANT" "$CARGO_PROFILE" "$RUST_TARGET" "$OUTPUT_LIB" "${#REQUIRED_SYMBOLS[@]}"
