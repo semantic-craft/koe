@@ -19,6 +19,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       swift: ${{ steps.filter.outputs.swift }}
+      macos: ${{ steps.filter.outputs.macos }}
       ios: ${{ steps.filter.outputs.ios }}
       android: ${{ steps.filter.outputs.android }}
       scripts: ${{ steps.filter.outputs.scripts }}
@@ -35,11 +36,13 @@ jobs:
         run: |
           set -euo pipefail
           swift=false
+          macos=false
           ios=false
           android=false
           scripts=false
           if [[ "$EVENT_NAME" != "pull_request" || -z "$BASE_SHA" || -z "$HEAD_SHA" ]]; then
             swift=true
+            macos=true
             ios=true
             android=true
             scripts=true
@@ -49,6 +52,11 @@ jobs:
               case "$path" in
                 platforms/macos/*|platforms/ios/*|platforms/apple-shared/*|.swiftlint.yml|.github/workflows/ci.yml)
                   swift=true
+                  ;;
+              esac
+              case "$path" in
+                platforms/macos/*|platforms/apple-shared/*|assets/artwork/*|platforms/ios/App/Assets.xcassets/AppIcon.appiconset/*|platforms/android/gradle-app/app/src/main/res/mipmap-*/ic_launcher_*.png|scripts/generate-app-icons.swift|scripts/verify-local.sh|scripts/check|scripts/ci.py|crates/koe-host-api/*|crates/koe-runtime/*|crates/koe-engine/*|crates/koe-opus/*|crates/koe-client-base/*|crates/koe-client-providers/*|crates/koe-client-services/*|Cargo.toml|Cargo.lock|.cargo/*|.github/workflows/ci.yml)
+                  macos=true
                   ;;
               esac
               case "$path" in
@@ -69,35 +77,89 @@ jobs:
             done <<< "$changed"
           else
             swift=true
+            macos=true
             ios=true
             android=true
             scripts=true
           fi
           {
             echo "swift=$swift"
+            echo "macos=$macos"
             echo "ios=$ios"
             echo "android=$android"
             echo "scripts=$scripts"
           } >> "$GITHUB_OUTPUT"
 
-  test:
-    runs-on: macos-26
-    timeout-minutes: 30
+  rust-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
+      - name: Ensure native build tools
+        run: |
+          set -euo pipefail
+          missing_pkgs=()
+          command -v cmake >/dev/null 2>&1 || missing_pkgs+=(cmake)
+          command -v g++ >/dev/null 2>&1 || missing_pkgs+=(g++)
+          command -v pkg-config >/dev/null 2>&1 || missing_pkgs+=(pkg-config)
+          if (( ${#missing_pkgs[@]} > 0 )); then
+            sudo apt-get update
+            sudo apt-get install -y "${missing_pkgs[@]}"
+          fi
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
       - uses: Swatinem/rust-cache@v2
         with:
-          prefix-key: macos-test
-      - name: Run required checks
+          prefix-key: linux-rust
+      - uses: taiki-e/install-action@nextest
+      - name: Run Rust and contract checks
+        run: python3 scripts/ci.py --rust-only
+
+  macos-host:
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.macos == 'true'
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: macos-host
+      - name: Run macOS host checks
         run: |
           export PATH="/opt/homebrew/bin:$PATH"
-          python3 scripts/ci.py
+          ./scripts/verify-local.sh --macos-only
+
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [changes, rust-check, macos-host]
+    if: always()
+    steps:
+      - name: Aggregate required CI results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RUST_RESULT: ${{ needs.rust-check.result }}
+          MACOS_RESULT: ${{ needs.macos-host.result }}
+        run: |
+          set -euo pipefail
+          echo "changes=${CHANGES_RESULT} rust-check=${RUST_RESULT} macos-host=${MACOS_RESULT}"
+          if [[ "${CHANGES_RESULT}" != "success" ]]; then
+            echo "error: changes job did not succeed (${CHANGES_RESULT})" >&2
+            exit 1
+          fi
+          if [[ "${RUST_RESULT}" != "success" ]]; then
+            echo "error: rust-check job did not succeed (${RUST_RESULT})" >&2
+            exit 1
+          fi
+          if [[ "${MACOS_RESULT}" != "success" && "${MACOS_RESULT}" != "skipped" ]]; then
+            echo "error: macos-host job did not succeed or skip (${MACOS_RESULT})" >&2
+            exit 1
+          fi
 
   swiftlint:
     needs: [changes]
@@ -219,7 +281,7 @@ jobs:
         run: |
           cd platforms/android/gradle-app
           for attempt in 1 2; do
-            if ./gradlew testGithubDebugUnitTest lintGithubRelease lintPlayRelease --console=plain --max-workers=2; then
+            if ./gradlew testGithubDebugUnitTest lintGithubRelease lintPlayRelease --console=plain --build-cache --max-workers=4; then
               exit 0
             fi
             if [[ "$attempt" -eq 2 ]]; then

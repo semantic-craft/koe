@@ -117,18 +117,20 @@ final class IOSPlaybackTests: XCTestCase {
         try file.write(from: pcm)
     }
 
-    private func until(_ message: String, file: StaticString = #filePath, line: UInt = #line,
+    private func until(_ message: String, timeout: Duration = .seconds(6),
+                       file: StaticString = #filePath, line: UInt = #line,
                        _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(4)
+        let deadline = ContinuousClock.now + timeout
         while !condition(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         _ = try XCTUnwrap(condition() ? true : nil, message, file: file, line: line)
     }
 
-    private func play(_ store: HostSessionStore) async throws {
+    private func play(_ store: HostSessionStore, timeout: Duration = .seconds(6),
+                      file: StaticString = #filePath, line: UInt = #line) async throws {
         store.send(.playback(isPlaying: true))
-        try await until("AVPlayer must advance the Rust playback position") {
+        try await until("AVPlayer must advance the Rust playback position", timeout: timeout, file: file, line: line) {
             store.snapshot.playback.positionMs > 0 && store.snapshot.playback.isPlaying
         }
     }
@@ -201,7 +203,8 @@ final class IOSPlaybackTests: XCTestCase {
         let sessionActive = OSAllocatedUnfairLock(initialState: false)
         let session = IOSAudioSession { active in sessionActive.withLock { $0 = active } }
         try await fixture(audioSession: session) { store, host, _ in
-            try await play(store)
+            // First test in suite order to initialize Simulator AudioQueue; allow cold-start headroom on 3-vCPU CI.
+            try await play(store, timeout: .seconds(12))
             XCTAssertTrue(sessionActive.withLock { $0 })
             let item = try await seekItem(store, host: host, to: 800)
             try await until("playback must advance after seeking") { store.snapshot.playback.positionMs > 900 }
