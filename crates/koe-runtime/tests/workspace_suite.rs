@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "suites/workspace/common.rs"]
+mod common;
 #[path = "suites/workspace/day_journal.rs"]
 mod day_journal;
 #[path = "suites/workspace/mode_workspaces.rs"]

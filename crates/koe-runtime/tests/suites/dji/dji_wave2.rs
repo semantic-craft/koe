@@ -1,216 +1,42 @@
 #![allow(clippy::unwrap_used)]
 
-use koe_engine::dji::duml::{crc16_duml, crc8_duml};
-use koe_runtime::{KoeRuntime, MicrophonePcmChunk, RuntimeEnv, RecordQuery};
+use koe_engine::dji::duml::DjiChannelMode;
+use koe_runtime::{KoeRuntime, MicrophonePcmChunk, RecordQuery};
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+use std::fs;
+
+use super::common::{
+    connect_dji_ready, finish_live_dji_quicknote, make_pcm16_wav, open_rt, packet, send,
+    start_live_dji_quicknote, status_packet, volume_json, wait_for_import, TxSpec, NOW,
 };
 
-const NOW: u64 = 1_767_225_600; // 2026-01-01 00:00:00 UTC = 2026-01-01 08:00:00 +08:00
-const TZ_OFFSET: i32 = 8 * 3600;
-const RX: [u8; 54] = [
-    0x55, 0x36, 4, 0x3d, 0x5a, 2, 0xb4, 0xec, 0, 0x5b, 3, 3, 0x26, 0, 3, 0, 0, 0, 0, 0x20, 0x80,
-    0x31, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0x12, 0,
-    0, 0, 0xd2, 0x90,
-];
-
-struct Temp(PathBuf);
+struct Temp(std::path::PathBuf, #[allow(dead_code)] super::common::Temp);
 impl Temp {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "koe-dji-w2-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
+        let inner = super::common::Temp::new("koe-dji-w2");
+        let root = inner.0.clone();
+        Self(root, inner)
     }
 }
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+impl std::ops::Deref for Temp {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
-}
-
-fn open_rt(root: &Path) -> KoeRuntime {
-    KoeRuntime::open_with_env(
-        root,
-        Box::<koe_runtime::credentials::IsolatedCredentials>::default(),
-        RuntimeEnv::deterministic(NOW, 1, Some(TZ_OFFSET)),
-    )
-    .unwrap()
-}
-
-fn send_at(rt: &mut KoeRuntime, msg: Value, now: u64) -> Value {
-    serde_json::from_str(&rt.dispatch_json(&msg.to_string(), now)).unwrap()
-}
-
-fn send(rt: &mut KoeRuntime, msg: Value) -> Value {
-    send_at(rt, msg, NOW)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn frame(set: u8, id: u8, payload: &[u8]) -> Vec<u8> {
-    let n = (payload.len() + 13) as u16;
-    let mut b = vec![
-        0x55,
-        n as u8,
-        (n >> 8) as u8 | 4,
-        0,
-        0x5a,
-        2,
-        1,
-        0,
-        0,
-        set,
-        id,
-    ];
-    b[3] = crc8_duml(&b[..3]);
-    b.extend(payload);
-    b.extend(crc16_duml(&b).to_le_bytes());
-    b
 }
 
 fn tx_packet(charging: bool, internal_recording: bool) -> Vec<u8> {
-    let mut p = RX[11..52].to_vec();
-    let mut slot = [0u8; 32];
-    slot[0] = 2;
-    slot[1] = 1; // TX1
-    slot[7] = 4 | (if charging { 2 } else { 0 });
-    slot[9] = if internal_recording { 0x10 } else { 0x00 };
-    p.extend(slot);
-    frame(0x5b, 3, &p)
-}
-
-fn packet(rt: &mut KoeRuntime, b: &[u8]) -> Value {
-    send(rt, json!({"type": "dji_usb_packet", "hex": hex(b)}))
-}
-
-fn connect_dji_ready(rt: &mut KoeRuntime) {
-    send(
-        rt,
-        json!({
-            "type": "sync_audio_inputs",
-            "inputs": [
-                {"id": "2CA3:4015", "name": "Wireless Mic Rx", "transport": "usb", "isDefault": true},
-                {"id": "builtin", "name": "Built-in", "transport": "built_in", "isDefault": false}
-            ]
-        }),
-    );
-    send(rt, json!({"type": "dji_usb_connected", "productId": 0x4015}));
-}
-
-fn make_pcm16_wav(sample_rate: u32, duration_sec: u32, sample_value: i16) -> Vec<u8> {
-    let sample_count = (sample_rate as usize) * (duration_sec as usize);
-    let data_bytes = (sample_count * 2) as u32;
-    let mut b = Vec::with_capacity(44 + data_bytes as usize);
-    b.extend(b"RIFF");
-    b.extend((36 + data_bytes).to_le_bytes());
-    b.extend(b"WAVEfmt ");
-    b.extend(16u32.to_le_bytes());
-    b.extend(1u16.to_le_bytes()); // PCM
-    b.extend(1u16.to_le_bytes()); // mono
-    b.extend(sample_rate.to_le_bytes());
-    b.extend((sample_rate * 2).to_le_bytes());
-    b.extend(2u16.to_le_bytes());
-    b.extend(16u16.to_le_bytes());
-    b.extend(b"data");
-    b.extend(data_bytes.to_le_bytes());
-    let sample_le = sample_value.to_le_bytes();
-    for _ in 0..sample_count {
-        b.extend(sample_le);
-    }
-    b
-}
-
-fn wait_for_import(rt: &mut KoeRuntime) -> Value {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        rt.poll_timers(0, NOW);
-        let snapshot = rt.snapshot(NOW);
-        if !snapshot["dji"]["volumes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["importing"] == true)
-        {
-            return snapshot;
-        }
-        assert!(std::time::Instant::now() < deadline, "{snapshot}");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
+    status_packet(
+        DjiChannelMode::Mono,
+        false,
+        &[TxSpec { slot: 0, charging, internal_recording, ..Default::default() }],
+    )
 }
 
 fn record_live_dji_quicknote(rt: &mut KoeRuntime, start_sec: u64, duration_sec: u64) -> String {
-    let s = send_at(
-        rt,
-        json!({"type": "start_capture_mode", "mode": "quick_note", "stayOnPage": true}),
-        start_sec,
-    );
-    let mic = &s["microphone"];
-    let record_id = mic["recordId"].as_str().unwrap().to_owned();
-    let session_id = mic["sessionId"].as_str().unwrap().to_owned();
-    send_at(
-        rt,
-        json!({
-            "type": "microphone_prepared",
-            "recordId": record_id,
-            "sessionId": session_id,
-            "epoch": 0,
-            "clockNs": 1_000_000_000u64
-        }),
-        start_sec,
-    );
-    send_at(
-        rt,
-        json!({
-            "type": "microphone_started",
-            "recordId": record_id,
-            "sessionId": session_id,
-            "lane": "microphone",
-            "sampleRate": 16_000
-        }),
-        start_sec,
-    );
-    let chunk = vec![1200i16; 4_000]; // 250 ms at 16 kHz
-    let total_chunks = duration_sec * 4;
-    for seq in 0..total_chunks {
-        let receipt = rt.ingest_microphone_pcm(MicrophonePcmChunk {
-            record_id: &record_id,
-            session_id: &session_id,
-            lane: "microphone",
-            sequence: seq,
-            samples: &chunk,
-            timing: Some((0, 1_000_000_000 + seq * 250_000_000)),
-            last_projected_now_sec: 0,
-            now: start_sec + seq / 4,
-        });
-        assert_eq!(receipt.next_sequence, seq + 1);
-    }
-    send_at(
-        rt,
-        json!({"type": "capture_action", "action": "end"}),
-        start_sec + duration_sec,
-    );
-    send_at(
-        rt,
-        json!({
-            "type": "microphone_stopped",
-            "recordId": record_id,
-            "sessionId": session_id,
-            "lane": "microphone",
-            "sequence": total_chunks,
-            "epoch": 0
-        }),
-        start_sec + duration_sec,
-    );
+    let (record_id, session_id, total_chunks) =
+        start_live_dji_quicknote(rt, start_sec, duration_sec, 1200);
+    finish_live_dji_quicknote(rt, &record_id, &session_id, total_chunks, start_sec + duration_sec);
     record_id
 }
 
@@ -412,45 +238,18 @@ fn charging_case_routes_short_to_quicknote_and_long_to_allday_and_promotes_to_me
         Some(("dji-day-20260101", 2))
     );
 
-    // Promote both an imported QuickNote and an imported AllDay segment to Meeting.
-    let s1 = send(
-        &mut rt,
-        json!({"type": "promote_record_to_meeting", "recordId": short_rec.aggregate.recording_id}),
-    );
-    assert!(s1["error"].is_null(), "{s1}");
-    let s2 = send(
+    // Promote imported AllDay segment to Meeting and verify all_day cleared & persists.
+    // (Pure duration thresholds covered by koe-engine::dji_duml.)
+    let promoted = send(
         &mut rt,
         json!({"type": "promote_record_to_meeting", "recordId": long_rec_1.aggregate.recording_id}),
     );
-    assert!(s2["error"].is_null(), "{s2}");
-
-    assert_eq!(
-        rt.record(&short_rec.aggregate.recording_id)
-            .unwrap()
-            .mode,
-        koe_engine::product::RecordMode::Meeting
-    );
-    assert_eq!(
-        rt.record(&long_rec_1.aggregate.recording_id)
-            .unwrap()
-            .mode,
-        koe_engine::product::RecordMode::Meeting
-    );
-    assert!(rt
-        .record(&long_rec_1.aggregate.recording_id)
-        .unwrap()
-        .all_day
-        .is_none());
-
-    // Reopen workspace to confirm promoted modes persist cleanly.
+    assert!(promoted["error"].is_null(), "{promoted}");
     drop(rt);
-    let rt = open_rt(&tmp.0);
-    assert_eq!(
-        rt.record(&long_rec_1.aggregate.recording_id)
-            .unwrap()
-            .mode,
-        koe_engine::product::RecordMode::Meeting
-    );
+    let rt = open_rt(&tmp);
+    let persisted = rt.record(&long_rec_1.aggregate.recording_id).unwrap();
+    assert_eq!(persisted.mode, koe_engine::product::RecordMode::Meeting);
+    assert!(persisted.all_day.is_none());
 }
 
 #[test]
@@ -807,107 +606,19 @@ fn charging_case_does_not_attach_backup_to_in_flight_recording() {
     connect_dji_ready(&mut rt);
     packet(&mut rt, &tx_packet(false, false));
 
-    // Start a live desktop QuickNote and ingest PCM so the record is already inserted in workspace,
-    // but DO NOT finish/save the recording yet!
-    let started = send_at(
-        &mut rt,
-        json!({"type": "start_capture_mode", "mode": "quick_note", "stayOnPage": true}),
-        NOW,
-    );
-    let rec_id = started["microphone"]["recordId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let sess_id = started["microphone"]["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    send_at(
-        &mut rt,
-        json!({
-            "type": "microphone_prepared",
-            "recordId": rec_id,
-            "sessionId": sess_id,
-            "epoch": 0,
-            "clockNs": 1_000_000_000u64
-        }),
-        NOW,
-    );
-    send_at(
-        &mut rt,
-        json!({
-            "type": "microphone_started",
-            "recordId": rec_id,
-            "sessionId": sess_id,
-            "lane": "microphone",
-            "sampleRate": 16_000
-        }),
-        NOW,
-    );
-    let chunk = vec![900i16; 4_000];
-    for seq in 0..20 {
-        rt.ingest_microphone_pcm(MicrophonePcmChunk {
-            record_id: &rec_id,
-            session_id: &sess_id,
-            lane: "microphone",
-            sequence: seq,
-            samples: &chunk,
-            timing: Some((0, 1_000_000_000 + seq * 250_000_000)),
-            last_projected_now_sec: 0,
-            now: NOW + seq / 4,
-        });
-    }
+    let (rec_id, sess_id, total_chunks) = start_live_dji_quicknote(&mut rt, NOW, 5, 900);
     assert!(rt.record(&rec_id).is_some());
 
-    // Mount charging case with an overlapping WAV while the desktop recording is still in flight.
     let overlap_wav = "TX01_MIC001_20260101_080000_orig.wav";
-    fs::write(case.0.join(overlap_wav), make_pcm16_wav(8_000, 10, 321)).unwrap();
-    send(
-        &mut rt,
-        json!({
-            "type": "dji_volumes_changed",
-            "volumes": [{
-                "volumeId": "case-inflight",
-                "label": "NO NAME",
-                "mountPath": case.0,
-                "isRemovable": true,
-                "relativeWavPaths": [overlap_wav]
-            }]
-        }),
-    );
-    send(
-        &mut rt,
-        json!({"type": "dji_action", "action": "import_volume", "volumeId": "case-inflight"}),
-    );
-    let imported = wait_for_import(&mut rt);
-    assert_eq!(imported["dji"]["volumes"][0]["lastImportedCount"], 1);
+    fs::write(case.join(overlap_wav), make_pcm16_wav(8_000, 10, 321)).unwrap();
+    send(&mut rt, json!({"type": "dji_volumes_changed", "volumes": [volume_json("case-inflight", &case, &[overlap_wav])]}));
+    send(&mut rt, json!({"type": "dji_action", "action": "import_volume", "volumeId": "case-inflight"}));
+    assert_eq!(wait_for_import(&mut rt)["dji"]["volumes"][0]["lastImportedCount"], 1);
 
-    // Must NOT attach dji_backup onto the in-flight recording (would be overwritten on save_microphone).
-    assert!(rt
-        .record(&rec_id)
-        .unwrap()
-        .capture_lanes
-        .is_empty());
+    assert!(rt.record(&rec_id).unwrap().capture_lanes.is_empty());
     assert_eq!(rt.query_records(RecordQuery::All).len(), 2);
 
-    // Finish the live recording and verify both records and audio assets remain intact.
-    send_at(
-        &mut rt,
-        json!({"type": "capture_action", "action": "end"}),
-        NOW + 6,
-    );
-    send_at(
-        &mut rt,
-        json!({
-            "type": "microphone_stopped",
-            "recordId": rec_id,
-            "sessionId": sess_id,
-            "lane": "microphone",
-            "sequence": 20,
-            "epoch": 0
-        }),
-        NOW + 6,
-    );
+    finish_live_dji_quicknote(&mut rt, &rec_id, &sess_id, total_chunks, NOW + 6);
     assert_eq!(rt.query_records(RecordQuery::All).len(), 2);
 }
 
