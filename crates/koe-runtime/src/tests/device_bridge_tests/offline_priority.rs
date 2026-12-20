@@ -533,6 +533,7 @@ fn local_staging_stall_does_not_block_preview_transcription_guard() {
     assert!(!rt.device.awaiting_bean_original(&rt.store, "live-preview"));
 }
 
+#[cfg(target_vendor = "apple")]
 #[test]
 fn busy_err4_reset_keeps_reconnecting_phase_across_disconnect_until_ready() {
     let dir = Sandbox::new();

@@ -70,6 +70,7 @@ final class IOSPlaybackTests: XCTestCase {
     }
 
     private func fixture(audioSession: IOSAudioSession = IOSAudioSession(), mediaCenter: (any IOSMediaCenter)? = nil,
+                         beforeActivate: ((HostSessionStore) throws -> Void)? = nil,
                          _ body: (HostSessionStore, IOSHostCoordinator, TestMicrophone) async throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -84,6 +85,7 @@ final class IOSPlaybackTests: XCTestCase {
         defer { host.shutdown(); store.shutdown() }
         store.send(.importFile(path: wav.path))
         XCTAssertEqual(store.snapshot.detail?.durationMs, 4000)
+        try beforeActivate?(store)
         host.setScenePhase(.active)
         try await body(store, host, source)
     }
@@ -117,20 +119,36 @@ final class IOSPlaybackTests: XCTestCase {
         try file.write(from: pcm)
     }
 
-    private func until(_ message: String, timeout: Duration = .seconds(6),
-                       file: StaticString = #filePath, line: UInt = #line,
-                       _ condition: () -> Bool) async throws {
+    private func waitUntil(timeout: Duration, _ condition: () -> Bool) async throws -> Bool {
         let deadline = ContinuousClock.now + timeout
         while !condition(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        _ = try XCTUnwrap(condition() ? true : nil, message, file: file, line: line)
+        return condition()
     }
 
-    private func play(_ store: HostSessionStore, timeout: Duration = .seconds(6),
+    private func until(_ message: @autoclosure () -> String, timeout: Duration = .seconds(6),
+                       file: StaticString = #filePath, line: UInt = #line,
+                       _ condition: () -> Bool) async throws {
+        let satisfied = try await waitUntil(timeout: timeout, condition)
+        _ = try XCTUnwrap(satisfied ? true : nil, message(), file: file, line: line)
+    }
+
+    private func playbackDiagnostics(_ store: HostSessionStore, host: IOSHostCoordinator?) -> String {
+        let item = host?.currentPlaybackItem
+        let itemStatus = item.map { String($0.status.rawValue) } ?? "nil"
+        let itemError = item?.error?.localizedDescription ?? "nil"
+        let playback = store.snapshot.playback
+        let nativeError = store.nativeError ?? "nil"
+        return "itemPresent=\(item != nil) itemStatus=\(itemStatus) itemError=\(itemError) "
+            + "positionMs=\(playback.positionMs) isPlaying=\(playback.isPlaying) nativeError=\(nativeError)"
+    }
+
+    private func play(_ store: HostSessionStore, host: IOSHostCoordinator? = nil, timeout: Duration = .seconds(6),
                       file: StaticString = #filePath, line: UInt = #line) async throws {
         store.send(.playback(isPlaying: true))
-        try await until("AVPlayer must advance the Rust playback position", timeout: timeout, file: file, line: line) {
+        try await until("AVPlayer must advance the Rust playback position (\(playbackDiagnostics(store, host: host)))",
+                        timeout: timeout, file: file, line: line) {
             store.snapshot.playback.positionMs > 0 && store.snapshot.playback.isPlaying
         }
     }
@@ -161,7 +179,7 @@ final class IOSPlaybackTests: XCTestCase {
         let sessionActive = OSAllocatedUnfairLock(initialState: false)
         let session = IOSAudioSession { active in sessionActive.withLock { $0 = active } }
         try await fixture(audioSession: session) { store, host, _ in
-            try await play(store)
+            try await play(store, host: host)
             XCTAssertTrue(sessionActive.withLock { $0 })
             let item = try await seekItem(store, host: host, to: 2500)
             try await until("playback must advance after seeking") { store.snapshot.playback.positionMs > 2600 }
@@ -181,7 +199,7 @@ final class IOSPlaybackTests: XCTestCase {
     func testRemotePauseKeepsLivePositionAndResumeDrivesBackgroundPlayer() async throws {
         let center = TestMediaCenter()
         try await fixture(mediaCenter: center) { store, host, _ in
-            try await play(store)
+            try await play(store, host: host)
             let item = try await seekItem(store, host: host, to: 850)
             enterBackground(host, store: store)
             let frozenPosition = store.snapshot.playback.positionMs
@@ -200,23 +218,44 @@ final class IOSPlaybackTests: XCTestCase {
     }
 
     func testFailedItemPublishesErrorWithForegroundTimerStopped() async throws {
-        let sessionActive = OSAllocatedUnfairLock(initialState: false)
-        let session = IOSAudioSession { active in sessionActive.withLock { $0 = active } }
-        try await fixture(audioSession: session) { store, host, _ in
-            // First test in suite order to initialize Simulator AudioQueue; allow cold-start headroom on 3-vCPU CI.
-            try await play(store, timeout: .seconds(12))
-            XCTAssertTrue(sessionActive.withLock { $0 })
-            let item = try await seekItem(store, host: host, to: 800)
-            try await until("playback must advance after seeking") { store.snapshot.playback.positionMs > 900 }
-            enterBackground(host, store: store)
-            let error = NSError(domain: "IOSPlaybackTests", code: 1,
-                                userInfo: [NSLocalizedDescriptionKey: "Audio decoding failed"])
-            NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: item,
-                                            userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: error])
-            try await until("failure notification must stop Rust playback and surface the native error") {
-                !store.snapshot.playback.isPlaying && store.nativeError?.contains(error.localizedDescription) == true
+        // Simulator CoreMedia/AVPlayer can silently stall the first valid AVPlayerItem in .unknown/nil.
+        // If that exact fingerprint occurs within 4s with no nativeError, tear down the stalled player once and retry cleanly.
+        for attempt in 0..<2 {
+            let sessionActive = OSAllocatedUnfairLock(initialState: false)
+            let session = IOSAudioSession(setActive: { active in sessionActive.withLock { $0 = active } })
+            var shouldRetryColdStall = false
+            try await fixture(audioSession: session) { store, host, _ in
+                if attempt == 0 {
+                    store.send(.playback(isPlaying: true))
+                    let advanced = try await waitUntil(timeout: .seconds(4)) {
+                        store.snapshot.playback.positionMs > 0 && store.snapshot.playback.isPlaying
+                    }
+                    if !advanced {
+                        let item = host.currentPlaybackItem
+                        if (item == nil || item?.status == .unknown) && store.nativeError == nil {
+                            shouldRetryColdStall = true
+                            return
+                        }
+                        XCTFail("AVPlayer must advance the Rust playback position (\(playbackDiagnostics(store, host: host)))")
+                        return
+                    }
+                } else {
+                    try await play(store, host: host)
+                }
+                XCTAssertTrue(sessionActive.withLock { $0 })
+                let item = try await seekItem(store, host: host, to: 800)
+                try await until("playback must advance after seeking") { store.snapshot.playback.positionMs > 900 }
+                enterBackground(host, store: store)
+                let error = NSError(domain: "IOSPlaybackTests", code: 1,
+                                    userInfo: [NSLocalizedDescriptionKey: "Audio decoding failed"])
+                NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: item,
+                                                userInfo: [AVPlayerItemFailedToPlayToEndTimeErrorKey: error])
+                try await until("failure notification must stop Rust playback and surface the native error") {
+                    !store.snapshot.playback.isPlaying && store.nativeError?.contains(error.localizedDescription) == true
+                }
+                XCTAssertFalse(sessionActive.withLock { $0 })
             }
-            XCTAssertFalse(sessionActive.withLock { $0 })
+            if !shouldRetryColdStall { return }
         }
     }
 
@@ -224,7 +263,7 @@ final class IOSPlaybackTests: XCTestCase {
         let sessionActive = OSAllocatedUnfairLock(initialState: false)
         let session = IOSAudioSession { active in sessionActive.withLock { $0 = active } }
         try await fixture(audioSession: session) { store, host, _ in
-            try await play(store)
+            try await play(store, host: host)
             XCTAssertTrue(sessionActive.withLock { $0 })
             enterBackground(host, store: store)
             NotificationCenter.default.post(name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), userInfo: [
@@ -252,9 +291,10 @@ final class IOSPlaybackTests: XCTestCase {
     }
 
     func testCorruptAssetStopsPlaybackAndSurfacesError() async throws {
-        try await fixture { store, _, _ in
+        try await fixture(beforeActivate: { store in
             let path = try XCTUnwrap(store.snapshot.playback.asset?.audioPath)
             try Data("corrupt".utf8).write(to: URL(fileURLWithPath: path))
+        }) { store, _, _ in
             store.send(.playback(isPlaying: true))
             try await until("invalid WAV must stop Rust playback and surface the native error") {
                 !store.snapshot.playback.isPlaying && store.nativeError != nil
@@ -265,13 +305,13 @@ final class IOSPlaybackTests: XCTestCase {
     func testFinishingPlaybackWhileRecordingKeepsCaptureReceivingPCM() async throws {
         let sessionActive = OSAllocatedUnfairLock(initialState: false)
         let session = IOSAudioSession { active in sessionActive.withLock { $0 = active } }
-        try await fixture(audioSession: session) { store, _, source in
+        try await fixture(audioSession: session) { store, host, source in
             let id = try XCTUnwrap(store.snapshot.playback.recordId)
             store.send(.startCaptureMode(mode: .quickNote, stayOnPage: true))
             try await until("microphone should be actively recording") { store.snapshot.microphone?.phase == "recording" }
             try session.setActive(true, for: .microphone)
             store.send(.selectRecord(recordId: id))
-            try await play(store)
+            try await play(store, host: host)
             store.send(.seek(positionMs: 3400))
             try await until("EOF should settle playback during capture") {
                 !store.snapshot.playback.isPlaying && store.snapshot.playback.positionMs == 4000

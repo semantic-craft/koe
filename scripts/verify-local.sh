@@ -85,6 +85,7 @@ if [[ "$mode" == "macos-only" ]]; then
   run_exact_rust_test koe-client-providers --lib "" "offline_speech::worker::tests::macos_prefers_metal_then_cpu_and_registers_static_backends"
   run_exact_rust_test koe-runtime --lib "" "device::custody::tests::d3200_stop_reports_pause_and_zero_end_but_short_preview_needs_original"
   run_exact_rust_test koe-runtime --lib "" "tests::lifecycle_tests::offline_busy_requests_one_link_reset_then_waits_for_reconnect"
+  run_exact_rust_test koe-runtime --lib "" "tests::device_bridge_tests::offline_priority::busy_err4_reset_keeps_reconnecting_phase_across_disconnect_until_ready"
   run_exact_rust_test koe-runtime --lib "" "tests::mcp_surface_contract_tests::mcp_import_export_and_settings_security_table"
   run_exact_rust_test koe-client-services --test "recording_assets" "transcription_skips_large_ancillary_chunk_with_bounded_memory"
   run_macos_host_suite
