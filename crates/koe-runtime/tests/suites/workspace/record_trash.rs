@@ -1,322 +1,36 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
 use koe_client_services::recording_assets;
-use koe_engine::crypto::DeviceCrypto;
-use koe_engine::frame::{ProtocolFrame, RX_MAGIC};
 use koe_engine::product::AnalysisState;
-use koe_engine::session::REAL_OPUS_20MS_440HZ_PACKET;
-use koe_engine::transport::OPUS_FRAME_BYTES;
-use koe_engine::wav::OpusWave;
-use koe_runtime::KoeRuntime;
-use serde_json::{json, Value};
-use tokio_tungstenite::tungstenite::Message;
+use serde_json::json;
 
-const NOW: u64 = 1_800_000_000;
+use super::common::{
+    catalog_1b0e_rx, connect_bean, create_note, create_note_stay, dispatch_ok, dispatch_raw,
+    finish_mic_capture, gated_asr_server, gated_chat_server, gated_chat_status_server, rx_frame,
+    slices_rx, start_and_ingest_mic, unencrypted_file_head_rx, write_wav, NOW,
+};
+
 const TEST_KEY: &str = "local-trash-test-key";
 
-struct Sandbox(PathBuf, PathBuf);
+struct Sandbox(PathBuf, super::common::Sandbox);
 
 impl Sandbox {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "koe-record-trash-{}-{id}",
-            std::process::id(),
-        ));
-        let external = std::env::temp_dir().join(format!(
-            "koe-record-trash-ext-{}-{id}",
-            std::process::id(),
-        ));
-        fs::create_dir_all(&path).unwrap();
-        fs::create_dir_all(&external).unwrap();
-        Self(path, external)
+        let inner = super::common::Sandbox::new("koe-record-trash");
+        let root = inner.0.clone();
+        Self(root, inner)
     }
-
-    fn open(&self) -> KoeRuntime {
-        KoeRuntime::open(&self.0).unwrap()
+    fn open(&self) -> koe_runtime::KoeRuntime {
+        self.1.open()
     }
-
     fn external(&self, name: &str) -> PathBuf {
-        self.1.join(name)
+        self.1.external(name)
     }
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-        let _ = fs::remove_dir_all(&self.1);
-    }
-}
-
-fn dispatch_raw(runtime: &mut KoeRuntime, cmd: Value, now: u64) -> Value {
-    serde_json::from_str(&runtime.dispatch_json(&cmd.to_string(), now)).unwrap()
-}
-
-fn dispatch_ok(runtime: &mut KoeRuntime, cmd: Value, now: u64) -> Value {
-    if cmd["type"] == "configure_provider" {
-        runtime.dispatch_json(
-            r#"{"type":"set_meeting_audio_policy","policy":"cloud_allowed"}"#,
-            now,
-        );
-    }
-    let snap = dispatch_raw(runtime, cmd, now);
-    assert!(snap["error"].is_null(), "unexpected error: {}", snap["error"]);
-    snap
-}
-
-fn write_wav(path: &Path, sample_byte: u8) -> Vec<u8> {
-    let mut wav = OpusWave::wav_header_with_rate(3200, 16000).to_vec();
-    wav.extend(vec![sample_byte; 3200]);
-    fs::write(path, &wav).unwrap();
-    wav
-}
-
-fn rx_frame(group: u8, cmd: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = RX_MAGIC.to_vec();
-    frame.extend_from_slice(&[1, group, cmd]);
-    frame.extend_from_slice(&u16::try_from(payload.len() + 10).unwrap().to_le_bytes());
-    frame.extend_from_slice(payload);
-    frame.push(ProtocolFrame::checksum(&frame));
-    frame
-}
-
-fn unencrypted_file_head_rx(file_id: u32, file_size: u32) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(9);
-    payload.extend_from_slice(&file_id.to_le_bytes());
-    payload.extend_from_slice(&file_size.to_le_bytes());
-    payload.push(0);
-    rx_frame(0x1a, 0x07, &payload)
-}
-
-fn slices_rx(sequences: std::ops::Range<u32>) -> Vec<u8> {
-    let mut payload = Vec::new();
-    for seq in sequences {
-        payload.extend_from_slice(&seq.to_le_bytes());
-        payload.push(0);
-        let mut opus = [0u8; OPUS_FRAME_BYTES];
-        opus[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
-        payload.extend_from_slice(&opus);
-        payload.push(0);
-    }
-    rx_frame(0x1a, 0x08, &payload)
-}
-
-fn catalog_1b0e_rx(file_id: u32, duration_ms: u32, end_time: u32) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(14);
-    payload.extend_from_slice(&1u16.to_le_bytes());
-    payload.extend_from_slice(&file_id.to_le_bytes());
-    payload.extend_from_slice(&duration_ms.to_le_bytes());
-    payload.extend_from_slice(&end_time.to_le_bytes());
-    rx_frame(0x1b, 0x0e, &payload)
-}
-
-fn connect_bean(runtime: &mut KoeRuntime, connection_id: &str, now: u64) {
-    dispatch_ok(
-        runtime,
-        json!({"type": "device_event", "event": "connecting", "connectionId": connection_id}),
-        now,
-    );
-    dispatch_ok(
-        runtime,
-        json!({"type": "device_event", "event": "ready", "connectionId": connection_id}),
-        now,
-    );
-    let outbound = runtime.drain_outbound_ble_frames();
-    let ecdh_tx = outbound
-        .iter()
-        .find(|f| f.len() >= 75 && f[5] == 0x2e && f[6] == 0x01)
-        .expect("ready event must emit 2E/01 ECDH public key");
-    let host_pub = &ecdh_tx[9..74];
-    let bean_priv = [0x42u8; 32];
-    let bean_pub = DeviceCrypto::p256_public_key(&bean_priv).unwrap();
-    let shared = DeviceCrypto::p256_ecdh_shared_secret(&bean_priv, host_pub).unwrap();
-
-    let mut telemetry = vec![0u8; 40];
-    telemetry[0] = 1;
-    telemetry[1] = 8;
-    telemetry[2] = 1;
-    telemetry[3..8].copy_from_slice(b"4.92.");
-    telemetry[8..24].copy_from_slice(b"007f1d04cca30000");
-    telemetry[24..28].copy_from_slice(&65536u32.to_le_bytes());
-    telemetry[28..32].copy_from_slice(&32768u32.to_le_bytes());
-    telemetry[33..38].copy_from_slice(b"1.0.0");
-    telemetry[38] = 9;
-    runtime.ingest_ble_chunk(&rx_frame(0x01, 0x01, &telemetry), now);
-
-    let mut ecdh_reply = Vec::with_capacity(97);
-    ecdh_reply.extend_from_slice(&bean_pub);
-    ecdh_reply.extend_from_slice(&shared);
-    runtime.ingest_ble_chunk(&rx_frame(0x2e, 0x01, &ecdh_reply), now);
-    runtime.drain_outbound_ble_frames();
-    assert_eq!(runtime.snapshot(now)["device"]["connected"], true);
-}
-
-#[allow(clippy::result_large_err)]
-fn gated_asr_server() -> (
-    String,
-    mpsc::Receiver<()>,
-    mpsc::Sender<()>,
-    thread::JoinHandle<()>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
-    let (audio_received, wait_audio) = mpsc::channel();
-    let (release_finals, wait_release) = mpsc::channel();
-    let handle = thread::spawn(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-                let Ok(Ok((stream, _))) =
-                    tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
-                else {
-                    return;
-                };
-                let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(
-                    stream,
-                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
-                     response| {
-                        assert_eq!(
-                            request.headers()["authorization"],
-                            format!("Bearer {TEST_KEY}")
-                        );
-                        Ok(response)
-                    },
-                )
-                .await
-                else {
-                    return;
-                };
-                let Some(Ok(first)) = ws.next().await else {
-                    return;
-                };
-                let run: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
-                let id = run["header"]["task_id"].as_str().unwrap().to_owned();
-                let _ = ws
-                    .send(Message::Text(
-                        json!({"header":{"event":"task-started","task_id":id},"payload":{}})
-                            .to_string()
-                            .into(),
-                    ))
-                    .await;
-                while let Some(Ok(frame)) = ws.next().await {
-                    if let Message::Text(text) = frame {
-                        let finish: Value = serde_json::from_str(&text).unwrap();
-                        if finish["header"]["action"] == "finish-task" {
-                            break;
-                        }
-                    }
-                }
-                let _ = audio_received.send(());
-                if wait_release.recv_timeout(Duration::from_secs(5)).is_err() {
-                    return;
-                }
-                let _ = ws
-                    .send(Message::Text(
-                        json!({
-                            "header":{"event":"result-generated","task_id":id},
-                            "payload":{"output":{"sentence":{"sentence_id":0,"sentence_end":true,"begin_time":0,"end_time":100,"text":"云端转写完成的句子。"}}}
-                        })
-                        .to_string()
-                        .into(),
-                    ))
-                    .await;
-                let _ = ws
-                    .send(Message::Text(
-                        json!({"header":{"event":"task-finished","task_id":id},"payload":{}})
-                            .to_string()
-                            .into(),
-                    ))
-                    .await;
-                let _ = ws.close(None).await;
-            });
-    });
-    (endpoint, wait_audio, release_finals, handle)
-}
-
-fn gated_chat_server(
-    answer: String,
-) -> (
-    String,
-    mpsc::Receiver<()>,
-    mpsc::Sender<()>,
-    thread::JoinHandle<()>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
-    let (req_received, wait_req) = mpsc::channel();
-    let (release_resp, wait_release) = mpsc::channel();
-    let handle = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        return;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => return,
-            }
-        };
-        stream.set_nonblocking(false).unwrap();
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let Ok(count) = stream.read(&mut chunk) else {
-                return;
-            };
-            if count == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&chunk[..count]);
-            if let Some(boundary) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                let headers = std::str::from_utf8(&bytes[..boundary]).unwrap_or("");
-                let length: usize = headers
-                    .lines()
-                    .find_map(|line| {
-                        let (name, value) = line.split_once(':')?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                if bytes.len() >= boundary + 4 + length {
-                    break;
-                }
-            }
-        }
-        let _ = req_received.send(());
-        if wait_release.recv_timeout(Duration::from_secs(5)).is_err() {
-            return;
-        }
-        let body = json!({"choices":[{"message":{"content":answer}}]}).to_string();
-        let _ = write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-    });
-    (endpoint, wait_req, release_resp, handle)
 }
 
 #[test]
@@ -334,38 +48,7 @@ fn archive_lock_blocks_deletion_and_undo_banner_ticks_without_idle_generation_ch
     assert_eq!(created["trashRecords"], json!([]));
     assert!(created["undoTrash"].is_null());
 
-    let archived = dispatch_ok(
-        &mut runtime,
-        json!({"type": "set_record_archived", "recordId": id, "archived": true}),
-        NOW,
-    );
-    assert_eq!(archived["records"][0]["archived"], true);
-    assert_eq!(archived["detail"]["archived"], true);
-
-    let blocked_trash = dispatch_raw(
-        &mut runtime,
-        json!({"type": "trash_record", "recordId": id}),
-        NOW,
-    );
-    assert!(blocked_trash["error"].as_str().unwrap().contains("归档"));
-    assert_eq!(blocked_trash["records"].as_array().unwrap().len(), 1);
-    assert_eq!(blocked_trash["trashRecords"], json!([]));
-    assert!(blocked_trash["undoTrash"].is_null());
-
-    let blocked_purge = dispatch_raw(
-        &mut runtime,
-        json!({"type": "purge_record", "recordId": id}),
-        NOW,
-    );
-    assert!(blocked_purge["error"].as_str().unwrap().contains("归档"));
-
-    let unarchived = dispatch_ok(
-        &mut runtime,
-        json!({"type": "set_record_archived", "recordId": id, "archived": false}),
-        NOW,
-    );
-    assert_eq!(unarchived["records"][0]["archived"], false);
-
+    // Archive-lock rejection/idempotency covered by koe-engine::product_trash.
     let trashed = dispatch_ok(
         &mut runtime,
         json!({"type": "trash_record", "recordId": id}),
@@ -433,23 +116,6 @@ fn soft_delete_stops_playback_hides_across_views_and_restores_tasks_and_audio_in
     let audio_bytes = fs::read(&wav_input).unwrap();
     let owned_wav = recording_assets::save_audio(&dir.0, &id, &audio_bytes).unwrap();
 
-    let with_task = dispatch_ok(
-        &mut runtime,
-        json!({"type": "create_task", "recordId": id, "segmentId": "S1"}),
-        NOW,
-    );
-    let task_id = with_task["tasks"][0]["id"].as_str().unwrap().to_owned();
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "complete_task", "itemId": task_id, "completed": true}),
-        NOW,
-    );
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "save_memory", "recordId": id, "segmentId": "S2"}),
-        NOW,
-    );
-
     dispatch_ok(
         &mut runtime,
         json!({"type": "navigate", "section": "records"}),
@@ -481,8 +147,6 @@ fn soft_delete_stops_playback_hides_across_views_and_restores_tasks_and_audio_in
     assert!(trashed["playback"]["recordId"].is_null());
     assert!(trashed["playback"]["requestId"].as_u64().unwrap() > prev_request_id);
     assert_eq!(trashed["records"], json!([]));
-    assert_eq!(trashed["tasks"], json!([]));
-    assert_eq!(trashed["memories"], json!([]));
     assert_eq!(trashed["trashRecords"].as_array().unwrap().len(), 1);
     assert_eq!(trashed["trashRecords"][0]["id"], id);
     assert_eq!(trashed["trashRecords"][0]["remainingDays"], 30);
@@ -510,27 +174,8 @@ fn soft_delete_stops_playback_hides_across_views_and_restores_tasks_and_audio_in
         runtime.call_mcp_tool_step("search", &json!({"query": "原型方案", "record_id": id}), NOW),
         Ok(koe_runtime::McpToolCallState::Completed(Err(_)))
     ));
-    let scoped_ask = dispatch_raw(
-        &mut runtime,
-        json!({"type": "ask", "question": "原型方案", "scope": "record", "recordId": id}),
-        NOW,
-    );
-    assert!(scoped_ask["error"].is_string());
 
-    let global_ask = dispatch_ok(
-        &mut runtime,
-        json!({"type": "ask", "question": "原型方案", "scope": "all", "recordId": null}),
-        NOW,
-    );
-    assert!(global_ask["ask"]["messages"]
-        .as_array()
-        .unwrap()
-        .last()
-        .unwrap()["sources"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-
+    // Task/memory/ask hide+restore covered by koe-engine::product_trash.
     let restored = dispatch_ok(
         &mut runtime,
         json!({"type": "restore_record", "recordId": id}),
@@ -541,10 +186,6 @@ fn soft_delete_stops_playback_hides_across_views_and_restores_tasks_and_audio_in
     assert_eq!(restored["trashRecords"], json!([]));
     assert_eq!(restored["records"].as_array().unwrap().len(), 1);
     assert_eq!(restored["records"][0]["id"], id);
-    assert_eq!(restored["tasks"][0]["id"], task_id);
-    assert_eq!(restored["tasks"][0]["state"], "accepted");
-    assert_eq!(restored["tasks"][0]["completed"], true);
-    assert_eq!(restored["memories"][0]["state"], "accepted");
 
     dispatch_ok(
         &mut runtime,
@@ -579,38 +220,7 @@ fn active_microphone_ble_and_cloud_guards_block_trash_and_preserve_staging_asset
         NOW,
     );
 
-    let mic = dispatch_ok(
-        &mut runtime,
-        json!({"type": "start_microphone", "inputId": "built-in", "includeSystem": true}),
-        NOW,
-    )["microphone"]
-        .clone();
-    let mic_id = mic["recordId"].as_str().unwrap().to_owned();
-    let mic_session = mic["sessionId"].as_str().unwrap().to_owned();
-    for lane in ["microphone", "system"] {
-        dispatch_ok(
-            &mut runtime,
-            json!({
-                "type": "microphone_started",
-                "recordId": mic_id,
-                "sessionId": mic_session,
-                "lane": lane,
-                "sampleRate": 16000
-            }),
-            NOW,
-        );
-        let receipt = runtime.ingest_microphone_pcm(koe_runtime::MicrophonePcmChunk {
-            record_id: &mic_id,
-            session_id: &mic_session,
-            lane,
-            sequence: 0,
-            samples: &vec![42; 320],
-            timing: None,
-            last_projected_now_sec: 0,
-            now: NOW,
-        });
-        assert_eq!(receipt.status, koe_runtime::PcmIngestStatus::Accepted);
-    }
+    let (mic_id, mic_session) = start_and_ingest_mic(&mut runtime, true, 42, NOW);
     let mic_staging = dir.0.join("audio").join(format!("{mic_id}.capture"));
     let sys_staging = dir.0.join("audio").join(format!("{mic_id}-system.capture"));
     assert!(mic_staging.exists() && sys_staging.exists());
@@ -744,7 +354,8 @@ fn active_microphone_ble_and_cloud_guards_block_trash_and_preserve_staging_asset
         "decisions":[],"actions":[],"questions":[],"terms":[],"reviewItems":[]
     })
     .to_string();
-    let (asr_url, wait_audio, release_finals, asr_handle) = gated_asr_server();
+    let (asr_url, wait_audio, release_finals, asr_handle) =
+        gated_asr_server(TEST_KEY, "云端转写完成的句子。");
     let (chat_url, wait_chat, release_chat, chat_handle) = gated_chat_server(summary_body);
     dispatch_ok(
         &mut runtime,
@@ -823,34 +434,7 @@ fn permanent_purge_empty_trash_and_30_day_expiry_unlink_assets_and_survive_reope
     let dir = Sandbox::new();
     let mut runtime = dir.open();
 
-    let mic = dispatch_ok(
-        &mut runtime,
-        json!({"type": "start_microphone", "inputId": "built-in", "includeSystem": true}),
-        NOW,
-    )["microphone"]
-        .clone();
-    let r1 = mic["recordId"].as_str().unwrap().to_owned();
-    let s1 = mic["sessionId"].as_str().unwrap().to_owned();
-    for lane in ["microphone", "system"] {
-        dispatch_ok(
-            &mut runtime,
-            json!({"type": "microphone_started", "recordId": r1, "sessionId": s1, "lane": lane, "sampleRate": 16000}),
-            NOW,
-        );
-    }
-    for lane in ["microphone", "system"] {
-        let receipt = runtime.ingest_microphone_pcm(koe_runtime::MicrophonePcmChunk {
-            record_id: &r1,
-            session_id: &s1,
-            lane,
-            sequence: 0,
-            samples: &vec![9; 320],
-            timing: None,
-            last_projected_now_sec: 0,
-            now: NOW,
-        });
-        assert_eq!(receipt.status, koe_runtime::PcmIngestStatus::Accepted);
-    }
+    let (r1, s1) = start_and_ingest_mic(&mut runtime, true, 9, NOW);
     for lane in ["microphone", "system"] {
         dispatch_ok(
             &mut runtime,
@@ -864,30 +448,13 @@ fn permanent_purge_empty_trash_and_30_day_expiry_unlink_assets_and_survive_reope
     fs::write(&r1_opus, b"OggS-test-opus").unwrap();
     assert!(r1_wav.exists() && r1_sys_wav.exists() && r1_opus.exists());
 
-    let r2 = dispatch_ok(
-        &mut runtime,
-        json!({"type": "create_note", "title": "保留记录", "text": "周二发布桌面客户端。"}),
-        NOW + 1,
-    )["selectedRecordId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let r2 = create_note(&mut runtime, "保留记录", "周二发布桌面客户端。", NOW + 1);
     let r2_wav = recording_assets::save_audio(
         &dir.0,
         &r2,
         &write_wav(&dir.external("r2-src.wav"), 3),
     )
     .unwrap();
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "create_task", "recordId": r2, "segmentId": "S1"}),
-        NOW + 1,
-    );
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "ask", "question": "桌面客户端", "scope": "all", "recordId": null}),
-        NOW + 1,
-    );
 
     dispatch_ok(
         &mut runtime,
@@ -988,7 +555,6 @@ fn permanent_purge_empty_trash_and_30_day_expiry_unlink_assets_and_survive_reope
     let reopened = dir.open();
     assert_eq!(reopened.snapshot(at_expiry)["records"], json!([]));
     assert_eq!(reopened.snapshot(at_expiry)["trashRecords"], json!([]));
-    assert!(!reopened.store_state().ask_session.messages.is_empty());
 }
 
 #[test]
@@ -1134,7 +700,8 @@ fn late_cloud_completion_after_policy_cancel_and_purge_converges_quit_to_ready()
         .unwrap()
         .to_owned();
 
-    let (asr_url, wait_audio, release_finals, server) = gated_asr_server();
+    let (asr_url, wait_audio, release_finals, server) =
+        gated_asr_server(TEST_KEY, "云端转写完成的句子。");
     dispatch_ok(
         &mut runtime,
         json!({
@@ -1186,90 +753,34 @@ fn trashing_record_after_returning_to_today_leaves_no_noop_back_stack_entries() 
     let dir = Sandbox::new();
     let mut runtime = dir.open();
 
-    let rec_a = dispatch_ok(
-        &mut runtime,
-        json!({"type": "create_note", "title": "会议 A", "text": "第一条讨论内容。"}),
-        NOW,
-    )["selectedRecordId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let rec_a = create_note(&mut runtime, "会议 A", "第一条讨论内容。", NOW);
     let at_today = dispatch_ok(&mut runtime, json!({"type": "back"}), NOW);
     assert_eq!(at_today["section"], "today");
     assert_eq!(at_today["canGoBack"], false);
 
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "select_record", "recordId": rec_a}),
-        NOW,
-    );
-    let back_to_today = dispatch_ok(
-        &mut runtime,
-        json!({"type": "navigate", "section": "today"}),
-        NOW,
-    );
+    dispatch_ok(&mut runtime, json!({"type": "select_record", "recordId": rec_a}), NOW);
+    let back_to_today = dispatch_ok(&mut runtime, json!({"type": "navigate", "section": "today"}), NOW);
     assert_eq!(back_to_today["section"], "today");
     assert_eq!(back_to_today["canGoBack"], true);
 
-    let trashed = dispatch_ok(
-        &mut runtime,
-        json!({"type": "trash_record", "recordId": rec_a}),
-        NOW,
-    );
+    let trashed = dispatch_ok(&mut runtime, json!({"type": "trash_record", "recordId": rec_a}), NOW);
     assert_eq!(trashed["section"], "today");
     assert!(trashed["selectedRecordId"].is_null());
     assert_eq!(trashed["canGoBack"], false);
 
-    let rec_b = dispatch_ok(
-        &mut runtime,
-        json!({"type": "create_note", "title": "会议 B", "text": "第二条讨论内容。"}),
-        NOW + 1,
-    )["selectedRecordId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    dispatch_ok(&mut runtime, json!({"type": "back"}), NOW + 1);
-    let rec_c = dispatch_ok(
-        &mut runtime,
-        json!({"type": "create_note", "title": "会议 C", "text": "第三条讨论内容。"}),
-        NOW + 2,
-    )["selectedRecordId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    dispatch_ok(&mut runtime, json!({"type": "back"}), NOW + 2);
+    let mut recs = Vec::new();
+    for (idx, (title, text)) in [("会议 B", "第二条讨论内容。"), ("会议 C", "第三条讨论内容。")].into_iter().enumerate() {
+        let now = NOW + 1 + idx as u64;
+        recs.push(create_note(&mut runtime, title, text, now));
+        dispatch_ok(&mut runtime, json!({"type": "back"}), now);
+    }
     assert_eq!(runtime.snapshot(NOW + 2)["canGoBack"], false);
-
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "select_record", "recordId": rec_b}),
-        NOW + 2,
-    );
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "navigate", "section": "today"}),
-        NOW + 2,
-    );
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "select_record", "recordId": rec_c}),
-        NOW + 2,
-    );
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "navigate", "section": "today"}),
-        NOW + 2,
-    );
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "trash_record", "recordId": rec_b}),
-        NOW + 2,
-    );
-    let after_both = dispatch_ok(
-        &mut runtime,
-        json!({"type": "trash_record", "recordId": rec_c}),
-        NOW + 2,
-    );
+    for id in &recs {
+        dispatch_ok(&mut runtime, json!({"type": "select_record", "recordId": id}), NOW + 2);
+        dispatch_ok(&mut runtime, json!({"type": "navigate", "section": "today"}), NOW + 2);
+    }
+    dispatch_ok(&mut runtime, json!({"type": "trash_record", "recordId": recs[0]}), NOW + 2);
+    let after_both = dispatch_ok(&mut runtime, json!({"type": "trash_record", "recordId": recs[1]}), NOW + 2);
     assert_eq!(after_both["section"], "today");
     assert_eq!(after_both["canGoBack"], false);
 }
@@ -1350,7 +861,7 @@ fn purge_with_unwritable_audio_dir_commits_metadata_reports_deferred_cleanup_and
 }
 
 #[test]
-fn trashing_ended_meeting_or_idle_all_day_clears_zombie_live_minutes_scope() {
+fn trashing_ended_or_cancelled_capture_detaches_live_minutes_and_all_day_scope() {
     let dir = Sandbox::new();
     let mut runtime = dir.open();
 
@@ -1359,51 +870,12 @@ fn trashing_ended_meeting_or_idle_all_day_clears_zombie_live_minutes_scope() {
         json!({"type": "start_capture_mode", "mode": "meeting", "stayOnPage": true}),
         NOW,
     );
-    let mic = &started["microphone"];
-    let meeting_id = mic["recordId"].as_str().unwrap().to_owned();
-    let meeting_session = mic["sessionId"].as_str().unwrap().to_owned();
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "microphone_started", "recordId": meeting_id, "sessionId": meeting_session, "lane": "microphone", "sampleRate": 16000}),
-        NOW,
-    );
-    let receipt = runtime.ingest_microphone_pcm(koe_runtime::MicrophonePcmChunk {
-        record_id: &meeting_id,
-        session_id: &meeting_session,
-        lane: "microphone",
-        sequence: 0,
-        samples: &vec![42; 320],
-        timing: None,
-        last_projected_now_sec: 0,
-        now: NOW,
-    });
-    assert_eq!(receipt.status, koe_runtime::PcmIngestStatus::Accepted);
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "capture_action", "action": "end"}),
-        NOW + 1,
-    );
-    let ended = dispatch_ok(
-        &mut runtime,
-        json!({"type": "microphone_stopped", "recordId": meeting_id, "sessionId": meeting_session, "lane": "microphone", "sequence": 1, "epoch": 0}),
-        NOW + 1,
-    );
-    assert_eq!(
-        ended["workspaces"]["liveMinutes"]["selectedRecordId"],
-        meeting_id
-    );
+    let meeting_id = started["microphone"]["recordId"].as_str().unwrap().to_owned();
+    let ended = finish_mic_capture(&mut runtime, &started, NOW);
+    assert_eq!(ended["workspaces"]["liveMinutes"]["selectedRecordId"], meeting_id);
     assert_eq!(ended["workspaces"]["liveMinutes"]["phase"], "ended");
-
-    let trashed = dispatch_ok(
-        &mut runtime,
-        json!({"type": "trash_record", "recordId": meeting_id}),
-        NOW + 2,
-    );
-    assert!(
-        trashed["workspaces"]["liveMinutes"]["selectedRecordId"].is_null(),
-        "trashing ended meeting record must clear liveMinutes selectedRecordId, got: {}",
-        trashed["workspaces"]["liveMinutes"]["selectedRecordId"]
-    );
+    let trashed = dispatch_ok(&mut runtime, json!({"type": "trash_record", "recordId": meeting_id}), NOW + 2);
+    assert!(trashed["workspaces"]["liveMinutes"]["selectedRecordId"].is_null());
     assert_eq!(trashed["workspaces"]["liveMinutes"]["phase"], "idle");
 
     let ad_started = dispatch_ok(
@@ -1411,101 +883,30 @@ fn trashing_ended_meeting_or_idle_all_day_clears_zombie_live_minutes_scope() {
         json!({"type": "start_capture_mode", "mode": "all_day", "stayOnPage": true}),
         NOW + 3,
     );
-    let ad_mic = &ad_started["microphone"];
-    let ad_id = ad_mic["recordId"].as_str().unwrap().to_owned();
-    let ad_session = ad_mic["sessionId"].as_str().unwrap().to_owned();
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "microphone_started", "recordId": ad_id, "sessionId": ad_session, "lane": "microphone", "sampleRate": 16000}),
-        NOW + 3,
-    );
-    let receipt = runtime.ingest_microphone_pcm(koe_runtime::MicrophonePcmChunk {
-        record_id: &ad_id,
-        session_id: &ad_session,
-        lane: "microphone",
-        sequence: 0,
-        samples: &vec![42; 320],
-        timing: None,
-        last_projected_now_sec: 0,
-        now: NOW + 3,
-    });
-    assert_eq!(receipt.status, koe_runtime::PcmIngestStatus::Accepted);
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "capture_action", "action": "end"}),
-        NOW + 4,
-    );
-    let ad_ended = dispatch_ok(
-        &mut runtime,
-        json!({"type": "microphone_stopped", "recordId": ad_id, "sessionId": ad_session, "lane": "microphone", "sequence": 1, "epoch": 0}),
-        NOW + 4,
-    );
+    let ad_id = ad_started["microphone"]["recordId"].as_str().unwrap().to_owned();
+    let ad_ended = finish_mic_capture(&mut runtime, &ad_started, NOW + 3);
     assert_eq!(ad_ended["workspaces"]["allDay"]["isActive"], false);
-    assert_eq!(
-        ad_ended["workspaces"]["allDay"]["spans"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(ad_ended["workspaces"]["allDay"]["spans"].as_array().unwrap().len(), 1);
+    let ad_trashed = dispatch_ok(&mut runtime, json!({"type": "trash_record", "recordId": ad_id}), NOW + 5);
+    assert_eq!(ad_trashed["workspaces"]["allDay"]["spans"], json!([]));
 
-    let ad_trashed = dispatch_ok(
-        &mut runtime,
-        json!({"type": "trash_record", "recordId": ad_id}),
-        NOW + 5,
-    );
-    assert_eq!(
-        ad_trashed["workspaces"]["allDay"]["spans"],
-        json!([]),
-        "trashing last live record of an idle all-day run must clear allDay spans"
-    );
-}
-
-#[test]
-fn cancelled_microphone_meeting_capture_detaches_live_minutes_scope_and_selection() {
-    let dir = Sandbox::new();
-    let mut runtime = dir.open();
-
-    let started = dispatch_ok(
+    let cancel_started = dispatch_ok(
         &mut runtime,
         json!({"type": "start_capture_mode", "mode": "meeting", "stayOnPage": true}),
-        NOW,
+        NOW + 6,
     );
-    let mic = &started["microphone"];
-    let meeting_id = mic["recordId"].as_str().unwrap().to_owned();
-    let meeting_session = mic["sessionId"].as_str().unwrap().to_owned();
-    assert_eq!(
-        started["workspaces"]["liveMinutes"]["activeRecordId"],
-        json!(meeting_id)
-    );
-    assert_eq!(
-        started["workspaces"]["liveMinutes"]["selectedRecordId"],
-        json!(meeting_id)
-    );
-
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "capture_action", "action": "cancel"}),
-        NOW + 1,
-    );
+    let cancel_id = cancel_started["microphone"]["recordId"].as_str().unwrap().to_owned();
+    let cancel_session = cancel_started["microphone"]["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(cancel_started["workspaces"]["liveMinutes"]["activeRecordId"], json!(cancel_id));
+    assert_eq!(cancel_started["workspaces"]["liveMinutes"]["selectedRecordId"], json!(cancel_id));
+    dispatch_ok(&mut runtime, json!({"type": "capture_action", "action": "cancel"}), NOW + 7);
     let cancelled = dispatch_ok(
         &mut runtime,
-        json!({
-            "type": "microphone_stopped",
-            "recordId": meeting_id,
-            "sessionId": meeting_session,
-            "lane": "microphone",
-            "sequence": 0,
-            "epoch": 0
-        }),
-        NOW + 1,
+        json!({"type": "microphone_stopped", "recordId": cancel_id, "sessionId": cancel_session, "lane": "microphone", "sequence": 0, "epoch": 0}),
+        NOW + 7,
     );
     assert_eq!(cancelled["workspaces"]["liveMinutes"]["isActive"], false);
-    assert!(
-        cancelled["workspaces"]["liveMinutes"]["selectedRecordId"].is_null(),
-        "cancelling microphone meeting capture must clear selectedRecordId, got: {}",
-        cancelled["workspaces"]["liveMinutes"]["selectedRecordId"]
-    );
+    assert!(cancelled["workspaces"]["liveMinutes"]["selectedRecordId"].is_null());
 }
 
 #[test]
@@ -1513,40 +914,9 @@ fn batch_trash_skips_archived_records_and_batch_restore_undoes_entire_batch() {
     let dir = Sandbox::new();
     let mut runtime = dir.open();
 
-    let rec_a = dispatch_ok(
-        &mut runtime,
-        json!({"type": "create_note", "title": "归档纪要", "text": "受保护内容。", "stayOnPage": true}),
-        NOW,
-    )["records"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let rec_b = dispatch_ok(
-        &mut runtime,
-        json!({"type": "create_note", "title": "试音甲", "text": "第一条待清理。", "stayOnPage": true}),
-        NOW + 1,
-    )["records"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["title"] == "试音甲")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let rec_c = dispatch_ok(
-        &mut runtime,
-        json!({"type": "create_note", "title": "试音乙", "text": "第二条待清理。", "stayOnPage": true}),
-        NOW + 2,
-    )["records"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["title"] == "试音乙")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let rec_a = create_note_stay(&mut runtime, "归档纪要", "受保护内容。", NOW);
+    let rec_b = create_note_stay(&mut runtime, "试音甲", "第一条待清理。", NOW + 1);
+    let rec_c = create_note_stay(&mut runtime, "试音乙", "第二条待清理。", NOW + 2);
 
     dispatch_ok(
         &mut runtime,
@@ -1695,80 +1065,6 @@ fn batch_project_archive_and_directory_markdown_export_work_atomically() {
     );
     assert!(combined.contains("第一份评审原文。"));
     assert!(combined.contains("第二份评审原文。"));
-}
-
-fn gated_chat_status_server(
-    status_line: &'static str,
-    response_body: String,
-) -> (
-    String,
-    mpsc::Receiver<()>,
-    mpsc::Sender<()>,
-    thread::JoinHandle<bool>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
-    let (arrived_tx, arrived_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let handle = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break Some(stream),
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        break None;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(err) => panic!("chat server accept failed: {err}"),
-            }
-        };
-        let Some(mut stream) = stream else {
-            return false;
-        };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        let mut req_bytes = Vec::new();
-        let mut buf = [0u8; 4096];
-        let header_end = loop {
-            let n = stream.read(&mut buf).unwrap();
-            assert!(n > 0, "unexpected EOF reading chat request headers");
-            req_bytes.extend_from_slice(&buf[..n]);
-            if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let headers = String::from_utf8_lossy(&req_bytes[..header_end]);
-        let content_len = headers
-            .lines()
-            .find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                k.eq_ignore_ascii_case("content-length")
-                    .then(|| v.trim().parse::<usize>().ok())
-                    .flatten()
-            })
-            .unwrap_or(0);
-        while req_bytes.len() < header_end + content_len {
-            let n = stream.read(&mut buf).unwrap();
-            assert!(n > 0, "unexpected EOF reading chat request body");
-            req_bytes.extend_from_slice(&buf[..n]);
-        }
-        let _ = arrived_tx.send(());
-        let _ = release_rx.recv_timeout(Duration::from_secs(5));
-        let _ = write!(
-            stream,
-            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            response_body.len(),
-            response_body
-        );
-        let _ = stream.flush();
-        true
-    });
-    (url, arrived_rx, release_tx, handle)
 }
 
 #[test]

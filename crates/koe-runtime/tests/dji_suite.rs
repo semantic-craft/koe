@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "suites/dji/common.rs"]
+mod common;
 #[path = "suites/dji/d3200_streaming_wav.rs"]
 mod d3200_streaming_wav;
 #[path = "suites/dji/d3200_wifi_binding.rs"]

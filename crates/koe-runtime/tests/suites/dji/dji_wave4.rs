@@ -1,175 +1,45 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use koe_client_services::recording_assets;
-use koe_engine::dji::duml::{crc16_duml, crc8_duml};
-use koe_runtime::{KoeRuntime, LocalAsrEffect, MicrophonePcmChunk, RuntimeEnv, RecordQuery};
-use serde_json::{json, Value};
+use koe_engine::dji::duml::DjiChannelMode;
+use koe_runtime::{KoeRuntime, MicrophonePcmChunk, RecordQuery};
+use serde_json::json;
 use std::{
     fs,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
-const NOW: u64 = 1_767_225_600; // 2026-01-01 00:00:00 UTC = 2026-01-01 08:00:00 +08:00
-const TZ_OFFSET: i32 = 8 * 3600;
-const RX: [u8; 54] = [
-    0x55, 0x36, 4, 0x3d, 0x5a, 2, 0xb4, 0xec, 0, 0x5b, 3, 3, 0x26, 0, 3, 0, 0, 0, 0, 0x20, 0x80,
-    0x31, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0x12, 0,
-    0, 0, 0xd2, 0x90,
-];
+use super::common::{
+    encode_mono_depth, encode_mono_wav, hex, next_apple_start_op, open_rt, send, send_at,
+    spawn_mock_deepseek_asr, status_packet, synth_noise, synth_voice, volume_json,
+    wait_for_import as wait_for_import_done, TxSpec, NOW,
+};
 
-struct Temp(PathBuf);
+struct Temp(std::path::PathBuf, #[allow(dead_code)] super::common::Temp);
 impl Temp {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "koe-dji-w4-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
+        let inner = super::common::Temp::new("koe-dji-w4");
+        let root = inner.0.clone();
+        Self(root, inner)
     }
 }
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+impl std::ops::Deref for Temp {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
-}
-
-fn open_rt(root: &Path) -> KoeRuntime {
-    KoeRuntime::open_with_env(
-        root,
-        Box::<koe_runtime::credentials::IsolatedCredentials>::default(),
-        RuntimeEnv::deterministic(NOW, 1, Some(TZ_OFFSET)),
-    )
-    .unwrap()
-}
-
-fn send_at(rt: &mut KoeRuntime, msg: Value, now: u64) -> Value {
-    serde_json::from_str(&rt.dispatch_json(&msg.to_string(), now)).unwrap()
-}
-
-fn send(rt: &mut KoeRuntime, msg: Value) -> Value {
-    send_at(rt, msg, NOW)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn frame(set: u8, id: u8, payload: &[u8]) -> Vec<u8> {
-    let n = (payload.len() + 13) as u16;
-    let mut b = vec![
-        0x55,
-        n as u8,
-        (n >> 8) as u8 | 4,
-        0,
-        0x5a,
-        2,
-        1,
-        0,
-        0,
-        set,
-        id,
-    ];
-    b[3] = crc8_duml(&b[..3]);
-    b.extend(payload);
-    b.extend(crc16_duml(&b).to_le_bytes());
-    b
 }
 
 fn dual_tx_rx_packet(stereo: bool, tx1_charging: bool, tx2_charging: bool) -> Vec<u8> {
-    let mut p = RX[11..52].to_vec();
-    p[10] = (p[10] & !0x0c) | if stereo { 0x04 } else { 0x00 };
-    for (unit_mask, charging) in [(1u8, tx1_charging), (2u8, tx2_charging)] {
-        let mut slot = [0u8; 32];
-        slot[0] = 2;
-        slot[1] = unit_mask;
-        slot[7] = 4 | if charging { 2 } else { 0 };
-        p.extend(slot);
-    }
-    frame(0x5b, 3, &p)
-}
-
-fn encode_mono_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
-    encode_mono_depth(samples, sample_rate, 16)
-}
-
-fn encode_mono_depth(samples: &[f32], sample_rate: u32, bits: u16) -> Vec<u8> {
-    let format = if bits == 32 { 3u16 } else { 1u16 };
-    let width = bits / 8;
-    let pcm_bytes = samples.len() as u32 * u32::from(width);
-    let mut b = Vec::with_capacity(44 + pcm_bytes as usize);
-    b.extend_from_slice(b"RIFF");
-    b.extend_from_slice(&(36 + pcm_bytes).to_le_bytes());
-    b.extend_from_slice(b"WAVEfmt ");
-    b.extend_from_slice(&16u32.to_le_bytes());
-    b.extend_from_slice(&format.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes()); // mono
-    b.extend_from_slice(&sample_rate.to_le_bytes());
-    b.extend_from_slice(&(sample_rate * u32::from(width)).to_le_bytes());
-    b.extend_from_slice(&width.to_le_bytes());
-    b.extend_from_slice(&bits.to_le_bytes());
-    b.extend_from_slice(b"data");
-    b.extend_from_slice(&pcm_bytes.to_le_bytes());
-    for &s in samples {
-        match bits {
-            32 => b.extend_from_slice(&s.to_le_bytes()),
-            24 => b.extend_from_slice(&((s * 8_388_607.0).round() as i32).to_le_bytes()[..3]),
-            _ => b.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()),
-        }
-    }
-    b
-}
-
-fn synth_voice(sample_rate: u32, duration_sec: f32, seed_init: u64) -> Vec<f32> {
-    let n = (sample_rate as f32 * duration_sec) as usize;
-    let mut out = vec![0.0f32; n];
-    let mut rng = seed_init;
-    for (i, s) in out.iter_mut().enumerate() {
-        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let noise = ((rng >> 33) as f32 / (u32::MAX as f32 / 2.0)) - 1.0;
-        let t = i as f32 / sample_rate as f32;
-        let env = if (0.5..1.4).contains(&t) || (2.0..3.1).contains(&t) {
-            0.8
-        } else {
-            0.05
-        };
-        *s = (env * (0.5 * (2.0 * std::f32::consts::PI * 240.0 * t).sin() + 0.5 * noise))
-            .clamp(-0.95, 0.95);
-    }
-    out
-}
-
-fn wait_for_import_done(rt: &mut KoeRuntime) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        rt.poll_timers(100, NOW);
-        let snap: Value = serde_json::from_str(&rt.snapshot_json(NOW)).unwrap();
-        let any_importing = snap["dji"]["volumes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v["importing"].as_bool().unwrap_or(false));
-        if !any_importing {
-            return snap;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for DJI import");
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn next_apple_start_op(rt: &mut KoeRuntime) -> u64 {
-    rt.drain_local_asr_effects()
-        .into_iter()
-        .find_map(|effect| match effect {
-            LocalAsrEffect::Start { operation_id, .. } => Some(operation_id),
-            _ => None,
-        })
-        .expect("expected LocalAsrEffect::Start")
+    status_packet(
+        if stereo { DjiChannelMode::Stereo } else { DjiChannelMode::Mono },
+        false,
+        &[
+            TxSpec { slot: 0, charging: tx1_charging, ..Default::default() },
+            TxSpec { slot: 1, charging: tx2_charging, ..Default::default() },
+        ],
+    )
 }
 
 #[test]
@@ -528,9 +398,8 @@ fn live_desktop_rx_stereo_lr_split_persists_both_lanes_respects_primary_tx_and_k
         }),
     );
 
-    // 2. Switch primary TX preference to TX2 ("我" = TX2, "对方" = TX1) and verify validation.
-    let bad_slot = send(&mut rt, json!({"type": "configure_dji", "primaryTxSlot": 3}));
-    assert!(bad_slot["error"].is_string());
+    // 2. Switch primary TX preference to TX2 ("我" = TX2, "对方" = TX1).
+    // (Invalid primaryTxSlot rejection covered by dji_wave3::configure_dji_validates_atomically_and_rolls_back_all_side_effects_on_error.)
     let primary2 = send(&mut rt, json!({"type": "configure_dji", "primaryTxSlot": 2}));
     assert!(primary2["error"].is_null());
     assert_eq!(primary2["dji"]["primaryTxSlot"], 2);
@@ -700,42 +569,20 @@ fn uncorrelated_overlapping_tx1_tx2_falls_back_to_timestamp_with_explicit_low_co
     let rate = 16_000u32;
 
     // Two completely uncorrelated independent noise tracks overlapping with +1s coarse timestamp delta.
-    let mut noise_a = Vec::with_capacity(rate as usize * 4);
-    let mut noise_b = Vec::with_capacity(rate as usize * 4);
-    let (mut sa, mut sb) = (0x1010_2020u64, 0xfedc_ba98u64);
-    for _ in 0..(rate as usize * 4) {
-        sa = sa.wrapping_mul(6364136223846793005).wrapping_add(1);
-        sb = sb.wrapping_mul(6364136223846793005).wrapping_add(3);
-        noise_a.push((((sa >> 33) as f32 / (u32::MAX as f32 / 2.0)) - 1.0) * 0.4);
-        noise_b.push((((sb >> 33) as f32 / (u32::MAX as f32 / 2.0)) - 1.0) * 0.4);
-    }
+    let noise_a = synth_noise(rate, 4.0, 0x1010_2020, 1);
+    let noise_b = synth_noise(rate, 4.0, 0xfedc_ba98, 3);
 
     let tx1_name = "TX01_MIC001_20260101_080000_orig.wav";
     let tx2_name = "TX02_MIC001_20260101_080001_orig.wav";
-    fs::write(vol_tx1.0.join(tx1_name), encode_mono_wav(&noise_a, rate)).unwrap();
-    fs::write(vol_tx2.0.join(tx2_name), encode_mono_wav(&noise_b, rate)).unwrap();
+    fs::write(vol_tx1.join(tx1_name), encode_mono_wav(&noise_a, rate)).unwrap();
+    fs::write(vol_tx2.join(tx2_name), encode_mono_wav(&noise_b, rate)).unwrap();
 
-    let mut rt = open_rt(&ws_dir.0);
+    let mut rt = open_rt(&ws_dir);
     send(
         &mut rt,
         json!({
             "type": "dji_volumes_changed",
-            "volumes": [
-                {
-                    "volumeId": "vol-tx1",
-                    "label": "NO NAME",
-                    "mountPath": vol_tx1.0,
-                    "isRemovable": true,
-                    "relativeWavPaths": [tx1_name]
-                },
-                {
-                    "volumeId": "vol-tx2",
-                    "label": "NO NAME",
-                    "mountPath": vol_tx2.0,
-                    "isRemovable": true,
-                    "relativeWavPaths": [tx2_name]
-                }
-            ]
+            "volumes": [volume_json("vol-tx1", &vol_tx1, &[tx1_name]), volume_json("vol-tx2", &vol_tx2, &[tx2_name])]
         }),
     );
 
@@ -769,64 +616,6 @@ fn uncorrelated_overlapping_tx1_tx2_falls_back_to_timestamp_with_explicit_low_co
     assert_eq!(vol2["lastImportedCount"], 0);
     assert_eq!(vol2["lastSkippedCount"], 1);
     assert_eq!(rt.query_records(RecordQuery::All).len(), 1);
-}
-
-fn spawn_mock_deepseek_asr(responses: Vec<&'static str>) -> (String, thread::JoinHandle<usize>) {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = thread::spawn(move || {
-        let mut served = 0usize;
-        for text in responses {
-            let Ok((mut stream, _)) = listener.accept() else {
-                break;
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let mut req_buf = Vec::new();
-            let mut header_end = None;
-            let mut content_length = 0usize;
-            let mut chunk = [0u8; 4096];
-            loop {
-                match stream.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        req_buf.extend_from_slice(&chunk[..n]);
-                        if header_end.is_none() {
-                            if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                                let end = pos + 4;
-                                header_end = Some(end);
-                                let headers = String::from_utf8_lossy(&req_buf[..end]);
-                                for line in headers.lines() {
-                                    if let Some((k, v)) = line.split_once(':') {
-                                        if k.trim().eq_ignore_ascii_case("content-length") {
-                                            content_length = v.trim().parse().unwrap_or(0);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(end) = header_end {
-                            if req_buf.len() >= end + content_length {
-                                break;
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let body = json!({ "text": text }).to_string();
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(response.as_bytes());
-            let _ = stream.flush();
-            served += 1;
-        }
-        served
-    });
-    (format!("http://{addr}/v1/audio/transcriptions"), handle)
 }
 
 #[test]
@@ -970,37 +759,21 @@ fn channel_commands(rt: &KoeRuntime) -> Vec<String> {
 }
 
 #[test]
-fn late_stereo_readback_after_docking_reverts_to_mono() {
-    let dir = Temp::new();
-    let mut rt = open_rt(&dir.0);
-    send(
-        &mut rt,
-        json!({"type":"dji_usb_connected","productId":16405}),
-    );
-    channel_report(&mut rt, false, true);
-    channel_report(&mut rt, false, false);
-    channel_report(&mut rt, false, true);
-    channel_report(&mut rt, true, true);
-    assert_eq!(channel_commands(&rt), ["08000102", "08000100"]);
-}
+fn dual_tx_channel_policy_edges() {
+    // Late stereo readback after docking reverts to mono; undocking before mono readback starts a new session.
+    for (events, expected) in [
+        (vec![(false, true), (false, false), (false, true), (true, true)], vec!["08000102", "08000100"]),
+        (vec![(false, false), (true, true), (true, false), (false, false)], vec!["08000102", "08000100", "08000102"]),
+    ] {
+        let dir = Temp::new();
+        let mut rt = open_rt(&dir);
+        send(&mut rt, json!({"type":"dji_usb_connected","productId":16405}));
+        for (stereo, charging) in events {
+            channel_report(&mut rt, stereo, charging);
+        }
+        assert_eq!(channel_commands(&rt), expected);
+    }
 
-#[test]
-fn undocking_again_before_mono_readback_starts_a_new_dual_session() {
-    let dir = Temp::new();
-    let mut rt = open_rt(&dir.0);
-    send(
-        &mut rt,
-        json!({"type":"dji_usb_connected","productId":16405}),
-    );
-    channel_report(&mut rt, false, false);
-    channel_report(&mut rt, true, true);
-    channel_report(&mut rt, true, false);
-    channel_report(&mut rt, false, false);
-    assert_eq!(channel_commands(&rt), ["08000102", "08000100", "08000102"]);
-}
-
-#[test]
-fn dual_tx_channel_policy_obeys_session_edges_and_manual_override() {
     for (enabled, manual, recording) in [
         (true, false, false),
         (true, true, false),
@@ -1008,27 +781,17 @@ fn dual_tx_channel_policy_obeys_session_edges_and_manual_override() {
         (true, false, true),
     ] {
         let dir = Temp::new();
-        let mut rt = open_rt(&dir.0);
+        let mut rt = open_rt(&dir);
         if !enabled {
-            send(
-                &mut rt,
-                json!({"type":"configure_dji","autoStereoOnDualTx":false}),
-            );
+            send(&mut rt, json!({"type":"configure_dji","autoStereoOnDualTx":false}));
             drop(rt);
-            rt = open_rt(&dir.0);
+            rt = open_rt(&dir);
         }
-        let snapshot = send(
-            &mut rt,
-            json!({"type":"dji_usb_connected","productId":16405}),
-        );
+        let snapshot = send(&mut rt, json!({"type":"dji_usb_connected","productId":16405}));
         assert_eq!(snapshot["dji"]["autoStereoOnDualTx"], enabled);
         channel_report(&mut rt, false, true);
         if recording {
-            let started = send(
-                &mut rt,
-                json!({"type":"start_microphone","inputId":"fixture"}),
-            );
-            assert!(started["error"].is_null());
+            assert!(send(&mut rt, json!({"type":"start_microphone","inputId":"fixture"}))["error"].is_null());
         }
         channel_report(&mut rt, false, false);
         if !enabled || recording {
@@ -1038,10 +801,7 @@ fn dual_tx_channel_policy_obeys_session_edges_and_manual_override() {
         assert_eq!(channel_commands(&rt), ["08000102"]);
         channel_report(&mut rt, true, false);
         if manual {
-            send(
-                &mut rt,
-                json!({"type":"configure_dji","rxChannelMode":"mono"}),
-            );
+            send(&mut rt, json!({"type":"configure_dji","rxChannelMode":"mono"}));
             channel_report(&mut rt, false, false);
             channel_report(&mut rt, false, false);
         }
