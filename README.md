@@ -70,7 +70,7 @@ macOS 打开即见「今天」。可以直接开始带系统音频的双路会�
 Koe 在纯 Rust 与原生 macOS 适配层处理蓝牙分片、高频采样与系统权限边界，避免跨层胶水拖慢桌面日常运行：
 
 - **纯 Rust D3200 密码学与 `166 * N` 分片精准续传。** `koe-engine` 在零 `unsafe` 环境下完成临时 NIST P-256 ECDH 密钥协商（`0x2E/0x01`）、RFC 5869 HKDF-SHA256 会话派生、`soundcored3200` 文件密钥校验与基于预计算 T-table 的零分配 AES-256-CTR 流式解密。离线拉取严格对齐 166 字节分片（4 字节序号、1 字节标志、160 字节 `20 ms` Opus 帧与 1 字节分隔），断线重连按 `已收分片数 * 166` 精准续传并配 5 秒无响应看门狗。源码静态编译的 `libopus 1.5.2` 同步解出 `16 kHz` 单声道 PCM16 供识别与 `48 kHz` 音轨供回放。
-- **分域 `@Observable` 切片与 `1,314x` 离屏布局门控（`v2.1.0`）。** 二进制采样接口 `koe_host_session_ingest_pcm` 直接传递 `const int16_t *` 指针并按 `250 ms` 批次合并投影，将双路 `48 kHz` 采集 20 拍的全量快照广播从 `323` 次压至 `23` 次，采集 CPU 中位数降低 `81.15%`（`696.66 ms` 降至 `131.30 ms`）。Swift 侧将 `HostSessionStore` 拆分为按更新频率隔离的 `Equatable` 领域切片，配合 `scripts/test_architecture_contracts.py`、`scripts/test_snapshot_and_jni_contracts.py`、`scripts/test_host_contracts.py` 与 `swiftlint lint --strict` 持续守护跨端边界，用 50 ms 防抖的 CoreAudio HAL 属性监听替代主线程每秒轮询，并在主窗口关闭或最小化时冻结离屏 `NSHostingView.layout()`，使关窗后台播放 40 拍耗时从 `307.60 ms` 降至 `0.23 ms`（提速 `1,314.5x`，离屏重排从 `40` 次降至 `0` 次）。
+- **分域 `@Observable` 切片与 `1,314x` 离屏布局门控（`v2.1.0`）。** 二进制采样接口 `koe_host_session_ingest_pcm` 直接传递 `const int16_t *` 指针并按 `250 ms` 批次合并投影，将双路 `48 kHz` 采集 20 拍的全量快照广播从 `323` 次压至 `23` 次，采集 CPU 中位数降低 `81.15%`（`696.66 ms` 降至 `131.30 ms`）。Swift 侧将 `HostSessionStore` 拆分为按更新频率隔离的 `Equatable` 领域切片，配合 `scripts/test_architecture_contracts.py`、`scripts/test_minimal_contracts.py` 与 `swiftlint lint --strict` 持续守护跨端边界，用 50 ms 防抖的 CoreAudio HAL 属性监听替代主线程每秒轮询，并在主窗口关闭或最小化时冻结离屏 `NSHostingView.layout()`，使关窗后台播放 40 拍耗时从 `307.60 ms` 降至 `0.23 ms`（提速 `1,314.5x`，离屏重排从 `40` 次降至 `0` 次）。
 - **无感 `-100 dBFS` Barker-13 系统音频权限探针。** macOS 未提供 CoreAudio 系统音频 tap 的公开授权回调，`AudioDeviceStart` 被拒时仅静默返回全零缓冲。Koe 在授权探测期向默认输出端注入人耳不可闻的 `-100 dBFS` Barker-13 序列并配合系统权限弹窗检测，仅在弹窗关闭且仍无非零回环时判定被拒；双路采集中任一路失败都会保留另一路已录音频。
 - **抗崩溃 `.capture` 落盘、`RequestKey` 防重扣费与两阶段 Keychain。** 麦克风录音直接写入 `<id>.capture`，每收到音频块即回写偏移量 0 处的 44 字节 WAV 头并执行 `sync_data()`，意外退出后重启自动校验并发布为正式 `.wav`。云端请求发送前先持久化 `RequestKey(record_id, attempt, input_revision)`，中断重启后统一标为 `Interrupted` 等待手动重试，绝不后台静默重发扣费。`meeting_audio_policy` 默认锁定 `LocalOnly`；签名版写入 macOS Keychain 前先在磁盘登记两阶段 `pending_credentials` 引用，启动时按精确 UUID 回收提交前崩溃孤儿项，且绝不读取 `.env` 或 `.envrc`。
 
@@ -115,7 +115,7 @@ iOS（iOS 17+，支持来电/Siri 音频中断自动续录并默认避开蓝牙 
 
 ## 四层架构与文档
 
-Koe 严格按四层单向依赖组织代码。C ABI `KOE_HOST_API_VERSION = 2` 导出 19 个符号，以 `catch_unwind` 隔离 Rust panic。跨端命令、快照 DTO、JNI 绑定与架构耦合边界由 `scripts/test_architecture_contracts.py`、`scripts/test_snapshot_and_jni_contracts.py`、`scripts/test_host_contracts.py`、`deslop-please` 与 `swiftlint lint --strict` 自动门禁校验。
+Koe 严格按四层单向依赖组织代码。C ABI `KOE_HOST_API_VERSION = 2` 导出 19 个符号，以 `catch_unwind` 隔离 Rust panic。跨端命令、快照 DTO、JNI 绑定与架构耦合边界由 `scripts/test_architecture_contracts.py`、`scripts/test_minimal_contracts.py`、`deslop-please` 与 `swiftlint lint --strict` 自动门禁校验。
 
 | 层级 | 目录 | 职责边界 |
 | --- | --- | --- |

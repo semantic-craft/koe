@@ -1790,3 +1790,232 @@ fn doubao_switch_resets_override_and_rejects_cross_provider_routes() {
         .unwrap()
         .starts_with("wss://"));
 }
+
+#[test]
+fn credentials_real_code_trace_replay() {
+    use std::collections::BTreeSet;
+
+    use koe_client_services::product_store::{ProductStore, StoreError, WORKSPACE_DB_FILE};
+    use koe_engine::product::CredentialBinding;
+
+    #[derive(Default)]
+    struct SharedKeystore {
+        items: BTreeMap<String, String>,
+        next: u64,
+        legacy_json: Option<String>,
+        fail_delete: BTreeSet<String>,
+        fail_authorize: BTreeSet<String>,
+        fail_create_after_insert: bool,
+        workspace_path: Option<PathBuf>,
+        pending_observed_before_create: Vec<String>,
+    }
+
+    struct MockKeystore(Arc<Mutex<SharedKeystore>>);
+
+    impl CredentialStore for MockKeystore {
+        fn isolated(&self) -> bool {
+            false
+        }
+
+        fn read(&mut self, reference: &str) -> Result<Option<String>, CredentialError> {
+            Ok(self.0.lock().unwrap().items.get(reference).cloned())
+        }
+
+        fn prepare(&mut self, _secret: &str) -> Result<String, CredentialError> {
+            let mut g = self.0.lock().unwrap();
+            g.next += 1;
+            Ok(format!("kc-ref-{}", g.next))
+        }
+
+        fn create(&mut self, reference: &str, secret: &str) -> Result<(), CredentialError> {
+            let mut g = self.0.lock().unwrap();
+            if let Some(path) = &g.workspace_path {
+                let needle = format!("\"pending_credentials\":[\"{reference}\"]");
+                let found_in = |p: &std::path::Path| {
+                    fs::read(p)
+                        .map(|bytes| {
+                            bytes
+                                .windows(needle.len())
+                                .any(|window| window == needle.as_bytes())
+                        })
+                        .unwrap_or(false)
+                };
+                let wal = path.with_file_name(format!("{WORKSPACE_DB_FILE}-wal"));
+                if found_in(path) || found_in(&wal) {
+                    g.pending_observed_before_create.push(reference.to_owned());
+                }
+            }
+            g.items.insert(reference.to_owned(), secret.to_owned());
+            if g.fail_create_after_insert {
+                g.fail_create_after_insert = false;
+                return Err(CredentialError);
+            }
+            Ok(())
+        }
+
+        fn delete(&mut self, reference: &str) -> Result<(), CredentialError> {
+            let mut g = self.0.lock().unwrap();
+            if g.fail_delete.contains(reference) {
+                return Err(CredentialError);
+            }
+            g.items.remove(reference);
+            Ok(())
+        }
+
+        fn read_legacy(&mut self) -> Result<Option<String>, CredentialError> {
+            Ok(self.0.lock().unwrap().legacy_json.clone())
+        }
+
+        fn authorize(&mut self, reference: Option<&str>) -> Result<(), CredentialError> {
+            let g = self.0.lock().unwrap();
+            if let Some(r) = reference {
+                if g.fail_authorize.contains(r) {
+                    return Err(CredentialError);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let dir = Sandbox::new();
+    let shared = Arc::new(Mutex::new(SharedKeystore {
+        legacy_json: Some(json!({"qwen": "legacy-secret-0"}).to_string()),
+        workspace_path: Some(dir.0.join(WORKSPACE_DB_FILE)),
+        ..SharedKeystore::default()
+    }));
+
+    let mut rt =
+        KoeRuntime::open_with_credentials(&dir.0, Box::new(MockKeystore(shared.clone()))).unwrap();
+    assert_eq!(rt.snapshot(100)["provider"]["credentialState"], "ready");
+    assert!(
+        shared
+            .lock()
+            .unwrap()
+            .pending_observed_before_create
+            .contains(&"kc-ref-1".to_string()),
+        "PR #714 invariant: pending reference must commit to disk before create()"
+    );
+
+    shared.lock().unwrap().fail_delete.insert("kc-ref-1".into());
+    let rot1 = send(
+        &mut rt,
+        json!({"type":"configure_provider","apiKey":"secret-2","model":"deepseek-chat"}),
+    );
+    assert!(rot1["error"].is_string());
+    assert_eq!(rot1["provider"]["credentialState"], "ready");
+    assert_eq!(
+        rt.store_state().provider.retired_credentials,
+        vec!["kc-ref-1".to_string()]
+    );
+
+    shared
+        .lock()
+        .unwrap()
+        .fail_authorize
+        .insert("kc-ref-1".into());
+    let auth_fail = send(
+        &mut rt,
+        json!({"type":"retry_provider_credentials","authorize":true}),
+    );
+    assert!(auth_fail["error"].is_string());
+    assert_eq!(
+        auth_fail["provider"]["credentialState"], "ready",
+        "PR #605 invariant: retired auth failure must not disable active slot"
+    );
+
+    shared.lock().unwrap().fail_delete.insert("kc-ref-2".into());
+    let _ = send(
+        &mut rt,
+        json!({"type":"configure_provider","apiKey":"secret-3","model":"deepseek-chat"}),
+    );
+    assert_eq!(
+        rt.store_state().provider.retired_credentials,
+        vec!["kc-ref-1".to_string(), "kc-ref-2".to_string()]
+    );
+    shared.lock().unwrap().fail_delete.remove("kc-ref-1");
+    let partial = send(
+        &mut rt,
+        json!({"type":"retry_provider_credentials","authorize":false}),
+    );
+    assert!(partial["error"].is_string());
+    assert_eq!(
+        rt.store_state().provider.retired_credentials,
+        vec!["kc-ref-2".to_string()],
+        "PR #605 invariant: partial cleanup must commit already-deleted retired ref"
+    );
+    assert!(!shared.lock().unwrap().items.contains_key("kc-ref-1"));
+
+    shared.lock().unwrap().fail_delete.clear();
+    shared.lock().unwrap().fail_create_after_insert = true;
+    shared.lock().unwrap().fail_delete.insert("kc-ref-4".into());
+    let crash_sim = send(
+        &mut rt,
+        json!({"type":"configure_provider","apiKey":"secret-4","model":"deepseek-chat"}),
+    );
+    assert!(crash_sim["error"].is_string());
+    assert!(
+        rt.store_state()
+            .provider
+            .pending_credentials
+            .contains(&"kc-ref-4".to_string()),
+        "failed create with blocked discard keeps ref recorded for reopen reclamation"
+    );
+    drop(rt);
+
+    shared.lock().unwrap().fail_delete.clear();
+    let mut rt =
+        KoeRuntime::open_with_credentials(&dir.0, Box::new(MockKeystore(shared.clone()))).unwrap();
+    assert!(rt.store_state().provider.pending_credentials.is_empty());
+    assert!(rt.store_state().provider.retired_credentials.is_empty());
+    assert!(!shared.lock().unwrap().items.contains_key("kc-ref-4"));
+    assert!(!shared.lock().unwrap().items.contains_key("kc-ref-2"));
+    assert!(shared.lock().unwrap().items.contains_key("kc-ref-3"));
+
+    let cleared = send(&mut rt, json!({"type":"clear_provider_credential"}));
+    assert!(cleared["error"].is_null());
+    assert_eq!(cleared["provider"]["credentialState"], "cleared");
+    assert_eq!(
+        rt.store_state().provider.credential,
+        CredentialBinding::Cleared
+    );
+    drop(rt);
+
+    let rt =
+        KoeRuntime::open_with_credentials(&dir.0, Box::new(MockKeystore(shared.clone()))).unwrap();
+    assert_eq!(
+        rt.snapshot(100)["provider"]["credentialState"],
+        "cleared",
+        "tombstone_non_resurrection: legacy secret must not resurrect cleared slot"
+    );
+    assert!(shared.lock().unwrap().items.is_empty());
+    drop(rt);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let latch_dir = Sandbox::new();
+        let mut store = ProductStore::open(&latch_dir.0).unwrap();
+        assert!(!store.requires_reopen());
+        fs::set_permissions(&latch_dir.0, fs::Permissions::from_mode(0o300)).unwrap();
+        let err = store.transact(|w| {
+            w.insert_record(
+                "rec-1".into(),
+                "Latch".into(),
+                koe_engine::product::RecordOrigin::Note,
+                0,
+                100,
+                0,
+            )
+        });
+        assert!(matches!(err, Err(StoreError::CommitUncertain(_))), "{err:?}");
+        assert!(store.requires_reopen());
+        fs::set_permissions(&latch_dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        let second = store.transact(|w| w.rename_record("rec-1", "Blocked"));
+        assert!(matches!(second, Err(StoreError::Unavailable)), "{second:?}");
+        assert!(store.requires_reopen());
+        drop(store);
+        let reopened = ProductStore::open(&latch_dir.0).unwrap();
+        assert!(!reopened.requires_reopen());
+        assert!(reopened.record("rec-1").is_some());
+    }
+}

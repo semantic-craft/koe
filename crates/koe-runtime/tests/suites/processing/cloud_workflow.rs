@@ -1164,3 +1164,394 @@ fn queued_filetrans_batch_runs_three_in_parallel_starts_fourth_on_completion_and
     ft_handle.join().unwrap();
     chat_handle.join().unwrap();
 }
+
+#[test]
+fn cloud_analysis_real_code_trace_replay() {
+    use std::sync::{atomic::AtomicUsize, Arc};
+
+    use koe_client_base::fault_injection::{arm_persistent_fs_fault, FsFaultPoint};
+    use koe_client_services::product_store::ProductStore;
+    use koe_engine::{
+        minutes::parse_meeting_minutes_json,
+        product::{AnalysisStage, ProductError, ProductWorkspace, RecordOrigin, SourceRef},
+    };
+
+    let send_raw = |r: &mut KoeRuntime, v: Value| -> Value {
+        serde_json::from_str(&r.dispatch_json(&v.to_string(), NOW)).unwrap()
+    };
+    let read_raw_http_request = |stream: &mut TcpStream| -> String {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let hdrs = std::str::from_utf8(&buf[..pos]).unwrap();
+                let len: usize = hdrs
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    let mut w = ProductWorkspace::new();
+    w.insert_record(
+        "rec-1".into(),
+        "Design sync".into(),
+        RecordOrigin::Note,
+        0,
+        NOW,
+        0,
+    )
+    .unwrap();
+    let seg1 = w
+        .append_transcript("rec-1", "We decided to ship v2.7.", 0, 1_000, "note")
+        .unwrap();
+
+    let key1 = w.begin_analysis("rec-1", AnalysisStage::Summarizing).unwrap();
+    let spine1 = w.record("rec-1").unwrap().aggregate.spine.clone();
+    let minutes_json = json!({
+        "schemaVersion": 2,
+        "title": "Design sync",
+        "overview": "We decided to ship v2.7.",
+        "topics": [{"text": "Release", "summary": "We decided to ship v2.7.", "sources": ["S1"]}],
+        "decisions": [{"text": "Ship v2.7", "sources": ["S1"]}],
+        "actions": [],
+        "questions": [],
+        "terms": [],
+        "reviewItems": []
+    })
+    .to_string();
+    let minutes1 = parse_meeting_minutes_json(&minutes_json, &spine1).unwrap();
+
+    w.edit_segment_text(
+        &SourceRef {
+            record_id: "rec-1".into(),
+            segment_id: seg1,
+        },
+        "We decided to ship v2.8.",
+    )
+    .unwrap();
+    assert_eq!(
+        w.complete_summary(&key1, minutes1),
+        Err(ProductError::StaleRequest),
+        "PR #638: complete_summary must fence on content_revision"
+    );
+
+    let live_key1 = w.begin_live_summary("rec-1").unwrap();
+    let snap_prefix = w.record("rec-1").unwrap().aggregate.spine.clone();
+    assert_eq!(
+        w.trash_record("rec-1", NOW * 1000),
+        Err(ProductError::Busy),
+        "PR #809: trash_record must reject when live_summary is pending"
+    );
+    w.append_transcript("rec-1", "Follow-up owner is Mina.", 1_000, 2_000, "note")
+        .unwrap();
+    let live_minutes = parse_meeting_minutes_json(
+        &json!({
+            "schemaVersion": 2,
+            "title": "Design sync",
+            "overview": "We decided to ship v2.8.",
+            "topics": [{"text": "Release", "summary": "We decided to ship v2.8.", "sources": ["S1"]}],
+            "decisions": [],
+            "actions": [],
+            "questions": [],
+            "terms": [],
+            "reviewItems": []
+        })
+        .to_string(),
+        &snap_prefix,
+    )
+    .unwrap();
+    w.complete_live_summary(&live_key1, &snap_prefix, live_minutes)
+        .unwrap();
+
+    let live_key2 = w.begin_live_summary("rec-1").unwrap();
+    let snap2 = w.record("rec-1").unwrap().aggregate.spine.clone();
+    w.edit_segment_text(
+        &SourceRef {
+            record_id: "rec-1".into(),
+            segment_id: seg1,
+        },
+        "We decided to ship v2.9.",
+    )
+    .unwrap();
+    let live_minutes2 = parse_meeting_minutes_json(
+        &json!({
+            "schemaVersion": 2,
+            "title": "Design sync",
+            "overview": "We decided to ship v2.8.",
+            "topics": [{"text": "Release", "summary": "We decided to ship v2.8.", "sources": ["S1"]}],
+            "decisions": [],
+            "actions": [],
+            "questions": [],
+            "terms": [],
+            "reviewItems": []
+        })
+        .to_string(),
+        &snap2,
+    )
+    .unwrap();
+    assert_eq!(
+        w.complete_live_summary(&live_key2, &snap2, live_minutes2),
+        Err(ProductError::StaleRequest),
+        "prefix fence must reject live summary after earlier segment edit"
+    );
+
+    let crash_dir = Sandbox::new();
+    {
+        let mut store = ProductStore::open(&crash_dir.0).unwrap();
+        store
+            .transact(|ws| {
+                ws.insert_record("r1".into(), "Crash".into(), RecordOrigin::Note, 0, 100, 0)?;
+                ws.append_transcript("r1", "line one", 0, 100, "note")?;
+                ws.begin_analysis("r1", AnalysisStage::Summarizing)?;
+                ws.begin_live_summary("r1")?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let reopened = ProductStore::open(&crash_dir.0).unwrap();
+    let rec = reopened.record("r1").unwrap();
+    assert!(matches!(rec.analysis, AnalysisState::Interrupted { .. }));
+    assert!(matches!(rec.live_summary, AnalysisState::Interrupted { .. }));
+    drop(reopened);
+
+    let rt_dir = Sandbox::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+    let (first_seen_tx, first_seen_rx) = mpsc::channel();
+    let (release_first_tx, release_first_rx) = mpsc::channel();
+    let req_count = Arc::new(AtomicUsize::new(0));
+    let req_count_srv = req_count.clone();
+
+    let server = thread::spawn(move || {
+        for idx in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = read_raw_http_request(&mut stream);
+            req_count_srv.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                first_seen_tx.send(body).unwrap();
+                let _ = release_first_rx.recv_timeout(Duration::from_secs(5));
+                let resp = json!({"choices":[{"message":{"content":json!({
+                    "schemaVersion":2,"title":"Old","overview":"First text.",
+                    "topics":[{"text":"Old","summary":"First text.","sources":["S1"]}],
+                    "decisions":[],"actions":[],"questions":[],"terms":[],"reviewItems":[]
+                }).to_string()}}]})
+                .to_string();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                );
+            } else {
+                let resp = json!({"choices":[{"message":{"content":json!({
+                    "schemaVersion":2,"title":"Fresh","overview":"Edited text.",
+                    "topics":[{"text":"Fresh","summary":"Edited text.","sources":["S1"]}],
+                    "decisions":[],"actions":[],"questions":[],"terms":[],"reviewItems":[]
+                }).to_string()}}]})
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp.len(),
+                    resp
+                )
+                .unwrap();
+            }
+        }
+    });
+
+    let mut rt = KoeRuntime::open(&rt_dir.0).unwrap();
+    send_raw(
+        &mut rt,
+        json!({"type":"configure_provider","apiKey":"test-k","model":"test-m","chatEndpoint":endpoint}),
+    );
+    let created = send_raw(
+        &mut rt,
+        json!({"type":"create_note","title":"Live edit","text":"First text."}),
+    );
+    let rid = created["selectedRecordId"].as_str().unwrap().to_string();
+    let seg_id = created["detail"]["segments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let s1 = send_raw(&mut rt, json!({"type":"summarize","recordId":rid}));
+    assert!(s1["error"].is_null(), "{s1}");
+    let _ = first_seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let trash_busy = send_raw(&mut rt, json!({"type":"trash_record","recordId":rid}));
+    assert!(
+        trash_busy["error"].is_string(),
+        "trash must be rejected while summary is pending in-flight: {trash_busy}"
+    );
+
+    let edited = send_raw(
+        &mut rt,
+        json!({"type":"edit_segment_text","recordId":rid,"segmentId":seg_id,"text":"Edited text."}),
+    );
+    assert!(edited["error"].is_null(), "{edited}");
+
+    let s2 = send_raw(&mut rt, json!({"type":"summarize","recordId":rid}));
+    assert!(
+        s2["error"].is_null(),
+        "PR #681: stale summary must be reclaimed instead of deadlocking Summary lane: {s2}"
+    );
+    let _ = release_first_tx.send(());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        rt.poll_timers(10, NOW + 5);
+        let rec = rt.record(&rid).unwrap();
+        if matches!(rec.analysis, AnalysisState::Ready { input_revision } if input_revision == rec.content_revision)
+        {
+            assert_eq!(
+                rec.aggregate.minutes.as_ref().unwrap().overview,
+                "Edited text."
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "fresh summary did not complete");
+        thread::sleep(Duration::from_millis(5));
+    }
+    server.join().unwrap();
+    assert_eq!(req_count.load(Ordering::SeqCst), 2);
+
+    {
+        let retain_dir = Sandbox::new();
+        let retain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let retain_endpoint = format!(
+            "http://{}/chat/completions",
+            retain_listener.local_addr().unwrap()
+        );
+        let retain_requests = Arc::new(AtomicUsize::new(0));
+        let retain_requests_srv = retain_requests.clone();
+        let (resp_sent_tx, resp_sent_rx) = mpsc::channel();
+        let retain_server = thread::spawn(move || {
+            let (mut stream, _) = retain_listener.accept().unwrap();
+            let _ = read_raw_http_request(&mut stream);
+            retain_requests_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = json!({"choices":[{"message":{"content":json!({
+                "schemaVersion":2,"title":"Retained","overview":"Retained across disk failure.",
+                "topics":[{"text":"Retained","summary":"Retained across disk failure.","sources":["S1"]}],
+                "decisions":[],"actions":[],"questions":[],"terms":[],"reviewItems":[]
+            }).to_string()}}]})
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp.len(),
+                resp
+            )
+            .unwrap();
+            resp_sent_tx.send(()).unwrap();
+        });
+
+        let mut rt_retain = KoeRuntime::open(&retain_dir.0).unwrap();
+        send_raw(
+            &mut rt_retain,
+            json!({"type":"configure_provider","apiKey":"test-k","model":"test-m","chatEndpoint":retain_endpoint}),
+        );
+        let note = send_raw(
+            &mut rt_retain,
+            json!({"type":"create_note","title":"Retained","text":"Retained across disk failure."}),
+        );
+        let retain_id = note["selectedRecordId"].as_str().unwrap().to_string();
+        let started = send_raw(&mut rt_retain, json!({"type":"summarize","recordId":retain_id}));
+        assert!(started["error"].is_null(), "{started}");
+        resp_sent_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let block = arm_persistent_fs_fault(
+            FsFaultPoint::AtomicRename,
+            "simulated disk commit failure",
+        );
+        let fail_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt_retain.poll_timers(10, NOW + 10);
+            let snap = rt_retain.snapshot(NOW + 10);
+            if snap["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("保留本次云端返回"))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < fail_deadline,
+                "expected retained store-error state, got: {snap}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            rt_retain.record(&retain_id).unwrap().analysis,
+            AnalysisState::Pending { .. }
+        ));
+
+        drop(block);
+        let commit_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            rt_retain.poll_timers(10, NOW + 15);
+            let rec = rt_retain.record(&retain_id).unwrap();
+            if matches!(rec.analysis, AnalysisState::Ready { .. }) {
+                assert_eq!(
+                    rec.aggregate.minutes.as_ref().unwrap().overview,
+                    "Retained across disk failure."
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < commit_deadline,
+                "retained cloud response did not commit after directory recovered"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        retain_server.join().unwrap();
+        assert_eq!(
+            retain_requests.load(Ordering::SeqCst),
+            1,
+            "PR #587: server must receive exactly 1 paid HTTP request across disk commit recovery"
+        );
+    }
+
+    let mut w_idem = ProductWorkspace::new();
+    w_idem
+        .insert_record("i1".into(), "Idem".into(), RecordOrigin::Note, 0, 100, 0)
+        .unwrap();
+    w_idem
+        .append_transcript("i1", "Commit before consume.", 0, 100, "note")
+        .unwrap();
+    let ikey = w_idem.begin_analysis("i1", AnalysisStage::Summarizing).unwrap();
+    let ispine = w_idem.record("i1").unwrap().aggregate.spine.clone();
+    let imin = parse_meeting_minutes_json(
+        &json!({
+            "schemaVersion": 2,
+            "title": "Idem",
+            "overview": "Commit before consume.",
+            "topics": [{"text": "Idem", "summary": "Commit before consume.", "sources": ["S1"]}],
+            "decisions": [],
+            "actions": [],
+            "questions": [],
+            "terms": [],
+            "reviewItems": []
+        })
+        .to_string(),
+        &ispine,
+    )
+    .unwrap();
+    w_idem.complete_summary(&ikey, imin.clone()).unwrap();
+    w_idem.complete_summary(&ikey, imin).unwrap();
+}

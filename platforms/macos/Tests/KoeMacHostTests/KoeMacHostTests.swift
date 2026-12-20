@@ -161,11 +161,22 @@ struct KoeMacHostTests {
     @Test("Closing and reopening restores the workspace instead of a panel")
     @MainActor
     func windowCloseAndReopen() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("koe-window-reopen-\(UUID().uuidString)")
+        let cleanupStore = HostSessionStore(workspacePath: directory.path)
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 100, height: 24),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 1040, height: 680),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        defer { panel.orderOut(nil); window.orderOut(nil) }
+        defer {
+            panel.orderOut(nil)
+            window.orderOut(nil)
+            KoeWindowPresenter.unbind(store: cleanupStore)
+            window.isReleasedWhenClosed = false
+            window.close()
+            cleanupStore.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        KoeWindowPresenter.bind(store: cleanupStore)
         #expect(!KoeWindowPresenter.isWorkspaceWindow(panel))
         #expect(KoeWindowPresenter.isWorkspaceWindow(window))
         KoeWindowPresenter.presentWindow(window)

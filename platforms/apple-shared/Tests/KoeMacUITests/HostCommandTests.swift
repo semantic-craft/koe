@@ -1,8 +1,14 @@
 import Foundation
 import Testing
+@testable import KoeAppleCore
 @testable import KoeMacUI
+#if canImport(AppKit)
+import AppKit
+import Darwin
+import SwiftUI
+#endif
 
-@Suite("HostCommand typed contract")
+@Suite("HostCommand typed contract", .serialized)
 struct HostCommandTests {
     @Test func doubaoHybridPresetRoundTrips() {
         var draft = ModelSettingsDraft()
@@ -298,4 +304,199 @@ struct HostCommandTests {
         #expect(draft.customChatEndpoint.isEmpty)
         #expect(draft.effectiveChatEndpoint() == "https://api.deepseek.com/chat/completions")
     }
+
+    @Test("Wave 3 HostCommand encoding and backward-compatible DjiSnapshot decoding")
+    func commandEncodingAndBackwardCompatibility() throws {
+        let cases: [(HostCommand, String, [String: Any])] = [
+            (.configureDji(DjiConfigPatch(txSlot: 0, txFloat32: true)), "configure_dji", ["txSlot": 0, "txFloat32": true]),
+            (.configureDji(DjiConfigPatch(micLedOff: true)), "configure_dji", ["micLedOff": true]),
+            (.configureDji(DjiConfigPatch(noiseCancellation: "strong")), "configure_dji", ["noiseCancellation": "strong"]),
+            (.configureDji(DjiConfigPatch(txSlot: 1, txAutoRecordMode: "with_rx")), "configure_dji", ["txSlot": 1, "txAutoRecordMode": "with_rx"]),
+            (.configureDji(DjiConfigPatch(txSlot: 1, txLowBatteryAutoRecord: true)), "configure_dji", ["txSlot": 1, "txLowBatteryAutoRecord": true]),
+            (.configureDji(DjiConfigPatch(rxChannelMode: "stereo")), "configure_dji", ["rxChannelMode": "stereo"]),
+            (.configureDji(DjiConfigPatch(rxSafetyTrack: true)), "configure_dji", ["rxSafetyTrack": true]),
+            (.djiAction(action: .setTxInternalRecording, slot: 0, active: true), "dji_action", ["action": "set_tx_internal_recording", "slot": 0, "active": true]),
+        ]
+        for (command, expectedType, expectedFields) in cases {
+            let obj = try encodeObject(command)
+            #expect(obj["type"] as? String == expectedType)
+            for (key, value) in expectedFields {
+                if let boolVal = value as? Bool {
+                    #expect(obj[key] as? Bool == boolVal)
+                } else if let intVal = value as? Int {
+                    #expect(obj[key] as? Int == intVal)
+                } else if let strVal = value as? String {
+                    #expect(obj[key] as? String == strVal)
+                }
+            }
+        }
+
+        let multiObj = try encodeObject(.configureDji(DjiConfigPatch(
+            autoStereoOnDualTx: false,
+            autoImport: false,
+            primaryTxSlot: 2,
+            txSlot: 0,
+            txFloat32: true,
+            rxChannelMode: "stereo"
+        )))
+        #expect(multiObj["type"] as? String == "configure_dji")
+        #expect(multiObj["autoStereoOnDualTx"] as? Bool == false)
+        #expect(multiObj["autoImport"] as? Bool == false)
+        #expect(multiObj["primaryTxSlot"] as? Int == 2)
+        #expect(multiObj["txSlot"] as? Int == 0)
+        #expect(multiObj["txFloat32"] as? Bool == true)
+        #expect(multiObj["rxChannelMode"] as? String == "stereo")
+        #expect(multiObj["micLedOff"] == nil)
+
+        // Legacy snapshot JSON without Wave 3/Wave 4 fields decodes cleanly with safe defaults.
+        let legacyJSON = """
+        {
+          "connected": true,
+          "rxCharging": false,
+          "audioReady": true,
+          "autoImportEnabled": true,
+          "transmitters": [
+            {
+              "slot": 0,
+              "connected": true,
+              "charging": false,
+              "internalRecording": false,
+              "float32Recording": true
+            }
+          ],
+          "volumes": [],
+          "pendingOutbound": []
+        }
+        """
+        let decoded = try JSONDecoder().decode(DjiSnapshot.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.rxChannelMode == nil)
+        #expect(decoded.rxSafetyTrack == false)
+        #expect(decoded.micLedOff == false)
+        #expect(decoded.noiseCancellation == "off")
+        #expect(decoded.transmitters.first?.micLedOff == false)
+        #expect(decoded.transmitters.first?.noiseCancellation == "off")
+        #expect(decoded.transmitters.first?.autoRecordMode == "off")
+        #expect(decoded.transmitters.first?.lowBatteryAutoRecord == false)
+
+        let legacyMinimalDji = try JSONDecoder().decode(DjiSnapshot.self, from: Data("{}".utf8))
+        #expect(legacyMinimalDji.primaryTxSlot == 1)
+    }
+
+    #if canImport(AppKit)
+    @Test("RetentionAndInboxSyncSettingsCard avoids silent sandbox binding on toggle ON and enables sync on folder selection")
+    @MainActor
+    func macSettingsInboxSyncFolderPickerAndHonestStatusContract() async throws {
+        let suiteName = "com.semanticcraft.koe.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let root = FileManager.default.temporaryDirectory
+            .resolvingSymlinksInPath()
+            .appendingPathComponent("koe-mac-settings-inbox-\(UUID().uuidString)", isDirectory: true)
+        let workspaceDir = root.appendingPathComponent("workspace", isDirectory: true)
+        let iCloudMockDir = root
+            .appendingPathComponent("Mobile Documents/com~apple~CloudDocs/KoeInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: iCloudMockDir, withIntermediateDirectories: true)
+        defer {
+            _ = Darwin.chmod(iCloudMockDir.path, 0o755)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let store = HostSessionStore(
+            workspacePath: workspaceDir.path,
+            credentials: AppleCredentialStore(mode: .isolated)
+        )
+        defer { store.shutdown() }
+
+        let card = RetentionAndInboxSyncSettingsCard(store: store, bookmarkDefaults: defaults)
+        #expect(!store.settings.inboxSync.enabled)
+        #expect(store.settings.inboxSync.inboxDir == nil)
+        #expect(card.currentAccessState == .unconfigured)
+
+        let openedWhenUnconfigured = card.setInboxSyncEnabled(true, accessState: card.currentAccessState)
+        #expect(openedWhenUnconfigured)
+        #expect(!store.settings.inboxSync.enabled)
+        #expect(store.settings.inboxSync.inboxDir == nil)
+
+        card.handleInboxFolderImport(.success([iCloudMockDir]))
+        #expect(store.settings.inboxSync.enabled)
+        #expect(store.settings.inboxSync.inboxDir == iCloudMockDir.path)
+        if case let .ready(path, kind, securityScoped) = card.currentAccessState {
+            #expect(path == iCloudMockDir.path)
+            #expect(kind == .iCloudDrive(displayName: "KoeInbox"))
+            #expect(securityScoped)
+        } else {
+            Issue.record("Expected ready iCloudDrive state after folder selection")
+        }
+
+        _ = card.setInboxSyncEnabled(false)
+        #expect(!store.settings.inboxSync.enabled)
+        let openedWhenReady = card.setInboxSyncEnabled(true)
+        #expect(!openedWhenReady)
+        #expect(store.settings.inboxSync.enabled)
+
+        if geteuid() != 0 {
+            _ = card.setInboxSyncEnabled(false)
+            #expect(Darwin.chmod(iCloudMockDir.path, 0o555) == 0)
+            let openedWhenDenied = card.setInboxSyncEnabled(true)
+            #expect(openedWhenDenied)
+            #expect(!store.settings.inboxSync.enabled)
+            #expect(Darwin.chmod(iCloudMockDir.path, 0o755) == 0)
+        }
+
+        let symlinkDir = root.appendingPathComponent("symlink-inbox", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: iCloudMockDir)
+        card.handleInboxFolderImport(.success([symlinkDir]))
+        #expect(store.nativeError != nil)
+        store.clearError()
+
+        MacAXTestSupport.ensureAppLaunched()
+        var evaluateCount = 0
+        var evaluatedPaths: [String?] = []
+        var evaluatedStates: [InboxFolderAccessState] = []
+        let externalDir = root.appendingPathComponent("ExternalInbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+        let cachedCard = RetentionAndInboxSyncSettingsCard(
+            store: store,
+            bookmarkDefaults: defaults,
+            accessEvaluator: { path, ws, userDefaults in
+                evaluateCount += 1
+                evaluatedPaths.append(path)
+                let state = InboxBookmarkStore.evaluateAccess(configuredPath: path, workspacePath: ws, defaults: userDefaults)
+                evaluatedStates.append(state)
+                return state
+            }
+        )
+        let (window, _) = MacAXTestSupport.makeOffscreenWindow(rootView: cachedCard)
+        defer { MacAXTestSupport.tearDownWindow(window) }
+        try await Task.sleep(for: .milliseconds(80))
+        let countAfterAppear = evaluateCount
+        #expect(countAfterAppear == 1)
+        #expect(evaluatedPaths.last == iCloudMockDir.path)
+
+        store.send(.createNote(title: "无关渲染", text: "不应触发 body 重新探针。", stayOnPage: true))
+        store.send(.navigate(section: "library"))
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(evaluateCount == countAfterAppear)
+
+        store.send(.configureInboxSync(enabled: true, inboxDir: externalDir.path))
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(evaluateCount == countAfterAppear + 1)
+        #expect(evaluatedPaths.last == externalDir.path)
+        if case let .ready(path, kind, _) = evaluatedStates.last {
+            #expect(path == externalDir.path)
+            #expect(kind == .externalFolder(displayName: "ExternalInbox"))
+        } else {
+            Issue.record("Expected ready externalFolder state after external path change")
+        }
+
+        try FileManager.default.removeItem(at: externalDir)
+        let countBeforeManualScan = evaluateCount
+        cachedCard.triggerManualInboxPoll()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(evaluateCount == countBeforeManualScan + 1)
+        #expect(evaluatedStates.last?.accessibilityValue == "unavailable")
+    }
+    #endif
 }

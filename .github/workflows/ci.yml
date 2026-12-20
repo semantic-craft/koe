@@ -62,7 +62,7 @@ jobs:
                   ;;
               esac
               case "$path" in
-                scripts/*|scripts/check|scripts/ref|progress/*|platforms/*.sh|platforms/*/*.sh|platforms/*/*/*.sh|ruff.toml|.github/workflows/ci.yml)
+                scripts/*|scripts/check|scripts/ref|progress/*|platforms/*.sh|platforms/*/*.sh|platforms/*/*/*.sh|platforms/android/tests/jni/*.sh|ruff.toml|Cargo.toml|crates/koe-engine/Cargo.toml|crates/koe-engine/src/version.rs|platforms/ios/project.yml|platforms/ios/App/Info.plist|platforms/ios/App/Assets.xcassets/*|platforms/macos/Release.entitlements|platforms/macos/Package.swift|platforms/apple-shared/Package.swift|platforms/apple-shared/Sources/KoeAppleCore/AppUpdateSnapshot.swift|platforms/android/gradle-app/app/build.gradle.kts|platforms/android/gradle-app/app/src/main/java/com/semanticcraft/koe/core/HostDeviceAndCaptureModels.kt|platforms/android/gradle-app/app/src/main/res/drawable/ic_launcher_*|platforms/android/gradle-app/app/src/main/res/values/colors.xml|platforms/android/gradle-app/app/src/main/res/mipmap-anydpi/ic_launcher*.xml|platforms/android/gradle-app/app/src/main/res/mipmap-*/ic_launcher_*.png|assets/artwork/*|.github/workflows/ci.yml)
                   scripts=true
                   ;;
               esac
@@ -247,3 +247,5 @@ jobs:
           python3 -m venv /tmp/ruff-venv
           /tmp/ruff-venv/bin/pip install -q ruff==0.17.6
           /tmp/ruff-venv/bin/ruff check scripts progress
+      - name: Release metadata guards
+        run: python3 -m unittest scripts/test_release_metadata_guards.py

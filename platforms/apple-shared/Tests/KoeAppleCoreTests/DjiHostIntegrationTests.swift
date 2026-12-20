@@ -493,6 +493,254 @@ extension DjiHostIntegrationTests {
         #expect(restarted.rememberedCount == 0)
     }
 
+    @Test("TX button toggles QuickNote and cleanVerifiedDjiVolume deletes only imported WAVs")
+    func txQuickNoteAndVerifiedCleanupRoundTrip() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("koe-w2-\(UUID().uuidString.prefix(8))")
+        let mount = root.appendingPathComponent("case")
+        try fm.createDirectory(at: mount, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let store = HostSessionStore(workspacePath: root.appendingPathComponent("workspace").path)
+        defer { store.shutdown() }
+
+        store.send(.syncAudioInputs(inputs: [
+            HostAudioInputDescriptor(id: "2CA3:4015", name: "Wireless Mic Rx", transport: "usb", isDefault: true),
+        ]))
+        store.djiUsbConnected(productID: 0x4015)
+        store.djiUsbPacket(hex: Self.makeDjiStatusHex(charging: false, internalRecording: false))
+        #expect(store.djiSlice.txQuickNoteSyncEnabled == true)
+
+        // TX button false -> true starts QuickNote; true -> false stops it.
+        store.djiUsbPacket(hex: Self.makeDjiStatusHex(charging: false, internalRecording: true))
+        #expect(store.activeCapture?.mode == .quickNote)
+        store.djiUsbPacket(hex: Self.makeDjiStatusHex(charging: false, internalRecording: false))
+        #expect(store.snapshot.microphone?.phase == "stopping")
+        if let mic = store.snapshot.microphone {
+            store.send(.microphoneStopped(recordId: mic.recordId, sessionId: mic.sessionId, lane: "microphone", sequence: 0, epoch: 0))
+        }
+
+        store.configureDji(DjiConfigPatch(txQuickNoteSync: false))
+        #expect(store.djiSlice.txQuickNoteSyncEnabled == false)
+
+        store.configureDji(DjiConfigPatch(autoImport: false))
+        let importedName = "TX01_MIC001_20261206_100000_orig.wav"
+        let unimportedName = "TX01_MIC002_20261206_101500_orig.wav"
+        try Self.pcmFixture(sample: 11).write(to: mount.appendingPathComponent(importedName))
+        store.djiVolumesChanged([
+            HostDjiVolumeDescriptor(
+                volumeId: "case-w2",
+                label: "NO NAME",
+                mountPath: mount.path,
+                isRemovable: true,
+                relativeWavPaths: [importedName]
+            ),
+        ])
+        store.importDjiVolume(volumeID: "case-w2")
+        let deadline = ContinuousClock.now + .seconds(10)
+        while store.djiSlice.volumes.first?.importing == true, ContinuousClock.now < deadline {
+            store.pollTimers(elapsedMs: 0)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let recID = try #require(store.records.first?.id)
+        store.send(.selectRecord(recordId: recID))
+        store.promoteRecordToMeeting(recordID: recID)
+        #expect(store.recordDetail.detail?.mode == "meeting")
+
+        try Self.pcmFixture(sample: 22).write(to: mount.appendingPathComponent(unimportedName))
+        store.djiVolumesChanged([
+            HostDjiVolumeDescriptor(
+                volumeId: "case-w2",
+                label: "NO NAME",
+                mountPath: mount.path,
+                isRemovable: true,
+                relativeWavPaths: [importedName, unimportedName]
+            ),
+        ])
+        let token = try #require(store.djiSlice.volumes.first?.cleanConfirmToken)
+
+        var rescanned = false
+        store.bridgeActions.rescanDjiVolumes = { complete in
+            rescanned = true
+            complete()
+        }
+        store.cleanVerifiedDjiVolume(volumeID: "case-w2", confirmToken: token)
+
+        #expect(rescanned == true)
+        #expect(store.djiSlice.volumes.first?.lastCleanedCount == 1)
+        #expect(!fm.fileExists(atPath: mount.appendingPathComponent(importedName).path))
+        #expect(fm.fileExists(atPath: mount.appendingPathComponent(unimportedName).path))
+    }
+
+    @Test("Wave 3 hardware controls round-trip through Rust FFI with read-back truth and anti-loop guard")
+    func hardwareControlsAndAntiLoopRoundTrip() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("koe-w3-\(UUID().uuidString.prefix(8))")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let store = HostSessionStore(workspacePath: root.appendingPathComponent("workspace").path)
+        defer { store.shutdown() }
+
+        var flushedHexes: [String] = []
+        store.bridgeActions = HostBridgeActions(flushDjiOutbound: { packets in
+            flushedHexes.append(contentsOf: packets.map(\.hex))
+        })
+
+        store.send(.syncAudioInputs(inputs: [
+            HostAudioInputDescriptor(id: "2CA3:4015", name: "Wireless Mic Rx", transport: "usb", isDefault: true),
+        ]))
+        store.djiUsbConnected(productID: 0x4015)
+        store.djiUsbPacket(hex: Self.makeDjiStatusHex())
+        if let clockOut = store.djiSlice.pendingOutbound.first {
+            store.djiOutboundAck(upToSeq: clockOut.seq)
+        }
+        store.pollTimers(elapsedMs: 250)
+        flushedHexes.removeAll()
+
+        // Queue Mic LED off (inverted 0x0a -> 0x02) and verify no optimistic toggle before read-back.
+        store.configureDji(DjiConfigPatch(micLedOff: true))
+        #expect(store.djiSlice.micLedOff == false)
+        #expect(flushedHexes.last?.count == 44) // 22-byte DUML frame
+        if let out = store.djiSlice.pendingOutbound.first {
+            store.djiOutboundAck(upToSeq: out.seq)
+        }
+        store.pollTimers(elapsedMs: 250)
+
+        // Remote start TX1 internal recording (cmd 0x02) read-back must not start QuickNote.
+        store.djiAction(.setTxInternalRecording, slot: 0, active: true)
+        if let out = store.djiSlice.pendingOutbound.first {
+            store.djiOutboundAck(upToSeq: out.seq)
+        }
+        store.djiUsbPacket(hex: Self.makeDjiStatusHex(
+            rxStereo: true,
+            rxSafetyTrack: true,
+            internalRecording: true,
+            float32: true,
+            micLedOff: true,
+            ncEnabled: true,
+            ncStrong: true,
+            autoRecordBits: 0x20,
+            lowBatteryAutoRecord: true
+        ))
+        #expect(store.activeCapture == nil)
+        #expect(store.djiSlice.rxChannelMode == "stereo")
+        #expect(store.djiSlice.rxSafetyTrack == true)
+        #expect(store.djiSlice.micLedOff == true)
+        #expect(store.djiSlice.noiseCancellation == "strong")
+        let tx1 = try #require(store.djiSlice.transmitters.first)
+        #expect(tx1.internalRecording == true)
+        #expect(tx1.float32Recording == true)
+        #expect(tx1.autoRecordMode == "with_rx")
+        #expect(tx1.lowBatteryAutoRecord == true)
+
+        // Verify RX safety track toggle round-trips via HostSessionStore without optimistic mutation.
+        store.pollTimers(elapsedMs: 250)
+        flushedHexes.removeAll()
+        store.configureDji(DjiConfigPatch(rxSafetyTrack: false))
+        #expect(store.djiSlice.rxSafetyTrack == true)
+        #expect(flushedHexes.last?.count == 44)
+        if let out = store.djiSlice.pendingOutbound.first {
+            store.djiOutboundAck(upToSeq: out.seq)
+        }
+        store.djiUsbPacket(hex: Self.makeDjiStatusHex(rxStereo: false, rxSafetyTrack: false, internalRecording: true))
+        #expect(store.djiSlice.rxSafetyTrack == false)
+        #expect(store.djiSlice.rxChannelMode == "mono")
+    }
+
+    @Test("HostSessionStore FFI persists primary TX slot selection")
+    func primaryTxSlotPersistsThroughRustFFI() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("koe-w4-swift-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        let store = HostSessionStore(workspacePath: dir.path)
+        defer { store.shutdown() }
+        #expect(store.djiSlice.primaryTxSlot == 1)
+
+        store.configureDji(DjiConfigPatch(primaryTxSlot: 2))
+        #expect(store.snapshot.error == nil)
+        #expect(store.djiSlice.primaryTxSlot == 2)
+    }
+
+    private static let dumlRxFrameHex =
+        "5536043d5a02b4ec005b0303260003000000002080310c0000000000000000000000000000000000030000000000000012000000d290"
+
+    private static func makeDjiStatusHex(
+        rxStereo: Bool = false,
+        rxSafetyTrack: Bool = false,
+        charging: Bool = false,
+        internalRecording: Bool = false,
+        float32: Bool = false,
+        micLedOff: Bool = false,
+        ncEnabled: Bool = false,
+        ncStrong: Bool = false,
+        autoRecordBits: UInt8 = 0,
+        lowBatteryAutoRecord: Bool = false
+    ) -> String {
+        let rxBytes = stride(from: 0, to: dumlRxFrameHex.count, by: 2).compactMap { offset -> UInt8? in
+            let start = dumlRxFrameHex.index(dumlRxFrameHex.startIndex, offsetBy: offset)
+            let end = dumlRxFrameHex.index(start, offsetBy: 2)
+            return UInt8(dumlRxFrameHex[start..<end], radix: 16)
+        }
+        var payload = Array(rxBytes[11..<52])
+        payload[10] = (payload[10] & ~0x0c) | (rxStereo ? 0x04 : 0x00)
+        payload[37] = (payload[37] & ~0x40) | (rxSafetyTrack ? 0x40 : 0x00)
+        var slot = [UInt8](repeating: 0, count: 32)
+        slot[0] = 2
+        slot[1] = 1
+        slot[6] = (micLedOff ? 0x02 : 0x00) | (ncStrong ? 0x20 : 0x00)
+        slot[7] = 4 | (charging ? 0x02 : 0x00) | (ncEnabled ? 0x01 : 0x00)
+        slot[9] = (internalRecording ? 0x10 : 0x00) | (float32 ? 0x08 : 0x00)
+        slot[11] = lowBatteryAutoRecord ? 0x10 : 0x00
+        slot[31] = autoRecordBits
+        payload.append(contentsOf: slot)
+
+        let totalLen = UInt16(payload.count + 13)
+        var frame: [UInt8] = [
+            0x55,
+            UInt8(totalLen & 0xff),
+            UInt8((totalLen >> 8) & 0xff) | 0x04,
+            0x00,
+            0x5a, 0x02, 0x01, 0x00, 0x00, 0x5b, 0x03,
+        ]
+        frame[3] = crc8Duml(Array(frame[0..<3]))
+        frame.append(contentsOf: payload)
+        let crc = crc16Duml(frame)
+        frame.append(UInt8(crc & 0xff))
+        frame.append(UInt8((crc >> 8) & 0xff))
+        return frame.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func crc8Duml(_ bytes: [UInt8]) -> UInt8 {
+        var crc: UInt8 = 0x77
+        for byte in bytes {
+            crc ^= byte
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0x8c : (crc >> 1)
+            }
+        }
+        return crc
+    }
+
+    private static func crc16Duml(_ bytes: [UInt8]) -> UInt16 {
+        var crc: UInt16 = 0x3692
+        for byte in bytes {
+            crc ^= UInt16(byte)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (crc >> 1) ^ 0x8408 : (crc >> 1)
+            }
+        }
+        return crc
+    }
+
+    private static func pcmFixture(sample: UInt8) -> Data {
+        Data([
+            82, 73, 70, 70, 40, 0, 0, 0, 87, 65, 86, 69, 102, 109, 116, 32,
+            16, 0, 0, 0, 1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0,
+            100, 97, 116, 97, 4, 0, 0, 0, sample, 0, sample, 0,
+        ])
+    }
+
     private func voice(track: Int) -> Data {
         var wav = Data("RIFF".utf8)
         func append(_ value: UInt32) {

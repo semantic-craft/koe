@@ -398,3 +398,202 @@ fn system_audio_meeting_shortcut_arms_both_lanes_without_changing_preferences() 
     assert!(started["microphone"]["lanes"]["microphone"].is_object());
     assert_eq!(started["capture"]["includeSystemAudio"], false);
 }
+
+#[test]
+fn dual_capture_real_code_trace_replay() {
+    use koe_client_services::capture_asset::CaptureAsset;
+    use koe_runtime::{MicrophonePcmChunk, PcmIngestStatus};
+
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let started = send(
+        &mut rt,
+        json!({"type":"start_microphone","inputId":"mic-1","includeSystem":true,"clockNs":1_000_000_000u64}),
+    );
+    assert!(started["error"].is_null(), "{started}");
+    let mic = started["microphone"].clone();
+    let record_id = mic["recordId"].as_str().unwrap().to_string();
+    let session_id = mic["sessionId"].as_str().unwrap().to_string();
+
+    event(
+        &mut rt,
+        &mic,
+        "microphone",
+        json!({"type":"microphone_started","sampleRate":16000}),
+    );
+    event(
+        &mut rt,
+        &mic,
+        "system",
+        json!({"type":"microphone_started","sampleRate":16000}),
+    );
+
+    let samples = vec![500i16; 160];
+    let r0 = rt.ingest_microphone_pcm(MicrophonePcmChunk {
+        record_id: &record_id,
+        session_id: &session_id,
+        lane: "microphone",
+        sequence: 0,
+        samples: &samples,
+        timing: Some((0, 1_000_000_000)),
+        last_projected_now_sec: 0,
+        now: 1_800_000_000,
+    });
+    assert_eq!(r0.status, PcmIngestStatus::Accepted);
+    let r1 = rt.ingest_microphone_pcm(MicrophonePcmChunk {
+        record_id: &record_id,
+        session_id: &session_id,
+        lane: "system",
+        sequence: 0,
+        samples: &samples,
+        timing: Some((0, 1_000_000_000)),
+        last_projected_now_sec: 0,
+        now: 1_800_000_000,
+    });
+    assert_eq!(r1.status, PcmIngestStatus::Accepted);
+
+    send(&mut rt, json!({"type":"pause_microphone"}));
+    event(
+        &mut rt,
+        &mic,
+        "microphone",
+        json!({"type":"microphone_paused","sequence":1,"epoch":0}),
+    );
+    assert_eq!(rt.snapshot(1_800_000_000)["microphone"]["phase"], "pausing");
+    event(
+        &mut rt,
+        &mic,
+        "system",
+        json!({"type":"microphone_paused","sequence":1,"epoch":0}),
+    );
+    assert_eq!(rt.snapshot(1_800_000_000)["microphone"]["phase"], "paused");
+
+    let resumed = send(
+        &mut rt,
+        json!({"type":"resume_microphone","clockNs":3_000_000_000u64}),
+    );
+    assert_eq!(resumed["microphone"]["phase"], "recording");
+    assert_eq!(resumed["microphone"]["epoch"], 1);
+
+    event(
+        &mut rt,
+        &mic,
+        "microphone",
+        json!({"type":"microphone_failed","message":"stale-epoch-0","epoch":0}),
+    );
+    event(
+        &mut rt,
+        &mic,
+        "microphone",
+        json!({"type":"microphone_stopped","sequence":1}),
+    );
+    assert_eq!(
+        rt.snapshot(1_800_000_000)["microphone"]["phase"],
+        "recording",
+        "PR #624: stale epoch 0 and untagged terminal callbacks must be ignored"
+    );
+
+    event(
+        &mut rt,
+        &mic,
+        "system",
+        json!({"type":"microphone_failed","message":"system-audio-lost","epoch":1}),
+    );
+    event(
+        &mut rt,
+        &mic,
+        "system",
+        json!({"type":"microphone_stopped","sequence":1,"epoch":1}),
+    );
+    assert_eq!(
+        rt.snapshot(1_800_000_000)["microphone"]["phase"],
+        "recording",
+        "PR #715: single lane failure must not kill healthy microphone lane"
+    );
+
+    let r2 = rt.ingest_microphone_pcm(MicrophonePcmChunk {
+        record_id: &record_id,
+        session_id: &session_id,
+        lane: "microphone",
+        sequence: 1,
+        samples: &samples,
+        timing: Some((1, 3_000_000_000)),
+        last_projected_now_sec: 0,
+        now: 1_800_000_001,
+    });
+    assert_eq!(r2.status, PcmIngestStatus::Accepted);
+
+    event(
+        &mut rt,
+        &mic,
+        "microphone",
+        json!({"type":"microphone_failed","message":"transient-mic-warn","epoch":1}),
+    );
+    let r3 = rt.ingest_microphone_pcm(MicrophonePcmChunk {
+        record_id: &record_id,
+        session_id: &session_id,
+        lane: "microphone",
+        sequence: 2,
+        samples: &samples,
+        timing: Some((1, 3_010_000_000)),
+        last_projected_now_sec: 0,
+        now: 1_800_000_001,
+    });
+    assert_eq!(r3.status, PcmIngestStatus::Accepted);
+    assert_eq!(
+        rt.snapshot(1_800_000_001)["microphone"]["lanes"]["microphone"]["interruption"],
+        "transient-mic-warn",
+        "PR #621: subsequent chunk write must preserve lane interruption"
+    );
+
+    event(
+        &mut rt,
+        &mic,
+        "microphone",
+        json!({"type":"microphone_stopped","sequence":3,"epoch":1}),
+    );
+    assert!(rt.snapshot(1_800_000_001)["microphone"].is_null());
+    let rec = rt.record(&record_id).unwrap();
+    assert_eq!(rec.capture_lanes.len(), 2);
+    assert!(dir.0.join("audio").join(format!("{record_id}.wav")).exists());
+    drop(rt);
+
+    let rec_dir = Sandbox::new();
+    let mut rt_rec = KoeRuntime::open(&rec_dir.0).unwrap();
+    let note = send(
+        &mut rt_rec,
+        json!({"type":"create_note","title":"Crash spool","text":"initial line"}),
+    );
+    let crashed_id = note["selectedRecordId"].as_str().unwrap().to_string();
+    drop(rt_rec);
+
+    let mut asset = CaptureAsset::create(&rec_dir.0, &crashed_id, 16_000).unwrap();
+    asset.append(&[100i16; 320]).unwrap();
+    drop(asset);
+    let staging = rec_dir.0.join("audio").join(format!("{crashed_id}.capture"));
+    let target = rec_dir.0.join("audio").join(format!("{crashed_id}.wav"));
+    assert!(staging.exists());
+    assert!(!target.exists());
+
+    let recovered_ms = CaptureAsset::recover(&rec_dir.0, &crashed_id).unwrap();
+    assert_eq!(recovered_ms, Some(20));
+    assert!(target.exists());
+    assert!(
+        staging.exists(),
+        "PR #663: CaptureAsset::recover must leave .capture intact until workspace metadata commits"
+    );
+
+    let reopened = KoeRuntime::open(&rec_dir.0).unwrap();
+    assert_eq!(
+        reopened
+            .record(&crashed_id)
+            .unwrap()
+            .aggregate
+            .duration_ms,
+        20
+    );
+    assert!(
+        !staging.exists(),
+        "PR #663: KoeRuntime::open releases .capture only after committing duration"
+    );
+}
