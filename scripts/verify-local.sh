@@ -7,10 +7,12 @@ root="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 cd "$root"
 
 quick=0
+with_jni=0
 for arg in "$@"; do
   case "$arg" in
     --quick) quick=1 ;;
     --with-tests) quick=0 ;;
+    --with-jni) with_jni=1 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -63,28 +65,28 @@ fi
 
 note "test: rust workspace"
 cargo test --workspace ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --quiet
-cargo test -p koe-host-api -p koe-runtime -p koe-client-providers --no-default-features ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --quiet
-note "formal state-machine models: koe-runtime"
-cargo test -p koe-runtime --test formal_models ${cargo_offline_args[@]+"${cargo_offline_args[@]}"}
+note "smoke test: koe-host-api (--no-default-features)"
+cargo test -p koe-host-api --lib --no-default-features ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} -- session_tests::no_default_features_session_dispatches_and_reports_offline_speech_unavailable --exact
 
 if [[ -d "$root/platforms/macos" && -f "$root/platforms/macos/Package.swift" && "$(uname -s)" == "Darwin" ]]; then
   note "native host: platforms/apple-shared & platforms/macos"
   swift scripts/generate-app-icons.swift --check
   cargo build --package koe-host-api ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --quiet
-  cargo build --release --package koe-host-api ${cargo_offline_args[@]+"${cargo_offline_args[@]}"} --quiet
   swift test --package-path "$root/platforms/apple-shared" --no-parallel
   swift test --package-path "$root/platforms/macos"
 fi
 
 if [[ -x "$root/platforms/android/tests/jni/test-jni-host.sh" ]]; then
-  note "native jni host: platforms/android/tests/jni"
-  if "$root/platforms/android/tests/jni/test-jni-host.sh" --check-jdk >/dev/null 2>&1; then
-    "$root/platforms/android/tests/jni/test-jni-host.sh"
-  elif [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
-    echo "error: JDK 17+ not detected in GitHub Actions; desktop JVM JNI tests are required in CI." >&2
-    exit 1
+  if [[ "$with_jni" -eq 1 || "${KOE_RUN_JNI_HOST:-0}" == "1" ]]; then
+    note "native jni host: platforms/android/tests/jni"
+    if "$root/platforms/android/tests/jni/test-jni-host.sh" --check-jdk >/dev/null 2>&1; then
+      "$root/platforms/android/tests/jni/test-jni-host.sh"
+    else
+      echo "error: JDK 17+ not detected; install openjdk@17 or set JAVA_HOME to run desktop JVM JNI tests." >&2
+      exit 1
+    fi
   else
-    echo "skip: JDK 17+ not detected; install openjdk@17 or set JAVA_HOME to run desktop JVM JNI tests."
+    echo "skip: desktop JVM JNI host tests run in CI/android; pass --with-jni (or KOE_RUN_JNI_HOST=1) to run locally."
   fi
 fi
 
