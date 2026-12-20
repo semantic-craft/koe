@@ -832,24 +832,35 @@ impl DeviceHub {
         .map_err(|e| format!("无法解码原始录音：{e}"))
     }
 
-    fn bean_file_deleted(store: &ProductStore, fid: u32) -> bool {
-        if store.state().is_bean_file_purged(fid) {
-            return true;
-        }
+    pub(super) fn bean_trashed_count(store: &ProductStore, fid: u32) -> usize {
         if !store.state().has_trashed_records {
-            return false;
+            return 0;
         }
-        let mut matching = store
+        store
             .query_headers(RecordQuery::All)
             .into_iter()
-            .filter(|r| r.origin() == RecordOrigin::Bean && r.file_id() == fid)
-            .peekable();
-        matching.peek().is_some() && matching.all(RecordHeader::is_trashed)
+            .filter(|r| r.origin() == RecordOrigin::Bean && r.file_id() == fid && r.is_trashed())
+            .count()
     }
 
-    pub(crate) fn discard_deleted_pulls(&mut self, store: &ProductStore) {
+    pub(crate) fn cancel_manual_pulls(&mut self, file_ids: &BTreeSet<u32>) {
+        if file_ids.is_empty() {
+            return;
+        }
         self.manual_pull_durations
-            .retain(|&fid, _| !Self::bean_file_deleted(store, fid));
+            .retain(|fid, _| !file_ids.contains(fid));
+        self.manual_pull_known_trashed
+            .retain(|fid, _| !file_ids.contains(fid));
+        self.manual_pull_queue
+            .retain(|fid| self.manual_pull_durations.contains_key(fid));
+        self.auto_pull_idle_key = None;
+    }
+
+    pub(crate) fn discard_purged_pulls(&mut self, store: &ProductStore) {
+        self.manual_pull_durations
+            .retain(|&fid, _| !store.state().is_bean_file_purged(fid));
+        self.manual_pull_known_trashed
+            .retain(|fid, _| self.manual_pull_durations.contains_key(fid));
         self.manual_pull_queue
             .retain(|fid| self.manual_pull_durations.contains_key(fid));
     }
@@ -1045,7 +1056,14 @@ impl DeviceHub {
         if self.session.has_disk_custody(fid) {
             return false;
         }
-        // A manual pull may temporarily own the link while this preview still needs its original.
+        // A manual pull may temporarily own the link while this preview still needs its original,
+        // unless the active offline pull stalled locally on disk staging without a link reset.
+        let stalled_locally = self.session.is_offline_pull_suspended()
+            && !self.resume_after_disconnect
+            && !self.session.offline_reconnect_pending();
+        if stalled_locally {
+            return false;
+        }
         self.session.is_catalog_loading()
             || (!record.is_archived()
                 && self.session.transfer.phase != TransferPhaseTag::Failed
@@ -1337,7 +1355,10 @@ impl DeviceHub {
 
     fn start_queued_pull(&mut self, root: &Path, store: &ProductStore, now: u64) -> bool {
         while let Some(fid) = self.manual_pull_queue.pop_front() {
-            let skip = Self::bean_file_deleted(store, fid)
+            let known_trashed = self.manual_pull_known_trashed.remove(&fid).unwrap_or(0);
+            let newly_trashed = Self::bean_trashed_count(store, fid) > known_trashed;
+            let skip = store.state().is_bean_file_purged(fid)
+                || newly_trashed
                 || self.is_device_file_synced(root, store, fid);
             let Some(duration_ms) = self.manual_pull_durations.remove(&fid) else {
                 continue;

@@ -336,6 +336,29 @@ final class IOSBluetoothRestorationTests: XCTestCase {
             XCTAssertTrue(central.connections.isEmpty)
         }
     }
+
+    func testUnexpectedDisconnectDuringReconnectingTransferSchedulesIOSReconnect() throws {
+        try withBridge { bridge, central, store in
+            let peer = TestPeer(notifying: true)
+            bridge.restoreCentralIfNeeded(restoreIdentifiers: [BluetoothBridge.iosRestoreIdentifier])
+            bridge.stageRestoration(peripherals: [peer], scanServices: [])
+            bridge.centralStateDidChange(.poweredOn)
+            central.known = [peer]
+            var tick: (@MainActor @Sendable () -> Void)?
+            bridge.scheduleReconnectTimer = { _, action in
+                tick = action
+                return { tick = nil }
+            }
+            // Simulate Rust projecting transferPhase=="reconnecting" after unexpected disconnect with queued manual pull.
+            let json = #"{"state":"重新连接中","connected":false,"busy":true,"autoConnect":true,"transferPhase":"reconnecting","transferErrorCode":0}"#
+            store.runtimeDevice = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(json.utf8))
+            bridge.didDisconnect(peer, on: central, error: nil)
+            XCTAssertNotNil(tick)
+            try XCTUnwrap(tick)()
+            XCTAssertEqual(central.connections, [peer.identifier])
+            bridge.disconnect()
+        }
+    }
 }
 
 @MainActor

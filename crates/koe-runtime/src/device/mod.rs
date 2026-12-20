@@ -86,6 +86,7 @@ pub(crate) struct DeviceHub {
     auto_pull_attempted: std::collections::BTreeSet<u32>,
     manual_pull_queue: VecDeque<u32>,
     manual_pull_durations: HashMap<u32, u32>,
+    manual_pull_known_trashed: HashMap<u32, usize>,
     active_pull_is_manual: bool,
     resume_after_disconnect: bool,
     preempting: bool,
@@ -174,6 +175,7 @@ impl DeviceHub {
         self.preempting = false;
         self.manual_pull_queue.clear();
         self.manual_pull_durations.clear();
+        self.manual_pull_known_trashed.clear();
         self.active_pull_is_manual = false;
         self.allow_historical_auto_pull = false;
         self.auto_pull_idle_key = None;
@@ -280,10 +282,12 @@ impl DeviceHub {
                 self.handshake_retry_ms = 0;
                 self.handshake_retried = false;
                 self.status_poll_elapsed_ms = 0;
-                // A preemption uses this same link event. Keep the FIFO and its durations.
+                // A preemption or err=4 link reset uses this same event. Keep the FIFO and its durations.
                 self.allow_historical_auto_pull = false;
+                let was_reconnect_reset = self.session.offline_reconnect_pending();
                 self.session.on_transport_interrupted();
                 self.resume_after_disconnect = self.session.is_offline_pull_suspended();
+                self.preempting = (self.preempting || was_reconnect_reset) && self.resume_after_disconnect;
                 self.collect_finalized();
             }
             "ready" | "disconnected" => return Ok(()),
@@ -605,6 +609,7 @@ impl DeviceHub {
             auto_pull_attempted: Default::default(),
             manual_pull_queue: VecDeque::new(),
             manual_pull_durations: HashMap::new(),
+            manual_pull_known_trashed: HashMap::new(),
             active_pull_is_manual: false,
             resume_after_disconnect: false,
             preempting: false,
@@ -838,6 +843,8 @@ impl DeviceHub {
             } else {
                 self.manual_pull_queue.push_back(file_id);
                 self.manual_pull_durations.insert(file_id, duration_ms);
+                self.manual_pull_known_trashed
+                    .insert(file_id, Self::bean_trashed_count(store, file_id));
                 if !self.active_pull_is_manual
                     && store.state().ble_auto_connect
                     && self.session.reconnect_on_busy

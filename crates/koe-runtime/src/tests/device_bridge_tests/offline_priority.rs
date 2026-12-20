@@ -460,3 +460,96 @@ fn synced_request_does_not_interrupt_download_all_or_cancel_history() {
     send_audio(&mut rt, &sk, OLD, 0, 40);
     assert_eq!(pulls(&mut rt), [(OLD - 1, 0)]);
 }
+
+#[test]
+fn trashing_or_purging_one_segment_cancels_queued_pull_while_manual_re_request_still_works() {
+    use koe_engine::product::RecordOrigin;
+
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_simulated_bean(&mut rt, "bean", NOW);
+    // Two records sharing the same bean file_id (split long recording segments B1, B2) without local audio.
+    rt.commit(|w| {
+        for (id, ord) in [("seg-b1", 1u64), ("seg-b2", 2u64)] {
+            w.insert_record(
+                id.into(),
+                format!("分段 {ord}"),
+                RecordOrigin::Bean,
+                OLD,
+                NOW - 10,
+                2_000,
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    catalog(&mut rt, &[OLD - 1, OLD]);
+    download(&mut rt, OLD - 1);
+    assert_eq!(pulls(&mut rt), [(OLD - 1, 0)]);
+    let queued = download(&mut rt, OLD);
+    assert_eq!(queued["files"][1]["queued"], true);
+
+    // Trashing just one segment (seg-b1) while seg-b2 stays live must cancel the earlier queued pull.
+    let _ = command(&mut rt, json!({"type":"trash_record","recordId":"seg-b1"}));
+    assert_eq!(rt.snapshot(NOW)["device"]["files"][1]["queued"], false);
+
+    // Re-requesting OLD *after* a soft trash must enqueue and execute once OLD-1 finishes
+    // (even though saving OLD-1 bumps store revision).
+    let re_queued = download(&mut rt, OLD);
+    assert_eq!(re_queued["files"][1]["queued"], true);
+    send_audio(&mut rt, &sk, OLD - 1, 0, 40);
+    assert_eq!(pulls(&mut rt), [(OLD, 0)]);
+}
+
+#[test]
+fn local_staging_stall_does_not_block_preview_transcription_guard() {
+    use koe_engine::product::RecordOrigin;
+
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let _sk = connect_simulated_bean(&mut rt, "bean", NOW);
+    rt.commit(|w| {
+        w.insert_record(
+            "live-preview".into(),
+            "Live".into(),
+            RecordOrigin::Bean,
+            OLD - 1,
+            NOW,
+            400,
+        )
+    })
+    .unwrap();
+    catalog(&mut rt, &[OLD, OLD - 1]);
+    download(&mut rt, OLD);
+    assert_eq!(pulls(&mut rt), [(OLD, 0)]);
+    assert!(rt.device.awaiting_bean_original(&rt.store, "live-preview"));
+    // Simulate a local staging error (Suspended without disconnect or reconnect reset).
+    rt.device.test_session_mut().runtime_state =
+        koe_engine::session::TransferRuntimeState::Suspended {
+            file_id: OLD,
+            expected_wire_bytes: 40 * 166,
+            retries_used: 0,
+        };
+    assert!(!rt.device.awaiting_bean_original(&rt.store, "live-preview"));
+}
+
+#[test]
+fn busy_err4_reset_keeps_reconnecting_phase_across_disconnect_until_ready() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let _sk = connect_simulated_bean(&mut rt, "bean", NOW);
+    catalog(&mut rt, &[FIRST]);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    // Simulate firmware err=4 busy head on first pull (no manual queue, preempting=false).
+    let mut busy_head = FIRST.to_le_bytes().to_vec();
+    busy_head.extend_from_slice(&u32::MAX.to_le_bytes());
+    busy_head.push(4);
+    let frame = build_rx_frame(0x1A, 0x07, &busy_head);
+    rt.ingest_ble_chunk(&frame, NOW);
+    assert_eq!(rt.snapshot(NOW)["device"]["transferPhase"], "reconnecting");
+    let after_disc = command(
+        &mut rt,
+        json!({"type":"device_event","event":"disconnected","connectionId":"bean"}),
+    );
+    assert_eq!(after_disc["transferPhase"], "reconnecting");
+}
