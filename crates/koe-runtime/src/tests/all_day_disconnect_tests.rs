@@ -1,4 +1,5 @@
 use super::capture_tests::*;
+use super::common;
 use koe_client_services::product_store::RecordQuery;
 use koe_engine::{
     ogg_opus::OggOpus,
@@ -6,28 +7,7 @@ use koe_engine::{
 };
 
 fn telemetry_rx_with_recording_status(recording_status: u8) -> Vec<u8> {
-    let mut pkt = RX_MAGIC.to_vec();
-    pkt.extend_from_slice(&[0x01, 0x01, 0x01, 0x00, 0x00]);
-    pkt.push(1);
-    pkt.push(8);
-    pkt.push(recording_status);
-    pkt.extend_from_slice(b"04.92");
-    pkt.extend_from_slice(b"D3200ALLDAY00001");
-    pkt.extend_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
-    pkt.extend_from_slice(&(60u32 * 1024 * 1024).to_le_bytes());
-    pkt.push(0);
-    pkt.extend_from_slice(b"2.1.0");
-    pkt.push(9);
-    pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0x63, 0x9D]);
-    pkt.extend_from_slice(&[0, 0, 0, 0, 0]);
-    pkt.push(0);
-    pkt.extend_from_slice(b"1.0.0");
-    let total_len = u16::try_from(pkt.len() + 1).unwrap().to_le_bytes();
-    pkt[7] = total_len[0];
-    pkt[8] = total_len[1];
-    let csum = ProtocolFrame::checksum(&pkt);
-    pkt.push(csum);
-    pkt
+    common::build_telemetry_rx_with(b"D3200ALLDAY00001", 8, recording_status, 0)
 }
 
 fn connect_bean_session(
@@ -36,85 +16,30 @@ fn connect_bean_session(
     with_initial_telemetry: bool,
     now: u64,
 ) -> [u8; 32] {
-    let connecting: Value = serde_json::from_str(
-        &runtime.dispatch_json(
-            &json!({
-                "type": "device_event",
-                "event": "connecting",
-                "connectionId": connection_id,
-                "deviceName": "Soundcore Work"
-            })
-            .to_string(),
-            now,
-        ),
+    let telemetry = telemetry_rx_with_recording_status(0);
+    common::connect_simulated_bean_raw(
+        runtime,
+        connection_id,
+        now,
+        with_initial_telemetry.then_some(telemetry.as_slice()),
+        with_initial_telemetry,
+        true,
     )
-    .unwrap();
-    assert!(connecting["error"].is_null(), "{connecting}");
-    let ready: Value = serde_json::from_str(
-        &runtime.dispatch_json(
-            &json!({
-                "type": "device_event",
-                "event": "ready",
-                "connectionId": connection_id,
-                "deviceName": "Soundcore Work"
-            })
-            .to_string(),
-            now,
-        ),
-    )
-    .unwrap();
-    assert!(ready["error"].is_null(), "{ready}");
-
-    let outbound = runtime.drain_outbound_ble_frames();
-    let ecdh_tx = outbound
-        .iter()
-        .find(|f| f.len() >= 75 && f[5] == 0x2E && f[6] == 0x01)
-        .expect("ready event must emit 2E/01 public key frame");
-    let client_pub = &ecdh_tx[9..74];
-    let bean_priv = [0x24u8; 32];
-    let bean_pub = DeviceCrypto::p256_public_key(&bean_priv).unwrap();
-    let shared = DeviceCrypto::p256_ecdh_shared_secret(&bean_priv, client_pub).unwrap();
-    let mut ecdh_payload = Vec::with_capacity(97);
-    ecdh_payload.extend_from_slice(&bean_pub);
-    ecdh_payload.extend_from_slice(&shared);
-    runtime.ingest_ble_chunk(&rx_cmd(0x2E, 0x01, &ecdh_payload), now);
-    if with_initial_telemetry {
-        runtime.ingest_ble_chunk(&telemetry_rx_with_recording_status(0), now);
-        runtime.ingest_ble_chunk(&rx_cmd(0x1B, 0x0E, &[0, 0]), now);
-    }
-    runtime.drain_outbound_ble_frames();
-
-    let derived = DeviceCrypto::hkdf_sha256(&shared, &[1, 2, 3], &[1, 2, 3], 32);
-    let mut session_key = [0u8; 32];
-    session_key.copy_from_slice(&derived);
-    session_key
 }
 
 fn file_head_rx_with_key(session_key: &[u8; 32], file_id: u32, file_size: u32) -> Vec<u8> {
-    let session_nonce = [0x33; 16];
-    let mut key_material = b"soundcored3200".to_vec();
-    key_material.extend_from_slice(&FILE_KEY);
-    let wrapped_key =
-        DeviceCrypto::aes_ctr_decrypt(&key_material, session_key, &session_nonce).unwrap();
-    let mut payload = Vec::with_capacity(87);
-    payload.extend_from_slice(&file_id.to_le_bytes());
-    payload.extend_from_slice(&file_size.to_le_bytes());
-    payload.extend_from_slice(&FILE_NONCE);
-    payload.extend_from_slice(&wrapped_key);
-    payload.extend_from_slice(&session_nonce);
-    payload.push(0);
-    rx_cmd(0x1a, 0x07, &payload)
+    common::build_head_rx(
+        session_key,
+        file_id,
+        file_size,
+        &FILE_KEY,
+        &FILE_NONCE,
+        &[0x33; 16],
+    )
 }
 
 fn catalog_entries_1b0e_rx(entries: &[OfflineFileEntry]) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(2 + entries.len() * 12);
-    payload.extend_from_slice(&u16::try_from(entries.len()).unwrap().to_le_bytes());
-    for entry in entries {
-        payload.extend_from_slice(&entry.file_id.to_le_bytes());
-        payload.extend_from_slice(&entry.end_time.unwrap_or(0).to_le_bytes());
-        payload.extend_from_slice(&entry.duration_ms.to_le_bytes());
-    }
-    rx_cmd(0x1b, 0x0e, &payload)
+    common::catalog_1b0e_rx(entries)
 }
 
 fn settle_local_speech(runtime: &mut KoeRuntime, now: u64) {
@@ -693,9 +618,17 @@ fn all_day_microphone_cross_segment_pause_and_resume_preserves_valid_timelines()
         *epoch_samples = 0;
     };
 
+    runtime.set_all_day_vad_config(koe_engine::VadSegmenterConfig {
+        soft_min_ms: 400,
+        hard_max_ms: 4_000,
+        min_silence_ms: 200,
+        frame_ms: 20,
+        speech_onset_ms: 160,
+        hangover_ms: 400,
+    });
     feed_chunks(
         &mut runtime,
-        200,
+        4,
         epoch,
         clock_ns,
         &mut epoch_samples,
@@ -711,7 +644,7 @@ fn all_day_microphone_cross_segment_pause_and_resume_preserves_valid_timelines()
     );
     feed_chunks(
         &mut runtime,
-        400,
+        4,
         epoch,
         clock_ns,
         &mut epoch_samples,
@@ -721,7 +654,7 @@ fn all_day_microphone_cross_segment_pause_and_resume_preserves_valid_timelines()
     assert_eq!(
         runtime.query_records(RecordQuery::All).len(),
         1,
-        "reaching 300,000 ms must publish segment 1 while opening segment 2 staging"
+        "reaching hard cap must publish segment 1 while opening segment 2 staging"
     );
 
     pause_and_resume(
@@ -787,7 +720,7 @@ fn all_day_microphone_cross_segment_pause_and_resume_preserves_valid_timelines()
         segments[0].all_day.as_ref().unwrap().run_id,
         segments[1].all_day.as_ref().unwrap().run_id
     );
-    assert_eq!(segments[0].aggregate.duration_ms, 300_000);
+    assert_eq!(segments[0].aggregate.duration_ms, 4_000);
     assert_eq!(segments[1].aggregate.duration_ms, 3_000);
 
     let lane1 = &segments[0].capture_lanes[0];
@@ -796,7 +729,7 @@ fn all_day_microphone_cross_segment_pause_and_resume_preserves_valid_timelines()
     assert_eq!(lane2.timeline.len(), 2);
     assert_eq!(
         lane1.timeline.last().unwrap().end_ns(16_000),
-        Some(300_000_000_000)
+        Some(4_000_000_000)
     );
     assert_eq!(
         lane2.timeline.last().unwrap().end_ns(16_000),

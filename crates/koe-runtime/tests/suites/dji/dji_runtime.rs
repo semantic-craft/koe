@@ -1,74 +1,32 @@
 #![allow(clippy::unwrap_used)]
-use koe_engine::dji::duml::{crc16_duml, crc8_duml};
+use super::common;
 use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use std::{fs, path::PathBuf};
 
 const NOW: u64 = 1_800_000_000;
-const RX: [u8; 54] = [
-    0x55, 0x36, 4, 0x3d, 0x5a, 2, 0xb4, 0xec, 0, 0x5b, 3, 3, 0x26, 0, 3, 0, 0, 0, 0, 0x20, 0x80,
-    0x31, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0x12, 0,
-    0, 0, 0xd2, 0x90,
-];
-struct Temp(PathBuf);
+const RX: [u8; 54] = common::RX;
+struct Temp(PathBuf, #[allow(dead_code)] common::Temp);
 impl Temp {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "koe-dji-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-impl Drop for Temp {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let dir = common::Temp::new("koe-dji");
+        Self(dir.0.clone(), dir)
     }
 }
 fn send(rt: &mut KoeRuntime, msg: Value) -> Value {
-    serde_json::from_str(&rt.dispatch_json(&msg.to_string(), NOW)).unwrap()
+    common::send_at(rt, msg, NOW)
 }
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    common::hex(bytes)
 }
 fn frame(set: u8, id: u8, payload: &[u8]) -> Vec<u8> {
-    let n = (payload.len() + 13) as u16;
-    let mut b = vec![
-        0x55,
-        n as u8,
-        (n >> 8) as u8 | 4,
-        0,
-        0x5a,
-        2,
-        1,
-        0,
-        0,
-        set,
-        id,
-    ];
-    b[3] = crc8_duml(&b[..3]);
-    b.extend(payload);
-    b.extend(crc16_duml(&b).to_le_bytes());
-    b
+    common::frame(set, id, payload)
 }
 fn packet(rt: &mut KoeRuntime, b: &[u8]) -> Value {
-    send(rt, json!({"type":"dji_usb_packet","hex":hex(b)}))
+    common::packet_at(rt, b, NOW)
 }
 fn tx(charging: bool) -> Vec<u8> {
-    let mut p = RX[11..52].to_vec();
-    let mut slot = [0; 32];
-    slot[0] = 2;
-    slot[1] = 1;
-    slot[7] = 4 | (if charging { 2 } else { 0 });
-    p.extend(slot);
-    frame(0x5b, 3, &p)
+    common::tx_charging_packet(charging)
 }
 fn connected(rt: &mut KoeRuntime) {
     send(
@@ -260,13 +218,10 @@ fn wait_for_prepared_asset(root: &std::path::Path) {
 }
 
 #[test]
-fn removed_case_discards_prepared_import() {
-    verify_case_replacement(true);
-}
-
-#[test]
-fn replacement_at_same_mount_path_invalidates_running_import() {
-    verify_case_replacement(false);
+fn removed_or_replaced_case_invalidates_import() {
+    for notify in [true, false] {
+        verify_case_replacement(notify);
+    }
 }
 
 fn verify_case_replacement(notify: bool) {

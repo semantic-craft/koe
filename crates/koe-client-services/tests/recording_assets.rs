@@ -126,6 +126,18 @@ fn clone_audio_rejects_invalid_wav_with_the_existing_parser_error() {
     }
 }
 
+fn assert_atomic_fault_points(message: &str, mut run: impl FnMut(FsFaultPoint)) {
+    for point in [
+        FsFaultPoint::AtomicWrite,
+        FsFaultPoint::AtomicSync,
+        FsFaultPoint::AtomicRename,
+    ] {
+        let guard = arm_fs_fault(point, 0, message);
+        run(point);
+        drop(guard);
+    }
+}
+
 #[test]
 fn clone_audio_cleans_staging_on_copy_sync_or_rename_fault() {
     let dir = Sandbox::new();
@@ -133,18 +145,12 @@ fn clone_audio_cleans_staging_on_copy_sync_or_rename_fault() {
     let dst = audio_path(&dir.0, "destination").unwrap();
     let wav = valid_wave();
     fs::write(&src, &wav).unwrap();
-    for point in [
-        FsFaultPoint::AtomicWrite,
-        FsFaultPoint::AtomicSync,
-        FsFaultPoint::AtomicRename,
-    ] {
-        let guard = arm_fs_fault(point, 0, "injected failure");
+    assert_atomic_fault_points("injected failure", |_| {
         assert!(clone_audio(&dir.0, "source", "destination").is_err());
-        drop(guard);
         assert!(!dst.exists());
         assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 1);
         assert_eq!(fs::read(&src).unwrap(), wav);
-    }
+    });
     clone_audio(&dir.0, "source", "destination").unwrap();
     assert_eq!(fs::read(&dst).unwrap(), wav);
 }
@@ -254,18 +260,12 @@ fn high_resolution_import_retries_after_atomic_faults() {
     let source = dir.0.join("source.wav");
     let bytes = import_wave(1, 24, &[0, 0, 1, 0, 0, 2], false);
     fs::write(&source, &bytes).unwrap();
-    for point in [
-        FsFaultPoint::AtomicWrite,
-        FsFaultPoint::AtomicSync,
-        FsFaultPoint::AtomicRename,
-    ] {
-        let guard = arm_fs_fault(point, 0, "injected failure");
+    assert_atomic_fault_points("injected failure", |_| {
         let err = import_recording(&dir.0, &source, 0).err().unwrap();
-        drop(guard);
         assert!(err.contains("injected failure"), "{err}");
         assert_eq!(fs::read_dir(dir.0.join("audio")).unwrap().count(), 0);
         assert_eq!(fs::read(&source).unwrap(), bytes);
-    }
+    });
     assert!(import_recording(&dir.0, &source, 0).unwrap().has_audio);
 }
 
@@ -892,18 +892,12 @@ fn compact_wav_lane_to_opus_preserves_wav_on_atomic_faults_and_duration_parity_m
     let opus_file = opus_path(root, "mic-fault").unwrap();
     fs::write(&wav_file, &wav).unwrap();
 
-    for point in [
-        FsFaultPoint::AtomicWrite,
-        FsFaultPoint::AtomicSync,
-        FsFaultPoint::AtomicRename,
-    ] {
-        let guard = arm_fs_fault(point, 0, "injected compaction fault");
+    assert_atomic_fault_points("injected compaction fault", |_| {
         assert!(compact_wav_lane_to_opus(root, "mic-fault", enc, dec).is_err());
-        drop(guard);
         assert!(!opus_file.exists(), "failed compaction must leave no .opus");
         assert_eq!(fs::read_dir(root.join("audio")).unwrap().count(), 1);
         assert_eq!(sha256_hex(&fs::read(&wav_file).unwrap()), wav_hash);
-    }
+    });
 
     let bad_dec = Some(half_duration_decoder_factory as koe_engine::wav::OpusDecoderFactory);
     let err = compact_wav_lane_to_opus(root, "mic-fault", enc, bad_dec)

@@ -116,81 +116,33 @@ async fn corrupt_cached_artifact_is_replaced_with_verified_download() {
 }
 
 #[tokio::test]
-async fn corrupt_download_is_never_published() {
-    let directory = Directory::new();
-    let (url, server) = server(b"abd", 3, 200);
-    let control = Control::new();
-    let error = ensure_artifact(
-        &directory.0,
-        &artifact(url),
-        &download_client(),
-        || control.check(0),
-        control.cancelled(0),
-        |_| {},
-    )
-    .await
-    .unwrap_err();
-    server.join().unwrap();
-    assert!(error.contains("SHA-256"), "{error}");
-    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
-}
-
-#[tokio::test]
-async fn truncated_download_is_never_published() {
-    let directory = Directory::new();
-    let (url, server) = server(b"ab", 3, 200);
-    let control = Control::new();
-    let result = ensure_artifact(
-        &directory.0,
-        &artifact(url),
-        &download_client(),
-        || control.check(0),
-        control.cancelled(0),
-        |_| {},
-    )
-    .await;
-    server.join().unwrap();
-    assert!(result.is_err());
-    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
-}
-
-#[tokio::test]
-async fn mismatched_download_length_is_rejected() {
-    let directory = Directory::new();
-    let (url, server) = server(b"abcd", 4, 200);
-    let control = Control::new();
-    let result = ensure_artifact(
-        &directory.0,
-        &artifact(url),
-        &download_client(),
-        || control.check(0),
-        control.cancelled(0),
-        |_| {},
-    )
-    .await;
-    server.join().unwrap();
-    assert!(result.is_err());
-    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
-}
-
-#[tokio::test]
-async fn http_failure_is_not_a_model() {
-    let directory = Directory::new();
-    let (url, server) = server(b"abc", 3, 503);
-    let control = Control::new();
-    let error = ensure_artifact(
-        &directory.0,
-        &artifact(url),
-        &download_client(),
-        || control.check(0),
-        control.cancelled(0),
-        |_| {},
-    )
-    .await
-    .unwrap_err();
-    server.join().unwrap();
-    assert!(error.contains("503"), "{error}");
-    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
+async fn invalid_downloads_are_rejected_and_never_published() {
+    let client = download_client();
+    for (body, length, status, expected_substr) in [
+        (b"abd".as_slice(), 3, 200, Some("SHA-256")),
+        (b"ab".as_slice(), 3, 200, None),
+        (b"abcd".as_slice(), 4, 200, None),
+        (b"abc".as_slice(), 3, 503, Some("503")),
+    ] {
+        let directory = Directory::new();
+        let (url, server) = server(body, length, status);
+        let control = Control::new();
+        let error = ensure_artifact(
+            &directory.0,
+            &artifact(url),
+            &client,
+            || control.check(0),
+            control.cancelled(0),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        server.join().unwrap();
+        if let Some(substr) = expected_substr {
+            assert!(error.contains(substr), "{error}");
+        }
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
+    }
 }
 
 #[tokio::test]

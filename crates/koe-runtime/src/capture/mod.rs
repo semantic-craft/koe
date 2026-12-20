@@ -357,6 +357,8 @@ pub(crate) struct CaptureHub {
     studio: studio::CaptureStudioState,
     captures: Captures,
     minutes_schedules: BTreeMap<String, live_minutes::LiveMinutesSchedule>,
+    #[cfg(any(test, feature = "test-support"))]
+    all_day_vad_config_override: Option<koe_engine::VadSegmenterConfig>,
 }
 
 pub(super) fn transact_capture_purge<T>(
@@ -568,8 +570,9 @@ impl CaptureHub {
     }
 
     fn checkpoint_deferred_bean(&mut self, device: &mut DeviceHub, now: u64) {
+        let hard_cap_slices = self.effective_bean_hard_cap_slices();
         self.captures.bean_sealed_events = device.checkpoint_deferred_bean(
-            BEAN_HARD_CAP_SLICES,
+            hard_cap_slices,
             now,
             self.captures.bean_sealed_events,
         );
@@ -596,6 +599,7 @@ impl CaptureHub {
         }
         const SAMPLES_PER_SLICE: u64 = ASR_SAMPLE_RATE as u64 * SliceMark::SLICE_DURATION_MS / 1000;
         let slices = info.received_slices;
+        let hard_cap_slices = self.effective_bean_hard_cap_slices();
         if let Some(cut) = flight_recorder.replay_bean_cut(
             file_id,
             info.total_slice_offset,
@@ -605,7 +609,7 @@ impl CaptureHub {
             // The recorded prefix is authoritative for replay's synthetic audio.
             // A stream without a recorded silence cut still uses the wire hard cap.
             let cut =
-                cut.or_else(|| (slices >= BEAN_HARD_CAP_SLICES).then_some(BEAN_HARD_CAP_SLICES));
+                cut.or_else(|| (slices >= hard_cap_slices).then_some(hard_cap_slices));
             return Ok(cut.map(|prefix| {
                 let tail_bytes = device.bean_realtime_suffix_pcm_bytes(slices - prefix);
                 (prefix, pcm16.len().saturating_sub(tail_bytes))
@@ -621,7 +625,7 @@ impl CaptureHub {
         let vad = self.all_day_vad(ASR_SAMPLE_RATE)?;
         let (used, decision) = vad.feed_until_rotation(&samples);
         let boundary = vad.segment_samples();
-        let hard_cap = slices >= BEAN_HARD_CAP_SLICES;
+        let hard_cap = slices >= hard_cap_slices;
         if boundary != 0
             && boundary.is_multiple_of(SAMPLES_PER_SLICE)
             && boundary + (samples.len() - used) as u64 + info.queued_samples
@@ -629,19 +633,19 @@ impl CaptureHub {
         {
             let boundary_slices = (boundary / SAMPLES_PER_SLICE) as u32;
             if decision == SegmentDecision::RotateOnSilence
-                || (hard_cap && boundary_slices == BEAN_HARD_CAP_SLICES)
+                || (hard_cap && boundary_slices == hard_cap_slices)
             {
                 return Ok(Some((boundary_slices, used * 2)));
             }
         }
         // Decoding gaps can invalidate PCM alignment. The raw slice clock still seals the prefix.
         if info.is_last_audio_for_file && hard_cap {
-            let overflow_slices = slices - BEAN_HARD_CAP_SLICES;
+            let overflow_slices = slices - hard_cap_slices;
             let tail_bytes = device
                 .bean_realtime_suffix_pcm_bytes(overflow_slices)
                 .min(overflow_slices as usize * SAMPLES_PER_SLICE as usize * 2)
                 .min(pcm16.len());
-            return Ok(Some((BEAN_HARD_CAP_SLICES, pcm16.len() - tail_bytes)));
+            return Ok(Some((hard_cap_slices, pcm16.len() - tail_bytes)));
         }
         self.all_day_vad(ASR_SAMPLE_RATE)?
             .feed_pcm16(&samples[used..], SliceMark::position_ms(slices));
@@ -720,7 +724,7 @@ impl CaptureHub {
                             device.checkpoint_bean_rollover(file_id, slices, tail.clone(), now)
                         {
                             self.stage_bean_checkpoint_state(file_id, id.clone());
-                            if slices < BEAN_HARD_CAP_SLICES {
+                            if slices < self.effective_bean_hard_cap_slices() {
                                 flight_recorder.record_bean_checkpoint(file_id, wire_end, slices);
                             }
                             return Ok(BeanCaptureAction::Feed {
@@ -781,11 +785,12 @@ impl CaptureHub {
         }
         // Raw Opus may advance without emitting a decoded audio event.
         if self.active.all_day_is_bean() {
+            let hard_cap_slices = self.effective_bean_hard_cap_slices();
             let dev = device.view();
-            if dev.ble_received_slices >= BEAN_HARD_CAP_SLICES {
+            if dev.ble_received_slices >= hard_cap_slices {
                 if let Some(file_id) = dev.ble_realtime_file_id {
                     let id = self.ensure_capture(file_id, now, store, reopen_required, selection)?;
-                    device.checkpoint_hard_cap_bean(BEAN_HARD_CAP_SLICES, now)?;
+                    device.checkpoint_hard_cap_bean(hard_cap_slices, now)?;
                     self.stage_bean_checkpoint_state(file_id, id.clone());
                     return Ok(BeanCaptureAction::Finish { id });
                 }
@@ -855,7 +860,35 @@ impl CaptureHub {
     }
 }
 
-const BEAN_HARD_CAP_SLICES: u32 = (crate::command::ALL_DAY_SEGMENT_MS / SliceMark::SLICE_DURATION_MS) as u32;
+pub(crate) const BEAN_HARD_CAP_SLICES: u32 =
+    (crate::command::ALL_DAY_SEGMENT_MS / SliceMark::SLICE_DURATION_MS) as u32;
+
+impl CaptureHub {
+    pub(super) fn effective_all_day_vad_config(&self) -> koe_engine::VadSegmenterConfig {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(cfg) = self.all_day_vad_config_override {
+            return cfg;
+        }
+        koe_engine::VadSegmenterConfig {
+            hard_max_ms: crate::command::ALL_DAY_SEGMENT_MS,
+            ..koe_engine::VadSegmenterConfig::default()
+        }
+    }
+
+    pub(super) fn effective_bean_hard_cap_slices(&self) -> u32 {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(cfg) = self.all_day_vad_config_override {
+            return (cfg.hard_max_ms / SliceMark::SLICE_DURATION_MS).max(1) as u32;
+        }
+        BEAN_HARD_CAP_SLICES
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_all_day_vad_config(&mut self, cfg: koe_engine::VadSegmenterConfig) {
+        self.all_day_vad_config_override = Some(cfg);
+        self.captures.all_day_vad = None;
+    }
+}
 
 fn has_recording_asset(root: &Path, id: &str) -> Result<bool, String> {
     Ok(recording_assets::audio_path(root, id)?.exists()

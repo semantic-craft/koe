@@ -1,5 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::support::{
+    accept_tcp, poll_until as support_poll_until, read_http_json_request, write_http_json_response,
+    TestDir,
+};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -20,24 +24,11 @@ const TEST_KEY: &str = "local-wire-fixture-key";
 const DECISION: &str = "We decided to keep the daily memory homepage.";
 const ACTION: &str = "Mina will send the prototype tomorrow.";
 
-struct Sandbox(PathBuf);
-
+struct Sandbox(PathBuf, #[allow(dead_code)] TestDir);
 impl Sandbox {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let path = std::env::temp_dir().join(format!(
-            "koe-cloud-workflow-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let dir = TestDir::new("koe-cloud-workflow");
+        Self(dir.0.clone(), dir)
     }
 }
 
@@ -56,59 +47,16 @@ fn command(runtime: &mut KoeRuntime, command: Value) -> Value {
 }
 
 fn poll_until(runtime: &mut KoeRuntime, completed: impl Fn(&KoeRuntime) -> bool) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        runtime.poll_timers(5, NOW);
-        if completed(runtime) {
-            return runtime.snapshot(NOW);
-        }
-        let snapshot = runtime.snapshot(NOW);
-        assert!(snapshot["error"].is_null(), "{}", snapshot["error"]);
-        assert!(
-            Instant::now() < deadline,
-            "runtime did not reach the final result: {snapshot}"
-        );
-        thread::sleep(Duration::from_millis(5));
-    }
+    support_poll_until(runtime, 5, NOW, Duration::from_secs(10), completed)
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Value {
-    stream.set_nonblocking(false).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut bytes = Vec::new();
-    let mut chunk = [0; 4096];
-    loop {
-        let count = stream.read(&mut chunk).unwrap();
-        assert!(count > 0, "HTTP request ended before its body");
-        bytes.extend_from_slice(&chunk[..count]);
-        assert!(
-            bytes.len() < 512 * 1024,
-            "unexpectedly large fixture request"
-        );
-        let Some(boundary) = bytes.windows(4).position(|part| part == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = std::str::from_utf8(&bytes[..boundary]).unwrap();
-        assert!(headers.starts_with("POST /chat/completions HTTP/1.1"));
-        let expected_auth = format!("authorization: bearer {TEST_KEY}");
-        assert!(headers.to_lowercase().contains(&expected_auth));
-        let length: usize = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse().unwrap())
-            })
-            .expect("client did not send content length");
-        if bytes.len() >= boundary + 4 + length {
-            return serde_json::from_slice(&bytes[boundary + 4..boundary + 4 + length]).unwrap();
-        }
-    }
+    read_http_json_request(
+        stream,
+        Duration::from_secs(5),
+        Some("POST /chat/completions HTTP/1.1"),
+        Some(TEST_KEY),
+    )
 }
 
 fn chat_server(
@@ -120,24 +68,15 @@ fn chat_server(
     let observer = listener.try_clone().unwrap();
     let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
     let handle = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "runtime never submitted chat request"
-                    );
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(error) => panic!("fixture accept failed: {error}"),
-            }
-        };
+        let mut stream = accept_tcp(
+            &listener,
+            Duration::from_secs(10),
+            "runtime never submitted chat request",
+        );
         let request = read_http_request(&mut stream);
         verify(&request);
         let body = json!({"choices":[{"message":{"content":answer}}]}).to_string();
-        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        write_http_json_response(&mut stream, &body);
     });
     (endpoint, handle, observer)
 }
@@ -204,13 +143,10 @@ fn asr_server(
 }
 
 #[test]
-fn real_wire_transcription_and_auto_summary_remain_on_the_imported_record() {
-    check_import_summary(false);
-}
-
-#[test]
-fn dji_first_mount_runs_authorized_cloud_transcription_and_summary() {
-    check_import_summary(true);
+fn real_wire_and_dji_first_mount_transcription_and_summary_stay_on_imported_record() {
+    for case in [false, true] {
+        check_import_summary(case);
+    }
 }
 
 fn check_import_summary(case: bool) {

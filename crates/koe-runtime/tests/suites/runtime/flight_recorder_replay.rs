@@ -1,132 +1,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use koe_engine::{
-    crypto::{AesCtrStreamDecrypt, DeviceCrypto},
-    frame::{ProtocolFrame, RX_MAGIC},
-    session::REAL_OPUS_20MS_440HZ_PACKET,
-    transport::OPUS_FRAME_BYTES,
+use crate::support::{
+    build_encrypted_audio_rx, build_file_head_rx as support_file_head_rx, build_rx_frame,
+    build_telemetry_rx, connect_deterministic_bean, dispatch, TestDir as TempWorkspace,
 };
+use koe_engine::{crypto::DeviceCrypto, frame::ProtocolFrame, session::REAL_OPUS_20MS_440HZ_PACKET};
 use koe_runtime::{
     credentials::{CredentialStore, IsolatedCredentials},
     DiagnosticsBundle, KoeRuntime, MicrophonePcmChunk, PcmIngestStatus, RuntimeEnv,
     MAX_FLIGHT_RECORDER_ENTRIES,
 };
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
-
-struct TempWorkspace(PathBuf);
-
-impl TempWorkspace {
-    fn new(prefix: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let path = std::env::temp_dir().join(format!(
-            "koe-replay-{prefix}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn dispatch(runtime: &mut KoeRuntime, cmd: Value, now: u64) -> Value {
-    serde_json::from_str(&runtime.dispatch_json(&cmd.to_string(), now)).unwrap()
-}
-
-fn build_rx_frame(cmd_type: u8, cmd_id: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::from(RX_MAGIC);
-    frame.extend_from_slice(&[0x01, cmd_type, cmd_id]);
-    frame.extend_from_slice(&u16::try_from(payload.len() + 10).unwrap().to_le_bytes());
-    frame.extend_from_slice(payload);
-    frame.push(ProtocolFrame::checksum(&frame));
-    frame
-}
-
-fn build_telemetry_rx(recording_status: u8, battery_level: u8) -> Vec<u8> {
-    let mut pkt = Vec::from(RX_MAGIC);
-    pkt.extend_from_slice(&[0x01, 0x01, 0x01, 0x00, 0x00]);
-    pkt.push(1);
-    pkt.push(battery_level);
-    pkt.push(0);
-    pkt.extend_from_slice(b"04.92");
-    pkt.extend_from_slice(b"D3200REPLAY00001");
-    pkt.extend_from_slice(&(64u32 * 1024 * 1024).to_le_bytes());
-    pkt.extend_from_slice(&(60u32 * 1024 * 1024).to_le_bytes());
-    pkt.push(0);
-    pkt.extend_from_slice(b"2.1.0");
-    pkt.push(9);
-    pkt.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD, 0x63, 0x9D]);
-    pkt.extend_from_slice(&[0, 0, 0, 0, 0]);
-    pkt.push(recording_status);
-    pkt.extend_from_slice(b"1.0.0");
-    let total_len = (pkt.len() + 1) as u16;
-    pkt[7] = (total_len & 0xFF) as u8;
-    pkt[8] = ((total_len >> 8) & 0xFF) as u8;
-    let csum = ProtocolFrame::checksum(&pkt);
-    pkt.push(csum);
-    pkt
-}
-
-fn connect_deterministic_bean(runtime: &mut KoeRuntime, connection_id: &str, now: u64) -> [u8; 32] {
-    let connecting = dispatch(
-        runtime,
-        json!({
-            "type": "device_event",
-            "event": "connecting",
-            "connectionId": connection_id,
-            "deviceName": "Soundcore Work"
-        }),
-        now,
-    );
-    assert!(connecting["error"].is_null(), "{connecting}");
-
-    let ready = dispatch(
-        runtime,
-        json!({
-            "type": "device_event",
-            "event": "ready",
-            "connectionId": connection_id,
-            "deviceName": "Soundcore Work"
-        }),
-        now,
-    );
-    assert!(ready["error"].is_null(), "{ready}");
-
-    let outbound = runtime.drain_outbound_ble_frames();
-    let ecdh_tx = outbound
-        .iter()
-        .find(|f| f.len() >= 75 && f[5] == 0x2E && f[6] == 0x01)
-        .expect("ready event must emit 2E/01 public key frame");
-    let client_pub = &ecdh_tx[9..74];
-
-    let bean_priv = [0x24u8; 32];
-    let bean_pub = DeviceCrypto::p256_public_key(&bean_priv).unwrap();
-    let shared = DeviceCrypto::p256_ecdh_shared_secret(&bean_priv, client_pub).unwrap();
-    let mut ecdh_payload = Vec::with_capacity(97);
-    ecdh_payload.extend_from_slice(&bean_pub);
-    ecdh_payload.extend_from_slice(&shared);
-    let ecdh_rx = build_rx_frame(0x2E, 0x01, &ecdh_payload);
-
-    let derived = DeviceCrypto::hkdf_sha256(&shared, &[1, 2, 3], &[1, 2, 3], 32);
-    let mut session_key = [0u8; 32];
-    session_key.copy_from_slice(&derived);
-
-    runtime.ingest_ble_chunk(&ecdh_rx, now);
-    runtime.ingest_ble_chunk(&build_telemetry_rx(0, 8), now);
-    runtime.ingest_ble_chunk(&build_rx_frame(0x1B, 0x0E, &[0, 0]), now);
-    session_key
-}
+use std::fs;
 
 fn build_file_head_rx(
     session_key: &[u8; 32],
@@ -135,35 +20,7 @@ fn build_file_head_rx(
     file_key: &[u8; 32],
     file_nonce: &[u8; 16],
 ) -> Vec<u8> {
-    let mut key_material = b"soundcored3200".to_vec();
-    key_material.extend_from_slice(file_key);
-    let session_nonce = [0x33u8; 16];
-    let wrapped_key =
-        DeviceCrypto::aes_ctr_decrypt(&key_material, session_key, &session_nonce).unwrap();
-    let mut payload = file_id.to_le_bytes().to_vec();
-    payload.extend_from_slice(&file_size.to_le_bytes());
-    payload.extend_from_slice(file_nonce);
-    payload.extend_from_slice(&wrapped_key);
-    payload.extend_from_slice(&session_nonce);
-    payload.push(0);
-    build_rx_frame(0x1A, 0x07, &payload)
-}
-
-fn build_encrypted_audio_rx(
-    sequence: u32,
-    file_key: &[u8; 32],
-    file_nonce: &[u8; 16],
-) -> Vec<u8> {
-    let mut payload = sequence.to_le_bytes().to_vec();
-    payload.push(0);
-    let mut opus = [0u8; OPUS_FRAME_BYTES];
-    opus[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
-    AesCtrStreamDecrypt::new(file_key, file_nonce)
-        .unwrap()
-        .decrypt_contiguous_in_place(&mut opus, sequence);
-    payload.extend_from_slice(&opus);
-    payload.push(0);
-    build_rx_frame(0x1A, 0x08, &payload)
+    support_file_head_rx(session_key, file_id, file_size, file_key, file_nonce, &[0x33u8; 16])
 }
 
 #[test]

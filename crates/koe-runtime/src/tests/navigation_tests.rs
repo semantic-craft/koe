@@ -1,19 +1,17 @@
+use super::common;
 use crate::KoeRuntime;
 use koe_client_services::recording_assets;
 use koe_engine::product::{AnalysisState, RecordMode, RecordOrigin};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Sandbox(PathBuf);
 impl Sandbox {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        Self(std::env::temp_dir().join(format!(
-            "koe-navigation-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )))
+        let dir = common::Sandbox::new("koe-navigation");
+        let path = dir.0.clone();
+        std::mem::forget(dir);
+        Self(path)
     }
 }
 impl Drop for Sandbox {
@@ -22,7 +20,7 @@ impl Drop for Sandbox {
     }
 }
 fn command(runtime: &mut KoeRuntime, command: Value) -> Value {
-    serde_json::from_str(&runtime.dispatch_json(&command.to_string(), 1800000000)).unwrap()
+    serde_json::from_str(&runtime.dispatch_json(&command.to_string(), common::NOW)).unwrap()
 }
 
 #[test]

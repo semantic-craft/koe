@@ -1,28 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::support::TestDir;
 use koe_runtime::{KoeRuntime, RecordQuery};
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
-struct Sandbox(PathBuf);
+use std::fs;
+struct Sandbox(TestDir);
 impl Sandbox {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "koe-dual-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&p).unwrap();
-        Self(p)
+        Self(TestDir::new("koe-dual"))
     }
 }
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+impl std::ops::Deref for Sandbox {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &Self::Target {
+        &self.0 .0
     }
 }
 fn send(r: &mut KoeRuntime, v: Value) -> Value {

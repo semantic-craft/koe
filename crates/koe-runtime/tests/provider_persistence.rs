@@ -1,32 +1,21 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/mod.rs"]
+mod support;
+
 use koe_runtime::KoeRuntime;
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
-struct Sandbox(PathBuf);
+use std::{fs, path::PathBuf};
+use support::{dispatch, TestDir};
+struct Sandbox(PathBuf, #[allow(dead_code)] TestDir);
 impl Sandbox {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "koe-provider-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let dir = TestDir::new("koe-provider");
+        Self(dir.0.clone(), dir)
     }
 }
 fn send(runtime: &mut KoeRuntime, command: Value) -> Value {
-    serde_json::from_str(&runtime.dispatch_json(&command.to_string(), 100)).unwrap()
+    dispatch(runtime, command, 100)
 }
 #[test]
 fn non_sensitive_configuration_survives_restart() {
@@ -437,85 +426,91 @@ fn uncertain_clear_requires_reopen_and_retry_cannot_restore_old_secret() {
 }
 
 #[test]
-fn clear_retry_authorizes_only_retired_item_and_does_not_restore_legacy() {
-    let root = Sandbox::new();
-    let adapter = Adapter::default();
-    let mut runtime = open(&root, &adapter);
-    configure(&mut runtime, "old-fixture");
-    {
-        let mut v = adapter.0.lock().unwrap();
-        v.fail_delete = true;
-        v.authorize_deletion = true;
+fn retired_credential_authorization_cases() {
+    enum Case {
+        ClearRetryAuthorizesOnlyRetired,
+        CleanupAdvancesPastDeleted,
+        FailedAuthKeepsCurrentCredential,
     }
-    let cleared = send(&mut runtime, json!({"type":"clear_provider_credential"}));
-    assert!(!cleared["error"].is_null());
-    let response = send(
-        &mut runtime,
-        json!({"type":"retry_provider_credentials","authorize":true}),
-    );
-    assert!(response["error"].is_null());
-    assert_eq!(response["provider"]["configured"], false);
-    let v = adapter.0.lock().unwrap();
-    assert!(v.items.is_empty());
-    assert_eq!(v.authorized, vec![Some("fixture-1".into())]);
-}
-
-#[test]
-fn cleanup_advances_past_deleted_items_to_authorize_remaining_item() {
-    let root = Sandbox::new();
-    let adapter = Adapter::default();
-    let mut runtime = open(&root, &adapter);
-    configure(&mut runtime, "first-fixture");
-    adapter.0.lock().unwrap().fail_delete = true;
-    configure(&mut runtime, "second-fixture");
-    configure(&mut runtime, "third-fixture");
-    {
-        let mut v = adapter.0.lock().unwrap();
-        v.fail_delete = false;
-        v.denied_deletes.insert("fixture-2".into());
-        v.authorize_deletion = true;
+    for case in [
+        Case::ClearRetryAuthorizesOnlyRetired,
+        Case::CleanupAdvancesPastDeleted,
+        Case::FailedAuthKeepsCurrentCredential,
+    ] {
+        let root = Sandbox::new();
+        let adapter = Adapter::default();
+        let mut runtime = open(&root, &adapter);
+        match case {
+            Case::ClearRetryAuthorizesOnlyRetired => {
+                configure(&mut runtime, "old-fixture");
+                {
+                    let mut v = adapter.0.lock().unwrap();
+                    v.fail_delete = true;
+                    v.authorize_deletion = true;
+                }
+                let cleared = send(&mut runtime, json!({"type":"clear_provider_credential"}));
+                assert!(!cleared["error"].is_null());
+                let response = send(
+                    &mut runtime,
+                    json!({"type":"retry_provider_credentials","authorize":true}),
+                );
+                assert!(response["error"].is_null());
+                assert_eq!(response["provider"]["configured"], false);
+                let v = adapter.0.lock().unwrap();
+                assert!(v.items.is_empty());
+                assert_eq!(v.authorized, vec![Some("fixture-1".into())]);
+            }
+            Case::CleanupAdvancesPastDeleted => {
+                configure(&mut runtime, "first-fixture");
+                adapter.0.lock().unwrap().fail_delete = true;
+                configure(&mut runtime, "second-fixture");
+                configure(&mut runtime, "third-fixture");
+                {
+                    let mut v = adapter.0.lock().unwrap();
+                    v.fail_delete = false;
+                    v.denied_deletes.insert("fixture-2".into());
+                    v.authorize_deletion = true;
+                }
+                send(&mut runtime, json!({"type":"retry_provider_credentials"}));
+                let response = send(
+                    &mut runtime,
+                    json!({"type":"retry_provider_credentials","authorize":true}),
+                );
+                assert!(response["error"].is_null());
+                assert_eq!(
+                    adapter.0.lock().unwrap().authorized,
+                    vec![Some("fixture-2".into())]
+                );
+                assert_eq!(
+                    adapter
+                        .0
+                        .lock()
+                        .unwrap()
+                        .items
+                        .values()
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    vec!["third-fixture"]
+                );
+            }
+            Case::FailedAuthKeepsCurrentCredential => {
+                configure(&mut runtime, "first-fixture");
+                {
+                    let mut v = adapter.0.lock().unwrap();
+                    v.fail_delete = true;
+                    v.fail_authorize = true;
+                }
+                configure(&mut runtime, "second-fixture");
+                let response = send(
+                    &mut runtime,
+                    json!({"type":"retry_provider_credentials","authorize":true}),
+                );
+                assert!(!response["error"].is_null());
+                assert_eq!(response["provider"]["qwenConfigured"], true);
+                assert_eq!(response["provider"]["credentialState"], "ready");
+            }
+        }
     }
-    send(&mut runtime, json!({"type":"retry_provider_credentials"}));
-    let response = send(
-        &mut runtime,
-        json!({"type":"retry_provider_credentials","authorize":true}),
-    );
-    assert!(response["error"].is_null());
-    assert_eq!(
-        adapter.0.lock().unwrap().authorized,
-        vec![Some("fixture-2".into())]
-    );
-    assert_eq!(
-        adapter
-            .0
-            .lock()
-            .unwrap()
-            .items
-            .values()
-            .cloned()
-            .collect::<Vec<_>>(),
-        vec!["third-fixture"]
-    );
-}
-#[test]
-fn failed_retired_authorization_does_not_disable_current_credential() {
-    let root = Sandbox::new();
-    let adapter = Adapter::default();
-    let mut runtime = open(&root, &adapter);
-    configure(&mut runtime, "first-fixture");
-    {
-        let mut v = adapter.0.lock().unwrap();
-        v.fail_delete = true;
-        v.fail_authorize = true;
-    }
-    configure(&mut runtime, "second-fixture");
-    let response = send(
-        &mut runtime,
-        json!({"type":"retry_provider_credentials","authorize":true}),
-    );
-    assert!(!response["error"].is_null());
-    assert_eq!(response["provider"]["qwenConfigured"], true);
-    assert_eq!(response["provider"]["credentialState"], "ready");
 }
 
 #[test]

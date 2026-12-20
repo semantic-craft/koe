@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/mod.rs"]
+mod support;
 #[path = "suites/capture/all_day_speech.rs"]
 mod all_day_speech;
 #[path = "suites/capture/all_day_vad.rs"]

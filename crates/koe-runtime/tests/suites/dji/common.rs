@@ -144,6 +144,17 @@ pub fn packet(rt: &mut KoeRuntime, bytes: &[u8]) -> Value {
     packet_at(rt, bytes, NOW)
 }
 
+pub fn tx_charging_packet(charging: bool) -> Vec<u8> {
+    status_packet(
+        DjiChannelMode::Mono,
+        false,
+        &[TxSpec {
+            charging,
+            ..Default::default()
+        }],
+    )
+}
+
 pub fn connect_dji_ready(rt: &mut KoeRuntime) {
     send(
         rt,

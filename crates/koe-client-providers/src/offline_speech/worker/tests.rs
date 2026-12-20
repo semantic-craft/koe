@@ -302,116 +302,47 @@ fn select_and_load_session_prefers_metal_and_falls_back_to_cpu_on_any_metal_fail
     let candidates = [Backend::Metal, Backend::Cpu];
     let metal_mask = BackendMask::for_backend(Backend::Metal);
     let cpu_mask = BackendMask::for_backend(Backend::Cpu);
-
-    let mut attempted = Vec::new();
-    let mut fallbacks = Vec::new();
-    let (chosen, session) = select_and_load_session(
-        "qwen3-asr-0.6b",
-        &candidates,
-        metal_mask,
-        |mask| {
-            assert_eq!(mask, metal_mask);
-            Ok(())
-        },
-        |backend| backend == Backend::Metal,
-        |backend| {
-            attempted.push(backend);
-            Ok(format!("session-{backend:?}"))
-        },
-        |backend, reason| fallbacks.push((backend, reason.to_owned())),
-    )
-    .expect("metal happy path");
-    assert_eq!(chosen, Backend::Metal);
-    assert_eq!(session, "session-Metal");
-    assert_eq!(attempted, vec![Backend::Metal]);
-    assert!(fallbacks.is_empty());
-
-    let mut attempted = Vec::new();
-    let mut fallbacks = Vec::new();
-    let (chosen, session) = select_and_load_session(
-        "qwen3-asr-0.6b",
-        &candidates,
-        metal_mask,
-        |_| Ok(()),
-        |_| false,
-        |backend| {
-            attempted.push(backend);
-            Ok(format!("session-{backend:?}"))
-        },
-        |backend, reason| fallbacks.push((backend, reason.to_owned())),
-    )
-    .expect("unavailable metal falls back to cpu");
-    assert_eq!(chosen, Backend::Cpu);
-    assert_eq!(session, "session-Cpu");
-    assert_eq!(attempted, vec![Backend::Cpu]);
-    assert_eq!(fallbacks.len(), 1);
-    assert_eq!(fallbacks[0].0, Backend::Metal);
-
-    let mut init_masks = Vec::new();
-    let mut attempted = Vec::new();
-    let mut fallbacks = Vec::new();
-    let (chosen, _) = select_and_load_session(
-        "sensevoice-small",
-        &candidates,
-        metal_mask,
-        |mask| {
-            init_masks.push(mask);
-            if mask == metal_mask {
-                Err("metal driver unavailable".into())
-            } else {
-                Ok(())
+    struct SessionCase<'a>(&'a str, &'a str, Option<&'a str>, bool, Option<&'a str>, Option<&'a str>, &'a [BackendMask], &'a [Backend], Result<Backend, &'a str>, Option<&'a str>);
+    let cases = [
+        SessionCase("metal happy path", "qwen3-asr-0.6b", None, true, None, None, &[metal_mask], &[Backend::Metal], Ok(Backend::Metal), None),
+        SessionCase("unavailable metal falls back to cpu", "qwen3-asr-0.6b", None, false, None, None, &[metal_mask], &[Backend::Cpu], Ok(Backend::Cpu), Some("")),
+        SessionCase("metal init failure falls back to cpu", "sensevoice-small", Some("metal driver unavailable"), true, None, None, &[metal_mask, cpu_mask], &[Backend::Cpu], Ok(Backend::Cpu), Some("metal driver unavailable")),
+        SessionCase("metal load failure falls back to cpu", "qwen3-asr-0.6b", None, true, Some("metal shader allocation failed"), None, &[metal_mask], &[Backend::Metal, Backend::Cpu], Ok(Backend::Cpu), Some("metal shader allocation failed")),
+        SessionCase("both backends failing must error", "qwen3-asr-0.6b", None, true, Some("load failed on Metal"), Some("load failed on Cpu"), &[metal_mask], &[Backend::Metal, Backend::Cpu], Err("Cpu"), Some("load failed on Metal")),
+    ];
+    for SessionCase(label, model, metal_init_err, metal_avail, metal_load_err, cpu_load_err, exp_masks, exp_attempts, exp_choice, exp_fb) in cases {
+        let (mut masks, mut attempts, mut fallbacks) = (Vec::new(), Vec::new(), Vec::new());
+        let res = select_and_load_session(
+            model,
+            &candidates,
+            metal_mask,
+            |m| {
+                masks.push(m);
+                if m == metal_mask { metal_init_err.map_or(Ok(()), |e| Err(e.into())) } else { Ok(()) }
+            },
+            |b| b != Backend::Metal || metal_avail,
+            |b| {
+                attempts.push(b);
+                let err = match b { Backend::Metal => metal_load_err, Backend::Cpu => cpu_load_err, _ => None };
+                err.map_or_else(|| Ok(format!("session-{b:?}")), |e| Err(e.into()))
+            },
+            |b, reason| fallbacks.push((b, reason.to_owned())),
+        );
+        assert_eq!(masks.as_slice(), exp_masks, "{label}");
+        assert_eq!(attempts.as_slice(), exp_attempts, "{label}");
+        match exp_choice {
+            Ok(b) => assert_eq!(res.expect(label), (b, format!("session-{b:?}")), "{label}"),
+            Err(substr) => assert!(res.expect_err(label).contains(substr), "{label}"),
+        }
+        match exp_fb {
+            None => assert!(fallbacks.is_empty(), "{label}"),
+            Some(substr) => {
+                assert_eq!(fallbacks.len(), 1, "{label}");
+                assert_eq!(fallbacks[0].0, Backend::Metal, "{label}");
+                assert!(fallbacks[0].1.contains(substr), "{label}: {fallbacks:?}");
             }
-        },
-        |_| true,
-        |backend| {
-            attempted.push(backend);
-            Ok("cpu-session")
-        },
-        |backend, reason| fallbacks.push((backend, reason.to_owned())),
-    )
-    .expect("metal init failure falls back to cpu");
-    assert_eq!(chosen, Backend::Cpu);
-    assert_eq!(init_masks, vec![metal_mask, cpu_mask]);
-    assert_eq!(attempted, vec![Backend::Cpu]);
-    assert_eq!(fallbacks.len(), 1);
-    assert!(fallbacks[0].1.contains("metal driver unavailable"));
-
-    let mut attempted = Vec::new();
-    let mut fallbacks = Vec::new();
-    let (chosen, session) = select_and_load_session(
-        "qwen3-asr-0.6b",
-        &candidates,
-        metal_mask,
-        |_| Ok(()),
-        |_| true,
-        |backend| {
-            attempted.push(backend);
-            if backend == Backend::Metal {
-                Err("metal shader allocation failed".into())
-            } else {
-                Ok("cpu-fallback-session")
-            }
-        },
-        |backend, reason| fallbacks.push((backend, reason.to_owned())),
-    )
-    .expect("metal load failure falls back to cpu");
-    assert_eq!(chosen, Backend::Cpu);
-    assert_eq!(session, "cpu-fallback-session");
-    assert_eq!(attempted, vec![Backend::Metal, Backend::Cpu]);
-    assert_eq!(fallbacks.len(), 1);
-    assert!(fallbacks[0].1.contains("metal shader allocation failed"));
-
-    let err = select_and_load_session::<()>(
-        "qwen3-asr-0.6b",
-        &candidates,
-        metal_mask,
-        |_| Ok(()),
-        |_| true,
-        |backend| Err(format!("load failed on {backend:?}")),
-        |_, _| {},
-    )
-    .expect_err("both backends failing must error");
-    assert!(err.contains("Cpu"), "unexpected error: {err}");
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

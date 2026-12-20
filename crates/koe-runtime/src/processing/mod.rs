@@ -167,6 +167,8 @@ pub(crate) struct ProcessingHub {
     summary_validation_retried: BTreeSet<(String, u64)>,
     daily_rollups: daily_rollup::DailyRollupStore,
     audio_policy_error: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    transcription_window_ms_override: Option<u64>,
 }
 
 pub(crate) type ProcessingBusyKey<'a> = (
@@ -218,7 +220,22 @@ impl ProcessingHub {
             summary_validation_retried: BTreeSet::new(),
             daily_rollups,
             audio_policy_error: None,
+            #[cfg(any(test, feature = "test-support"))]
+            transcription_window_ms_override: None,
         })
+    }
+
+    pub(super) fn effective_transcription_window_ms(&self) -> u64 {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(ms) = self.transcription_window_ms_override {
+            return ms;
+        }
+        TRANSCRIPTION_WINDOW_MS
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_transcription_window_ms(&mut self, ms: u64) {
+        self.transcription_window_ms_override = Some(ms);
     }
 
     pub(crate) fn has_ready_work(
@@ -1379,13 +1396,14 @@ impl ProcessingHub {
         diarize_dual_speakers: bool,
         first_pcm16: &[u8],
     ) {
+        let window_duration_ms = self.effective_transcription_window_ms();
         self.dual_transcriptions.insert(
             (key.record_id.clone(), key.attempt),
             DualTranscriptionPlan::new(
                 MultiStepTranscriptionMode::FixedTracks {
                     tracks,
                     diarize_dual_speakers,
-                    window_duration_ms: TRANSCRIPTION_WINDOW_MS,
+                    window_duration_ms,
                     current_offset_ms: 0,
                     has_more: false,
                 },
@@ -1540,7 +1558,8 @@ impl KoeRuntime {
                 } else {
                     0
                 };
-                let win_start = (resume_ms / TRANSCRIPTION_WINDOW_MS) * TRANSCRIPTION_WINDOW_MS;
+                let window_ms = self.processing.effective_transcription_window_ms();
+                let win_start = (resume_ms / window_ms) * window_ms;
                 if !self.start_next_local_opus_window(id, win_start, resume_ms)? {
                     return Err("没有可转写的音频轨".into());
                 }
@@ -1645,7 +1664,7 @@ impl KoeRuntime {
             if self.store.state().provider.asr_model == koe_engine::product::QWEN_FLASH_ASR_MODEL {
                 300_000
             } else {
-                TRANSCRIPTION_WINDOW_MS
+                self.processing.effective_transcription_window_ms()
             };
         let asset = multi_tracks
             .as_ref()

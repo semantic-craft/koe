@@ -1724,6 +1724,32 @@ impl KoeRuntime {
         mcp_surface::is_read_only_tool(name)
     }
 
+    /// Overrides the all-day VAD segmenter configuration (and derived Bean hard cap) for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_all_day_vad_config(&mut self, config: koe_engine::VadSegmenterConfig) {
+        self.capture.set_all_day_vad_config(config);
+        self.device.set_offline_all_day_vad_config(config);
+    }
+
+    /// Overrides the offline Bean duration threshold separating QuickNote from AllDay for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_offline_all_day_min_duration_ms(&mut self, ms: u64) {
+        self.device.set_offline_all_day_min_duration_ms(ms);
+    }
+
+    /// Overrides the DJI charging-case duration threshold separating QuickNote from AllDay for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_dji_import_all_day_threshold_ms(&mut self, ms: u64) {
+        self.device.set_dji_import_all_day_threshold_ms(ms);
+    }
+
+    /// Overrides the bounded transcription window duration for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_transcription_window_ms(&mut self, ms: u64) {
+        self.processing.set_transcription_window_ms(ms);
+        self.device.set_transcription_window_ms(ms);
+    }
+
     pub(crate) fn window_request_state(&self) -> (u64, Option<&str>) {
         (self.window_request_seq, self.window_request_action.as_deref())
     }

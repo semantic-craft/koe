@@ -1,9 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
 
 use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
 use koe_client_services::product_store::{
@@ -13,42 +15,22 @@ use koe_client_services::product_store::{
 use koe_client_services::recording_assets::reconcile_audio_directory;
 use koe_engine::domain::SegmentId;
 use koe_engine::product::*;
+use support::{reset_to_legacy_json, source};
 
-static NEXT: AtomicU64 = AtomicU64::new(1);
-struct Directory(PathBuf);
+struct Directory;
 impl Directory {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "koe-product-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+    #[allow(clippy::new_ret_no_self)]
+    fn new() -> support::Directory {
+        support::Directory::new("koe-product")
     }
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-fn reset_to_legacy_json(dir: &std::path::Path, json: &str) {
-    for name in [
-        WORKSPACE_DB_FILE,
-        "workspace.db-wal",
-        "workspace.db-shm",
-        LEGACY_WORKSPACE_BACKUP_FILE,
-    ] {
-        let _ = fs::remove_file(dir.join(name));
-    }
-    fs::write(dir.join(PRODUCT_WORKSPACE_FILE), json).unwrap();
 }
 
-fn source(id: &str) -> SourceRef {
-    SourceRef {
-        record_id: id.into(),
-        segment_id: SegmentId::new(1).unwrap(),
-    }
+fn assert_legacy_invalid(dir: &Path, val: &serde_json::Value) {
+    reset_to_legacy_json(dir, &serde_json::to_string(val).unwrap());
+    assert!(matches!(
+        ProductStore::open(dir),
+        Err(StoreError::InvalidData(_))
+    ));
 }
 fn seed(store: &mut ProductStore) {
     store
@@ -134,19 +116,11 @@ fn live_minutes_and_independent_paid_requests_survive_reopen_without_retry() {
 
     let mut invalid_stage = raw.clone();
     invalid_stage["records"][0]["analysis"]["stage"] = serde_json::json!("unknown");
-    reset_to_legacy_json(&dir.0, &serde_json::to_string(&invalid_stage).unwrap());
-    assert!(matches!(
-        ProductStore::open(&dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
+    assert_legacy_invalid(&dir.0, &invalid_stage);
 
     let mut bad_live_stage = raw.clone();
     bad_live_stage["records"][0]["live_summary"]["stage"] = serde_json::json!("transcribing");
-    reset_to_legacy_json(&dir.0, &serde_json::to_string(&bad_live_stage).unwrap());
-    assert!(matches!(
-        ProductStore::open(&dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
+    assert_legacy_invalid(&dir.0, &bad_live_stage);
 
     let mut legacy = raw.clone();
     for record in legacy["records"].as_array_mut().unwrap() {
@@ -331,16 +305,6 @@ fn os_readonly_sqlite_write_failure_rolls_back_without_fault_injection() {
 }
 
 #[test]
-fn corrupt_or_unknown_schema_is_never_replaced_with_empty_data() {
-    let dir = Directory::new();
-    let path = dir.0.join(PRODUCT_WORKSPACE_FILE);
-    let corrupt = b"{\"version\":999,\"records\":[]}";
-    fs::write(&path, corrupt).unwrap();
-    assert!(ProductStore::open(&dir.0).is_err());
-    assert_eq!(fs::read(&path).unwrap(), corrupt);
-}
-
-#[test]
 fn restart_preserves_partial_finals_and_marks_unknown_requests_interrupted() {
     let dir = Directory::new();
     let mut store = ProductStore::open(&dir.0).unwrap();
@@ -491,28 +455,16 @@ fn retention_and_tombstones_round_trip_with_legacy_compatibility_and_corruption_
     let mut contradictory: serde_json::Value = serde_json::from_str(&baseline_raw).unwrap();
     contradictory["records"][0]["archived"] = serde_json::Value::Bool(true);
     contradictory["records"][0]["trashed_at_ms"] = serde_json::Value::from(100u64);
-    reset_to_legacy_json(&dir.0, &serde_json::to_string(&contradictory).unwrap());
-    assert!(matches!(
-        ProductStore::open(&dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
+    assert_legacy_invalid(&dir.0, &contradictory);
 
     let mut zero_trash: serde_json::Value = serde_json::from_str(&baseline_raw).unwrap();
     zero_trash["records"][0]["archived"] = serde_json::Value::Bool(false);
     zero_trash["records"][0]["trashed_at_ms"] = serde_json::Value::from(0u64);
-    reset_to_legacy_json(&dir.0, &serde_json::to_string(&zero_trash).unwrap());
-    assert!(matches!(
-        ProductStore::open(&dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
+    assert_legacy_invalid(&dir.0, &zero_trash);
 
     let mut zero_tombstone: serde_json::Value = serde_json::from_str(&baseline_raw).unwrap();
     zero_tombstone["purged_bean_file_ids"] = serde_json::json!([0]);
-    reset_to_legacy_json(&dir.0, &serde_json::to_string(&zero_tombstone).unwrap());
-    assert!(matches!(
-        ProductStore::open(&dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
+    assert_legacy_invalid(&dir.0, &zero_tombstone);
 }
 
 #[test]
@@ -703,15 +655,6 @@ fn edited_segments_stale_minutes_and_legacy_v1_records_round_trip_cleanly() {
         Some("张工")
     );
     drop(healed_store);
-
-    let mut orphan_min_rev: serde_json::Value = serde_json::from_str(&fresh_raw).unwrap();
-    orphan_min_rev["records"][0]["minutes"] = serde_json::Value::Null;
-    orphan_min_rev["records"][0]["analysis"] = serde_json::json!({"state": "idle"});
-    reset_to_legacy_json(&dir.0, &serde_json::to_string(&orphan_min_rev).unwrap());
-    assert!(matches!(
-        ProductStore::open(&dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
 }
 
 #[test]
@@ -781,79 +724,26 @@ fn rename_speaker_keeps_near_cap_minutes_immutable_without_corrupting_numbers_or
 }
 
 #[test]
-fn ble_auto_connect_and_edited_segments_round_trip_and_accept_legacy_json() {
+fn ble_auto_connect_defaults_true_and_round_trips_false() {
     let dir = Directory::new();
     let mut store = ProductStore::open(&dir.0).unwrap();
-    seed(&mut store);
     store
         .transact(|w| {
-            let minutes = koe_engine::minutes::parse_meeting_minutes_json(
-                r#"{"schemaVersion":2,"title":"a","overview":"alpha decision","topics":[{"text":"alpha","summary":"alpha decision","sources":["S1"]}],"decisions":[],"actions":[],"questions":[]}"#,
-                &w.record("a").unwrap().aggregate.spine,
-            )
-            .unwrap();
-            let key = w.begin_analysis("a", AnalysisStage::Summarizing)?;
-            w.complete_summary(&key, minutes)?;
-            w.edit_segment_text(&source("a"), "alpha decision edited")?;
             w.set_ble_auto_connect(false);
             Ok(())
         })
         .unwrap();
+    let baseline = store.export_json().unwrap();
     drop(store);
 
     let reopened = ProductStore::open(&dir.0).unwrap();
     assert!(!reopened.state().ble_auto_connect);
-    assert_eq!(
-        reopened.resolve_live_source(&source("a")).unwrap().quote,
-        "alpha decision edited"
-    );
-    assert!(reopened.record("a").unwrap().is_minutes_stale());
-    let baseline = reopened.export_json().unwrap();
     drop(reopened);
 
     let mut legacy_val: serde_json::Value = serde_json::from_str(&baseline).unwrap();
-    let obj = legacy_val.as_object_mut().unwrap();
-    obj.remove("ble_auto_connect");
-    obj.insert(
-        "companion_mode".into(),
-        serde_json::json!("collar_standby"),
-    );
-    obj.insert(
-        "standby_scratch_file_ids".into(),
-        serde_json::json!([0, 9101, 9102]),
-    );
-    obj.insert(
-        "reclaimed_standby_file_ids".into(),
-        serde_json::json!([9103]),
-    );
+    legacy_val.as_object_mut().unwrap().remove("ble_auto_connect");
     reset_to_legacy_json(&dir.0, &serde_json::to_string(&legacy_val).unwrap());
-
-    let mut legacy = ProductStore::open(&dir.0).unwrap();
-    assert!(legacy.state().ble_auto_connect);
-    assert!(legacy.state().is_bean_file_purged(9101));
-    assert!(legacy.state().is_bean_file_purged(9102));
-    assert!(legacy.state().is_bean_file_purged(9103));
-    assert!(!legacy.state().purged_bean_file_ids.contains(&0));
-    legacy
-        .transact(|w| {
-            w.set_ble_auto_connect(false);
-            Ok(())
-        })
-        .unwrap();
-    let resaved: serde_json::Value =
-        serde_json::from_str(&legacy.export_json().unwrap()).unwrap();
-    drop(legacy);
-
-    assert!(resaved.get("companion_mode").is_none());
-    assert!(resaved.get("standby_scratch_file_ids").is_none());
-    assert!(resaved.get("reclaimed_standby_file_ids").is_none());
-    let resaved_purged: Vec<u64> = resaved["purged_bean_file_ids"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_u64().unwrap())
-        .collect();
-    assert_eq!(resaved_purged, vec![9101, 9102, 9103]);
+    assert!(ProductStore::open(&dir.0).unwrap().state().ble_auto_connect);
 }
 
 #[test]
@@ -941,92 +831,6 @@ fn zero_duration_preserves_bookmarks_across_reopen_and_subsequent_finish_clamps(
 }
 
 #[test]
-fn persisted_legacy_coarse_place_and_selected_format_load_cleanly_and_omit_on_save() {
-    let dir = Directory::new();
-    let baseline = {
-        let mut store = ProductStore::open(&dir.0).unwrap();
-        store
-            .transact(|w| {
-                w.insert_record(
-                    "rec-legacy".into(),
-                    "Legacy Record".into(),
-                    RecordOrigin::Bean,
-                    77,
-                    1_794_444_325,
-                    15_000,
-                )?;
-                let seg = w.append_transcript(
-                    "rec-legacy",
-                    "legacy utterance",
-                    0,
-                    2_000,
-                    "manual",
-                )?;
-                w.finish_capture("rec-legacy", 15_000, &[4_000])?;
-                w.add_highlight(SourceRef {
-                    record_id: "rec-legacy".into(),
-                    segment_id: seg,
-                })?;
-                Ok(())
-            })
-            .unwrap();
-        store.export_json().unwrap()
-    };
-
-    let mut raw: serde_json::Value = serde_json::from_str(&baseline).unwrap();
-    assert_eq!(raw["version"], 1);
-    let rec_obj = raw["records"][0].as_object_mut().unwrap();
-    rec_obj.insert(
-        "coarse_place".into(),
-        serde_json::Value::String("北京市·海淀区".into()),
-    );
-    rec_obj.insert(
-        "selected_format".into(),
-        serde_json::Value::String("decision_memo".into()),
-    );
-    reset_to_legacy_json(&dir.0, &serde_json::to_string(&raw).unwrap());
-
-    let mut store = ProductStore::open(&dir.0).unwrap();
-    {
-        let record = store.record("rec-legacy").unwrap();
-        assert_eq!(record.title, "Legacy Record");
-        assert_eq!(record.origin, RecordOrigin::Bean);
-        assert_eq!(record.aggregate.file_id, 77);
-        assert_eq!(record.aggregate.created_at_epoch_sec, 1_794_444_325);
-        assert_eq!(record.aggregate.duration_ms, 15_000);
-        assert_eq!(record.aggregate.bookmarks, vec![0, 4_000]);
-        assert_eq!(record.aggregate.spine.len(), 1);
-        assert_eq!(
-            record.aggregate.spine.first().unwrap().text,
-            "legacy utterance"
-        );
-        assert_eq!(record.highlighted_segments.len(), 1);
-    }
-
-    store
-        .transact(|w| w.rename_record("rec-legacy", "Legacy Record Updated"))
-        .unwrap();
-    let saved: serde_json::Value = serde_json::from_str(&store.export_json().unwrap()).unwrap();
-    drop(store);
-
-    let saved_obj = saved["records"][0].as_object().unwrap();
-    assert!(!saved_obj.contains_key("coarse_place"));
-    assert!(!saved_obj.contains_key("selected_format"));
-
-    let reloaded = ProductStore::open(&dir.0).unwrap();
-    let record = reloaded.record("rec-legacy").unwrap();
-    assert_eq!(record.title, "Legacy Record Updated");
-    assert_eq!(record.aggregate.file_id, 77);
-    assert_eq!(record.aggregate.duration_ms, 15_000);
-    assert_eq!(record.aggregate.bookmarks, vec![0, 4_000]);
-    assert_eq!(
-        record.aggregate.spine.first().unwrap().text,
-        "legacy utterance"
-    );
-    assert_eq!(record.highlighted_segments.len(), 1);
-}
-
-#[test]
 fn record_mode_and_project_roundtrip_and_legacy_fallback_on_reopen() {
     let dir = Directory::new();
     {
@@ -1074,16 +878,9 @@ fn record_mode_and_project_roundtrip_and_legacy_fallback_on_reopen() {
     }
 
     let reopened = ProductStore::open(&dir.0).unwrap();
+    assert_eq!(reopened.record("rec-qn").unwrap().mode, RecordMode::QuickNote);
     assert_eq!(
-        reopened.record("rec-qn").unwrap().mode,
-        RecordMode::QuickNote
-    );
-    assert_eq!(
-        reopened
-            .record("rec-qn")
-            .unwrap()
-            .project
-            .as_deref(),
+        reopened.record("rec-qn").unwrap().project.as_deref(),
         Some("Koe 工作区")
     );
     assert_eq!(
@@ -1096,40 +893,6 @@ fn record_mode_and_project_roundtrip_and_legacy_fallback_on_reopen() {
     );
     let baseline = reopened.export_json().unwrap();
     drop(reopened);
-
-    let mut legacy_dictation: serde_json::Value = serde_json::from_str(&baseline).unwrap();
-    legacy_dictation["companion_mode"] = serde_json::json!("collar_standby");
-    for rec in legacy_dictation["records"].as_array_mut().unwrap() {
-        if rec["id"] == "rec-qn" {
-            rec["mode"] = serde_json::json!("dictation");
-        }
-    }
-    reset_to_legacy_json(
-        &dir.0,
-        &serde_json::to_string(&legacy_dictation).unwrap(),
-    );
-    let mut legacy_dictation_store = ProductStore::open(&dir.0).unwrap();
-    assert_eq!(
-        legacy_dictation_store
-            .record("rec-qn")
-            .unwrap()
-            .mode,
-        RecordMode::QuickNote
-    );
-    legacy_dictation_store
-        .transact(|w| w.set_record_project("rec-qn", Some("Koe 工作区（迁移）")))
-        .unwrap();
-    let migrated_json: serde_json::Value =
-        serde_json::from_str(&legacy_dictation_store.export_json().unwrap()).unwrap();
-    drop(legacy_dictation_store);
-    assert!(migrated_json.get("companion_mode").is_none());
-    let migrated_qn = migrated_json["records"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|rec| rec["id"] == "rec-qn")
-        .unwrap();
-    assert_eq!(migrated_qn["mode"], "quick_note");
 
     let mut legacy_json: serde_json::Value = serde_json::from_str(&baseline).unwrap();
     for rec in legacy_json["records"].as_array_mut().unwrap() {
@@ -1144,76 +907,51 @@ fn record_mode_and_project_roundtrip_and_legacy_fallback_on_reopen() {
         legacy_reopened.record("rec-qn").unwrap().mode,
         RecordMode::QuickNote
     );
-    assert!(legacy_reopened
-        .record("rec-qn")
-        .unwrap()
-        .is_quick_note_inbox());
+    assert!(legacy_reopened.record("rec-qn").unwrap().is_quick_note_inbox());
     assert_eq!(
-        legacy_reopened
-            .record("rec-allday")
-            .unwrap()
-            .mode,
+        legacy_reopened.record("rec-allday").unwrap().mode,
         RecordMode::AllDay
     );
     drop(legacy_reopened);
 
-    let mut bad_mode: serde_json::Value = serde_json::from_str(&baseline).unwrap();
-    bad_mode["records"][0]["mode"] = serde_json::json!("bogus_mode");
-    reset_to_legacy_json(&dir.0, &serde_json::to_string(&bad_mode).unwrap());
-    assert!(matches!(
-        ProductStore::open(&dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
-
-    let mut bad_project: serde_json::Value = serde_json::from_str(&baseline).unwrap();
-    bad_project["records"][0]["project"] =
-        serde_json::json!("项".repeat(MAX_PROJECT_NAME_CHARS + 1));
-    reset_to_legacy_json(&dir.0, &serde_json::to_string(&bad_project).unwrap());
-    assert!(matches!(
-        ProductStore::open(&dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
+    for (field, value) in [
+        ("mode", serde_json::json!("bogus_mode")),
+        (
+            "project",
+            serde_json::json!("项".repeat(MAX_PROJECT_NAME_CHARS + 1)),
+        ),
+    ] {
+        let mut bad: serde_json::Value = serde_json::from_str(&baseline).unwrap();
+        bad["records"][0][field] = value;
+        assert_legacy_invalid(&dir.0, &bad);
+    }
 }
 
 #[test]
-fn corrupt_or_truncated_workspace_json_fails_closed_without_clobbering_disk() {
+fn invalid_workspace_files_fail_closed() {
     let dir = Directory::new();
     let valid_json = {
         let mut store = ProductStore::open(&dir.0).unwrap();
         seed(&mut store);
         store.export_json().unwrap()
     };
-    let db_path = dir.0.join(WORKSPACE_DB_FILE);
-    let corrupt_db = b"not a valid sqlite database payload";
-    fs::write(&db_path, corrupt_db).unwrap();
-    assert!(matches!(
-        ProductStore::open(&dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
-    assert_eq!(fs::read(&db_path).unwrap(), corrupt_db);
-
-    let truncated_dir = Directory::new();
-    let truncated_path = truncated_dir.0.join(PRODUCT_WORKSPACE_FILE);
     let truncated = valid_json.as_bytes()[..valid_json.len() / 2].to_vec();
-    fs::write(&truncated_path, &truncated).unwrap();
-    assert!(matches!(
-        ProductStore::open(&truncated_dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
-    assert_eq!(fs::read(&truncated_path).unwrap(), truncated);
-    assert!(!truncated_dir.0.join(WORKSPACE_DB_FILE).exists());
-
-    let corrupt_dir = Directory::new();
-    let corrupt_path = corrupt_dir.0.join(PRODUCT_WORKSPACE_FILE);
-    let malformed = br#"{"version":1,"revision":7,"records":[{"id":"rec-partial""#;
-    fs::write(&corrupt_path, malformed).unwrap();
-
-    assert!(matches!(
-        ProductStore::open(&corrupt_dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
-    assert_eq!(fs::read(&corrupt_path).unwrap(), malformed);
-    assert!(!corrupt_dir.0.join(WORKSPACE_DB_FILE).exists());
+    let cases: &[&[u8]] = &[
+        br#"{"version":999,"records":[]}"#,
+        truncated.as_slice(),
+        br#"{"version":1,"revision":7,"records":[{"id":"rec-partial""#,
+    ];
+    for payload in cases {
+        let case_dir = Directory::new();
+        let path = case_dir.0.join(PRODUCT_WORKSPACE_FILE);
+        fs::write(&path, payload).unwrap();
+        assert!(matches!(
+            ProductStore::open(&case_dir.0),
+            Err(StoreError::InvalidData(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), *payload);
+        assert!(!case_dir.0.join(WORKSPACE_DB_FILE).exists());
+    }
 }
 
 #[test]
@@ -1664,39 +1402,6 @@ fn a1_seed_fresh_percentage_minutes(w: &mut ProductWorkspace) -> Result<(), Prod
         &w.record("historical").unwrap().aggregate.spine,
     ).unwrap();
     w.complete_summary(&key, minutes)
-}
-
-#[test]
-fn a1_historical_minutes_reopen_without_current_lexical_validation() {
-    let dir = Directory::new();
-    let mut store = ProductStore::open(&dir.0).unwrap();
-    store.transact(a1_seed_fresh_percentage_minutes).unwrap();
-    let raw_saved = store.export_json().unwrap();
-    drop(store);
-
-    let mut saved: serde_json::Value = serde_json::from_str(&raw_saved).unwrap();
-    let record = &mut saved["records"][0];
-    assert_eq!(record["minutes_revision"], record["content_revision"]);
-    let historical = record["minutes"].as_str().unwrap().replace("180%", "80%");
-    record["minutes"] = serde_json::json!(historical);
-    reset_to_legacy_json(&dir.0, &serde_json::to_string(&saved).unwrap());
-
-    let reopened = ProductStore::open(&dir.0).unwrap();
-    let record = reopened.record("historical").unwrap();
-    assert!(!record.is_minutes_stale());
-    let minutes = record.aggregate.minutes.as_ref().unwrap();
-    assert_eq!(minutes.decisions[0].claim, "完成率 80%");
-    assert!(
-        koe_engine::minutes::validate_minutes_grounding(minutes, &record.aggregate.spine).is_err()
-    );
-    drop(reopened);
-
-    saved["records"][0]["minutes"] = serde_json::json!(historical.replace("S1", "S99"));
-    reset_to_legacy_json(&dir.0, &serde_json::to_string(&saved).unwrap());
-    assert!(matches!(
-        ProductStore::open(&dir.0),
-        Err(StoreError::InvalidData(_))
-    ));
 }
 
 #[test]

@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "support/mod.rs"]
+mod support;
 #[path = "suites/processing/app_update.rs"]
 mod app_update;
 #[path = "suites/processing/cloud_workflow.rs"]

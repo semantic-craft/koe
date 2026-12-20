@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::support::{accept_tcp, TestDir};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
@@ -8,17 +9,8 @@ use koe_engine::{KOE_APP_BUILD, KOE_APP_VERSION, KOE_GITHUB_RELEASES_URL};
 use koe_runtime::KoeRuntime;
 use serde_json::{json, Value};
 
-fn temp_workspace(tag: &str) -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "koe-app-update-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp workspace");
-    dir
+fn temp_workspace(tag: &str) -> TestDir {
+    TestDir::new(&format!("koe-app-update-{tag}"))
 }
 
 fn accept_http_sequence(
@@ -28,20 +20,11 @@ fn accept_http_sequence(
     std::thread::spawn(move || {
         let mut requests = Vec::with_capacity(responses.len());
         for (status_line, body) in responses {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "update HTTP request never arrived"
-                        );
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(err) => panic!("accept failed: {err}"),
-                }
-            };
+            let mut stream = accept_tcp(
+                &listener,
+                Duration::from_secs(5),
+                "update HTTP request never arrived",
+            );
             stream
                 .set_nonblocking(false)
                 .expect("restore blocking stream");

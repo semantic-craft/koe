@@ -986,7 +986,9 @@ fn setup_two_window_opus_bean_runtime(name: &str, rec_id: &str) -> (TempDir, Koe
 
     let dir = TempDir::new(name);
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    let total_frames = 16 * 60 * 50usize;
+    const TEST_WINDOW_MS: u64 = 1_000;
+    runtime.set_transcription_window_ms(TEST_WINDOW_MS);
+    let total_frames = 60usize; // 1.2s => full 1.0s window + 0.2s tail window
     let total_ms = (total_frames as u64) * 20;
     let opus_path = recording_assets::opus_path(&dir.0, rec_id).unwrap();
     std::fs::create_dir_all(opus_path.parent().unwrap()).unwrap();
@@ -1077,8 +1079,6 @@ fn assert_mid_window_still_transcribing(runtime: &mut KoeRuntime, rec_id: &str) 
 
 #[test]
 fn local_windowed_opus_advances_past_no_speech_first_window_to_second_window() {
-    use koe_engine::wav::TRANSCRIPTION_WINDOW_MS;
-
     let rec_id = "bean-win-silent-first";
     let (_dir, mut runtime) = setup_two_window_opus_bean_runtime("local-windowed-no-speech", rec_id);
     finish_first_window_empty(&mut runtime, rec_id);
@@ -1118,7 +1118,7 @@ fn local_windowed_opus_advances_past_no_speech_first_window_to_second_window() {
         .aggregate
         .spine
         .iter()
-        .any(|s| s.text == "第二窗语音。" && s.start_ms >= TRANSCRIPTION_WINDOW_MS));
+        .any(|s| s.text == "第二窗语音。" && s.start_ms >= 1_000));
     let done = runtime.snapshot(1_800_000_100);
     assert_eq!(done["detail"]["status"], "已有文字");
 }
@@ -1182,6 +1182,7 @@ fn local_windowed_opus_reopen_after_silent_first_window_recovers_remaining_audio
     drop(runtime);
 
     let mut reopened = KoeRuntime::open(&dir.0).unwrap();
+    reopened.set_transcription_window_ms(1_000);
     assert_eq!(
         reopened.store.record(rec_id).unwrap().analysis,
         koe_engine::product::AnalysisState::Idle

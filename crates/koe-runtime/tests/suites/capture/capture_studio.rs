@@ -1,5 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use crate::support::{
+    build_catalog_1b0e_rx, build_encrypted_audio_rx, build_file_head_rx, build_rx_frame,
+    connect_bean_with_telemetry, dispatch, dispatch_ok, BeanConnect, TestDir,
+};
 use koe_engine::{
     crypto::{AesCtrStreamDecrypt, DeviceCrypto},
     frame::ProtocolFrame,
@@ -8,65 +12,28 @@ use koe_engine::{
 };
 use koe_runtime::KoeRuntime;
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
 
 const NOW: u64 = 1_800_000_000;
 
-struct Sandbox(PathBuf);
-
+struct Sandbox(TestDir);
 impl Sandbox {
     fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "koe-capture-studio-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self(TestDir::new("koe-capture-studio"))
     }
 }
-
-impl Drop for Sandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+impl std::ops::Deref for Sandbox {
+    type Target = std::path::PathBuf;
+    fn deref(&self) -> &Self::Target {
+        &self.0 .0
     }
-}
-
-fn dispatch(runtime: &mut KoeRuntime, payload: Value, now: u64) -> Value {
-    serde_json::from_str(&runtime.dispatch_json(&payload.to_string(), now)).unwrap()
-}
-
-fn dispatch_ok(runtime: &mut KoeRuntime, payload: Value, now: u64) -> Value {
-    let snap = dispatch(runtime, payload, now);
-    assert!(
-        snap["error"].is_null(),
-        "unexpected error: {}",
-        snap["error"]
-    );
-    snap
 }
 
 fn rx_frame(cmd_type: u8, cmd_id: u8, payload: &[u8]) -> Vec<u8> {
-    let mut frame = koe_engine::frame::RX_MAGIC.to_vec();
-    frame.extend_from_slice(&[1, cmd_type, cmd_id]);
-    frame.extend_from_slice(&u16::try_from(payload.len() + 10).unwrap().to_le_bytes());
-    frame.extend_from_slice(payload);
-    frame.push(ProtocolFrame::checksum(&frame));
-    frame
+    build_rx_frame(cmd_type, cmd_id, payload)
 }
 
 fn catalog_1b0e_rx(file_id: u32, duration_ms: u32, end_time: u32) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(14);
-    payload.extend_from_slice(&1u16.to_le_bytes());
-    payload.extend_from_slice(&file_id.to_le_bytes());
-    payload.extend_from_slice(&duration_ms.to_le_bytes());
-    payload.extend_from_slice(&end_time.to_le_bytes());
-    rx_frame(0x1b, 0x0e, &payload)
+    build_catalog_1b0e_rx(&[(file_id, duration_ms, end_time)])
 }
 
 fn connect_bean(runtime: &mut KoeRuntime, connection_id: &str, name: &str, now: u64) {
@@ -79,35 +46,6 @@ fn connect_bean_with_session_key(
     name: &str,
     now: u64,
 ) -> [u8; 32] {
-    dispatch_ok(
-        runtime,
-        json!({
-            "type": "device_event",
-            "event": "connecting",
-            "connectionId": connection_id,
-            "deviceName": name,
-        }),
-        now,
-    );
-    dispatch_ok(
-        runtime,
-        json!({
-            "type": "device_event",
-            "event": "ready",
-            "connectionId": connection_id,
-        }),
-        now,
-    );
-    let outbound = runtime.drain_outbound_ble_frames();
-    let ecdh_tx = outbound
-        .iter()
-        .find(|f| f.len() >= 75 && f[5] == 0x2e && f[6] == 0x01)
-        .expect("ready event must emit 2E/01 ECDH public key");
-    let host_pub = &ecdh_tx[9..74];
-    let bean_priv = [0x42u8; 32];
-    let bean_pub = DeviceCrypto::p256_public_key(&bean_priv).unwrap();
-    let shared = DeviceCrypto::p256_ecdh_shared_secret(&bean_priv, host_pub).unwrap();
-
     let mut telemetry = vec![0u8; 40];
     telemetry[0] = 1;
     telemetry[1] = 8;
@@ -118,18 +56,21 @@ fn connect_bean_with_session_key(
     telemetry[28..32].copy_from_slice(&32768u32.to_le_bytes());
     telemetry[33..38].copy_from_slice(b"1.0.0");
     telemetry[38] = 9;
-    runtime.ingest_ble_chunk(&rx_frame(0x01, 0x01, &telemetry), now);
-
-    let mut ecdh_reply = Vec::with_capacity(97);
-    ecdh_reply.extend_from_slice(&bean_pub);
-    ecdh_reply.extend_from_slice(&shared);
-    runtime.ingest_ble_chunk(&rx_frame(0x2e, 0x01, &ecdh_reply), now);
-    runtime.drain_outbound_ble_frames();
+    let telemetry_frame = rx_frame(0x01, 0x01, &telemetry);
+    let session_key = connect_bean_with_telemetry(
+        runtime,
+        connection_id,
+        now,
+        BeanConnect {
+            device_name: name,
+            bean_priv: [0x42u8; 32],
+            telemetry_rx: Some(&telemetry_frame),
+            telemetry_before_ecdh: true,
+            include_empty_catalog: false,
+            drain_after: true,
+        },
+    );
     assert_eq!(runtime.snapshot(now)["device"]["connected"], true);
-
-    let derived = DeviceCrypto::hkdf_sha256(&shared, &[1, 2, 3], &[1, 2, 3], 32);
-    let mut session_key = [0u8; 32];
-    session_key.copy_from_slice(&derived);
     session_key
 }
 
@@ -142,38 +83,25 @@ fn complete_offline_pull(
     let file_key = [0x55u8; 32];
     let file_nonce = [0x66u8; 16];
     let session_nonce = [0x33u8; 16];
-    let mut plain_key_mat = Vec::with_capacity(44);
-    plain_key_mat.extend_from_slice(b"soundcored3200");
-    plain_key_mat.extend_from_slice(&file_key);
-    let enc_file_key =
-        DeviceCrypto::aes_ctr_decrypt(&plain_key_mat, session_key, &session_nonce).unwrap();
-
-    let mut head_payload = Vec::with_capacity(87);
-    head_payload.extend_from_slice(&file_id.to_le_bytes());
-    head_payload.extend_from_slice(&(SLICE_RECORD_BYTES as u32).to_le_bytes());
-    head_payload.extend_from_slice(&file_nonce);
-    head_payload.extend_from_slice(&enc_file_key);
-    head_payload.extend_from_slice(&session_nonce);
-    head_payload.push(0);
-    runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x07, &head_payload), now);
-
-    let dec = AesCtrStreamDecrypt::new(&file_key, &file_nonce).unwrap();
-    let mut slice_payload = Vec::with_capacity(SLICE_RECORD_BYTES);
-    slice_payload.extend_from_slice(&0u32.to_le_bytes());
-    slice_payload.push(0x00);
-    let mut opus = [0u8; OPUS_FRAME_BYTES];
-    opus[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
-    dec.decrypt_contiguous_in_place(&mut opus, 0);
-    slice_payload.extend_from_slice(&opus);
-    slice_payload.push(0);
-    runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x08, &slice_payload), now);
+    runtime.ingest_ble_chunk(
+        &build_file_head_rx(
+            session_key,
+            file_id,
+            SLICE_RECORD_BYTES as u32,
+            &file_key,
+            &file_nonce,
+            &session_nonce,
+        ),
+        now,
+    );
+    runtime.ingest_ble_chunk(&build_encrypted_audio_rx(0, &file_key, &file_nonce), now);
     runtime.ingest_ble_chunk(&rx_frame(0x1a, 0x0a, &[]), now);
     runtime.drain_outbound_ble_frames();
 }
 
 #[test]
-fn known_virtual_drivers_yield_to_a_physical_usb_input() {
-    let dir = Sandbox::new();
+fn auto_input_priority_table() {
+    let dir = TestDir::new("koe-capture-studio");
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
     for name in [
         "BLACKHOLE 16ch",
@@ -198,14 +126,11 @@ fn known_virtual_drivers_yield_to_a_physical_usb_input() {
         );
         assert_eq!(snap["capture"]["selectedSource"], "input:shure", "{name}");
     }
-}
 
-#[test]
-fn loopback_is_an_auto_last_resort_and_can_be_selected_manually() {
-    let dir = Sandbox::new();
-    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let dir2 = TestDir::new("koe-capture-studio");
+    let mut runtime2 = KoeRuntime::open(&dir2.0).unwrap();
     let only = dispatch_ok(
-        &mut runtime,
+        &mut runtime2,
         json!({"type": "sync_audio_inputs", "inputs": [
             {"id": "loop", "name": "BlackHole 2ch", "transport": "external", "isDefault": true}
         ]}),
@@ -214,13 +139,13 @@ fn loopback_is_an_auto_last_resort_and_can_be_selected_manually() {
     assert_eq!(only["capture"]["selectedSource"], "input:loop");
     assert_eq!(only["capture"]["canStart"], true);
 
-    connect_bean(&mut runtime, "c1", "soundcore Work", NOW + 1);
+    connect_bean(&mut runtime2, "c1", "soundcore Work", NOW + 1);
     assert_eq!(
-        runtime.snapshot(NOW + 1)["capture"]["selectedSource"],
+        runtime2.snapshot(NOW + 1)["capture"]["selectedSource"],
         "bean"
     );
     let manual = dispatch_ok(
-        &mut runtime,
+        &mut runtime2,
         json!({"type": "select_capture_source", "source": "input:loop"}),
         NOW + 2,
     );
@@ -888,178 +813,163 @@ fn mode_picker_projects_phone_handoff_and_offline_resume_guidance() {
 }
 
 #[test]
-fn device_release_allows_offline_pull_but_protects_recording_and_syncs_preference() {
-    let dir = Sandbox::new();
-    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-
-    assert_eq!(
-        runtime.snapshot(NOW)["workspaces"]["picker"]["beanBadgeTone"],
-        "muted"
-    );
-    let scanning = dispatch_ok(
-        &mut runtime,
-        json!({"type": "device_event", "event": "scanning", "connectionId": "c-tone"}),
-        NOW,
-    );
-    assert_eq!(scanning["workspaces"]["picker"]["beanBadgeTone"], "warning");
-
-    connect_bean(&mut runtime, "c-guard", "soundcore Work (63:9D)", NOW);
-    assert_eq!(
-        runtime.snapshot(NOW)["workspaces"]["picker"]["beanBadgeTone"],
-        "success"
-    );
-
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "select_capture_source", "source": "bean"}),
-        NOW + 1,
-    );
-    runtime.ingest_ble_chunk(&catalog_1b0e_rx(902, 20, NOW as u32 + 1), NOW + 1);
-    let _ = runtime.drain_outbound_ble_frames();
-
-    let pulling = dispatch_ok(
-        &mut runtime,
-        json!({"type": "device_download", "fileId": 902}),
-        NOW + 2,
-    );
-    assert_eq!(pulling["device"]["transferPhase"], "pulling_offline");
-    assert_eq!(pulling["workspaces"]["picker"]["canReleaseToPhone"], true);
-    let handoff = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 2);
-    assert_eq!(handoff["device"]["connected"], false);
-    assert_eq!(handoff["device"]["autoConnect"], false);
-    assert_eq!(handoff["device"]["transferPhase"], "idle");
-    assert_ne!(handoff["capture"]["selectedSource"], "bean");
-    assert_eq!(handoff["workspaces"]["picker"]["beanControlOwner"], "phone");
-
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "set_ble_auto_connect", "enabled": true}),
-        NOW + 2,
-    );
-    connect_bean(&mut runtime, "c-record", "soundcore Work (63:9D)", NOW + 3);
-    let started = dispatch_ok(&mut runtime, json!({"type": "device_start"}), NOW + 3);
-    assert_eq!(started["device"]["recording"], true);
-    assert_eq!(started["workspaces"]["picker"]["canReleaseToPhone"], false);
-    let rejected_rec = dispatch(&mut runtime, json!({"type": "device_release"}), NOW + 3);
-    assert!(rejected_rec["error"].is_string());
-    assert_eq!(rejected_rec["device"]["connected"], true);
-    assert_eq!(rejected_rec["device"]["autoConnect"], true);
-    assert_eq!(rejected_rec["device"]["recording"], true);
-
-    dispatch_ok(&mut runtime, json!({"type": "device_stop"}), NOW + 4);
-    runtime.ingest_ble_chunk(&rx_frame(0x18, 0x82, &[2]), NOW + 4);
-    runtime.poll_timers(2_100, NOW + 7);
-    assert_eq!(
-        runtime.snapshot(NOW + 7)["workspaces"]["picker"]["canReleaseToPhone"],
-        true
-    );
-
-    let released = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 7);
-    assert_eq!(released["device"]["connected"], false);
-    assert_eq!(released["device"]["autoConnect"], false);
-    assert_eq!(
-        released["workspaces"]["picker"]["beanControlOwner"],
-        "phone"
-    );
-    assert_eq!(released["workspaces"]["picker"]["beanBadgeTone"], "muted");
-    assert_ne!(released["capture"]["selectedSource"], "bean");
-
-    let reopened_guide = dispatch_ok(&mut runtime, json!({"type": "device_open_guide"}), NOW + 8);
-    assert_eq!(reopened_guide["device"]["autoConnect"], true);
-    assert_eq!(reopened_guide["device"]["guide"]["mode"], "connect_guide");
-    assert_eq!(
-        reopened_guide["workspaces"]["picker"]["beanControlOwner"],
-        "mac"
-    );
-
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "select_capture_source", "source": "bean"}),
-        NOW + 9,
-    );
-    let disabled_auto = dispatch_ok(
-        &mut runtime,
-        json!({"type": "set_ble_auto_connect", "enabled": false}),
-        NOW + 9,
-    );
-    assert_eq!(
-        disabled_auto["workspaces"]["picker"]["beanControlOwner"],
-        "phone"
-    );
-    assert_ne!(disabled_auto["capture"]["selectedSource"], "bean");
-}
-
-#[test]
-fn disable_auto_connect_and_release_during_offline_pull_but_not_recording() {
-    let dir = Sandbox::new();
-    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-
-    connect_bean(&mut runtime, "c-guard2", "soundcore Work (63:9D)", NOW);
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "select_capture_source", "source": "bean"}),
-        NOW + 1,
-    );
-    runtime.ingest_ble_chunk(&catalog_1b0e_rx(903, 20, NOW as u32 + 1), NOW + 1);
-    let _ = runtime.drain_outbound_ble_frames();
-
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "device_download", "fileId": 903}),
-        NOW + 2,
-    );
-    let disabled = dispatch_ok(
-        &mut runtime,
-        json!({"type": "set_ble_auto_connect", "enabled": false}),
-        NOW + 2,
-    );
-    assert_eq!(disabled["device"]["autoConnect"], false);
-    assert_eq!(disabled["device"]["transferPhase"], "pulling_offline");
-    assert_ne!(disabled["capture"]["selectedSource"], "bean");
-
-    let suspended = dispatch_ok(
-        &mut runtime,
-        json!({"type": "device_event", "event": "disconnected", "connectionId": "c-guard2"}),
-        NOW + 3,
-    );
-    assert_eq!(suspended["device"]["transferPhase"], "suspended");
-    assert_eq!(suspended["workspaces"]["picker"]["canReleaseToPhone"], true);
-    let handoff = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 3);
-    assert_eq!(handoff["device"]["autoConnect"], false);
-    assert_eq!(handoff["device"]["transferPhase"], "idle");
-
-    dispatch_ok(
-        &mut runtime,
-        json!({"type": "set_ble_auto_connect", "enabled": true}),
-        NOW + 4,
-    );
-    connect_bean(&mut runtime, "c-guard3", "soundcore Work (63:9D)", NOW + 4);
-    dispatch_ok(&mut runtime, json!({"type": "device_start"}), NOW + 5);
-    let rejected_auto_recording = dispatch(
-        &mut runtime,
-        json!({"type": "set_ble_auto_connect", "enabled": false}),
-        NOW + 5,
-    );
-    assert!(rejected_auto_recording["error"].is_string());
-    assert_eq!(rejected_auto_recording["device"]["autoConnect"], true);
-    assert_eq!(rejected_auto_recording["device"]["recording"], true);
-
-    dispatch_ok(&mut runtime, json!({"type": "device_stop"}), NOW + 6);
-    runtime.ingest_ble_chunk(&rx_frame(0x18, 0x82, &[2]), NOW + 6);
-    runtime.poll_timers(2_100, NOW + 9);
-
-    let released = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 9);
-    assert_eq!(released["device"]["autoConnect"], false);
-    assert_eq!(released["workspaces"]["picker"]["beanControlOwner"], "phone");
-    assert_eq!(released["notice"], "已释放录音豆蓝牙控制权");
-
-    let second_release = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 10);
-    assert!(second_release["error"].is_null());
-    assert!(second_release["notice"].is_null());
-    assert_eq!(
-        second_release["workspaces"]["picker"]["beanControlOwner"],
-        "phone"
-    );
+fn release_and_disable_auto_connect_during_offline_pull() {
+    for disable_first in [false, true] {
+        let dir = TestDir::new("koe-capture-studio");
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        if !disable_first {
+            assert_eq!(
+                runtime.snapshot(NOW)["workspaces"]["picker"]["beanBadgeTone"],
+                "muted"
+            );
+            let scanning = dispatch_ok(
+                &mut runtime,
+                json!({"type": "device_event", "event": "scanning", "connectionId": "c-tone"}),
+                NOW,
+            );
+            assert_eq!(scanning["workspaces"]["picker"]["beanBadgeTone"], "warning");
+            connect_bean(&mut runtime, "c-guard", "soundcore Work (63:9D)", NOW);
+            assert_eq!(
+                runtime.snapshot(NOW)["workspaces"]["picker"]["beanBadgeTone"],
+                "success"
+            );
+            dispatch_ok(
+                &mut runtime,
+                json!({"type": "select_capture_source", "source": "bean"}),
+                NOW + 1,
+            );
+            runtime.ingest_ble_chunk(&catalog_1b0e_rx(902, 20, NOW as u32 + 1), NOW + 1);
+            let _ = runtime.drain_outbound_ble_frames();
+            let pulling = dispatch_ok(
+                &mut runtime,
+                json!({"type": "device_download", "fileId": 902}),
+                NOW + 2,
+            );
+            assert_eq!(pulling["device"]["transferPhase"], "pulling_offline");
+            assert_eq!(pulling["workspaces"]["picker"]["canReleaseToPhone"], true);
+            let handoff = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 2);
+            assert_eq!(handoff["device"]["connected"], false);
+            assert_eq!(handoff["device"]["autoConnect"], false);
+            assert_eq!(handoff["device"]["transferPhase"], "idle");
+            assert_ne!(handoff["capture"]["selectedSource"], "bean");
+            assert_eq!(handoff["workspaces"]["picker"]["beanControlOwner"], "phone");
+            dispatch_ok(
+                &mut runtime,
+                json!({"type": "set_ble_auto_connect", "enabled": true}),
+                NOW + 2,
+            );
+            connect_bean(&mut runtime, "c-record", "soundcore Work (63:9D)", NOW + 3);
+            let started = dispatch_ok(&mut runtime, json!({"type": "device_start"}), NOW + 3);
+            assert_eq!(started["device"]["recording"], true);
+            assert_eq!(started["workspaces"]["picker"]["canReleaseToPhone"], false);
+            let rejected_rec = dispatch(&mut runtime, json!({"type": "device_release"}), NOW + 3);
+            assert!(rejected_rec["error"].is_string());
+            assert_eq!(rejected_rec["device"]["connected"], true);
+            assert_eq!(rejected_rec["device"]["autoConnect"], true);
+            assert_eq!(rejected_rec["device"]["recording"], true);
+            dispatch_ok(&mut runtime, json!({"type": "device_stop"}), NOW + 4);
+            runtime.ingest_ble_chunk(&rx_frame(0x18, 0x82, &[2]), NOW + 4);
+            runtime.poll_timers(2_100, NOW + 7);
+            assert_eq!(
+                runtime.snapshot(NOW + 7)["workspaces"]["picker"]["canReleaseToPhone"],
+                true
+            );
+            let released = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 7);
+            assert_eq!(released["device"]["connected"], false);
+            assert_eq!(released["device"]["autoConnect"], false);
+            assert_eq!(
+                released["workspaces"]["picker"]["beanControlOwner"],
+                "phone"
+            );
+            assert_eq!(released["workspaces"]["picker"]["beanBadgeTone"], "muted");
+            assert_ne!(released["capture"]["selectedSource"], "bean");
+            let reopened_guide =
+                dispatch_ok(&mut runtime, json!({"type": "device_open_guide"}), NOW + 8);
+            assert_eq!(reopened_guide["device"]["autoConnect"], true);
+            assert_eq!(reopened_guide["device"]["guide"]["mode"], "connect_guide");
+            assert_eq!(
+                reopened_guide["workspaces"]["picker"]["beanControlOwner"],
+                "mac"
+            );
+            dispatch_ok(
+                &mut runtime,
+                json!({"type": "select_capture_source", "source": "bean"}),
+                NOW + 9,
+            );
+            let disabled_auto = dispatch_ok(
+                &mut runtime,
+                json!({"type": "set_ble_auto_connect", "enabled": false}),
+                NOW + 9,
+            );
+            assert_eq!(
+                disabled_auto["workspaces"]["picker"]["beanControlOwner"],
+                "phone"
+            );
+            assert_ne!(disabled_auto["capture"]["selectedSource"], "bean");
+        } else {
+            connect_bean(&mut runtime, "c-guard2", "soundcore Work (63:9D)", NOW);
+            dispatch_ok(
+                &mut runtime,
+                json!({"type": "select_capture_source", "source": "bean"}),
+                NOW + 1,
+            );
+            runtime.ingest_ble_chunk(&catalog_1b0e_rx(903, 20, NOW as u32 + 1), NOW + 1);
+            let _ = runtime.drain_outbound_ble_frames();
+            dispatch_ok(
+                &mut runtime,
+                json!({"type": "device_download", "fileId": 903}),
+                NOW + 2,
+            );
+            let disabled = dispatch_ok(
+                &mut runtime,
+                json!({"type": "set_ble_auto_connect", "enabled": false}),
+                NOW + 2,
+            );
+            assert_eq!(disabled["device"]["autoConnect"], false);
+            assert_eq!(disabled["device"]["transferPhase"], "pulling_offline");
+            assert_ne!(disabled["capture"]["selectedSource"], "bean");
+            let suspended = dispatch_ok(
+                &mut runtime,
+                json!({"type": "device_event", "event": "disconnected", "connectionId": "c-guard2"}),
+                NOW + 3,
+            );
+            assert_eq!(suspended["device"]["transferPhase"], "suspended");
+            assert_eq!(suspended["workspaces"]["picker"]["canReleaseToPhone"], true);
+            let handoff = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 3);
+            assert_eq!(handoff["device"]["autoConnect"], false);
+            assert_eq!(handoff["device"]["transferPhase"], "idle");
+            dispatch_ok(
+                &mut runtime,
+                json!({"type": "set_ble_auto_connect", "enabled": true}),
+                NOW + 4,
+            );
+            connect_bean(&mut runtime, "c-guard3", "soundcore Work (63:9D)", NOW + 4);
+            dispatch_ok(&mut runtime, json!({"type": "device_start"}), NOW + 5);
+            let rejected_auto_recording = dispatch(
+                &mut runtime,
+                json!({"type": "set_ble_auto_connect", "enabled": false}),
+                NOW + 5,
+            );
+            assert!(rejected_auto_recording["error"].is_string());
+            assert_eq!(rejected_auto_recording["device"]["autoConnect"], true);
+            assert_eq!(rejected_auto_recording["device"]["recording"], true);
+            dispatch_ok(&mut runtime, json!({"type": "device_stop"}), NOW + 6);
+            runtime.ingest_ble_chunk(&rx_frame(0x18, 0x82, &[2]), NOW + 6);
+            runtime.poll_timers(2_100, NOW + 9);
+            let released = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 9);
+            assert_eq!(released["device"]["autoConnect"], false);
+            assert_eq!(released["workspaces"]["picker"]["beanControlOwner"], "phone");
+            assert_eq!(released["notice"], "已释放录音豆蓝牙控制权");
+            let second_release =
+                dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 10);
+            assert!(second_release["error"].is_null());
+            assert!(second_release["notice"].is_null());
+            assert_eq!(
+                second_release["workspaces"]["picker"]["beanControlOwner"],
+                "phone"
+            );
+        }
+    }
 }
 
 #[test]
