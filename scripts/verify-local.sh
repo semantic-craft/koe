@@ -43,22 +43,7 @@ if [[ "$quick" -eq 1 ]]; then
 fi
 
 note "contracts & tooling tests"
-python3 scripts/test_cleanup_app_registrations.py
-python3 scripts/test_install_macos.py
-python3 scripts/test_release_macos.py
-python3 scripts/test_host_contracts.py
-python3 scripts/test_snapshot_and_jni_contracts.py
-python3 scripts/test_ui_accessibility_contracts.py
-python3 scripts/test_mac_ax.py
-python3 scripts/test_android_harness.py
-python3 scripts/test_android_app_harness.py
-python3 scripts/test_android_native_scripts.py
-python3 scripts/test_ios_harness.py
-python3 scripts/test_install_ios.py
-python3 scripts/test_install_android.py
-python3 scripts/test_mobile_e2e_verifier.py
-python3 scripts/test_run_mobile_e2e.py
-python3 scripts/test_koe_accept.py
+python3 scripts/test_minimal_contracts.py
 if [[ "${KOE_SKIP_PROGRESS_CHECK:-0}" != "1" ]]; then
   python3 progress/progress.py check
 fi

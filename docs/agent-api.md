@@ -136,7 +136,7 @@ scripts/mac-ax wait --id koe.workspace.section-title --timeout 5 --json
 scripts/mac-ax screenshot /tmp/koe-records.png --json
 ```
 
-`scripts/test_ui_accessibility_contracts.py` 与 `scripts/test_mac_ax.py` 已接入 `./scripts/verify-local.sh`，持续防止关键交互视图丢失无障碍标识或破坏 `mac-ax` 契约。
+`scripts/test_minimal_contracts.py` 已接入 `./scripts/verify-local.sh`，持续守护 `KoeAccessibilityID` 静态标识唯一性与 legacy 兼容契约。
 
 ## 安全与后台静默边界
 

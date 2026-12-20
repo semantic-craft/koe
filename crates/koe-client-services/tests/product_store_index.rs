@@ -8,15 +8,15 @@ use std::time::Instant;
 
 use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
 use koe_client_services::product_store::{
-    ProductStore, RecordQuery, StoreError, LEGACY_WORKSPACE_BACKUP_FILE, PRODUCT_WORKSPACE_FILE,
-    WORKSPACE_DB_FILE,
+    ProductStore, RecordQuery, SearchFilter, StoreError, LEGACY_WORKSPACE_BACKUP_FILE,
+    PRODUCT_WORKSPACE_FILE, WORKSPACE_DB_FILE,
 };
 use koe_engine::domain::SegmentId;
 use koe_engine::hash::sha256;
 use koe_engine::minutes::parse_meeting_minutes_json;
 use koe_engine::product::{
-    AnalysisStage, AnalysisState, ProductError, ProductWorkspace, RecordOrigin, SearchScope,
-    SourceRef, TranscriptFinal,
+    AnalysisStage, AnalysisState, ProductError, ProductWorkspace, RecordMode, RecordOrigin,
+    SearchScope, SourceRef, TranscriptFinal,
 };
 
 struct Directory(PathBuf);
@@ -1942,4 +1942,710 @@ fn stratified_broad_recall_surfaces_early_record_beyond_exact_bm25_cap() {
     assert!(top5.iter().any(|id| id == "rec-00100"), "stratified broad recall (>12k hits) must surface rec-00100 in top 5; got {top5:?}");
     let grouped_top5: Vec<_> = store.search_records_grouped("北极星方案", 10).unwrap().into_iter().take(5).map(|h| h.source.record_id).collect();
     assert!(grouped_top5.iter().any(|id| id == "rec-00100"), "grouped stratified recall must surface rec-00100 in top 5; got {grouped_top5:?}");
+}
+
+type SeedSegmentSpec = (Option<String>, String);
+type SeedRecordSpec = (String, String, RecordMode, u64, Vec<SeedSegmentSpec>);
+
+fn seed_bulk_records(store: &mut ProductStore, records: Vec<SeedRecordSpec>) {
+    let mut records = records.into_iter();
+    loop {
+        let batch: Vec<_> = records.by_ref().take(256).collect();
+        if batch.is_empty() {
+            break;
+        }
+        store
+            .transact(|w| {
+                for (id, title, mode, created_at, segs) in batch {
+                    w.insert_record(
+                        id.clone(),
+                        title,
+                        RecordOrigin::Microphone,
+                        0,
+                        created_at,
+                        10_000,
+                    )?;
+                    w.set_record_mode(&id, mode)?;
+                    for (idx, (spk, text)) in segs.into_iter().enumerate() {
+                        let seg_id = w.append_transcript(
+                            &id,
+                            &text,
+                            (idx as u64) * 1_000,
+                            (idx as u64 + 1) * 1_000,
+                            "qwen",
+                        )?;
+                        if let Some(speaker) = spk {
+                            w.set_segment_speaker(
+                                &SourceRef {
+                                    record_id: id.clone(),
+                                    segment_id: seg_id,
+                                },
+                                Some(&speaker),
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn mid_bucket_historical_record_ranks_top5_in_search_and_grouped_above_2048_hits() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+    let records = (0..2_500usize)
+        .map(|i| {
+            let text = if i == 50 {
+                "凤凰计划核心架构确认，凤凰计划关键里程碑对齐，凤凰计划下周正式封板".to_string()
+            } else {
+                format!(
+                    "第{i}次例会背景纪要，顺带提了一下凤凰计划后续再看，其余均为日常杂项安排和待办确认"
+                )
+            };
+            (
+                format!("rec-{i:05}"),
+                format!("记录 {i}"),
+                RecordMode::Meeting,
+                1_750_000_000 + i as u64 * 60,
+                vec![(Some("Alice".to_string()), text)],
+            )
+        })
+        .collect();
+    seed_bulk_records(&mut store, records);
+
+    let ungrouped = store.search(&SearchScope::All, "凤凰计划", 10).unwrap();
+    let ungrouped_top5: Vec<&str> = ungrouped
+        .iter()
+        .take(5)
+        .map(|h| h.source.record_id.as_str())
+        .collect();
+    assert!(
+        ungrouped_top5.contains(&"rec-00050"),
+        "repro 1 ungrouped: mid-bucket rec-00050 must rank in Top 5, got {ungrouped_top5:?}"
+    );
+
+    let grouped = store.search_records_grouped("凤凰计划", 10).unwrap();
+    let grouped_top5: Vec<&str> = grouped
+        .iter()
+        .take(5)
+        .map(|h| h.source.record_id.as_str())
+        .collect();
+    assert!(
+        grouped_top5.contains(&"rec-00050"),
+        "repro 1 grouped: mid-bucket rec-00050 must rank in Top 5, got {grouped_top5:?}"
+    );
+}
+
+#[test]
+fn single_record_weak_segment_crowding_does_not_starve_high_relevance_neighbor_in_grouped_search() {
+    for total_records in [2_500usize, 7_000usize] {
+        let dir = Directory::new();
+        let mut store = dir.open();
+        let records = (0..total_records)
+            .map(|i| {
+                let segs = if i == 0 {
+                    (0..25)
+                        .map(|s| {
+                            (
+                                Some("Bob".to_string()),
+                                format!(
+                                    "杂项闲聊第{s}段，末尾顺口提了一句北极星方案待定，无实质结论和细节"
+                                ),
+                            )
+                        })
+                        .collect()
+                } else if i == 1 {
+                    vec![(
+                        Some("Alice".to_string()),
+                        "北极星方案核心结论：北极星方案正式定稿，北极星方案本月落地验收".to_string(),
+                    )]
+                } else {
+                    vec![(
+                        Some("Carol".to_string()),
+                        format!("第{i}条日常同步，顺带提到北极星方案后续再议"),
+                    )]
+                };
+                (
+                    format!("rec-{i:05}"),
+                    format!("记录 {i}"),
+                    RecordMode::Meeting,
+                    1_750_000_000 + i as u64 * 60,
+                    segs,
+                )
+            })
+            .collect();
+        seed_bulk_records(&mut store, records);
+
+        let grouped = store.search_records_grouped("北极星方案", 10).unwrap();
+        let top5: Vec<&str> = grouped
+            .iter()
+            .take(5)
+            .map(|h| h.source.record_id.as_str())
+            .collect();
+        assert!(
+            top5.contains(&"rec-00001"),
+            "repro 2 ({total_records} recs): rec-00000 25-segment crowding starved rec-00001; got {top5:?}"
+        );
+    }
+}
+
+#[test]
+fn broad_speaker_filter_ignores_body_mentions_and_handles_single_char_speakers() {
+    let dir_3b = Directory::new();
+    let mut store_3b = dir_3b.open();
+    let records_3b = (0..2_600usize)
+        .map(|i| {
+            let is_alice = (500..532).contains(&i);
+            let (spk, text) = if is_alice {
+                ("Alice".to_string(), format!("第{i}条预算审批通过"))
+            } else {
+                (
+                    "Bob".to_string(),
+                    format!("第{i}条记录提到Alice之前说过预算要控制"),
+                )
+            };
+            (
+                format!("rec-{i:05}"),
+                format!("记录 {i}"),
+                RecordMode::Meeting,
+                1_750_000_000 + i as u64 * 60,
+                vec![(Some(spk), text)],
+            )
+        })
+        .collect();
+    seed_bulk_records(&mut store_3b, records_3b);
+
+    let alice_filter = SearchFilter {
+        speaker: Some("Alice".into()),
+        ..SearchFilter::default()
+    };
+    let alice_hits = store_3b
+        .search_filtered(&SearchScope::All, "预算", &alice_filter, 50)
+        .unwrap();
+    assert_eq!(
+        alice_hits.len(),
+        32,
+        "repro 3b: expected all 32 Alice segments despite 2,568 Bob mentions of Alice"
+    );
+    drop(store_3b);
+    let conn_3b = rusqlite::Connection::open(dir_3b.0.join(WORKSPACE_DB_FILE)).unwrap();
+    conn_3b
+        .execute("DROP INDEX idx_record_segments_speaker", [])
+        .unwrap();
+    drop(conn_3b);
+    let legacy_3b = dir_3b.open();
+    assert_eq!(
+        legacy_3b
+            .search_filtered(&SearchScope::All, "预算", &alice_filter, 50)
+            .unwrap()
+            .len(),
+        32,
+        "repro 3b legacy DB without speaker index must still return all 32 Alice segments"
+    );
+
+    let dir_3c = Directory::new();
+    let mut store_3c = dir_3c.open();
+    let records_3c = (0..2_500usize)
+        .map(|i| {
+            let spk = if i == 50 { "A" } else { "Bob" };
+            (
+                format!("rec-{i:05}"),
+                format!("记录 {i}"),
+                RecordMode::Meeting,
+                1_750_000_000 + i as u64 * 60,
+                vec![(Some(spk.to_string()), format!("第{i}条年度预算同步"))],
+            )
+        })
+        .collect();
+    seed_bulk_records(&mut store_3c, records_3c);
+
+    let a_filter = SearchFilter {
+        speaker: Some("A".into()),
+        ..SearchFilter::default()
+    };
+    let a_hits = store_3c
+        .search_filtered(&SearchScope::All, "预算", &a_filter, 10)
+        .unwrap();
+    assert_eq!(
+        a_hits.len(),
+        1,
+        "repro 3c: 1-char speaker 'A' must not be dropped"
+    );
+    assert_eq!(a_hits[0].source.record_id, "rec-00050");
+}
+
+#[test]
+fn broad_mode_filter_and_stage1_and_precedence_survive_beyond_direct_record_cap() {
+    for (qn_count, mtg_count) in [(2_200usize, 301usize), (4_600usize, 600usize)] {
+        let dir = Directory::new();
+        let mut store = dir.open();
+        let mut records = Vec::with_capacity(qn_count + mtg_count);
+        for i in 0..qn_count {
+            records.push((
+                format!("qn-{i:05}"),
+                format!("闪记 {i}"),
+                RecordMode::QuickNote,
+                1_750_000_000 + i as u64 * 60,
+                vec![(
+                    Some("Bob".to_string()),
+                    format!("闪记{i}提到星河预算与星河项目预算安排"),
+                )],
+            ));
+        }
+        for i in 0..mtg_count {
+            let text = if i == 30 {
+                "星河预算最终锁定，星河项目预算全面审批通过".to_string()
+            } else {
+                format!("第{i}次例会只讨论了常规预算，未涉及目标代号")
+            };
+            records.push((
+                format!("mtg-{i:05}"),
+                format!("会议 {i}"),
+                RecordMode::Meeting,
+                1_750_400_000 + i as u64 * 60,
+                vec![(Some("Alice".to_string()), text)],
+            ));
+        }
+        seed_bulk_records(&mut store, records);
+
+        let mtg_filter = SearchFilter {
+            mode: Some("meeting".into()),
+            ..SearchFilter::default()
+        };
+        let exact_hits = store
+            .search_filtered(&SearchScope::All, "星河预算", &mtg_filter, 10)
+            .unwrap();
+        assert_eq!(
+            exact_hits.first().map(|h| h.source.record_id.as_str()),
+            Some("mtg-00030"),
+            "repro 4 ({mtg_count} meetings): early mtg-00030 must be found under mode=meeting"
+        );
+
+        let two_term_hits = store
+            .search_filtered(&SearchScope::All, "星河 预算", &mtg_filter, 5)
+            .unwrap();
+        assert_eq!(
+            two_term_hits.first().map(|h| h.source.record_id.as_str()),
+            Some("mtg-00030"),
+            "repro 8 ({mtg_count} meetings): Stage-1 AND mtg-00030 must outrank partial-OR recent meetings; got {:?}",
+            two_term_hits
+                .iter()
+                .map(|h| h.source.record_id.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn filtered_title_only_match_beyond_256_ranks_is_not_truncated() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+    let records = (0..300usize)
+        .map(|i| {
+            let (spk, mode) = if i == 299 {
+                ("Alice", RecordMode::Meeting)
+            } else {
+                ("Bob", RecordMode::QuickNote)
+            };
+            (
+                format!("rec-{i:05}"),
+                "星河例会".to_string(),
+                mode,
+                1_750_000_000 + i as u64 * 60,
+                vec![(Some(spk.to_string()), format!("正文内容第{i}条完全不含标题词"))],
+            )
+        })
+        .collect();
+    seed_bulk_records(&mut store, records);
+
+    let spk_filter = SearchFilter {
+        speaker: Some("Alice".into()),
+        ..SearchFilter::default()
+    };
+    let spk_hits = store
+        .search_filtered(&SearchScope::All, "星河例会", &spk_filter, 10)
+        .unwrap();
+    assert_eq!(
+        spk_hits
+            .iter()
+            .map(|h| h.source.record_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["rec-00299"],
+        "repro 7 speaker: title-only match rec-00299 past LIMIT 256 must not be dropped"
+    );
+
+    let mode_filter = SearchFilter {
+        mode: Some("meeting".into()),
+        ..SearchFilter::default()
+    };
+    let mode_hits = store
+        .search_filtered(&SearchScope::All, "星河例会", &mode_filter, 10)
+        .unwrap();
+    assert_eq!(
+        mode_hits
+            .iter()
+            .map(|h| h.source.record_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["rec-00299"],
+        "repro 7 mode: title-only match rec-00299 past LIMIT 256 must not be dropped"
+    );
+    drop(store);
+    let conn_7 = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    conn_7
+        .execute("DROP INDEX idx_record_segments_speaker", [])
+        .unwrap();
+    drop(conn_7);
+    let legacy_7 = dir.open();
+    assert_eq!(
+        legacy_7
+            .search_filtered(&SearchScope::All, "星河例会", &spk_filter, 10)
+            .unwrap()
+            .iter()
+            .map(|h| h.source.record_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["rec-00299"],
+        "repro 7 legacy DB without speaker index must still push speaker EXISTS before title LIMIT"
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexRecordState {
+    Absent,
+    Live(&'static str),
+    Trashed(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexStep {
+    Insert,
+    Edit(&'static str),
+    Trash,
+    Restore,
+    Purge,
+    Preference,
+    Reopen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepOutcome {
+    Success,
+    Reject,
+    PreCommitIo,
+    Uncertain,
+}
+
+struct IndexTraceStep {
+    step: IndexStep,
+    outcome: StepOutcome,
+    expected_record: IndexRecordState,
+    expected_fts: Option<&'static str>,
+    expected_writes: usize,
+    expected_uncertain: bool,
+}
+
+fn append_store_record(
+    workspace: &mut ProductWorkspace,
+    id: &str,
+    text: &str,
+) -> Result<(), ProductError> {
+    workspace.insert_record(id.into(), id.into(), RecordOrigin::Note, 0, 1, 0)?;
+    workspace.append_transcript(id, text, 0, 100, "manual")?;
+    Ok(())
+}
+
+fn run_store_index_failure_and_restart_sequence(narrow: bool) {
+    let dir = Directory::new();
+    let mut store = if narrow {
+        {
+            let mut seed_store = dir.open();
+            seed_store
+                .transact(|workspace| {
+                    for idx in 0..80 {
+                        append_store_record(workspace, &format!("filler-{idx:02}"), "background")?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let mut store = dir.open();
+        assert_eq!(store.hydrated_cache_len(), 0);
+        assert_eq!(store.full_hydration_count(), 0);
+        store
+            .transact_records(&["a", "stable"], |workspace| {
+                append_store_record(workspace, "a", "alpha")?;
+                append_store_record(workspace, "stable", "anchor")
+            })
+            .unwrap();
+        assert_eq!(store.full_hydration_count(), 0);
+        assert_eq!(store.hydrated_cache_len(), 2);
+        store
+    } else {
+        let mut store = dir.open();
+        store
+            .transact(|workspace| {
+                append_store_record(workspace, "a", "alpha")?;
+                append_store_record(workspace, "stable", "anchor")
+            })
+            .unwrap();
+        store
+    };
+
+    let sequence = [
+        IndexTraceStep {
+            step: IndexStep::Edit("bravo"),
+            outcome: StepOutcome::Reject,
+            expected_record: IndexRecordState::Live("alpha"),
+            expected_fts: Some("alpha"),
+            expected_writes: 2,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Edit("bravo"),
+            outcome: StepOutcome::PreCommitIo,
+            expected_record: IndexRecordState::Live("alpha"),
+            expected_fts: Some("alpha"),
+            expected_writes: 2,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Edit("bravo"),
+            outcome: StepOutcome::Success,
+            expected_record: IndexRecordState::Live("bravo"),
+            expected_fts: Some("bravo"),
+            expected_writes: 1,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Reopen,
+            outcome: StepOutcome::Success,
+            expected_record: IndexRecordState::Live("bravo"),
+            expected_fts: Some("bravo"),
+            expected_writes: 0,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Trash,
+            outcome: StepOutcome::Success,
+            expected_record: IndexRecordState::Trashed("bravo"),
+            expected_fts: None,
+            expected_writes: 1,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Reopen,
+            outcome: StepOutcome::Success,
+            expected_record: IndexRecordState::Trashed("bravo"),
+            expected_fts: None,
+            expected_writes: 0,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Restore,
+            outcome: StepOutcome::Uncertain,
+            expected_record: IndexRecordState::Trashed("bravo"),
+            expected_fts: None,
+            expected_writes: 0,
+            expected_uncertain: true,
+        },
+        IndexTraceStep {
+            step: IndexStep::Reopen,
+            outcome: StepOutcome::Success,
+            expected_record: IndexRecordState::Live("bravo"),
+            expected_fts: Some("bravo"),
+            expected_writes: 0,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Trash,
+            outcome: StepOutcome::Success,
+            expected_record: IndexRecordState::Trashed("bravo"),
+            expected_fts: None,
+            expected_writes: 1,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Purge,
+            outcome: StepOutcome::Success,
+            expected_record: IndexRecordState::Absent,
+            expected_fts: None,
+            expected_writes: 1,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Insert,
+            outcome: StepOutcome::Success,
+            expected_record: IndexRecordState::Live("alpha"),
+            expected_fts: Some("alpha"),
+            expected_writes: 1,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Reopen,
+            outcome: StepOutcome::Success,
+            expected_record: IndexRecordState::Live("alpha"),
+            expected_fts: Some("alpha"),
+            expected_writes: 0,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Preference,
+            outcome: StepOutcome::Success,
+            expected_record: IndexRecordState::Live("alpha"),
+            expected_fts: Some("alpha"),
+            expected_writes: 0,
+            expected_uncertain: false,
+        },
+        IndexTraceStep {
+            step: IndexStep::Edit("bravo"),
+            outcome: StepOutcome::Uncertain,
+            expected_record: IndexRecordState::Live("alpha"),
+            expected_fts: Some("alpha"),
+            expected_writes: 0,
+            expected_uncertain: true,
+        },
+        IndexTraceStep {
+            step: IndexStep::Reopen,
+            outcome: StepOutcome::Success,
+            expected_record: IndexRecordState::Live("bravo"),
+            expected_fts: Some("bravo"),
+            expected_writes: 0,
+            expected_uncertain: false,
+        },
+    ];
+
+    for (idx, trace) in sequence.iter().enumerate() {
+        let label = format!("narrow={narrow} step#{idx} {:?}/{:?}", trace.step, trace.outcome);
+        if matches!(trace.step, IndexStep::Reopen) {
+            drop(store);
+            store = dir.open();
+            if narrow {
+                assert_eq!(store.full_hydration_count(), 0, "{label}");
+            }
+        } else {
+            let hydrations_before = store.full_hydration_count();
+            let fault = match trace.outcome {
+                StepOutcome::PreCommitIo => Some(FsFaultPoint::AtomicRename),
+                StepOutcome::Uncertain => Some(FsFaultPoint::StoreDirSync),
+                StepOutcome::Success | StepOutcome::Reject => None,
+            };
+            let _guard = fault.map(|point| arm_fs_fault(point, 0, "store index sequence"));
+            let mutate = |workspace: &mut ProductWorkspace| -> Result<(), ProductError> {
+                match trace.step {
+                    IndexStep::Insert => append_store_record(workspace, "a", "alpha")?,
+                    IndexStep::Edit(text) => {
+                        workspace.edit_segment_text(&source("a"), text)?;
+                    }
+                    IndexStep::Trash => workspace.trash_record("a", 1)?,
+                    IndexStep::Restore => workspace.restore_record("a")?,
+                    IndexStep::Purge => {
+                        workspace.purge_record("a")?;
+                    }
+                    IndexStep::Preference => {
+                        workspace.set_ble_auto_connect(!workspace.ble_auto_connect());
+                    }
+                    IndexStep::Reopen => unreachable!(),
+                }
+                if trace.outcome == StepOutcome::Reject {
+                    return Err(ProductError::UnknownRecord);
+                }
+                Ok(())
+            };
+            let result = if narrow {
+                match trace.step {
+                    IndexStep::Preference => store.transact_meta_and_items(mutate),
+                    IndexStep::Purge => store.transact_purge(&["a"], mutate),
+                    IndexStep::Insert
+                    | IndexStep::Edit(_)
+                    | IndexStep::Trash
+                    | IndexStep::Restore => store.transact_records(&["a"], mutate),
+                    IndexStep::Reopen => unreachable!(),
+                }
+            } else {
+                store.transact(mutate)
+            };
+            if narrow {
+                assert_eq!(
+                    store.full_hydration_count(),
+                    hydrations_before,
+                    "narrow transaction must never trigger full hydration: {label}"
+                );
+            }
+            match trace.outcome {
+                StepOutcome::Success => result.unwrap(),
+                StepOutcome::Reject => assert!(matches!(result, Err(StoreError::Domain(_))), "{label}"),
+                StepOutcome::PreCommitIo => {
+                    assert!(matches!(result, Err(StoreError::Io(_))), "{label}")
+                }
+                StepOutcome::Uncertain => {
+                    assert!(
+                        matches!(result, Err(StoreError::CommitUncertain(_))),
+                        "{label}"
+                    );
+                    let toggle = |w: &mut ProductWorkspace| {
+                        w.set_ble_auto_connect(!w.ble_auto_connect());
+                        Ok(())
+                    };
+                    let blocked = if narrow {
+                        store.transact_meta_and_items(toggle)
+                    } else {
+                        store.transact(toggle)
+                    };
+                    assert!(matches!(blocked, Err(StoreError::Unavailable)), "{label}");
+                }
+            }
+        }
+
+        assert_eq!(store.requires_reopen(), trace.expected_uncertain, "{label}");
+        assert_eq!(
+            store.last_record_write_count(),
+            trace.expected_writes,
+            "{label}"
+        );
+        let hydrations_before_reads = store.full_hydration_count();
+        let actual_record = store
+            .record("a")
+            .map(|record| {
+                let text = record.aggregate.spine.first().unwrap().text.as_str();
+                let word = match text {
+                    "alpha" => "alpha",
+                    "bravo" => "bravo",
+                    other => panic!("{label}: unexpected text {other:?}"),
+                };
+                if record.is_live() {
+                    IndexRecordState::Live(word)
+                } else {
+                    IndexRecordState::Trashed(word)
+                }
+            })
+            .unwrap_or(IndexRecordState::Absent);
+        assert_eq!(actual_record, trace.expected_record, "{label}");
+        for word in ["alpha", "bravo"] {
+            let hits = store.search(&SearchScope::All, word, 10).unwrap();
+            assert_eq!(
+                !hits.is_empty(),
+                trace.expected_fts == Some(word),
+                "{label} word={word}"
+            );
+        }
+        assert_eq!(
+            store.search(&SearchScope::All, "anchor", 10).unwrap().len(),
+            1,
+            "{label}"
+        );
+        if narrow && !trace.expected_uncertain {
+            assert_eq!(store.full_hydration_count(), hydrations_before_reads, "{label}");
+        }
+    }
+}
+
+#[test]
+fn product_store_refines_index_model_through_failures_and_restart() {
+    run_store_index_failure_and_restart_sequence(false);
+}
+
+#[test]
+fn narrow_transactions_refine_index_model_with_zero_full_hydration_when_healthy() {
+    run_store_index_failure_and_restart_sequence(true);
 }

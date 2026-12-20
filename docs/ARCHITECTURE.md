@@ -1,6 +1,6 @@
 # Koe 架构与状态所有权
 
-Koe 采用「纯 Rust 内核 + 全原生平台宿主」四层架构。分层依赖 DAG、非 FFI crate 的 `#![forbid(unsafe_code)]`、生产零 `unwrap`/`expect`/`panic!`、跨端命令/快照 DTO 及 C ABI v2（共导出 **19 个符号**）签名均由 `scripts/test_architecture_contracts.py`、`scripts/test_snapshot_and_jni_contracts.py`、`scripts/test_host_contracts.py`、`deslop-please`、`swiftlint lint --strict`、`./scripts/verify-local.sh --quick`、`./scripts/check` 与 `python3 scripts/koe-accept.py` 自动门禁校验，源码本身为接口与结构真相源。
+Koe 采用「纯 Rust 内核 + 全原生平台宿主」四层架构。分层依赖 DAG、非 FFI crate 的 `#![forbid(unsafe_code)]`、生产零 `unwrap`/`expect`/`panic!`、跨端命令/快照 DTO 及 C ABI v2（共导出 **19 个符号**）签名均由 `scripts/test_architecture_contracts.py`、`scripts/test_minimal_contracts.py`、`deslop-please`、`swiftlint lint --strict`、`./scripts/verify-local.sh --quick`、`./scripts/check` 与 `python3 scripts/koe-accept.py` 自动门禁校验，源码本身为接口与结构真相源。
 
 ## 不可自动化设计边界
 

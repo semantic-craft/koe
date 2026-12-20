@@ -181,6 +181,45 @@ struct LifecycleTests {
         #expect(store.handle == 0)
     }
 
+    @Test("Status button wiring replaces legacy text, caches identical states, and resets on store clear")
+    func statusButtonIntegrationAndStateCaching() throws {
+        _ = NSApplication.shared
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        defer { NSStatusBar.system.removeStatusItem(item) }
+        let button = try #require(item.button)
+        button.title = "Koe"
+        button.image = nil
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = HostSessionStore(workspacePath: directory.path)
+        defer { store.shutdown() }
+
+        let delegate = KoeAppDelegate()
+        delegate.statusItem = item
+        delegate.renderedStatusIconState = nil
+        delegate.store = store
+        let idleImage = try #require(button.image)
+        #expect(button.title.isEmpty && button.imagePosition == .imageOnly && idleImage.isTemplate)
+        #expect(delegate.renderedStatusIconState == .idle)
+        #expect(button.toolTip == KoeMenuBarIconState.idle.toolTip && !(button.accessibilityTitle()?.isEmpty ?? true))
+
+        delegate.syncStatusItemIcon(snapshot: store.snapshot)
+        #expect(button.image === idleImage)
+
+        store.send(.startCaptureMode(mode: .quickNote, stayOnPage: true))
+        let recordingImage = try #require(button.image)
+        #expect(recordingImage !== idleImage && !recordingImage.isTemplate)
+        #expect(delegate.renderedStatusIconState == .recording)
+        #expect(button.toolTip == KoeMenuBarIconState.recording.toolTip)
+
+        delegate.syncStatusItemIcon(snapshot: store.snapshot)
+        #expect(button.image === recordingImage)
+
+        delegate.store = nil
+        #expect(delegate.renderedStatusIconState == .idle && button.image?.isTemplate == true)
+    }
+
     private func frame(group: UInt8, command: UInt8, payload: [UInt8]) -> Data {
         let count = UInt16(payload.count + 10)
         var bytes: [UInt8] = [0x09, 0xff, 0, 0, 1, group, command, UInt8(count & 0xff), UInt8(count >> 8)] + payload

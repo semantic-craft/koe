@@ -1243,3 +1243,207 @@ fn all_day_vad_rollover_chunk_sets_needs_full_snapshot_while_steady_chunks_skip(
     assert!(clean_chunks > 500, "expected steady-state chunks to skip full snapshot, got {clean_chunks}");
     mic.stop();
 }
+
+#[test]
+fn all_day_vad_pause_retry_and_stop_on_koe_runtime() -> Result<(), String> {
+    enum Step {
+        Speech(usize),
+        Pause,
+        Resume,
+        ValleyCutAndPublishFail,
+        Quiet(usize),
+        SaveFails,
+        SaveSucceedsAndQuiet,
+        Stop,
+        FinalStopCallback,
+    }
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0)?;
+    let send = |runtime: &mut KoeRuntime, value: Value| -> Result<Value, String> {
+        let reply: Value = serde_json::from_str(&runtime.dispatch_json(&value.to_string(), 100))
+            .map_err(|error| error.to_string())?;
+        assert!(reply["error"].is_null(), "{reply}");
+        Ok(reply)
+    };
+    let ticket = send(
+        &mut runtime,
+        json!({"type":"start_all_day","source":"microphone"}),
+    )?["microphone"]
+        .clone();
+    let record = ticket["recordId"].as_str().ok_or("missing record ID")?;
+    let session = ticket["sessionId"].as_str().ok_or("missing session ID")?;
+    send(
+        &mut runtime,
+        json!({
+            "type":"microphone_prepared","recordId":record,"sessionId":session,"epoch":0,"clockNs":0
+        }),
+    )?;
+    send(
+        &mut runtime,
+        json!({
+            "type":"microphone_started","recordId":record,"sessionId":session,
+            "lane":"microphone","sampleRate":16000
+        }),
+    )?;
+
+    let voice: Vec<i16> = (0..16_000)
+        .map(|i| (4800.0 * (TAU * 400.0 * f64::from(i) / 16_000.0).sin()) as i16)
+        .collect();
+    let quiet = vec![0; 16_000];
+    let mut sequence = 0;
+    let mut epoch = 0;
+    let mut clock = 0;
+    let ingest = |runtime: &mut KoeRuntime, sequence, epoch, clock, samples: &[i16]| {
+        runtime
+            .ingest_microphone_pcm(MicrophonePcmChunk {
+                record_id: record,
+                session_id: session,
+                lane: "microphone",
+                sequence,
+                samples,
+                timing: Some((epoch, clock)),
+                last_projected_now_sec: 0,
+                now: 100,
+            })
+            .status
+    };
+    let mut saved = 0;
+    let mut expect_active = true;
+    for (step_idx, step) in [
+        Step::Speech(129),
+        Step::Pause,
+        Step::Resume,
+        Step::Speech(1),
+        Step::Quiet(1),
+        Step::ValleyCutAndPublishFail,
+        Step::SaveFails,
+        Step::SaveSucceedsAndQuiet,
+        Step::Quiet(1),
+        Step::Stop,
+        Step::FinalStopCallback,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        match step {
+            Step::ValleyCutAndPublishFail => {
+                assert_eq!(
+                    ingest(&mut runtime, sequence, epoch, clock, &quiet[..8000]),
+                    PcmIngestStatus::Accepted
+                );
+                sequence += 1;
+                clock += 500_000_000;
+                let _fault = arm_fs_fault(
+                    FsFaultPoint::CaptureAssetPublish,
+                    0,
+                    "refinement initial failure",
+                );
+                assert_eq!(
+                    ingest(&mut runtime, sequence, epoch, clock, &quiet[..8000]),
+                    PcmIngestStatus::Rejected
+                );
+            }
+            Step::Speech(seconds) => {
+                for _ in 0..seconds {
+                    for half in voice.chunks(8000) {
+                        assert_eq!(
+                            ingest(&mut runtime, sequence, epoch, clock, half),
+                            PcmIngestStatus::Accepted
+                        );
+                        sequence += 1;
+                        clock += 500_000_000;
+                    }
+                }
+            }
+            Step::Quiet(seconds) => {
+                for _ in 0..seconds {
+                    for half in quiet.chunks(8000) {
+                        assert_eq!(
+                            ingest(&mut runtime, sequence, epoch, clock, half),
+                            PcmIngestStatus::Accepted
+                        );
+                        sequence += 1;
+                        clock += 500_000_000;
+                    }
+                }
+            }
+            Step::Pause => {
+                send(&mut runtime, json!({"type":"pause_microphone"}))?;
+                send(
+                    &mut runtime,
+                    json!({
+                        "type":"microphone_paused","recordId":record,"sessionId":session,
+                        "lane":"microphone","sequence":sequence,"epoch":epoch
+                    }),
+                )?;
+            }
+            Step::Resume => {
+                epoch += 1;
+                clock += 10_000_000_000;
+                send(
+                    &mut runtime,
+                    json!({"type":"resume_microphone","clockNs":clock}),
+                )?;
+            }
+            Step::SaveFails => {
+                let _fault = arm_fs_fault(
+                    FsFaultPoint::CaptureAssetPublish,
+                    0,
+                    "refinement retry failure",
+                );
+                assert_eq!(
+                    ingest(&mut runtime, sequence, epoch, clock, &quiet[..8000]),
+                    PcmIngestStatus::Rejected
+                );
+            }
+            Step::SaveSucceedsAndQuiet => {
+                assert_eq!(
+                    ingest(&mut runtime, sequence, epoch, clock, &quiet[..8000]),
+                    PcmIngestStatus::Accepted
+                );
+                sequence += 1;
+                clock += 500_000_000;
+                saved += 1;
+            }
+            Step::Stop => {
+                send(&mut runtime, json!({"type":"stop_all_day"}))?;
+            }
+            Step::FinalStopCallback => {
+                send(
+                    &mut runtime,
+                    json!({
+                        "type":"microphone_stopped","recordId":record,"sessionId":session,
+                        "lane":"microphone","sequence":sequence,"epoch":epoch
+                    }),
+                )?;
+                saved += 1;
+                expect_active = false;
+            }
+        }
+        assert_eq!(
+            runtime
+                .query_records(RecordQuery::All)
+                .into_iter()
+                .filter(|r| r.aggregate.duration_ms > 0)
+                .count(),
+            saved,
+            "step {step_idx}"
+        );
+        assert_eq!(
+            runtime.snapshot(100)["workspaces"]["allDay"]["isActive"],
+            expect_active,
+            "step {step_idx}"
+        );
+    }
+    drop(runtime);
+    let reopened = KoeRuntime::open(&dir.0)?;
+    let mut durations: Vec<_> = reopened
+        .query_records(RecordQuery::All)
+        .into_iter()
+        .map(|r| r.aggregate.duration_ms)
+        .collect();
+    durations.sort_unstable();
+    assert_eq!(durations, [1000, 132_000]);
+    Ok(())
+}

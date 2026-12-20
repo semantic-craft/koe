@@ -16,7 +16,5 @@ mod dual_capture;
 #[allow(unsafe_code)]
 #[path = "suites/capture/dual_capture_fault.rs"]
 mod dual_capture_fault;
-#[path = "suites/capture/formal_all_day_vad.rs"]
-mod formal_all_day_vad;
 #[path = "suites/capture/microphone.rs"]
 mod microphone;

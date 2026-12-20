@@ -1,3 +1,4 @@
+import AVFAudio
 import Foundation
 import Testing
 @testable import KoeAppleCore
@@ -136,5 +137,36 @@ struct NativeCaptureStereoSplitTests {
         capture.apply()
         #expect(store.microphone == nil)
         #expect(store.snapshot.records.contains(where: { $0.id == recordId }))
+    }
+
+    @Test("CapturedPCM.captureStereoSplit separates Left and Right channels with shared host timestamp")
+    func stereoPcmSplitPreservesDistinctChannelsAndRejectsMono() throws {
+        let format = try #require(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: false)
+        )
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 8))
+        buffer.frameLength = 4
+        let channels = try #require(buffer.floatChannelData)
+        let leftInput: [Float] = [0.5, -0.5, 1.0, -1.0]
+        let rightInput: [Float] = [-0.25, 0.25, 0.0, 0.75]
+        for idx in 0..<4 {
+            channels[0][idx] = leftInput[idx]
+            channels[1][idx] = rightInput[idx]
+        }
+
+        let when = AVAudioTime(hostTime: mach_absolute_time())
+        let stereo = try CapturedPCM.captureStereoSplit(buffer, when: when, expectedSampleRate: 48_000)
+        #expect(stereo.left.capturedStartNs == stereo.right.capturedStartNs)
+        #expect(stereo.left.samples == [16383, -16383, 32767, -32767])
+        #expect(stereo.right.samples == [-8191, 8191, 0, 24575])
+
+        let monoFormat = try #require(
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)
+        )
+        let monoBuffer = try #require(AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: 4))
+        monoBuffer.frameLength = 4
+        #expect(throws: Error.self) {
+            _ = try CapturedPCM.captureStereoSplit(monoBuffer, when: when, expectedSampleRate: 48_000)
+        }
     }
 }
