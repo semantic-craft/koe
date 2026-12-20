@@ -242,8 +242,7 @@ public final class KoeNotificationCoordinator {
         }
 
         guard !readyWaveRecords.isEmpty else { return }
-        guard snapshot.device.transferPhase != "pulling_offline" else { return }
-        guard !snapshot.device.files.contains(where: \.downloading) else { return }
+        guard !snapshot.device.isSyncingOfflineFiles else { return }
         let hasTranscribingTrackedRecord = snapshot.records.contains { record in
             trackedBeanRecordIds.contains(record.id) && record.isTranscribing
         }

@@ -365,11 +365,17 @@ public struct CaptureView: View {
                             .accessibilityLabel("设备内部存储已用比例")
                     }
                 }
-                if device.busy && device.transferPhase == "pulling_offline" {
-                    ProgressView(value: device.progress)
-                        .accessibilityLabel("录音豆文件取回进度")
-                }
-                if device.files.isEmpty {
+            }
+            if device.isReconnectingOffline {
+                ProgressView("正在重新连接录音豆…")
+                    .controlSize(.small)
+                    .font(.system(size: AppFontSizes.xs))
+            } else if device.busy && device.transferPhase == "pulling_offline" {
+                ProgressView(value: device.progress)
+                    .accessibilityLabel("录音豆文件取回进度")
+            }
+            if device.connected || device.isReconnectingOffline {
+                if device.files.isEmpty && !device.isReconnectingOffline {
                     Text("设备上暂无离线录音文件。离线录音会在连接后显示并支持自动或手动取回。")
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
@@ -421,6 +427,11 @@ public struct CaptureView: View {
                     .disabled(true)
                     .accessibilityIdentifier(KoeAccessibilityID.Capture.offlineFileAction(file.id))
                     .accessibilityValue("downloading")
+            } else if file.queued {
+                KoeActionButton("等待取回") {}
+                    .disabled(true)
+                    .accessibilityIdentifier(KoeAccessibilityID.Capture.offlineFileAction(file.id))
+                    .accessibilityValue("queued")
             } else if file.synced {
                 KoeBadge("已入库", tint: AppColors.success)
                 if let recordId = file.recordId {
@@ -436,7 +447,7 @@ public struct CaptureView: View {
                     store.send(.deviceDownload(fileId: file.id))
                     store.bridgeActions.flushBleOutbound()
                 }
-                .disabled(device.busy)
+                .disabled(!device.canDownloadOfflineFile(file))
                 .accessibilityIdentifier(KoeAccessibilityID.Capture.offlineFileAction(file.id))
                 .accessibilityValue("pending")
             }

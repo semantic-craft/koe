@@ -40,7 +40,7 @@ struct IOSDeviceSheetView: View {
                 Text(connectionHint)
                     .font(IOSFonts.footnote)
                     .foregroundStyle(IOSColors.textSecondary)
-                if !device.connected && !isReleased {
+                if !device.connected && !isReleased && !device.isReconnectingOffline {
                     Text("将录音豆放入充电盒，靠近本机后扫描。\(RecordingGuide.pairing)")
                         .font(IOSFonts.footnote)
                         .foregroundStyle(IOSColors.textSecondary)
@@ -143,7 +143,12 @@ struct IOSDeviceSheetView: View {
                         }
                     }
 
-                    if (device.busy && device.transferPhase == "pulling_offline") || device.files.contains(where: \.downloading) {
+                    if device.isReconnectingOffline {
+                        ProgressView("正在重新连接录音豆…")
+                            .font(IOSFonts.caption)
+                            .tint(IOSColors.brand)
+                            .accessibilityIdentifier("transfer-progress")
+                    } else if (device.busy && device.transferPhase == "pulling_offline") || device.files.contains(where: \.downloading) {
                         ProgressView(value: device.progress) {
                             Text("下载进度").font(IOSFonts.caption)
                         } currentValueLabel: {
@@ -152,7 +157,7 @@ struct IOSDeviceSheetView: View {
                         .tint(IOSColors.brand)
                         .accessibilityIdentifier("transfer-progress")
                     }
-                    if device.files.isEmpty {
+                    if device.files.isEmpty && !device.isReconnectingOffline {
                         Text(device.connected ? "暂未读取到离线录音。" : "连接录音豆后，在这里取回离线录音。")
                             .font(IOSFonts.caption)
                             .foregroundStyle(IOSColors.textMuted)
@@ -170,7 +175,12 @@ struct IOSDeviceSheetView: View {
                                         .monospacedDigit()
                                 }
                                 Spacer()
-                                if file.synced {
+                                if file.downloading || file.queued {
+                                    IOSPrimaryButton(file.downloading ? "取回中" : "等待取回", isPrimary: false, minimumHeight: 34) {}
+                                        .disabled(true)
+                                        .accessibilityIdentifier("device-download-\(file.fileId)")
+                                        .accessibilityValue(file.downloading ? "downloading" : "queued")
+                                } else if file.synced {
                                     if let id = file.recordId, !id.isEmpty {
                                         IOSInlineTextButton("查看记录") {
                                             dismiss()
@@ -181,10 +191,13 @@ struct IOSDeviceSheetView: View {
                                         IOSBadge("已取回", tint: IOSColors.success)
                                     }
                                 } else {
-                                    IOSPrimaryButton(file.downloading ? "取回中" : "取回", isPrimary: false, minimumHeight: 34) {
+                                    IOSPrimaryButton("取回", isPrimary: false, minimumHeight: 34) {
                                         store.send(.deviceDownload(fileId: file.fileId))
+                                        store.bridgeActions.flushBleOutbound()
                                     }
-                                    .disabled(file.downloading || device.busy || !device.connected)
+                                    .disabled(!device.canDownloadOfflineFile(file))
+                                    .accessibilityIdentifier("device-download-\(file.fileId)")
+                                    .accessibilityValue("pending")
                                 }
                             }
                             .padding(.horizontal, 12)
@@ -218,7 +231,7 @@ struct IOSDeviceSheetView: View {
     }
 
     var disconnectedScanButton: IOSPrimaryButton? {
-        guard !store.device.connected, !isReleased else { return nil }
+        guard !store.device.connected, !store.device.isReconnectingOffline, !isReleased else { return nil }
         return IOSPrimaryButton("扫描录音豆", systemImage: "antenna.radiowaves.left.and.right") {
             store.bridgeActions.requestBleScan()
         }
