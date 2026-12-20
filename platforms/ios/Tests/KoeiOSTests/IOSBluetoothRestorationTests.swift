@@ -243,6 +243,59 @@ final class IOSBluetoothRestorationTests: XCTestCase {
         }
     }
 
+    func testKnownPeerRemainsBoundedAfterTwoSilentAttempts() throws {
+        try withBridge { bridge, central, _ in
+            let peer = TestPeer(notifying: true)
+            bridge.restoreCentralIfNeeded(restoreIdentifiers: [BluetoothBridge.iosRestoreIdentifier])
+            bridge.stageRestoration(peripherals: [peer], scanServices: [])
+            bridge.centralStateDidChange(.poweredOn)
+            bridge.disconnect()
+            central.known = [peer]
+            var tick: (@MainActor @Sendable () -> Void)?
+            bridge.scheduleReconnectTimer = { _, action in
+                tick = action
+                return { tick = nil }
+            }
+            bridge.requestScan()
+            for attempt in 1...2 {
+                XCTAssertEqual(central.connections.count, attempt)
+                try XCTUnwrap(tick)()
+                XCTAssertNil(bridge.reconnectingPeripheral)
+                try XCTUnwrap(tick)()
+            }
+            XCTAssertEqual(central.connections.count, 3)
+        }
+    }
+
+    func testBusyTransferRetriesKnownPeerThenUsesBoundedBackgroundScan() throws {
+        try withBridge { bridge, central, store in
+            let peer = TestPeer(notifying: true)
+            bridge.restoreCentralIfNeeded(restoreIdentifiers: [BluetoothBridge.iosRestoreIdentifier])
+            bridge.stageRestoration(peripherals: [peer], scanServices: [])
+            bridge.centralStateDidChange(.poweredOn)
+            central.known = [peer]
+            bridge.setSceneInBackground(true)
+            var tick: (@MainActor @Sendable () -> Void)?
+            bridge.scheduleReconnectTimer = { _, action in
+                tick = action
+                return { tick = nil }
+            }
+            var device = store.snapshot.device
+            device.transferPhase = "reconnecting"
+            bridge.syncWithRuntimeDevice(device)
+            try XCTUnwrap(tick)()
+            XCTAssertEqual(central.connections, [peer.identifier])
+            try XCTUnwrap(tick)()
+            XCTAssertNil(bridge.reconnectingPeripheral)
+            try XCTUnwrap(tick)()
+            XCTAssertEqual(central.scans.last?.services, BluetoothBridge.backgroundScanServiceUUIDs)
+            XCTAssertFalse(bridge.matchesReconnectTarget(TestPeer(notifying: true)))
+            bridge.disconnect()
+            XCTAssertNil(tick)
+            XCTAssertFalse(central.isScanning)
+        }
+    }
+
     func testFailedRestoredConnectionReturnsToBackgroundDiscovery() throws {
         try withBridge { bridge, central, _ in
             let peer = TestPeer(notifying: false)

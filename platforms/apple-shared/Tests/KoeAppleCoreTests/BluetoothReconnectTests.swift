@@ -226,6 +226,63 @@ struct BluetoothReconnectTests {
         #expect(central.connectCalls.last == peer.identifier)
     }
 
+    @Test("An unresponsive offline pull reconnect falls back to a scan of the bound recorder")
+    func offlineRecoveryRescansAfterTimeout() {
+        let peer = ReconnectTestPeer()
+        let (store, bridge, central, clock, directory) = makeHarness(savedPeer: peer)
+        defer {
+            store.onSnapshotChanged = nil; bridge.shutdown(); store.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        bridge.activateHost(allowsCoreBluetooth: true)
+        bridge.centralStateDidChange(.poweredOn)
+        markPeerReady(peer, on: bridge, central: central)
+        var device = store.snapshot.device
+        device.transferPhase = "reconnecting"
+        bridge.syncWithRuntimeDevice(device)
+        clock.advance(by: 1)
+        let attempts = central.connectCalls.count
+        clock.advance(by: bridge.reconnectScanWindowSeconds + 2)
+        #expect(central.isScanning)
+        #expect(central.connectCalls.count == attempts)
+        #expect(!bridge.matchesReconnectTarget(ReconnectTestPeer()))
+        #expect(bridge.matchesReconnectTarget(peer))
+
+        bridge.attachAndConnect(peer, on: central, displayName: "soundcore Work")
+        bridge.didConnect(peer, on: central)
+        // A connected peer may still never answer service discovery.
+        clock.advance(by: bridge.reconnectScanWindowSeconds)
+        #expect(bridge.peripheral == nil)
+        #expect(bridge.reconnectState == .waitingBackoff(attempt: 2, delaySeconds: 5))
+        bridge.disconnect()
+        clock.advance(by: 90)
+        #expect(central.connectCalls.count == attempts + 1)
+        #expect(!central.isScanning && clock.activeCount == 0)
+    }
+
+    @Test("An advertised recorder that never connects cannot leave a handoff stuck")
+    func silentConnectionAfterHandoffRetries() {
+        let (store, bridge, central, clock, directory) = makeHarness()
+        defer {
+            store.onSnapshotChanged = nil; bridge.shutdown(); store.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        bridge.activateHost()
+        bridge.centralStateDidChange(.poweredOn)
+        bridge.requestScan()
+        let peer = ReconnectTestPeer()
+        bridge.attachAndConnect(peer, on: central, displayName: "soundcore Work")
+        clock.advance(by: 25)
+        #expect(central.cancelCalls == [peer.identifier])
+        #expect(bridge.reconnectState == .waitingBackoff(attempt: 0, delaySeconds: 1))
+        clock.advance(by: 1)
+        #expect(central.isScanning)
+        bridge.attachAndConnect(peer, on: central, displayName: "soundcore Work")
+        markPeerReady(peer, on: bridge, central: central)
+        clock.advance(by: 60)
+        #expect(bridge.reportedReady && clock.activeCount == 0)
+    }
+
     @Test("Unexpected mid-session disconnect schedules backoff reconnect and resets schedule after peerReady")
     func unexpectedDisconnectSchedulesBackoffAndResetsOnReady() {
         let peer = ReconnectTestPeer()
