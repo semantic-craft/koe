@@ -596,6 +596,16 @@ struct AccessibilityContractsTests {
         store.device.transferPhase = "reconnecting"
         let reconnecting = try await waitForAXNode(host: host, identifier: action(2))
         #expect(reconnecting.enabled == true)
+
+        let recovery = """
+        {"state":"正在重新连接","connected":false,"busy":true,"transferPhase":"reconnecting",
+         "files":[{"id":4,"title":"会议","durationMs":60000,"queued":true}]}
+        """
+        store.device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(recovery.utf8))
+        let waiting = try await waitForAXNode(host: host, identifier: action(4))
+        #expect(waiting.value == "queued")
+        let (_, nodes) = SelfProcessAXReader.snapshotWindows(pid: getpid())
+        #expect(!nodes.contains { $0.identifier == KoeAccessibilityID.Capture.connectBeanButton })
     }
 
     @MainActor

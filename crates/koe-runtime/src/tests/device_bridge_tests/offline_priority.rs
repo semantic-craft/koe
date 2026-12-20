@@ -53,6 +53,7 @@ fn send_audio(rt: &mut KoeRuntime, sk: &[u8; 32], fid: u32, start: u32, end: u32
 }
 
 fn background(rt: &mut KoeRuntime) -> [u8; 32] {
+    rt.device.test_session_mut().reconnect_on_busy = true;
     let sk = connect_simulated_bean(rt, "bean", NOW);
     catalog(rt, &[LONG]);
     assert_eq!(pulls(rt), [(LONG, 0)]);
@@ -295,22 +296,23 @@ fn full_queue_rejects_only_new_ids_and_skips_completed_entries() {
     catalog(&mut rt, &[FIRST]);
     assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
     send_audio(&mut rt, &sk, FIRST, 0, 40);
-    let ids: Vec<_> = (FIRST..=FIRST + 65).collect();
+    let ids: Vec<_> = (FIRST..=FIRST + 66).collect();
     for page in ids.chunks(10) {
         catalog(&mut rt, page);
     }
-    let current = FIRST + 65;
+    let current = FIRST + 66;
     assert_eq!(pulls(&mut rt), [(current, 0)]);
     download(&mut rt, current);
-    for &fid in &ids[..64] {
+    for &fid in &ids[..65] {
         download(&mut rt, fid);
     }
+    download(&mut rt, FIRST);
     let device = download(&mut rt, SECOND);
     assert_eq!(device["files"][0]["synced"], true);
     assert_eq!(device["files"][0]["queued"], false);
     assert_eq!(device["files"][1]["queued"], true);
     let rejected: Value = serde_json::from_str(&rt.dispatch_json(
-        &json!({"type":"device_download", "fileId": FIRST + 64}).to_string(),
+        &json!({"type":"device_download", "fileId": FIRST + 65}).to_string(),
         NOW,
     ))
     .unwrap();
@@ -334,4 +336,127 @@ fn download_all_grant_ends_at_link_loss_even_when_current_file_resumes() {
     catalog(&mut rt, &[OLD, OLD - 1]);
     send_audio(&mut rt, &sk, OLD, 0, 40);
     assert!(pulls(&mut rt).is_empty());
+}
+
+#[test]
+fn deleting_queued_record_cancels_pull_until_explicit_restore() {
+    use koe_engine::product::RecordOrigin;
+
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.commit(|w| {
+        w.insert_record("pending".into(), "Bean".into(), RecordOrigin::Bean, OLD, NOW, 400)
+    })
+    .unwrap();
+    let sk = connect_simulated_bean(&mut rt, "bean", NOW);
+    catalog(&mut rt, &[OLD, OLD - 1, OLD - 2]);
+    download(&mut rt, OLD - 1);
+    assert_eq!(pulls(&mut rt), [(OLD - 1, 0)]);
+    assert_eq!(download(&mut rt, OLD)["files"][0]["queued"], true);
+    let trash = command(&mut rt, json!({"type":"trash_record","recordId":"pending"}));
+    assert_eq!(trash["files"][0]["queued"], false);
+    command(&mut rt, json!({"type":"purge_record","recordId":"pending"}));
+    download(&mut rt, OLD - 2);
+    send_audio(&mut rt, &sk, OLD - 1, 0, 40);
+    assert_eq!(pulls(&mut rt), [(OLD - 2, 0)]);
+    assert!(rt.store.state().is_bean_file_purged(OLD));
+    download(&mut rt, OLD);
+    assert!(!rt.store.state().is_bean_file_purged(OLD));
+    send_audio(&mut rt, &sk, OLD - 2, 0, 40);
+    assert_eq!(pulls(&mut rt), [(OLD, 0)]);
+}
+
+#[test]
+fn dequeue_rechecks_purge_and_trash_even_without_catalog() {
+    use koe_engine::product::RecordOrigin;
+
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    connect_simulated_bean(&mut rt, "bean", NOW);
+    catalog(&mut rt, &[LONG]);
+    assert_eq!(pulls(&mut rt), [(LONG, 0)]);
+    catalog(&mut rt, &[LONG, FIRST, SECOND, OLD]);
+    for fid in [FIRST, SECOND, OLD] {
+        download(&mut rt, fid);
+    }
+    rt.commit(|w| {
+        w.record_purged_bean_file_id(FIRST);
+        w.insert_record("gone".into(), "Bean".into(), RecordOrigin::Bean, SECOND, NOW, 400)?;
+        w.trash_record("gone", NOW * 1000)
+    })
+    .unwrap();
+    interrupt(&mut rt);
+    connect_simulated_bean_raw(&mut rt, "new", NOW, 0);
+    assert_eq!(pulls(&mut rt), [(OLD, 0)]);
+}
+
+#[test]
+fn host_without_reconnect_finishes_background_before_manual_pull() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    rt.device.test_session_mut().reconnect_on_busy = false;
+    let sk = connect_simulated_bean(&mut rt, "bean", NOW);
+    catalog(&mut rt, &[LONG]);
+    assert_eq!(pulls(&mut rt), [(LONG, 0)]);
+    catalog(&mut rt, &[LONG, FIRST]);
+    let device = download(&mut rt, FIRST);
+    assert_eq!(device["transferPhase"], "pulling_offline");
+    assert_eq!(device["files"][1]["queued"], true);
+    send_audio(&mut rt, &sk, LONG, 0, 40);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+}
+
+#[test]
+fn manual_fifo_resumes_old_head_before_second_even_without_first_slice() {
+    for received in [0, 20] {
+        let dir = Sandbox::new();
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        let sk = connect_simulated_bean(&mut rt, "bean", NOW);
+        catalog(&mut rt, &[OLD, OLD - 1]);
+        download(&mut rt, OLD);
+        assert_eq!(pulls(&mut rt), [(OLD, 0)]);
+        if received > 0 {
+            send_audio(&mut rt, &sk, OLD, 0, received);
+        }
+        download(&mut rt, OLD - 1);
+        interrupt(&mut rt);
+        let sk = connect_simulated_bean_raw(&mut rt, "new", NOW, 0);
+        assert_eq!(pulls(&mut rt), [(OLD, received * 166)]);
+        assert_eq!(rt.device.test_session().transfer.expected_wire_bytes, 40 * 166);
+        send_audio(&mut rt, &sk, OLD, received, 40);
+        assert_eq!(pulls(&mut rt), [(OLD - 1, 0)]);
+    }
+}
+
+#[test]
+fn preemption_stays_visible_through_link_reset_and_handshake() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    background(&mut rt);
+    download(&mut rt, FIRST);
+    for (event, link) in [("disconnected", "bean"), ("connecting", "new"), ("ready", "new")] {
+        let device = command(&mut rt, json!({"type":"device_event","event":event,"connectionId":link}));
+        assert_eq!(device["connected"], false);
+        assert_eq!(device["transferPhase"], "reconnecting");
+        assert_eq!(device["transferErrorCode"], 0);
+        assert!(device["state"].as_str().unwrap().contains("重新连接"));
+        assert!(!device["statusDetail"].as_str().unwrap().contains("未连接"));
+    }
+}
+
+#[test]
+fn synced_request_does_not_interrupt_download_all_or_cancel_history() {
+    let dir = Sandbox::new();
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    let sk = connect_simulated_bean(&mut rt, "bean", NOW);
+    catalog(&mut rt, &[FIRST, OLD, OLD - 1]);
+    assert_eq!(pulls(&mut rt), [(FIRST, 0)]);
+    send_audio(&mut rt, &sk, FIRST, 0, 40);
+    command(&mut rt, json!({"type":"device_download_all"}));
+    assert_eq!(pulls(&mut rt), [(OLD, 0)]);
+    let device = download(&mut rt, FIRST);
+    assert_eq!(device["files"][0]["synced"], true);
+    assert_eq!(device["transferPhase"], "pulling_offline");
+    send_audio(&mut rt, &sk, OLD, 0, 40);
+    assert_eq!(pulls(&mut rt), [(OLD - 1, 0)]);
 }

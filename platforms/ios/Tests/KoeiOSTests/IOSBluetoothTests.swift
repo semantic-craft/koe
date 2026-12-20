@@ -129,6 +129,23 @@ final class IOSBluetoothTests: XCTestCase {
         }
     }
 
+    func testOfflineRecoveryHidesBothScanActions() async throws {
+        try await withHost { store, _ in
+            store.send(.deviceOpenGuide)
+            let guide = try XCTUnwrap(store.snapshot.device.guide)
+            let recovery = """
+            {"state":"正在重新连接","statusDetail":"连接后将继续取回离线录音。","connected":false,
+             "busy":true,"transferPhase":"reconnecting","files":[{"id":3,"title":"会议","durationMs":60000,"queued":true}]}
+            """
+            store.device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(recovery.utf8))
+            let recovering = IOSDeviceSheetView(store: store)
+            XCTAssertNil(recovering.disconnectedScanButton)
+            XCTAssertNil(recovering.guidePrimaryButton(guide))
+            XCTAssertTrue(try recovering.inspect().find(button: "连接引导").isDisabled())
+            XCTAssertNoThrow(try recovering.inspect().find(viewWithAccessibilityIdentifier: "transfer-progress"))
+        }
+    }
+
     func testD3200AdvertisementsAndPrimaryServiceChannels() throws {
         let fullService = CBUUID(string: "020CF5DA-0000-1000-8000-00805F9B34FB")
         let shortService = CBUUID(string: "F5DA")

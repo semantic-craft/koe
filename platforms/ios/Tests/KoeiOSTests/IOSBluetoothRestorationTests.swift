@@ -268,7 +268,7 @@ final class IOSBluetoothRestorationTests: XCTestCase {
     }
 
     func testBusyTransferRetriesKnownPeerThenUsesBoundedBackgroundScan() throws {
-        try withBridge { bridge, central, store in
+        try withBridge { bridge, central, _ in
             let peer = TestPeer(notifying: true)
             bridge.restoreCentralIfNeeded(restoreIdentifiers: [BluetoothBridge.iosRestoreIdentifier])
             bridge.stageRestoration(peripherals: [peer], scanServices: [])
@@ -280,8 +280,8 @@ final class IOSBluetoothRestorationTests: XCTestCase {
                 tick = action
                 return { tick = nil }
             }
-            var device = store.snapshot.device
-            device.transferPhase = "reconnecting"
+            let json = #"{"state":"已连接","connected":true,"busy":true,"transferPhase":"reconnecting","transferErrorCode":4}"#
+            let device = try JSONDecoder().decode(DeviceSnapshot.self, from: Data(json.utf8))
             bridge.syncWithRuntimeDevice(device)
             try XCTUnwrap(tick)()
             XCTAssertEqual(central.connections, [peer.identifier])

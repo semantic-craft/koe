@@ -196,8 +196,13 @@ struct BluetoothReconnectTests {
         #expect(resumed == .scanning(windowAttempt: 0) && resumeEffect == .startImmediate)
     }
 
+    private func connectedPull() throws -> DeviceSnapshot {
+        let json = #"{"state":"已连接","connected":true,"busy":true,"transferPhase":"reconnecting","transferErrorCode":4}"#
+        return try JSONDecoder().decode(DeviceSnapshot.self, from: Data(json.utf8))
+    }
+
     @Test("An offline recovery request resets the link once without issuing a stop")
-    func offlineRecoveryResetsLinkOnce() {
+    func offlineRecoveryResetsLinkOnce() throws {
         let peer = ReconnectTestPeer()
         let (store, bridge, central, clock, directory) = makeHarness(savedPeer: peer)
         defer {
@@ -208,7 +213,7 @@ struct BluetoothReconnectTests {
         bridge.centralStateDidChange(.poweredOn)
         markPeerReady(peer, on: bridge, central: central)
         let connections = central.connectCalls.count
-        var device = store.snapshot.device
+        var device = try connectedPull()
         device.transferPhase = "suspended"
         bridge.syncWithRuntimeDevice(device)
         #expect(bridge.reportedReady)
@@ -224,10 +229,19 @@ struct BluetoothReconnectTests {
         clock.advance(by: 1)
         #expect(central.connectCalls.count == connections + 1)
         #expect(central.connectCalls.last == peer.identifier)
+
+        markPeerReady(peer, on: bridge, central: central)
+        let handshake = """
+        {"phase":"handshaking","state":"正在重新连接","connected":false,"busy":true,
+         "transferPhase":"reconnecting","transferErrorCode":0}
+        """
+        bridge.syncWithRuntimeDevice(try JSONDecoder().decode(DeviceSnapshot.self, from: Data(handshake.utf8)))
+        #expect(bridge.reportedReady)
+        #expect(central.cancelCalls == [peer.identifier])
     }
 
     @Test("An unresponsive offline pull reconnect falls back to a scan of the bound recorder")
-    func offlineRecoveryRescansAfterTimeout() {
+    func offlineRecoveryRescansAfterTimeout() throws {
         let peer = ReconnectTestPeer()
         let (store, bridge, central, clock, directory) = makeHarness(savedPeer: peer)
         defer {
@@ -237,8 +251,7 @@ struct BluetoothReconnectTests {
         bridge.activateHost(allowsCoreBluetooth: true)
         bridge.centralStateDidChange(.poweredOn)
         markPeerReady(peer, on: bridge, central: central)
-        var device = store.snapshot.device
-        device.transferPhase = "reconnecting"
+        let device = try connectedPull()
         bridge.syncWithRuntimeDevice(device)
         clock.advance(by: 1)
         let attempts = central.connectCalls.count

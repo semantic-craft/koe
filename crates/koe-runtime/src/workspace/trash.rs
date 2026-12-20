@@ -100,6 +100,7 @@ impl KoeRuntime {
             });
             let purged_bean_ids = store.state().purged_bean_file_ids;
             self.device.retain_custody_receipts(purged_bean_ids);
+            self.device.discard_deleted_pulls(store);
             self.selection
                 .location
                 .record

@@ -217,6 +217,7 @@ struct IOSDeviceSheetView: View {
                     IOSPrimaryButton("连接引导", systemImage: "questionmark.circle", isPrimary: false) {
                         store.send(.deviceOpenGuide)
                     }
+                    .disabled(device.isReconnectingOffline)
                     .accessibilityIdentifier("device-guide-open")
                 }
             }
@@ -240,6 +241,7 @@ struct IOSDeviceSheetView: View {
     func guidePrimaryButton(_ guide: DeviceGuideSnapshot) -> IOSPrimaryButton? {
         switch guide.mode {
         case "connect_guide":
+            guard !store.device.isReconnectingOffline else { return nil }
             return IOSPrimaryButton(guide.primaryLabel) { store.bridgeActions.requestBleScan() }
         case "onboarding":
             return IOSPrimaryButton(guide.primaryLabel) { store.send(.deviceOnboardingNext) }

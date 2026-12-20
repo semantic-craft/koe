@@ -88,6 +88,7 @@ pub(crate) struct DeviceHub {
     manual_pull_durations: HashMap<u32, u32>,
     active_pull_is_manual: bool,
     resume_after_disconnect: bool,
+    preempting: bool,
     allow_historical_auto_pull: bool,
     throttle_ble_progress: bool,
     immediate_ble_change: bool,
@@ -170,6 +171,7 @@ impl DeviceHub {
     }
 
     pub(crate) fn clear_pull_requests(&mut self) {
+        self.preempting = false;
         self.manual_pull_queue.clear();
         self.manual_pull_durations.clear();
         self.active_pull_is_manual = false;
@@ -396,6 +398,7 @@ impl DeviceHub {
             self.clear_pull_requests();
         }
         if !self.session.is_offline_pull_suspended() {
+            self.preempting = false;
             self.resume_after_disconnect = false;
         }
         if self.session.active_offline_file_id().is_none() {
@@ -604,6 +607,7 @@ impl DeviceHub {
             manual_pull_durations: HashMap::new(),
             active_pull_is_manual: false,
             resume_after_disconnect: false,
+            preempting: false,
             allow_historical_auto_pull: false,
             throttle_ble_progress: true,
             immediate_ble_change: false,
@@ -778,6 +782,7 @@ impl DeviceHub {
         let Some(previous) = self.session.suspend_offline_pull_for_preemption() else {
             return false;
         };
+        self.preempting = true;
         self.auto_pull_attempted.remove(&previous);
         self.auto_pull_idle_key = None;
         true
@@ -796,9 +801,10 @@ impl DeviceHub {
         &mut self,
         file_id: u32,
         quitting: bool,
-        auto_connect: bool,
+        root: &Path,
+        store: &mut ProductStore,
         now: u64,
-        on_catalog_match: impl FnOnce(u32) -> Result<(), String>,
+        on_catalog_match: impl FnOnce(&mut ProductStore, u32) -> Result<(), String>,
     ) -> Result<(), String> {
         if !self.is_connected() {
             return Err("请先连接录音豆".into());
@@ -806,7 +812,6 @@ impl DeviceHub {
         if self.realtime_busy() {
             return Err("请等待当前录制结束".into());
         }
-        self.reset_failed_transfer_if_idle(quitting);
         let duration_ms = self
             .session
             .iter_catalog()
@@ -814,13 +819,17 @@ impl DeviceHub {
             .map(|v| v.duration_ms)
             .or_else(|| self.manual_pull_durations.get(&file_id).copied())
             .ok_or("设备上没有这条录音")?;
+        if self.is_device_file_synced(root, store, file_id) {
+            return Ok(());
+        }
+        self.reset_failed_transfer_if_idle(quitting);
         let active = self.session.active_offline_file_id();
         let promote = active == Some(file_id) && !self.session.offline_reconnect_pending();
         let queued = self.manual_pull_queue.contains(&file_id);
         if !promote && !queued && self.manual_pull_queue.len() >= MAX_MANUAL_PULL_QUEUE {
             return Err("取回队列已满，请稍后重试".into());
         }
-        on_catalog_match(file_id)?;
+        on_catalog_match(store, file_id)?;
         if promote {
             self.active_pull_is_manual = true;
         } else if !queued {
@@ -829,7 +838,10 @@ impl DeviceHub {
             } else {
                 self.manual_pull_queue.push_back(file_id);
                 self.manual_pull_durations.insert(file_id, duration_ms);
-                if !self.active_pull_is_manual && auto_connect && self.session.is_pulling_offline()
+                if !self.active_pull_is_manual
+                    && store.state().ble_auto_connect
+                    && self.session.reconnect_on_busy
+                    && self.session.is_pulling_offline()
                 {
                     self.preempt_background_pull();
                 }
@@ -982,7 +994,13 @@ impl DeviceHub {
         } else {
             0.0
         };
-        let transfer_phase = if device.offline_reconnect_pending() {
+        let restoring = !connected
+            && device.is_offline_pull_suspended()
+            && self.resume_after_disconnect
+            && !self.explicitly_disconnected
+            && store.state().ble_auto_connect
+            && (self.preempting || !self.manual_pull_queue.is_empty());
+        let transfer_phase = if device.offline_reconnect_pending() || restoring {
             "reconnecting"
         } else if device.is_offline_pull_suspended() {
             "suspended"
@@ -1016,8 +1034,12 @@ impl DeviceHub {
             };
         DeviceDto {
             phase: device_phase,
-            state: device_state,
-            status_detail,
+            state: if restoring { "正在重新连接" } else { device_state },
+            status_detail: if restoring {
+                "连接后将继续取回离线录音。".into()
+            } else {
+                status_detail
+            },
             connected,
             busy: device_busy,
             stopping: self.awaiting_stop,

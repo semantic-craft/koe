@@ -845,13 +845,13 @@ fn mode_picker_projects_phone_handoff_and_offline_resume_guidance() {
 
     runtime.ingest_ble_chunk(&catalog_1b0e_rx(901, 20, NOW as u32 + 1), NOW + 1);
     let _ = runtime.drain_outbound_ble_frames();
-    complete_offline_pull(&mut runtime, &session_key, 901, NOW + 1);
 
     let pulling = dispatch_ok(
         &mut runtime,
         json!({"type": "device_download", "fileId": 901}),
         NOW + 2,
     );
+    assert_eq!(pulling["device"]["transferPhase"], "pulling_offline");
     assert_eq!(pulling["workspaces"]["picker"]["canReleaseToPhone"], true);
     assert_eq!(
         pulling["workspaces"]["picker"]["guidanceText"],
@@ -903,8 +903,7 @@ fn device_release_allows_offline_pull_but_protects_recording_and_syncs_preferenc
     );
     assert_eq!(scanning["workspaces"]["picker"]["beanBadgeTone"], "warning");
 
-    let session_key =
-        connect_bean_with_session_key(&mut runtime, "c-guard", "soundcore Work (63:9D)", NOW);
+    connect_bean(&mut runtime, "c-guard", "soundcore Work (63:9D)", NOW);
     assert_eq!(
         runtime.snapshot(NOW)["workspaces"]["picker"]["beanBadgeTone"],
         "success"
@@ -917,13 +916,13 @@ fn device_release_allows_offline_pull_but_protects_recording_and_syncs_preferenc
     );
     runtime.ingest_ble_chunk(&catalog_1b0e_rx(902, 20, NOW as u32 + 1), NOW + 1);
     let _ = runtime.drain_outbound_ble_frames();
-    complete_offline_pull(&mut runtime, &session_key, 902, NOW + 1);
 
     let pulling = dispatch_ok(
         &mut runtime,
         json!({"type": "device_download", "fileId": 902}),
         NOW + 2,
     );
+    assert_eq!(pulling["device"]["transferPhase"], "pulling_offline");
     assert_eq!(pulling["workspaces"]["picker"]["canReleaseToPhone"], true);
     let handoff = dispatch_ok(&mut runtime, json!({"type": "device_release"}), NOW + 2);
     assert_eq!(handoff["device"]["connected"], false);
@@ -995,8 +994,7 @@ fn disable_auto_connect_and_release_during_offline_pull_but_not_recording() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
 
-    let session_key =
-        connect_bean_with_session_key(&mut runtime, "c-guard2", "soundcore Work (63:9D)", NOW);
+    connect_bean(&mut runtime, "c-guard2", "soundcore Work (63:9D)", NOW);
     dispatch_ok(
         &mut runtime,
         json!({"type": "select_capture_source", "source": "bean"}),
@@ -1004,7 +1002,6 @@ fn disable_auto_connect_and_release_during_offline_pull_but_not_recording() {
     );
     runtime.ingest_ble_chunk(&catalog_1b0e_rx(903, 20, NOW as u32 + 1), NOW + 1);
     let _ = runtime.drain_outbound_ble_frames();
-    complete_offline_pull(&mut runtime, &session_key, 903, NOW + 1);
 
     dispatch_ok(
         &mut runtime,

@@ -320,6 +320,10 @@ impl AudioInventoryCache {
     }
 }
 
+fn within_cutoff(file_id: u32, cutoff: Option<u64>) -> bool {
+    !is_synced_epoch_file_id(file_id) || cutoff.is_none_or(|limit| u64::from(file_id) >= limit)
+}
+
 struct PullCandidate {
     file_id: u32,
     duration_ms: u32,
@@ -336,7 +340,6 @@ impl PullCandidate {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct AutoPullIdleKey {
-    auto_sync_cutoff_epoch_sec: Option<u64>,
     allow_historical_auto_pull: bool,
     catalog_len: usize,
     catalog_hash: u64,
@@ -587,7 +590,8 @@ impl DeviceHub {
                 catalog_hash,
                 u64::from(entry.end_time.unwrap_or(0))
                     | (u64::from(entry.end_time.is_some()) << 32)
-                    | (u64::from(self.session.has_disk_custody(entry.file_id)) << 33),
+                    | (u64::from(self.session.has_disk_custody(entry.file_id)) << 33)
+                    | (u64::from(within_cutoff(entry.file_id, auto_sync_cutoff_epoch_sec)) << 34),
             );
         }
         let mut evicted_hash = FNV_OFFSET;
@@ -612,7 +616,6 @@ impl DeviceHub {
         let (inventory_revision, staging_revision, fast_lane_streak) =
             self.audio_inventory_cache.queue_revisions();
         AutoPullIdleKey {
-            auto_sync_cutoff_epoch_sec,
             allow_historical_auto_pull: self.allow_historical_auto_pull,
             catalog_len,
             catalog_hash,
@@ -829,6 +832,28 @@ impl DeviceHub {
         .map_err(|e| format!("无法解码原始录音：{e}"))
     }
 
+    fn bean_file_deleted(store: &ProductStore, fid: u32) -> bool {
+        if store.state().is_bean_file_purged(fid) {
+            return true;
+        }
+        if !store.state().has_trashed_records {
+            return false;
+        }
+        let mut matching = store
+            .query_headers(RecordQuery::All)
+            .into_iter()
+            .filter(|r| r.origin() == RecordOrigin::Bean && r.file_id() == fid)
+            .peekable();
+        matching.peek().is_some() && matching.all(RecordHeader::is_trashed)
+    }
+
+    pub(crate) fn discard_deleted_pulls(&mut self, store: &ProductStore) {
+        self.manual_pull_durations
+            .retain(|&fid, _| !Self::bean_file_deleted(store, fid));
+        self.manual_pull_queue
+            .retain(|fid| self.manual_pull_durations.contains_key(fid));
+    }
+
     pub(crate) fn retain_custody_receipts(&mut self, purged_bean_ids: &BTreeSet<u32>) {
         if !purged_bean_ids.is_empty() {
             self.auto_pull_idle_key = None;
@@ -996,14 +1021,38 @@ impl DeviceHub {
     // A generated task can cite a preview and pin its incomplete text.
     // Wait for this recording's catalog check and transfer before batch work.
     pub(crate) fn awaiting_bean_original(&self, store: &ProductStore, id: &str) -> bool {
-        id.starts_with("live-") && store.record_header(id).is_some_and(|r| {
-            r.origin() == RecordOrigin::Bean
-                && is_synced_epoch_file_id(r.file_id())
-                && !r.is_all_day_grouped()
-                && (self.session.is_file_in_flight(r.file_id())
-                    || (self.session.is_catalog_loading()
-                        && !self.session.has_disk_custody(r.file_id())))
-        })
+        let Some(record) = store.record_header(id).filter(|_| id.starts_with("live-")) else {
+            return false;
+        };
+        let fid = record.file_id();
+        if record.origin() != RecordOrigin::Bean
+            || !is_synced_epoch_file_id(fid)
+            || record.is_all_day_grouped()
+            || record.is_trashed()
+            || store.state().is_bean_file_purged(fid)
+        {
+            return false;
+        }
+        let recovering = self.resume_after_disconnect
+            && store.state().ble_auto_connect
+            && !self.explicitly_disconnected;
+        if !self.is_connected() && !recovering {
+            return false;
+        }
+        if self.session.is_file_in_flight(fid) {
+            return true;
+        }
+        if self.session.has_disk_custody(fid) {
+            return false;
+        }
+        // A manual pull may temporarily own the link while this preview still needs its original.
+        self.session.is_catalog_loading()
+            || (!record.is_archived()
+                && self.session.transfer.phase != TransferPhaseTag::Failed
+                && (!self.auto_pull_attempted.contains(&fid) || self.manual_pull_queue.contains(&fid))
+                && self.session.iter_catalog().any(|file| {
+                    file.file_id == fid && u64::from(file.duration_ms) > record.duration_ms()
+                }))
     }
 
     pub(crate) fn adopt_pending_catalog_for_salvage(&mut self, file_id: u32) {
@@ -1271,16 +1320,29 @@ impl DeviceHub {
             self.auto_pull_idle_key = None;
             self.active_pull_is_manual = false;
             self.resume_after_disconnect = false;
+            self.preempting = false;
         }
+    }
+
+    fn resume_suspended_pull(&mut self) -> bool {
+        let Some(frame) = self.session.resume_offline_pull() else {
+            return false;
+        };
+        self.resume_after_disconnect = false;
+        self.preempting = false;
+        self.outbound.push(frame);
+        self.auto_pull_idle_key = None;
+        true
     }
 
     fn start_queued_pull(&mut self, root: &Path, store: &ProductStore, now: u64) -> bool {
         while let Some(fid) = self.manual_pull_queue.pop_front() {
-            let synced = self.is_device_file_synced(root, store, fid);
+            let skip = Self::bean_file_deleted(store, fid)
+                || self.is_device_file_synced(root, store, fid);
             let Some(duration_ms) = self.manual_pull_durations.remove(&fid) else {
                 continue;
             };
-            if !synced {
+            if !skip {
                 self.clear_suspended_pull();
                 self.begin_manual_pull(fid, duration_ms, now);
                 return true;
@@ -1318,6 +1380,10 @@ impl DeviceHub {
         if suspended && !self.resume_after_disconnect {
             return (false, None);
         }
+        // The interrupted manual head still owns its duration and checkpoint, even at offset zero.
+        if suspended && self.active_pull_is_manual {
+            return (self.resume_suspended_pull(), None);
+        }
         // P0 uses the duration captured at click time, even before catalog page one.
         if !pulling && !quitting && self.start_queued_pull(root, store, now) {
             return (true, None);
@@ -1332,6 +1398,7 @@ impl DeviceHub {
             // Catalog updates invalidate the key in accept(). Appending slices
             // must not scan the whole library on every BLE notification.
             if self.active_pull_is_manual
+                || !self.session.reconnect_on_busy
                 || !store.state().ble_auto_connect
                 || self.auto_pull_idle_key.is_some_and(|key| {
                     key.transfer_file_id == transfer.file_id
@@ -1397,6 +1464,7 @@ impl DeviceHub {
                 .and_then(|fid| index.get(&fid))
                 .is_some_and(|c| short_preview(c.file));
         let mut candidates = Vec::new();
+        let mut staged_ids = None;
         for entry in self.session.iter_catalog() {
             let file_id = entry.file_id;
             if Some(file_id) == in_flight
@@ -1428,17 +1496,24 @@ impl DeviceHub {
             {
                 continue;
             }
+            let expired = !self.allow_historical_auto_pull
+                && !quitting
+                && !short_preview
+                && !within_cutoff(file_id, auto_sync_cutoff_epoch_sec);
+            if expired {
+                // One directory listing avoids probing every old recording for a checkpoint.
+                let ids = staged_ids.get_or_insert_with(|| {
+                    staging.as_ref().map_or_else(BTreeSet::new, |s| s.part_ids())
+                });
+                if !ids.contains(&file_id) {
+                    continue;
+                }
+            }
             let staged_slices = staging
                 .as_ref()
                 .and_then(|s| s.load(file_id).ok().flatten())
                 .map_or(0, |m| m.received_slices);
-            if !self.allow_historical_auto_pull
-                && !quitting
-                && !short_preview
-                && staged_slices == 0
-                && is_synced_epoch_file_id(file_id)
-                && auto_sync_cutoff_epoch_sec.is_some_and(|cutoff| u64::from(file_id) < cutoff)
-            {
+            if expired && staged_slices == 0 {
                 continue;
             }
             candidates.push(PullCandidate {
@@ -1472,13 +1547,7 @@ impl DeviceHub {
             return (true, skip_error);
         }
         if suspended {
-            if let Some(frame) = self.session.resume_offline_pull() {
-                self.resume_after_disconnect = false;
-                self.outbound.push(frame);
-                self.auto_pull_idle_key = None;
-                return (true, None);
-            }
-            return (false, None);
+            return (self.resume_suspended_pull(), None);
         }
         self.allow_historical_auto_pull = false;
         if inventory.is_some() && self.audio_inventory_cache.is_cacheable() {

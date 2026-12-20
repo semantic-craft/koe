@@ -625,12 +625,11 @@ impl KoeRuntime {
             HostIntent::DeviceDownload { file_id } => {
                 let quitting = self.is_quitting();
                 let eff_now = self.effective_now_sec(now);
-                let auto_connect = self.store.state().ble_auto_connect;
                 let store = &mut self.store;
                 let processing = &mut self.processing;
                 let retention = &mut self.retention;
                 let root = &self.root;
-                self.device.download_ble_file(file_id, quitting, auto_connect, eff_now, |fid| {
+                self.device.download_ble_file(file_id, quitting, root, store, eff_now, |store, fid| {
                     if store.state().is_bean_file_purged(fid) {
                         store
                             .transact_meta_and_items(|w| {

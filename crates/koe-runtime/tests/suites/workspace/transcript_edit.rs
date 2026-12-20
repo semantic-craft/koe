@@ -749,7 +749,9 @@ fn custody_guards_reject_edits_across_trash_archive_mic_ble_and_cloud_transcript
     connect_bean(&mut runtime, "ble-edit-guard", NOW);
     dispatch_ok(&mut runtime, json!({"type": "device_start"}), NOW);
     runtime.drain_outbound_ble_frames();
-    runtime.ingest_ble_chunk(&unencrypted_file_head_rx(711, 0xFFFF_FFFF), NOW);
+    // A synced epoch ID lets the device supply a longer original after live capture.
+    let fid = NOW as u32;
+    runtime.ingest_ble_chunk(&unencrypted_file_head_rx(fid, 0xFFFF_FFFF), NOW);
     runtime.ingest_ble_chunk(&slices_rx(0..1), NOW);
     let live_id = runtime.snapshot(NOW)["device"]["liveRecordId"]
         .as_str()
@@ -773,12 +775,13 @@ fn custody_guards_reject_edits_across_trash_archive_mic_ble_and_cloud_transcript
 
     runtime.ingest_ble_chunk(&rx_frame(0x18, 0x82, &[0]), NOW + 1);
     runtime.poll_timers(2_000, NOW + 3);
-    runtime.ingest_ble_chunk(&catalog_1b0e_rx(711, 40, NOW as u32 + 1), NOW + 3);
-    dispatch_ok(
+    runtime.ingest_ble_chunk(&catalog_1b0e_rx(fid, 2_000, fid + 2), NOW + 3);
+    let pulling = dispatch_ok(
         &mut runtime,
-        json!({"type": "device_download", "fileId": 711}),
+        json!({"type": "device_download", "fileId": fid}),
         NOW + 3,
     );
+    assert_eq!(pulling["device"]["transferPhase"], "pulling_offline");
     let pulling_selected = dispatch_ok(
         &mut runtime,
         json!({"type": "select_record", "recordId": live_id}),
