@@ -24,7 +24,7 @@ jobs:
       android: ${{ steps.filter.outputs.android }}
       scripts: ${{ steps.filter.outputs.scripts }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
       - id: filter
@@ -94,7 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
       - name: Ensure native build tools
@@ -125,7 +125,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: Swatinem/rust-cache@v2
         with:
           prefix-key: macos-host
@@ -167,7 +167,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Ensure swiftlint
         run: |
           export PATH="/opt/homebrew/bin:$PATH"
@@ -183,7 +183,56 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - name: Cache xcodegen
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/koe-xcodegen-2.49.1
+          key: xcodegen-2.49.1-${{ runner.os }}-${{ runner.arch }}
+      - name: Ensure xcodegen
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:$PATH"
+          if command -v xcodegen >/dev/null 2>&1; then
+            xcodegen --version
+            exit 0
+          fi
+          XCODEGEN_VERSION="2.49.1"
+          XCODEGEN_SHA256="85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
+          XCODEGEN_DIR="$RUNNER_TEMP/koe-xcodegen-$XCODEGEN_VERSION"
+          if [[ ! -x "$XCODEGEN_DIR/bin/xcodegen" || ! -d "$XCODEGEN_DIR/share/xcodegen" ]]; then
+            TMP_DIR="$(mktemp -d "$RUNNER_TEMP/koe-xcodegen-dl.XXXXXX")"
+            trap 'rm -rf "${TMP_DIR:-}"' EXIT
+            ARCHIVE="$TMP_DIR/xcodegen.zip"
+            curl -fsSL --retry 3 --retry-delay 2 -o "$ARCHIVE" \
+              "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+            printf '%s  %s\n' "$XCODEGEN_SHA256" "$ARCHIVE" | shasum -a 256 -c -
+            unzip -q "$ARCHIVE" -d "$TMP_DIR/extracted"
+            rm -rf "$XCODEGEN_DIR"
+            mkdir -p "$XCODEGEN_DIR"
+            mv "$TMP_DIR/extracted/xcodegen/bin" "$XCODEGEN_DIR/bin"
+            mv "$TMP_DIR/extracted/xcodegen/share" "$XCODEGEN_DIR/share"
+            chmod +x "$XCODEGEN_DIR/bin/xcodegen"
+          fi
+          echo "$XCODEGEN_DIR/bin" >> "$GITHUB_PATH"
+          export PATH="$XCODEGEN_DIR/bin:$PATH"
+          xcodegen --version
+      - name: Ensure iOS simulator Rust target
+        run: rustup target add aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: ios-simulator-dev
+          workspaces: |
+            . -> target/ios-cargo/simulator
+      - name: Cache iOS SwiftPM source packages
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/koe-ios-spm
+          key: ios-spm-${{ runner.os }}-${{ hashFiles('platforms/ios/project.yml') }}
+          restore-keys: |
+            ios-spm-${{ runner.os }}-
+      - name: Build iOS simulator native library
+        run: platforms/ios/build-native.sh --simulator --debug
       - name: Select and pre-boot iOS simulator
         run: |
           set -euo pipefail
@@ -232,55 +281,6 @@ jobs:
           if [[ "$SIM_STATE" != "Booted" ]]; then
             nohup xcrun simctl boot "$SIM_ID" >/tmp/koe-sim-boot.log 2>&1 </dev/null &
           fi
-      - name: Cache xcodegen
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/koe-xcodegen-2.49.1
-          key: xcodegen-2.49.1-${{ runner.os }}-${{ runner.arch }}
-      - name: Ensure xcodegen
-        run: |
-          set -euo pipefail
-          export PATH="/opt/homebrew/bin:$PATH"
-          if command -v xcodegen >/dev/null 2>&1; then
-            xcodegen --version
-            exit 0
-          fi
-          XCODEGEN_VERSION="2.49.1"
-          XCODEGEN_SHA256="85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
-          XCODEGEN_DIR="$RUNNER_TEMP/koe-xcodegen-$XCODEGEN_VERSION"
-          if [[ ! -x "$XCODEGEN_DIR/bin/xcodegen" || ! -d "$XCODEGEN_DIR/share/xcodegen" ]]; then
-            TMP_DIR="$(mktemp -d "$RUNNER_TEMP/koe-xcodegen-dl.XXXXXX")"
-            trap 'rm -rf "${TMP_DIR:-}"' EXIT
-            ARCHIVE="$TMP_DIR/xcodegen.zip"
-            curl -fsSL --retry 3 --retry-delay 2 -o "$ARCHIVE" \
-              "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
-            printf '%s  %s\n' "$XCODEGEN_SHA256" "$ARCHIVE" | shasum -a 256 -c -
-            unzip -q "$ARCHIVE" -d "$TMP_DIR/extracted"
-            rm -rf "$XCODEGEN_DIR"
-            mkdir -p "$XCODEGEN_DIR"
-            mv "$TMP_DIR/extracted/xcodegen/bin" "$XCODEGEN_DIR/bin"
-            mv "$TMP_DIR/extracted/xcodegen/share" "$XCODEGEN_DIR/share"
-            chmod +x "$XCODEGEN_DIR/bin/xcodegen"
-          fi
-          echo "$XCODEGEN_DIR/bin" >> "$GITHUB_PATH"
-          export PATH="$XCODEGEN_DIR/bin:$PATH"
-          xcodegen --version
-      - name: Ensure iOS simulator Rust target
-        run: rustup target add aarch64-apple-ios-sim
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: ios-simulator-dev
-          workspaces: |
-            . -> target/ios-cargo/simulator
-      - name: Cache iOS SwiftPM source packages
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/koe-ios-spm
-          key: ios-spm-${{ runner.os }}-${{ hashFiles('platforms/ios/project.yml') }}
-          restore-keys: |
-            ios-spm-${{ runner.os }}-
-      - name: Build iOS simulator native library
-        run: platforms/ios/build-native.sh --simulator --debug
       - name: Generate Xcode project
         run: |
           export PATH="/opt/homebrew/bin:$PATH"
@@ -325,8 +325,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
@@ -389,7 +389,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: ShellCheck shell scripts
         run: |
           if ! command -v shellcheck >/dev/null 2>&1; then

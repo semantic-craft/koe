@@ -48,7 +48,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Resolve release tag and version
         id: meta
@@ -104,7 +104,7 @@ jobs:
             echo "apk_name=Koe-${version}-android-arm64.apk"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"
@@ -198,7 +198,7 @@ jobs:
           (cd dist && sha256sum "$APK_NAME" > "${APK_NAME}.sha256")
           cat "dist/${APK_NAME}.sha256"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ steps.meta.outputs.apk_name }}
           path: |
