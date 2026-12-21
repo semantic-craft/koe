@@ -123,7 +123,8 @@ BUILT_LIB="$CARGO_TARGET_DIR/$RUST_TARGET/$CARGO_PROFILE_DIR/libkoe_host_api.a"
 OUTPUT_DIR="$REPO_ROOT/target/ios/$VARIANT"
 mkdir -p "$OUTPUT_DIR"
 OUTPUT_LIB="$OUTPUT_DIR/libkoe_host_api.a"
-cp "$BUILT_LIB" "$OUTPUT_LIB"
+rm -f "$OUTPUT_LIB"
+cp -c "$BUILT_LIB" "$OUTPUT_LIB" 2>/dev/null || cp "$BUILT_LIB" "$OUTPUT_LIB"
 
 LIPO_INFO="$(lipo -info "$OUTPUT_LIB")"
 grep -Eq '\barm64\b' <<< "$LIPO_INFO" || die "expected arm64 slice in $OUTPUT_LIB, got: $LIPO_INFO"
@@ -151,12 +152,19 @@ REQUIRED_SYMBOLS=(
 )
 
 # Skip embedded LLVM bitcode so newer rustc LLVM attributes do not trip Xcode's older Apple LLVM nm.
-EXPORTED_SYMBOLS="$(nm -gU --no-llvm-bc "$OUTPUT_LIB" | awk 'NF == 3 { print $3 }')"
-for sym in "${REQUIRED_SYMBOLS[@]}"; do
-  if ! grep -Fxq "$sym" <<< "$EXPORTED_SYMBOLS"; then
-    die "$OUTPUT_LIB: missing exported symbol '$sym'"
-  fi
-done
+missing_symbol="$(nm -gU --no-llvm-bc "$OUTPUT_LIB" | awk -v required="${REQUIRED_SYMBOLS[*]}" '
+  NF == 3 && $3 ~ /^_koe_host_/ { seen[$3] = 1 }
+  END {
+    n = split(required, symbols)
+    for (i = 1; i <= n; i++) {
+      if (!(symbols[i] in seen)) {
+        print symbols[i]
+        break
+      }
+    }
+  }
+')"
+[[ -z "$missing_symbol" ]] || die "$OUTPUT_LIB: missing exported symbol '$missing_symbol'"
 
 printf 'ios build-native passed: variant=%s profile=%s target=%s lib=%s (%d symbols, arm64)\n' \
   "$VARIANT" "$CARGO_PROFILE" "$RUST_TARGET" "$OUTPUT_LIB" "${#REQUIRED_SYMBOLS[@]}"
