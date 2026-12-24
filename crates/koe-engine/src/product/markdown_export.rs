@@ -128,6 +128,17 @@ fn render_record(
     }
 
     if let Some(minutes) = &record.aggregate.minutes {
+        if sources.is_some() {
+            let title = clean_ai_text(&minutes.title, options.include_sources);
+            if !title.is_empty()
+                && title != sanitize_middle_dots(record.title.trim())
+                && !minutes.topics.iter().any(|topic| {
+                    clean_ai_text(&topic.title, options.include_sources) == title
+                })
+            {
+                out.push_str(&format!("### {title}\n\n"));
+            }
+        }
         let overview = clean_ai_text(&minutes.overview, options.include_sources);
         if !overview.is_empty() {
             out.push_str(&format!("{overview}\n\n"));
@@ -158,12 +169,34 @@ fn render_record(
             }
             out.push('\n');
         }
+        if sources.is_some() && !minutes.questions.is_empty() {
+            let mut seen = BTreeSet::new();
+            for topic in &minutes.topics {
+                seen.insert(topic.title.trim());
+                seen.insert(topic.summary.trim());
+                seen.extend(topic.points.iter().map(|point| point.claim.trim()));
+            }
+            let mut questions = String::new();
+            for question in &minutes.questions {
+                if seen.insert(question.claim.trim()) {
+                    let claim = clean_ai_text(&question.claim, options.include_sources);
+                    let cites = format_citations(&question.citations, options.include_sources);
+                    questions.push_str(&format!("- {claim}{cites}\n"));
+                }
+            }
+            if !questions.is_empty() {
+                out.push_str(&format!("### 未决问题\n\n{questions}\n"));
+            }
+        }
     }
 
     if !matching_items.is_empty() {
         out.push_str("### 待办与记忆\n\n");
         for (item, item_seg_ids) in matching_items {
+            let proposed = sources.is_some() && item.review == ReviewState::Proposed;
             let kind_label = match item.kind {
+                ItemKind::Task if proposed => "待确认",
+                ItemKind::Memory if proposed => "记忆待确认",
                 ItemKind::Task => "待办",
                 ItemKind::Memory => "记忆",
             };

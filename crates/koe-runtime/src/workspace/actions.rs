@@ -168,13 +168,8 @@ impl KoeRuntime {
         .map_err(|e| e.to_string())?
         .ok_or("记录不存在")?;
 
+        let title = header.title().to_owned();
         // Only an intact short recording can keep its original local minutes.
-        let title = edition
-            .as_ref()
-            .map(|minutes| minutes.title.trim())
-            .filter(|title| !title.is_empty())
-            .unwrap_or(header.title())
-            .to_owned();
         if edition.is_some() || header.is_minutes_stale() || read.members.source_duration_ms > 600_000 {
             read.aggregate.minutes = edition;
         }

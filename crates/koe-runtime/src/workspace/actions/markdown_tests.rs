@@ -1,5 +1,5 @@
 use crate::KoeRuntime;
-use koe_engine::product::{AnalysisStage, ItemKind, RecordOrigin};
+use koe_engine::product::{AnalysisStage, ItemKind, RecordOrigin, ReviewDecision};
 use serde_json::json;
 use std::{fs, path::PathBuf};
 
@@ -11,7 +11,7 @@ impl Drop for Sandbox {
     }
 }
 
-fn fixture(name: &str) -> (Sandbox, KoeRuntime) {
+fn fixture(name: &str, ai_title: &str) -> (Sandbox, KoeRuntime) {
     let dir =
         Sandbox(std::env::temp_dir().join(format!("koe-markdown-{}-{name}", std::process::id())));
     fs::create_dir(&dir.0).unwrap();
@@ -19,7 +19,10 @@ fn fixture(name: &str) -> (Sandbox, KoeRuntime) {
     use koe_engine::product::RecordMode;
 
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
-    let parts = [("head", 0, "先整理表格"), ("tail", 5000, "再发给同事")];
+    let parts = [
+        ("head", 0, "先整理表格。谁来整理？"),
+        ("tail", 5000, "再发给同事。发给谁？怎么发？"),
+    ];
     let membership = VoiceNoteMembers::new(
         "batch".into(),
         10_000,
@@ -58,9 +61,14 @@ fn fixture(name: &str) -> (Sandbox, KoeRuntime) {
         .unwrap()
         .unwrap();
     let raw = json!({
-        "schemaVersion": 2, "title":"表格", "overview":"整理表格再发给同事",
-        "topics":[{"text":"表格","summary":"再发给同事","sources":["S2"]}],
-        "decisions":[], "questions":[], "terms":[], "reviewItems":[],
+        "schemaVersion": 2, "title":ai_title, "overview":"整理表格再发给同事",
+        "topics":[{"text":"表格","summary":"再发给同事","sources":["S2"],
+                   "points":[{"text":"怎么发？","sources":["S2"]}]}],
+        "decisions":[], "questions":[
+            {"text":"谁来整理？","sources":["S1"]},
+            {"text":"发给谁？","sources":["S2"]},
+            {"text":"怎么发？","sources":["S2"]}
+        ], "terms":[], "reviewItems":[],
         "actions":[{"text":"再发给同事","sources":["S2"]}]
     });
     let minutes =
@@ -81,6 +89,7 @@ fn fixture(name: &str) -> (Sandbox, KoeRuntime) {
         .unwrap();
     runtime
         .commit(|w| {
+            w.rename_record("head", "表格整理与发送")?;
             w.propose_item(ItemKind::Memory, "人工补记", vec![sources[1].clone()])?;
             w.insert_record(
                 "solo".into(),
@@ -94,12 +103,14 @@ fn fixture(name: &str) -> (Sandbox, KoeRuntime) {
             Ok(())
         })
         .unwrap();
-    (dir, runtime)
+    drop(runtime);
+    let reopened = KoeRuntime::open(&dir.0).unwrap();
+    (dir, reopened)
 }
 
 #[test]
 fn single_export_follows_alias_and_keeps_local_sources() {
-    let (dir, mut runtime) = fixture("single");
+    let (dir, mut runtime) = fixture("single", "表格");
     let path = dir.0.join("export.md");
     let mut export = |id, analysis, sources| {
         runtime
@@ -109,7 +120,10 @@ fn single_export_follows_alias_and_keeps_local_sources() {
     };
     let note = export("head", true, true);
     assert_eq!(note, export("tail", true, true));
-    assert!(note.starts_with("# 表格\n"), "{note}");
+    assert!(note.starts_with("# 表格整理与发送\n"), "{note}");
+    assert_eq!(note.matches("### 表格").count(), 1);
+    assert!(note.contains("[记忆待确认] 人工补记 [S2]"));
+    assert!(note.contains("### 表格 [S2]"));
     assert!(note.find("先整理表格").unwrap() < note.find("再发给同事").unwrap());
     for expected in ["整理表格再发给同事", "人工补记 [S2]", "head#S1", "tail#S1"] {
         assert!(note.contains(expected), "{note}");
@@ -119,13 +133,14 @@ fn single_export_follows_alias_and_keeps_local_sources() {
         assert!(!plain.contains(hidden));
     }
     let raw = export("tail", false, true);
+    assert!(raw.starts_with("# 表格整理与发送\n"));
     assert!(raw.contains("先整理表格") && raw.contains("tail#S1"));
     assert!(!raw.contains("整理表格再发给同事") && !raw.contains("人工补记"));
 }
 
 #[test]
 fn batch_exports_once_and_keeps_unassociated_records() {
-    let (dir, mut runtime) = fixture("batch");
+    let (dir, mut runtime) = fixture("batch", "表格");
     let target = dir.0.join("batch");
     fs::create_dir(&target).unwrap();
     runtime
@@ -144,13 +159,14 @@ fn batch_exports_once_and_keeps_unassociated_records() {
     assert!(files
         .iter()
         .any(|s| s.contains("单独一条") && !s.contains("先整理表格")));
-    let note = fs::read_to_string(target.join("表格.md")).unwrap();
+    let note = fs::read_to_string(target.join("表格整理与发送.md")).unwrap();
+    assert!(note.starts_with("# 表格整理与发送\n") && note.contains("### 表格 [S2]"));
     assert!(note.contains("先整理表格") && note.contains("再发给同事"));
 }
 
 #[test]
 fn edited_source_withdraws_old_edition() {
-    let (dir, mut runtime) = fixture("edited");
+    let (dir, mut runtime) = fixture("edited", "表格");
     runtime
         .commit(|w| {
             w.append_transcript("tail", "再等一等", 3000, 4000, "manual")?;
@@ -167,5 +183,70 @@ fn edited_source_withdraws_old_edition() {
         "{note}"
     );
     assert!(!note.contains("整理表格再发给同事"));
-    assert!(!note.contains("[待办] 再发给同事"));
+    assert!(!note.contains("### 表格") && !note.contains("### 未决问题"));
+    assert!(!note.contains("再发给同事 [S2]"));
+}
+
+#[test]
+fn keeps_distinct_analysis_title_and_open_questions_with_sources_once() {
+    let (dir, mut runtime) = fixture("questions", "表格分工");
+    let path = dir.0.join("questions.md");
+    for sources in [true, false] {
+        runtime
+            .export_workspace_markdown(Some("tail"), None, &path, true, sources)
+            .unwrap();
+        let note = fs::read_to_string(&path).unwrap();
+        let analysis = note.split_once("## AI 整理").unwrap().1;
+        assert!(analysis.contains("### 表格分工\n"), "{note}");
+        assert!(analysis.contains("### 未决问题"));
+        for (question, source) in [
+            ("谁来整理？", "[S1]"),
+            ("发给谁？", "[S2]"),
+            ("怎么发？", "[S2]"),
+        ] {
+            assert_eq!(analysis.matches(question).count(), 1, "{note}");
+            assert_eq!(analysis.contains(&format!("{question} {source}")), sources);
+        }
+    }
+    runtime
+        .export_workspace_markdown(Some("head"), None, &path, false, true)
+        .unwrap();
+    let raw = fs::read_to_string(path).unwrap();
+    assert!(!raw.contains("表格分工") && !raw.contains("### 未决问题"));
+}
+
+#[test]
+fn task_suggestions_keep_their_review_state() {
+    let (dir, mut runtime) = fixture("suggestions", "表格");
+    let path = dir.0.join("suggestions.md");
+    for (decision, expected) in [
+        (None, Some("[待确认] 再发给同事 [S2]")),
+        (Some(ReviewDecision::Accept), Some("[待办] 再发给同事 [S2]")),
+        (Some(ReviewDecision::Dismiss), None),
+    ] {
+        if let Some(decision) = decision {
+            runtime
+                .commit(|w| {
+                    let id = w
+                        .items()
+                        .values()
+                        .find(|item| item.kind == ItemKind::Task)
+                        .unwrap()
+                        .id
+                        .clone();
+                    w.review_item(&id, decision)
+                })
+                .unwrap();
+        }
+        runtime
+            .export_workspace_markdown(Some("head"), None, &path, true, true)
+            .unwrap();
+        let note = fs::read_to_string(&path).unwrap();
+        let items = note.split_once("### 待办与记忆").unwrap().1;
+        if let Some(label) = expected {
+            assert!(items.contains(label), "{items}");
+        } else {
+            assert!(!items.contains("再发给同事"));
+        }
+    }
 }
