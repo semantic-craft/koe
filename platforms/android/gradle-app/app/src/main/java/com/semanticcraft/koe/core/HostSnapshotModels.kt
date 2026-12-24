@@ -133,6 +133,7 @@ data class SourceSnapshot(
     val title: String,
     val quote: String,
     val startMs: Long = 0L,
+    val marksMs: List<Long> = emptyList(),
 ) {
     val id: String get() = "$recordId:$segmentId"
 }
@@ -154,6 +155,11 @@ data class SegmentSnapshot(
     val endMs: Long = 0L,
     val timed: Boolean? = null,
     val speaker: String? = null,
+    val recordId: String? = null,
+    val segmentId: String? = null,
+    val contentRevision: Long? = null,
+    val revision: Long? = null,
+    val marksMs: List<Long> = emptyList(),
 )
 
 @Serializable
@@ -334,6 +340,9 @@ data class RecordDetailSnapshot(
     val canEditTranscript: Boolean = false,
     val speakers: List<SpeakerSummarySnapshot> = emptyList(),
     val captureLanes: List<CaptureLaneDetailSnapshot> = emptyList(),
+    val inputVersion: Long? = null,
+    val contentRevision: Long? = null,
+    val unalignedMarksMs: List<Long> = emptyList(),
 ) {
     val modeLabel: String
         get() = (CaptureMode.fromRaw(mode ?: "quick_note") ?: CaptureMode.QUICK_NOTE).title

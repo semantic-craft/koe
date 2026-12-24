@@ -162,6 +162,7 @@ data class QuickNoteCardSnapshot(
     val summaryPreview: String? = null,
     val topics: List<QuickNoteTopicSnapshot> = emptyList(),
     val nextSteps: List<WorkspaceSourcedItemSnapshot> = emptyList(),
+    val inputVersion: Long? = null,
 )
 
 @Serializable
