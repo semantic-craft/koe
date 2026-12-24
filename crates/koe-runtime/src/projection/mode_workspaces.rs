@@ -144,21 +144,32 @@ impl KoeRuntime {
         let stored = self.store.state().items;
         items
             .for_day(&members)
-            .filter(|step| {
-                let Some(item) = stored.get(step.row.0.id) else {
-                    return false;
-                };
+            .filter_map(|step| {
+                let item = stored.get(step.row.0.id)?;
                 let points = match item.kind {
                     koe_engine::product::ItemKind::Task => &minutes.actions,
                     koe_engine::product::ItemKind::Memory => &minutes.decisions,
                 };
-                points.iter().any(|point| {
+                let point = points.iter().find(|point| {
                     point.claim == item.text
                         && point
                             .citations
                             .iter()
                             .map(|id| read.source(*id).map(|r| &r.source))
                             .eq(item.sources.iter().map(Some))
+                })?;
+                // This row also appears outside the note, where it keeps file-relative times.
+                let sources = point
+                    .citations
+                    .iter()
+                    .map(|id| self.reading_source(&read.aggregate.recording_id, *id, Some(read)))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(WorkspaceItemDto {
+                    kind: step.kind,
+                    row: super::Shared::new(super::SourcedItemRowDto {
+                        sources,
+                        ..*step.row.0
+                    }),
                 })
             })
             .collect()

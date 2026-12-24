@@ -26,7 +26,12 @@ fn record_hour(rt: &mut KoeRuntime, cuts: [u64; 4]) {
     rt.store
         .transact_voice_note(
             &["a", "b", "c"],
-            VoiceNoteMembers::new("reading".into(), 60 * MINUTE, members.clone(), vec![]),
+            VoiceNoteMembers::new(
+                "reading".into(),
+                60 * MINUTE,
+                members.clone(),
+                vec![50 * MINUTE + 1000, 50 * MINUTE + 3000],
+            ),
             |w| {
                 for member in members {
                     let id = &member.record_id;
@@ -103,7 +108,7 @@ fn tomorrow(rt: &mut KoeRuntime, cmd: Value) -> Value {
 
 #[test]
 fn same_hour_keeps_corrections_questions_and_chapters_across_physical_cuts() {
-    for cuts in [[0, 9, 27, 60], [0, 29, 46, 60]] {
+    for cuts in [[0, 29, 46, 60], [0, 9, 27, 60]] {
         let dir = TempDir::new("reading-hour");
         let mut rt = KoeRuntime::open(&dir.0).unwrap();
         configure_voice_test(&mut rt);
@@ -145,6 +150,22 @@ fn same_hour_keeps_corrections_questions_and_chapters_across_physical_cuts() {
 
         let topics = card["topics"].as_array().unwrap();
         assert_eq!(topics.len(), 3);
+        let last = &topics[0]["sources"][2];
+        let highlight = &snap["detail"]["highlights"][0];
+        assert_eq!(
+            highlight["marksMs"],
+            json!([50 * MINUTE + 1000, 50 * MINUTE + 3000])
+        );
+        for source in [
+            last,
+            &snap["detail"]["summary"][1]["sources"][2],
+            &actions[0]["sources"][0],
+            highlight,
+        ] {
+            assert_eq!(source["recordId"], "c");
+            assert_eq!(source["segmentId"], last["segmentId"]);
+            assert_eq!(source["startMs"], 50 * MINUTE);
+        }
         for (topic, indices) in topics.iter().zip([&[0, 2, 5][..], &[1, 4], &[3]]) {
             let sources = topic["sources"].as_array().unwrap();
             assert_eq!(sources.len(), indices.len());
@@ -158,6 +179,7 @@ fn same_hour_keeps_corrections_questions_and_chapters_across_physical_cuts() {
                 let record_id = ["a", "b", "c"][part];
                 assert_eq!(source["recordId"], record_id);
                 assert_eq!(source["quote"], line);
+                assert_eq!(source["startMs"], minute * MINUTE);
                 let opened = tomorrow(
                     &mut rt,
                     json!({

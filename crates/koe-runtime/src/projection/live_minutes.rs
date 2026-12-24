@@ -522,7 +522,11 @@ impl KoeRuntime {
     ) -> Option<SourceView> {
         if let Some(read) = read {
             let source = &read.source(segment)?.source;
-            return self.source_view(&source.record_id, source.segment_id);
+            // Keep the physical link, but display the same clock as the transcript and marks.
+            return Some(SourceView {
+                start_ms: read.aggregate.spine.get(segment)?.start_ms,
+                ..self.source_view(&source.record_id, source.segment_id)?
+            });
         }
         self.source_view(id, segment)
     }
