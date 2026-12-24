@@ -532,6 +532,9 @@ impl KoeRuntime {
             HostIntent::Transcribe { record_id } => self.start_transcription(&record_id)?,
             HostIntent::SetMeetingAudioPolicy { policy } => self.set_meeting_audio_policy(&policy)?,
             HostIntent::Summarize { record_id } => {
+                if !self.voice_note_members_ready(&record_id) {
+                    return Err("这篇录音还有缺段或片段未处理完成".into());
+                }
                 self.note_incomplete_transcription_before_summary(&record_id);
                 self.start_summary(&record_id)?;
             }

@@ -1970,6 +1970,49 @@ fn long_voice_note(split: bool, auto: Option<&str>) -> (TempDir, KoeRuntime) {
     (dir, rt)
 }
 
+fn card_can_summarize(rt: &mut KoeRuntime) -> bool {
+    let now = 1_800_000_010;
+    rt.dispatch_json(r#"{"type":"navigate","section":"notes"}"#, now);
+    let snapshot = rt.snapshot(now);
+    let card = &snapshot["workspaces"]["quickNote"]["cards"][0];
+    assert_eq!(card["id"], "a");
+    card["canSummarize"].as_bool().unwrap()
+}
+
+fn request_card_summary(rt: &mut KoeRuntime) -> bool {
+    let reply = rt.dispatch_json(r#"{"type":"summarize","recordId":"a"}"#, 1_800_000_010);
+    serde_json::from_str::<serde_json::Value>(&reply).unwrap()["error"].is_null()
+}
+
+#[test]
+fn long_voice_note_card_waits_for_other_member() {
+    let (_dir, mut rt) = long_voice_note(true, Some("a"));
+    rt.commit(|w| w.begin_analysis("b", AnalysisStage::Transcribing)).unwrap();
+    assert!(!card_can_summarize(&mut rt));
+    assert!(!request_card_summary(&mut rt));
+    assert!(rt.processing.pending.is_empty());
+}
+
+#[test]
+fn long_voice_note_card_retries_whole_summary_after_auto_failure() {
+    let (_dir, mut rt) = long_voice_note(true, Some("a"));
+    assert!(card_can_summarize(&mut rt));
+    for id in ["a", "b"] {
+        rt.processing.queue_auto_summarize(id.into());
+    }
+    assert!(rt.drive_analysis_queue());
+    assert!(!card_can_summarize(&mut rt));
+    reply_note(&mut rt, Err("云端请求超时，结果未知；未自动重试"));
+    assert!(card_can_summarize(&mut rt));
+    assert!(request_card_summary(&mut rt));
+    assert!(!card_can_summarize(&mut rt));
+    for text in ["准备出发", "改成明天走", "改成明天走"] {
+        reply_note_block(&mut rt, text);
+    }
+    assert!(rt.store.voice_note_edition("a").unwrap().is_some());
+    assert!(card_can_summarize(&mut rt));
+}
+
 #[test]
 fn long_voice_note_commits_one_edition_after_both_blocks() {
     for (split, auto) in [
@@ -2104,6 +2147,10 @@ fn check_auto_bean_note(mode: RecordMode) {
                 },
             )
             .unwrap();
+        if mode == RecordMode::QuickNote && matches!(case, "gap" | "silence") {
+            assert!(!card_can_summarize(&mut rt));
+            assert!(!request_card_summary(&mut rt));
+        }
         rt.processing.queue_auto_summarize("a".into());
         if case == "cancel" {
             rt.processing.cancel_all_transcriptions_for_record("a");

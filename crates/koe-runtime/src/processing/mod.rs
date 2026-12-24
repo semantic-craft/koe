@@ -1745,6 +1745,22 @@ impl KoeRuntime {
         )
     }
 
+    pub(crate) fn voice_note_members_ready(&self, id: &str) -> bool {
+        self.store.voice_note_for_record(id).is_none_or(|note| {
+            note.gaps().next().is_none()
+                && note.members.iter().all(|member| {
+                    let part = &member.record_id;
+                    self.store.record_header(part).is_some_and(|header| {
+                        !header.is_trashed()
+                            && header.segment_count() > 0
+                            && !header.is_analysis_pending()
+                    }) && !self.processing.is_transcription_pending(part)
+                        && !self.processing.local_opus_windows.contains_key(part)
+                        && !self.device.awaiting_bean_original(&self.store, part)
+                })
+        })
+    }
+
     pub(crate) fn start_summary(&mut self, id: &str) -> Result<(), String> {
         self.try_start_summary(id, true).map_err(|e| e.message())
     }

@@ -736,10 +736,10 @@ impl KoeRuntime {
                 let gist = summary
                     .map(|m| m.overview)
                     .filter(|s| !s.is_empty());
-                let can_summarize = !self.is_partial_record(record)
+                let can_summarize = configured
                     && record.segment_count() > 0
-                    && configured
-                    && !record.is_analysis_pending();
+                    && !record.is_analysis_pending()
+                    && self.voice_note_members_ready(rec_id);
                 QuickNoteCardDto {
                     input_version,
                     id: rec_id,
