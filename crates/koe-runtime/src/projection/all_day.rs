@@ -6,7 +6,7 @@ use crate::{
 use chrono::NaiveDate;
 use koe_client_services::product_store::RecordHeader;
 use koe_engine::domain::SegmentId;
-use koe_engine::product::{build_day_timeline, DayTimelineSpan, ProductRecord, RecordMode};
+use koe_engine::product::{build_day_timeline, DayTimelineSpan, ProductRecord};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -128,7 +128,7 @@ impl KoeRuntime {
             date_set.insert(t);
         }
         for rec in records {
-            if rec.is_live() && rec.mode() == RecordMode::AllDay {
+            if rec.is_live() && self.is_all_day_event(rec) {
                 if let Some(d) = self.local_date(rec.created_at_epoch_sec()) {
                     date_set.insert(d);
                 }
@@ -210,7 +210,7 @@ impl KoeRuntime {
             .copied()
             .filter(|r| {
                 r.is_live()
-                    && r.mode() == RecordMode::AllDay
+                    && self.is_all_day_event(r)
                     && parsed_selected.is_some()
                     && self.local_date(r.created_at_epoch_sec()) == parsed_selected
             })

@@ -1562,3 +1562,119 @@ fn pending_note_previews_keep_raw_transcript_and_expose_processing_status() {
         }
     }
 }
+
+#[test]
+fn voice_note_entry_precedes_windowing_and_keeps_old_links_across_midnight_and_trash() {
+    use common::NOW;
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+    use koe_engine::product::{AllDaySegment, RecordMode};
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let start = NOW - 30 * WINDOW_DAY;
+    let day_ms = WINDOW_DAY * 1_000;
+    let slices = [("backfill", 0), ("entry", day_ms), ("tail", day_ms + 5_000)];
+    let note = VoiceNoteMembers::new(
+        "transfer".into(),
+        day_ms + 10_000,
+        slices
+            .map(|(id, start_ms)| VoiceNoteMember {
+                record_id: id.into(),
+                start_ms,
+                end_ms: start_ms + 5_000,
+                file_offset_ms: start_ms,
+            })
+            .into(),
+        vec![],
+    );
+    let mut initial = note.clone();
+    initial.members.remove(0);
+    initial.note_id = "entry".into();
+    for (round, membership) in [(&slices[1..], initial), (&slices[..1], note)] {
+        let ids: Vec<_> = round.iter().map(|s| s.0).collect();
+        runtime
+            .store
+            .transact_voice_note(&ids, membership, |w| {
+                for &(id, offset) in round {
+                    w.insert_record(
+                        id.into(),
+                        id.into(),
+                        RecordOrigin::Bean,
+                        7,
+                        start + offset / 1_000,
+                        5_000,
+                    )?;
+                    w.set_record_mode(id, RecordMode::AllDay)?;
+                    w.group_all_day(
+                        id,
+                        AllDaySegment {
+                            run_id: "bean".into(),
+                            ordinal: offset + 1,
+                        },
+                    )?;
+                    w.append_transcript(id, id, 0, 1_000, "manual")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    seed_window_records(
+        &mut runtime,
+        (0..20)
+            .map(|i| {
+                (
+                    format!("recent-{i}"),
+                    NOW - i,
+                    RecordMode::QuickNote,
+                    None,
+                    None,
+                )
+            })
+            .chain([
+                (
+                    "day".into(),
+                    NOW,
+                    RecordMode::AllDay,
+                    Some("day".into()),
+                    None,
+                ),
+                ("meeting".into(), NOW, RecordMode::Meeting, None, None),
+                ("old".into(), start + 1, RecordMode::QuickNote, None, None),
+            ]),
+    );
+
+    let initial = runtime.snapshot(NOW);
+    assert_eq!(initial["recordWindow"]["totalLiveCount"], 24);
+    assert_eq!(initial["recordWindow"]["loadedCount"], 22);
+    let day = &initial["workspaces"]["allDay"];
+    assert_eq!(day["eventCount"], 1);
+    assert_eq!(day["availableDates"].as_array().unwrap().len(), 1);
+    runtime.selection.selected_quick_note_record = Some("tail".into());
+    let selected = dispatch(
+        &mut runtime,
+        json!({"type": "select_record", "recordId": "tail"}),
+    );
+    assert_eq!(selected["detail"]["id"], "tail");
+    assert_eq!(selected["recordWindow"]["loadedCount"], 23);
+    let row = find_row(&selected, "entry");
+    assert_eq!(row["createdAtEpochSec"], start);
+    assert_eq!(row["durationMs"], day_ms + 10_000);
+    assert_eq!(row["segmentCount"], 3);
+    assert_eq!(row["mode"], RecordMode::QuickNote.as_str());
+    assert!(row["runId"].is_null());
+    let quick = &selected["workspaces"]["quickNote"];
+    assert_eq!(quick["selectedRecordId"], "entry");
+    assert_eq!(quick["totalCount"], 22);
+    assert_eq!(quick["inboxCount"], 22);
+    let card = quick["cards"].as_array().unwrap().last().unwrap();
+    assert_eq!(card["id"], "entry");
+    assert_eq!(card["durationMs"], day_ms + 10_000);
+    assert_eq!(card["createdAtEpochSec"], start);
+
+    let trashed = dispatch(
+        &mut runtime,
+        json!({"type": "trash_record", "recordId": "entry"}),
+    );
+    assert_eq!(trashed["recordWindow"]["totalLiveCount"], 24);
+    assert_eq!(find_row(&trashed, "backfill")["segmentCount"], 2);
+}

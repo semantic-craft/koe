@@ -6,7 +6,7 @@ use crate::projection::LiveRecordRowDto;
 use crate::{KoeRuntime, RecordHeader, RecordQuery};
 use koe_client_services::product_store::RecordMinutesSummary;
 use koe_engine::context::SearchFilter;
-use koe_engine::product::SearchScope;
+use koe_engine::product::{RecordMode, SearchScope};
 use serde::Serialize;
 
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -41,6 +41,7 @@ pub(super) struct RecordSearchHitDto<'a> {
 }
 
 pub(super) struct RecordWindowFilter<'a> {
+    runtime: &'a KoeRuntime,
     window_days: Option<u32>,
     cutoff_epoch_sec: Option<u64>,
     pinned_ids: BTreeSet<&'a str>,
@@ -64,7 +65,7 @@ impl<'a> RecordWindowFilter<'a> {
             .enumerate()
             .filter(|(index, record)| {
                 *index < MIN_RECORD_WINDOW_FLOOR
-                    || record.created_at_epoch_sec() >= cutoff
+                    || self.runtime.entry_created_at(record) >= cutoff
                     || self.pinned_ids.contains(record.id())
                     || extra_pinned.is_some_and(|extra| extra.contains(record.id()))
             })
@@ -142,11 +143,72 @@ fn truncate_snippet(text: &str, max_chars: usize) -> String {
 }
 
 impl KoeRuntime {
+    pub(super) fn entry_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.store.voice_note_entry_id(id).unwrap_or(id)
+    }
+
+    pub(super) fn live_entries(&self) -> impl Iterator<Item = &RecordHeader> {
+        let mut seen = HashSet::new();
+        self.store
+            .query_headers(RecordQuery::Live)
+            .into_iter()
+            .filter_map(move |record| {
+                let Some(note) = self.store.voice_note_for_record(record.id()) else {
+                    return Some(record);
+                };
+                // Resolve the first visible fallback once, even when the original entry is in trash.
+                if !seen.insert(note.note_id.as_str()) {
+                    return None;
+                }
+                self.store
+                    .record_header(self.store.voice_note_entry_id(record.id())?)
+            })
+    }
+
+    pub(super) fn is_all_day_event(&self, record: &RecordHeader) -> bool {
+        record.mode() == RecordMode::AllDay
+            && self.store.voice_note_for_record(record.id()).is_none()
+    }
+
+    pub(super) fn entry_created_at(&self, record: &RecordHeader) -> u64 {
+        let created = record.created_at_epoch_sec();
+        if record.mode() != RecordMode::AllDay {
+            return created;
+        }
+        // Offline Bean timestamps each slice. Its source clock survives a change of entry.
+        self.store
+            .voice_note_for_record(record.id())
+            .and_then(|note| note.members.iter().find(|m| m.record_id == record.id()))
+            .map_or(created, |m| created.saturating_sub(m.start_ms / 1_000))
+    }
+
+    pub(super) fn entry_duration_ms(
+        &self,
+        record: &RecordHeader,
+        live_record_id: Option<&str>,
+        live_duration_ms: u64,
+    ) -> u64 {
+        if let Some(note) = self.store.voice_note_for_record(record.id()) {
+            return note.source_duration_ms;
+        }
+        if Some(record.id()) == live_record_id {
+            record.duration_ms().max(live_duration_ms)
+        } else {
+            record.duration_ms()
+        }
+    }
+
+    pub(super) fn is_partial_record(&self, record: &RecordHeader) -> bool {
+        self.store.voice_note_for_record(record.id()).is_some_and(|note| {
+            !matches!(note.members.as_slice(), [m] if m.start_ms == 0 && m.end_ms == note.source_duration_ms)
+        })
+    }
+
     pub(super) fn current_minutes_summary(
         &self,
         record: &RecordHeader,
     ) -> Option<RecordMinutesSummary> {
-        if record.is_minutes_stale() {
+        if record.is_minutes_stale() || self.is_partial_record(record) {
             return None;
         }
         self.store.minutes_summary(record.id())
@@ -160,10 +222,8 @@ impl KoeRuntime {
     pub(super) fn window_in_range_count(&self, now: u64) -> Option<usize> {
         let cutoff = self.window_cutoff_epoch_sec(now)?;
         Some(
-            self.store
-                .query_headers(RecordQuery::Live)
-                .into_iter()
-                .filter(|record| record.created_at_epoch_sec() >= cutoff)
+            self.live_entries()
+                .filter(|r| self.entry_created_at(r) >= cutoff)
                 .count(),
         )
     }
@@ -220,15 +280,20 @@ impl KoeRuntime {
         microphone: Option<&'a MicrophoneStatus<'a>>,
     ) -> RecordWindowFilter<'a> {
         RecordWindowFilter {
+            runtime: self,
             window_days: self.selection.record_window_days(),
             cutoff_epoch_sec: self.window_cutoff_epoch_sec(now),
-            pinned_ids: self.pinned_record_ids(live_record_id, microphone),
+            pinned_ids: self
+                .pinned_record_ids(live_record_id, microphone)
+                .into_iter()
+                .map(|id| self.entry_id(id))
+                .collect(),
         }
     }
 
     pub(super) fn project_records_and_search<'a>(
         &'a self,
-        all_live: &[&'a RecordHeader],
+        entries: &[&'a RecordHeader],
         window: &RecordWindowFilter<'a>,
         live_record_id: Option<&str>,
         live_duration_ms: u64,
@@ -237,22 +302,39 @@ impl KoeRuntime {
         RecordWindowDto<'a>,
         RecordSearchDto<'a>,
     ) {
-        let total_live_count = all_live.len();
-        let distinct_projects: Vec<&'a str> = all_live
+        let total_live_count = entries.len();
+        let distinct_projects: Vec<&'a str> = entries
             .iter()
             .filter_map(|record| record.project().filter(|name| !name.is_empty()))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
 
-        let projected = window.filter_records(all_live, None);
+        let projected = window.filter_records(entries, None);
         let oldest_loaded_epoch_sec = projected
             .iter()
-            .map(|record| record.created_at_epoch_sec())
+            .map(|record| self.entry_created_at(record))
             .min();
         let rows: Vec<LiveRecordRowDto<'a>> = projected
             .iter()
-            .map(|record| self.live_record_row_dto(record, live_record_id, live_duration_ms))
+            .map(|record| {
+                let mut row = self.live_record_row_dto(record, live_record_id, live_duration_ms);
+                if let Some(note) = self.store.voice_note_for_record(record.id()) {
+                    row.created_at_epoch_sec = self.entry_created_at(record);
+                    row.duration_ms = note.source_duration_ms;
+                    row.mode = RecordMode::QuickNote.as_str();
+                    row.run_id = None;
+                    row.ordinal = None;
+                    row.segment_count = note
+                        .members
+                        .iter()
+                        .filter_map(|m| self.store.record_header(&m.record_id))
+                        .filter(|h| h.is_live())
+                        .map(RecordHeader::segment_count)
+                        .sum();
+                }
+                row
+            })
             .collect();
         let loaded_count = rows.len();
         let record_window = RecordWindowDto {
@@ -263,14 +345,12 @@ impl KoeRuntime {
             oldest_loaded_epoch_sec,
             distinct_projects,
         };
-        let record_search =
-            self.project_record_search(all_live, live_record_id, live_duration_ms);
+        let record_search = self.project_record_search(live_record_id, live_duration_ms);
         (rows, record_window, record_search)
     }
 
     fn project_record_search<'a>(
         &'a self,
-        all_live: &[&'a RecordHeader],
         live_record_id: Option<&str>,
         live_duration_ms: u64,
     ) -> RecordSearchDto<'a> {
@@ -349,7 +429,7 @@ impl KoeRuntime {
             terms.is_empty() && filter.normalized_speaker().is_none() && filter.mode.is_some();
         let allow_metadata_fallback =
             filter.normalized_speaker().is_none() && (!query_lower.is_empty() || mode_only_filter);
-        for &header in all_live {
+        for header in self.sorted_records().into_iter().filter(|h| h.is_live()) {
             if !allow_metadata_fallback || seen.contains(header.id()) {
                 continue;
             }

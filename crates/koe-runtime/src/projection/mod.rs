@@ -794,14 +794,11 @@ impl KoeRuntime {
                 return Ok(cached.clone());
             }
         }
-        let all_live: Vec<&RecordHeader> = self
-            .sorted_records()
-            .into_iter()
-            .filter(|r| r.is_live())
-            .collect();
+        let mut entries: Vec<_> = self.live_entries().collect();
+        entries.sort_by_cached_key(|r| std::cmp::Reverse((self.entry_created_at(r), r.id())));
         let window = self.build_record_window_filter(now, live_record_id, microphone);
         let (rows, record_window, record_search) =
-            self.project_records_and_search(&all_live, &window, live_record_id, live_duration_ms);
+            self.project_records_and_search(&entries, &window, live_record_id, live_duration_ms);
         let mut trashed_records = self.store.query_headers(RecordQuery::Trashed);
         trashed_records.sort_by(|a, b| {
             b.retention()
@@ -860,7 +857,7 @@ impl KoeRuntime {
         let workspaces = self.mode_workspaces_dto(
             now,
             &WorkspaceProjection {
-                records: &all_live,
+                records: &entries,
                 window: &window,
                 items: &items,
                 live_record_id,
