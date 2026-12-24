@@ -10,6 +10,7 @@ mod voice_notes;
 
 pub use voice_note_read::{VoiceNoteRead, VoiceNoteSource};
 use voice_notes::VoiceNotes;
+pub use sqlite::voice_history::{VoiceNoteQuote, VoiceNoteRevision};
 pub use voice_notes::{VoiceNoteMember, VoiceNoteMembers};
 
 pub use header::{RecordHeader, RecordMinutesSummary};

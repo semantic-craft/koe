@@ -28,6 +28,8 @@ use super::header::{preview_text, PersistedRecordHeader, RecordHeader, RecordMin
 use super::sqlite_fts;
 use super::{StoreError, VoiceNoteMembers, VoiceNotes};
 
+pub(super) mod voice_history;
+
 pub(super) const SCHEMA_VERSION: i64 = 2;
 pub(super) const MIGRATION_COMPLETE: &str = "complete";
 
@@ -702,6 +704,7 @@ impl SqliteBackend {
                     params![note.note_id, raw],
                 )
                 .map_err(map_write_error)?;
+                voice_history::sync(&tx, note, changes)?;
             }
         }
         write_workspace_meta(&tx, candidate_meta, false)?;

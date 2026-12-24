@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
-use koe_engine::product::{RecordMode, RecordOrigin};
+use koe_engine::product::{ProductRecord, RecordMode, RecordOrigin};
 use serde::{Deserialize, Serialize};
 
 use super::{RecordChange, RecordHeader, StoreError};
@@ -41,6 +41,23 @@ pub struct VoiceNoteMembers {
 }
 
 impl VoiceNoteMembers {
+    /// One existing recording, including a legacy recording with no known duration.
+    #[must_use]
+    pub fn single(record: &ProductRecord) -> Self {
+        let audio = &record.aggregate;
+        Self::new(
+            format!("single:{}", audio.recording_id),
+            audio.duration_ms,
+            vec![VoiceNoteMember {
+                record_id: audio.recording_id.clone(),
+                start_ms: 0,
+                end_ms: audio.duration_ms,
+                file_offset_ms: 0,
+            }],
+            Vec::new(),
+        )
+    }
+
     /// Builds a candidate. The store validates it against the resulting records.
     #[must_use]
     pub fn new(
@@ -66,7 +83,9 @@ impl VoiceNoteMembers {
     #[must_use]
     pub fn member_at_ms(&self, ms: u64) -> Option<&VoiceNoteMember> {
         self.members.iter().find(|m| {
-            m.start_ms <= ms && (ms < m.end_ms || (ms == self.source_duration_ms && ms == m.end_ms))
+            m.start_ms < m.end_ms
+                && m.start_ms <= ms
+                && (ms < m.end_ms || (ms == self.source_duration_ms && ms == m.end_ms))
         })
     }
 
@@ -159,10 +178,17 @@ impl VoiceNotes {
             }
             .ok_or_else(invalid)?;
             let actual = source(header, m.start_ms)?;
+            let untimed = note.source_duration_ms == 0
+                && header.duration_ms() == 0
+                && note.members.len() == 1
+                && note.marks_ms.is_empty()
+                && note.batch_id == format!("single:{id}")
+                && m.start_ms == 0
+                && m.file_offset_ms == 0;
             if *identity.get_or_insert(actual) != actual
                 || !seen.insert(id)
                 || m.start_ms < end
-                || m.start_ms >= m.end_ms
+                || (m.start_ms >= m.end_ms && !untimed)
                 || m.end_ms > note.source_duration_ms
                 || m.file_offset_ms
                     .checked_add(m.end_ms - m.start_ms)
@@ -216,8 +242,34 @@ impl VoiceNotes {
                 staged.insert(note.note_id.clone(), note);
             }
         }
+        let incoming = staged.keys().next().cloned();
         for change in changes {
             let Some(old) = self.for_record(change.id) else {
+                let Some((record, _)) = change.new else {
+                    continue;
+                };
+                if record.mode == RecordMode::QuickNote
+                    && matches!(
+                        record.origin,
+                        RecordOrigin::Microphone | RecordOrigin::Bean | RecordOrigin::ImportedAudio
+                    )
+                    && !incoming.as_ref().is_some_and(|id| {
+                        staged[id].members.iter().any(|m| m.record_id == change.id)
+                    })
+                    && super::sqlite::voice_history::has_correction(change)
+                {
+                    let single = VoiceNoteMembers::single(record);
+                    if self.by_batch.contains_key(&single.batch_id)
+                        || self.notes.contains_key(change.id)
+                        || staged.contains_key(change.id)
+                        || incoming
+                            .as_ref()
+                            .is_some_and(|id| staged[id].batch_id == single.batch_id)
+                    {
+                        return Err(invalid());
+                    }
+                    staged.insert(single.note_id.clone(), single);
+                }
                 continue;
             };
             // A mode change must never implicitly purge the last member's manual data.
