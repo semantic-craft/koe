@@ -39,31 +39,31 @@ pub(super) fn open_or_migrate(directory: &Path) -> Result<OpenedWorkspace, Store
     cleanup_stale_migration_files(directory);
 
     if fs::symlink_metadata(&db_path).is_ok() {
-        let backend = SqliteBackend::open_existing(&db_path)?;
-        match backend.read_migration_header() {
-            Ok((version, state)) if version == SCHEMA_VERSION && state == MIGRATION_COMPLETE => {
-                let (meta, headers) = backend.load_headers_and_meta()?;
-                backend.enable_wal(&db_path)?;
-                repair_private_permissions_if_present(&backup_path)?;
-                if legacy_path.exists() && backup_path.exists() {
-                    remove_if_present(&legacy_path);
-                    remove_if_present(&directory.join(LEGACY_SEARCH_CACHE_FILE));
-                }
-                return Ok((backend, meta, headers));
-            }
-            Ok((_, state)) if state != MIGRATION_COMPLETE && legacy_path.exists() => {
+        let mut backend = SqliteBackend::open_existing(&db_path)?;
+        let (version, state) = backend.read_migration_header()?;
+        match (version, state.as_str()) {
+            (1, MIGRATION_COMPLETE) => backend.upgrade_v1()?,
+            (SCHEMA_VERSION, MIGRATION_COMPLETE) => {}
+            (1, _) if legacy_path.exists() => {
                 drop(backend);
                 remove_db_family(&db_path);
                 return migrate_legacy_json(directory, &legacy_path, &backup_path, &db_path);
             }
-            Ok(_) => {
+            _ => {
                 return Err(StoreError::InvalidData(
                     "SQLite workspace has unsupported schema_version or incomplete migration"
                         .into(),
                 ));
             }
-            Err(err) => return Err(err),
         }
+        let (meta, headers) = backend.load_headers_and_meta()?;
+        backend.enable_wal(&db_path)?;
+        repair_private_permissions_if_present(&backup_path)?;
+        if legacy_path.exists() && backup_path.exists() {
+            remove_if_present(&legacy_path);
+            remove_if_present(&directory.join(LEGACY_SEARCH_CACHE_FILE));
+        }
+        return Ok((backend, meta, headers));
     }
 
     remove_db_family(&db_path);

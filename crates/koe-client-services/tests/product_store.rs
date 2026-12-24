@@ -1681,3 +1681,164 @@ fn legacy_asr_override_recovers_sqlite_without_relaxing_writes() {
     drop(reopened);
     assert_eq!(ProductStore::open(&dir.0).unwrap().state().provider, &cfg);
 }
+
+fn schema_header(db: &rusqlite::Connection) -> (i64, String) {
+    db.query_row(
+        "SELECT schema_version, migration_state FROM workspace_meta WHERE id = 1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .unwrap()
+}
+
+fn seed_v1_with_leftover_json(dir: &Path) -> String {
+    let mut store = ProductStore::open(dir).unwrap();
+    let stale = store.export_json().unwrap();
+    seed(&mut store);
+    store.transact(|w| w.add_highlight(source("a"))).unwrap();
+    let expected = store.export_json().unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(dir.join(WORKSPACE_DB_FILE)).unwrap();
+    // v1 differs only by the missing table and the workspace schema version.
+    db.execute_batch(
+        "DROP TABLE IF EXISTS voice_notes;
+         UPDATE workspace_meta SET schema_version = 1 WHERE id = 1;",
+    )
+    .unwrap();
+    fs::write(dir.join(PRODUCT_WORKSPACE_FILE), stale).unwrap();
+    expected
+}
+
+#[test]
+fn voice_notes_fresh_and_json_import_create_v2_without_changing_legacy_records() {
+    let dir = Directory::new();
+    let mut store = dir.open();
+    seed(&mut store);
+    let raw = store.export_json().unwrap();
+    drop(store);
+    for import in [false, true] {
+        if import {
+            reset_to_legacy_json(&dir.0, &raw);
+            assert_eq!(dir.open().export_json().unwrap(), raw);
+            assert_eq!(
+                fs::read_to_string(dir.0.join(LEGACY_WORKSPACE_BACKUP_FILE)).unwrap(),
+                raw
+            );
+        }
+        let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+        assert_eq!(schema_header(&db), (2, "complete".into()));
+        db.execute(
+            "INSERT INTO voice_notes (note_id, input_version, members_json) VALUES ('n', 1, ?1)",
+            [r#"{"version":1,"records":["a","b"]}"#],
+        )
+        .unwrap();
+        let empty: bool = db
+            .query_row(
+                "SELECT manual_json IS NULL AND edition_json IS NULL AND progress_json IS NULL
+             FROM voice_notes WHERE note_id = 'n'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(empty);
+    }
+}
+
+#[test]
+fn voice_notes_v1_upgrade_preserves_sources_and_manual_data_on_compatible_reopen() {
+    let dir = Directory::new();
+    let expected = seed_v1_with_leftover_json(&dir.0);
+    let store = dir.open();
+    assert_eq!(store.export_json().unwrap(), expected);
+    assert_eq!(
+        store.resolve_live_source(&source("a")).unwrap().quote,
+        "alpha decision"
+    );
+    drop(store);
+
+    let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    // A complete state keeps the v1 opener on its unsupported-version path,
+    // even with stale JSON still present.
+    assert_eq!(schema_header(&db), (2, "complete".into()));
+    assert!(dir.0.join(PRODUCT_WORKSPACE_FILE).exists());
+    let manual = r#"{"version":1,"title":"edited"}"#;
+    db.execute(
+        "INSERT INTO voice_notes (note_id, input_version, members_json, manual_json, edition_json)
+         VALUES ('n', 3, ?1, ?2, ?3)",
+        [
+            r#"{"version":1,"records":["a","b"]}"#,
+            manual,
+            r#"{"version":1,"title":"generated"}"#,
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    let mut store = dir.open();
+    store.transact(|w| w.add_highlight(source("b"))).unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    // A rollback build that understands v2 can withdraw just the generated edition.
+    assert_eq!(
+        db.execute("UPDATE voice_notes SET edition_json = NULL", [])
+            .unwrap(),
+        1
+    );
+    drop(db);
+    assert_eq!(
+        dir.open().resolve_live_source(&source("b")).unwrap().quote,
+        "beta report"
+    );
+    let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    let retained: String = db.query_row(
+        "SELECT manual_json FROM voice_notes WHERE note_id = 'n' AND input_version = 3 AND edition_json IS NULL",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(retained, manual);
+}
+
+#[test]
+fn voice_notes_failed_upgrade_rolls_back_table_and_version_then_retries() {
+    let dir = Directory::new();
+    let expected = seed_v1_with_leftover_json(&dir.0);
+    {
+        let _guard = arm_fs_fault(FsFaultPoint::AtomicWrite, 0, "before schema commit");
+        assert!(ProductStore::open(&dir.0).is_err());
+    }
+    let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    assert_eq!(schema_header(&db), (1, "complete".into()));
+    assert!(!db.table_exists(None, "voice_notes").unwrap());
+    drop(db);
+    assert_eq!(dir.open().export_json().unwrap(), expected);
+    let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    assert_eq!(schema_header(&db), (2, "complete".into()));
+    assert!(db.table_exists(None, "voice_notes").unwrap());
+}
+
+#[test]
+fn voice_notes_unsupported_schema_with_legacy_json_refuses_writer_without_reimport() {
+    let dir = Directory::new();
+    let expected = seed_v1_with_leftover_json(&dir.0);
+    assert_eq!(dir.open().export_json().unwrap(), expected);
+    let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    for (version, state) in [(3, "complete"), (3, "pending"), (2, "pending")] {
+        db.execute(
+            "UPDATE workspace_meta SET schema_version = ?1, migration_state = ?2",
+            (version, state),
+        )
+        .unwrap();
+        assert!(matches!(
+            ProductStore::open(&dir.0),
+            Err(StoreError::InvalidData(_))
+        ));
+        assert_eq!(schema_header(&db), (version, state.to_owned()));
+        assert!(dir.0.join(PRODUCT_WORKSPACE_FILE).exists());
+    }
+    db.execute(
+        "UPDATE workspace_meta SET schema_version = 2, migration_state = 'complete'",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    assert_eq!(dir.open().export_json().unwrap(), expected);
+}

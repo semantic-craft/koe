@@ -28,7 +28,7 @@ use super::header::{preview_text, PersistedRecordHeader, RecordHeader, RecordMin
 use super::sqlite_fts;
 use super::StoreError;
 
-pub(super) const SCHEMA_VERSION: i64 = 1;
+pub(super) const SCHEMA_VERSION: i64 = 2;
 pub(super) const MIGRATION_COMPLETE: &str = "complete";
 
 pub(super) struct RecordChange<'a> {
@@ -36,6 +36,18 @@ pub(super) struct RecordChange<'a> {
     pub(super) old: Option<&'a ProductRecord>,
     pub(super) new: Option<(&'a ProductRecord, u64)>,
 }
+
+// Each non-NULL note payload carries its own JSON format version. Neither
+// that version nor input_version is the SQLite workspace schema version.
+const CREATE_VOICE_NOTES: &str = "
+CREATE TABLE voice_notes (
+    note_id TEXT PRIMARY KEY NOT NULL,
+    input_version INTEGER NOT NULL,
+    members_json TEXT NOT NULL,
+    manual_json TEXT,
+    edition_json TEXT,
+    progress_json TEXT
+);";
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS workspace_meta (
@@ -190,6 +202,8 @@ impl SqliteBackend {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_write_error)?;
             tx.execute_batch(SCHEMA_SQL).map_err(map_write_error)?;
+            tx.execute_batch(CREATE_VOICE_NOTES)
+                .map_err(map_write_error)?;
             write_workspace_meta(&tx, workspace, true)?;
             for (id, record) in workspace.records() {
                 let version = workspace.record_version(id).unwrap_or(0);
@@ -291,6 +305,29 @@ impl SqliteBackend {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(map_open_error)
+    }
+
+    pub(super) fn upgrade_v1(&mut self) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_write_error)?;
+        tx.execute_batch(CREATE_VOICE_NOTES)
+            .map_err(map_write_error)?;
+        // Never mark an existing workspace incomplete. A v1 binary would
+        // treat leftover legacy JSON as authoritative and replace the DB.
+        let updated = tx
+            .execute(
+                "UPDATE workspace_meta SET schema_version = ?1 \
+                 WHERE id = 1 AND schema_version = 1 AND migration_state = ?2",
+                params![SCHEMA_VERSION, MIGRATION_COMPLETE],
+            )
+            .map_err(map_write_error)?;
+        if updated != 1 {
+            return Err(invalid("SQLite workspace changed during v1 upgrade"));
+        }
+        check(FsFaultPoint::AtomicWrite)?;
+        tx.commit().map_err(map_write_error)
     }
 
     pub(super) fn checkpoint_and_verify_integrity(&self) -> Result<(), StoreError> {
