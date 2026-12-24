@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::domain::{SegmentId, UtteranceSegment};
+use crate::domain::{RecordingAggregate, SegmentId, UtteranceSegment};
 
-use super::{DayTimeline, DayTimelineSpan, ItemKind, ProductRecord, ReviewState, SourcedItem};
+use super::{DayTimeline, DayTimelineSpan, ItemKind, ProductRecord, RecordMode, ReviewState, SourceRef, SourcedItem};
 
 /// Formatting flags for customizable Markdown export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,30 +29,92 @@ pub fn format_record_markdown(
     items: &[&SourcedItem],
     options: MarkdownExportOptions,
 ) -> String {
-    let rec_id = record.aggregate.recording_id.as_str();
+    let view = MarkdownRecord {
+        title: &record.title,
+        mode: record.mode,
+        project: record.project.as_deref(),
+        aggregate: &record.aggregate,
+        stale: record.is_minutes_stale(),
+    };
+    render_record(view, items, options, None)
+}
+
+struct MarkdownRecord<'a> {
+    title: &'a str,
+    mode: RecordMode,
+    project: Option<&'a str>,
+    aggregate: &'a RecordingAggregate,
+    stale: bool,
+}
+
+impl MarkdownExportOptions {
+    /// Renders a note with note-relative citations and each sentence's original identity.
+    pub fn format_voice_note(
+        self,
+        title: &str,
+        mode: RecordMode,
+        project: Option<&str>,
+        aggregate: &RecordingAggregate,
+        items: &[&SourcedItem],
+        sources: &BTreeMap<SegmentId, &SourceRef>,
+    ) -> String {
+        let view = MarkdownRecord {
+            title,
+            mode,
+            project,
+            aggregate,
+            stale: false,
+        };
+        render_record(view, items, self, Some(sources))
+    }
+}
+
+fn render_record(
+    record: MarkdownRecord<'_>,
+    items: &[&SourcedItem],
+    options: MarkdownExportOptions,
+    sources: Option<&BTreeMap<SegmentId, &SourceRef>>,
+) -> String {
     let mut out = format!(
         "# {}\n\n- 模式：{}\n",
-        sanitize_middle_dots(&record.title),
+        sanitize_middle_dots(record.title),
         record.mode.label_zh()
     );
-    if let Some(project) = &record.project {
+    if let Some(project) = record.project {
         out.push_str(&format!("- 项目：{}\n", sanitize_middle_dots(project)));
     }
     out.push_str("\n## 原文\n\n");
     for segment in &record.aggregate.spine {
-        append_raw_segment(&mut out, segment);
+        let source = sources
+            .filter(|_| options.include_sources)
+            .and_then(|map| map.get(&segment.id).copied());
+        append_raw_segment(&mut out, segment, source);
     }
 
     if !options.include_analysis {
         return out;
     }
 
-    let matching_items: Vec<&SourcedItem> = items
+    let note_ids = sources.map(|map| {
+        map.iter()
+            .map(|(&id, src)| ((src.record_id.as_str(), src.segment_id), id))
+            .collect::<BTreeMap<_, _>>()
+    });
+    let matching_items: Vec<_> = items
         .iter()
         .copied()
-        .filter(|item| {
-            item.review != ReviewState::Dismissed
-                && item.sources.iter().any(|src| src.record_id == rec_id)
+        .filter(|item| item.review != ReviewState::Dismissed)
+        .filter_map(|item| {
+            let ids: Vec<_> = item
+                .sources
+                .iter()
+                .filter_map(|src| match &note_ids {
+                    Some(map) => map.get(&(src.record_id.as_str(), src.segment_id)).copied(),
+                    None => (src.record_id == record.aggregate.recording_id)
+                        .then_some(src.segment_id),
+                })
+                .collect();
+            (!ids.is_empty()).then_some((item, ids))
         })
         .collect();
 
@@ -61,7 +123,7 @@ pub fn format_record_markdown(
     }
 
     out.push_str("## AI 整理\n\n");
-    if record.aggregate.minutes.is_some() && record.is_minutes_stale() {
+    if record.aggregate.minutes.is_some() && record.stale {
         out.push_str("> 注：原文已变更，以下纪要待重新整理。\n\n");
     }
 
@@ -100,17 +162,11 @@ pub fn format_record_markdown(
 
     if !matching_items.is_empty() {
         out.push_str("### 待办与记忆\n\n");
-        for item in matching_items {
+        for (item, item_seg_ids) in matching_items {
             let kind_label = match item.kind {
                 ItemKind::Task => "待办",
                 ItemKind::Memory => "记忆",
             };
-            let item_seg_ids: Vec<SegmentId> = item
-                .sources
-                .iter()
-                .filter(|src| src.record_id == rec_id)
-                .map(|src| src.segment_id)
-                .collect();
             let cites = format_citations(&item_seg_ids, options.include_sources);
             let text = clean_ai_text(&item.text, options.include_sources);
             out.push_str(&format!("- [{kind_label}] {text}{cites}\n"));
@@ -176,7 +232,7 @@ pub fn format_day_markdown(
                                     < event.end_epoch_sec
                             {
                                 emitted_segments.insert(key);
-                                append_raw_segment(&mut out, segment);
+                                append_raw_segment(&mut out, segment, None);
                             }
                         }
                     }
@@ -279,12 +335,17 @@ pub fn format_day_markdown(
     out
 }
 
-fn append_raw_segment(out: &mut String, segment: &UtteranceSegment) {
+fn append_raw_segment(out: &mut String, segment: &UtteranceSegment, source: Option<&SourceRef>) {
+    out.push_str(&format!("[{}] ", segment.id));
     if let Some(sp) = segment.speaker.as_deref().filter(|s| !s.is_empty()) {
-        out.push_str(&format!("[{}] {}：{}\n\n", segment.id, sp, segment.text));
-    } else {
-        out.push_str(&format!("[{}] {}\n\n", segment.id, segment.text));
+        out.push_str(sp);
+        out.push('：');
     }
+    out.push_str(&segment.text);
+    if let Some(src) = source {
+        out.push_str(&format!(" 〔{}#{}〕", src.record_id, src.segment_id));
+    }
+    out.push_str("\n\n");
 }
 
 fn format_citations(citations: &[SegmentId], include_sources: bool) -> String {

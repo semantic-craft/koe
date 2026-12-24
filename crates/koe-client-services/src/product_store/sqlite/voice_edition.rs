@@ -239,19 +239,43 @@ impl ProductStore {
 
     /// Revalidates all stored source identities and ranges against the current reading.
     pub fn voice_note_edition(&self, id: &str) -> Result<Option<MeetingMinutes>, StoreError> {
-        let raw = self
-            .read_publication(
-                id,
-                "SELECT edition_json FROM voice_notes WHERE note_id=?1",
-                |r| r.get::<_, Option<String>>(0),
-            )?
-            .flatten();
-        let Some(raw) = raw else {
+        let Some(raw) = self.voice_edition_json(id)? else {
             return Ok(None);
         };
-        let edition = decode(&raw)?;
         let read = self.voice_note_read(id)?.ok_or_else(malformed)?;
-        if edition["sources"].as_array() != Some(&sources(&read)?) {
+        Self::validate_voice_edition(&raw, &read).map(Some)
+    }
+
+    /// Reads the transcript and its current publication against the same source mapping.
+    pub fn voice_note_read_with_edition(
+        &self,
+        id: &str,
+    ) -> Result<Option<(VoiceNoteRead, Option<MeetingMinutes>)>, StoreError> {
+        let Some(read) = self.voice_note_read(id)? else {
+            return Ok(None);
+        };
+        let minutes = self
+            .voice_edition_json(id)?
+            .map(|raw| Self::validate_voice_edition(&raw, &read))
+            .transpose()?;
+        Ok(Some((read, minutes)))
+    }
+
+    fn voice_edition_json(&self, id: &str) -> Result<Option<String>, StoreError> {
+        self.read_publication(
+            id,
+            "SELECT edition_json FROM voice_notes WHERE note_id=?1",
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .map(Option::flatten)
+    }
+
+    fn validate_voice_edition(
+        raw: &str,
+        read: &VoiceNoteRead,
+    ) -> Result<MeetingMinutes, StoreError> {
+        let edition = decode(raw)?;
+        if edition["sources"].as_array() != Some(&sources(read)?) {
             return Err(malformed());
         }
         parse_persisted_meeting_minutes_json(
@@ -259,7 +283,6 @@ impl ProductStore {
             &read.aggregate.spine,
             false,
         )
-        .map(Some)
         .map_err(|_| malformed())
     }
 
