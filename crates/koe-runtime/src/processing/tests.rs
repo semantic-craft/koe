@@ -1914,16 +1914,18 @@ fn cancel_all_transcriptions_for_record_only_cancels_target_record_without_distu
 }
 
 #[test]
-fn explicit_long_voice_note_commits_one_edition_after_both_blocks() {
+fn long_voice_note_commits_one_edition_after_both_blocks() {
     use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
-    for split in [false, true] {
+    for (split, auto) in [
+        (true, Some("b")),
+        (true, Some("a")),
+        (false, Some("a")),
+        (false, None),
+        (true, None),
+    ] {
         let dir = TempDir::new("long-voice");
         let mut rt = KoeRuntime::open(&dir.0).unwrap();
-        rt.processing.capture_requests = true;
-        rt.dispatch_json(
-            &json!({"type":"configure_provider","deepseekApiKey":"ds-test","doubaoApiKey":"db-test","apiKey":"long-voice-test-key","model":"deepseek-chat","asrEndpoint":"https://dashscope.aliyuncs.com/api-ws/v1/inference"}).to_string(),
-            1_800_000_000,
-        );
+        configure_voice_test(&mut rt);
         let seed = |w: &mut koe_engine::product::ProductWorkspace| {
             for id in if split { &["a", "b"][..] } else { &["a"][..] } {
                 let duration = if split { 600_000 } else { 1_200_000 };
@@ -1944,7 +1946,11 @@ fn explicit_long_voice_note_commits_one_edition_after_both_blocks() {
                     let start = if split { 0 } else { 600_000 };
                     w.accept_transcript(&key, "two", "改成明天走", start, start + 1000, "test")?;
                 }
-                w.interrupt_pending();
+                if auto.is_some() {
+                    w.finish_transcription(&key)?;
+                } else {
+                    w.interrupt_pending();
+                }
             }
             Ok(())
         };
@@ -1969,7 +1975,22 @@ fn explicit_long_voice_note_commits_one_edition_after_both_blocks() {
         } else {
             rt.commit(seed).unwrap();
         }
-        rt.start_summary("a").unwrap();
+        if let Some(id) = auto {
+            rt.processing.queue_auto_summarize(id.into());
+            if split {
+                assert!(!rt.drive_analysis_queue());
+                assert!(rt.processing.pending.is_empty());
+                assert!(!rt
+                    .processing
+                    .has_queued_auto_work(&rt.store, |_| SpeechEngine::Cloud, true));
+                let other = if id == "a" { "b" } else { "a" };
+                rt.processing.queue_auto_summarize(other.into());
+            }
+            assert!(rt.drive_analysis_queue());
+            assert!(rt.processing.auto_summarize.is_empty());
+        } else {
+            rt.start_summary("a").unwrap();
+        }
         for text in ["准备出发", "改成明天走", "改成明天走"] {
             assert!(rt.store.voice_note_progress("a").unwrap().is_some());
             assert!(rt.store.voice_note_edition("a").unwrap().is_none());
@@ -1988,5 +2009,107 @@ fn explicit_long_voice_note_commits_one_edition_after_both_blocks() {
         assert!(rt.processing.pending.is_empty());
         assert!(rt.store.voice_note_progress("a").unwrap().is_none());
         assert!(rt.store.voice_note_edition("a").unwrap().is_some());
+        for id in if split { &["a", "b"][..] } else { &["a"][..] } {
+            rt.processing.queue_auto_summarize((*id).into());
+        }
+        rt.drive_analysis_queue();
+        assert!(rt.processing.pending.is_empty());
+        assert!(rt.processing.auto_summarize.is_empty());
     }
+}
+
+#[test]
+fn auto_notes_skip_silence_gaps_cancellation_and_interrupted_publication() {
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+    for case in ["silence", "gap", "cancel", "reopen", "short"] {
+        let dir = TempDir::new(case);
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        configure_voice_test(&mut rt);
+        let second_start = if case == "gap" { 20_000 } else { 9_000 };
+        let members = [("a", 0), ("b", second_start)]
+            .into_iter()
+            .map(|(id, start_ms)| VoiceNoteMember {
+                record_id: id.into(),
+                start_ms,
+                end_ms: start_ms + 9_000,
+                file_offset_ms: 0,
+            })
+            .collect();
+        rt.store
+            .transact_voice_note(
+                &["a", "b"],
+                VoiceNoteMembers::new("batch".into(), second_start + 9_000, members, vec![]),
+                |w| {
+                    for id in ["a", "b"] {
+                        w.insert_record(
+                            id.into(),
+                            id.into(),
+                            RecordOrigin::Bean,
+                            0,
+                            1_800_000_000,
+                            9_000,
+                        )?;
+                        w.set_record_mode(id, RecordMode::QuickNote)?;
+                        let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
+                        if id == "b" && case == "silence" {
+                            w.finish_transcription_no_speech(&key)?;
+                        } else {
+                            w.accept_transcript(&key, id, "准备出发", 0, 1000, "test")?;
+                            w.finish_transcription(&key)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        rt.processing.queue_auto_summarize("a".into());
+        if case == "cancel" {
+            rt.processing.cancel_all_transcriptions_for_record("a");
+        }
+        rt.processing.queue_auto_summarize("b".into());
+        rt.drive_analysis_queue();
+        match case {
+            "reopen" => {
+                assert_eq!(rt.processing.pending.len(), 1);
+                drop(rt);
+                rt = KoeRuntime::open(&dir.0).unwrap();
+                configure_voice_test(&mut rt);
+                assert!(rt.store.voice_note_progress("a").unwrap().is_some());
+                for id in ["a", "b"] {
+                    rt.processing.queue_auto_summarize(id.into());
+                }
+                rt.drive_analysis_queue();
+                assert!(rt.processing.auto_summarize.is_empty());
+            }
+            "short" => {
+                assert_eq!(rt.processing.pending.len(), 1);
+                let operation_id = *rt.processing.pending.keys().next().unwrap();
+                let reply = json!({"schemaVersion":2, "title":"准备出发", "overview":"准备出发",
+                    "topics":[{"text":"准备出发","sources":["S1"]}]});
+                rt.processing.completed.push_back(ProviderEvent {
+                    operation_id,
+                    record_id: "a".into(),
+                    result: Ok(ProviderOutput::Chat {
+                        text: reply.to_string(),
+                    }),
+                });
+                rt.poll_timers(5, 1_800_000_000);
+                assert!(rt.store.voice_note_edition("a").unwrap().is_some());
+            }
+            _ => assert!(rt.store.voice_note_progress("a").unwrap().is_none()),
+        }
+        assert!(rt.processing.pending.is_empty());
+        assert!(!rt.drive_analysis_queue());
+        assert!(!rt
+            .processing
+            .has_queued_auto_work(&rt.store, |_| SpeechEngine::Cloud, true));
+    }
+}
+
+fn configure_voice_test(rt: &mut KoeRuntime) {
+    rt.processing.capture_requests = true;
+    rt.dispatch_json(
+        &json!({"type":"configure_provider","deepseekApiKey":"ds-test","doubaoApiKey":"db-test","apiKey":"long-voice-test-key","model":"deepseek-chat","asrEndpoint":"https://dashscope.aliyuncs.com/api-ws/v1/inference"}).to_string(),
+        1_800_000_000,
+    );
 }

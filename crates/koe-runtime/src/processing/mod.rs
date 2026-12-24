@@ -263,11 +263,7 @@ impl ProcessingHub {
         if self
             .auto_summarize
             .iter()
-            .any(|id| {
-                !self.local_opus_windows.contains_key(id)
-                    && !device.awaiting_bean_original(store, id)
-                    && store.record_header(id).is_none_or(|r| !r.is_analysis_pending())
-            })
+            .any(|id| self.auto_summary_ready(store, Some(device), id))
             && self.text_provider_configured_for(store)
             && (!self.has_pending_in_lane(ProviderLane::Summary)
                 || self
@@ -357,6 +353,7 @@ impl ProcessingHub {
     }
 
     pub(crate) fn cancel_all_transcriptions_for_record(&mut self, id: &str) {
+        self.auto_summarize.remove(id);
         self.auto_transcribe.remove(id);
         self.local_opus_windows.remove(id);
         self.dual_transcriptions.retain(|(rid, _), _| rid != id);
@@ -490,7 +487,7 @@ impl ProcessingHub {
         (self
             .auto_summarize
             .iter()
-            .any(|id| !self.local_opus_windows.contains_key(id))
+            .any(|id| self.auto_summary_ready(store, None, id))
             && self.text_provider_configured_for(store))
             || !self.local_opus_windows.is_empty()
             || (!self.auto_transcribe.is_empty()
@@ -585,11 +582,7 @@ impl ProcessingHub {
         if self.text_provider_configured_for(store) && !self.has_pending_in_lane(ProviderLane::Summary) {
             self.auto_summarize
                 .iter()
-                .find(|id| {
-                    !self.local_opus_windows.contains_key(*id)
-                        && !device.awaiting_bean_original(store, id)
-                        && store.record_header(id).is_none_or(|r| !r.is_analysis_pending())
-                })
+                .find(|id| self.auto_summary_ready(store, Some(device), id))
                 .cloned()
         } else {
             None
@@ -846,17 +839,20 @@ impl ProcessingHub {
             return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
         }
         let system = Self::minutes_system_prompt(store, record.mode);
-        if explicit && record.mode == RecordMode::QuickNote
+        if record.mode == RecordMode::QuickNote
             && (store.voice_note_for_record(id).is_some() || store.record_header(id).is_some_and(|h| h.duration_ms() > 600_000))
             && matches!(record.origin, RecordOrigin::Microphone | RecordOrigin::Bean | RecordOrigin::ImportedAudio)
         {
+            if !explicit && !record.has_completed_transcription() {
+                return Ok(());
+            }
             let single = store.voice_note_for_record(id).is_none().then(|| {
                 koe_client_services::product_store::VoiceNoteMembers::single(&record)
             });
             if let Some(note) = single {
                 store.transact_voice_note(&[id], note, |_| Ok(()))?;
             }
-            return self.start_voice_note(store, job_seq, id, system);
+            return self.start_voice_note(store, job_seq, id, system, explicit);
         }
         let sources = record
             .aggregate
@@ -1914,6 +1910,9 @@ impl KoeRuntime {
         let progressed = self
             .processing
             .commit_auto_item_result(id, summary, &result);
+        if summary && progressed {
+            self.processing.clear_auto_note(&self.store, id);
+        }
         if let Err(error) = result {
             self.set_error(error.message());
         }

@@ -32,13 +32,73 @@ fn plan<'a>(
 }
 
 impl ProcessingHub {
+    // Only a fresh completion event for each member permits an automatic note.
+    // Waiting for another event must neither wake the worker nor block other notes.
+    pub(super) fn auto_summary_ready(
+        &self,
+        store: &ProductStore,
+        device: Option<&DeviceHub>,
+        id: &str,
+    ) -> bool {
+        let ready = |part: &str| {
+            !self.local_opus_windows.contains_key(part)
+                && !device.is_some_and(|d| d.awaiting_bean_original(store, part))
+                && store.record_header(part).is_none_or(|r| !r.is_analysis_pending())
+        };
+        let Some(note) = store.voice_note_for_record(id) else {
+            return ready(id);
+        };
+        note.note_id == id
+            && note.members.iter().all(|part| {
+                self.auto_summarize.contains(&part.record_id)
+                    && !self.is_transcription_pending(&part.record_id)
+                    && ready(&part.record_id)
+            })
+    }
+
+    pub(super) fn clear_auto_note(&mut self, store: &ProductStore, id: &str) {
+        if let Some(note) = store.voice_note_for_record(id) {
+            for member in &note.members {
+                self.auto_summarize.remove(&member.record_id);
+            }
+        }
+    }
+
+    fn auto_note_valid(store: &ProductStore, id: &str) -> Result<bool, StoreError> {
+        let note = store.voice_note_for_record(id).ok_or_else(stale)?;
+        if note.gaps().next().is_some()
+            || store.voice_note_progress(id)?.is_some()
+            || store.voice_note_edition(id)?.is_some()
+        {
+            return Ok(false);
+        }
+        for member in &note.members {
+            if !store.try_record(&member.record_id)?.is_some_and(|r| {
+                r.ensure_live().is_ok()
+                    && r.mode == RecordMode::QuickNote
+                    && matches!(
+                        r.origin,
+                        RecordOrigin::Microphone | RecordOrigin::Bean | RecordOrigin::ImportedAudio
+                    )
+                    && r.has_completed_transcription()
+            }) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn start_voice_note(
         &mut self,
         store: &mut ProductStore,
         job_seq: &mut JobSequence,
         id: &str,
         system: String,
+        explicit: bool,
     ) -> Result<(), StartError> {
+        if !explicit && !Self::auto_note_valid(store, id)? {
+            return Ok(());
+        }
         let read = store.voice_note_read(id)?.ok_or_else(stale)?;
         let id = &read.aggregate.recording_id;
         let version = store.voice_note_input_version(id)?.ok_or_else(stale)?;
@@ -46,7 +106,7 @@ impl ProcessingHub {
         let grant = Grant::Note;
         let saved = store.voice_note_progress(id)?;
         let Step::Request { user, progress } = plan(&read, version, store, &system)?
-            .start(saved.as_ref(), grant, true)
+            .start(saved.as_ref(), grant, explicit)
             .map_err(|_| stale())?
         else {
             return Err(stale().into());
@@ -54,6 +114,9 @@ impl ProcessingHub {
         let key = store.transact_voice_note_progress(id, version, Some(&progress), |w| {
             w.begin_analysis(id, AnalysisStage::Summarizing)
         })?;
+        if explicit {
+            self.clear_auto_note(store, id);
+        }
         self.submit_note(
             job_seq,
             key,
