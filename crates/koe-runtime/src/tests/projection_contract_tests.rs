@@ -1675,8 +1675,44 @@ fn voice_note_entry_precedes_windowing_and_keeps_old_links_across_midnight_and_t
         &mut runtime,
         json!({"type": "trash_record", "recordId": "entry"}),
     );
-    assert_eq!(trashed["recordWindow"]["totalLiveCount"], 24);
-    assert_eq!(find_row(&trashed, "backfill")["segmentCount"], 2);
+    assert_eq!(trashed["recordWindow"]["totalLiveCount"], 23);
+    let quick = &trashed["workspaces"]["quickNote"];
+    assert_eq!(quick["totalCount"], 21);
+    assert_eq!(quick["inboxCount"], 21);
+    for (id, _) in slices {
+        assert!(runtime.store.record_header(id).unwrap().is_trashed());
+        for rows in [&trashed["records"], &quick["cards"]] {
+            assert!(rows.as_array().unwrap().iter().all(|row| row["id"] != id));
+        }
+    }
+
+    let restored = dispatch(
+        &mut runtime,
+        json!({"type": "restore_record", "recordId": "entry"}),
+    );
+    assert_eq!(restored["recordWindow"]["totalLiveCount"], 24);
+    assert_eq!(restored["workspaces"]["quickNote"]["totalCount"], 22);
+    let reopened = dispatch(
+        &mut runtime,
+        json!({"type": "select_record", "recordId": "tail"}),
+    );
+    assert_eq!(find_row(&reopened, "entry")["segmentCount"], 3);
+    assert_eq!(runtime.store.voice_note_entry_id("tail"), Some("entry"));
+
+    // A source-only transaction bypasses the whole-note intent, leaving a gap.
+    runtime
+        .commit_record("entry", |w| w.trash_record("entry", NOW * 1_000))
+        .unwrap();
+    let partial = runtime.snapshot(NOW);
+    assert_eq!(partial["recordWindow"]["totalLiveCount"], 24);
+    assert_eq!(partial["workspaces"]["quickNote"]["totalCount"], 22);
+    assert_eq!(find_row(&partial, "backfill")["segmentCount"], 2);
+    assert_eq!(runtime.store.voice_note_entry_id("tail"), Some("backfill"));
+    let read = runtime.store.voice_note_read("tail").unwrap().unwrap();
+    assert_eq!(
+        read.members.gaps().collect::<Vec<_>>(),
+        vec![5_000..day_ms + 5_000]
+    );
 }
 
 #[test]
