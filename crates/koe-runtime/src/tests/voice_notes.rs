@@ -1,3 +1,5 @@
+mod manual_marks;
+
 use super::{batch_recovery_tests::read_http_request, common::poll_until};
 use koe_engine::product::ReviewState;
 use std::{

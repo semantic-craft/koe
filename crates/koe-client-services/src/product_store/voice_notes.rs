@@ -291,6 +291,29 @@ impl VoiceNotes {
             {
                 return Err(invalid());
             }
+            // A manual highlight is a sentence selection on a slice. Only newly
+            // selected sentences add marks, never replay the slice's capture bookmarks.
+            if let Some((before, (after, _))) = change.old.zip(change.new) {
+                for &id in after
+                    .highlighted_segments
+                    .difference(&before.highlighted_segments)
+                {
+                    let note = staged
+                        .entry(old.note_id.clone())
+                        .or_insert_with(|| old.clone());
+                    let Some(member) = note.members.iter().find(|m| m.record_id == change.id)
+                    else {
+                        continue;
+                    };
+                    let segment = after.aggregate.spine.get(id).ok_or_else(invalid)?;
+                    let duration = member.end_ms - member.start_ms;
+                    if segment.start_ms < segment.end_ms && segment.start_ms < duration {
+                        let ms = member.start_ms + segment.start_ms;
+                        let index = note.marks_ms.partition_point(|&t| t <= ms);
+                        note.marks_ms.insert(index, ms);
+                    }
+                }
+            }
             let removed = change.new.is_none();
             if removed
                 || change
