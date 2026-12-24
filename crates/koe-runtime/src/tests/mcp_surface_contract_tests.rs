@@ -170,7 +170,7 @@ fn setup_mic_runtime(root: &Path, now: u64) -> KoeRuntime {
     let mut rt = open_utc_runtime(root, now);
     dispatch_ok(
         &mut rt,
-        json!({"type": "sync_app_metadata", "version": "2.8.5", "build": "23", "platform": "macos", "supportsSystemAudio": true}),
+        json!({"type": "sync_app_metadata", "version": "2.9.0", "build": "24", "platform": "macos", "supportsSystemAudio": true}),
         now,
     );
     dispatch_ok(
