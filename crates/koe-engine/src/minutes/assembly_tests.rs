@@ -211,6 +211,43 @@ fn one_reference_to_a_split_sentence_does_not_cover_both_parts() {
 }
 
 #[test]
+fn split_plan_sources_cannot_certify_the_old_plan() {
+    let raw = r#"{"schemaVersion":2,"title":"跳读末章","overview":"跳读末章","topics":[{"text":"跳读末章","sources":["S1"]}],"actions":[{"text":"跳读末章","sources":["S1"]}],"decisions":[{"text":"跳读末章","sources":["S1"]}]}"#;
+    for kind in ["actions", "decisions"] {
+        let rec = recording(&[(5, "跳读末章改读开头")]);
+        let parts = blocks(&rec, 4);
+        let drafts = [extract(&parts[0], "actions"), extract(&parts[1], kind)];
+        let Some(edit) = NoteAssembly::new(&rec, 7, &parts, &drafts) else {
+            panic!("valid edit")
+        };
+        let note = edit.finish(Some(raw));
+        assert!(note.actions.is_empty() && note.decisions.is_empty());
+        assert!(!note.title.contains("跳读") && !note.overview.contains("跳读"));
+        assert!(note.review_items.iter().any(|item| item.contains("S1")));
+        assert_eq!(ids(&note), [1, 1]);
+        assert_eq!(note.topics[0].title, "跳读末章");
+        assert_eq!(note.topics[1].title, "改读开头");
+        let summary = r#"{"schemaVersion":2,"title":"跳读末章","overview":"跳读末章","topics":[{"text":"跳读末章","sources":["S1"]}]}"#;
+        let without_actions = edit.finish(Some(summary));
+        assert_eq!(without_actions.overview, note.overview);
+        assert_eq!(without_actions.title, note.title);
+    }
+
+    let rec = recording(&[(5, "跳读末章几点开会")]);
+    let parts = blocks(&rec, 4);
+    let mut first = extract(&parts[0], "actions");
+    first.decisions.clone_from(&first.actions);
+    let drafts = [first, extract(&parts[1], "questions")];
+    let Some(edit) = NoteAssembly::new(&rec, 7, &parts, &drafts) else {
+        panic!("valid edit")
+    };
+    let note = edit.finish(Some(raw));
+    assert_eq!(note.overview, "跳读末章");
+    assert_eq!(note.actions[0].claim, "跳读末章");
+    assert_eq!(note.questions[0].claim, "几点开会");
+}
+
+#[test]
 fn an_editor_stopping_before_a_change_of_plan_cannot_publish_the_old_plan(
 ) -> Result<(), crate::product::ProductError> {
     use crate::product::{AnalysisStage, ProductWorkspace, RecordOrigin, SourceRef};
