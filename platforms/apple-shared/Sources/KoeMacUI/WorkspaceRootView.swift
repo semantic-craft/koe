@@ -1,6 +1,7 @@
 import SwiftUI
 
 public struct KoeWorkspaceRootView: View {
+    @State private var quickNoteReading = QuickNoteReading()
     public let store: HostSessionStore
     private let importAction: () -> Void
     private let exportAction: (String) -> Void
@@ -134,7 +135,9 @@ public struct KoeWorkspaceRootView: View {
 
     @ViewBuilder func page(_ section: String) -> some View {
         switch section {
-        case "notes": QuickNoteWorkspaceView(store: store, onExportWorkspace: exportWorkspaceAction)
+        case "notes": QuickNoteWorkspaceView(
+            store: store, reading: quickNoteReading, onExportWorkspace: exportWorkspaceAction
+        )
         case "all_day": AllDayWorkspaceView(store: store, onExportWorkspace: exportWorkspaceAction)
         case "records":
             RecordListView(

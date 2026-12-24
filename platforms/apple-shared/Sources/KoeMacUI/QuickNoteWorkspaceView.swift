@@ -4,7 +4,7 @@ public struct QuickNoteWorkspaceView: View {
     public let store: HostSessionStore
     private let onExportWorkspace: (WorkspaceExportRequest) -> Void
 
-    @State private var selectedFilter: QuickNoteFilterSelection = .all
+    @State private var reading = QuickNoteReading()
     @State private var includeAnalysis = true
     @State private var includeSources = true
 
@@ -14,6 +14,11 @@ public struct QuickNoteWorkspaceView: View {
     ) {
         self.store = store
         self.onExportWorkspace = onExportWorkspace
+    }
+
+    init(store: HostSessionStore, reading: QuickNoteReading, onExportWorkspace: @escaping (WorkspaceExportRequest) -> Void) {
+        self.init(store: store, onExportWorkspace: onExportWorkspace)
+        _reading = State(initialValue: reading)
     }
 
     private var quickNote: QuickNoteWorkspaceSnapshot {
@@ -26,14 +31,25 @@ public struct QuickNoteWorkspaceView: View {
     }
 
     private var visibleCards: [QuickNoteCardSnapshot] {
-        quickNote.filteredCards(for: selectedFilter)
+        quickNote.filteredCards(for: reading.selectedFilter)
     }
 
     private var activeCard: QuickNoteCardSnapshot? {
-        quickNote.resolvedSelectedCard(for: selectedFilter)
+        quickNote.resolvedSelectedCard(for: reading.selectedFilter)
     }
 
     public var body: some View {
+        ScrollViewReader { scroll in
+            workspace
+                .onChange(of: activeCard?.id, initial: true) { _, id in
+                    if let id, let origin = reading.takeOrigin(for: id) {
+                        scroll.scrollTo(origin, anchor: .center)
+                    }
+                }
+        }
+    }
+
+    private var workspace: some View {
         GeometryReader { proxy in
             let contentWidth = max(0, min(proxy.size.width - AppSpacing.page * 2, 1140))
             ScrollView {
@@ -61,6 +77,7 @@ public struct QuickNoteWorkspaceView: View {
                         if let card = activeCard {
                             QuickNoteCardInspectorView(
                                 card: card,
+                                reading: reading,
                                 projects: quickNote.projects,
                                 store: store,
                                 availableWidth: contentWidth,
@@ -84,9 +101,9 @@ public struct QuickNoteWorkspaceView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.QuickNote.page)
         .onChange(of: quickNote.projects) { _, updated in
-            if case .project(let name) = selectedFilter,
+            if case .project(let name) = reading.selectedFilter,
                !updated.contains(where: { $0.name == name }) {
-                selectedFilter = .all
+                reading.selectedFilter = .all
             }
         }
     }
@@ -164,24 +181,24 @@ public struct QuickNoteWorkspaceView: View {
                 filterPill(
                     "全部 (\(quickNote.totalCount))",
                     id: KoeAccessibilityID.QuickNote.filterAll,
-                    isSelected: selectedFilter == .all
+                    isSelected: reading.selectedFilter == .all
                 ) {
-                    selectedFilter = .all
+                    reading.selectedFilter = .all
                 }
                 filterPill(
                     "收件箱 (\(quickNote.inboxCount))",
                     id: KoeAccessibilityID.QuickNote.filterInbox,
-                    isSelected: selectedFilter == .inbox
+                    isSelected: reading.selectedFilter == .inbox
                 ) {
-                    selectedFilter = .inbox
+                    reading.selectedFilter = .inbox
                 }
                 ForEach(quickNote.projects) { project in
                     filterPill(
                         "\(project.name) (\(project.count))",
                         id: KoeAccessibilityID.QuickNote.filterProject(project.name),
-                        isSelected: selectedFilter == .project(project.name)
+                        isSelected: reading.selectedFilter == .project(project.name)
                     ) {
-                        selectedFilter = .project(project.name)
+                        reading.selectedFilter = .project(project.name)
                     }
                 }
             }
@@ -272,5 +289,53 @@ public struct QuickNoteWorkspaceView: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier(id)
         .accessibilityValue(isSelected ? "selected" : "unselected")
+    }
+}
+
+@Observable
+final class QuickNoteReading {
+    enum Anchor: Hashable {
+        case segment(String)
+        case topic(Int)
+        case item(String)
+    }
+
+    var selectedFilter: QuickNoteFilterSelection = .all
+    var expandedTopics: Set<Int> = []
+    private var recordID: String?
+    private var origin: Anchor?
+
+    func open(
+        _ source: SourceSnapshot, in card: QuickNoteCardSnapshot, from anchor: Anchor, markMs: UInt64? = nil
+    ) -> HostCommand {
+        recordID = card.id
+        origin = anchor
+        return card.openSourceCommand(for: source, markMs: markMs)
+    }
+
+    func takeOrigin(for id: String) -> Anchor? {
+        defer { origin = nil }
+        guard recordID == id else {
+            recordID = id
+            expandedTopics.removeAll()
+            return nil
+        }
+        return origin
+    }
+}
+
+extension QuickNoteCardSnapshot {
+    func source(for segment: SegmentSnapshot) -> SourceSnapshot {
+        SourceSnapshot(recordId: id, title: title, segment: segment)
+    }
+
+    func taskCommand(for segment: SegmentSnapshot) -> HostCommand {
+        let source = source(for: segment)
+        return .createTask(recordId: source.recordId, segmentId: source.segmentId)
+    }
+
+    func memoryCommand(for segment: SegmentSnapshot) -> HostCommand {
+        let source = source(for: segment)
+        return .saveMemory(recordId: source.recordId, segmentId: source.segmentId)
     }
 }

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct QuickNoteCardInspectorView: View {
     let card: QuickNoteCardSnapshot
+    let reading: QuickNoteReading
     let projects: [QuickNoteProjectCountSnapshot]
     let store: HostSessionStore
     var availableWidth: CGFloat = 940
@@ -24,15 +25,15 @@ struct QuickNoteCardInspectorView: View {
                 rawTranscriptColumn
             } else if usesSideBySideLayout {
                 HStack(alignment: .top, spacing: AppSpacing.lg) {
-                    rawTranscriptColumn
-                        .frame(maxWidth: .infinity, alignment: .topLeading)
                     analysisAndNextStepsColumn
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    rawTranscriptColumn
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
             } else {
                 VStack(alignment: .leading, spacing: AppSpacing.lg) {
-                    rawTranscriptColumn
                     analysisAndNextStepsColumn
+                    rawTranscriptColumn
                 }
             }
         }
@@ -84,11 +85,11 @@ struct QuickNoteCardInspectorView: View {
                         if let firstSegment = card.segments.first {
                             HStack(spacing: AppSpacing.sm) {
                                 KoeActionButton("从首段建待办", systemImage: "checklist") {
-                                    store.send(.createTask(recordId: card.id, segmentId: firstSegment.id))
+                                    store.send(card.taskCommand(for: firstSegment))
                                 }
                                 .accessibilityIdentifier(KoeAccessibilityID.QuickNote.createTaskFromFirstSegmentButton)
                                 KoeActionButton("从首段存记忆", systemImage: "bookmark") {
-                                    store.send(.saveMemory(recordId: card.id, segmentId: firstSegment.id))
+                                    store.send(card.memoryCommand(for: firstSegment))
                                 }
                                 .accessibilityIdentifier(KoeAccessibilityID.QuickNote.saveMemoryFromFirstSegmentButton)
                             }
@@ -208,8 +209,9 @@ struct QuickNoteCardInspectorView: View {
                         .padding(.vertical, AppSpacing.md)
                 } else {
                     VStack(alignment: .leading, spacing: AppSpacing.sm) {
-                        ForEach(Array(card.segments.enumerated()), id: \.element.id) { index, segment in
-                            segmentRow(index: index + 1, segment: segment)
+                        ForEach(card.segments) { segment in
+                            segmentRow(segment)
+                                .id(QuickNoteReading.Anchor.segment(segment.id))
                         }
                     }
                 }
@@ -217,44 +219,59 @@ struct QuickNoteCardInspectorView: View {
         }
     }
 
-    private func segmentRow(index: Int, segment: SegmentSnapshot) -> some View {
-        Button {
-            store.send(.openSource(recordId: card.id, segmentId: segment.id))
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text("[S\(index)]")
-                        .font(.system(size: AppFontSizes.xs, weight: .semibold))
-                        .foregroundStyle(AppColors.brandAccent)
-                        .monospacedDigit()
-                    if let speaker = segment.speaker, !speaker.isEmpty {
-                        KoeBadge(speaker, tint: AppColors.textSecondary)
-                    }
-                    if segment.timed == true || (segment.timed == nil && card.durationMs > 0) {
-                        Text(TimeLabel.duration(segment.startMs))
-                            .font(.system(size: AppFontSizes.xs))
-                            .foregroundStyle(AppColors.textMuted)
+    private func segmentRow(_ segment: SegmentSnapshot) -> some View {
+        let source = card.source(for: segment)
+        let anchor = QuickNoteReading.Anchor.segment(segment.id)
+        return VStack(alignment: .leading, spacing: AppSpacing.sm) {
+            Button {
+                store.send(reading.open(source, in: card, from: anchor))
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Text("[\(segment.id)]")
+                            .font(.system(size: AppFontSizes.xs, weight: .semibold))
+                            .foregroundStyle(AppColors.brandAccent)
                             .monospacedDigit()
+                        if let speaker = segment.speaker, !speaker.isEmpty {
+                            KoeBadge(speaker, tint: AppColors.textSecondary)
+                        }
+                        if segment.timed == true || (segment.timed == nil && card.durationMs > 0) {
+                            Text(TimeLabel.duration(segment.startMs))
+                                .font(.system(size: AppFontSizes.xs))
+                                .foregroundStyle(AppColors.textMuted)
+                                .monospacedDigit()
+                        }
+                        if segment.isEdited {
+                            KoeBadge("已校对", tint: AppColors.success)
+                        }
+                        Spacer()
                     }
-                    if segment.isEdited {
-                        KoeBadge("已校对", tint: AppColors.success)
-                    }
-                    Spacer()
+                    Text(segment.text)
+                        .font(.system(size: AppFontSizes.sm))
+                        .foregroundStyle(AppColors.textPrimary)
+                        .lineSpacing(4)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text(segment.text)
-                    .font(.system(size: AppFontSizes.sm))
-                    .foregroundStyle(AppColors.textPrimary)
-                    .lineSpacing(4)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                .padding(AppSpacing.md)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+                .contentShape(Rectangle())
             }
-            .padding(AppSpacing.md)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(KoeAccessibilityID.QuickNote.segmentRow(segment.id))
+
+            if !segment.marksMs.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        Text("手动标记").font(.caption).foregroundStyle(AppColors.textSecondary)
+                        VoiceMarkLinks(marks: segment.marksMs) { time in
+                            store.send(reading.open(source, in: card, from: anchor, markMs: time))
+                        }
+                    }
+                }
+            }
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(KoeAccessibilityID.QuickNote.segmentRow(segment.id))
     }
 
     private var analysisAndNextStepsColumn: some View {
@@ -263,7 +280,7 @@ struct QuickNoteCardInspectorView: View {
                 KoeCard {
                     VStack(alignment: .leading, spacing: AppSpacing.md) {
                         HStack {
-                            Text("这段话在说什么")
+                            Text("内容提要")
                                 .font(.system(size: AppFontSizes.md, weight: .semibold))
                                 .foregroundStyle(AppColors.textPrimary)
                             Spacer()
@@ -278,24 +295,12 @@ struct QuickNoteCardInspectorView: View {
                         }
 
                         if !card.visibleTopics.isEmpty {
-                            ForEach(card.visibleTopics) { topic in
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(topic.title)
-                                        .font(.system(size: AppFontSizes.sm, weight: .semibold))
-                                        .foregroundStyle(AppColors.textPrimary)
-                                    if !topic.summary.isEmpty {
-                                        Text(topic.summary)
-                                            .font(.system(size: AppFontSizes.xs))
-                                            .foregroundStyle(AppColors.textSecondary)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                    ForEach(topic.sources) { source in
-                                        SourceLink(source: source, store: store)
-                                    }
-                                }
-                                .padding(AppSpacing.md)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+                            ForEach(Array(card.visibleTopics.enumerated()), id: \.offset) { index, topic in
+                                topicRow(topic, index: index)
+                                    .id(QuickNoteReading.Anchor.topic(index))
+                                    .padding(AppSpacing.md)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
                             }
                         }
                     }
@@ -309,9 +314,51 @@ struct QuickNoteCardInspectorView: View {
                             .foregroundStyle(AppColors.textPrimary)
 
                         ForEach(card.nextSteps) { item in
-                            WorkspaceReviewItemRow(item: item, store: store)
+                            let anchor = QuickNoteReading.Anchor.item(item.id)
+                            WorkspaceReviewItemRow(item: item, store: store) { source in
+                                store.send(reading.open(source, in: card, from: anchor))
+                            }
+                            .id(anchor)
                         }
                     }
+                }
+            }
+        }
+    }
+
+    private func topicRow(_ topic: QuickNoteTopicSnapshot, index: Int) -> some View {
+        let anchor = QuickNoteReading.Anchor.topic(index)
+        let title = topic.title.isEmpty ? topic.summary : topic.title
+        let label = Text(title.isEmpty ? "原话出处" : title)
+            .font(.system(size: AppFontSizes.sm, weight: .semibold))
+            .foregroundStyle(AppColors.textPrimary)
+        return Group {
+            if topic.sources.isEmpty && (topic.title.isEmpty || topic.summary.isEmpty) {
+                label
+            } else {
+                DisclosureGroup(isExpanded: Binding(
+                    get: { reading.expandedTopics.contains(index) },
+                    set: { expanded in
+                        if expanded { reading.expandedTopics.insert(index) }
+                        else { reading.expandedTopics.remove(index) }
+                    }
+                )) {
+                    VStack(alignment: .leading, spacing: AppSpacing.sm) {
+                        if !topic.title.isEmpty, !topic.summary.isEmpty {
+                            Text(topic.summary)
+                                .font(.system(size: AppFontSizes.sm))
+                                .foregroundStyle(AppColors.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        ForEach(topic.sources) { source in
+                            SourceLink(source: source, store: store) {
+                                store.send(reading.open(source, in: card, from: anchor))
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } label: {
+                    label
                 }
             }
         }
@@ -327,6 +374,7 @@ struct QuickNoteCardInspectorView: View {
 struct WorkspaceReviewItemRow: View {
     let item: WorkspaceSourcedItemSnapshot
     let store: HostSessionStore
+    var onOpen: ((SourceSnapshot) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.sm) {
@@ -384,7 +432,7 @@ struct WorkspaceReviewItemRow: View {
             }
 
             ForEach(item.sources) { source in
-                SourceLink(source: source, store: store)
+                SourceLink(source: source, store: store, onOpen: onOpen.map { open in { open(source) } })
             }
         }
         .padding(AppSpacing.md)
