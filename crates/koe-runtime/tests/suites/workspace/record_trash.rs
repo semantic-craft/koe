@@ -657,31 +657,92 @@ fn bean_tombstone_anti_resurrection_opus_custody_and_reimport_restore() {
     assert_eq!(redownloaded["trashRecords"], json!([]));
     assert_eq!(redownloaded["records"][0]["id"], bean_id);
     assert!(redownloaded["undoTrash"].is_null());
+}
 
+#[test]
+fn manual_wav_reimport_keeps_both_titles_and_audio_independently_restorable() {
+    let dir = Sandbox::new();
+    let mut runtime = dir.open();
     let ext_wav = dir.external("external.wav");
-    write_wav(&ext_wav, 21);
-    let imp_snap = dispatch_ok(
+    let audio = write_wav(&ext_wav, 21);
+    let first = dispatch_ok(
         &mut runtime,
         json!({"type": "import_file", "path": ext_wav}),
-        NOW + 7,
+        NOW,
     );
-    let imp_id = imp_snap["selectedRecordId"].as_str().unwrap().to_owned();
+    let old_id = first["selectedRecordId"].as_str().unwrap();
     dispatch_ok(
         &mut runtime,
-        json!({"type": "trash_record", "recordId": imp_id}),
-        NOW + 8,
+        json!({"type": "rename_record", "recordId": old_id, "title": "初稿"}),
+        NOW + 1,
     );
-    assert_eq!(runtime.snapshot(NOW + 8)["undoTrash"]["recordId"], imp_id);
+    let trashed = dispatch_ok(
+        &mut runtime,
+        json!({"type": "trash_record", "recordId": old_id}),
+        NOW + 2,
+    );
+    assert_eq!(trashed["undoTrash"]["recordId"], old_id);
 
-    let reimported = dispatch_ok(
+    let second = dispatch_ok(
         &mut runtime,
         json!({"type": "import_file", "path": ext_wav}),
-        NOW + 9,
+        NOW + 3,
     );
-    assert_eq!(reimported["section"], "detail");
-    assert_eq!(reimported["detail"]["id"], imp_id);
-    assert!(reimported["undoTrash"].is_null());
-    assert_eq!(reimported["trashRecords"], json!([]));
+    let new_id = second["selectedRecordId"].as_str().unwrap();
+    assert_ne!(new_id, old_id);
+    assert_eq!(second["section"], "detail");
+    assert_eq!(second["detail"]["id"], new_id);
+    assert_eq!(second["records"].as_array().unwrap().len(), 1);
+    assert_eq!(second["records"][0]["id"], new_id);
+    assert_ne!(second["records"][0]["title"], "初稿");
+    assert_eq!(second["trashRecords"].as_array().unwrap().len(), 1);
+    assert_eq!(second["trashRecords"][0]["id"], old_id);
+    assert_eq!(second["trashRecords"][0]["title"], "初稿");
+    assert_eq!(second["undoTrash"]["recordId"], old_id);
+
+    dispatch_ok(
+        &mut runtime,
+        json!({"type": "rename_record", "recordId": new_id, "title": "复核稿"}),
+        NOW + 4,
+    );
+    let both_trashed = dispatch_ok(
+        &mut runtime,
+        json!({"type": "trash_record", "recordId": new_id}),
+        NOW + 5,
+    );
+    assert_eq!(both_trashed["undoTrash"]["recordId"], new_id);
+    assert_eq!(both_trashed["trashRecords"].as_array().unwrap().len(), 2);
+    let undone = dispatch_ok(
+        &mut runtime,
+        json!({"type": "restore_record", "recordId": new_id}),
+        NOW + 6,
+    );
+    assert!(undone["undoTrash"].is_null());
+    assert_eq!(undone["records"][0]["id"], new_id);
+    assert_eq!(undone["trashRecords"].as_array().unwrap().len(), 1);
+    assert_eq!(undone["trashRecords"][0]["id"], old_id);
+
+    fs::remove_file(&ext_wav).unwrap();
+    drop(runtime);
+    let mut runtime = dir.open();
+    let restored = dispatch_ok(
+        &mut runtime,
+        json!({"type": "restore_record", "recordId": old_id}),
+        NOW + 7,
+    );
+    assert_eq!(restored["trashRecords"], json!([]));
+    assert!(restored["undoTrash"].is_null());
+    drop(runtime);
+
+    let reopened = dir.open().snapshot(NOW + 8);
+    let records = reopened["records"].as_array().unwrap();
+    assert_eq!(records.len(), 2);
+    for (id, title) in [(old_id, "初稿"), (new_id, "复核稿")] {
+        let record = records.iter().find(|record| record["id"] == id).unwrap();
+        assert_eq!(record["title"], title);
+        let owned = recording_assets::audio_path(&dir.0, id).unwrap();
+        assert_eq!(fs::read(owned).unwrap(), audio);
+    }
 }
 
 #[test]
