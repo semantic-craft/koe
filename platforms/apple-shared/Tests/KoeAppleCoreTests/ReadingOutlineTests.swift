@@ -59,5 +59,11 @@ import Testing
     #expect(mixed.visibleSummary.map { $0.text } == ["迁移原稿"])
     payload["minutesStale"] = true
     let stale = try JSONDecoder().decode(RecordDetailSnapshot.self, from: JSONSerialization.data(withJSONObject: payload))
-    #expect(stale.visibleSummary.map { $0.text } == ["迁移原稿", "派生概述"])
+    #expect(stale.currentMinutes == nil)
+    #expect(stale.summary == mixed.summary)
+    #expect(stale.visibleSummary.map { $0.text } == ["迁移原稿"])
+
+    var freshWithoutOutline = mixed
+    freshWithoutOutline.structuredMinutes = nil
+    #expect(freshWithoutOutline.visibleSummary.map { $0.text } == ["迁移原稿", "派生概述"])
 }
