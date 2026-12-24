@@ -608,9 +608,22 @@ impl KoeRuntime {
                 } else {
                     record.duration_ms()
                 };
+                let mut next_steps = if is_inspectable {
+                    items.for_record(rec_id)
+                } else {
+                    Vec::new()
+                };
                 let (segments, topics) = if is_inspectable {
                     match self.store.record(rec_id) {
                         Some(hydrated) => {
+                            if record.is_minutes_stale() {
+                                let stored = self.store.state().items;
+                                next_steps.retain(|step| {
+                                    !stored
+                                        .get(step.row.0.id)
+                                        .is_some_and(|item| hydrated.is_stale_note_candidate(item))
+                                });
+                            }
                             let segments = hydrated
                                 .aggregate
                                 .spine
@@ -662,11 +675,6 @@ impl KoeRuntime {
                 let gist = summary
                     .map(|m| m.overview().to_owned())
                     .filter(|s| !s.is_empty());
-                let next_steps = if is_inspectable {
-                    items.for_record(rec_id)
-                } else {
-                    Vec::new()
-                };
                 let can_summarize =
                     record.segment_count() > 0 && configured && !record.is_analysis_pending();
                 QuickNoteCardDto {

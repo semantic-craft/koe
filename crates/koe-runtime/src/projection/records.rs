@@ -76,12 +76,22 @@ impl<'a> RecordWindowFilter<'a> {
 // Only remove a repeated heading at a word or punctuation boundary. A shared
 // prefix can be part of a distinct topic, especially in Chinese.
 fn without_heading<'a>(text: &'a str, heading: &str) -> &'a str {
-    let separator = |c: char| c.is_whitespace() || "：:，,。.—-·、；;".contains(c);
-    match text.strip_prefix(heading) {
-        Some(rest) if !heading.is_empty() && (rest.is_empty() || rest.starts_with(separator)) => {
-            rest.trim_start_matches(separator)
+    let Some(rest) = text.strip_prefix(heading).filter(|_| !heading.is_empty()) else {
+        return text;
+    };
+    // A period or hyphen can belong to a number, version or compound word.
+    // Only consume it as a delimiter when it stands alone.
+    let separator = |c: char| c.is_whitespace() || "：:，,。—·、；;".contains(c);
+    let body = rest.trim_start_matches(separator);
+    if let Some(tail) = body.strip_prefix(['.', '-']) {
+        if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+            return tail.trim_start_matches(separator);
         }
-        _ => text,
+    }
+    if body.is_empty() || body.len() < rest.len() {
+        body
+    } else {
+        text
     }
 }
 

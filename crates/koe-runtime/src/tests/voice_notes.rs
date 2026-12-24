@@ -342,11 +342,24 @@ fn only_final_speech_triggers_one_summary_and_reading_never_requeues_it() {
     );
     reopened.poll_timers(1_000, later);
     assert_no_work(&reopened, &id, &chat);
+    command_at(
+        &mut reopened,
+        json!({"type":"navigate","section":"notes"}),
+        later,
+    );
+    reopened.poll_timers(1_000, later);
+    assert_no_work(&reopened, &id, &chat);
+    let snapshot = reopened.snapshot(later);
+    let card = &snapshot["workspaces"]["quickNote"]["cards"][0];
+    assert_eq!(card["id"], id);
+    let steps = card["nextSteps"].as_array().unwrap();
+    assert_eq!(steps.len(), STEPS.keep.len());
     let record = reopened.record(&id).unwrap();
     let items = &reopened.store.state().items;
     assert_eq!(items.len(), 2);
-    for (line, &(start, original)) in STEPS.keep.iter().zip(STEPS.excerpts) {
-        let item = items.values().find(|it| it.text == *line).unwrap();
+    for ((step, line), &(start, original)) in steps.iter().zip(STEPS.keep).zip(STEPS.excerpts) {
+        assert_eq!(step["text"], *line);
+        let item = &items[step["id"].as_str().unwrap()];
         assert_eq!(item.review, ReviewState::Proposed);
         assert!(!item.completed && item.due.is_none());
         assert_eq!(item.sources.len(), 1);

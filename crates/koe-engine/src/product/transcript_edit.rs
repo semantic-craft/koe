@@ -199,8 +199,8 @@ impl ProductRecord {
         Ok(())
     }
 
-    pub(super) fn mark_transcript_edited(&mut self) {
-        self.content_revision = self.content_revision.saturating_add(1);
+    fn mark_transcript_edited(&mut self, items: &mut BTreeMap<String, SourcedItem>) {
+        self.advance_content_revision(items);
         if matches!(
             self.analysis,
             AnalysisState::Pending {
@@ -264,7 +264,7 @@ impl ProductWorkspace {
             .spine
             .update_segment_text(source.segment_id, clean);
         debug_assert!(updated);
-        record.mark_transcript_edited();
+        record.mark_transcript_edited(&mut self.items);
         let receipt = record.edit_receipt(&source.record_id, 1);
         self.changed();
         Ok(receipt)
@@ -296,7 +296,7 @@ impl ProductWorkspace {
             .spine
             .set_speaker(source.segment_id, next_speaker.map(ToOwned::to_owned));
         debug_assert!(updated);
-        record.mark_transcript_edited();
+        record.mark_transcript_edited(&mut self.items);
         let receipt = record.edit_receipt(&source.record_id, 1);
         self.changed();
         Ok(receipt)
@@ -353,7 +353,7 @@ impl ProductWorkspace {
             }
             return Err(ProductError::InvalidInput("未找到该说话人".to_string()));
         }
-        record.mark_transcript_edited();
+        record.mark_transcript_edited(&mut self.items);
         let receipt = record.edit_receipt(record_id, count);
         self.changed();
         Ok(receipt)

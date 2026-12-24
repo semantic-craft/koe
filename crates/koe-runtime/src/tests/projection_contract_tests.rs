@@ -1248,6 +1248,158 @@ fn quick_card<'a>(snapshot: &'a Value, id: &str) -> &'a Value {
         .unwrap()
 }
 
+fn summarize_note(w: &mut koe_engine::product::ProductWorkspace, title: &str, actions: Value) {
+    let key = w
+        .begin_analysis("note", AnalysisStage::Summarizing)
+        .unwrap();
+    let spine = &w.record("note").unwrap().aggregate.spine;
+    let raw = json!({
+        "schemaVersion": 2, "title": title, "overview": title,
+        "topics": [{"text": title, "summary": title, "sources": ["S1"]}],
+        "decisions": [], "actions": actions, "questions": [], "terms": [], "reviewItems": []
+    });
+    let minutes = koe_engine::minutes::parse_meeting_minutes_json(&raw.to_string(), spine).unwrap();
+    w.complete_summary(&key, minutes).unwrap();
+}
+
+#[test]
+fn note_previews_keep_signed_numbers_and_embedded_headings() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                "note".into(),
+                "温度".into(),
+                RecordOrigin::Note,
+                0,
+                common::NOW,
+                5_000,
+            )?;
+            w.set_record_mode("note", koe_engine::product::RecordMode::QuickNote)?;
+            w.append_transcript(
+                "note",
+                "温度 -5°C。降幅：-1.5%。比例 .5%。温度计校准，版本 1.2，X-ray。",
+                0,
+                4_000,
+                "manual",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for (heading, title, expected) in [
+        ("温度", "温度 -5°C", "-5°C"),
+        ("降幅", "降幅：-1.5%", "-1.5%"),
+        ("比例", "比例 .5%", ".5%"),
+        ("温度", "温度计校准", "温度计校准"),
+        ("版本 1", "版本 1.2", "版本 1.2"),
+        ("X", "X-ray", "X-ray"),
+        ("温度", "温度 - 读数", "读数"),
+    ] {
+        runtime
+            .commit(|w| {
+                w.rename_record("note", heading)?;
+                summarize_note(w, title, json!([]));
+                Ok(())
+            })
+            .unwrap();
+        let snap = runtime.snapshot(common::NOW);
+        for row in [find_row(&snap, "note"), quick_card(&snap, "note")] {
+            assert_eq!(row["summaryPreview"], expected, "{title}");
+        }
+    }
+}
+
+#[test]
+fn editing_note_retires_only_unreviewed_unchanged_summary_actions() {
+    use koe_engine::product::{ItemKind, RecordMode, ReviewDecision, ReviewState, SourceRef};
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            w.insert_record(
+                "note".into(),
+                "订单".into(),
+                RecordOrigin::Note,
+                0,
+                common::NOW,
+                5_000,
+            )?;
+            w.set_record_mode("note", RecordMode::QuickNote)?;
+            let segment_id =
+                w.append_transcript("note", "明天发货，先备货、打包、复核。", 0, 4_000, "manual")?;
+            let source = SourceRef {
+                record_id: "note".into(),
+                segment_id,
+            };
+            summarize_note(
+                w,
+                "订单",
+                json!([
+                    {"text":"明天发货","sources":["S1"]},
+                    {"text":"备货","sources":["S1"]},
+                    {"text":"打包","sources":["S1"]},
+                    {"text":"复核","sources":["S1"]}
+                ]),
+            );
+            for (text, decision) in [
+                ("备货", ReviewDecision::Accept),
+                ("打包", ReviewDecision::Dismiss),
+            ] {
+                let id = w.propose_item(ItemKind::Task, text, vec![source.clone()])?;
+                w.review_item(&id, decision)?;
+            }
+            let edited = w.propose_item(ItemKind::Task, "复核", vec![source.clone()])?;
+            w.edit_item(&edited, "人工复核", None)?;
+            w.propose_item(ItemKind::Task, "手填提醒", vec![source])?;
+            Ok(())
+        })
+        .unwrap();
+    let before = runtime.snapshot(common::NOW);
+    let card = quick_card(&before, "note");
+    assert!(card["nextSteps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["text"] == "明天发货"));
+    let source = runtime.store.state().items.values().next().unwrap().sources[0].clone();
+    runtime
+        .commit(|w| {
+            w.edit_segment_text(&source, "不发货")?;
+            Ok(())
+        })
+        .unwrap();
+    drop(runtime);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    for refreshed in [false, true] {
+        if refreshed {
+            runtime
+                .commit(|w| {
+                    summarize_note(w, "不发货", json!([]));
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let snapshot = runtime.snapshot(common::NOW);
+        let card = quick_card(&snapshot, "note");
+        assert_eq!(card["minutesStale"], !refreshed);
+        let steps = card["nextSteps"].as_array().unwrap();
+        assert!(!steps.iter().any(|row| row["text"] == "明天发货"));
+        for text in ["备货", "人工复核", "手填提醒"] {
+            assert!(steps.iter().any(|row| row["text"] == text), "{text}");
+        }
+        assert_eq!(steps.len(), 3);
+        let items = &runtime.store.state().items;
+        assert!(items
+            .values()
+            .any(|it| it.text == "备货" && it.review == ReviewState::Accepted));
+        assert!(items
+            .values()
+            .any(|it| it.text == "打包" && it.review == ReviewState::Dismissed));
+    }
+}
+
 #[test]
 fn note_previews_preserve_names_and_focus_across_reopens_and_reject_late_summaries() {
     use koe_engine::minutes::parse_meeting_minutes_json;
