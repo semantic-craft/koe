@@ -750,8 +750,9 @@ impl SqliteBackend {
         query: &str,
         filter: &SearchFilter,
         limit: usize,
+        notes: &super::VoiceNotes,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
-        self.search_hits_inner(query, filter, limit, None)
+        self.search_hits_inner(query, filter, limit, notes, false)
     }
 
     pub(super) fn search_hits_grouped_filtered(
@@ -761,7 +762,7 @@ impl SqliteBackend {
         limit: usize,
         notes: &super::VoiceNotes,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
-        self.search_hits_inner(query, filter, limit, Some(notes))
+        self.search_hits_inner(query, filter, limit, notes, true)
     }
 
     fn search_hits_inner(
@@ -769,7 +770,8 @@ impl SqliteBackend {
         query: &str,
         filter: &SearchFilter,
         limit: usize,
-        notes: Option<&super::VoiceNotes>,
+        notes: &super::VoiceNotes,
+        grouped: bool,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
         sqlite_fts::search_hits_two_stage(
             &self.conn,
@@ -777,6 +779,7 @@ impl SqliteBackend {
             filter,
             limit,
             notes,
+            grouped,
             || {
                 self.fts_self_heal_count
                     .fetch_add(1, AtomicOrdering::Relaxed);

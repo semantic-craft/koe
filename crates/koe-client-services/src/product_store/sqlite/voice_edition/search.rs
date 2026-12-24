@@ -48,7 +48,7 @@ pub(in crate::product_store) fn rebuild(conn: &Connection) -> Result<(), StoreEr
 }
 
 pub(super) fn index(tx: &Connection, edition: &Value) -> Result<(), StoreError> {
-    for (id, text) in tokens(edition)? {
+    for (id, text) in tokens(edition, true)? {
         let title: String = tx
             .query_row("SELECT title FROM records WHERE id=?1", params![id], |r| {
                 r.get(0)
@@ -80,10 +80,11 @@ pub(in crate::product_store::sqlite) fn reindex_after_rename(
 
 pub(in crate::product_store) fn for_record(
     conn: &Connection,
-    notes: Option<&crate::product_store::VoiceNotes>,
+    notes: &crate::product_store::VoiceNotes,
+    grouped: bool,
     id: &str,
 ) -> rusqlite::Result<Option<String>> {
-    let Some(note) = notes.and_then(|notes| notes.for_record(id)) else {
+    let Some(note) = notes.for_record(id) else {
         return Ok(None);
     };
     let raw: Option<String> = conn
@@ -91,14 +92,16 @@ pub(in crate::product_store) fn for_record(
         .query_row([&note.note_id], |row| row.get(0))?;
     let Some(raw) = raw else { return Ok(None) };
     decode(&raw)
-        .and_then(|body| Ok(tokens(&body)?.remove(id)))
+        .and_then(|body| Ok(tokens(&body, grouped)?.remove(id)))
         .map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
-fn tokens(edition: &Value) -> Result<BTreeMap<&str, String>, StoreError> {
+fn tokens(edition: &Value, grouped: bool) -> Result<BTreeMap<&str, String>, StoreError> {
     let sources = edition["sources"].as_array().ok_or_else(malformed)?;
     let mut lines = vec![String::new(); sources.len()];
-    append_text(&edition["minutes"], 0, &mut lines)?;
+    // The first record hosts note-wide text for discovery only. Evidence
+    // must have a unique citation or come from the transcript itself.
+    append_text(&edition["minutes"], grouped.then_some(0), grouped, &mut lines)?;
     let mut by_record = BTreeMap::<&str, Vec<&str>>::new();
     for (source, line) in sources.iter().zip(&lines) {
         if line.is_empty() {
@@ -124,14 +127,20 @@ fn tokens(edition: &Value) -> Result<BTreeMap<&str, String>, StoreError> {
 
 // The edition codec stores global S1..Sn references. A child can have
 // its own citation even when it shares a topic with an earlier statement.
-fn append_text(value: &Value, inherited: usize, lines: &mut [String]) -> Result<(), StoreError> {
+fn append_text(
+    value: &Value,
+    inherited: Option<usize>,
+    grouped: bool,
+    lines: &mut [String],
+) -> Result<(), StoreError> {
     let index = match value["sources"].get(0) {
-        Some(first) => first
+        Some(_) if !grouped && value["sources"].as_array().is_some_and(|s| s.len() > 1) => None,
+        Some(first) => Some(first
             .as_str()
             .and_then(|s| s.strip_prefix('S'))
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|s| s.checked_sub(1))
-            .ok_or_else(malformed)?,
+            .ok_or_else(malformed)?),
         None => inherited,
     };
     let Some(fields) = value.as_object() else {
@@ -153,14 +162,15 @@ fn append_text(value: &Value, inherited: usize, lines: &mut [String]) -> Result<
                         | "detail"
                 ) =>
             {
+                let Some(index) = index else { continue };
                 let line = lines.get_mut(index).ok_or_else(malformed)?;
                 line.push(' ');
                 line.push_str(&tokenize_for_index(text));
             }
-            Value::Object(_) => append_text(field, index, lines)?,
+            Value::Object(_) => append_text(field, index, grouped, lines)?,
             Value::Array(items) if name != "sources" => {
                 for item in items {
-                    append_text(item, index, lines)?;
+                    append_text(item, index, grouped, lines)?;
                 }
             }
             _ => {}

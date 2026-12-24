@@ -774,7 +774,7 @@ impl ProductStore {
         }
         let hits = self
             .backend
-            .search_hits_filtered(query, filter, limit)
+            .search_hits_filtered(query, filter, limit, &self.voice_notes)
             .map_err(|_| ProductError::InvalidPersistedState)?;
         hits.into_iter()
             .map(|hit| {
@@ -937,12 +937,13 @@ impl ProductStore {
                 let stats = self.ask_scope_stats_filtered(None, filter);
                 let mut direct = self
                     .backend
-                    .search_hits_filtered(question, filter, ASK_TOP_K_LIMIT)?;
+                    .search_hits_filtered(question, filter, ASK_TOP_K_LIMIT, &self.voice_notes)?;
                 let hits = if let Some(expanded_q) = self.meta.followup_query(&scope, question) {
                     let expanded = self.backend.search_hits_filtered(
                         &expanded_q,
                         filter,
                         ASK_TOP_K_LIMIT,
+                        &self.voice_notes,
                     )?;
                     merge_ask_hits(&mut direct, expanded)
                 } else {

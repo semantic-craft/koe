@@ -417,15 +417,17 @@ pub(super) fn search_hits_two_stage(
     query: &str,
     filter: &SearchFilter,
     limit: usize,
-    notes: Option<&super::VoiceNotes>,
+    notes: &super::VoiceNotes,
+    grouped: bool,
     on_healed: impl FnOnce(),
 ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
     if limit == 0 || filter.is_unsatisfiable() {
         return Ok(Vec::new());
     }
-    let Some(sql_filter) = SqlFilter::from_search_filter(filter, notes) else {
+    let Some(sql_filter) = SqlFilter::from_search_filter(filter, notes, grouped) else {
         return Ok(Vec::new());
     };
+    let notes = grouped.then_some(notes);
     let Some(plan) = build_two_stage_fts_queries(query) else {
         if let Some(notes) = notes.filter(|_| sql_filter.has_speaker()) {
             let mut sql = String::from(
@@ -538,7 +540,8 @@ fn is_fts_corrupt_error(err: &rusqlite::Error) -> bool {
 }
 
 struct SqlFilter<'a> {
-    notes: Option<&'a super::VoiceNotes>,
+    notes: &'a super::VoiceNotes,
+    grouped: bool,
     date_from: Option<i64>,
     date_to: Option<i64>,
     speaker_lower: Option<String>,
@@ -546,7 +549,11 @@ struct SqlFilter<'a> {
 }
 
 impl<'a> SqlFilter<'a> {
-    fn from_search_filter(filter: &SearchFilter, notes: Option<&'a super::VoiceNotes>) -> Option<Self> {
+    fn from_search_filter(
+        filter: &SearchFilter,
+        notes: &'a super::VoiceNotes,
+        grouped: bool,
+    ) -> Option<Self> {
         let date_from = match filter.date_from {
             None => None,
             Some(v) => Some(i64::try_from(v).ok()?),
@@ -561,6 +568,7 @@ impl<'a> SqlFilter<'a> {
         let mode_lower = filter.normalized_mode().map(str::to_ascii_lowercase);
         Some(Self {
             notes,
+            grouped,
             date_from,
             date_to,
             speaker_lower,
@@ -751,7 +759,7 @@ pub(super) fn title_tokens(title: &str, edition: Option<&str>) -> String {
 fn indexed_title(conn: &Connection, filter: &SqlFilter, row: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<String> {
     let title: String = row.get(col)?;
     let id: String = row.get(col - 1)?;
-    let edition = super::sqlite::voice_edition::search::for_record(conn, filter.notes, &id)?;
+    let edition = super::sqlite::voice_edition::search::for_record(conn, filter.notes, filter.grouped, &id)?;
     Ok(title_tokens(&title, edition.as_deref()))
 }
 
@@ -893,6 +901,8 @@ fn score_direct_filtered_groups(
     let mut stage1_scores = BTreeMap::<(String, SegmentId), f64>::new();
     let mut stage2_scores = BTreeMap::<(String, SegmentId), f64>::new();
     let allow_stage2 = plan.stage2_or.is_some();
+    let mut exact_body = HashSet::new();
+    let mut partial_body = HashSet::new();
 
     for (rec_id, title, segments) in groups {
         if segments.is_empty() {
@@ -942,6 +952,7 @@ fn score_direct_filtered_groups(
 
         if notes.is_some() {
             if let Some((seg, sc)) = best_s1 {
+                exact_body.insert(rec_id.as_str());
                 let boost = if title_is_s1 {
                     title_score.unwrap_or(0.0)
                 } else {
@@ -956,6 +967,7 @@ fn score_direct_filtered_groups(
                 );
             } else if allow_stage2 {
                 if let Some((seg, sc)) = best_s2 {
+                    partial_body.insert(rec_id.as_str());
                     stage2_scores.insert(
                         (rec_id.clone(), seg),
                         sc + title_score.unwrap_or(0.0),
@@ -991,6 +1003,17 @@ fn score_direct_filtered_groups(
         }
     }
 
+    if let Some(notes) = notes {
+        for (scores, body) in [
+            (&mut stage1_scores, exact_body),
+            (&mut stage2_scores, partial_body),
+        ] {
+            let groups: HashSet<_> = body.iter().map(|id| notes.group_key(id)).collect();
+            scores.retain(|(id, _), _| {
+                !groups.contains(&notes.group_key(id)) || body.contains(id.as_str())
+            });
+        }
+    }
     finalize_ranked_hits(stage1_scores, stage2_scores, limit, notes)
 }
 
@@ -1043,7 +1066,7 @@ fn execute_two_stage_search(
         conn,
         &plan.stage1_and,
         plan.stage2_or.as_deref(),
-        &plan.terms,
+        plan,
         filter,
         physical_limit,
         fetch_limit,
@@ -1068,7 +1091,7 @@ fn execute_two_stage_search(
                 conn,
                 or_expr,
                 None,
-                &plan.terms,
+                plan,
                 filter,
                 physical_limit,
                 fetch_limit,
@@ -1151,13 +1174,14 @@ fn run_search_stage(
     conn: &Connection,
     match_expr: &str,
     title_body_fallback_expr: Option<&str>,
-    terms: &[String],
+    plan: &TwoStageQuery,
     filter: &SqlFilter,
     limit: usize,
     fetch_limit: usize,
     grouped_by_record: bool,
     scores: &mut BTreeMap<(String, SegmentId), f64>,
 ) -> rusqlite::Result<()> {
+    let terms = &plan.terms;
     let mut best_per_record = HashMap::<String, (SegmentId, f64)>::new();
     let (body_rows, body_is_broad) = query_body_stage(
         conn,
@@ -1170,9 +1194,20 @@ fn run_search_stage(
     )?;
     collect_scored_body_rows(body_rows, scores, &mut best_per_record);
 
-    let title_hits = query_title_stage(conn, match_expr, terms, filter, fetch_limit)?;
+    // A note-wide description must never displace a matching quote from
+    // another physical member of the same recording.
+    let body_notes: HashSet<_> = best_per_record
+        .keys()
+        .filter_map(|id| filter.notes.for_record(id).map(|n| &n.note_id))
+        .collect();
+    let title_hits = query_title_stage(conn, match_expr, plan, filter, fetch_limit)?;
     for (record_id, title_score) in title_hits {
         if !title_score.is_finite() || title_score <= 0.0 {
+            continue;
+        }
+        if grouped_by_record && !best_per_record.contains_key(&record_id)
+            && filter.notes.for_record(&record_id).is_some_and(|n| body_notes.contains(&n.note_id))
+        {
             continue;
         }
         if let Some(&(best_seg, _)) = best_per_record.get(&record_id) {
@@ -1746,10 +1781,21 @@ fn score_candidate_rows(
 fn query_title_stage(
     conn: &Connection,
     match_expr: &str,
-    terms: &[String],
+    plan: &TwoStageQuery,
     filter: &SqlFilter,
     fetch_limit: usize,
 ) -> rusqlite::Result<Vec<(String, f64)>> {
+    let terms = &plan.terms;
+    // The shared FTS row includes navigation text. For evidence, recheck
+    // the actual user title and uniquely cited lines before truncation.
+    let needs_check = |id: &str| !filter.grouped && filter.notes.for_record(id).is_some();
+    let matches = |title: &str| {
+        if match_expr == plan.stage1_and {
+            matches_all_clause_groups(&title.split_ascii_whitespace().collect(), &plan.clause_groups)
+        } else {
+            score_tokenized_text(title, terms).is_some()
+        }
+    };
     let probe_cap = fetch_limit.max(EXACT_BM25_TITLE_CAP);
     let count = probe_fts_count(conn, "record_title_fts", match_expr, probe_cap + 1)?;
     if count == 0 {
@@ -1776,6 +1822,7 @@ fn query_title_stage(
             })
             .optional()?;
         return Ok(hit
+            .filter(|(id, title)| !needs_check(id) || matches(title))
             .map(|(record_id, title)| {
                 vec![(
                     record_id,
@@ -1786,7 +1833,7 @@ fn query_title_stage(
     }
 
     if count <= probe_cap {
-        let sql_limit = i64::try_from(fetch_limit).unwrap_or(i64::MAX);
+        let sql_limit = i64::try_from(count).unwrap_or(i64::MAX);
         let mut sql = String::from("SELECT t.record_id, -t.rank FROM record_title_fts t");
         let mut args = vec![SqlValue::Text(match_expr.to_owned())];
         if filter.has_record_filter() {
@@ -1803,7 +1850,23 @@ fn query_title_stage(
         let rows = stmt.query_map(params_from_iter(args), |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
         })?;
-        return rows.collect();
+        let mut hits = Vec::new();
+        for row in rows {
+            let (id, score) = row?;
+            if needs_check(&id) {
+                let title = conn
+                    .prepare_cached("SELECT id, title FROM records WHERE id=?1")?
+                    .query_row([&id], |row| indexed_title(conn, filter, row, 1))?;
+                if !matches(&title) {
+                    continue;
+                }
+            }
+            hits.push((id, score));
+            if hits.len() == fetch_limit {
+                break;
+            }
+        }
+        return Ok(hits);
     }
 
     let Some((min_rowid, max_rowid)) = fts_rowid_bounds(conn, "record_title_fts", match_expr)?
@@ -1847,7 +1910,7 @@ fn query_title_stage(
             })?;
             for row in rows {
                 let (rowid, record_id, title) = row?;
-                if seen.insert(rowid) {
+                if seen.insert(rowid) && (!needs_check(&record_id) || matches(&title)) {
                     out.push((
                         record_id,
                         score_tokenized_text(&title, terms).unwrap_or(0.001),
@@ -1902,7 +1965,7 @@ fn resolve_title_hit_segment(
 ) -> rusqlite::Result<Option<(SegmentId, f64)>> {
     let speaker_lower = filter.speaker_lower();
     let edition_segment = || -> rusqlite::Result<Option<SegmentId>> {
-        let tokens = super::sqlite::voice_edition::search::for_record(conn, filter.notes, record_id)?;
+        let tokens = super::sqlite::voice_edition::search::for_record(conn, filter.notes, filter.grouped, record_id)?;
         Ok(tokens.as_deref().and_then(|t| edition_hit_segment(t, terms)))
     };
     if !body_is_broad && speaker_lower.is_none() {

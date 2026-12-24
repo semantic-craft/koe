@@ -309,6 +309,15 @@ fn edition_search_keeps_physical_sources_through_reopen_rebuild_and_withdrawal()
                     .search_records_grouped_filtered(query, &filter, 2)
                     .unwrap();
                 assert_eq!(hits.len(), 1, "{query} {filter:?}");
+                let evidence = store
+                    .search_filtered(&koe_engine::product::SearchScope::All, query, &filter, 2)
+                    .unwrap();
+                if matches!(query, "ReadingPlan" | "OverviewOnly") {
+                    assert!(evidence.is_empty(), "{query} {filter:?}");
+                } else {
+                    assert_eq!(evidence.len(), 1);
+                    assert_eq!(evidence[0].quote, "交给小林");
+                }
                 if !matches!(query, "ReadingPlan" | "OverviewOnly") {
                     assert_eq!(hits[0].source.record_id, "b");
                     assert_eq!(hits[0].source.segment_id.ordinal(), 2);
@@ -323,6 +332,10 @@ fn edition_search_keeps_physical_sources_through_reopen_rebuild_and_withdrawal()
         .unwrap();
     check(&store);
     assert_eq!(store.search_records_grouped("EditorialTitle", 1).unwrap().len(), 1);
+    let renamed = store
+        .search(&koe_engine::product::SearchScope::All, "EditorialTitle", 1)
+        .unwrap();
+    assert_eq!(renamed[0].source.record_id, "b");
     drop(store);
     check(&dir.open());
     let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
@@ -339,5 +352,47 @@ fn edition_search_keeps_physical_sources_through_reopen_rebuild_and_withdrawal()
     let store = dir.open();
     for query in ["ReadingPlan", "PublishDraft"] {
         assert!(store.search_records_grouped(query, 1).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn search_keeps_the_correction_as_evidence_even_when_the_note_summarizes_it() {
+    use koe_client_services::product_store::SearchFilter;
+    use koe_engine::product::SearchScope;
+
+    let dir = support::Directory::new("edition-correction");
+    let mut store = dir.open();
+    let minutes = seed(&mut store);
+    let version = store.voice_note_input_version("a").unwrap().unwrap();
+    store
+        .publish_voice_note("a", version, &minutes, |_| Ok(()))
+        .unwrap();
+    for filter in [
+        SearchFilter::default(),
+        SearchFilter {
+            date_to: Some(100),
+            ..SearchFilter::default()
+        },
+    ] {
+        let evidence = store
+            .search_filtered(&SearchScope::All, "改读前两章", &filter, 10)
+            .unwrap();
+        assert_eq!(evidence.len(), 1, "{filter:?} {evidence:?}");
+        assert_eq!(evidence[0].source.record_id, "b");
+        let grouped = store
+            .search_records_grouped_filtered("改读前两章", &filter, 1)
+            .unwrap();
+        assert_eq!(grouped[0].source.record_id, "b");
+        assert!(store
+            .search_filtered(&SearchScope::All, "读书", &filter, 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .search_records_grouped_filtered("读书", &filter, 1)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
