@@ -103,6 +103,30 @@ impl ProcessingHub {
         }
     }
 
+    pub(super) fn is_voice_note_source(
+        store: &ProductStore,
+        record: &koe_engine::product::ProductRecord,
+    ) -> bool {
+        match (record.mode, &record.origin) {
+            (
+                RecordMode::QuickNote,
+                RecordOrigin::Microphone | RecordOrigin::Bean | RecordOrigin::ImportedAudio,
+            ) => true,
+            // Offline Bean slices share the all-day storage index. Only the
+            // note created by their own transfer authorizes ordinary note processing.
+            (RecordMode::AllDay, RecordOrigin::Bean) => {
+                let id = &record.aggregate.recording_id;
+                store.voice_note_for_record(id).is_some_and(|note| {
+                    store.record_header(id).is_some_and(|h| {
+                        h.is_all_day_grouped()
+                            && note.batch_id == format!("bean-offline-{}", h.file_id())
+                    })
+                })
+            }
+            _ => false,
+        }
+    }
+
     fn auto_note_valid(store: &ProductStore, id: &str) -> Result<bool, StoreError> {
         let note = store.voice_note_for_record(id).ok_or_else(stale)?;
         if note.gaps().next().is_some()
@@ -114,19 +138,7 @@ impl ProcessingHub {
         for member in &note.members {
             if !store.try_record(&member.record_id)?.is_some_and(|r| {
                 r.ensure_live().is_ok()
-                    // Offline Bean slices use the all-day storage index for
-                    // custody. Only their own transfer can authorize note grouping.
-                    && (r.mode == RecordMode::QuickNote
-                        || (r.mode == RecordMode::AllDay
-                            && r.origin == RecordOrigin::Bean
-                            && store.record_header(&member.record_id).is_some_and(|h| {
-                                h.is_all_day_grouped()
-                                    && note.batch_id == format!("bean-offline-{}", h.file_id())
-                            })))
-                    && matches!(
-                        r.origin,
-                        RecordOrigin::Microphone | RecordOrigin::Bean | RecordOrigin::ImportedAudio
-                    )
+                    && Self::is_voice_note_source(store, &r)
                     && r.has_completed_transcription()
             }) {
                 return Ok(false);
@@ -140,12 +152,12 @@ impl ProcessingHub {
         store: &mut ProductStore,
         job_seq: &mut JobSequence,
         id: &str,
-        system: String,
         explicit: bool,
     ) -> Result<(), StartError> {
         if !explicit && !Self::auto_note_valid(store, id)? {
             return Ok(());
         }
+        let system = Self::minutes_system_prompt(store, RecordMode::QuickNote);
         let read = store.voice_note_read(id)?.ok_or_else(stale)?;
         let id = &read.aggregate.recording_id;
         let version = store.voice_note_input_version(id)?.ok_or_else(stale)?;

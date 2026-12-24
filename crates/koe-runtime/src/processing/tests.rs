@@ -2015,8 +2015,46 @@ fn long_voice_note_commits_one_edition_after_both_blocks() {
 
 #[test]
 fn auto_notes_skip_silence_gaps_cancellation_and_interrupted_publication() {
+    check_auto_bean_note(RecordMode::QuickNote);
+}
+
+#[test]
+fn offline_bean_auto_note_organizes_all_slices_with_original_sources() {
+    check_auto_bean_note(RecordMode::AllDay);
+}
+
+#[test]
+fn all_day_bean_without_an_offline_note_keeps_its_outline() {
+    let dir = TempDir::new("all-day-bean");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    configure_voice_test(&mut rt);
+    rt.commit(|w| {
+        w.insert_record("a".into(), "a".into(), RecordOrigin::Bean, 84, 1_800_000_000, 9_000)?;
+        w.group_all_day(
+            "a",
+            AllDaySegment {
+                run_id: "all-day".into(),
+                ordinal: 1,
+            },
+        )?;
+        let key = w.begin_analysis("a", AnalysisStage::Transcribing)?;
+        w.accept_transcript(&key, "a", "准备出发", 0, 1000, "test")?;
+        w.finish_transcription(&key)?;
+        Ok(())
+    })
+    .unwrap();
+    rt.processing.queue_auto_summarize("a".into());
+    assert!(rt.drive_analysis_queue());
+    let Some(ProviderTask::Chat { system, .. }) = rt.processing.captured_task.take() else {
+        panic!("expected an all-day request");
+    };
+    assert_eq!(system, ProcessingHub::minutes_system_prompt(&rt.store, RecordMode::AllDay));
+    assert!(rt.store.voice_note_for_record("a").is_none());
+}
+
+fn check_auto_bean_note(mode: RecordMode) {
     use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
-    for case in ["silence", "gap", "cancel", "reopen", "short"] {
+    for case in ["short", "silence", "gap", "cancel", "reopen"] {
         let dir = TempDir::new(case);
         let mut rt = KoeRuntime::open(&dir.0).unwrap();
         configure_voice_test(&mut rt);
@@ -2033,23 +2071,32 @@ fn auto_notes_skip_silence_gaps_cancellation_and_interrupted_publication() {
         rt.store
             .transact_voice_note(
                 &["a", "b"],
-                VoiceNoteMembers::new("batch".into(), second_start + 9_000, members, vec![]),
+                VoiceNoteMembers::new("bean-offline-84".into(), second_start + 9_000, members, vec![]),
                 |w| {
-                    for id in ["a", "b"] {
+                    for (id, ordinal, text) in [("a", 1, "准备出发"), ("b", 2, "改成明天走")] {
                         w.insert_record(
                             id.into(),
                             id.into(),
                             RecordOrigin::Bean,
-                            0,
-                            1_800_000_000,
+                            84,
+                            1_800_000_000 + if id == "b" { second_start / 1000 } else { 0 },
                             9_000,
                         )?;
-                        w.set_record_mode(id, RecordMode::QuickNote)?;
+                        if mode == RecordMode::AllDay {
+                            w.group_all_day(
+                                id,
+                                AllDaySegment {
+                                    run_id: "bean-day-20270115".into(),
+                                    ordinal,
+                                },
+                            )?;
+                        }
+                        w.set_record_mode(id, mode)?;
                         let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
                         if id == "b" && case == "silence" {
                             w.finish_transcription_no_speech(&key)?;
                         } else {
-                            w.accept_transcript(&key, id, "准备出发", 0, 1000, "test")?;
+                            w.accept_transcript(&key, id, text, 0, 1000, "test")?;
                             w.finish_transcription(&key)?;
                         }
                     }
@@ -2078,18 +2125,24 @@ fn auto_notes_skip_silence_gaps_cancellation_and_interrupted_publication() {
             }
             "short" => {
                 assert_eq!(rt.processing.pending.len(), 1);
-                let operation_id = *rt.processing.pending.keys().next().unwrap();
-                let reply = json!({"schemaVersion":2, "title":"准备出发", "overview":"准备出发",
-                    "topics":[{"text":"准备出发","sources":["S1"]}]});
-                rt.processing.completed.push_back(ProviderEvent {
-                    operation_id,
-                    record_id: "a".into(),
-                    result: Ok(ProviderOutput::Chat {
-                        text: reply.to_string(),
-                    }),
-                });
-                rt.poll_timers(5, 1_800_000_000);
-                assert!(rt.store.voice_note_edition("a").unwrap().is_some());
+                let Some(ProviderTask::Chat { system, user }) = rt.processing.captured_task.take() else {
+                    panic!("expected a note request");
+                };
+                assert_eq!(system, ProcessingHub::minutes_system_prompt(&rt.store, RecordMode::QuickNote));
+                assert!(user.contains("准备出发") && user.contains("改成明天走"));
+                let reply = json!({"schemaVersion":2, "title":"出发时间", "overview":"改成明天走",
+                    "topics":[{"text":"准备出发，改成明天走","sources":["S1","S2"]}]});
+                reply_note(&mut rt, Ok(reply.to_string()));
+                drop(rt);
+                rt = KoeRuntime::open(&dir.0).unwrap();
+                let edition = rt.store.voice_note_edition("a").unwrap().unwrap();
+                assert_eq!(edition.overview, "改成明天走");
+                let read = rt.store.voice_note_read("a").unwrap().unwrap();
+                let sources = edition.topics[0].citations.iter()
+                    .map(|&id| read.source(id).unwrap().source.record_id.as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(sources, ["a", "b"]);
+                assert_eq!(rt.store.record_header("a").unwrap().mode(), mode);
             }
             _ => assert!(rt.store.voice_note_progress("a").unwrap().is_none()),
         }

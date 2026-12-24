@@ -159,6 +159,8 @@ pub(crate) struct ProcessingView<'a> {
 pub(crate) struct ProcessingHub {
     #[cfg(test)]
     capture_requests: bool,
+    #[cfg(test)]
+    captured_task: Option<ProviderTask>,
     provider: ProviderPool,
     app_update: app_update::AppUpdateState,
     settings: provider_settings::ProviderSettings,
@@ -214,6 +216,8 @@ impl ProcessingHub {
         Ok(Self {
             #[cfg(test)]
             capture_requests: false,
+            #[cfg(test)]
+            captured_task: None,
             provider: ProviderPool::with_wakeup(wakeup)?,
             app_update: Default::default(),
             settings: Default::default(),
@@ -760,6 +764,7 @@ impl ProcessingHub {
         let operation_id = job_seq.alloc();
         #[cfg(test)]
         if self.capture_requests {
+            self.captured_task = Some(spec.task);
             self.pending.insert(operation_id, spec.pending);
             return Ok(());
         }
@@ -845,22 +850,20 @@ impl ProcessingHub {
         if self.has_pending_in_lane(ProviderLane::Summary) {
             return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
         }
-        let system = Self::minutes_system_prompt(store, record.mode);
-        if record.mode == RecordMode::QuickNote
-            && (store.voice_note_for_record(id).is_some() || store.record_header(id).is_some_and(|h| h.duration_ms() > 600_000))
-            && matches!(record.origin, RecordOrigin::Microphone | RecordOrigin::Bean | RecordOrigin::ImportedAudio)
+        let has_note = store.voice_note_for_record(id).is_some();
+        if Self::is_voice_note_source(store, &record)
+            && (has_note || store.record_header(id).is_some_and(|h| h.duration_ms() > 600_000))
         {
             if !explicit && !record.has_completed_transcription() {
                 return Ok(());
             }
-            let single = store.voice_note_for_record(id).is_none().then(|| {
-                koe_client_services::product_store::VoiceNoteMembers::single(&record)
-            });
-            if let Some(note) = single {
+            if !has_note {
+                let note = koe_client_services::product_store::VoiceNoteMembers::single(&record);
                 store.transact_voice_note(&[id], note, |_| Ok(()))?;
             }
-            return self.start_voice_note(store, job_seq, id, system, explicit);
+            return self.start_voice_note(store, job_seq, id, explicit);
         }
+        let system = Self::minutes_system_prompt(store, record.mode);
         let sources = record
             .aggregate
             .spine
