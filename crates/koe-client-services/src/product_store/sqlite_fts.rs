@@ -355,6 +355,7 @@ pub(super) fn rebuild_fts_indexes_savepoint(
             }
         }
 
+        super::sqlite::voice_edition::search::rebuild(conn)?;
         {
             let mut select_segments = conn
                 .prepare(
@@ -422,7 +423,7 @@ pub(super) fn search_hits_two_stage(
     if limit == 0 || filter.is_unsatisfiable() {
         return Ok(Vec::new());
     }
-    let Some(sql_filter) = SqlFilter::from_search_filter(filter) else {
+    let Some(sql_filter) = SqlFilter::from_search_filter(filter, notes) else {
         return Ok(Vec::new());
     };
     let Some(plan) = build_two_stage_fts_queries(query) else {
@@ -536,15 +537,16 @@ fn is_fts_corrupt_error(err: &rusqlite::Error) -> bool {
     false
 }
 
-struct SqlFilter {
+struct SqlFilter<'a> {
+    notes: Option<&'a super::VoiceNotes>,
     date_from: Option<i64>,
     date_to: Option<i64>,
     speaker_lower: Option<String>,
     mode_lower: Option<String>,
 }
 
-impl SqlFilter {
-    fn from_search_filter(filter: &SearchFilter) -> Option<Self> {
+impl<'a> SqlFilter<'a> {
+    fn from_search_filter(filter: &SearchFilter, notes: Option<&'a super::VoiceNotes>) -> Option<Self> {
         let date_from = match filter.date_from {
             None => None,
             Some(v) => Some(i64::try_from(v).ok()?),
@@ -558,6 +560,7 @@ impl SqlFilter {
         let speaker_lower = filter.normalized_speaker().map(str::to_ascii_lowercase);
         let mode_lower = filter.normalized_mode().map(str::to_ascii_lowercase);
         Some(Self {
+            notes,
             date_from,
             date_to,
             speaker_lower,
@@ -732,6 +735,26 @@ fn has_speaker_index(conn: &Connection) -> rusqlite::Result<bool> {
     Ok(exists != 0)
 }
 
+pub(super) fn title_tokens(title: &str, edition: Option<&str>) -> String {
+    let end = title
+        .char_indices()
+        .nth(MAX_INDEXED_TITLE_CHARS)
+        .map_or(title.len(), |(offset, _)| offset);
+    let mut tokens = tokenize_for_index(&title[..end]);
+    if let Some(edition) = edition {
+        tokens.push('\n');
+        tokens.push_str(edition);
+    }
+    tokens
+}
+
+fn indexed_title(conn: &Connection, filter: &SqlFilter, row: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<String> {
+    let title: String = row.get(col)?;
+    let id: String = row.get(col - 1)?;
+    let edition = super::sqlite::voice_edition::search::for_record(conn, filter.notes, &id)?;
+    Ok(title_tokens(&title, edition.as_deref()))
+}
+
 fn probe_filtered_speaker_groups(
     conn: &Connection,
     filter: &SqlFilter,
@@ -754,7 +777,7 @@ fn probe_filtered_speaker_groups(
     let rows = stmt.query_map(params_from_iter(args), |row| {
         Ok((
             row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
+            indexed_title(conn, filter, row, 1)?,
             row.get::<_, i64>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
@@ -796,7 +819,7 @@ fn probe_filtered_records(
     let rows = stmt.query_map(params_from_iter(args), |row| {
         Ok((
             row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
+            indexed_title(conn, filter, row, 1)?,
             usize::try_from(row.get::<_, i64>(2)?.max(0)).unwrap_or(0),
         ))
     })?;
@@ -906,13 +929,14 @@ fn score_direct_filtered_groups(
             }
         }
 
-        let title_end = title
-            .char_indices()
-            .nth(MAX_INDEXED_TITLE_CHARS)
-            .map_or(title.len(), |(offset, _)| offset);
-        let title_indexed = tokenize_for_index(&title[..title_end]);
+        let title_indexed = title.as_str();
+        let first_seg = title_indexed
+            .split_once('\n')
+            .and_then(|(_, edition)| edition_hit_segment(edition, &plan.terms))
+            .filter(|id| segments.iter().any(|(seg, _, _)| seg == id))
+            .unwrap_or(first_seg);
         let title_tokens: HashSet<&str> = title_indexed.split_ascii_whitespace().collect();
-        let title_score = score_tokenized_text(&title_indexed, &plan.terms);
+        let title_score = score_tokenized_text(title_indexed, &plan.terms);
         let title_is_s1 = title_score.is_some()
             && matches_all_clause_groups(&title_tokens, &plan.clause_groups);
 
@@ -1160,7 +1184,7 @@ fn run_search_stage(
                 match_expr,
                 title_body_fallback_expr,
                 terms,
-                filter.speaker_lower(),
+                filter,
                 body_is_broad,
             )?;
             if let Some((seg_id, body_score)) = resolved {
@@ -1747,10 +1771,17 @@ fn query_title_stage(
         sql.push_str(" LIMIT 1");
         let hit: Option<(String, String)> = conn
             .prepare_cached(&sql)?
-            .query_row(params_from_iter(args), |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row(params_from_iter(args), |row| {
+                Ok((row.get(0)?, indexed_title(conn, filter, row, 1)?))
+            })
             .optional()?;
         return Ok(hit
-            .map(|(record_id, title)| vec![(record_id, score_candidate_text(&title, terms))])
+            .map(|(record_id, title)| {
+                vec![(
+                    record_id,
+                    score_tokenized_text(&title, terms).unwrap_or(0.001),
+                )]
+            })
             .unwrap_or_default());
     }
 
@@ -1785,43 +1816,51 @@ fn query_title_stage(
     let mut seen = HashSet::<i64>::new();
     let mut out = Vec::new();
 
-    let mut collect_titles = |range: Option<(i64, i64)>, asc: bool, cap: usize| -> rusqlite::Result<()> {
-        let order = if asc { "ASC" } else { "DESC" };
-        let mut sql = String::from(
-            "SELECT t.rowid, t.record_id, r.title \
+    let mut collect_titles =
+        |range: Option<(i64, i64)>, asc: bool, cap: usize| -> rusqlite::Result<()> {
+            let order = if asc { "ASC" } else { "DESC" };
+            let mut sql = String::from(
+                "SELECT t.rowid, t.record_id, r.title \
              FROM record_title_fts t \
              CROSS JOIN records r ON r.rowid = t.rowid \
              WHERE t.record_title_fts MATCH ?",
-        );
-        let mut args = vec![SqlValue::Text(match_expr.to_owned())];
-        if let Some((lo, hi)) = range {
-            sql.push_str(" AND t.rowid BETWEEN ? AND ?");
-            args.push(SqlValue::Integer(lo));
-            args.push(SqlValue::Integer(hi));
-        }
-        if filter.has_record_filter() {
-            filter.push_record_predicates("r", &mut sql, &mut args);
-        }
-        filter.push_title_speaker_exists("t", &mut sql, &mut args);
-        sql.push_str(&format!(" ORDER BY t.rowid {order} LIMIT ?"));
-        args.push(SqlValue::Integer(i64::try_from(cap).unwrap_or(i64::MAX)));
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(params_from_iter(args), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-        })?;
-        for row in rows {
-            let (rowid, record_id, title) = row?;
-            if seen.insert(rowid) {
-                out.push((record_id, score_candidate_text(&title, terms)));
+            );
+            let mut args = vec![SqlValue::Text(match_expr.to_owned())];
+            if let Some((lo, hi)) = range {
+                sql.push_str(" AND t.rowid BETWEEN ? AND ?");
+                args.push(SqlValue::Integer(lo));
+                args.push(SqlValue::Integer(hi));
             }
-        }
-        Ok(())
-    };
+            if filter.has_record_filter() {
+                filter.push_record_predicates("r", &mut sql, &mut args);
+            }
+            filter.push_title_speaker_exists("t", &mut sql, &mut args);
+            sql.push_str(&format!(" ORDER BY t.rowid {order} LIMIT ?"));
+            args.push(SqlValue::Integer(i64::try_from(cap).unwrap_or(i64::MAX)));
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    indexed_title(conn, filter, row, 2)?,
+                ))
+            })?;
+            for row in rows {
+                let (rowid, record_id, title) = row?;
+                if seen.insert(rowid) {
+                    out.push((
+                        record_id,
+                        score_tokenized_text(&title, terms).unwrap_or(0.001),
+                    ));
+                }
+            }
+            Ok(())
+        };
 
     for b in 0..buckets {
         let b_u = b as u128;
-        let lo = min_rowid
-            .saturating_add(i64::try_from((span * b_u) / buckets as u128).unwrap_or(0));
+        let lo =
+            min_rowid.saturating_add(i64::try_from((span * b_u) / buckets as u128).unwrap_or(0));
         let hi = if b + 1 == buckets {
             max_rowid
         } else {
@@ -1840,24 +1879,43 @@ fn query_title_stage(
     Ok(out)
 }
 
+fn edition_hit_segment(title: &str, terms: &[String]) -> Option<SegmentId> {
+    title
+        .split('\n')
+        .enumerate()
+        .filter_map(|(ordinal, line)| {
+            let id = SegmentId::new(u32::try_from(ordinal + 1).ok()?)?;
+            Some((id, score_tokenized_text(line, terms)?))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(id, _)| id)
+}
+
 fn resolve_title_hit_segment(
     conn: &Connection,
     record_id: &str,
     match_expr: &str,
     fallback_expr: Option<&str>,
     terms: &[String],
-    speaker_lower: Option<&str>,
+    filter: &SqlFilter,
     body_is_broad: bool,
 ) -> rusqlite::Result<Option<(SegmentId, f64)>> {
+    let speaker_lower = filter.speaker_lower();
+    let edition_segment = || -> rusqlite::Result<Option<SegmentId>> {
+        let tokens = super::sqlite::voice_edition::search::for_record(conn, filter.notes, record_id)?;
+        Ok(tokens.as_deref().and_then(|t| edition_hit_segment(t, terms)))
+    };
     if !body_is_broad && speaker_lower.is_none() {
-        let best_body = find_best_body_segment_fts(conn, match_expr, record_id)?.or(
-            match fallback_expr {
+        let best_body =
+            find_best_body_segment_fts(conn, match_expr, record_id)?.or(match fallback_expr {
                 Some(fallback) => find_best_body_segment_fts(conn, fallback, record_id)?,
                 None => None,
-            },
-        );
+            });
         if let Some(found) = best_body {
             return Ok(Some(found));
+        }
+        if let Some(seg) = edition_segment()? {
+            return Ok(Some((seg, 0.0)));
         }
         let first_seg: Option<i64> = conn
             .prepare_cached("SELECT MIN(segment_id) FROM record_segments WHERE record_id = ?1")?
@@ -1870,9 +1928,8 @@ fn resolve_title_hit_segment(
             .map(|seg| (seg, 0.0)));
     }
 
-    let mut sql = String::from(
-        "SELECT segment_id, speaker, text FROM record_segments WHERE record_id = ?",
-    );
+    let mut sql =
+        String::from("SELECT segment_id, speaker, text FROM record_segments WHERE record_id = ?");
     let mut args = vec![SqlValue::Text(record_id.to_owned())];
     if let Some(spk) = speaker_lower {
         sql.push_str(" AND speaker != '' AND LOWER(RTRIM(TRIM(speaker), ':： ')) = ?");
@@ -1895,11 +1952,16 @@ fn resolve_title_hit_segment(
         }
         let seg_speaker: String = row.get(1)?;
         let text: String = row.get(2)?;
-        if let Some(sc) = score_candidate_text_opt(&searchable_speaker_text(&seg_speaker, &text), terms) {
+        if let Some(sc) =
+            score_candidate_text_opt(&searchable_speaker_text(&seg_speaker, &text), terms)
+        {
             if best_body.is_none_or(|(bs, bsc)| sc > bsc || (sc == bsc && seg_id < bs)) {
                 best_body = Some((seg_id, sc));
             }
         }
+    }
+    if best_body.is_none() && speaker_lower.is_none() {
+        first_eligible = edition_segment()?.or(first_eligible);
     }
     Ok(best_body.or_else(|| first_eligible.map(|seg| (seg, 0.0))))
 }

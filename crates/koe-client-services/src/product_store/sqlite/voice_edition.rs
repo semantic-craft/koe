@@ -95,6 +95,10 @@ impl Publication {
     // Run after membership invalidation and before COMMIT. If this same
     // transaction edited an input, its new version must reject the output.
     pub(super) fn write(self, tx: &Connection) -> Result<(), StoreError> {
+        if let Output::Edition { body, .. } = &self.output {
+            search::withdraw(tx, &self.note_id)?;
+            search::index(tx, body)?;
+        }
         let (sql, payload) = match self.output {
             Output::Progress(raw) => (
                 "UPDATE voice_notes SET progress_json=?1 WHERE note_id=?2 AND input_version=?3",
@@ -342,3 +346,5 @@ impl ProductStore {
         self.transact_records_inner(&members, None, Some(publication), change)
     }
 }
+
+pub(in crate::product_store) mod search;

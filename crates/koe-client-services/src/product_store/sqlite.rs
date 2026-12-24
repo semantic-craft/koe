@@ -708,6 +708,7 @@ impl SqliteBackend {
         }
 
         for note in notes {
+            voice_edition::search::withdraw(&tx, &note.note_id)?;
             if note.members.is_empty() {
                 tx.execute(
                     "DELETE FROM voice_notes WHERE note_id = ?1",
@@ -877,8 +878,7 @@ fn sync_changed_record(
             let mut fts_writes = 0u64;
             upsert_record_row(tx, id, new_rec, version)?;
             if new_rec.is_live() && !new_rec.aggregate.spine.is_empty() {
-                delete_title_fts(tx, id)?;
-                insert_title_fts(tx, id, &new_rec.title)?;
+                update_title_fts(tx, id, &new_rec.title)?;
                 fts_writes += 2;
             }
             if old.aggregate.minutes != new_rec.aggregate.minutes {
@@ -1061,12 +1061,26 @@ fn insert_title_fts(tx: &Transaction<'_>, record_id: &str, title: &str) -> Resul
     Ok(())
 }
 
-fn delete_title_fts(tx: &Transaction<'_>, record_id: &str) -> Result<(), StoreError> {
-    tx.prepare_cached(
-        "DELETE FROM record_title_fts WHERE rowid = (SELECT rowid FROM records WHERE id = ?1)",
+fn update_title_fts(tx: &Connection, id: &str, title: &str) -> Result<(), StoreError> {
+    // Renaming is independent of publication and must retain an existing edition.
+    replace_title_fts(tx, id, title, None)?;
+    if tx.table_exists(None, "voice_notes").map_err(map_write_error)? {
+        voice_edition::search::reindex_after_rename(tx, id)?;
+    }
+    Ok(())
+}
+
+fn replace_title_fts(
+    tx: &Connection,
+    id: &str,
+    title: &str,
+    edition: Option<&str>,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE record_title_fts SET record_id=?1, title=?2
+         WHERE rowid=(SELECT rowid FROM records WHERE id=?1)",
+        params![id, sqlite_fts::title_tokens(title, edition)],
     )
-    .map_err(map_write_error)?
-    .execute([record_id])
     .map_err(map_write_error)?;
     Ok(())
 }

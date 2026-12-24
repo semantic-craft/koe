@@ -263,3 +263,81 @@ fn recovered_note_preserves_edits_and_rejects_old_results_even_after_final_purge
         "history, edition and progress share the deleted row"
     );
 }
+
+#[test]
+fn edition_search_keeps_physical_sources_through_reopen_rebuild_and_withdrawal() {
+    use koe_client_services::product_store::SearchFilter;
+    let dir = support::Directory::new("edition-search");
+    let mut store = dir.open();
+    seed(&mut store);
+    store
+        .transact_records(&["b"], |w| {
+            w.append_transcript("b", "交给小林", 900, 1000, "local")
+        })
+        .unwrap();
+    let version = store.voice_note_input_version("b").unwrap().unwrap();
+    let read = store.voice_note_read("b").unwrap().unwrap();
+    let minutes = parse_persisted_meeting_minutes_json(
+        r#"{"schemaVersion":2,"title":"ReadingPlan","overview":"OverviewOnly",
+            "topics":[{"text":"WorkHandoff","summary":"SecondTopic","sources":["S3"],
+            "points":[{"text":"Proofread","sources":["S3"]}]}],
+            "decisions":[],"actions":[{"text":"PublishDraft","sources":["S3"]}],"questions":[]}"#,
+        &read.aggregate.spine,
+        false,
+    )
+    .unwrap();
+    store
+        .publish_voice_note("a", version, &minutes, |_| Ok(()))
+        .unwrap();
+    let check = |store: &ProductStore| {
+        for query in [
+            "ReadingPlan",
+            "OverviewOnly",
+            "WorkHandoff",
+            "SecondTopic",
+            "Proofread",
+            "PublishDraft",
+        ] {
+            for filter in [
+                SearchFilter::default(),
+                SearchFilter {
+                    date_to: Some(100),
+                    ..SearchFilter::default()
+                },
+            ] {
+                let hits = store
+                    .search_records_grouped_filtered(query, &filter, 2)
+                    .unwrap();
+                assert_eq!(hits.len(), 1, "{query} {filter:?}");
+                if !matches!(query, "ReadingPlan" | "OverviewOnly") {
+                    assert_eq!(hits[0].source.record_id, "b");
+                    assert_eq!(hits[0].source.segment_id.ordinal(), 2);
+                    assert_eq!(hits[0].quote, "交给小林");
+                }
+            }
+        }
+    };
+    check(&store);
+    store
+        .transact_records(&["b"], |w| w.rename_record("b", "EditorialTitle"))
+        .unwrap();
+    check(&store);
+    assert_eq!(store.search_records_grouped("EditorialTitle", 1).unwrap().len(), 1);
+    drop(store);
+    check(&dir.open());
+    let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    db.execute("DELETE FROM record_title_fts", []).unwrap();
+    drop(db);
+    let mut store = dir.open();
+    check(&store);
+    store
+        .transact_records(&["a"], |w| {
+            w.append_transcript("a", "改口", 900, 1000, "local")
+        })
+        .unwrap();
+    drop(store);
+    let store = dir.open();
+    for query in ["ReadingPlan", "PublishDraft"] {
+        assert!(store.search_records_grouped(query, 1).unwrap().is_empty());
+    }
+}
