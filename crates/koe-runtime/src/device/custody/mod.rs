@@ -1858,7 +1858,10 @@ impl DeviceHub {
 
                 let record_ids: Vec<&str> = prepared.iter().map(|seg| seg.id.as_str()).collect();
                 let replay = previous.is_some();
-                let note = (total_segments > 1 || replay).then(|| {
+                // Even a single complete cut needs a note to distinguish it
+                // from an explicit all-day capture in the legacy storage index.
+                let complete_file = is_complete && base_slice_offset == 0;
+                let note = (complete_file || total_segments > 1 || replay).then(|| {
                     let members = prepared.iter().zip(&segments).map(|(segment, &(start, end))| VoiceNoteMember {
                         record_id: segment.id.clone(),
                         start_ms: source_ms(start),

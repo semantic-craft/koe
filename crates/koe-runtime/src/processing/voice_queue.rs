@@ -114,7 +114,15 @@ impl ProcessingHub {
         for member in &note.members {
             if !store.try_record(&member.record_id)?.is_some_and(|r| {
                 r.ensure_live().is_ok()
-                    && r.mode == RecordMode::QuickNote
+                    // Offline Bean slices use the all-day storage index for
+                    // custody. Only their own transfer can authorize note grouping.
+                    && (r.mode == RecordMode::QuickNote
+                        || (r.mode == RecordMode::AllDay
+                            && r.origin == RecordOrigin::Bean
+                            && store.record_header(&member.record_id).is_some_and(|h| {
+                                h.is_all_day_grouped()
+                                    && note.batch_id == format!("bean-offline-{}", h.file_id())
+                            })))
                     && matches!(
                         r.origin,
                         RecordOrigin::Microphone | RecordOrigin::Bean | RecordOrigin::ImportedAudio
@@ -312,5 +320,18 @@ impl ProcessingHub {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl ProcessingHub {
+    pub(crate) fn test_auto_note_ready(
+        &self,
+        store: &ProductStore,
+        device: &DeviceHub,
+        id: &str,
+    ) -> bool {
+        self.auto_summary_ready(store, Some(device), id)
+            && Self::auto_note_valid(store, id).unwrap()
     }
 }

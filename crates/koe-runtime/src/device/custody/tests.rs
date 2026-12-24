@@ -1510,3 +1510,76 @@ fn offline_bean_voice_note_keeps_frame_offsets_marks_and_identity_across_reopen(
         );
     }
 }
+
+#[test]
+fn offline_bean_single_cut_stays_a_quick_note_across_the_threshold() {
+    check_offline_bean_auto_note(179_000, 240_000, 1);
+    check_offline_bean_auto_note(180_000, 240_000, 1);
+    check_offline_bean_auto_note(181_000, 240_000, 1);
+}
+
+#[test]
+fn offline_bean_multiple_cuts_wait_for_every_transcription() {
+    check_offline_bean_auto_note(181_000, 90_020, 2);
+}
+
+fn check_offline_bean_auto_note(duration_ms: u64, cut: u64, count: usize) {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime.set_all_day_vad_config(koe_engine::VadSegmenterConfig {
+        soft_min_ms: cut,
+        hard_max_ms: cut,
+        ..Default::default()
+    });
+    let mut frame = [0u8; OPUS_FRAME_BYTES];
+    frame[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+    let mut audio = frame.repeat(178_000 / 20);
+    audio.resize(duration_ms as usize / 20 * OPUS_FRAME_BYTES, 0);
+    let mut item = recording(84, audio, 0);
+    item.entry.created_at_epoch_sec = 86_399;
+    item.entry.duration_ms = duration_ms;
+    item.entry.marks_ms = vec![177_500];
+    runtime.device.test_finalized_mut().push(item);
+    runtime.save_device_recordings(100).unwrap();
+
+    let headers = runtime.store.query_headers(RecordQuery::All);
+    assert_eq!(headers.len(), count);
+    for header in &headers {
+        assert!(runtime.processing.is_auto_transcribe_queued(header.id()));
+        if header.mode() == RecordMode::AllDay {
+            assert!(runtime.store.voice_note_for_record(header.id()).is_some());
+        }
+    }
+    if duration_ms < 180_000 {
+        assert_eq!(headers[0].mode(), RecordMode::QuickNote);
+        return;
+    }
+    let note = runtime
+        .store
+        .voice_note_for_batch("bean-offline-84")
+        .unwrap()
+        .clone();
+    assert_eq!(note.members.len(), count);
+    assert_eq!(note.source_duration_ms, duration_ms);
+    assert_eq!(note.marks_ms, [177_500]);
+    assert!(note.gaps().next().is_none());
+    let ready = |rt: &KoeRuntime| {
+        rt.processing
+            .test_auto_note_ready(&rt.store, &rt.device, &note.note_id)
+    };
+    for member in &note.members {
+        assert!(!ready(&runtime));
+        let id = &member.record_id;
+        runtime.processing.dequeue_auto_transcribe(id);
+        runtime
+            .commit(|w| {
+                let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
+                w.accept_transcript(&key, "line", "改成明天走吗？", 0, 1_000, "test")?;
+                w.finish_transcription(&key)?;
+                Ok(())
+            })
+            .unwrap();
+        runtime.processing.queue_auto_summarize(id.clone());
+    }
+    assert!(ready(&runtime));
+}
