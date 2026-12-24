@@ -146,15 +146,15 @@ class ModeWorkspaceUiTest {
         )
         enter(CaptureMode.QUICK_NOTE, ModeWorkspacesSnapshot(quickNote = quick.copy(cards = listOf(grouped))))
         find(hasTestTag("topic-source-part2:S1")).performClick()
-        command(HostCommand.OpenVoiceSource("part2", "S1", 37L))
+        command(HostCommand.OpenVoiceSource("part2", "S1", 37L, detailId = "q"))
         find(hasTestTag("item-source-part2:S1")).performClick()
-        command(HostCommand.OpenVoiceSource("part2", "S1", 37L))
+        command(HostCommand.OpenVoiceSource("part2", "S1", 37L, detailId = "q"))
         find(hasTestTag("mark-S2-107000")).performClick()
-        command(HostCommand.OpenVoiceSource("part2", "S1", 37L, 107000L))
+        command(HostCommand.OpenVoiceSource("part2", "S1", 37L, 107000L, detailId = "q"))
         val repeated = ui.onAllNodesWithTag("mark-S2-109000")
         repeated.assertCountEquals(2)
         repeated[1].performClick()
-        command(HostCommand.OpenVoiceSource("part2", "S1", 37L, 109000L))
+        command(HostCommand.OpenVoiceSource("part2", "S1", 37L, 109000L, detailId = "q"))
     }
 
     @Config(sdk = [35], qualifiers = "w360dp-h740dp-xhdpi")
@@ -176,14 +176,16 @@ class ModeWorkspaceUiTest {
         click("研发 (1)")
         val mark = find(hasTestTag("mark-S15-109000"))
         val y = mark.fetchSemanticsNode().boundsInRoot.top
-        bridge.dispatchHandler = { _, _ ->
+        bridge.dispatchHandler = { commandJson, _ ->
+            val voice = HostJson.json.decodeFromString<HostCommand>(commandJson) as? HostCommand.OpenVoiceSource
+            val openedId = voice?.detailId ?: voice?.recordId ?: card.id
             HostJson.json.encodeToString(HostSnapshot.serializer(), HostSnapshot.empty.copy(
-                generation = 100, workspaces = workspace, selectedRecordId = "q", focusSegmentId = "S15",
-                detail = RecordDetailSnapshot("q", card.title, mode = "quick_note", inputVersion = 37L, segments = segments),
+                generation = 100, workspaces = workspace, selectedRecordId = openedId, focusSegmentId = "S15",
+                detail = RecordDetailSnapshot(openedId, card.title, mode = "quick_note", inputVersion = 37L, segments = segments),
             ))
         }
         mark.performClick()
-        command(HostCommand.OpenVoiceSource("part2", "S1", 37L, 109000L))
+        command(HostCommand.OpenVoiceSource("part2", "S1", 37L, 109000L, detailId = "q"))
         ui.onNodeWithTag("segment-highlight-S15").assertIsDisplayed()
         ui.onNodeWithContentDescription("返回").performClick()
         assertEquals(y, ui.onNodeWithTag("mark-S15-109000").assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top, 1f)

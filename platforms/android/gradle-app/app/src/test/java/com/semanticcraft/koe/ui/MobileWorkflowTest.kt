@@ -76,9 +76,11 @@ class MobileWorkflowTest {
         val joined = joinedDetail()
         val player = fixture.playback.copy(recordId = "part-b")
         val store = store(fixture.copy(detail = joined, focusSegmentId = "seg-2", playback = player))
-        val voice = HostCommand.OpenVoiceSource("part-b", "S1", 42L)
+        val voice = HostCommand.OpenVoiceSource("part-b", "S1", 42L, detailId = joined.id)
         fun replay(command: HostCommand.OpenVoiceSource, request: Long = player.requestId) =
             store.playRecordIfPaused("part-b", request, detailId = joined.id, voice = command)
+        replay(voice.copy(detailId = null))
+        replay(voice.copy(detailId = "other"))
         replay(voice.copy(inputVersion = 41L))
         replay(voice.copy(recordId = joined.id))
         replay(voice.copy(segmentId = "S2"))
@@ -103,6 +105,7 @@ class MobileWorkflowTest {
         val top = reference.fetchSemanticsNode().positionInRoot.y
         reference.performClick()
         assertSecondPart()
+        assertEquals(joined.id, command("open_voice_source")["detailId"]?.jsonPrimitive?.content)
         assertEquals("42", command("open_voice_source")["inputVersion"]!!.jsonPrimitive.content)
         ui.onNodeWithText(joined.segments.last().text).assertIsDisplayed()
         click("纪要")

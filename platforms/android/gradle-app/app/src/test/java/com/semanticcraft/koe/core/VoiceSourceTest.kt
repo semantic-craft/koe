@@ -16,6 +16,10 @@ class VoiceSourceTest {
         "highlights":[$source],"unalignedMarksMs":[117000]}"""
     private val detail = json.decodeFromString<RecordDetailSnapshot>(detailJson)
 
+    private fun assertWire(expected: String, command: HostCommand?) {
+        assertEquals(json.parseToJsonElement(expected), json.parseToJsonElement(requireNotNull(command).toJsonString()))
+    }
+
     @Test fun keepsVersionAndMarksWhenDecodingRustSnapshots() {
         assertEquals(17L, detail.inputVersion)
         assertEquals(listOf(117000L), detail.unalignedMarksMs)
@@ -24,7 +28,7 @@ class VoiceSourceTest {
         val marks = listOf(107000L, 107000L, 109000L)
         assertEquals(marks, detail.segments.last().marksMs)
         assertEquals(marks, detail.highlights.single().marksMs)
-        assertEquals(marks.map { HostCommand.OpenVoiceSource("b", "S1", 17, it) },
+        assertEquals(marks.map { HostCommand.OpenVoiceSource("b", "S1", 17, it, detailId = "a") },
             marks.map { detail.voiceSource(detail.highlights.single())?.open(it) })
         assertNull(detail.voiceSource("S2")?.open(117000))
         assertNull(detail.voiceSource("S1")?.open(107000))
@@ -34,19 +38,28 @@ class VoiceSourceTest {
         val second = requireNotNull(detail.voiceSource("S2"))
         assertEquals("S2", detail.voiceSource(detail.highlights.single())?.globalSegmentId)
         assertEquals(HostCommand.OpenVoiceSource("a", "S1", 17), detail.voiceSource("S1")?.open())
-        assertEquals(HostCommand.OpenVoiceSource("b", "S1", 17), second.open())
+        assertEquals(HostCommand.OpenVoiceSource("b", "S1", 17, detailId = "a"), second.open())
         assertEquals(HostCommand.EditSegmentText("b", "S1", "周三"), HostCommand.EditSegmentText(second.recordId, second.segmentId, "周三"))
         assertEquals(HostCommand.CreateTask("b", "S1"), HostCommand.CreateTask(second.recordId, second.segmentId))
         assertEquals(HostCommand.AddHighlight("b", "S1"), HostCommand.AddHighlight(second.recordId, second.segmentId))
-        val wire = """{"type":"open_voice_source","recordId":"b","segmentId":"S1","inputVersion":17,"markMs":109000}"""
-        assertEquals(json.parseToJsonElement(wire), json.parseToJsonElement(requireNotNull(second.open(109000)).toJsonString()))
+        val wire = """{"type":"open_voice_source","recordId":"b","segmentId":"S1","inputVersion":17,"markMs":109000,"detailId":"a"}"""
+        assertWire(wire, second.open(109000))
     }
 
     @Test fun quickNotesUseTheSamePhysicalPairAndVersion() {
         val card = json.decodeFromString<QuickNoteCardSnapshot>(detailJson)
-        assertEquals(HostCommand.OpenVoiceSource("b", "S1", 17), card.voiceSource("S2")?.open())
-        assertEquals(HostCommand.OpenVoiceSource("b", "S1", 17), card.voiceSource(detail.highlights.single())?.open())
+        assertEquals(HostCommand.OpenVoiceSource("b", "S1", 17, detailId = "a"), card.voiceSource("S2")?.open())
+        assertEquals(HostCommand.OpenVoiceSource("b", "S1", 17, detailId = "a"), card.voiceSource(detail.highlights.single())?.open())
+        val wire = """{"type":"open_voice_source","recordId":"b","segmentId":"S1","inputVersion":17,"detailId":"a"}"""
+        assertWire(wire, card.voiceSource("S2")?.open())
         assertNull(card.copy(inputVersion = null).voiceSource("S2"))
+    }
+
+    @Test fun matchingDetailAndLegacyCommandsDoNotAddRoutingFields() {
+        val sameRecord = """{"type":"open_voice_source","recordId":"a","segmentId":"S1","inputVersion":17}"""
+        val noRoute = """{"type":"open_voice_source","recordId":"b","segmentId":"S1","inputVersion":17}"""
+        assertWire(sameRecord, detail.voiceSource("S1")?.open())
+        assertWire(noRoute, HostCommand.OpenVoiceSource("b", "S1", 17))
     }
 
     @Test fun refusesIncompleteOrAmbiguousMappings() {
@@ -68,6 +81,7 @@ class VoiceSourceTest {
         assertNull(old.voiceSource("S1")?.open(107000))
         val external = detail.highlights.single()
         assertEquals(HostCommand.OpenSource("b", "S1"), old.voiceSource(external)?.open())
+        assertWire("""{"type":"open_source","recordId":"b","segmentId":"S1"}""", old.voiceSource(external)?.open())
         assertNull(old.voiceSource(external)?.globalSegmentId)
         val marked = old.copy(inputVersion = 3, segments = listOf(old.segments.single().copy(marksMs = listOf(107000))))
         assertEquals(HostCommand.OpenVoiceSource("a", "S1", 3, 107000), marked.voiceSource("S1")?.open(107000))

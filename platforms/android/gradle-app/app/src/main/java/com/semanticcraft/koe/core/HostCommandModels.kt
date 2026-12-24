@@ -115,6 +115,7 @@ sealed interface HostCommand {
         val segmentId: String,
         val inputVersion: Long,
         val markMs: Long? = null,
+        val detailId: String? = null,
     ) : HostCommand
     @Serializable @SerialName("open_source") data class OpenSource(val recordId: String, val segmentId: String) : HostCommand
     @Serializable @SerialName("configure_dji")

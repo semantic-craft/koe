@@ -7,11 +7,12 @@ class VoiceSource internal constructor(
     val globalSegmentId: String?,
     private val inputVersion: Long?,
     private val marksMs: List<Long>,
+    private val detailId: String? = null,
 ) {
     fun open(markMs: Long? = null): HostCommand? {
         if (markMs != null && (inputVersion == null || markMs !in marksMs)) return null
         return if (inputVersion == null) HostCommand.OpenSource(recordId, segmentId)
-        else HostCommand.OpenVoiceSource(recordId, segmentId, inputVersion, markMs)
+        else HostCommand.OpenVoiceSource(recordId, segmentId, inputVersion, markMs, detailId)
     }
 }
 
@@ -52,5 +53,5 @@ private fun List<SegmentSnapshot>.resolveSource(
     val segmentId = if (grouped) line.segmentId ?: return null else line.id
     if (recordId.isBlank() || segmentId.isBlank() || line.id.isBlank()) return null
     if (grouped && any { it !== line && (it.id == line.id || (it.recordId == recordId && it.segmentId == segmentId)) }) return null
-    return VoiceSource(recordId, segmentId, line.id, version, line.marksMs)
+    return VoiceSource(recordId, segmentId, line.id, version, line.marksMs, detailId = ownerId.takeIf { it != recordId })
 }
