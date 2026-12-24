@@ -22,6 +22,51 @@ struct VoiceSourceTests {
     }
     """
 
+    private func navigation(
+        recordId: String = "b", focus: String? = "S2", audio: Bool = true, reading: String? = nil
+    ) throws -> NavigationChromeSlice {
+        let base = try JSONEncoder().encode(HostSnapshot.empty)
+        var json = try #require(JSONSerialization.jsonObject(with: base) as? [String: Any])
+        json["detail"] = try JSONSerialization.jsonObject(with: Data((reading ?? entry).utf8))
+        json["section"] = "detail"
+        json["selectedRecordId"] = "a"
+        json["focusSegmentId"] = focus
+        var playback: [String: Any] = ["recordId": recordId, "positionMs": 5000, "isPlaying": false]
+        if audio {
+            playback["asset"] = ["audioPath": "piece.wav", "durationNs": 30000000000, "segments": []]
+        }
+        json["playback"] = playback
+        let snapshot = try JSONDecoder().decode(HostSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
+        return NavigationChromeSlice(snapshot: snapshot, nativeError: nil)
+    }
+
+    @Test func focusedSecondFileHasOnePausedPlayerOnItsOwnClock() throws {
+        let nav = try navigation()
+        #expect(nav.hasPlayableDetailAsset)
+        #expect(nav.detailDurationMs == 30000)
+        #expect(nav.miniPlayerRecordId(visibleRecordId: "a") == nil)
+        #expect(nav.miniPlayerRecordId(visibleRecordId: "b") == nil)
+        #expect(nav.miniPlayerRecordId(visibleRecordId: "other") == "b")
+        #expect(nav.miniPlayerRecordId(visibleRecordId: nil) == "b")
+    }
+
+    @Test func unrelatedOrUnresolvedAudioCannotDriveTheDetailPlayer() throws {
+        let unrelated = try navigation(recordId: "other")
+        #expect(!unrelated.hasPlayableDetailAsset)
+        #expect(unrelated.miniPlayerRecordId(visibleRecordId: "a") == "other")
+        let silent = try navigation(audio: false)
+        #expect(!silent.hasPlayableDetailAsset)
+        #expect(silent.miniPlayerRecordId(visibleRecordId: nil) == nil)
+        for focus in [nil, "S1", "stale"] {
+            #expect(try !navigation(focus: focus).hasPlayableDetailAsset)
+        }
+        let unversioned = entry.replacingOccurrences(of: #""inputVersion":42,"#, with: "")
+        let untimed = entry.replacingOccurrences(of: #""endMs":110000"#, with: #""endMs":105000"#)
+        #expect(try !navigation(reading: unversioned).hasPlayableDetailAsset)
+        #expect(try !navigation(reading: untimed).hasPlayableDetailAsset)
+        #expect(try navigation(recordId: "a", focus: nil).hasPlayableDetailAsset)
+    }
+
     @Test func resolvesBothPhysicalFirstSentencesWithoutAudio() throws {
         let detail = try JSONDecoder().decode(RecordDetailSnapshot.self, from: Data(entry.utf8))
         #expect(detail.audioPath == nil)

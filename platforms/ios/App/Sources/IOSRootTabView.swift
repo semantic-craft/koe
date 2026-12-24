@@ -251,7 +251,7 @@ struct IOSRootTabView: View {
     private func hasVisibleDockedBars(route: IOSDetailRoute?) -> Bool {
         if store.navigation.effectiveError != nil { return true }
         if let notice = store.navigation.notice, !notice.isEmpty, notice != dismissedNotice { return true }
-        if IOSMiniPlayerBar.miniPlayerRecordID(store.playback, visibleRoute: route) != nil { return true }
+        if IOSMiniPlayerBar.miniPlayerRecordID(store.navigation, visibleRoute: route) != nil { return true }
         if store.liveCaption != nil { return true }
         if store.activeCapture != nil { return true }
         return store.navigation.undoTrash != nil

@@ -9,7 +9,7 @@ public struct PlayerBarView: View {
     public var body: some View {
         let playback = store.playback
         let nav = store.navigation
-        if playback.asset != nil, playback.recordId == nav.detailId {
+        if nav.hasPlayableDetailAsset {
             HStack(spacing: AppSpacing.md) {
                 Button { store.send(.playback(isPlaying: !playback.isPlaying)) } label: {
                     Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
