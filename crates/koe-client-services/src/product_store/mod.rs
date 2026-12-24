@@ -5,8 +5,10 @@ mod header;
 mod migrate;
 mod sqlite;
 mod sqlite_fts;
+mod voice_note_read;
 mod voice_notes;
 
+pub use voice_note_read::{VoiceNoteRead, VoiceNoteSource};
 use voice_notes::VoiceNotes;
 pub use voice_notes::{VoiceNoteMember, VoiceNoteMembers};
 
