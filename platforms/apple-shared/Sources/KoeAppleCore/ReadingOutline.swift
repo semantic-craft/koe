@@ -64,14 +64,17 @@ extension RecordDetailSnapshot {
     }
 
     public func openSourceCommand(for source: SourceSnapshot, markMs: UInt64? = nil) -> HostCommand {
-        source.openCommand(inputVersion: inputVersion, markMs: markMs)
+        source.openCommand(detailId: id, inputVersion: inputVersion, markMs: markMs)
     }
 }
 
 extension SourceSnapshot {
-    fileprivate func openCommand(inputVersion: UInt64?, markMs: UInt64?) -> HostCommand {
+    fileprivate func openCommand(detailId: String, inputVersion: UInt64?, markMs: UInt64?) -> HostCommand {
         guard let inputVersion else { return .openSource(recordId: recordId, segmentId: segmentId) }
-        return .openVoiceSource(recordId: recordId, segmentId: segmentId, inputVersion: inputVersion, markMs: markMs)
+        return .openVoiceSource(
+            recordId: recordId, segmentId: segmentId, inputVersion: inputVersion,
+            markMs: markMs, detailId: detailId == recordId ? nil : detailId
+        )
     }
 }
 
@@ -157,7 +160,7 @@ extension QuickNoteCardSnapshot {
     }
 
     public func openSourceCommand(for source: SourceSnapshot, markMs: UInt64? = nil) -> HostCommand {
-        source.openCommand(inputVersion: inputVersion, markMs: markMs)
+        source.openCommand(detailId: id, inputVersion: inputVersion, markMs: markMs)
     }
 
     public var listPreview: String? {

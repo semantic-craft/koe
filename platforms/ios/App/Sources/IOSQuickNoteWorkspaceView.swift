@@ -103,7 +103,7 @@ struct IOSQuickNoteReading: View {
     }
 
     private func open(_ source: SourceSnapshot, markMs: UInt64? = nil) {
-        onOpenSource(source.recordId, card.openSourceCommand(for: source, markMs: markMs))
+        card.openSource(source, markMs: markMs, using: onOpenSource)
     }
 
     private func marks(for source: SourceSnapshot) -> [UInt64] {
@@ -121,11 +121,11 @@ struct IOSQuickNoteTranscript: View {
     var body: some View {
         ForEach(card.segments) { segment in
             IOSWorkspaceTranscript(segments: [segment], recordID: card.id, title: card.title) { source in
-                onOpenSource(source.recordId, card.openSourceCommand(for: source))
+                card.openSource(source, using: onOpenSource)
             }
             IOSQuickNoteMarkLinks(marks: segment.marksMs) { ms in
                 let source = SourceSnapshot(recordId: card.id, title: card.title, segment: segment)
-                onOpenSource(source.recordId, card.openSourceCommand(for: source, markMs: ms))
+                card.openSource(source, markMs: ms, using: onOpenSource)
             }
         }
     }
@@ -274,4 +274,11 @@ struct IOSProjectMenu: View {
     }
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
+private extension QuickNoteCardSnapshot {
+    func openSource(_ source: SourceSnapshot, markMs: UInt64? = nil, using open: (String, HostCommand) -> Void) {
+        let route = inputVersion == nil ? source.recordId : id
+        open(route, openSourceCommand(for: source, markMs: markMs))
+    }
 }

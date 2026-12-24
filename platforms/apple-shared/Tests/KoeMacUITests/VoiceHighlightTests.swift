@@ -32,7 +32,7 @@ struct VoiceHighlightTests {
         #expect(targets.map(\.time) == ["00:00", "01:47", "01:49", "01:49"])
         for target in targets.dropFirst() {
             #expect(target.command(in: detail) == .openVoiceSource(
-                recordId: "b", segmentId: "S1", inputVersion: 42, markMs: target.markMs
+                recordId: "b", segmentId: "S1", inputVersion: 42, markMs: target.markMs, detailId: "a"
             ))
         }
         #expect(!targets.contains { $0.markMs == 81000 })

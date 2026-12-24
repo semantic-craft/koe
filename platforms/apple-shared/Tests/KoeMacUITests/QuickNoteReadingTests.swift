@@ -44,13 +44,13 @@ struct QuickNoteReadingTests {
         reading.expandedTopics.insert(0)
         let citation = card.visibleTopics[0].sources[0]
         let command = reading.open(citation, in: card, from: .topic(0))
-        #expect(command == .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42))
+        #expect(command == .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, detailId: "a"))
         #expect(reading.takeOrigin(for: "a") == .topic(0))
         #expect(reading.takeOrigin(for: "a") == nil)
         #expect(reading.expandedTopics == [0])
         for time in card.segments[1].marksMs {
             let jump = reading.open(card.source(for: card.segments[1]), in: card, from: .segment("S2"), markMs: time)
-            #expect(jump == .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, markMs: time))
+            #expect(jump == .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, markMs: time, detailId: "a"))
             #expect(reading.takeOrigin(for: "a") == .segment("S2"))
         }
         _ = reading.open(citation, in: card, from: .item("task"))

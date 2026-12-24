@@ -35,12 +35,12 @@ final class IOSQuickNoteTests: XCTestCase {
             let card = try note(legacy: legacy)
             var commands: [HostCommand] = []
             let view = IOSQuickNoteTranscript(card: card) { recordId, command in
-                XCTAssertEqual(recordId, "b")
+                XCTAssertEqual(recordId, legacy ? "b" : "a")
                 commands.append(command)
             }
             try view.inspect().find(button: "还是改到周五吧。").tap()
             XCTAssertEqual(commands, [legacy ? .openSource(recordId: "b", segmentId: "S1")
-                : .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42)])
+                : .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, detailId: "a")])
         }
     }
 
@@ -48,14 +48,14 @@ final class IOSQuickNoteTests: XCTestCase {
         let card = try note()
         var commands: [HostCommand] = []
         let view = IOSQuickNoteTranscript(card: card) { recordId, command in
-            XCTAssertEqual(recordId, "b")
+            XCTAssertEqual(recordId, "a")
             commands.append(command)
         }
         for ms in card.segments[1].marksMs {
             try view.inspect().find(button: "手动标记 \(TimeLabel.duration(ms))").tap()
         }
         XCTAssertEqual(commands, [107000, 109000].map { ms in
-            .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, markMs: ms)
+            .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, markMs: ms, detailId: "a")
         })
     }
 
@@ -69,18 +69,18 @@ final class IOSQuickNoteTests: XCTestCase {
         let card = try note()
         var commands: [HostCommand] = []
         let reading = IOSQuickNoteReading(store: store, card: card) { recordId, command in
-            XCTAssertEqual(recordId, "b")
+            XCTAssertEqual(recordId, "a")
             commands.append(command)
         }
         try reading.inspect().find(button: "上线安排").tap()
         try reading.inspect().find(button: "确认日期").tap()
-        let command = HostCommand.openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42)
+        let command = HostCommand.openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, detailId: "a")
         XCTAssertEqual(commands, [command, command])
         let marks = try reading.inspect().findAll(ViewType.Button.self) { button in
             (try? button.labelView().text().string()) == "手动标记 \(TimeLabel.duration(109000))"
         }
         XCTAssertEqual(marks.count, 2)
         try XCTUnwrap(marks.first).tap()
-        XCTAssertEqual(commands.last, .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, markMs: 109000))
+        XCTAssertEqual(commands.last, .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, markMs: 109000, detailId: "a"))
     }
 }

@@ -41,7 +41,7 @@ struct VoiceSourceTests {
         let edit = HostCommand.editSegmentText(recordId: source.recordId, segmentId: source.segmentId, text: "修正")
         #expect(edit == .editSegmentText(recordId: "b", segmentId: "S1", text: "修正"))
         #expect(detail.openSourceCommand(for: source) ==
-            .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42))
+            .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, detailId: "a"))
         let roundTrip = try JSONDecoder().decode(RecordDetailSnapshot.self, from: JSONEncoder().encode(detail))
         #expect(roundTrip == detail)
     }
@@ -54,13 +54,25 @@ struct VoiceSourceTests {
         let jumps = detail.segments[1].marksMs.map { detail.openSourceCommand(for: detail.segments[1], markMs: $0) }
         #expect(jumps == source.marksMs.map { detail.openSourceCommand(for: source, markMs: $0) })
         let jump = try #require(jumps.first)
-        #expect(jumps.last == .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, markMs: 109000))
+        #expect(jumps.last == .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, markMs: 109000, detailId: "a"))
         let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(jump)) as? NSDictionary
-        #expect(json == ["type":"open_voice_source", "recordId":"b", "segmentId":"S1",
-                         "inputVersion":42, "markMs":107000] as NSDictionary)
+        #expect(json == ["type": "open_voice_source", "recordId": "b", "segmentId": "S1",
+                         "inputVersion": 42, "markMs": 107000, "detailId": "a"] as NSDictionary)
         let unmarked = detail.openSourceCommand(for: source)
         let bare = try JSONSerialization.jsonObject(with: JSONEncoder().encode(unmarked)) as? NSDictionary
         #expect(bare?["markMs"] == nil)
+        #expect(bare?["detailId"] as? String == "a")
+    }
+
+    @Test func opensTheFirstRecordingAndDirectLinksWithoutAnExtraRoute() throws {
+        let detail = try JSONDecoder().decode(RecordDetailSnapshot.self, from: Data(entry.utf8))
+        let first = detail.openSourceCommand(for: detail.segments[0])
+        #expect(first == .openVoiceSource(recordId: "a", segmentId: "S1", inputVersion: 42))
+        let direct = HostCommand.openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42)
+        for command in [first, direct] {
+            let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as? NSDictionary
+            #expect(json?["detailId"] == nil)
+        }
     }
 
     @Test func quickNoteCitesPhysicalSourceWithTheWholeEntryVersion() throws {
@@ -69,7 +81,7 @@ struct VoiceSourceTests {
         let source = detail.highlights[1]
         #expect(card.openSourceCommand(for: source) == detail.openSourceCommand(for: source))
         #expect(card.openSourceCommand(for: card.segments[1], markMs: 107000) ==
-            .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, markMs: 107000))
+            .openVoiceSource(recordId: "b", segmentId: "S1", inputVersion: 42, markMs: 107000, detailId: "a"))
     }
 
     @Test func legacyAndSingleRecordingUseTheirOwnCoordinates() throws {
