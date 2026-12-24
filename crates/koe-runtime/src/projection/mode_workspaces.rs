@@ -93,6 +93,8 @@ struct ProjectCountDto<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct QuickNoteCardDto<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_version: Option<u64>,
     id: &'a str,
     title: &'a str,
     created_at_epoch_sec: u64,
@@ -126,6 +128,42 @@ struct ModePickerCounts {
 }
 
 impl KoeRuntime {
+    fn edition_steps<'a>(
+        &self,
+        items: &super::SourcedItems<'a>,
+        read: &koe_client_services::product_store::VoiceNoteRead,
+        minutes: &koe_engine::domain::MeetingMinutes,
+    ) -> Vec<WorkspaceItemDto<'a>> {
+        // Match final claims to physical sources. Local S1 may recur in every part.
+        let members: Vec<_> = read
+            .members
+            .members
+            .iter()
+            .filter_map(|m| self.store.record_header(&m.record_id))
+            .collect();
+        let stored = self.store.state().items;
+        items
+            .for_day(&members)
+            .filter(|step| {
+                let Some(item) = stored.get(step.row.0.id) else {
+                    return false;
+                };
+                let points = match item.kind {
+                    koe_engine::product::ItemKind::Task => &minutes.actions,
+                    koe_engine::product::ItemKind::Memory => &minutes.decisions,
+                };
+                points.iter().any(|point| {
+                    point.claim == item.text
+                        && point
+                            .citations
+                            .iter()
+                            .map(|id| read.source(*id).map(|r| &r.source))
+                            .eq(item.sources.iter().map(Some))
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn active_capture_mode_tag(&self) -> Option<CaptureMode> {
         self.capture
             .view()
@@ -610,14 +648,16 @@ impl KoeRuntime {
                 let rec_id = record.id();
                 let is_inspectable = inspectable_ids.contains(rec_id);
                 let duration_ms = self.entry_duration_ms(record, live_record_id, live_duration_ms);
-                let partial = self.is_partial_record(record);
-                let mut next_steps = if is_inspectable && !partial {
+                let edition = self.uses_voice_note_edition(record);
+                let local = is_inspectable.then(|| self.store.record(rec_id)).flatten();
+                let input_version = self.reading_input_version(record, true, local.as_deref());
+                let mut next_steps = if is_inspectable && !edition {
                     items.for_record(rec_id)
                 } else {
                     Vec::new()
                 };
                 let (segments, topics) = if is_inspectable {
-                    match self.store.record(rec_id) {
+                    match local {
                         Some(hydrated) => {
                             if record.is_minutes_stale() {
                                 let stored = self.store.state().items;
@@ -632,13 +672,16 @@ impl KoeRuntime {
                             let hydrated = reading
                                 .as_ref()
                                 .map_or(hydrated.as_ref(), |(whole, _)| whole);
+                            if let (Some(read), Some(minutes)) = (read, &hydrated.aggregate.minutes) {
+                                next_steps = self.edition_steps(items, read, minutes);
+                            }
                             let (segments, _) = self.reading_transcript(record, hydrated, read);
                             let topics = hydrated
                                 .aggregate
                                 .minutes
                                 .as_ref()
                                 .filter(|_| {
-                                    read.is_some() || (!partial && !record.is_minutes_stale())
+                                    read.is_some() || (!edition && !record.is_minutes_stale())
                                 })
                                 .map(|m| {
                                     m.topics
@@ -682,11 +725,12 @@ impl KoeRuntime {
                 let gist = summary
                     .map(|m| m.overview)
                     .filter(|s| !s.is_empty());
-                let can_summarize = !partial
+                let can_summarize = !self.is_partial_record(record)
                     && record.segment_count() > 0
                     && configured
                     && !record.is_analysis_pending();
                 QuickNoteCardDto {
+                    input_version,
                     id: rec_id,
                     title: record.title(),
                     created_at_epoch_sec: self.entry_created_at(record),
@@ -696,7 +740,7 @@ impl KoeRuntime {
                     archived: record.is_archived(),
                     project: record.project(),
                     is_inbox: record.project().is_none(),
-                    minutes_stale: !partial && record.is_minutes_stale(),
+                    minutes_stale: !edition && record.is_minutes_stale(),
                     can_summarize,
                     segments,
                     summary_preview,

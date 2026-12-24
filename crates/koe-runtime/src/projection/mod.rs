@@ -953,12 +953,26 @@ impl KoeRuntime {
         }
     }
 
+    fn reading_input_version(
+        &self,
+        header: &RecordHeader,
+        whole_entry: bool,
+        record: Option<&ProductRecord>,
+    ) -> Option<u64> {
+        if let Some(id) = self.store.voice_note_entry_id(header.id()).filter(|_| whole_entry) {
+            return self.store.voice_note_input_version(id).ok().flatten();
+        }
+        record
+            .filter(|record| !record.aggregate.bookmarks.is_empty())
+            .map(|record| record.content_revision)
+    }
+
     fn entry_reading(
         &self,
         header: &RecordHeader,
         record: &ProductRecord,
     ) -> Option<(ProductRecord, koe_client_services::product_store::VoiceNoteRead)> {
-        if !self.is_partial_record(header) {
+        if !self.uses_voice_note_edition(header) {
             return None;
         }
         let id = self.entry_id(header.id());
@@ -1035,7 +1049,7 @@ impl KoeRuntime {
         let aggregate = &record.aggregate;
         let minutes_stale = read.is_none() && header.is_minutes_stale();
         let (structured_minutes, minutes) = if minutes_stale
-            || (whole_entry && read.is_none() && self.is_partial_record(header))
+            || (whole_entry && read.is_none() && self.uses_voice_note_edition(header))
         {
             (None, Shared::new(Vec::new()))
         } else {
@@ -1134,14 +1148,7 @@ impl KoeRuntime {
                 || header.is_analysis_no_speech()
                 || (header.is_analysis_idle() && header.next_track_window_ms().is_some()));
         RecordDetailDto {
-            input_version: if whole_entry && self.store.voice_note_entry_id(header.id()).is_some() {
-                self.store
-                    .voice_note_input_version(self.entry_id(header.id()))
-                    .ok()
-                    .flatten()
-            } else {
-                (!aggregate.bookmarks.is_empty()).then_some(record.content_revision)
-            },
+            input_version: self.reading_input_version(header, whole_entry, Some(record)),
             id: header.id(),
             title: header.title(),
             created_at_epoch_sec: header.created_at_epoch_sec(),
@@ -1199,6 +1206,10 @@ impl KoeRuntime {
             "待手动转写"
         } else if record.segment_count() == 0 {
             "等待转写"
+        } else if self.edition_preview(record).is_some() {
+            "已整理"
+        } else if self.requires_whole_note(record) {
+            "待整理"
         } else if record.is_minutes_stale() {
             "原文已变更待重算"
         } else if record.has_minutes() {

@@ -1754,6 +1754,8 @@ fn voice_note_detail_maps_duplicate_sentence_ids_and_uses_current_edition() {
             Ok(())
         })
         .unwrap();
+    let before = runtime.snapshot(common::NOW);
+    assert_eq!(find_row(&before, "head")["status"], "待整理");
     let read = runtime.store.voice_note_read("head").unwrap().unwrap();
     let version = runtime
         .store
@@ -1763,17 +1765,15 @@ fn voice_note_detail_maps_duplicate_sentence_ids_and_uses_current_edition() {
     let raw = json!({
         "schemaVersion": 2, "title":"表格", "overview":"整理表格再发给同事",
         "topics":[{"text":"表格","summary":"再发给同事","sources":["S2"]}],
-        "decisions":[], "questions":[], "terms":[], "reviewItems":[], "actions":[]
+        "decisions":[], "questions":[], "terms":[], "reviewItems":[],
+        "actions":[{"text":"再发给同事","sources":["S2"]}]
     });
     let minutes = koe_engine::minutes::parse_meeting_minutes_json(
         &raw.to_string(),
         &read.aggregate.spine,
     )
     .unwrap();
-    runtime
-        .store
-        .publish_voice_note("head", version, &minutes, |_| Ok(()))
-        .unwrap();
+    publish_projected_note(&mut runtime, "head", version, &minutes);
     let snap = dispatch(
         &mut runtime,
         json!({"type": "select_record", "recordId": "head"}),
@@ -1791,6 +1791,11 @@ fn voice_note_detail_maps_duplicate_sentence_ids_and_uses_current_edition() {
     assert_eq!(detail["structuredMinutes"]["overview"], minutes.overview);
     let card = quick_card(&snap, "head");
     assert_eq!(card["gist"], minutes.overview);
+    assert_eq!(card["inputVersion"], version);
+    assert_eq!(card["nextSteps"][0]["text"], "再发给同事");
+    for row in [card, detail, find_row(&snap, "head")] {
+        assert_eq!(row["status"], "已整理");
+    }
     assert_eq!(card["segments"], detail["segments"]);
     assert_eq!(card["topics"][0]["sources"][0]["recordId"], "tail");
     assert_eq!(card["summaryPreview"], find_row(&snap, "head")["summaryPreview"]);
@@ -1804,4 +1809,121 @@ fn voice_note_detail_maps_duplicate_sentence_ids_and_uses_current_edition() {
     let physical = runtime.record_detail_json("tail").unwrap();
     assert_eq!(physical["segments"][0]["text"], "再发给同事");
     assert!(physical["segments"][0].get("recordId").is_none());
+    assert_note_withdrawn_after_edit(&mut runtime, "head", "tail", version);
+}
+
+fn publish_projected_note(
+    runtime: &mut KoeRuntime,
+    id: &str,
+    version: u64,
+    minutes: &koe_engine::domain::MeetingMinutes,
+) {
+    let read = runtime.store.voice_note_read(id).unwrap().unwrap();
+    let sources: Vec<_> = read
+        .aggregate
+        .spine
+        .iter()
+        .map(|line| read.source(line.id).unwrap().source.clone())
+        .collect();
+    runtime
+        .store
+        .publish_voice_note(id, version, minutes, |w| {
+            let key = w.begin_analysis(id, AnalysisStage::Summarizing)?;
+            w.complete_voice_note(&key, &read.aggregate, &sources, minutes)
+        })
+        .unwrap();
+}
+
+#[test]
+fn voice_note_detail_prefers_the_single_long_edition_but_keeps_short_minutes() {
+    use koe_client_services::product_store::VoiceNoteMembers;
+    for duration in [5_000, 1_200_000] {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime
+            .commit(|w| {
+                w.insert_record(
+                    "note".into(),
+                    "行程".into(),
+                    RecordOrigin::Bean,
+                    7,
+                    common::NOW,
+                    duration,
+                )?;
+                w.set_record_mode("note", koe_engine::product::RecordMode::QuickNote)?;
+                w.append_transcript("note", "准备出发", 0, 1000, "manual")?;
+                w.append_transcript("note", "改成明天走", duration - 2000, duration - 1000, "manual")?;
+                summarize_note(w, "先前纪要", json!([{"text":"准备出发","sources":["S1"]}]));
+                Ok(())
+            })
+            .unwrap();
+        let single = VoiceNoteMembers::single(&runtime.store.record("note").unwrap());
+        runtime.store.transact_voice_note(&["note"], single, |_| Ok(())).unwrap();
+        let version = runtime.store.voice_note_input_version("note").unwrap().unwrap();
+        let before = dispatch(&mut runtime, json!({"type":"select_record","recordId":"note"}));
+        let card = quick_card(&before, "note");
+        if duration == 5_000 {
+            assert_eq!(card["gist"], "先前纪要");
+            assert_eq!(before["detail"]["structuredMinutes"]["overview"], "先前纪要");
+            assert_eq!(card["status"], "已整理");
+            assert_eq!(card["inputVersion"], version);
+            assert_eq!(card["title"], "行程");
+            runtime.commit(|w| {
+                w.append_transcript("note", "再等一等", 4000, 5000, "manual")?;
+                Ok(())
+            }).unwrap();
+            let stale = runtime.snapshot(common::NOW);
+            let card = quick_card(&stale, "note");
+            assert!(card["gist"].is_null());
+            assert_eq!(card["minutesStale"], true);
+            assert_eq!(card["status"], "原文已变更待重算");
+            continue;
+        }
+        assert_eq!(card["status"], "待整理");
+        assert!(card["gist"].is_null());
+        assert_eq!(card["nextSteps"], json!([]));
+        let read = runtime.store.voice_note_read("note").unwrap().unwrap();
+        let raw = json!({
+            "schemaVersion":2, "title":"行程", "overview":"改成明天走",
+            "topics":[{"text":"行程","summary":"改成明天走","sources":["S2"]}],
+            "decisions":[], "actions":[{"text":"改成明天走","sources":["S2"]}],
+            "questions":[], "terms":[], "reviewItems":[]
+        });
+        let minutes = koe_engine::minutes::parse_meeting_minutes_json(
+            &raw.to_string(),
+            &read.aggregate.spine,
+        ).unwrap();
+        publish_projected_note(&mut runtime, "note", version, &minutes);
+        let snap = runtime.snapshot(common::NOW);
+        let card = quick_card(&snap, "note");
+        let detail = &snap["detail"];
+        assert_eq!(detail["structuredMinutes"]["overview"], "改成明天走");
+        assert_eq!(card["gist"], "改成明天走");
+        assert_eq!(card["inputVersion"], version);
+        assert_eq!(card["segments"], detail["segments"]);
+        assert_eq!(card["nextSteps"].as_array().unwrap().len(), 1);
+        assert_eq!(card["nextSteps"][0]["text"], "改成明天走");
+        assert_eq!(card["summaryPreview"], find_row(&snap, "note")["summaryPreview"]);
+        for row in [card, detail, find_row(&snap, "note")] {
+            assert_eq!(row["status"], "已整理");
+            assert!(!row.to_string().contains("先前纪要"));
+        }
+        assert_note_withdrawn_after_edit(&mut runtime, "note", "note", version);
+    }
+}
+
+fn assert_note_withdrawn_after_edit(runtime: &mut KoeRuntime, head: &str, edited: &str, version: u64) {
+    runtime.commit(|w| {
+        w.append_transcript(edited, "再等一等", 3000, 4000, "manual")?;
+        Ok(())
+    }).unwrap();
+    let snap = runtime.snapshot(common::NOW);
+    let card = quick_card(&snap, head);
+    assert_eq!(card["inputVersion"], snap["detail"]["inputVersion"]);
+    assert_ne!(card["inputVersion"], version);
+    assert_eq!(card["nextSteps"], json!([]));
+    assert!(card["gist"].is_null());
+    assert!(snap["detail"]["structuredMinutes"].is_null());
+    assert!(find_row(&snap, head)["summaryPreview"].is_null());
+    assert_eq!(card["status"], "待整理");
 }

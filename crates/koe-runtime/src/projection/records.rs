@@ -204,12 +204,31 @@ impl KoeRuntime {
         })
     }
 
+    // Keep this threshold aligned with the single-record path in processing.
+    // A correction can also create a one-member ledger for a short note. Its local
+    // minutes remain authoritative until a whole edition is published.
+    pub(super) fn requires_whole_note(&self, record: &RecordHeader) -> bool {
+        self.is_partial_record(record)
+            || self.store.voice_note_for_record(record.id())
+                .is_some_and(|note| note.source_duration_ms > 600_000)
+    }
+
+    pub(super) fn edition_preview(&self, record: &RecordHeader) -> Option<VoiceNoteSummary> {
+        let entry = self.store.voice_note_entry_id(record.id())?;
+        self.store.voice_note_summary(entry).ok().flatten()
+    }
+
+    pub(super) fn uses_voice_note_edition(&self, record: &RecordHeader) -> bool {
+        self.requires_whole_note(record) || self.edition_preview(record).is_some()
+    }
+
     pub(super) fn current_minutes_summary(
         &self,
         record: &RecordHeader,
     ) -> Option<VoiceNoteSummary> {
-        if self.is_partial_record(record) {
-            return self.store.voice_note_summary(record.id()).ok().flatten();
+        let edition = self.edition_preview(record);
+        if edition.is_some() || self.requires_whole_note(record) {
+            return edition;
         }
         if record.is_minutes_stale() {
             return None;
