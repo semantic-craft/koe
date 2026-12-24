@@ -93,6 +93,7 @@ internal fun QuickNoteWorkspaceScreen(
         }
         if (cards.isEmpty()) item { Text("此分类暂无闪记", color = KoeTheme.colors.textMuted, fontSize = KoeFontSizes.sm) }
         cards.forEach { card ->
+            val expanded = selection == null && inspected?.id == card.id
             item(key = "card-" + card.id) {
                 KoeCard {
                     Row(Modifier.fillMaxWidth().clickable {
@@ -105,7 +106,7 @@ internal fun QuickNoteWorkspaceScreen(
                             val excerpt = card.segments.firstOrNull { it.text.isNotBlank() }?.text
                             recordPreview(card.previewSummary, excerpt)?.let {
                                 Text(it, color = KoeTheme.colors.textSecondary, fontSize = KoeFontSizes.xs,
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
                             }
                             Text(
                                 text = listOfNotNull(
@@ -124,7 +125,7 @@ internal fun QuickNoteWorkspaceScreen(
                         Modifier.testTag("assign-" + card.id), isPrimary = false)
                 }
             }
-            if (selection == null && inspected?.id == card.id) quickNoteDetail(card, store, onSelectRecord, onOpenSource)
+            if (expanded) quickNoteDetail(card, store, onSelectRecord, onOpenSource)
         }
     }
     assignIds?.let { targets ->

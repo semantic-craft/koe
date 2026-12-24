@@ -13,6 +13,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.text.TextLayoutResult
 import com.semanticcraft.koe.core.HostJson
 import com.semanticcraft.koe.core.ModeWorkspacesSnapshot
 import com.semanticcraft.koe.core.QuickNoteWorkspaceSnapshot
@@ -39,11 +40,13 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], qualifiers = "w1024dp-h900dp-mdpi")
@@ -56,6 +59,15 @@ class RecordsWindowAndSearchUiTest {
         searchResults: List<RecordSearchHitSnapshot> = emptyList(),
     ) = KoeComposeUiTest.FakeUiBridgeClient(initial) { current, obj ->
         when (obj["type"]?.jsonPrimitive?.content) {
+            "select_quick_note_record" -> {
+                val workspaces = requireNotNull(current.workspaces)
+                current.copy(
+                    generation = current.generation + 1L,
+                    workspaces = workspaces.copy(quickNote = workspaces.quickNote.copy(
+                        selectedRecordId = obj["recordId"]?.jsonPrimitive?.content,
+                    )),
+                )
+            }
             "set_record_window" -> {
                 val nextDays = obj["windowDays"]?.jsonPrimitive?.intOrNull
                 current.copy(
@@ -119,6 +131,53 @@ class RecordsWindowAndSearchUiTest {
             ui.onNodeWithText("AI 分析").assertDoesNotExist()
             ui.onNodeWithText("旧", substring = true).assertDoesNotExist()
             ui.onNodeWithText(TimeLabel.duration(0L)).assertDoesNotExist()
+        } finally {
+            store.shutdown()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h800dp-mdpi")
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun quickNoteExpansionShowsTheEntirePreviewOnceOnNarrowScreens() {
+        val gist = "先向财务确认上月出差的住宿发票是否已经收齐，缺少的发票联系酒店补开。" +
+            "周四再核对一次报销清单，最后改为周五上午提交。"
+        val preview = "报销 · $gist"
+        val workspace = HostJson.json.decodeFromString(QuickNoteWorkspaceSnapshot.serializer(), """
+            {"selectedRecordId":"short","inboxCount":2,"totalCount":2,"cards":[
+              {"id":"long","title":"出差报销","summaryPreview":"$preview","gist":"$gist"},
+              {"id":"short","title":"取票","summaryPreview":"先去车站。","gist":"先去车站。"}
+            ]}
+        """)
+        val bridge = fakeRecordsBridge(HostSnapshot.empty.copy(generation = 1L,
+            workspaces = ModeWorkspacesSnapshot(quickNote = workspace)))
+        val store = HostSessionStore("/tmp/koe-quick-expand", bridge = bridge)
+        try {
+            ui.setContent { KoeTheme { QuickNoteWorkspaceScreen(store, {}, {}, {}) } }
+            val list = ui.onNode(hasScrollToIndexAction())
+            fun previewLayout(): TextLayoutResult {
+                list.performScrollToNode(hasText(preview))
+                val layouts = mutableListOf<TextLayoutResult>()
+                ui.onNodeWithText(preview, useUnmergedTree = true)
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                return layouts.single()
+            }
+            fun assertCollapsed() {
+                val layout = previewLayout()
+                assertEquals(2, layout.lineCount)
+                assertTrue(layout.isLineEllipsized(1))
+            }
+            assertCollapsed()
+            ui.onNodeWithText("出差报销").performClick()
+            val expanded = previewLayout()
+            assertTrue(expanded.lineCount > 2)
+            assertFalse(expanded.hasVisualOverflow)
+            assertEquals(preview.length, expanded.getLineEnd(expanded.lineCount - 1, visibleEnd = true))
+            ui.onNodeWithText(gist, substring = true, useUnmergedTree = true).assertExists()
+            list.performScrollToNode(hasText("取票"))
+            ui.onNodeWithText("取票").performClick()
+            assertCollapsed()
+            ui.onNodeWithText("先去车站。").assertExists()
         } finally {
             store.shutdown()
         }
