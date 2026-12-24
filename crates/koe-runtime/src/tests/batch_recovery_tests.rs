@@ -71,7 +71,7 @@ fn seed_bean_record(runtime: &mut KoeRuntime, root: &Path, id: &str, file_id: u3
     }
 }
 
-fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+pub(super) fn read_http_request(stream: &mut std::net::TcpStream) -> String {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
