@@ -1,4 +1,4 @@
-use crate::domain::{MeetingMinutes, MinutePoint, SegmentId, UtteranceSpine};
+use crate::domain::{MeetingMinutes, MinutePoint, SegmentId, UtteranceSegment, UtteranceSpine};
 
 #[cfg(test)]
 std::thread_local! {
@@ -586,6 +586,36 @@ pub fn validate_minutes_citations(
 const DECLARATIONS: &[&str] = &["已经决定", "已决定", "一致同意", "决定"];
 const CLAUSE_BREAKS: &[char] = &['。', '，', '；', '！', '？', ',', ';', '!', '?', '\n'];
 
+// An elliptical reply can endorse a single proposal, but cannot establish
+// unanimity or settle an exchange with further cited turns.
+fn accepts_proposal(
+    proposal: &UtteranceSegment,
+    clause: &str,
+    ids: &[SegmentId],
+    spine: &UtteranceSpine,
+) -> bool {
+    let [a, b] = ids else { return false };
+    let Some(reply) = spine.get(*a.max(b)) else {
+        return false;
+    };
+    let end = ['。', '！', '!', '.'];
+    if reply.id.ordinal().checked_sub(1) != Some(proposal.id.ordinal())
+        || (proposal.speaker.is_some() && proposal.speaker == reply.speaker)
+        || proposal.text.trim().trim_end_matches(end) != clause
+    {
+        return false;
+    }
+    let answer = reply.text.trim().trim_end_matches(end);
+    let Some((yes, plan)) = answer.split_once(['，', ',', '。', '！', '!', '.']) else {
+        return false;
+    };
+    yes.trim() == "同意"
+        && matches!(
+            plan.trim(),
+            "就按这个方案执行" | "按这个方案执行" | "就这么办"
+        )
+}
+
 fn tentative_source<'a>(
     claim: &str,
     headings: Option<[&str; 2]>,
@@ -620,8 +650,8 @@ fn tentative_source<'a>(
     let mut tentative = None;
     let mut reply = None;
     for &id in ids {
-        let source = &spine.get(id)?.text;
-        for clause in source.split(CLAUSE_BREAKS).map(str::trim) {
+        let source = spine.get(id)?;
+        for clause in source.text.split(CLAUSE_BREAKS).map(str::trim) {
             let Some(prefix) = clause.strip_suffix(predicate) else {
                 continue;
             };
@@ -642,6 +672,12 @@ fn tentative_source<'a>(
                 marker,
                 "建议" | "可能会" | "可能" | "也许可以" | "也许" | "或许可以" | "或许"
             ) {
+                if marker == "建议"
+                    && explicit.is_none()
+                    && accepts_proposal(source, clause, ids, spine)
+                {
+                    return None;
+                }
                 tentative = Some((id, clause));
             } else if reply.is_none_or(|(previous, _)| id >= previous) {
                 // Citation order is model supplied. Follow transcript order for

@@ -594,3 +594,70 @@ fn published_outcome_follows_explicit_reply_without_reassigning_speakers() {
         assert_eq!(points[1].speaker.as_deref(), Some("说话人 2"));
     }
 }
+
+#[test]
+fn action_survives_an_explicit_acceptance_without_repeating_the_proposal() {
+    let proposal = "我建议定期复盘。";
+    let consent = "同意，就按这个方案执行。";
+    let raw = r#"{
+        "title":"跟进计划","overview":"复盘安排","topics":[],
+        "actions":[{"text":"定期复盘","sources":["S2","S1"]}]
+    }"#;
+    let mut spine = source_spine(&[proposal, consent]);
+    let ids = spine.segment_ids();
+    spine.set_speaker(ids[0], Some("甲".into()));
+    spine.set_speaker(ids[1], Some("乙".into()));
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert_eq!(note.actions.len(), 1);
+    assert_eq!(note.actions[0].claim, "定期复盘");
+    assert_eq!(note.actions[0].citations.len(), 2);
+    assert!(note.actions[0].owner.is_none());
+    assert!(note.review_items.is_empty());
+
+    spine.set_speaker(ids[1], Some("甲".into()));
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert!(note.actions.is_empty());
+    let forward = raw.replace(r#""S2","S1""#, r#""S1","S2""#);
+    for reply in [consent, "同意。就这么办。", "同意，按这个方案执行！"] {
+        let spine = source_spine(&[proposal, reply]);
+        let note = parse_meeting_minutes_json(&forward, &spine).unwrap();
+        assert_eq!(note.actions.len(), 1, "{reply}");
+    }
+    for lines in [
+        [consent, proposal],
+        [proposal, "不同意，就按这个方案执行。"],
+        [proposal, "同意，就按这个方案执行吗？"],
+        [proposal, "同意，就按这个方案执行？"],
+        [proposal, "同意，就按另一个方案执行。"],
+        [proposal, "同意，就按这个方案执行。等等，先不做了。"],
+        [proposal, "可以考虑。"],
+        [proposal, "同意。"],
+        ["也许可以定期复盘。", consent],
+        ["我建议定期复盘。另一个方案是延期。", consent],
+    ] {
+        let note = parse_meeting_minutes_json(raw, &source_spine(&lines)).unwrap();
+        assert!(note.actions.is_empty(), "{lines:?}");
+    }
+}
+
+#[test]
+fn acceptance_must_cite_the_immediately_preceding_proposal_and_survive_corrections() {
+    let raw = r#"{
+        "title":"跟进计划","overview":"复盘安排","topics":[],
+        "actions":[{"text":"定期复盘","sources":["S1"]},
+                   {"text":"定期复盘","sources":["S1","S4"]},
+                   {"text":"定期复盘","sources":["S3","S2","S1"]}]
+    }"#;
+    let spine = source_spine(&[
+        "我建议定期复盘。",
+        "同意，就按这个方案执行。",
+        "我不同意定期复盘。",
+        "同意，就这么办。",
+    ]);
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert!(note.actions.is_empty());
+    assert!(note
+        .review_items
+        .iter()
+        .any(|s| s.contains("我不同意定期复盘")));
+}
