@@ -740,7 +740,7 @@ pub(super) fn save_raw_reader_opus_slice_range_auto_id<R: Read + Seek>(
     raw_reader: &mut R,
     start_slice: u32,
     end_slice: u32,
-) -> Result<(String, u32, String), String> {
+) -> Result<(String, u32, String, bool), String> {
     let save_err = |e: io::Error| format!("原始录音保存失败：{e}");
     let audio_dir = root.join("audio");
     reject_symlink_path(&audio_dir).map_err(save_err)?;
@@ -766,6 +766,7 @@ pub(super) fn save_raw_reader_opus_slice_range_auto_id<R: Read + Seek>(
     };
     let target = recording_assets::opus_path(root, &seg_id)?;
     reject_symlink_path(&target).map_err(save_err)?;
+    let created = !target.try_exists().map_err(save_err)?;
     check(FsFaultPoint::AtomicSync).map_err(save_err)?;
     file.sync_all().map_err(save_err)?;
     drop(file);
@@ -775,7 +776,7 @@ pub(super) fn save_raw_reader_opus_slice_range_auto_id<R: Read + Seek>(
     File::open(&audio_dir)
         .and_then(|f| f.sync_all())
         .map_err(save_err)?;
-    Ok((seg_id, u32::try_from(written).unwrap_or(u32::MAX), seg_digest))
+    Ok((seg_id, u32::try_from(written).unwrap_or(u32::MAX), seg_digest, created))
 }
 
 pub(super) fn split_offline_all_day_stream<R: Read>(

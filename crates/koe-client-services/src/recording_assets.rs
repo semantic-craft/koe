@@ -100,12 +100,34 @@ pub fn import_recording(root: &Path, path: &Path, now: u64) -> Result<ImportedRe
     import_recording_checked(root, path, now, &|_| Ok(()))
 }
 
+/// Each user-selected WAV belongs to this import, even if its bytes were imported before.
+/// Text and packs retain their content identity.
+pub fn import_selected_recording(
+    root: &Path,
+    path: &Path,
+    now: u64,
+    revision: u64,
+) -> Result<ImportedRecording, String> {
+    let prefix = format!("manual-{now}-{revision}");
+    import_recording_inner(root, path, now, &|_| Ok(()), &prefix)
+}
+
 /// Imports through the same custody path, checking a removable WAV source before each read.
 pub fn import_recording_checked(
     root: &Path,
     path: &Path,
     now: u64,
     check_source: &dyn Fn(&File) -> io::Result<()>,
+) -> Result<ImportedRecording, String> {
+    import_recording_inner(root, path, now, check_source, "import")
+}
+
+fn import_recording_inner(
+    root: &Path,
+    path: &Path,
+    now: u64,
+    check_source: &dyn Fn(&File) -> io::Result<()>,
+    wav_id_prefix: &str,
 ) -> Result<ImportedRecording, String> {
     let extension = path
         .extension()
@@ -149,7 +171,7 @@ pub fn import_recording_checked(
     };
     if extension == "wav" {
         let (id, duration_ms, sample_rate, persisted_sha256) =
-            import_wav(root, path, check_source).map_err(|e| e.to_string())?;
+            import_wav(root, path, check_source, wav_id_prefix).map_err(|e| e.to_string())?;
         imported.id = id;
         imported.duration_ms = duration_ms;
         imported.sample_rate = Some(sample_rate);
@@ -211,6 +233,7 @@ fn import_wav(
     root: &Path,
     path: &Path,
     check_source: &dyn Fn(&File) -> io::Result<()>,
+    id_prefix: &str,
 ) -> io::Result<(String, u64, u32, String)> {
     let mut source = File::open(path)?;
     let metadata = source.metadata()?;
@@ -226,7 +249,7 @@ fn import_wav(
         check: check_source,
     };
     let digest = wav_digest(&mut reader, len, |_| Ok(()))?;
-    let id = format!("import-{digest}");
+    let id = format!("{id_prefix}-{digest}");
     let target = audio_path(root, &id).map_err(io::Error::other)?;
     fs::create_dir_all(target.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
 

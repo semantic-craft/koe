@@ -4,7 +4,7 @@ import SwiftUI
 struct IOSQuickNoteWorkspaceView: View {
     let store: HostSessionStore
     let onSelectRecord: (String) -> Void
-    let onOpenSource: (SourceSnapshot) -> Void
+    let onOpenSource: (String, HostCommand) -> Void
     var onAsk: () -> Void = {}
     @State private var filter: QuickNoteFilterSelection = .all
     @State private var selection: Set<String>?
@@ -46,22 +46,37 @@ struct IOSQuickNoteWorkspaceView: View {
     @ViewBuilder
     private func inspector(_ card: QuickNoteCardSnapshot) -> some View {
         Text(card.title).font(.headline)
-        IOSCard {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("闪记原文").font(.headline)
-                IOSWorkspaceTranscript(segments: card.segments, recordID: card.id, title: card.title, onOpenSource: onOpenSource)
-                if card.segments.isEmpty { Text(card.status).foregroundStyle(.secondary) }
-            }
+        IOSQuickNoteReading(store: store, card: card, onOpenSource: onOpenSource)
+        Button("AI 分析下一步") {
+            if store.prepareNextSteps(recordId: card.id) { onAsk() }
         }
+        .buttonStyle(.borderedProminent)
+        .accessibilityIdentifier("quick-note-next-steps-\(card.id)")
+        IOSPrimaryButton("打开完整详情", isPrimary: false) { onSelectRecord(card.id) }
+        IOSWorkspaceExport(title: "导出闪记 Markdown") { analysis, sources in
+            .forQuickNote(card, includeAnalysis: analysis, includeSources: sources)
+        }
+    }
+}
+
+struct IOSQuickNoteReading: View {
+    let store: HostSessionStore
+    let card: QuickNoteCardSnapshot
+    let onOpenSource: (String, HostCommand) -> Void
+
+    var body: some View {
         if card.hasAnalysis {
             IOSCard {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("AI 分析").font(.headline)
+                    Text("主题").font(.headline)
                     if let gist = card.visibleGist { Text(gist) }
                     ForEach(card.visibleTopics) { topic in
-                        Text(topic.title).font(.subheadline.bold())
-                        Text(topic.summary)
-                        IOSWorkspaceSources(sources: topic.sources, onOpenSource: onOpenSource)
+                        if !topic.title.isEmpty { Text(topic.title).font(.subheadline.bold()) }
+                        if !topic.summary.isEmpty { Text(topic.summary) }
+                        ForEach(topic.sources) { source in
+                            IOSSourceLink(source: source) { open(source) }
+                            IOSQuickNoteMarkLinks(marks: marks(for: source)) { ms in open(source, markMs: ms) }
+                        }
                     }
                 }
             }
@@ -73,19 +88,59 @@ struct IOSQuickNoteWorkspaceView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("下一步确认").font(.headline)
                     ForEach(card.nextSteps) { item in
-                        IOSWorkspaceReviewRow(item: item, store: store, onOpenSource: onOpenSource)
+                        IOSWorkspaceReviewRow(item: item, store: store) { source in open(source) }
                     }
                 }
             }
         }
-        Button("AI 分析下一步") {
-            if store.prepareNextSteps(recordId: card.id) { onAsk() }
+        IOSCard {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("闪记原文").font(.headline)
+                IOSQuickNoteTranscript(card: card, onOpenSource: onOpenSource)
+                if card.segments.isEmpty { Text(card.status).foregroundStyle(.secondary) }
+            }
         }
-        .buttonStyle(.borderedProminent)
-        .accessibilityIdentifier("quick-note-next-steps-\(card.id)")
-        IOSPrimaryButton("打开完整详情", isPrimary: false) { onSelectRecord(card.id) }
-        IOSWorkspaceExport(title: "导出闪记 Markdown") { analysis, sources in
-            .forQuickNote(card, includeAnalysis: analysis, includeSources: sources)
+    }
+
+    private func open(_ source: SourceSnapshot, markMs: UInt64? = nil) {
+        card.openSource(source, markMs: markMs, using: onOpenSource)
+    }
+
+    private func marks(for source: SourceSnapshot) -> [UInt64] {
+        if !source.marksMs.isEmpty { return source.marksMs }
+        return card.segments.first {
+            ($0.recordId ?? card.id) == source.recordId && ($0.segmentId ?? $0.id) == source.segmentId
+        }?.marksMs ?? []
+    }
+}
+
+struct IOSQuickNoteTranscript: View {
+    let card: QuickNoteCardSnapshot
+    let onOpenSource: (String, HostCommand) -> Void
+
+    var body: some View {
+        ForEach(card.segments) { segment in
+            IOSWorkspaceTranscript(segments: [segment], recordID: card.id, title: card.title) { source in
+                card.openSource(source, using: onOpenSource)
+            }
+            IOSQuickNoteMarkLinks(marks: segment.marksMs) { ms in
+                let source = SourceSnapshot(recordId: card.id, title: card.title, segment: segment)
+                card.openSource(source, markMs: ms, using: onOpenSource)
+            }
+        }
+    }
+}
+
+private struct IOSQuickNoteMarkLinks: View {
+    let marks: [UInt64]
+    let onOpen: (UInt64) -> Void
+
+    var body: some View {
+        ForEach(marks.indices, id: \.self) { index in
+            let ms = marks[index]
+            Button("手动标记 \(TimeLabel.duration(ms))") { onOpen(ms) }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
         }
     }
 }
@@ -219,4 +274,11 @@ struct IOSProjectMenu: View {
     }
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
+private extension QuickNoteCardSnapshot {
+    func openSource(_ source: SourceSnapshot, markMs: UInt64? = nil, using open: (String, HostCommand) -> Void) {
+        let route = inputVersion == nil ? source.recordId : id
+        open(route, openSourceCommand(for: source, markMs: markMs))
+    }
 }

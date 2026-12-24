@@ -40,7 +40,7 @@ internal fun RecordDetailSnapshot.transcriptItemIndex(segmentId: String?): Int? 
     return headerItems + segment
 }
 
-internal fun LazyListScope.structuredOutline(minutes: StructuredMinutesSnapshot, recordTitle: String, jump: (String) -> Unit) {
+internal fun LazyListScope.structuredOutline(minutes: StructuredMinutesSnapshot, recordTitle: String, citations: @Composable (StableList<String>) -> Unit) {
     val topics = minutes.topics.filter {
         it.title.isNotBlank() || it.summary.isNotBlank() || it.citations.isNotEmpty() || it.points.isNotEmpty()
     }
@@ -61,15 +61,15 @@ internal fun LazyListScope.structuredOutline(minutes: StructuredMinutesSnapshot,
                 Heading(if (topics.size == 1) topic.title else "${index + 1}  ${topic.title}")
             }
             if (topic.summary.trim() != topic.title.trim()) Body(topic.summary)
-            Citations(StableList(topic.citations), jump)
-            Points(StableList(topic.points), jump)
+            citations(StableList(topic.citations))
+            Points(StableList(topic.points), citations)
         }
     }
     for ((label, points) in listOf("决策" to minutes.decisions, "行动" to minutes.actions, "问题" to minutes.questions)) {
         if (points.isNotEmpty()) item(key = label) {
             KoeCard {
                 Heading(label)
-                Points(StableList(points), jump)
+                Points(StableList(points), citations)
             }
         }
     }
@@ -88,16 +88,16 @@ private fun Body(text: String) {
 }
 
 @Composable
-private fun Points(points: StableList<StructuredPointSnapshot>, jump: (String) -> Unit) {
+private fun Points(points: StableList<StructuredPointSnapshot>, citations: @Composable (StableList<String>) -> Unit) {
     points.items.forEach { point ->
         Body("•  " + listOfNotNull(point.text, point.owner, point.due).joinToString(" · "))
-        Citations(StableList(point.citations), jump)
+        citations(StableList(point.citations))
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Citations(ids: StableList<String>, jump: (String) -> Unit) {
+internal fun Citations(ids: StableList<String>, jump: (String) -> Unit, marks: @Composable (String) -> Unit) {
     if (ids.items.isEmpty()) return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         ids.items.forEach { id ->
@@ -105,6 +105,7 @@ private fun Citations(ids: StableList<String>, jump: (String) -> Unit) {
                 Text("[$id]", Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     color = KoeTheme.colors.brand, fontSize = KoeFontSizes.xs)
             }
+            marks(id)
         }
     }
 }

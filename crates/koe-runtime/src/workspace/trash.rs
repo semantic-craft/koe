@@ -173,6 +173,9 @@ impl KoeRuntime {
     }
 
     pub(crate) fn handle_trash_record(&mut self, record_id: &str, now: u64) -> Result<(), String> {
+        if self.store.voice_note_entry_id(record_id) == Some(record_id) {
+            return self.handle_batch_trash_records(&[record_id.to_owned()], now);
+        }
         let _ = self.reclaim_stale_summaries();
         self.ensure_record_deletable(record_id)?;
         let affected_bean_ids = self.bean_file_ids_for_records([record_id]);
@@ -205,7 +208,9 @@ impl KoeRuntime {
         }
         let _ = self.reclaim_stale_summaries();
         let mut deletable = Vec::new();
+        let selected: BTreeSet<_> = ids.iter().map(String::as_str).collect();
         let mut skipped_protected = 0usize;
+        let mut trashed_count = 0usize;
         for id in &ids {
             let Some(record) = self.store.record_header(id) else {
                 continue;
@@ -213,11 +218,37 @@ impl KoeRuntime {
             if record.is_trashed() {
                 continue;
             }
-            if record.is_archived() || self.ensure_record_deletable(id).is_err() {
+            let mut targets = vec![id.clone()];
+            if let Some(entry) = self.store.voice_note_entry_id(id) {
+                if entry == id {
+                    if let Some(note) = self.store.voice_note_for_record(id) {
+                        for member in &note.members {
+                            let source = &member.record_id;
+                            if source != id
+                                && self
+                                    .store
+                                    .record_header(source)
+                                    .is_some_and(|r| !r.is_trashed())
+                            {
+                                targets.push(source.clone());
+                            }
+                        }
+                    }
+                } else if selected.contains(entry) {
+                    continue;
+                }
+            }
+            if targets.iter().any(|target| {
+                self.store
+                    .record_header(target)
+                    .is_none_or(RecordHeader::is_archived)
+                    || self.ensure_record_deletable(target).is_err()
+            }) {
                 skipped_protected += 1;
                 continue;
             }
-            deletable.push(id.clone());
+            trashed_count += 1;
+            deletable.extend(targets);
         }
         if deletable.is_empty() {
             return Err(if skipped_protected > 0 {
@@ -239,7 +270,6 @@ impl KoeRuntime {
         self.device.cancel_manual_pulls(&affected_bean_ids);
         let trashed_set: BTreeSet<String> = deletable.iter().cloned().collect();
         self.detach_records_from_session(&trashed_set);
-        let trashed_count = deletable.len();
         self.undo_trash = Some(UndoTrashBanner {
             record_id: deletable[0].clone(),
             title: first_title,
@@ -257,6 +287,9 @@ impl KoeRuntime {
     }
 
     pub(crate) fn handle_restore_record(&mut self, record_id: &str) -> Result<(), String> {
+        if self.store.voice_note_for_record(record_id).is_some() {
+            return self.handle_batch_restore_records(&[record_id.to_owned()]);
+        }
         self.commit_record(record_id, |w| w.restore_record(record_id))?;
         self.clear_undo_trash_for(record_id);
         self.clear_error();
@@ -284,13 +317,25 @@ impl KoeRuntime {
             return Err("所选记录不在回收站中".into());
         }
         let count = restorable.len();
+        let mut restored_set: BTreeSet<_> = restorable.iter().cloned().collect();
+        for entry in restorable {
+            let siblings = self
+                .store
+                .voice_note_trashed_with(&entry)
+                .map_err(|e| e.to_string())?;
+            restored_set.extend(siblings.into_iter().filter(|id| {
+                self.store
+                    .record_header(id)
+                    .is_some_and(RecordHeader::is_trashed)
+            }));
+        }
+        let restorable: Vec<_> = restored_set.iter().cloned().collect();
         self.commit_records(&restorable, |w| {
             for id in &restorable {
                 w.restore_record(id)?;
             }
             Ok(())
         })?;
-        let restored_set: BTreeSet<String> = restorable.into_iter().collect();
         self.clear_undo_trash_in(&restored_set);
         self.clear_error();
         self.notice = Some(if count == 1 {
@@ -489,6 +534,91 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn recording(dir: &Sandbox) -> KoeRuntime {
+        use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        let ids = ["head", "middle", "tail", "other"];
+        let members = ids[..3]
+            .iter()
+            .enumerate()
+            .map(|(i, id)| VoiceNoteMember {
+                record_id: (*id).into(),
+                start_ms: i as u64 * 1000,
+                end_ms: (i as u64 + 1) * 1000,
+                file_offset_ms: 0,
+            })
+            .collect();
+        let note = VoiceNoteMembers::new("take".into(), 3000, members, vec![]);
+        runtime
+            .store
+            .transact_voice_note(&ids, note, |w| {
+                for id in ids {
+                    w.insert_record(
+                        id.into(),
+                        id.into(),
+                        RecordOrigin::ImportedAudio,
+                        0,
+                        1_900_000_100,
+                        1000,
+                    )?;
+                    w.append_transcript(id, id, 0, 1000, "asr")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        runtime
+    }
+
+    #[test]
+    fn voice_note_restore_after_restart_excludes_an_earlier_deletion_in_the_same_second() {
+        let dir = Sandbox::new();
+        let mut runtime = recording(&dir);
+        let now = 1_900_000_100;
+        runtime.handle_trash_record("middle", now).unwrap();
+        runtime.handle_trash_record("head", now).unwrap();
+        assert!(runtime.store.voice_note_entry_id("tail").is_none());
+        assert_eq!(
+            runtime.undo_trash.as_ref().unwrap().record_ids,
+            ["head", "tail"]
+        );
+        assert!(!runtime.store.record_header("other").unwrap().is_trashed());
+        drop(runtime);
+
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime.handle_restore_record("head").unwrap();
+        assert_eq!(runtime.store.voice_note_entry_id("tail"), Some("head"));
+        assert!(runtime.store.record_header("middle").unwrap().is_trashed());
+        runtime.handle_purge_record("middle").unwrap();
+        let note = runtime.store.voice_note_for_record("tail").unwrap();
+        assert_eq!(note.gaps().collect::<Vec<_>>(), vec![1000..2000]);
+
+        runtime
+            .handle_batch_trash_records(&["head".into()], now)
+            .unwrap();
+        runtime.handle_purge_record("head").unwrap();
+        assert!(runtime.store.record_header("tail").unwrap().is_trashed());
+        runtime.handle_purge_record("tail").unwrap();
+        drop(runtime);
+        let runtime = KoeRuntime::open(&dir.0).unwrap();
+        assert!(runtime.store.voice_note_for_batch("take").is_none());
+        assert!(runtime.store.record_header("other").is_some());
+    }
+
+    #[test]
+    fn voice_note_with_protected_source_stays_intact_during_batch_trash() {
+        let dir = Sandbox::new();
+        let mut runtime = recording(&dir);
+        let now = 1_900_000_100;
+        runtime.handle_set_record_archived("tail", true).unwrap();
+        assert!(runtime.handle_trash_record("head", now).is_err());
+        runtime
+            .handle_batch_trash_records(&["head".into(), "other".into()], now)
+            .unwrap();
+        assert_eq!(runtime.store.voice_note_entry_id("tail"), Some("head"));
+        assert!(runtime.store.record_header("other").unwrap().is_trashed());
     }
 
     #[test]

@@ -143,6 +143,56 @@ impl KoeRuntime {
         Ok(())
     }
 
+    fn record_markdown(
+        &self,
+        id: &str,
+        items: &[&SourcedItem],
+        options: MarkdownExportOptions,
+    ) -> Result<(String, String), String> {
+        let Some(entry) = self.store.voice_note_entry_id(id) else {
+            let record = self
+                .store
+                .try_record(id)
+                .map_err(|e| e.to_string())?
+                .ok_or("记录不存在")?;
+            record.ensure_live().map_err(|e| e.to_string())?;
+            let output = format_record_markdown(&record, items, options);
+            return Ok((record.title.clone(), output));
+        };
+        let header = self.store.record_header(entry).ok_or("记录不存在")?;
+        let (mut read, edition) = if options.include_analysis {
+            self.store.voice_note_read_with_edition(entry)
+        } else {
+            self.store.voice_note_read(entry).map(|note| note.map(|r| (r, None)))
+        }
+        .map_err(|e| e.to_string())?
+        .ok_or("记录不存在")?;
+
+        let title = header.title().to_owned();
+        // Only an intact short recording can keep its original local minutes.
+        if edition.is_some() || header.is_minutes_stale() || read.members.source_duration_ms > 600_000 {
+            read.aggregate.minutes = edition;
+        }
+        let sources = read
+            .aggregate
+            .spine
+            .iter()
+            .map(|line| {
+                let src = read.source(line.id).ok_or("无法还原录音笔记原文")?;
+                Ok((line.id, &src.source))
+            })
+            .collect::<Result<_, String>>()?;
+        let output = options.format_voice_note(
+            &title,
+            header.mode(),
+            header.project(),
+            &read.aggregate,
+            items,
+            &sources,
+        );
+        Ok((title, output))
+    }
+
     pub(crate) fn export_workspace_markdown(
         &mut self,
         record_id: Option<&str>,
@@ -160,13 +210,7 @@ impl KoeRuntime {
         };
         let live_items = self.live_sourced_items();
         if let Some(id) = record_id {
-            let record = self
-                .store
-                .try_record(id)
-                .map_err(|e| e.to_string())?
-                .ok_or("记录不存在")?;
-            record.ensure_live().map_err(|e| e.to_string())?;
-            let output = format_record_markdown(&record, &live_items, options);
+            let (_, output) = self.record_markdown(id, &live_items, options)?;
             self.write_exported_markdown(path, &output, "已导出 Markdown")
         } else if let Some(d) = date {
             let trimmed = d.trim();
@@ -177,7 +221,7 @@ impl KoeRuntime {
                 .query_headers(RecordQuery::Live)
                 .into_iter()
                 .filter(|r| {
-                    r.mode() == RecordMode::AllDay
+                    self.is_all_day_event(r)
                         && self.local_date(r.created_at_epoch_sec()) == Some(parsed)
                 })
                 .map(|r| {
@@ -225,8 +269,10 @@ impl KoeRuntime {
         let live_ids: Vec<String> = record_ids
             .iter()
             .map(|id| id.trim())
-            .filter(|id| !id.is_empty() && seen.insert((*id).to_owned()))
+            .filter(|id| !id.is_empty())
             .filter(|id| self.store.record_header(id).is_some_and(RecordHeader::is_live))
+            .map(|id| self.store.voice_note_entry_id(id).unwrap_or(id))
+            .filter(|id| seen.insert(*id))
             .map(ToOwned::to_owned)
             .collect();
         if live_ids.is_empty() {
@@ -240,13 +286,8 @@ impl KoeRuntime {
         let mut used_names = BTreeSet::new();
         let mut exported = 0usize;
         for id in &live_ids {
-            let record = self
-                .store
-                .try_record(id)
-                .map_err(|e| e.to_string())?
-                .ok_or("记录不存在")?;
-            let output = format_record_markdown(&record, &live_items, options);
-            let stem = sanitize_export_filename(&record.title);
+            let (title, output) = self.record_markdown(id, &live_items, options)?;
+            let stem = sanitize_export_filename(&title);
             let mut candidate_idx = 1usize;
             let path = loop {
                 let name = if candidate_idx == 1 {
@@ -268,3 +309,6 @@ impl KoeRuntime {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod markdown_tests;

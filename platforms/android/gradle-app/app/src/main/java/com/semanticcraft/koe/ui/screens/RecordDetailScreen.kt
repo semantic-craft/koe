@@ -1,5 +1,6 @@
 package com.semanticcraft.koe.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -50,6 +51,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.semanticcraft.koe.core.HostCommand
+import com.semanticcraft.koe.core.VoiceSource
+import com.semanticcraft.koe.core.voiceSource
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.RecordDetailSnapshot
 import com.semanticcraft.koe.core.SourceSnapshot
@@ -118,7 +121,19 @@ fun RecordDetailScreen(
     }
 
     val detail = slice.detail?.takeIf { it.id == recordId }
-    val listState = rememberLazyListState()
+    val summaryState = rememberLazyListState()
+    val transcriptState = rememberLazyListState()
+    val highlightsState = rememberLazyListState()
+    var returnTab by rememberSaveable(recordId) { mutableStateOf<DetailTab?>(null) }
+    BackHandler(enabled = selectedTab == DetailTab.TRANSCRIPT && returnTab != null) {
+        selectedTab = returnTab ?: DetailTab.SUMMARY
+        returnTab = null
+    }
+    val listState = when (selectedTab) {
+        DetailTab.SUMMARY -> summaryState
+        DetailTab.TRANSCRIPT -> transcriptState
+        DetailTab.HIGHLIGHTS -> highlightsState
+    }
     val minutes = detail?.structuredMinutes?.takeUnless { detail.minutesStale }?.takeIf {
         it.overview.isNotBlank() || it.topics.any { topic ->
             topic.title.isNotBlank() || topic.summary.isNotBlank() || topic.citations.isNotEmpty() || topic.points.isNotEmpty()
@@ -127,41 +142,54 @@ fun RecordDetailScreen(
     val chapters = detail?.visibleChapters.orEmpty()
     val focusIndex = detail?.transcriptItemIndex(slice.focusSegmentId)
     fun scrollToSegment(index: Int) {
+        if (selectedTab != DetailTab.TRANSCRIPT) returnTab = selectedTab
         selectedTab = DetailTab.TRANSCRIPT
-        listState.requestScrollToItem(index)
+        transcriptState.requestScrollToItem(index)
     }
     LaunchedEffect(recordId, slice.focusSegmentId, focusIndex) {
         focusIndex?.let(::scrollToSegment)
     }
-    fun jumpTo(segmentId: String) {
-        val index = detail?.transcriptItemIndex(segmentId) ?: return
-        store.send(HostCommand.OpenSource(recordId, segmentId))
-        scrollToSegment(index)
-    }
-    val highlights = remember(detail?.highlights) { detail?.highlights.orEmpty().distinctBy { it.segmentId } }
-    fun jumpToHighlight(source: SourceSnapshot) {
-        if (source.recordId != recordId) return
-        val index = detail?.transcriptItemIndex(source.segmentId) ?: return
-        val segment = detail.segments.first { it.id == source.segmentId }
+    fun openLine(source: VoiceSource?, markMs: Long? = null, replay: Boolean = false) {
+        val command = source?.open(markMs) ?: return
+        val globalId = source.globalSegmentId ?: return
+        val index = detail?.transcriptItemIndex(globalId) ?: return
         val token = highlightToken.incrementAndGet()
         highlightJump?.cancel()
         highlightJump = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val outcome = store.openHighlightSourceAsync(recordId, source.segmentId)
-            if (outcome.error != null || highlightToken.get() != token || store.recordDetail.value.detail?.id != recordId) return@launch
+            val voice = command as? HostCommand.OpenVoiceSource
+            val outcome = if (replay) {
+                store.openHighlightSourceAsync(source.recordId, source.segmentId, detailId = recordId, voice = voice)
+            } else {
+                if (store.sendReturningErrorAsync(command) != null) return@launch
+                null
+            }
+            if (outcome?.error != null || highlightToken.get() != token || store.recordDetail.value.detail?.id != recordId) return@launch
             scrollToSegment(index)
-            if (segment.timed != false && outcome.canAutoPlay) {
+            if (outcome?.canAutoPlay == true) {
                 store.playRecordIfPaused(
-                    expectedRecordId = recordId,
+                    expectedRecordId = source.recordId,
                     expectedRequestId = outcome.expectedPlaybackRequestId,
+                    detailId = recordId,
+                    voice = voice,
                     isStillValid = { highlightToken.get() == token },
                 )
             }
         }
     }
+    fun jumpTo(segmentId: String) = openLine(detail?.voiceSource(segmentId))
+    val highlights = remember(detail) {
+        detail?.highlights.orEmpty().distinctBy { it.recordId to it.segmentId }.mapNotNull { source ->
+            val line = detail?.voiceSource(source) ?: return@mapNotNull null
+            line.globalSegmentId?.let { source to line }
+        }
+    }
     fun followSource(source: SourceSnapshot) {
-        onOpenSource(source)
-        if (source.recordId == recordId) {
-            detail?.transcriptItemIndex(source.segmentId)?.let(::scrollToSegment)
+        val line = detail?.voiceSource(source) ?: return
+        if (line.open() is HostCommand.OpenVoiceSource) {
+            openLine(line)
+        } else {
+            onOpenSource(source)
+            detail.transcriptItemIndex(line.globalSegmentId)?.let(::scrollToSegment)
         }
     }
     val fallbackRecord = records.firstOrNull { it.id == recordId }
@@ -179,7 +207,7 @@ fun RecordDetailScreen(
             DetailTab.entries.forEachIndexed { index, tab ->
                 SegmentedButton(
                     selected = selectedTab == tab,
-                    onClick = { selectedTab = tab },
+                    onClick = { selectedTab = tab; returnTab = null },
                     shape = SegmentedButtonDefaults.itemShape(index = index, count = DetailTab.entries.size),
                     colors = SegmentedButtonDefaults.colors(
                         activeContainerColor = colors.accent,
@@ -195,18 +223,19 @@ fun RecordDetailScreen(
             }
         }
 
-        if (highlights.isNotEmpty()) {
+        if (highlights.isNotEmpty() && selectedTab != DetailTab.HIGHLIGHTS && detail?.inputVersion == null && detail?.contentRevision == null) {
             Row(
                 Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                highlights.forEach { source ->
+                highlights.forEach { (source, line) ->
+                    val timed = detail?.segments?.firstOrNull { it.id == line.globalSegmentId }?.timed != false
                     val preview = remember(source.quote) { highlightPreview(source.quote) }
                     KoeFilterChip(
-                        "★ ${TimeLabel.duration(source.startMs)} $preview",
-                        source.segmentId == slice.focusSegmentId,
-                        { jumpToHighlight(source) },
-                        Modifier.testTag("record-detail-highlight-chip-${source.segmentId}"),
+                        if (timed) "回听 ${TimeLabel.duration(source.startMs)} $preview" else "原话 $preview",
+                        line.globalSegmentId == slice.focusSegmentId,
+                        { openLine(line, replay = timed) },
+                        Modifier.testTag("record-detail-highlight-chip-${line.globalSegmentId}"),
                     )
                 }
             }
@@ -236,7 +265,15 @@ fun RecordDetailScreen(
                             }
                         }
                         if (minutes != null) {
-                            structuredOutline(minutes, detail.title, ::jumpTo)
+                            structuredOutline(minutes, detail.title) { ids ->
+                                Citations(ids, ::jumpTo) { id ->
+                                    val segment = detail.segments.firstOrNull { it.id == id }
+                                    if (segment != null && segment.marksMs.isNotEmpty()) {
+                                        val line = detail.voiceSource(id)
+                                        ManualMarks(line, StableList(segment.marksMs)) { openLine(line, it) }
+                                    }
+                                }
+                            }
                         }
                         val sections = detail.summary.filter {
                             (it.imported || minutes == null && !detail.minutesStale) &&
@@ -245,10 +282,9 @@ fun RecordDetailScreen(
                         if (detail.minutesStale) {
                             val segments = detail.segments.associateBy { it.id }
                             val sources = detail.summary.filterNot { it.imported }.flatMap { it.sources }
-                                .filter { it.recordId == detail.id }
-                                .distinctBy { it.segmentId }
+                                .distinctBy { it.recordId to it.segmentId }
                                 .mapNotNull { source ->
-                                    segments[source.segmentId]?.let { source.copy(quote = it.text) }
+                                    segments[detail.voiceSource(source)?.globalSegmentId]?.let { source.copy(quote = it.text) }
                                 }
                             if (sources.isNotEmpty()) item {
                                 WorkspaceSources(StableList(sources), ::followSource, "summary")
@@ -313,6 +349,7 @@ fun RecordDetailScreen(
                         } else {
                             items(detail.segments, key = { it.id }) { segment ->
                                 val isFocused = slice.focusSegmentId == segment.id
+                                val line = detail.voiceSource(segment.id)
                                 KoeCard(
                                     borderColor = if (isFocused) colors.accent else colors.border,
                                 ) {
@@ -323,7 +360,9 @@ fun RecordDetailScreen(
                                         ) {
                                             if (segment.timed != false) Surface(
                                                 onClick = {
-                                                    if (!store.navigation.value.hasPlayableDetailAsset) {
+                                                    if (line?.open() is HostCommand.OpenVoiceSource) {
+                                                        openLine(line, replay = true)
+                                                    } else if (line == null || !store.navigation.value.hasPlayableDetailAsset) {
                                                         store.reportNativeError("这条记录没有可播放的音频。")
                                                     } else {
                                                         scope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -342,7 +381,7 @@ fun RecordDetailScreen(
                                                     .testTag("segment-time-" + segment.id),
                                             ) {
                                                 Text(
-                                                    text = TimeLabel.duration(segment.startMs),
+                                                    text = "回听 ${TimeLabel.duration(segment.startMs)}",
                                                     color = colors.brand,
                                                     fontSize = KoeFontSizes.xs,
                                                     fontWeight = FontWeight.SemiBold,
@@ -365,23 +404,24 @@ fun RecordDetailScreen(
                                                 fontSize = KoeFontSizes.sm,
                                             )
                                         }
+                                        ManualMarks(line, StableList(segment.marksMs)) { openLine(line, it) }
                                         TranscriptEditors(store, detail, segment)
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (line != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             KoePrimaryButton(
                                                 title = "标重点",
                                                 modifier = Modifier.testTag("segment-highlight-${segment.id}"),
                                                 isPrimary = false,
-                                                onClick = { store.send(HostCommand.AddHighlight(detail.id, segment.id)) },
+                                                onClick = { store.send(HostCommand.AddHighlight(line.recordId, line.segmentId)) },
                                             )
                                             KoePrimaryButton(
                                                 title = "建待办",
                                                 isPrimary = false,
-                                                onClick = { store.send(HostCommand.CreateTask(detail.id, segment.id)) },
+                                                onClick = { store.send(HostCommand.CreateTask(line.recordId, line.segmentId)) },
                                             )
                                             KoePrimaryButton(
                                                 title = "存记忆",
                                                 isPrimary = false,
-                                                onClick = { store.send(HostCommand.SaveMemory(detail.id, segment.id)) },
+                                                onClick = { store.send(HostCommand.SaveMemory(line.recordId, line.segmentId)) },
                                             )
                                         }
                                     }
@@ -391,7 +431,11 @@ fun RecordDetailScreen(
                     }
 
                     DetailTab.HIGHLIGHTS -> {
-                        if (highlights.isEmpty()) {
+                        if (detail.unalignedMarksMs.isNotEmpty()) item(key = "unaligned-marks") {
+                            Text("未对应到原文的手动重点 · " + detail.unalignedMarksMs.joinToString("、", transform = TimeLabel::duration),
+                                color = colors.textSecondary, fontSize = KoeFontSizes.sm)
+                        }
+                        if (highlights.isEmpty() && detail.unalignedMarksMs.isEmpty()) {
                             item(key = "highlights-empty") {
                                 KoeEmptyState(
                                     icon = Icons.Outlined.StarOutline,
@@ -400,11 +444,12 @@ fun RecordDetailScreen(
                                 )
                             }
                         } else {
-                            items(highlights, key = { it.segmentId }) { highlight ->
-                                KoeCard(Modifier.testTag("highlight-card-${highlight.segmentId}").clickable { jumpToHighlight(highlight) }) {
+                            items(highlights, key = { it.second.globalSegmentId!! }) { (highlight, line) ->
+                                KoeCard(Modifier.testTag("highlight-card-${line.globalSegmentId}").clickable { openLine(line) }) {
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(
-                                            text = TimeLabel.duration(highlight.startMs),
+                                        ManualMarks(line, StableList(highlight.marksMs)) { openLine(line, it) }
+                                        if (highlight.marksMs.isEmpty()) Text(
+                                            text = "查看原话",
                                             color = colors.textMuted,
                                             fontSize = KoeFontSizes.xs,
                                             fontWeight = FontWeight.Medium,
@@ -452,8 +497,25 @@ fun RecordDetailScreen(
             }
         }
 
-        DjiPlaybackLanes(store, recordId)
+        val parts = remember(detail) { detail?.segments.orEmpty().mapNotNull { it.recordId }.distinct() }
+        PlaybackContext(store, recordId, StableList(parts))
         AndroidPlayerBar(store = store, compact = compact)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun ManualMarks(line: VoiceSource?, marks: StableList<Long>, open: (Long) -> Unit) {
+    if (marks.items.isEmpty()) return
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        marks.items.forEach { ms ->
+            val label = "手动重点 ${TimeLabel.duration(ms)}"
+            if (line?.open(ms) != null) {
+                KoeFilterChip(label, false, { open(ms) }, Modifier.testTag("mark-${line.globalSegmentId}-$ms"))
+            } else {
+                Text(label, color = KoeTheme.colors.textSecondary, fontSize = KoeFontSizes.sm)
+            }
+        }
     }
 }
 
@@ -580,9 +642,15 @@ private fun DetailHeaderCard(
 }
 
 @Composable
-private fun DjiPlaybackLanes(store: HostSessionStore, recordId: String) {
+private fun PlaybackContext(store: HostSessionStore, recordId: String, parts: StableList<String>) {
     val playback by store.playback.collectAsStateWithLifecycle()
-    if (playback.recordId != recordId || playback.lanes.none {
+    val part = parts.items.indexOf(playback.recordId)
+    if (part < 0 && playback.recordId != recordId) return
+    if (parts.items.size > 1 && part >= 0 && playback.asset != null) {
+        Text("原片 ${part + 1} / ${parts.items.size}", Modifier.padding(horizontal = 16.dp),
+            color = KoeTheme.colors.textSecondary, fontSize = KoeFontSizes.xs)
+    }
+    if (playback.lanes.none {
             it.id == "dji_tx1" || it.id == "dji_tx2" || it.id.startsWith("dji_backup")
         }
     ) return

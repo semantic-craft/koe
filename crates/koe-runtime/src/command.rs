@@ -239,6 +239,13 @@ pub(crate) enum HostIntent {
     SelectRecord {
         record_id: String,
     },
+    OpenVoiceSource {
+        record_id: String,
+        segment_id: String,
+        input_version: u64,
+        mark_ms: Option<u64>,
+        detail_id: Option<String>,
+    },
     OpenSource {
         record_id: String,
         segment_id: String,
@@ -483,6 +490,7 @@ impl HostIntent {
                 | Self::SetRecordWindow { .. }
                 | Self::SearchRecords { .. }
                 | Self::OpenSource { .. }
+                | Self::OpenVoiceSource { .. }
                 | Self::RetryMicrophoneSave
         )
     }
@@ -640,6 +648,7 @@ pub(crate) struct Location {
 
 #[derive(Default)]
 pub(crate) struct Playback {
+    pub missing_source_time: bool,
     pub record: Option<String>,
     pub lane: Option<String>,
     pub request_id: u64,

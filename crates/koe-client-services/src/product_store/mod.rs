@@ -5,6 +5,14 @@ mod header;
 mod migrate;
 mod sqlite;
 mod sqlite_fts;
+mod voice_note_read;
+mod voice_notes;
+
+pub use voice_note_read::{VoiceNoteRead, VoiceNoteSource};
+use voice_notes::VoiceNotes;
+pub use sqlite::voice_edition::VoiceNoteSummary;
+pub use sqlite::voice_history::{VoiceNoteQuote, VoiceNoteRevision};
+pub use voice_notes::{VoiceNoteMember, VoiceNoteMembers};
 
 pub use header::{RecordHeader, RecordMinutesSummary};
 pub use koe_engine::context::{SearchFilter, SearchQuery};
@@ -217,6 +225,7 @@ pub struct ProductStore {
     wal_dir_synced: bool,
     uncertain: bool,
     // Drop order: SQLite connection must close completely before `.koe-workspace.lock` unlocks.
+    voice_notes: VoiceNotes,
     backend: sqlite::SqliteBackend,
     _lock: WorkspaceLockGuard,
 }
@@ -351,6 +360,7 @@ impl ProductStore {
         let (has_trashed_records, next_trashed_expiry_ms) = compute_trash_summary(&headers);
         let mut store = Self {
             directory: directory.to_path_buf(),
+            voice_notes: backend.load_voice_notes(&headers)?,
             meta,
             headers,
             cache: RefCell::new(RecordLru::default()),
@@ -392,7 +402,7 @@ impl ProductStore {
         if !candidate.interrupt_pending() {
             return Ok(());
         }
-        let (candidate_meta, candidate_entries) = candidate.split_records();
+        let (mut candidate_meta, candidate_entries) = candidate.split_records();
         struct UpdatedRecord {
             id: String,
             old: Option<Arc<ProductRecord>>,
@@ -427,9 +437,10 @@ impl ProductStore {
                 new: Some((entry.new.as_ref(), entry.version)),
             })
             .collect();
+        let notes = self.voice_notes.stage(&changes, None, &self.headers)?;
         let written = self
             .backend
-            .commit_changes(&self.meta, &candidate_meta, &changes)?;
+            .commit_changes(&self.meta, &mut candidate_meta, &changes, &notes)?;
         if let Err(error) = self.durability_barrier() {
             self.uncertain = true;
             for entry in updated {
@@ -437,6 +448,7 @@ impl ProductStore {
             }
             return Err(StoreError::CommitUncertain(error));
         }
+        self.voice_notes.apply(notes);
         self.last_record_write_count = written;
         self.meta = candidate_meta;
         let mut minutes_cache = self.minutes_summary_cache.borrow_mut();
@@ -762,7 +774,7 @@ impl ProductStore {
         }
         let hits = self
             .backend
-            .search_hits_filtered(query, filter, limit)
+            .search_hits_filtered(query, filter, limit, &self.voice_notes)
             .map_err(|_| ProductError::InvalidPersistedState)?;
         hits.into_iter()
             .map(|hit| {
@@ -785,7 +797,7 @@ impl ProductStore {
     }
 
     /// Searches live recordings with optional structured filters, returning at most one highest-ranked
-    /// segment per recording.
+    /// physical segment per voice note or standalone recording.
     pub fn search_records_grouped_filtered(
         &self,
         query: &str,
@@ -810,7 +822,7 @@ impl ProductStore {
         }
         let hits = self
             .backend
-            .search_hits_grouped_filtered(query, filter, limit)
+            .search_hits_grouped_filtered(query, filter, limit, &self.voice_notes)
             .map_err(|_| ProductError::InvalidPersistedState)?;
         hits.into_iter()
             .map(|hit| {
@@ -925,12 +937,13 @@ impl ProductStore {
                 let stats = self.ask_scope_stats_filtered(None, filter);
                 let mut direct = self
                     .backend
-                    .search_hits_filtered(question, filter, ASK_TOP_K_LIMIT)?;
+                    .search_hits_filtered(question, filter, ASK_TOP_K_LIMIT, &self.voice_notes)?;
                 let hits = if let Some(expanded_q) = self.meta.followup_query(&scope, question) {
                     let expanded = self.backend.search_hits_filtered(
                         &expanded_q,
                         filter,
                         ASK_TOP_K_LIMIT,
+                        &self.voice_notes,
                     )?;
                     merge_ask_hits(&mut direct, expanded)
                 } else {
@@ -976,11 +989,11 @@ impl ProductStore {
         } else {
             request
         };
-        let (candidate_meta, _) = candidate.split_records();
+        let (mut candidate_meta, _) = candidate.split_records();
         if candidate_meta.revision() != self.meta.revision() || candidate_meta != self.meta {
             let written = self
                 .backend
-                .commit_changes(&self.meta, &candidate_meta, &[])?;
+                .commit_changes(&self.meta, &mut candidate_meta, &[], &[])?;
             if let Err(error) = self.durability_barrier() {
                 self.uncertain = true;
                 return Err(StoreError::CommitUncertain(error));
@@ -1015,7 +1028,7 @@ impl ProductStore {
             self.meta.fork_with_records([])
         };
         let output = change(&mut candidate)?;
-        let (candidate_meta, mut candidate_entries) = candidate.split_records();
+        let (mut candidate_meta, mut candidate_entries) = candidate.split_records();
         let new_entry = candidate_entries.remove(record_id);
         if !candidate_entries.is_empty() {
             return Err(StoreError::InvalidData(
@@ -1053,9 +1066,10 @@ impl ProductStore {
             new: Some((new_rec, new_ver)),
         });
         let changes = changes_storage.as_slice();
+        let notes = self.voice_notes.stage(changes, None, &self.headers)?;
         let written = self
             .backend
-            .commit_changes(&self.meta, &candidate_meta, changes)?;
+            .commit_changes(&self.meta, &mut candidate_meta, changes, &notes)?;
         if let Err(error) = self.durability_barrier() {
             self.uncertain = true;
             if record_changed {
@@ -1064,6 +1078,7 @@ impl ProductStore {
             }
             return Err(StoreError::CommitUncertain(error));
         }
+        self.voice_notes.apply(notes);
 
         self.last_record_write_count = written;
         self.meta = candidate_meta;
@@ -1095,7 +1110,7 @@ impl ProductStore {
         }
         let mut candidate = self.meta.fork_with_records([]);
         let output = change(&mut candidate)?;
-        let (candidate_meta, candidate_entries) = candidate.split_records();
+        let (mut candidate_meta, candidate_entries) = candidate.split_records();
         if !candidate_entries.is_empty() {
             return Err(StoreError::InvalidData(
                 "transact_meta_and_items may not insert or mutate records".into(),
@@ -1106,7 +1121,7 @@ impl ProductStore {
         }
         let written = self
             .backend
-            .commit_changes(&self.meta, &candidate_meta, &[])?;
+            .commit_changes(&self.meta, &mut candidate_meta, &[], &[])?;
         if let Err(error) = self.durability_barrier() {
             self.uncertain = true;
             return Err(StoreError::CommitUncertain(error));
@@ -1164,6 +1179,38 @@ impl ProductStore {
         record_ids: &[S],
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, StoreError> {
+        self.transact_records_inner(record_ids, None, None, change)
+    }
+
+    /// Commits a complete ordered membership and its targeted records in one transaction.
+    pub fn transact_voice_note<T, S: AsRef<str>>(
+        &mut self,
+        record_ids: &[S],
+        note: VoiceNoteMembers,
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, StoreError> {
+        self.transact_records_inner(record_ids, Some(note), None, change)
+    }
+
+    /// Explicit membership only. Legacy and ordinary standalone records return none.
+    #[must_use]
+    pub fn voice_note_for_record(&self, record_id: &str) -> Option<&VoiceNoteMembers> {
+        self.voice_notes.for_record(record_id)
+    }
+
+    /// Finds a persisted source batch without loading transcripts or editions.
+    #[must_use]
+    pub fn voice_note_for_batch(&self, batch_id: &str) -> Option<&VoiceNoteMembers> {
+        self.voice_notes.for_batch(batch_id)
+    }
+
+    fn transact_records_inner<T, S: AsRef<str>>(
+        &mut self,
+        record_ids: &[S],
+        note: Option<VoiceNoteMembers>,
+        publication: Option<sqlite::voice_edition::Publication>,
+        change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
+    ) -> Result<T, StoreError> {
         if self.uncertain {
             return Err(StoreError::Unavailable);
         }
@@ -1184,7 +1231,7 @@ impl ProductStore {
         }
         let mut candidate = self.meta.fork_with_records(subset);
         let output = change(&mut candidate)?;
-        let (candidate_meta, candidate_entries) = candidate.split_records();
+        let (mut candidate_meta, candidate_entries) = candidate.split_records();
         if candidate_entries
             .keys()
             .any(|id| !target_ids.contains(id))
@@ -1233,7 +1280,12 @@ impl ProductStore {
 
         let meta_changed =
             candidate_meta.revision() != self.meta.revision() || candidate_meta != self.meta;
-        if !meta_changed && deleted.is_empty() && upserted.is_empty() {
+        if !meta_changed
+            && deleted.is_empty()
+            && upserted.is_empty()
+            && note.is_none()
+            && publication.is_none()
+        {
             return Ok(output);
         }
 
@@ -1252,9 +1304,14 @@ impl ProductStore {
                 new: Some((entry.new.as_ref(), entry.version)),
             });
         }
-        let written = self
-            .backend
-            .commit_changes(&self.meta, &candidate_meta, &changes)?;
+        let notes = self.voice_notes.stage(&changes, note, &self.headers)?;
+        let written = self.backend.commit_with_publication(
+            &self.meta,
+            &mut candidate_meta,
+            &changes,
+            &notes,
+            publication,
+        )?;
         if let Err(error) = self.durability_barrier() {
             self.uncertain = true;
             for (id, old_arc) in deleted {
@@ -1265,6 +1322,7 @@ impl ProductStore {
             }
             return Err(StoreError::CommitUncertain(error));
         }
+        self.voice_notes.apply(notes);
 
         self.last_record_write_count = written;
         self.meta = candidate_meta;
@@ -1379,6 +1437,7 @@ impl ProductStore {
             upserted_ids.push(id.clone());
         }
 
+        let (mut candidate_meta, mut candidate_entries) = candidate.split_records();
         let mut changes = Vec::with_capacity(deleted_ids.len() + upserted_ids.len());
         for id in &deleted_ids {
             changes.push(RecordChange {
@@ -1388,22 +1447,20 @@ impl ProductStore {
             });
         }
         for id in &upserted_ids {
-            let new_rec = candidate
-                .record(id)
+            let (new_rec, version) = candidate_entries
+                .get(id)
                 .ok_or_else(|| StoreError::InvalidData("missing candidate record".into()))?;
-            let version = candidate
-                .record_version(id)
-                .unwrap_or_else(ProductWorkspace::alloc_record_version);
             changes.push(RecordChange {
                 id: id.as_str(),
                 old: previous.record(id),
-                new: Some((new_rec, version)),
+                new: Some((new_rec, *version)),
             });
         }
 
+        let notes = self.voice_notes.stage(&changes, None, &self.headers)?;
         let written = self
             .backend
-            .commit_changes(previous, &candidate, &changes)?;
+            .commit_changes(previous, &mut candidate_meta, &changes, &notes)?;
         if let Err(error) = self.durability_barrier() {
             self.uncertain = true;
             for id in deleted_ids.into_iter().chain(upserted_ids) {
@@ -1412,8 +1469,8 @@ impl ProductStore {
             }
             return Err(StoreError::CommitUncertain(error));
         }
+        self.voice_notes.apply(notes);
 
-        let (candidate_meta, mut candidate_entries) = candidate.split_records();
         self.last_record_write_count = written;
         self.meta = candidate_meta;
         {

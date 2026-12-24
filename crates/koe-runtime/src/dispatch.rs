@@ -301,14 +301,19 @@ impl KoeRuntime {
             HostIntent::OpenSource {
                 record_id,
                 segment_id,
-            } => {
-                let source = self
-                    .store
-                    .resolve_live_source(&source_ref(&record_id, &segment_id)?)
-                    .map_err(|e| e.to_string())?;
-                self.open_record(&record_id, Some(segment_id))?;
-                self.seek_playback(source.start_ms)?;
-            }
+            } => self.open_source(source_ref(&record_id, &segment_id)?, None, None, None)?,
+            HostIntent::OpenVoiceSource {
+                record_id,
+                segment_id,
+                input_version,
+                mark_ms,
+                detail_id,
+            } => self.open_source(
+                source_ref(&record_id, &segment_id)?,
+                Some(input_version),
+                mark_ms,
+                detail_id,
+            )?,
             HostIntent::CreateNote {
                 title,
                 text,
@@ -323,8 +328,12 @@ impl KoeRuntime {
                 if self.env.is_replay_mode() {
                     return Ok(());
                 }
-                let imported =
-                    recording_assets::import_recording(&self.root, Path::new(&path), now)?;
+                let imported = recording_assets::import_selected_recording(
+                    &self.root,
+                    Path::new(&path),
+                    now,
+                    self.store.state().revision,
+                )?;
                 if imported.has_audio {
                     self.refresh_audio_storage_summary();
                 }
@@ -523,6 +532,9 @@ impl KoeRuntime {
             HostIntent::Transcribe { record_id } => self.start_transcription(&record_id)?,
             HostIntent::SetMeetingAudioPolicy { policy } => self.set_meeting_audio_policy(&policy)?,
             HostIntent::Summarize { record_id } => {
+                if !self.voice_note_members_ready(&record_id) {
+                    return Err("这篇录音还有缺段或片段未处理完成".into());
+                }
                 self.note_incomplete_transcription_before_summary(&record_id);
                 self.start_summary(&record_id)?;
             }
@@ -1549,4 +1561,110 @@ impl KoeRuntime {
         self.inbox_bridge
             .ack_outbox_export(&self.root, file_name, error, eff_now)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn manual_wav_imports_keep_independent_records_and_audio() {
+    use crate::observability::env::RuntimeEnv;
+    use crate::processing::credentials::IsolatedCredentials;
+    use koe_engine::wav::OpusWave;
+    use std::fs;
+
+    struct Sandbox(std::path::PathBuf);
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let now = 1_800_000_000;
+    let root = std::env::temp_dir().join(format!("koe-manual-wav-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let _sandbox = Sandbox(root.clone());
+    let open = |time| {
+        KoeRuntime::open_with_env(
+            &root,
+            Box::<IsolatedCredentials>::default(),
+            RuntimeEnv::deterministic(time, 42, Some(0)),
+        )
+        .unwrap()
+    };
+    let source = root.join("meeting.wav");
+    let mut wav = OpusWave::wav_header_with_rate(32_000, 16_000).to_vec();
+    wav.extend([1u8; 32_000]);
+    fs::write(&source, &wav).unwrap();
+    let import = || HostIntent::ImportFile {
+        path: source.to_string_lossy().into_owned(),
+    };
+    let mut runtime = open(now);
+    runtime.dispatch_intent(import(), now).unwrap();
+    let first = runtime.selection.location.record.clone().unwrap();
+    runtime
+        .dispatch_intent(
+            HostIntent::RenameRecord {
+                record_id: first.clone(),
+                title: "已校订".into(),
+            },
+            now,
+        )
+        .unwrap();
+    // Simulate WAV publication followed by a failed record transaction.
+    let pending = recording_assets::import_selected_recording(
+        &root,
+        &source,
+        now,
+        runtime.store.state().revision,
+    )
+    .unwrap();
+    let target = recording_assets::audio_path(&root, &pending.id).unwrap();
+    let mut conflicting = wav.clone();
+    conflicting[44] ^= 1;
+    fs::write(&target, &conflicting).unwrap();
+    assert!(runtime.dispatch_intent(import(), now).is_err());
+    assert_eq!(fs::read(&target).unwrap(), conflicting);
+    fs::write(&target, &wav).unwrap();
+    runtime.dispatch_intent(import(), now).unwrap();
+    let second = runtime.selection.location.record.clone().unwrap();
+    assert_ne!(first, second);
+    assert_eq!(pending.id, second);
+    let audio = |id: &str| fs::read(recording_assets::audio_path(&root, id).unwrap()).unwrap();
+    assert_eq!(audio(&first), wav);
+    assert_eq!(audio(&second), wav);
+    runtime
+        .dispatch_intent(
+            HostIntent::TrashRecord {
+                record_id: first.clone(),
+            },
+            now,
+        )
+        .unwrap();
+    drop(runtime);
+
+    let tomorrow = now + 86_400;
+    let mut runtime = open(tomorrow);
+    fs::write(&source, b"invalid").unwrap();
+    assert!(runtime.dispatch_intent(import(), tomorrow).is_err());
+    fs::write(&source, &wav).unwrap();
+    runtime.dispatch_intent(import(), tomorrow).unwrap();
+    let third = runtime.selection.location.record.clone().unwrap();
+    assert_ne!(third, first);
+    assert_ne!(third, second);
+    let original = runtime.record_header(&first).unwrap();
+    assert!(original.is_trashed());
+    assert_eq!(original.title(), "已校订");
+    assert_eq!(audio(&first), wav);
+    runtime
+        .dispatch_intent(HostIntent::PurgeRecord { record_id: first }, tomorrow)
+        .unwrap();
+    assert!(runtime.record_header(&second).unwrap().is_live());
+    assert_eq!(audio(&second), wav);
+    assert_eq!(audio(&third), wav);
+    let auto = recording_assets::import_recording(&root, &source, tomorrow).unwrap();
+    assert_ne!(auto.id, second);
+    assert_ne!(auto.id, third);
+    let retry =
+        recording_assets::import_recording_checked(&root, &source, tomorrow + 1, &|_| Ok(()))
+            .unwrap();
+    assert_eq!(auto.id, retry.id);
 }

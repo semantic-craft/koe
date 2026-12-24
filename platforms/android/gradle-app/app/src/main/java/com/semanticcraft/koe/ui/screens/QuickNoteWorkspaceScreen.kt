@@ -20,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineStart
@@ -39,6 +40,7 @@ import com.semanticcraft.koe.core.QuickNoteFilterSelection
 import com.semanticcraft.koe.core.QuickNoteProjectCountSnapshot
 import com.semanticcraft.koe.core.SourceSnapshot
 import com.semanticcraft.koe.core.TimeLabel
+import com.semanticcraft.koe.core.voiceSource
 import com.semanticcraft.koe.ui.components.KoeCard
 import com.semanticcraft.koe.ui.components.KoeFilterChip
 import com.semanticcraft.koe.ui.components.KoeModalSheet
@@ -48,14 +50,34 @@ import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeTabularDigits
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
+private val quickNoteFilterSaver = listSaver<QuickNoteFilterSelection, String>(
+    save = {
+        when (it) {
+            QuickNoteFilterSelection.All -> listOf("all")
+            QuickNoteFilterSelection.Inbox -> listOf("inbox")
+            is QuickNoteFilterSelection.Project -> listOf("project", it.name)
+        }
+    },
+    restore = {
+        when (it.first()) {
+            "inbox" -> QuickNoteFilterSelection.Inbox
+            "project" -> QuickNoteFilterSelection.Project(it.last())
+            else -> QuickNoteFilterSelection.All
+        }
+    },
+)
+
 @Composable
 internal fun QuickNoteWorkspaceScreen(
     store: HostSessionStore, onSelectRecord: (String) -> Unit, onOpenSource: (SourceSnapshot) -> Unit,
     onOpenCaptureSource: () -> Unit, modifier: Modifier = Modifier,
+    onOpenVoiceSource: (String, HostCommand.OpenVoiceSource) -> Unit = { _, command -> store.send(command) },
 ) {
     val workspace by store.quickNoteWorkspace.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
-    var filter by remember { mutableStateOf<QuickNoteFilterSelection>(QuickNoteFilterSelection.All) }
+    var filter by rememberSaveable(stateSaver = quickNoteFilterSaver) {
+        mutableStateOf<QuickNoteFilterSelection>(QuickNoteFilterSelection.All)
+    }
     var selection by remember(filter) { mutableStateOf<Set<String>?>(null) }
     var assignIds by remember(filter) { mutableStateOf<List<String>?>(null) }
     val cards = workspace.filteredCards(filter)
@@ -125,7 +147,7 @@ internal fun QuickNoteWorkspaceScreen(
                         Modifier.testTag("assign-" + card.id), isPrimary = false)
                 }
             }
-            if (expanded) quickNoteDetail(card, store, onSelectRecord, onOpenSource)
+            if (expanded) quickNoteDetail(card, store, onSelectRecord, onOpenSource, onOpenVoiceSource)
         }
     }
     assignIds?.let { targets ->
@@ -152,11 +174,16 @@ private val QuickNoteCardSnapshot.previewSummary: String?
 private fun LazyListScope.quickNoteDetail(
     card: QuickNoteCardSnapshot, store: HostSessionStore, onSelectRecord: (String) -> Unit,
     onOpenSource: (SourceSnapshot) -> Unit,
+    onOpenVoiceSource: (String, HostCommand.OpenVoiceSource) -> Unit,
 ) {
-    if (card.segments.isNotEmpty()) {
-        item { WorkspaceTitle("原文") }
-        items(card.segments, key = { "segment-${card.id}-${it.id}" }) { TranscriptSegment(it) }
+    fun follow(source: SourceSnapshot) {
+        when (val command = card.voiceSource(source)?.open()) {
+            is HostCommand.OpenVoiceSource -> onOpenVoiceSource(card.id, command)
+            is HostCommand.OpenSource -> onOpenSource(source)
+            else -> Unit
+        }
     }
+
     if (!card.minutesStale) {
         val heading = card.title.trim()
         val preview = card.previewSummary?.trim().orEmpty()
@@ -174,20 +201,35 @@ private fun LazyListScope.quickNoteDetail(
                 KoeCard {
                     if (title.isNotEmpty()) WorkspaceTitle(title)
                     if (summary.isNotEmpty()) Text(summary, color = KoeTheme.colors.textSecondary, fontSize = KoeFontSizes.sm)
-                    WorkspaceSources(StableList(topic.sources), onOpenSource, "topic")
+                    WorkspaceSources(StableList(topic.sources), ::follow, "topic")
                 }
             }
         }
     }
     // Rust removes stale generated suggestions while retaining user-reviewed items.
     if (card.nextSteps.isNotEmpty()) item { WorkspaceTitle("下一步") }
-    items(card.nextSteps, key = { "step-" + it.id }) { WorkspaceReviewRow(store, it, onOpenSource) }
+    items(card.nextSteps, key = { "step-" + it.id }) { WorkspaceReviewRow(store, it, ::follow) }
     item {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (card.minutesStale) Text("原文已有更新，分析需要重新整理。", color = KoeTheme.colors.warning, fontSize = KoeFontSizes.xs)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (card.canSummarize) KoePrimaryButton("重新整理", { store.send(HostCommand.Summarize(card.id)) })
                 KoePrimaryButton("打开详情", { onSelectRecord(card.id) }, isPrimary = false)
+            }
+        }
+    }
+    if (card.segments.isNotEmpty()) {
+        item { WorkspaceTitle("原文") }
+        items(card.segments, key = { "segment-${card.id}-${it.id}" }) { segment ->
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                TranscriptSegment(segment)
+                if (segment.marksMs.isNotEmpty()) {
+                    val line = card.voiceSource(segment.id)
+                    ManualMarks(line, StableList(segment.marksMs)) { ms ->
+                        val command = line?.open(ms) as? HostCommand.OpenVoiceSource
+                        if (command != null) onOpenVoiceSource(card.id, command)
+                    }
+                }
             }
         }
     }

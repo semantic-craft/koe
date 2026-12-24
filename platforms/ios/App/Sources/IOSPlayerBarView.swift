@@ -9,9 +9,11 @@ struct IOSPlayerBarView: View {
     var body: some View {
         let playback = store.playback
         let nav = store.navigation
-        if playback.asset != nil, playback.recordId == recordId, nav.detailId == recordId {
+        let detail = store.recordDetail.detail
+        let joined = detail?.id == recordId && detail?.segments.contains(where: { $0.recordId != nil }) == true
+        if nav.hasPlayableDetailAsset, nav.detailId == recordId, let playingId = playback.recordId {
             let scrubber = IOSPlaybackScrubber(draft: $scrubbingMs, positionMs: playback.positionMs) {
-                guard store.playback.recordId == recordId else { return }
+                guard store.playback.recordId == playingId else { return }
                 store.send(.seek(positionMs: $0))
             }
             VStack(spacing: 8) {
@@ -19,7 +21,7 @@ struct IOSPlayerBarView: View {
                     IOSPlaybackToggle(store: store)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(nav.detailTitle ?? "录音回放")
+                        Text(joined ? "当前片段回放" : (nav.detailTitle ?? "录音回放"))
                             .font(IOSFonts.footnoteSemibold)
                             .foregroundStyle(IOSColors.textPrimary)
                             .lineLimit(1)
@@ -123,13 +125,13 @@ struct IOSMiniPlayerBar: View {
     let visibleRoute: IOSDetailRoute?
     let openRecord: (String) -> Void
 
-    static func miniPlayerRecordID(_ playback: PlaybackSnapshot, visibleRoute: IOSDetailRoute?) -> String? {
-        guard playback.asset != nil, let id = playback.recordId, visibleRoute != .record(id) else { return nil }
-        return id
+    static func miniPlayerRecordID(_ navigation: NavigationChromeSlice, visibleRoute: IOSDetailRoute?) -> String? {
+        let visibleId: String? = if case .record(let id) = visibleRoute { id } else { nil }
+        return navigation.miniPlayerRecordId(visibleRecordId: visibleId)
     }
 
     var body: some View {
-        if let recordId = Self.miniPlayerRecordID(store.playback, visibleRoute: visibleRoute) {
+        if let recordId = Self.miniPlayerRecordID(store.navigation, visibleRoute: visibleRoute) {
             bar(for: recordId)
         }
     }
@@ -178,15 +180,20 @@ struct IOSSegmentPlaybackButton: View {
     let store: HostSessionStore
     let recordID: String
     let segment: SegmentSnapshot
+    var detail: RecordDetailSnapshot?
 
     var body: some View {
         let timed = segment.timed != false
         let enabled = timed && store.navigation.detailId == recordID
         Button {
-            guard store.navigation.detailId == recordID,
-                  store.sendReturningError(.seek(positionMs: segment.startMs)) == nil else { return }
+            guard store.navigation.detailId == recordID else { return }
+            if let detail, detail.inputVersion != nil {
+                guard store.sendReturningError(detail.openSourceCommand(for: segment)) == nil else { return }
+            } else {
+                guard segment.recordId == nil, store.sendReturningError(.seek(positionMs: segment.startMs)) == nil else { return }
+            }
             let playback = store.playback
-            if playback.recordId == recordID, playback.asset != nil, !playback.isPlaying {
+            if playback.recordId == (segment.recordId ?? recordID), playback.asset != nil, !playback.isPlaying {
                 store.send(.playback(isPlaying: true))
             }
         } label: {

@@ -26,9 +26,12 @@ use serde::{Deserialize, Serialize};
 use super::codec;
 use super::header::{preview_text, PersistedRecordHeader, RecordHeader, RecordMinutesSummary};
 use super::sqlite_fts;
-use super::StoreError;
+use super::{StoreError, VoiceNoteMembers, VoiceNotes};
 
-pub(super) const SCHEMA_VERSION: i64 = 1;
+pub(super) mod voice_edition;
+pub(super) mod voice_history;
+
+pub(super) const SCHEMA_VERSION: i64 = 2;
 pub(super) const MIGRATION_COMPLETE: &str = "complete";
 
 pub(super) struct RecordChange<'a> {
@@ -36,6 +39,18 @@ pub(super) struct RecordChange<'a> {
     pub(super) old: Option<&'a ProductRecord>,
     pub(super) new: Option<(&'a ProductRecord, u64)>,
 }
+
+// Each non-NULL note payload carries its own JSON format version. Neither
+// that version nor input_version is the SQLite workspace schema version.
+const CREATE_VOICE_NOTES: &str = "
+CREATE TABLE voice_notes (
+    note_id TEXT PRIMARY KEY NOT NULL,
+    input_version INTEGER NOT NULL,
+    members_json TEXT NOT NULL,
+    manual_json TEXT,
+    edition_json TEXT,
+    progress_json TEXT
+);";
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS workspace_meta (
@@ -190,6 +205,8 @@ impl SqliteBackend {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_write_error)?;
             tx.execute_batch(SCHEMA_SQL).map_err(map_write_error)?;
+            tx.execute_batch(CREATE_VOICE_NOTES)
+                .map_err(map_write_error)?;
             write_workspace_meta(&tx, workspace, true)?;
             for (id, record) in workspace.records() {
                 let version = workspace.record_version(id).unwrap_or(0);
@@ -291,6 +308,29 @@ impl SqliteBackend {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(map_open_error)
+    }
+
+    pub(super) fn upgrade_v1(&mut self) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_write_error)?;
+        tx.execute_batch(CREATE_VOICE_NOTES)
+            .map_err(map_write_error)?;
+        // Never mark an existing workspace incomplete. A v1 binary would
+        // treat leftover legacy JSON as authoritative and replace the DB.
+        let updated = tx
+            .execute(
+                "UPDATE workspace_meta SET schema_version = ?1 \
+                 WHERE id = 1 AND schema_version = 1 AND migration_state = ?2",
+                params![SCHEMA_VERSION, MIGRATION_COMPLETE],
+            )
+            .map_err(map_write_error)?;
+        if updated != 1 {
+            return Err(invalid("SQLite workspace changed during v1 upgrade"));
+        }
+        check(FsFaultPoint::AtomicWrite)?;
+        tx.commit().map_err(map_write_error)
     }
 
     pub(super) fn checkpoint_and_verify_integrity(&self) -> Result<(), StoreError> {
@@ -564,16 +604,56 @@ impl SqliteBackend {
         )))
     }
 
+    pub(super) fn load_voice_notes(
+        &self,
+        headers: &BTreeMap<String, RecordHeader>,
+    ) -> Result<VoiceNotes, StoreError> {
+        let mut notes = VoiceNotes::default();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT note_id, members_json FROM voice_notes")
+            .map_err(map_open_error)?;
+        let mut rows = stmt.query([]).map_err(map_open_error)?;
+        while let Some(row) = rows.next().map_err(map_open_error)? {
+            let id: String = row.get(0).map_err(map_open_error)?;
+            let raw: String = row.get(1).map_err(map_open_error)?;
+            let note =
+                serde_json::from_str(&raw).map_err(|_| invalid("invalid voice note payload"))?;
+            notes.restore(&id, note, headers)?;
+        }
+        Ok(notes)
+    }
+
     pub(super) fn commit_changes(
         &mut self,
         previous_meta: &ProductWorkspace,
-        candidate_meta: &ProductWorkspace,
+        candidate_meta: &mut ProductWorkspace,
         changes: &[RecordChange<'_>],
+        notes: &[VoiceNoteMembers],
+    ) -> Result<usize, StoreError> {
+        self.commit_with_publication(previous_meta, candidate_meta, changes, notes, None)
+    }
+
+    pub(super) fn commit_with_publication(
+        &mut self,
+        previous_meta: &ProductWorkspace,
+        candidate_meta: &mut ProductWorkspace,
+        changes: &[RecordChange<'_>],
+        notes: &[VoiceNoteMembers],
+        publication: Option<voice_edition::Publication>,
     ) -> Result<usize, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_write_error)?;
+        for note in notes {
+            let proposals = voice_edition::proposals(&tx, &note.note_id)?;
+            candidate_meta.withdraw_voice_note_proposals(&proposals);
+        }
+        let mut publication = publication;
+        if let Some(edition) = &mut publication {
+            edition.update_proposals(&tx, previous_meta, candidate_meta)?;
+        }
         let mut written_records = 0usize;
         let mut fts_writes = 0u64;
 
@@ -627,6 +707,30 @@ impl SqliteBackend {
             }
         }
 
+        for note in notes {
+            voice_edition::search::withdraw(&tx, &note.note_id)?;
+            if note.members.is_empty() {
+                tx.execute(
+                    "DELETE FROM voice_notes WHERE note_id = ?1",
+                    [&note.note_id],
+                )
+                .map_err(map_write_error)?;
+            } else {
+                let raw = serde_json::to_string(note)
+                    .map_err(|_| invalid("invalid voice note payload"))?;
+                tx.execute(
+                    "INSERT INTO voice_notes(note_id,input_version,members_json) VALUES (?1,1,?2)
+                     ON CONFLICT(note_id) DO UPDATE SET members_json=excluded.members_json,
+                       input_version=input_version+1, edition_json=NULL, progress_json=NULL",
+                    params![note.note_id, raw],
+                )
+                .map_err(map_write_error)?;
+                voice_history::sync(&tx, note, changes)?;
+            }
+        }
+        if let Some(publication) = publication {
+            publication.write(&tx)?;
+        }
         write_workspace_meta(&tx, candidate_meta, false)?;
 
         check(FsFaultPoint::AtomicWrite)?;
@@ -646,8 +750,9 @@ impl SqliteBackend {
         query: &str,
         filter: &SearchFilter,
         limit: usize,
+        notes: &super::VoiceNotes,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
-        self.search_hits_inner(query, filter, limit, false)
+        self.search_hits_inner(query, filter, limit, notes, false)
     }
 
     pub(super) fn search_hits_grouped_filtered(
@@ -655,8 +760,9 @@ impl SqliteBackend {
         query: &str,
         filter: &SearchFilter,
         limit: usize,
+        notes: &super::VoiceNotes,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
-        self.search_hits_inner(query, filter, limit, true)
+        self.search_hits_inner(query, filter, limit, notes, true)
     }
 
     fn search_hits_inner(
@@ -664,14 +770,16 @@ impl SqliteBackend {
         query: &str,
         filter: &SearchFilter,
         limit: usize,
-        grouped_by_record: bool,
+        notes: &super::VoiceNotes,
+        grouped: bool,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
         sqlite_fts::search_hits_two_stage(
             &self.conn,
             query,
             filter,
             limit,
-            grouped_by_record,
+            notes,
+            grouped,
             || {
                 self.fts_self_heal_count
                     .fetch_add(1, AtomicOrdering::Relaxed);
@@ -773,8 +881,7 @@ fn sync_changed_record(
             let mut fts_writes = 0u64;
             upsert_record_row(tx, id, new_rec, version)?;
             if new_rec.is_live() && !new_rec.aggregate.spine.is_empty() {
-                delete_title_fts(tx, id)?;
-                insert_title_fts(tx, id, &new_rec.title)?;
+                update_title_fts(tx, id, &new_rec.title)?;
                 fts_writes += 2;
             }
             if old.aggregate.minutes != new_rec.aggregate.minutes {
@@ -957,12 +1064,26 @@ fn insert_title_fts(tx: &Transaction<'_>, record_id: &str, title: &str) -> Resul
     Ok(())
 }
 
-fn delete_title_fts(tx: &Transaction<'_>, record_id: &str) -> Result<(), StoreError> {
-    tx.prepare_cached(
-        "DELETE FROM record_title_fts WHERE rowid = (SELECT rowid FROM records WHERE id = ?1)",
+fn update_title_fts(tx: &Connection, id: &str, title: &str) -> Result<(), StoreError> {
+    // Renaming is independent of publication and must retain an existing edition.
+    replace_title_fts(tx, id, title, None)?;
+    if tx.table_exists(None, "voice_notes").map_err(map_write_error)? {
+        voice_edition::search::reindex_after_rename(tx, id)?;
+    }
+    Ok(())
+}
+
+fn replace_title_fts(
+    tx: &Connection,
+    id: &str,
+    title: &str,
+    edition: Option<&str>,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE record_title_fts SET record_id=?1, title=?2
+         WHERE rowid=(SELECT rowid FROM records WHERE id=?1)",
+        params![id, sqlite_fts::title_tokens(title, edition)],
     )
-    .map_err(map_write_error)?
-    .execute([record_id])
     .map_err(map_write_error)?;
     Ok(())
 }

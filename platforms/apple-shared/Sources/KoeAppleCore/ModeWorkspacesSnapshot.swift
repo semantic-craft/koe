@@ -370,6 +370,7 @@ public struct WorkspaceSourcedItemSnapshot: Codable, Equatable, Identifiable, Se
 }
 
 public struct QuickNoteCardSnapshot: Codable, Equatable, Identifiable, Sendable {
+    public var inputVersion: UInt64?
     public let id: String
     public let title: String
     public let createdAtEpochSec: UInt64

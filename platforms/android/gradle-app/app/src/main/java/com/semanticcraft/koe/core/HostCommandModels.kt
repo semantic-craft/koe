@@ -29,6 +29,7 @@ sealed interface HostCommand {
             ClearError -> "clear_error"
             is SelectRecord -> "select_record"
             is OpenSource -> "open_source"
+            is OpenVoiceSource -> "open_voice_source"
             is ConfigureDji -> "configure_dji"
             is DjiAction -> "dji_action"
             StartSystemAudioMeeting -> "start_system_audio_meeting"
@@ -108,6 +109,14 @@ sealed interface HostCommand {
     @Serializable @SerialName("clear_error") data object ClearError : HostCommand
 
     @Serializable @SerialName("select_record") data class SelectRecord(val recordId: String) : HostCommand
+    @Serializable @SerialName("open_voice_source")
+    data class OpenVoiceSource(
+        val recordId: String,
+        val segmentId: String,
+        val inputVersion: Long,
+        val markMs: Long? = null,
+        val detailId: String? = null,
+    ) : HostCommand
     @Serializable @SerialName("open_source") data class OpenSource(val recordId: String, val segmentId: String) : HostCommand
     @Serializable @SerialName("configure_dji")
     data class ConfigureDji(

@@ -5,6 +5,9 @@ pub mod credentials;
 pub(crate) mod daily_rollup;
 mod dual_lane;
 mod provider_settings;
+mod voice_note;
+mod voice_queue;
+use voice_queue::NoteRequest;
 
 pub(crate) use app_update::AppUpdateDto;
 pub(crate) use provider_settings::ConfigureProviderParams;
@@ -38,7 +41,7 @@ use std::time::Duration;
 #[derive(Clone)]
 enum PendingWork {
     Transcription(RequestKey, Arc<ProviderConfig>),
-    Summary(RequestKey),
+    Summary(RequestKey, Option<Arc<NoteRequest>>),
     LiveSummary {
         key: RequestKey,
         sources: koe_engine::domain::UtteranceSpine,
@@ -56,7 +59,7 @@ impl PendingWork {
     const fn lane(&self) -> ProviderLane {
         match self {
             Self::Transcription(..) => ProviderLane::Audio,
-            Self::Summary(_) | Self::LiveSummary { .. } | Self::DailyRollup { .. } => {
+            Self::Summary(..) | Self::LiveSummary { .. } | Self::DailyRollup { .. } => {
                 ProviderLane::Summary
             }
             Self::Ask(_) => ProviderLane::Ask,
@@ -154,6 +157,10 @@ pub(crate) struct ProcessingView<'a> {
 }
 
 pub(crate) struct ProcessingHub {
+    #[cfg(test)]
+    capture_requests: bool,
+    #[cfg(test)]
+    captured_task: Option<ProviderTask>,
     provider: ProviderPool,
     app_update: app_update::AppUpdateState,
     settings: provider_settings::ProviderSettings,
@@ -207,6 +214,10 @@ impl ProcessingHub {
     ) -> Result<Self, String> {
         let daily_rollups = daily_rollup::DailyRollupStore::open(root)?;
         Ok(Self {
+            #[cfg(test)]
+            capture_requests: false,
+            #[cfg(test)]
+            captured_task: None,
             provider: ProviderPool::with_wakeup(wakeup)?,
             app_update: Default::default(),
             settings: Default::default(),
@@ -256,11 +267,7 @@ impl ProcessingHub {
         if self
             .auto_summarize
             .iter()
-            .any(|id| {
-                !self.local_opus_windows.contains_key(id)
-                    && !device.awaiting_bean_original(store, id)
-                    && store.record_header(id).is_none_or(|r| !r.is_analysis_pending())
-            })
+            .any(|id| self.auto_summary_ready(store, Some(device), id))
             && self.text_provider_configured_for(store)
             && (!self.has_pending_in_lane(ProviderLane::Summary)
                 || self
@@ -350,6 +357,7 @@ impl ProcessingHub {
     }
 
     pub(crate) fn cancel_all_transcriptions_for_record(&mut self, id: &str) {
+        self.auto_summarize.remove(id);
         self.auto_transcribe.remove(id);
         self.local_opus_windows.remove(id);
         self.dual_transcriptions.retain(|(rid, _), _| rid != id);
@@ -395,7 +403,7 @@ impl ProcessingHub {
         self.pending.values().any(|work| {
             matches!(
                 work,
-                PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. }
+                PendingWork::Summary(key, _) | PendingWork::LiveSummary { key, .. }
                     if key.record_id == id
             )
         })
@@ -430,7 +438,7 @@ impl ProcessingHub {
             .iter()
             .map(|(op, work)| match work {
                 PendingWork::Transcription(k, _) => (op, 0, Some(k.record_id.as_str())),
-                PendingWork::Summary(k) => (op, 1, Some(k.record_id.as_str())),
+                PendingWork::Summary(k, _) => (op, 1, Some(k.record_id.as_str())),
                 PendingWork::LiveSummary { key, .. } => (op, 2, Some(key.record_id.as_str())),
                 PendingWork::Ask(_) => (op, 3, None),
                 PendingWork::DailyRollup { date, .. } => (op, 4, Some(date.as_str())),
@@ -456,7 +464,7 @@ impl ProcessingHub {
         let ask_cites_id = |op: Option<u64>| store.state().pending_ask_references(id, op);
         let pending_work_busy = self.pending.values().any(|work| match work {
             PendingWork::Transcription(key, _)
-            | PendingWork::Summary(key)
+            | PendingWork::Summary(key, _)
             | PendingWork::LiveSummary { key, .. } => key.record_id == id,
             PendingWork::DailyRollup { grounding, .. } => grounding.valid_segments.contains_key(id),
             PendingWork::Ask(op) => ask_cites_id(Some(*op)),
@@ -483,7 +491,7 @@ impl ProcessingHub {
         (self
             .auto_summarize
             .iter()
-            .any(|id| !self.local_opus_windows.contains_key(id))
+            .any(|id| self.auto_summary_ready(store, None, id))
             && self.text_provider_configured_for(store))
             || !self.local_opus_windows.is_empty()
             || (!self.auto_transcribe.is_empty()
@@ -511,7 +519,7 @@ impl ProcessingHub {
                 PendingWork::Transcription(key, _) => {
                     json!({"operationId": op_id, "kind": "transcription", "recordId": key.record_id})
                 }
-                PendingWork::Summary(key) | PendingWork::LiveSummary { key, .. } => {
+                PendingWork::Summary(key, _) | PendingWork::LiveSummary { key, .. } => {
                     json!({"operationId": op_id, "kind": "summary", "recordId": key.record_id})
                 }
                 PendingWork::DailyRollup { date, .. } => {
@@ -578,11 +586,7 @@ impl ProcessingHub {
         if self.text_provider_configured_for(store) && !self.has_pending_in_lane(ProviderLane::Summary) {
             self.auto_summarize
                 .iter()
-                .find(|id| {
-                    !self.local_opus_windows.contains_key(*id)
-                        && !device.awaiting_bean_original(store, id)
-                        && store.record_header(id).is_none_or(|r| !r.is_analysis_pending())
-                })
+                .find(|id| self.auto_summary_ready(store, Some(device), id))
                 .cloned()
         } else {
             None
@@ -616,7 +620,7 @@ impl ProcessingHub {
     ) -> bool {
         let started = self.pending.values().any(|work| match work {
             PendingWork::Transcription(key, _)
-            | PendingWork::Summary(key)
+            | PendingWork::Summary(key, _)
             | PendingWork::LiveSummary { key, .. } => key.record_id == id,
             PendingWork::DailyRollup { .. } | PendingWork::Ask(_) => false,
         });
@@ -656,9 +660,12 @@ impl ProcessingHub {
 
     fn is_stale_summary(&self, store: &ProductStore, work: &PendingWork) -> bool {
         match work {
-            PendingWork::Summary(key) => store
-                .record_header(&key.record_id)
-                .is_none_or(|r| !r.is_pending_summary_for(key)),
+            PendingWork::Summary(key, note) => {
+                store
+                    .record_header(&key.record_id)
+                    .is_none_or(|r| !r.is_pending_summary_for(key))
+                    || note.as_ref().is_some_and(|note| note.outdated(store, key))
+            }
             PendingWork::LiveSummary { key, .. } => store
                 .record_header(&key.record_id)
                 .is_none_or(|r| !r.is_live()),
@@ -668,21 +675,25 @@ impl ProcessingHub {
         }
     }
 
-    pub(crate) fn reclaim_stale_summaries(&mut self, store: &ProductStore) {
+    pub(crate) fn reclaim_stale_summaries(&mut self, store: &mut ProductStore) -> Result<(), StoreError> {
         let stale_ids: Vec<u64> = self
             .pending
             .iter()
             .filter_map(|(&id, work)| self.is_stale_summary(store, work).then_some(id))
             .collect();
         if stale_ids.is_empty() {
-            return;
+            return Ok(());
         }
         for &id in &stale_ids {
+            if let Some(PendingWork::Summary(key, Some(note))) = self.pending.get(&id) {
+                note.release(store, key)?;
+            }
             self.provider.cancel(ProviderLane::Summary, id);
             self.pending.remove(&id);
         }
         self.completed
             .retain(|event| !stale_ids.contains(&event.operation_id));
+        Ok(())
     }
 
     fn minutes_system_prompt(store: &ProductStore, mode: RecordMode) -> String {
@@ -751,6 +762,12 @@ impl ProcessingHub {
             return Ok(());
         }
         let operation_id = job_seq.alloc();
+        #[cfg(test)]
+        if self.capture_requests {
+            self.captured_task = Some(spec.task);
+            self.pending.insert(operation_id, spec.pending);
+            return Ok(());
+        }
         let lane = spec.pending.lane();
         self.provider.submit(
             lane,
@@ -815,6 +832,7 @@ impl ProcessingHub {
         job_seq: &mut JobSequence,
         replay_mode: bool,
         id: &str,
+        explicit: bool,
     ) -> Result<(), StartError> {
         if replay_mode {
             return Ok(());
@@ -828,15 +846,28 @@ impl ProcessingHub {
         if record.aggregate.spine.is_empty() {
             return Err("这条录音还没有文字，请先转写".into());
         }
+        self.reclaim_stale_summaries(store)?;
+        if self.has_pending_in_lane(ProviderLane::Summary) {
+            return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
+        }
+        let has_note = store.voice_note_for_record(id).is_some();
+        if Self::is_voice_note_source(store, &record)
+            && (has_note || store.record_header(id).is_some_and(|h| h.duration_ms() > 600_000))
+        {
+            if !explicit && !record.has_completed_transcription() {
+                return Ok(());
+            }
+            if !has_note {
+                let note = koe_client_services::product_store::VoiceNoteMembers::single(&record);
+                store.transact_voice_note(&[id], note, |_| Ok(()))?;
+            }
+            return self.start_voice_note(store, job_seq, id, explicit);
+        }
+        let system = Self::minutes_system_prompt(store, record.mode);
         let sources = record
             .aggregate
             .spine
             .format_numbered_transcript_with_marks(&record.aggregate.bookmarks);
-        self.reclaim_stale_summaries(store);
-        if self.has_pending_in_lane(ProviderLane::Summary) {
-            return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
-        }
-        let system = Self::minutes_system_prompt(store, record.mode);
         let key = self.commit_provider_record(store, id, |w| {
             w.begin_analysis(id, AnalysisStage::Summarizing)
         })?;
@@ -852,11 +883,11 @@ impl ProcessingHub {
                     user: format!("带编号原话：\n{sources}"),
                 },
                 timeout: Duration::from_secs(180),
-                pending: PendingWork::Summary(key.clone()),
+                pending: PendingWork::Summary(key.clone(), None),
             },
         );
         if let Err(error) = &result {
-            self.defer_failure(job_seq, id, PendingWork::Summary(key), error);
+            self.defer_failure(job_seq, id, PendingWork::Summary(key, None), error);
         }
         result.map_err(StartError::Other)
     }
@@ -873,7 +904,7 @@ impl ProcessingHub {
             return Ok(());
         }
         self.ensure_configured(store)?;
-        self.reclaim_stale_summaries(store);
+        self.reclaim_stale_summaries(store)?;
         if self.has_pending_in_lane(ProviderLane::Summary) {
             return Err("已有云端任务正在处理，请稍后重试".into());
         }
@@ -960,7 +991,7 @@ impl ProcessingHub {
 
     fn start_daily_rollup_job(
         &mut self,
-        store: &ProductStore,
+        store: &mut ProductStore,
         job_seq: &mut JobSequence,
         replay_mode: bool,
         date: &str,
@@ -971,7 +1002,7 @@ impl ProcessingHub {
             return Ok(());
         }
         self.ensure_configured(store)?;
-        self.reclaim_stale_summaries(store);
+        self.reclaim_stale_summaries(store).map_err(|e| e.to_string())?;
         if self.has_pending_in_lane(ProviderLane::Summary) {
             return Err("已有云端任务正在处理，请稍后重试".into());
         }
@@ -1036,6 +1067,14 @@ impl ProcessingHub {
                     | ProductError::UnknownRecord
                     | ProductError::RecordTrashed,
                 ))) => {
+                    if let PendingWork::Summary(ref key, Some(ref note)) = work {
+                        if let Err(error) = note.release(ctx.store, key) {
+                            let message = error.to_string();
+                            *ctx.drain_error = Some(message.clone());
+                            *ctx.error = Some(RuntimeError::External(message));
+                            break;
+                        }
+                    }
                     if let PendingWork::Ask(operation) = work {
                         if ctx
                             .store
@@ -1088,7 +1127,7 @@ impl ProcessingHub {
                         CompletionError::Invalid(e) | CompletionError::InvalidMinutesJson(e) => e,
                     };
                     let recorded = match &work {
-                        PendingWork::Transcription(key, _) | PendingWork::Summary(key) => ctx
+                        PendingWork::Transcription(key, _) | PendingWork::Summary(key, _) => ctx
                             .store
                             .transact_record(&key.record_id, |w| w.fail_analysis(key, &error)),
                         PendingWork::LiveSummary { key, .. } => ctx
@@ -1115,7 +1154,7 @@ impl ProcessingHub {
                         }
                         Ok(()) => {
                             if is_invalid_minutes_json {
-                                if let PendingWork::Summary(ref key) = work {
+                                if let PendingWork::Summary(ref key, None) = work {
                                     if !ctx.quitting
                                         && self.text_provider_configured_for(ctx.store)
                                         && self
@@ -1140,7 +1179,7 @@ impl ProcessingHub {
                     }
                 }
                 Ok(()) => {
-                    if let PendingWork::Summary(ref key) = work {
+                    if let PendingWork::Summary(ref key, None) = work {
                         self.summary_validation_retried
                             .remove(&(key.record_id.clone(), key.input_revision));
                     }
@@ -1199,6 +1238,9 @@ impl ProcessingHub {
         work: &PendingWork,
         error: &str,
     ) -> Result<(), CompletionError> {
+        if let PendingWork::Summary(key, Some(note)) = work {
+            return self.accept_voice_note(ctx, key, note, Err(error));
+        }
         if let PendingWork::Transcription(key, frozen) = work {
             let dual_key = (key.record_id.clone(), key.attempt);
             if let Some(fallback) = self
@@ -1291,7 +1333,12 @@ impl ProcessingHub {
                 }
                 Self::persist_cloud_transcript(ctx, key, frozen.asr_source(), &segments, None)?;
             }
-            (PendingWork::Summary(key), ProviderOutput::Chat { text }) if id == key.record_id => {
+            (PendingWork::Summary(key, Some(note)), ProviderOutput::Chat { text })
+                if id == key.record_id =>
+            {
+                self.accept_voice_note(ctx, key, note, Ok(&text))?;
+            }
+            (PendingWork::Summary(key, None), ProviderOutput::Chat { text }) if id == key.record_id => {
                 let record = ctx
                     .store
                     .try_record(id)?
@@ -1506,8 +1553,7 @@ fn accept_transcript_segment(
 
 impl KoeRuntime {
     pub(crate) fn reclaim_stale_summaries(&mut self) -> Result<(), String> {
-        self.processing.reclaim_stale_summaries(&self.store);
-        Ok(())
+        self.processing.reclaim_stale_summaries(&mut self.store).map_err(|e| e.to_string())
     }
 
     fn transcription_tracks(
@@ -1699,11 +1745,27 @@ impl KoeRuntime {
         )
     }
 
-    pub(crate) fn start_summary(&mut self, id: &str) -> Result<(), String> {
-        self.try_start_summary(id).map_err(|e| e.message())
+    pub(crate) fn voice_note_members_ready(&self, id: &str) -> bool {
+        self.store.voice_note_for_record(id).is_none_or(|note| {
+            note.gaps().next().is_none()
+                && note.members.iter().all(|member| {
+                    let part = &member.record_id;
+                    self.store.record_header(part).is_some_and(|header| {
+                        !header.is_trashed()
+                            && header.segment_count() > 0
+                            && !header.is_analysis_pending()
+                    }) && !self.processing.is_transcription_pending(part)
+                        && !self.processing.local_opus_windows.contains_key(part)
+                        && !self.device.awaiting_bean_original(&self.store, part)
+                })
+        })
     }
 
-    fn try_start_summary(&mut self, id: &str) -> Result<(), StartError> {
+    pub(crate) fn start_summary(&mut self, id: &str) -> Result<(), String> {
+        self.try_start_summary(id, true).map_err(|e| e.message())
+    }
+
+    fn try_start_summary(&mut self, id: &str, explicit: bool) -> Result<(), StartError> {
         if self.speech.record_status(id).is_active_capture {
             return self.try_start_live_summary_inner(id);
         }
@@ -1712,6 +1774,7 @@ impl KoeRuntime {
             &mut self.job_seq,
             self.env.is_replay_mode(),
             id,
+            explicit,
         )
     }
 
@@ -1769,7 +1832,7 @@ impl KoeRuntime {
             return Ok(());
         }
         self.processing.start_daily_rollup_job(
-            &self.store,
+            &mut self.store,
             &mut self.job_seq,
             self.env.is_replay_mode(),
             &date,
@@ -1876,13 +1939,16 @@ impl KoeRuntime {
         let result = if !needed {
             Ok(())
         } else if summary {
-            self.try_start_summary(id)
+            self.try_start_summary(id, false)
         } else {
             self.try_start_transcription(id)
         };
         let progressed = self
             .processing
             .commit_auto_item_result(id, summary, &result);
+        if summary && progressed {
+            self.processing.clear_auto_note(&self.store, id);
+        }
         if let Err(error) = result {
             self.set_error(error.message());
         }

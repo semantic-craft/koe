@@ -37,8 +37,8 @@ enum IOSRecordEdit: Identifiable {
     func command(_ value: String) -> HostCommand {
         switch self {
         case .title(let detail): .renameRecord(recordId: detail.id, title: value)
-        case .text(let id, let segment): .editSegmentText(recordId: id, segmentId: segment.id, text: value)
-        case .speaker(let id, let segment): .setSegmentSpeaker(recordId: id, segmentId: segment.id, speaker: value.isEmpty ? nil : value)
+        case .text(let id, let segment): .editSegmentText(recordId: segment.recordId ?? id, segmentId: segment.segmentId ?? segment.id, text: value)
+        case .speaker(let id, let segment): .setSegmentSpeaker(recordId: segment.recordId ?? id, segmentId: segment.segmentId ?? segment.id, speaker: value.isEmpty ? nil : value)
         case .renameSpeaker(let id, let original): .renameSpeaker(recordId: id, fromSpeaker: original, toSpeaker: value)
         }
     }

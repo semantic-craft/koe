@@ -1,3 +1,5 @@
+mod manual_marks;
+
 use super::{batch_recovery_tests::read_http_request, common::poll_until};
 use koe_engine::product::ReviewState;
 use std::{
@@ -410,4 +412,158 @@ fn finish_remaining_speech(runtime: &mut KoeRuntime, now: u64) {
             now,
         );
     }
+}
+
+#[test]
+fn projected_marks_follow_each_tap_through_a_cut_gap_and_untimed_sentence() {
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+    use koe_engine::product::SourceRef;
+
+    let dir = Sandbox::new("koe-marks");
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let member = |id: &str, start_ms, end_ms| VoiceNoteMember {
+        record_id: id.into(),
+        start_ms,
+        end_ms,
+        file_offset_ms: 500,
+    };
+    let members = VoiceNoteMembers::new(
+        "batch".into(),
+        113_000,
+        vec![
+            member("head", 0, 105_000),
+            member("tail", 105_000, 110_000),
+            member("unknown", 112_000, 113_000),
+        ],
+        vec![
+            105_000, 107_000, 109_000, 109_000, 110_000, 111_000, 112_000, 113_000,
+        ],
+    );
+    runtime
+        .store
+        .transact_voice_note(&["head", "tail", "unknown"], members, |w| {
+            for (id, duration) in [("head", 105_000), ("tail", 5000), ("unknown", 1000)] {
+                w.insert_record(id.into(), id.into(), RecordOrigin::Bean, 7, NOW, duration)?;
+                let end = if id == "unknown" { 0 } else { duration };
+                let segment_id = w.append_transcript(id, id, 0, end, "manual")?;
+                if id == "head" {
+                    w.add_highlight(SourceRef {
+                        record_id: id.into(),
+                        segment_id,
+                    })?;
+                }
+                w.import_segment_speaker(
+                    &SourceRef {
+                        record_id: id.into(),
+                        segment_id,
+                    },
+                    Some(id),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let selected = command_at(
+        &mut runtime,
+        json!({"type":"select_record","recordId":"head"}),
+        NOW,
+    );
+    let detail = &selected["detail"];
+    let lines = &detail["segments"];
+    assert!(lines[0].get("marksMs").is_none());
+    assert_eq!(lines[1]["speaker"], "tail");
+    assert_eq!(
+        lines[1]["marksMs"],
+        json!([105_000, 107_000, 109_000, 109_000])
+    );
+    assert_eq!(lines[2]["timed"], false);
+    assert!(lines[2].get("marksMs").is_none());
+    assert_eq!(
+        detail["unalignedMarksMs"],
+        json!([110_000, 111_000, 112_000, 113_000])
+    );
+    assert_eq!(detail["highlights"].as_array().unwrap().len(), 2);
+    assert_eq!(detail["highlights"][0]["recordId"], "head");
+    assert!(detail["highlights"][0].get("marksMs").is_none());
+    let source = &detail["highlights"][1];
+    assert_eq!(source["recordId"], "tail");
+    assert_eq!(source["segmentId"], "S1");
+    assert_eq!(source["marksMs"], lines[1]["marksMs"]);
+    for ms in source["marksMs"].as_array().unwrap() {
+        let opened = command_at(
+            &mut runtime,
+            json!({
+                "type":"open_voice_source", "recordId":source["recordId"],
+                "segmentId":source["segmentId"], "inputVersion":detail["inputVersion"], "markMs":ms
+            }),
+            NOW,
+        );
+        assert_eq!(opened["focusSegmentId"], "S2");
+        assert_eq!(opened["playback"]["isPlaying"], false);
+        assert_eq!(
+            opened["playback"]["positionMs"],
+            ms.as_u64().unwrap() - 105_000 + 500
+        );
+        let back = command_at(&mut runtime, json!({"type":"back"}), NOW);
+        assert_eq!(back["selectedRecordId"], "head");
+    }
+}
+
+#[test]
+fn projected_marks_preserve_the_single_original_and_legacy_record() {
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+    let dir = Sandbox::new("koe-legacy-marks");
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .store
+        .transact_record("single", |w| {
+            w.insert_record(
+                "single".into(),
+                "原话".into(),
+                RecordOrigin::Bean,
+                7,
+                NOW,
+                110_000,
+            )?;
+            w.append_transcript("single", "原话", 106_000, 110_000, "manual")?;
+            w.finish_capture("single", 110_000, &[107_000, 109_000])
+        })
+        .unwrap();
+    assert!(runtime.store.voice_note_for_record("single").is_none());
+    let select = json!({"type":"select_record","recordId":"single"});
+    let selected = command_at(&mut runtime, select.clone(), NOW);
+    let detail = &selected["detail"];
+    assert_eq!(detail["segments"][0]["marksMs"], json!([107_000, 109_000]));
+    assert!(detail.get("unalignedMarksMs").is_none());
+    let opened = command_at(
+        &mut runtime,
+        json!({
+            "type":"open_voice_source","recordId":detail["id"],"segmentId":detail["segments"][0]["id"],
+            "inputVersion":detail["inputVersion"],"markMs":detail["segments"][0]["marksMs"][1]
+        }),
+        NOW,
+    );
+    assert_eq!(opened["focusSegmentId"], "S1");
+    assert_eq!(opened["playback"]["positionMs"], 109_000);
+
+    let note = VoiceNoteMembers::new(
+        "one".into(),
+        110_000,
+        vec![VoiceNoteMember {
+            record_id: "single".into(),
+            start_ms: 0,
+            end_ms: 110_000,
+            file_offset_ms: 0,
+        }],
+        vec![107_000, 107_000, 109_000],
+    );
+    runtime
+        .store
+        .transact_voice_note(&["single"], note, |_| Ok(()))
+        .unwrap();
+    let selected = command_at(&mut runtime, select, NOW);
+    assert_eq!(
+        selected["detail"]["segments"][0]["marksMs"],
+        json!([107_000, 107_000, 109_000])
+    );
 }

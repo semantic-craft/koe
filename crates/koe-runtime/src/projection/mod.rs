@@ -375,6 +375,8 @@ struct CaptureLaneDto {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RecordDetailDto<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_version: Option<u64>,
     id: &'a str,
     title: &'a str,
     created_at_epoch_sec: u64,
@@ -394,6 +396,8 @@ struct RecordDetailDto<'a> {
     capture_lanes: Vec<CaptureLaneDto>,
     summary: DetailSummaryDto<'a>,
     highlights: Vec<SourceView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unaligned_marks_ms: Vec<u64>,
     audio_path: Option<String>,
     can_retranscribe: bool,
     is_processing: bool,
@@ -794,14 +798,11 @@ impl KoeRuntime {
                 return Ok(cached.clone());
             }
         }
-        let all_live: Vec<&RecordHeader> = self
-            .sorted_records()
-            .into_iter()
-            .filter(|r| r.is_live())
-            .collect();
+        let mut entries: Vec<_> = self.live_entries().collect();
+        entries.sort_by_cached_key(|r| std::cmp::Reverse((self.entry_created_at(r), r.id())));
         let window = self.build_record_window_filter(now, live_record_id, microphone);
         let (rows, record_window, record_search) =
-            self.project_records_and_search(&all_live, &window, live_record_id, live_duration_ms);
+            self.project_records_and_search(&entries, &window, live_record_id, live_duration_ms);
         let mut trashed_records = self.store.query_headers(RecordQuery::Trashed);
         trashed_records.sort_by(|a, b| {
             b.retention()
@@ -860,7 +861,7 @@ impl KoeRuntime {
         let workspaces = self.mode_workspaces_dto(
             now,
             &WorkspaceProjection {
-                records: &all_live,
+                records: &entries,
                 window: &window,
                 items: &items,
                 live_record_id,
@@ -908,7 +909,7 @@ impl KoeRuntime {
             .filter(|r| r.is_live())
             .and_then(|header| {
                 let record = self.store.record(header.id())?;
-                Some(self.detail_dto(header, &record, live_record_id, live_duration_ms))
+                Some(self.detail_dto(header, &record, live_record_id, live_duration_ms, true))
             });
         let (device, dji) =
             self.device
@@ -952,32 +953,119 @@ impl KoeRuntime {
         }
     }
 
+    fn reading_input_version(
+        &self,
+        header: &RecordHeader,
+        whole_entry: bool,
+        record: Option<&ProductRecord>,
+    ) -> Option<u64> {
+        if let Some(id) = self.store.voice_note_entry_id(header.id()).filter(|_| whole_entry) {
+            return self.store.voice_note_input_version(id).ok().flatten();
+        }
+        record
+            .filter(|record| !record.aggregate.bookmarks.is_empty())
+            .map(|record| record.content_revision)
+    }
+
+    fn entry_reading(
+        &self,
+        header: &RecordHeader,
+        record: &ProductRecord,
+    ) -> Option<(ProductRecord, koe_client_services::product_store::VoiceNoteRead)> {
+        if !self.uses_voice_note_edition(header) {
+            return None;
+        }
+        let id = self.entry_id(header.id());
+        let read = self.store.voice_note_read(id).ok()??;
+        let mut whole = record.clone();
+        whole.aggregate = read.aggregate.clone();
+        whole.aggregate.minutes = self.store.voice_note_edition(id).ok().flatten();
+        whole.highlighted_segments.clear();
+        for member in &read.members.members {
+            let local = self.store.record(&member.record_id)?;
+            for &segment_id in &local.highlighted_segments {
+                let source = koe_engine::product::SourceRef {
+                    record_id: member.record_id.clone(),
+                    segment_id,
+                };
+                if let Some(id) = read.segment_id(&source) {
+                    whole.highlighted_segments.insert(id);
+                }
+            }
+        }
+        Some((whole, read))
+    }
+
+    fn reading_transcript(
+        &self,
+        header: &RecordHeader,
+        record: &ProductRecord,
+        read: Option<&koe_client_services::product_store::VoiceNoteRead>,
+    ) -> (Vec<TranscriptLine>, Vec<u64>) {
+        let aggregate = &record.aggregate;
+        let mut lines: Vec<_> = aggregate
+            .spine
+            .iter()
+            .map(|line| TranscriptLine::from_reading(line, read))
+            .collect();
+        // The note ledger preserves repeated taps. Aggregate bookmarks can be deduplicated.
+        let marks = self
+            .store
+            .voice_note_for_record(header.id())
+            .map_or(&aggregate.bookmarks, |note| &note.marks_ms);
+        if read.is_none() && self.is_partial_record(header) {
+            // Local timestamps cannot locate a mark on a missing whole-note timeline.
+            return (lines, marks.clone());
+        }
+        let mut unaligned = Vec::new();
+        for &ms in marks {
+            // Match open_voice_source exactly: a cut belongs to the following sentence.
+            let index = aggregate
+                .spine
+                .iter()
+                .position(|line| line.start_ms <= ms && ms < line.end_ms);
+            if let Some(index) = index {
+                lines[index].marks_ms.push(ms);
+            } else {
+                unaligned.push(ms);
+            }
+        }
+        (lines, unaligned)
+    }
+
     fn detail_dto<'a>(
         &'a self,
         header: &'a RecordHeader,
         record: &ProductRecord,
         live_record_id: Option<&str>,
         live_duration_ms: u64,
+        whole_entry: bool,
     ) -> RecordDetailDto<'a> {
+        let reading = whole_entry
+            .then(|| self.entry_reading(header, record))
+            .flatten();
+        let read = reading.as_ref().map(|(_, read)| read);
+        let record = reading.as_ref().map_or(record, |(whole, _)| whole);
         let aggregate = &record.aggregate;
-        let (structured_minutes, minutes) = if header.is_minutes_stale() {
+        let minutes_stale = read.is_none() && header.is_minutes_stale();
+        let (structured_minutes, minutes) = if minutes_stale
+            || (whole_entry && read.is_none() && self.uses_voice_note_edition(header))
+        {
             (None, Shared::new(Vec::new()))
         } else {
             (
-                record.try_into().ok(),
-                Shared::new(self.minutes_sections(record)),
+                StructuredMinutesDto::from_current(record, read.is_some()).ok(),
+                Shared::new(self.reading_sections(record, read)),
             )
         };
-        let duration_ms = if Some(header.id()) == live_record_id {
+        let duration_ms = if let Some(read) = read {
+            read.members.source_duration_ms
+        } else if Some(header.id()) == live_record_id {
             header.duration_ms().max(live_duration_ms)
         } else {
             header.duration_ms()
         };
-        let segments: Vec<_> = aggregate
-            .spine
-            .iter()
-            .map(TranscriptLine::from)
-            .collect();
+        let (segments, unaligned_marks_ms) = self.reading_transcript(header, record, read);
         let speakers: Vec<_> = record
             .distinct_speakers()
             .into_iter()
@@ -1001,15 +1089,18 @@ impl KoeRuntime {
                 sources: [],
             })
             .collect();
-        let mut highlighted = record.highlighted_segments.clone();
-        for mark in &aggregate.bookmarks {
-            if let Some(segment) = aggregate.spine.segment_covering_ms(*mark) {
-                highlighted.insert(segment.id);
-            }
-        }
-        let highlights: Vec<_> = highlighted
+        let highlights = aggregate
+            .spine
             .iter()
-            .filter_map(|s| self.source_view(header.id(), *s))
+            .zip(&segments)
+            .filter(|(line, view)| {
+                !view.marks_ms.is_empty() || record.highlighted_segments.contains(&line.id)
+            })
+            .filter_map(|(line, view)| {
+                let mut source = self.reading_source(header.id(), line.id, read)?;
+                source.marks_ms.clone_from(&view.marks_ms);
+                Some(source)
+            })
             .collect();
         let audio = recording_assets::audio_path(&self.root, header.id())
             .ok()
@@ -1057,6 +1148,7 @@ impl KoeRuntime {
                 || header.is_analysis_no_speech()
                 || (header.is_analysis_idle() && header.next_track_window_ms().is_some()));
         RecordDetailDto {
+            input_version: self.reading_input_version(header, whole_entry, Some(record)),
             id: header.id(),
             title: header.title(),
             created_at_epoch_sec: header.created_at_epoch_sec(),
@@ -1070,12 +1162,13 @@ impl KoeRuntime {
             archived: header.is_archived(),
             segments,
             speakers,
-            minutes_stale: header.is_minutes_stale(),
+            minutes_stale,
             structured_minutes,
             can_edit_transcript: self.can_edit_record(header.id()),
             capture_lanes,
             summary: DetailSummaryDto { imported, minutes },
             highlights,
+            unaligned_marks_ms,
             audio_path: audio.map(|p| p.to_string_lossy().to_string()),
             can_retranscribe,
             is_processing: checking_original || header.is_analysis_pending() || has_pending_local_window,
@@ -1113,6 +1206,10 @@ impl KoeRuntime {
             "待手动转写"
         } else if record.segment_count() == 0 {
             "等待转写"
+        } else if self.edition_preview(record).is_some() {
+            "已整理"
+        } else if self.requires_whole_note(record) {
+            "待整理"
         } else if record.is_minutes_stale() {
             "原文已变更待重算"
         } else if record.has_minutes() {
@@ -1140,8 +1237,13 @@ impl KoeRuntime {
         header.ensure_live().map_err(|e| e.to_string())?;
         let record = self.store.record(id).ok_or("记录不存在")?;
         let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
-        let mut detail =
-            serialize_value(self.detail_dto(header, &record, live_record_id, live_duration_ms));
+        let mut detail = serialize_value(self.detail_dto(
+            header,
+            &record,
+            live_record_id,
+            live_duration_ms,
+            self.entry_id(id) == id,
+        ));
         detail["contentRevision"] = record.content_revision.into();
         Ok(detail)
     }

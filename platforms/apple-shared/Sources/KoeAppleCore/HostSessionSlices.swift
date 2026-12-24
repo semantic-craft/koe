@@ -45,6 +45,14 @@ public struct NavigationChromeSlice: Equatable, Sendable {
     public let detailTitle: String?
     public let detailDurationMs: UInt64
     public let hasPlayableDetailAsset: Bool
+    private let playbackAssetRecordId: String?
+
+    public func miniPlayerRecordId(visibleRecordId: String?) -> String? {
+        guard let id = playbackAssetRecordId, id != visibleRecordId else { return nil }
+        if hasPlayableDetailAsset, visibleRecordId == detailId { return nil }
+        return id
+    }
+
     public let hasConnectGuide: Bool
     public let savingRecordId: String?
     public let trashCount: Int
@@ -60,8 +68,15 @@ public struct NavigationChromeSlice: Equatable, Sendable {
         selectedRecordId = snapshot.selectedRecordId
         detailId = snapshot.detail?.id
         detailTitle = snapshot.detail?.title
-        detailDurationMs = snapshot.detail?.durationMs ?? 0
-        hasPlayableDetailAsset = snapshot.playback.asset != nil && snapshot.playback.recordId == snapshot.detail?.id
+        let playback = snapshot.playback
+        playbackAssetRecordId = playback.asset == nil ? nil : playback.recordId
+        hasPlayableDetailAsset = Self.hasDetailAsset(snapshot)
+        // Playback positions and seeks always use the current file's clock.
+        if hasPlayableDetailAsset, let asset = playback.asset, asset.durationNs > 0 {
+            detailDurationMs = UInt64(asset.durationNs / 1_000_000)
+        } else {
+            detailDurationMs = snapshot.detail?.durationMs ?? 0
+        }
         hasConnectGuide = snapshot.device.guide != nil
         savingRecordId = snapshot.microphone?.phase == "saving" || snapshot.activeCapture?.phase == "saving"
             ? snapshot.microphone?.recordId : nil
@@ -69,6 +84,17 @@ public struct NavigationChromeSlice: Equatable, Sendable {
         undoTrash = snapshot.undoTrash
         effectiveError = nativeError ?? snapshot.error
         notice = snapshot.notice
+    }
+
+    private static func hasDetailAsset(_ snapshot: HostSnapshot) -> Bool {
+        guard let detail = snapshot.detail, let id = snapshot.playback.recordId,
+              snapshot.playback.asset != nil else { return false }
+        if id == detail.id { return true }
+        // Only the focused, versioned source can bind another file to this detail.
+        guard detail.inputVersion != nil, let focus = snapshot.focusSegmentId,
+              let segment = detail.segments.first(where: { $0.id == focus }),
+              segment.recordId == id, segment.segmentId?.isEmpty == false else { return false }
+        return segment.timed != false && segment.startMs < segment.endMs
     }
 }
 

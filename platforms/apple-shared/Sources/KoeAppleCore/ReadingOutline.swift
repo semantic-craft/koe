@@ -2,8 +2,8 @@ import Foundation
 
 extension RecordDetailSnapshot {
     public static func deduplicatedHighlights(_ highlights: [SourceSnapshot]) -> [SourceSnapshot] {
-        var seenSegmentIds = Set<String>()
-        return highlights.filter { seenSegmentIds.insert($0.segmentId).inserted }
+        var seenSources = Set<String>()
+        return highlights.filter { seenSources.insert($0.id).inserted }
     }
 
     public static func highlightPreviewQuote(_ quote: String, maxCharacters: Int = 24) -> String {
@@ -46,7 +46,35 @@ extension RecordDetailSnapshot {
 
     public func transcriptSource(_ segmentId: String) -> SourceSnapshot? {
         guard let segment = segments.first(where: { $0.id == segmentId }) else { return nil }
-        return SourceSnapshot(recordId: id, title: title, segment: segment)
+        return source(for: segment)
+    }
+
+    public func source(for segment: SegmentSnapshot) -> SourceSnapshot {
+        SourceSnapshot(recordId: id, title: title, segment: segment)
+    }
+
+    public func segment(for source: SourceSnapshot) -> SegmentSnapshot? {
+        segments.first {
+            ($0.recordId ?? id) == source.recordId && ($0.segmentId ?? $0.id) == source.segmentId
+        }
+    }
+
+    public func openSourceCommand(for segment: SegmentSnapshot, markMs: UInt64? = nil) -> HostCommand {
+        openSourceCommand(for: source(for: segment), markMs: markMs)
+    }
+
+    public func openSourceCommand(for source: SourceSnapshot, markMs: UInt64? = nil) -> HostCommand {
+        source.openCommand(detailId: id, inputVersion: inputVersion, markMs: markMs)
+    }
+}
+
+extension SourceSnapshot {
+    fileprivate func openCommand(detailId: String, inputVersion: UInt64?, markMs: UInt64?) -> HostCommand {
+        guard let inputVersion else { return .openSource(recordId: recordId, segmentId: segmentId) }
+        return .openVoiceSource(
+            recordId: recordId, segmentId: segmentId, inputVersion: inputVersion,
+            markMs: markMs, detailId: detailId == recordId ? nil : detailId
+        )
     }
 }
 
@@ -127,6 +155,14 @@ extension RecordSnapshot {
 }
 
 extension QuickNoteCardSnapshot {
+    public func openSourceCommand(for segment: SegmentSnapshot, markMs: UInt64? = nil) -> HostCommand {
+        openSourceCommand(for: SourceSnapshot(recordId: id, title: title, segment: segment), markMs: markMs)
+    }
+
+    public func openSourceCommand(for source: SourceSnapshot, markMs: UInt64? = nil) -> HostCommand {
+        source.openCommand(detailId: id, inputVersion: inputVersion, markMs: markMs)
+    }
+
     public var listPreview: String? {
         if !minutesStale, let summary = summaryPreview?.noteText ?? gist?.noteText,
            summary.sentenceKey != title.sentenceKey {

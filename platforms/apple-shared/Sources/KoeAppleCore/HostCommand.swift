@@ -60,6 +60,9 @@ public enum HostCommand: Encodable, Equatable, Sendable {
     case clearError
 
     case selectRecord(recordId: String)
+    case openVoiceSource(
+        recordId: String, segmentId: String, inputVersion: UInt64, markMs: UInt64? = nil, detailId: String? = nil
+    )
     case openSource(recordId: String, segmentId: String)
     case importFile(path: String)
     case configureDji(DjiConfigPatch)
@@ -170,6 +173,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case autoStereoOnDualTx, autoImport, txQuickNoteSync, primaryTxSlot, txSlot, txFloat32
         case micLedOff, noiseCancellation, txAutoRecordMode, txLowBatteryAutoRecord, rxChannelMode, rxSafetyTrack
         case volumeId, expectedCount, confirmToken, slot, active
+        case inputVersion, markMs, detailId
         case type, section, recordId, recordIds, segmentId, path, directory, title, text, stayOnPage
         case project, date, archived, includeAnalysis, includeSources
         case windowDays, query, limit
@@ -187,6 +191,7 @@ public enum HostCommand: Encodable, Equatable, Sendable {
         case .back: "back"
         case .clearError: "clear_error"
         case .selectRecord: "select_record"
+        case .openVoiceSource: "open_voice_source"
         case .openSource: "open_source"
         case .importFile: "import_file"
         case .configureDji: "configure_dji"
@@ -276,6 +281,12 @@ public enum HostCommand: Encodable, Equatable, Sendable {
              let .transcribe(recordId),
              let .summarize(recordId):
             try c.encode(recordId, forKey: .recordId)
+        case let .openVoiceSource(recordId, segmentId, inputVersion, markMs, detailId):
+            try c.encode(recordId, forKey: .recordId)
+            try c.encode(segmentId, forKey: .segmentId)
+            try c.encode(inputVersion, forKey: .inputVersion)
+            try c.encodeIfPresent(markMs, forKey: .markMs)
+            try c.encodeIfPresent(detailId, forKey: .detailId)
         case let .openSource(recordId, segmentId),
              let .saveMemory(recordId, segmentId),
              let .createTask(recordId, segmentId),

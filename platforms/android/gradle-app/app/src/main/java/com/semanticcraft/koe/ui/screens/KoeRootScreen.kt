@@ -135,6 +135,7 @@ fun KoeRootScreen(
     val navigation by store.navigation.collectAsStateWithLifecycle()
 
     val askState = rememberSaveableStateHolder()
+    val workspaceState = rememberSaveableStateHolder()
     var suggestedQuestion by rememberSaveable { mutableStateOf("") }
     var selectedTab by rememberSaveable { mutableStateOf(AndroidAppTab.TODAY) }
     var activeSheet by rememberSaveable { mutableStateOf(AndroidRootSheet.NONE) }
@@ -153,6 +154,7 @@ fun KoeRootScreen(
 
     fun popCurrentTab() {
         openSourceGeneration++
+        if (topRoute is AndroidDetailRoute.Workspace) workspaceState.removeState(topRoute.route.name)
         if (currentStack.isNotEmpty()) tabStacks[selectedTab] = currentStack.dropLast(1)
     }
 
@@ -166,18 +168,21 @@ fun KoeRootScreen(
     }
 
     val scope = rememberCoroutineScope()
-    fun openSource(source: SourceSnapshot) {
+    fun openSourceCommand(detailId: String, command: HostCommand) {
         val origin = selectedTab
-        val destination = AndroidDetailRoute.Record(source.recordId)
+        val destination = AndroidDetailRoute.Record(detailId)
         val request = ++openSourceGeneration
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val error = store.sendReturningErrorAsync(HostCommand.OpenSource(source.recordId, source.segmentId))
+            val error = store.sendReturningErrorAsync(command)
             if (error != null || request != openSourceGeneration || selectedTab != origin) return@launch
-            if (store.recordDetail.value.detail?.id != source.recordId) return@launch
+            if (store.recordDetail.value.detail?.id != detailId) return@launch
             // Read the live stack after suspension, not the one captured by composition.
             if (tabStacks[origin]?.lastOrNull() != destination) pushRoute(destination)
         }
     }
+
+    fun openSource(source: SourceSnapshot) =
+        openSourceCommand(source.recordId, HostCommand.OpenSource(source.recordId, source.segmentId))
 
     val topTitle = when (topRoute) {
         is AndroidDetailRoute.Record -> navigation.detailTitle ?: "记录详情"
@@ -296,14 +301,17 @@ fun KoeRootScreen(
                                     selectedTab = AndroidAppTab.ASK
                                 },
                             )
-                            is AndroidDetailRoute.Workspace -> ModeWorkspacesScreen(
-                                store = store,
-                                route = topRoute.route,
-                                onSelectRecord = ::openRecord,
-                                onOpenSource = ::openSource,
-                                onOpenCaptureSource = { activeSheet = AndroidRootSheet.CAPTURE_SOURCE },
-                                onOpenSettings = { activeSheet = AndroidRootSheet.SETTINGS },
-                            )
+                            is AndroidDetailRoute.Workspace -> workspaceState.SaveableStateProvider(topRoute.route.name) {
+                                ModeWorkspacesScreen(
+                                    store = store,
+                                    route = topRoute.route,
+                                    onSelectRecord = ::openRecord,
+                                    onOpenSource = ::openSource,
+                                    onOpenVoiceSource = ::openSourceCommand,
+                                    onOpenCaptureSource = { activeSheet = AndroidRootSheet.CAPTURE_SOURCE },
+                                    onOpenSettings = { activeSheet = AndroidRootSheet.SETTINGS },
+                                )
+                            }
                             null -> when (selectedTab) {
                                 AndroidAppTab.TODAY -> TodayScreen(
                                     store = store,

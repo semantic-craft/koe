@@ -136,6 +136,12 @@ impl DailyRollupStore {
     }
 }
 
+// Offline Bean transfers reuse all-day slicing. Explicit note membership owns
+// the whole recording, including slices that are not the note's entry.
+pub(crate) fn is_all_day_event(store: &ProductStore, record: &RecordHeader) -> bool {
+    record.mode() == RecordMode::AllDay && store.voice_note_for_record(record.id()).is_none()
+}
+
 pub(crate) fn collect_day_records(
     store: &ProductStore,
     date: &str,
@@ -148,7 +154,7 @@ pub(crate) fn collect_day_records(
         .into_iter()
         .filter(|r| {
             r.is_live()
-                && r.mode() == RecordMode::AllDay
+                && is_all_day_event(store, r)
                 && local_date(r.created_at_epoch_sec()) == Some(parsed)
         })
         .collect();
@@ -603,6 +609,86 @@ mod tests {
                 w.complete_summary(&key, minutes)
             })
             .unwrap();
+    }
+
+    fn seed_offline_voice_note(runtime: &mut KoeRuntime, now: u64) {
+        use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+
+        let ids = ["bean-a", "bean-b"];
+        let members = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| VoiceNoteMember {
+                record_id: (*id).into(),
+                start_ms: i as u64 * 600_000,
+                end_ms: (i as u64 + 1) * 600_000,
+                file_offset_ms: 0,
+            })
+            .collect();
+        runtime
+            .store
+            .transact_voice_note(
+                &ids,
+                VoiceNoteMembers::new("bean-file".into(), 1_200_000, members, vec![]),
+                |w| {
+                    for (i, id) in ids.into_iter().enumerate() {
+                        w.insert_record(
+                            id.into(),
+                            "普通录音".into(),
+                            RecordOrigin::Bean,
+                            42,
+                            now + i as u64 * 600,
+                            600_000,
+                        )?;
+                        w.group_all_day(
+                            id,
+                            AllDaySegment {
+                                run_id: "bean-file".into(),
+                                ordinal: i as u64 + 1,
+                            },
+                        )?;
+                        w.append_transcript(id, "录音豆原话", 0, 15_000, "fixture")?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn offline_voice_note_alone_cannot_start_a_daily_rollup() {
+        let sb = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&sb.0).unwrap();
+        let now = 1_763_172_000;
+        seed_offline_voice_note(&mut runtime, now);
+        let date = runtime.local_date(now).unwrap().to_string();
+        let result = runtime.start_daily_rollup(&date, now);
+        assert_eq!(
+            result.unwrap_err(),
+            "当日暂无已完成转写的切片，无法生成 AI 回顾"
+        );
+        assert!(runtime.processing.test_pending_is_empty());
+    }
+
+    #[test]
+    fn offline_voice_note_is_absent_from_day_export_and_rollup_sources() {
+        let sb = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&sb.0).unwrap();
+        let now = 1_763_172_000;
+        seed_offline_voice_note(&mut runtime, now);
+        seed_all_day_slice(&mut runtime, "ad", 1, now, "全天原话", "全天内容");
+        let date = runtime.local_date(now).unwrap().to_string();
+        let path = sb.0.join("day.md");
+        runtime
+            .export_workspace_markdown(None, Some(&date), &path, true, true)
+            .unwrap();
+        let markdown = std::fs::read_to_string(path).unwrap();
+        assert!(markdown.contains("全天原话"));
+        assert!(!markdown.contains("录音豆原话"));
+        let records =
+            collect_day_records(&runtime.store, &date, |ts| runtime.local_date(ts)).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].aggregate.recording_id.as_str(), "ad");
     }
 
     #[test]

@@ -3,6 +3,7 @@ package com.semanticcraft.koe.ui.screens
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import com.semanticcraft.koe.core.CaptureMode
+import com.semanticcraft.koe.core.HostCommand
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.SourceSnapshot
 
@@ -23,10 +24,11 @@ fun ModeWorkspacesScreen(
     onOpenSource: (SourceSnapshot) -> Unit = {},
     onOpenCaptureSource: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    onOpenVoiceSource: (String, HostCommand.OpenVoiceSource) -> Unit = { _, command -> store.send(command) },
 ) {
     when (route) {
         AndroidModeWorkspaceRoute.QUICK_NOTE -> QuickNoteWorkspaceScreen(
-            store, onSelectRecord, onOpenSource, onOpenCaptureSource, modifier)
+            store, onSelectRecord, onOpenSource, onOpenCaptureSource, modifier, onOpenVoiceSource)
         AndroidModeWorkspaceRoute.ALL_DAY -> AllDayWorkspaceScreen(
             store, onSelectRecord, onOpenSource, onOpenCaptureSource, modifier)
         AndroidModeWorkspaceRoute.LIVE_MINUTES -> LiveMinutesWorkspaceScreen(

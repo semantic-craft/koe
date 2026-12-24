@@ -20,6 +20,7 @@ struct IOSModeWorkspacesView: View {
     let route: IOSModeWorkspaceRoute
     let onSelectRecord: (String) -> Void
     let onOpenSource: (SourceSnapshot) -> Void
+    let onOpenQuickNoteSource: (String, HostCommand) -> Void
     var onAsk: () -> Void = {}
 
     var body: some View {
@@ -27,7 +28,7 @@ struct IOSModeWorkspacesView: View {
             VStack(alignment: .leading, spacing: 14) {
                 switch route {
                 case .quickNote:
-                    IOSQuickNoteWorkspaceView(store: store, onSelectRecord: onSelectRecord, onOpenSource: onOpenSource, onAsk: onAsk)
+                    IOSQuickNoteWorkspaceView(store: store, onSelectRecord: onSelectRecord, onOpenSource: onOpenQuickNoteSource, onAsk: onAsk)
                 case .allDay:
                     IOSAllDayWorkspaceView(store: store, onSelectRecord: onSelectRecord, onOpenSource: onOpenSource)
                 case .liveMinutes:

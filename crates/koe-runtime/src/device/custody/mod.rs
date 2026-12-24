@@ -10,7 +10,7 @@ use self::staging::{
 use super::{transact_store_record, BeanCaptureStepInfo, DeviceHub};
 use koe_client_base::atomic_fs::reject_symlink_path;
 use koe_client_services::{
-    product_store::{ProductStore, RecordHeader, RecordQuery},
+    product_store::{ProductStore, RecordHeader, RecordQuery, VoiceNoteMember, VoiceNoteMembers},
     recording_assets,
 };
 use koe_engine::commands::is_synced_epoch_file_id;
@@ -670,12 +670,16 @@ impl DeviceHub {
     fn transact_store_batch<T, S: AsRef<str>>(
         store: &mut ProductStore,
         record_ids: &[S],
+        note: Option<VoiceNoteMembers>,
         reopen_required: &mut bool,
         change: impl FnOnce(
             &mut koe_engine::product::ProductWorkspace,
         ) -> Result<T, koe_engine::product::ProductError>,
     ) -> Result<T, String> {
-        store.transact_records(record_ids, change).map_err(|e| {
+        match note {
+            Some(note) => store.transact_voice_note(record_ids, note, change),
+            None => store.transact_records(record_ids, change),
+        }.map_err(|e| {
             if matches!(
                 e,
                 koe_client_services::product_store::StoreError::CommitUncertain(_)
@@ -1652,11 +1656,15 @@ impl DeviceHub {
 
             let offline_min_ms = self.effective_offline_all_day_min_duration_ms();
             let offline_vad_cfg = self.effective_offline_all_day_vad_config();
+            // A transfer owns its source timeline. The all-day run below is a
+            // legacy storage index, never evidence that two pulls belong together.
+            let batch_id = format!("bean-offline-{}", entry.id);
+            let previous = ctx.store.voice_note_for_batch(&batch_id);
             if !is_realtime
                 && capture_id.is_none()
-                && entry.duration_ms >= offline_min_ms
+                && (entry.duration_ms >= offline_min_ms || previous.is_some())
             {
-                let (segments, any_decoded) = if is_disk_staged {
+                let (mut segments, any_decoded) = if is_disk_staged {
                     let Some(st) = staging.as_ref() else {
                         return Err("缺少离线录音暂存目录".into());
                     };
@@ -1671,6 +1679,35 @@ impl DeviceHub {
                     split_offline_all_day_stream(&mut cursor, total_slices, factory, offline_vad_cfg)?
                 };
 
+                let source_ms = |slice: u32| (u64::from(base_slice_offset) + u64::from(slice)) * 20;
+                let source_end = source_ms(segments.last().map_or(0, |&(_, end)| end));
+                let source_duration_ms = if is_complete { source_end } else { source_end.max(entry.duration_ms) };
+                const CONFLICT: &str = "同编号录音与已保存的原音不符，请核对来源，暂不删除设备原音";
+                if let Some(note) = previous {
+                    if note.source_duration_ms != source_duration_ms {
+                        return Err(CONFLICT.into());
+                    }
+                    // Reusing the original cuts keeps content IDs, edits and pending
+                    // work stable across decoder/VAD upgrades. Recover omitted ranges
+                    // only when the retained members still match the new audio below.
+                    let mut cuts = vec![0];
+                    for m in &note.members {
+                        for ms in [m.start_ms, m.end_ms] {
+                            if ms < source_ms(0) || ms > source_end || ms % 20 != 0 {
+                                return Err(CONFLICT.into());
+                            }
+                            let frame = u32::try_from((ms - source_ms(0)) / 20).map_err(|_| CONFLICT)?;
+                            if cuts.last() != Some(&frame) {
+                                cuts.push(frame);
+                            }
+                        }
+                    }
+                    let end = segments.last().map_or(0, |&(_, end)| end);
+                    if cuts.last() != Some(&end) {
+                        cuts.push(end);
+                    }
+                    segments = cuts.windows(2).map(|pair| (pair[0], pair[1])).collect();
+                }
                 let total_segments = segments.len();
                 let eager_wav = entry.duration_ms < OFFLINE_EAGER_WAV_MAX_DURATION_MS;
                 let date_tag = crate::observability::env::local_date_with_offset(
@@ -1710,8 +1747,8 @@ impl DeviceHub {
                 let stage_result = (|| -> Result<(), String> {
                     for (idx, &(s_start, s_end)) in segments.iter().enumerate() {
                         let seg_duration_ms = (u64::from(s_end - s_start) * 20).max(400);
-                        let start_ms = u64::from(s_start) * 20;
-                        let end_ms = u64::from(s_end) * 20;
+                        let start_ms = source_ms(s_start);
+                        let end_ms = source_ms(s_end);
                         let is_last = idx + 1 == total_segments;
                         let seg_marks_ms: Vec<u64> = entry
                             .marks_ms
@@ -1721,7 +1758,7 @@ impl DeviceHub {
                             .map(|m| m - start_ms)
                             .collect();
 
-                        let (seg_id, seg_bytes, seg_digest) = if is_disk_staged {
+                        let (seg_id, seg_bytes, seg_digest, created) = if is_disk_staged {
                             let Some(st) = staging.as_ref() else {
                                 return Err("缺少离线录音暂存目录".into());
                             };
@@ -1749,8 +1786,13 @@ impl DeviceHub {
                             )?
                         };
                         storage_dirty = true;
-                        if let Ok(opus_p) = recording_assets::opus_path(ctx.root, &seg_id) {
-                            created_files.push(opus_p);
+                        if created {
+                            created_files.push(recording_assets::opus_path(ctx.root, &seg_id)?);
+                        }
+                        if previous.and_then(|n| n.member_at_ms(start_ms)).is_some_and(|m| {
+                            m.record_id != seg_id || m.start_ms != start_ms || m.end_ms != end_ms
+                        }) {
+                            return Err(CONFLICT.into());
                         }
                         let seg_has_audio = if eager_wav {
                             let created_wav = recording_assets::ensure_opus_wav_preview(
@@ -1815,9 +1857,24 @@ impl DeviceHub {
                 }
 
                 let record_ids: Vec<&str> = prepared.iter().map(|seg| seg.id.as_str()).collect();
+                let replay = previous.is_some();
+                // Even a single complete cut needs a note to distinguish it
+                // from an explicit all-day capture in the legacy storage index.
+                let complete_file = is_complete && base_slice_offset == 0;
+                let note = (complete_file || total_segments > 1 || replay).then(|| {
+                    let members = prepared.iter().zip(&segments).map(|(segment, &(start, end))| VoiceNoteMember {
+                        record_id: segment.id.clone(),
+                        start_ms: source_ms(start),
+                        end_ms: source_ms(end),
+                        file_offset_ms: 0,
+                    }).collect();
+                    let marks = previous.map_or_else(|| entry.marks_ms.clone(), |n| n.marks_ms.clone());
+                    VoiceNoteMembers::new(batch_id, source_duration_ms, members, marks)
+                });
                 if let Err(err) = Self::transact_store_batch(
                     ctx.store,
                     &record_ids,
+                    note,
                     &mut reopen_required,
                     |w| {
                     for seg in &prepared {
@@ -1836,6 +1893,9 @@ impl DeviceHub {
                         if w.record(&seg.id).is_some_and(|r| r.is_trashed()) {
                             w.restore_record(&seg.id)?;
                         }
+                        if replay && !seg.is_new {
+                            continue;
+                        }
                         if !seg.was_grouped {
                             w.group_all_day(&seg.id, group)?;
                         }
@@ -1844,8 +1904,10 @@ impl DeviceHub {
                     }
                     Ok(())
                 }) {
-                    for p in created_files {
-                        let _ = fs::remove_file(p);
+                    if !reopen_required {
+                        for p in created_files {
+                            let _ = fs::remove_file(p);
+                        }
                     }
                     return Err(err);
                 }

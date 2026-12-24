@@ -4,9 +4,9 @@ use crate::capture::MicrophoneStatus;
 use crate::host::selection::MIN_RECORD_WINDOW_FLOOR;
 use crate::projection::LiveRecordRowDto;
 use crate::{KoeRuntime, RecordHeader, RecordQuery};
-use koe_client_services::product_store::RecordMinutesSummary;
+use koe_client_services::product_store::VoiceNoteSummary;
 use koe_engine::context::SearchFilter;
-use koe_engine::product::SearchScope;
+use koe_engine::product::{RecordMode, SearchScope};
 use serde::Serialize;
 
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -41,6 +41,7 @@ pub(super) struct RecordSearchHitDto<'a> {
 }
 
 pub(super) struct RecordWindowFilter<'a> {
+    runtime: &'a KoeRuntime,
     window_days: Option<u32>,
     cutoff_epoch_sec: Option<u64>,
     pinned_ids: BTreeSet<&'a str>,
@@ -64,7 +65,7 @@ impl<'a> RecordWindowFilter<'a> {
             .enumerate()
             .filter(|(index, record)| {
                 *index < MIN_RECORD_WINDOW_FLOOR
-                    || record.created_at_epoch_sec() >= cutoff
+                    || self.runtime.entry_created_at(record) >= cutoff
                     || self.pinned_ids.contains(record.id())
                     || extra_pinned.is_some_and(|extra| extra.contains(record.id()))
             })
@@ -114,9 +115,9 @@ fn preview_part(text: &str) -> &str {
     }
 }
 
-pub(super) fn summary_preview(name: &str, minutes: &RecordMinutesSummary) -> Option<String> {
-    let topic = preview_part(without_heading(minutes.title(), name));
-    let overview = preview_part(without_heading(minutes.overview(), name));
+pub(super) fn summary_preview(name: &str, minutes: &VoiceNoteSummary) -> Option<String> {
+    let topic = preview_part(without_heading(&minutes.title, name));
+    let overview = preview_part(without_heading(&minutes.overview, name));
     let preview = if overview.contains(topic) {
         overview.to_owned()
     } else if topic.contains(overview.trim_end_matches(['。', '.'])) {
@@ -142,14 +143,99 @@ fn truncate_snippet(text: &str, max_chars: usize) -> String {
 }
 
 impl KoeRuntime {
+    pub(super) fn entry_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.store.voice_note_entry_id(id).unwrap_or(id)
+    }
+
+    pub(crate) fn live_entries(&self) -> impl Iterator<Item = &RecordHeader> {
+        let mut seen = HashSet::new();
+        self.store
+            .query_headers(RecordQuery::Live)
+            .into_iter()
+            .filter_map(move |record| {
+                let Some(note) = self.store.voice_note_for_record(record.id()) else {
+                    return Some(record);
+                };
+                // Resolve the first visible fallback once, even when the original entry is in trash.
+                if !seen.insert(note.note_id.as_str()) {
+                    return None;
+                }
+                self.store
+                    .record_header(self.store.voice_note_entry_id(record.id())?)
+            })
+    }
+
+    pub(crate) fn is_all_day_event(&self, record: &RecordHeader) -> bool {
+        crate::processing::daily_rollup::is_all_day_event(&self.store, record)
+    }
+
+    pub(crate) fn entry_created_at(&self, record: &RecordHeader) -> u64 {
+        let created = record.created_at_epoch_sec();
+        if record.mode() != RecordMode::AllDay {
+            return created;
+        }
+        // Offline Bean timestamps each slice. Its source clock survives a change of entry.
+        self.store
+            .voice_note_for_record(record.id())
+            .and_then(|note| note.members.iter().find(|m| m.record_id == record.id()))
+            .map_or(created, |m| created.saturating_sub(m.start_ms / 1_000))
+    }
+
+    pub(crate) fn entry_duration_ms(
+        &self,
+        record: &RecordHeader,
+        live_record_id: Option<&str>,
+        live_duration_ms: u64,
+    ) -> u64 {
+        if let Some(note) = self.store.voice_note_for_record(record.id()) {
+            return note.source_duration_ms;
+        }
+        if Some(record.id()) == live_record_id {
+            record.duration_ms().max(live_duration_ms)
+        } else {
+            record.duration_ms()
+        }
+    }
+
+    pub(super) fn is_partial_record(&self, record: &RecordHeader) -> bool {
+        self.store.voice_note_for_record(record.id()).is_some_and(|note| {
+            !matches!(note.members.as_slice(), [m] if m.start_ms == 0 && m.end_ms == note.source_duration_ms)
+        })
+    }
+
+    // Keep this threshold aligned with the single-record path in processing.
+    // A correction can also create a one-member ledger for a short note. Its local
+    // minutes remain authoritative until a whole edition is published.
+    pub(super) fn requires_whole_note(&self, record: &RecordHeader) -> bool {
+        self.is_partial_record(record)
+            || self.store.voice_note_for_record(record.id())
+                .is_some_and(|note| note.source_duration_ms > 600_000)
+    }
+
+    pub(super) fn edition_preview(&self, record: &RecordHeader) -> Option<VoiceNoteSummary> {
+        let entry = self.store.voice_note_entry_id(record.id())?;
+        self.store.voice_note_summary(entry).ok().flatten()
+    }
+
+    pub(super) fn uses_voice_note_edition(&self, record: &RecordHeader) -> bool {
+        self.requires_whole_note(record) || self.edition_preview(record).is_some()
+    }
+
     pub(super) fn current_minutes_summary(
         &self,
         record: &RecordHeader,
-    ) -> Option<RecordMinutesSummary> {
+    ) -> Option<VoiceNoteSummary> {
+        let edition = self.edition_preview(record);
+        if edition.is_some() || self.requires_whole_note(record) {
+            return edition;
+        }
         if record.is_minutes_stale() {
             return None;
         }
-        self.store.minutes_summary(record.id())
+        self.store.minutes_summary(record.id()).map(|summary| VoiceNoteSummary {
+            title: summary.title().to_owned(),
+            overview: summary.overview().to_owned(),
+        })
     }
 
     pub(super) fn window_cutoff_epoch_sec(&self, now: u64) -> Option<u64> {
@@ -160,10 +246,8 @@ impl KoeRuntime {
     pub(super) fn window_in_range_count(&self, now: u64) -> Option<usize> {
         let cutoff = self.window_cutoff_epoch_sec(now)?;
         Some(
-            self.store
-                .query_headers(RecordQuery::Live)
-                .into_iter()
-                .filter(|record| record.created_at_epoch_sec() >= cutoff)
+            self.live_entries()
+                .filter(|r| self.entry_created_at(r) >= cutoff)
                 .count(),
         )
     }
@@ -220,15 +304,57 @@ impl KoeRuntime {
         microphone: Option<&'a MicrophoneStatus<'a>>,
     ) -> RecordWindowFilter<'a> {
         RecordWindowFilter {
+            runtime: self,
             window_days: self.selection.record_window_days(),
             cutoff_epoch_sec: self.window_cutoff_epoch_sec(now),
-            pinned_ids: self.pinned_record_ids(live_record_id, microphone),
+            pinned_ids: self
+                .pinned_record_ids(live_record_id, microphone)
+                .into_iter()
+                .map(|id| self.entry_id(id))
+                .collect(),
         }
+    }
+
+    pub(crate) fn entry_segment_count(&self, record: &RecordHeader) -> usize {
+        self.store
+            .voice_note_for_record(record.id())
+            .map_or_else(|| record.segment_count(), |note| {
+                note.members
+                    .iter()
+                    .filter_map(|m| self.store.record_header(&m.record_id))
+                    .filter(|h| h.is_live())
+                    .map(RecordHeader::segment_count)
+                    .sum()
+            })
+    }
+
+    pub(crate) fn entry_minutes_preview(&self, record: &RecordHeader) -> (bool, Option<String>) {
+        let summary = self.current_minutes_summary(record);
+        let preview = summary.as_ref().and_then(|s| summary_preview(record.title(), s));
+        (summary.is_some(), preview)
+    }
+
+    fn entry_row_dto<'a>(
+        &'a self,
+        record: &'a RecordHeader,
+        live_record_id: Option<&str>,
+        live_duration_ms: u64,
+    ) -> LiveRecordRowDto<'a> {
+        let mut row = self.live_record_row_dto(record, live_record_id, live_duration_ms);
+        if let Some(note) = self.store.voice_note_for_record(record.id()) {
+            row.created_at_epoch_sec = self.entry_created_at(record);
+            row.duration_ms = note.source_duration_ms;
+            row.mode = RecordMode::QuickNote.as_str();
+            row.run_id = None;
+            row.ordinal = None;
+            row.segment_count = self.entry_segment_count(record);
+        }
+        row
     }
 
     pub(super) fn project_records_and_search<'a>(
         &'a self,
-        all_live: &[&'a RecordHeader],
+        entries: &[&'a RecordHeader],
         window: &RecordWindowFilter<'a>,
         live_record_id: Option<&str>,
         live_duration_ms: u64,
@@ -237,22 +363,22 @@ impl KoeRuntime {
         RecordWindowDto<'a>,
         RecordSearchDto<'a>,
     ) {
-        let total_live_count = all_live.len();
-        let distinct_projects: Vec<&'a str> = all_live
+        let total_live_count = entries.len();
+        let distinct_projects: Vec<&'a str> = entries
             .iter()
             .filter_map(|record| record.project().filter(|name| !name.is_empty()))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
 
-        let projected = window.filter_records(all_live, None);
+        let projected = window.filter_records(entries, None);
         let oldest_loaded_epoch_sec = projected
             .iter()
-            .map(|record| record.created_at_epoch_sec())
+            .map(|record| self.entry_created_at(record))
             .min();
         let rows: Vec<LiveRecordRowDto<'a>> = projected
             .iter()
-            .map(|record| self.live_record_row_dto(record, live_record_id, live_duration_ms))
+            .map(|record| self.entry_row_dto(record, live_record_id, live_duration_ms))
             .collect();
         let loaded_count = rows.len();
         let record_window = RecordWindowDto {
@@ -263,14 +389,12 @@ impl KoeRuntime {
             oldest_loaded_epoch_sec,
             distinct_projects,
         };
-        let record_search =
-            self.project_record_search(all_live, live_record_id, live_duration_ms);
+        let record_search = self.project_record_search(live_record_id, live_duration_ms);
         (rows, record_window, record_search)
     }
 
     fn project_record_search<'a>(
         &'a self,
-        all_live: &[&'a RecordHeader],
         live_record_id: Option<&str>,
         live_duration_ms: u64,
     ) -> RecordSearchDto<'a> {
@@ -330,16 +454,34 @@ impl KoeRuntime {
             else {
                 continue;
             };
-            if !seen.insert(header.id()) {
+            let Some(entry) = self.store.record_header(self.entry_id(header.id())) else {
+                continue;
+            };
+            if !seen.insert(entry.id()) {
                 continue;
             }
             total_hits += 1;
             if hits.len() < limit {
+                let mut record = self.entry_row_dto(entry, live_record_id, live_duration_ms);
+                // Hosts open the local segment with this physical id, even on a whole-note row.
+                record.id = header.id();
+                let start_ms = match self.store.voice_note_for_record(header.id()) {
+                    Some(note) => note
+                        .members
+                        .iter()
+                        .find(|m| m.record_id == header.id())
+                        .and_then(|m| {
+                            m.start_ms
+                                .checked_add(item.start_ms)
+                                .filter(|ms| *ms < m.end_ms)
+                        }),
+                    None => Some(item.start_ms),
+                };
                 hits.push(RecordSearchHitDto {
-                    record: self.live_record_row_dto(header, live_record_id, live_duration_ms),
+                    record,
                     matched_segment_id: Some(item.source.segment_id.to_string()),
                     snippet: truncate_snippet(&item.quote, MAX_SEARCH_SNIPPET_CHARS),
-                    start_ms: Some(item.start_ms),
+                    start_ms,
                 });
             }
         }
@@ -349,8 +491,8 @@ impl KoeRuntime {
             terms.is_empty() && filter.normalized_speaker().is_none() && filter.mode.is_some();
         let allow_metadata_fallback =
             filter.normalized_speaker().is_none() && (!query_lower.is_empty() || mode_only_filter);
-        for &header in all_live {
-            if !allow_metadata_fallback || seen.contains(header.id()) {
+        for header in self.sorted_records().into_iter().filter(|h| h.is_live()) {
+            if !allow_metadata_fallback {
                 continue;
             }
             if let Some(mode) = filter.mode.as_deref() {
@@ -367,12 +509,17 @@ impl KoeRuntime {
                     continue;
                 }
             }
-            seen.insert(header.id());
+            let Some(entry) = self.store.record_header(self.entry_id(header.id())) else {
+                continue;
+            };
+            if !seen.insert(entry.id()) {
+                continue;
+            }
             total_hits += 1;
             if hits.len() < limit {
-                let row = self.live_record_row_dto(header, live_record_id, live_duration_ms);
+                let row = self.entry_row_dto(entry, live_record_id, live_duration_ms);
                 let snippet = if row.preview_text().is_empty() {
-                    truncate_snippet(header.title(), MAX_SEARCH_SNIPPET_CHARS)
+                    truncate_snippet(entry.title(), MAX_SEARCH_SNIPPET_CHARS)
                 } else {
                     truncate_snippet(row.preview_text(), MAX_SEARCH_SNIPPET_CHARS)
                 };

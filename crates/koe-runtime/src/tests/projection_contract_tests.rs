@@ -1562,3 +1562,368 @@ fn pending_note_previews_keep_raw_transcript_and_expose_processing_status() {
         }
     }
 }
+
+#[test]
+fn voice_note_entry_precedes_windowing_and_keeps_old_links_across_midnight_and_trash() {
+    use common::NOW;
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+    use koe_engine::product::{AllDaySegment, RecordMode};
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let start = NOW - 30 * WINDOW_DAY;
+    let day_ms = WINDOW_DAY * 1_000;
+    let slices = [("backfill", 0), ("entry", day_ms), ("tail", day_ms + 5_000)];
+    let note = VoiceNoteMembers::new(
+        "transfer".into(),
+        day_ms + 10_000,
+        slices
+            .map(|(id, start_ms)| VoiceNoteMember {
+                record_id: id.into(),
+                start_ms,
+                end_ms: start_ms + 5_000,
+                file_offset_ms: start_ms,
+            })
+            .into(),
+        vec![],
+    );
+    let mut initial = note.clone();
+    initial.members.remove(0);
+    initial.note_id = "entry".into();
+    for (round, membership) in [(&slices[1..], initial), (&slices[..1], note)] {
+        let ids: Vec<_> = round.iter().map(|s| s.0).collect();
+        runtime
+            .store
+            .transact_voice_note(&ids, membership, |w| {
+                for &(id, offset) in round {
+                    w.insert_record(
+                        id.into(),
+                        id.into(),
+                        RecordOrigin::Bean,
+                        7,
+                        start + offset / 1_000,
+                        5_000,
+                    )?;
+                    w.set_record_mode(id, RecordMode::AllDay)?;
+                    w.group_all_day(
+                        id,
+                        AllDaySegment {
+                            run_id: "bean".into(),
+                            ordinal: offset + 1,
+                        },
+                    )?;
+                    w.append_transcript(id, id, 0, 1_000, "manual")?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    seed_window_records(
+        &mut runtime,
+        (0..20)
+            .map(|i| {
+                (
+                    format!("recent-{i}"),
+                    NOW - i,
+                    RecordMode::QuickNote,
+                    None,
+                    None,
+                )
+            })
+            .chain([
+                (
+                    "day".into(),
+                    NOW,
+                    RecordMode::AllDay,
+                    Some("day".into()),
+                    None,
+                ),
+                ("meeting".into(), NOW, RecordMode::Meeting, None, None),
+                ("old".into(), start + 1, RecordMode::QuickNote, None, None),
+            ]),
+    );
+
+    let initial = runtime.snapshot(NOW);
+    assert_eq!(initial["recordWindow"]["totalLiveCount"], 24);
+    assert_eq!(initial["recordWindow"]["loadedCount"], 22);
+    let day = &initial["workspaces"]["allDay"];
+    assert_eq!(day["eventCount"], 1);
+    assert_eq!(day["availableDates"].as_array().unwrap().len(), 1);
+    runtime.selection.selected_quick_note_record = Some("tail".into());
+    let selected = dispatch(
+        &mut runtime,
+        json!({"type": "select_record", "recordId": "tail"}),
+    );
+    assert_eq!(selected["detail"]["id"], "tail");
+    assert_eq!(selected["recordWindow"]["loadedCount"], 23);
+    let row = find_row(&selected, "entry");
+    assert_eq!(row["createdAtEpochSec"], start);
+    assert_eq!(row["durationMs"], day_ms + 10_000);
+    assert_eq!(row["segmentCount"], 3);
+    assert_eq!(row["mode"], RecordMode::QuickNote.as_str());
+    assert!(row["runId"].is_null());
+    let quick = &selected["workspaces"]["quickNote"];
+    assert_eq!(quick["selectedRecordId"], "entry");
+    assert_eq!(quick["totalCount"], 22);
+    assert_eq!(quick["inboxCount"], 22);
+    let card = quick["cards"].as_array().unwrap().last().unwrap();
+    assert_eq!(card["id"], "entry");
+    assert_eq!(card["durationMs"], day_ms + 10_000);
+    assert_eq!(card["createdAtEpochSec"], start);
+
+    let trashed = dispatch(
+        &mut runtime,
+        json!({"type": "trash_record", "recordId": "entry"}),
+    );
+    assert_eq!(trashed["recordWindow"]["totalLiveCount"], 23);
+    let quick = &trashed["workspaces"]["quickNote"];
+    assert_eq!(quick["totalCount"], 21);
+    assert_eq!(quick["inboxCount"], 21);
+    for (id, _) in slices {
+        assert!(runtime.store.record_header(id).unwrap().is_trashed());
+        for rows in [&trashed["records"], &quick["cards"]] {
+            assert!(rows.as_array().unwrap().iter().all(|row| row["id"] != id));
+        }
+    }
+
+    let restored = dispatch(
+        &mut runtime,
+        json!({"type": "restore_record", "recordId": "entry"}),
+    );
+    assert_eq!(restored["recordWindow"]["totalLiveCount"], 24);
+    assert_eq!(restored["workspaces"]["quickNote"]["totalCount"], 22);
+    let reopened = dispatch(
+        &mut runtime,
+        json!({"type": "select_record", "recordId": "tail"}),
+    );
+    assert_eq!(find_row(&reopened, "entry")["segmentCount"], 3);
+    assert_eq!(runtime.store.voice_note_entry_id("tail"), Some("entry"));
+
+    // A source-only transaction bypasses the whole-note intent, leaving a gap.
+    runtime
+        .commit_record("entry", |w| w.trash_record("entry", NOW * 1_000))
+        .unwrap();
+    let partial = runtime.snapshot(NOW);
+    assert_eq!(partial["recordWindow"]["totalLiveCount"], 24);
+    assert_eq!(partial["workspaces"]["quickNote"]["totalCount"], 22);
+    assert_eq!(find_row(&partial, "backfill")["segmentCount"], 2);
+    assert_eq!(runtime.store.voice_note_entry_id("tail"), Some("backfill"));
+    let read = runtime.store.voice_note_read("tail").unwrap().unwrap();
+    assert_eq!(
+        read.members.gaps().collect::<Vec<_>>(),
+        vec![5_000..day_ms + 5_000]
+    );
+}
+
+#[test]
+fn voice_note_detail_maps_duplicate_sentence_ids_and_uses_current_edition() {
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+    use koe_engine::product::RecordMode;
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let parts = [("head", 0, "先整理表格"), ("tail", 5000, "再发给同事")];
+    let membership = VoiceNoteMembers::new(
+        "batch".into(),
+        10_000,
+        parts
+            .map(|(id, start_ms, _)| VoiceNoteMember {
+                record_id: id.into(),
+                start_ms,
+                end_ms: start_ms + 5000,
+                file_offset_ms: 0,
+            })
+            .into(),
+        vec![],
+    );
+    runtime
+        .store
+        .transact_voice_note(&["head", "tail"], membership, |w| {
+            for (id, start, text) in parts {
+                w.insert_record(
+                    id.into(),
+                    id.into(),
+                    RecordOrigin::Bean,
+                    7,
+                    common::NOW + start / 1000,
+                    5000,
+                )?;
+                w.set_record_mode(id, RecordMode::QuickNote)?;
+                w.append_transcript(id, text, 0, 1000, "manual")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let before = runtime.snapshot(common::NOW);
+    assert_eq!(find_row(&before, "head")["status"], "待整理");
+    let read = runtime.store.voice_note_read("head").unwrap().unwrap();
+    let version = runtime
+        .store
+        .voice_note_input_version("head")
+        .unwrap()
+        .unwrap();
+    let raw = json!({
+        "schemaVersion": 2, "title":"表格", "overview":"整理表格再发给同事",
+        "topics":[{"text":"表格","summary":"再发给同事","sources":["S2"]}],
+        "decisions":[], "questions":[], "terms":[], "reviewItems":[],
+        "actions":[{"text":"再发给同事","sources":["S2"]}]
+    });
+    let minutes = koe_engine::minutes::parse_meeting_minutes_json(
+        &raw.to_string(),
+        &read.aggregate.spine,
+    )
+    .unwrap();
+    publish_projected_note(&mut runtime, "head", version, &minutes);
+    let snap = dispatch(
+        &mut runtime,
+        json!({"type": "select_record", "recordId": "head"}),
+    );
+    let detail = &snap["detail"];
+    assert_eq!(detail["durationMs"], 10_000);
+    assert_eq!(detail["inputVersion"], version);
+    let second = &detail["segments"][1];
+    assert_eq!(second["id"], "S2");
+    assert_eq!(second["recordId"], "tail");
+    assert_eq!(second["segmentId"], "S1");
+    assert!(second["contentRevision"].is_number() && second["revision"].is_number());
+    assert_eq!(second["text"], "再发给同事");
+    assert_eq!(second["startMs"], 5000);
+    assert_eq!(detail["structuredMinutes"]["overview"], minutes.overview);
+    let card = quick_card(&snap, "head");
+    assert_eq!(card["gist"], minutes.overview);
+    assert_eq!(card["inputVersion"], version);
+    assert_eq!(card["nextSteps"][0]["text"], "再发给同事");
+    for row in [card, detail, find_row(&snap, "head")] {
+        assert_eq!(row["status"], "已整理");
+    }
+    assert_eq!(card["segments"], detail["segments"]);
+    assert_eq!(card["topics"][0]["sources"][0]["recordId"], "tail");
+    assert_eq!(card["summaryPreview"], find_row(&snap, "head")["summaryPreview"]);
+    assert!(card["summaryPreview"].is_string());
+    let selected = dispatch(
+        &mut runtime,
+        json!({"type": "select_record", "recordId": "tail"}),
+    );
+    assert_eq!(selected["detail"]["id"], "tail");
+    assert_eq!(selected["detail"]["segments"], detail["segments"]);
+    let physical = runtime.record_detail_json("tail").unwrap();
+    assert_eq!(physical["segments"][0]["text"], "再发给同事");
+    assert!(physical["segments"][0].get("recordId").is_none());
+    assert_note_withdrawn_after_edit(&mut runtime, "head", "tail", version);
+}
+
+fn publish_projected_note(
+    runtime: &mut KoeRuntime,
+    id: &str,
+    version: u64,
+    minutes: &koe_engine::domain::MeetingMinutes,
+) {
+    let read = runtime.store.voice_note_read(id).unwrap().unwrap();
+    let sources: Vec<_> = read
+        .aggregate
+        .spine
+        .iter()
+        .map(|line| read.source(line.id).unwrap().source.clone())
+        .collect();
+    runtime
+        .store
+        .publish_voice_note(id, version, minutes, |w| {
+            let key = w.begin_analysis(id, AnalysisStage::Summarizing)?;
+            w.complete_voice_note(&key, &read.aggregate, &sources, minutes)
+        })
+        .unwrap();
+}
+
+#[test]
+fn voice_note_detail_prefers_the_single_long_edition_but_keeps_short_minutes() {
+    use koe_client_services::product_store::VoiceNoteMembers;
+    for duration in [5_000, 1_200_000] {
+        let dir = Sandbox::new();
+        let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+        runtime
+            .commit(|w| {
+                w.insert_record(
+                    "note".into(),
+                    "行程".into(),
+                    RecordOrigin::Bean,
+                    7,
+                    common::NOW,
+                    duration,
+                )?;
+                w.set_record_mode("note", koe_engine::product::RecordMode::QuickNote)?;
+                w.append_transcript("note", "准备出发", 0, 1000, "manual")?;
+                w.append_transcript("note", "改成明天走", duration - 2000, duration - 1000, "manual")?;
+                summarize_note(w, "先前纪要", json!([{"text":"准备出发","sources":["S1"]}]));
+                Ok(())
+            })
+            .unwrap();
+        let single = VoiceNoteMembers::single(&runtime.store.record("note").unwrap());
+        runtime.store.transact_voice_note(&["note"], single, |_| Ok(())).unwrap();
+        let version = runtime.store.voice_note_input_version("note").unwrap().unwrap();
+        let before = dispatch(&mut runtime, json!({"type":"select_record","recordId":"note"}));
+        let card = quick_card(&before, "note");
+        if duration == 5_000 {
+            assert_eq!(card["gist"], "先前纪要");
+            assert_eq!(before["detail"]["structuredMinutes"]["overview"], "先前纪要");
+            assert_eq!(card["status"], "已整理");
+            assert_eq!(card["inputVersion"], version);
+            assert_eq!(card["title"], "行程");
+            runtime.commit(|w| {
+                w.append_transcript("note", "再等一等", 4000, 5000, "manual")?;
+                Ok(())
+            }).unwrap();
+            let stale = runtime.snapshot(common::NOW);
+            let card = quick_card(&stale, "note");
+            assert!(card["gist"].is_null());
+            assert_eq!(card["minutesStale"], true);
+            assert_eq!(card["status"], "原文已变更待重算");
+            continue;
+        }
+        assert_eq!(card["status"], "待整理");
+        assert!(card["gist"].is_null());
+        assert_eq!(card["nextSteps"], json!([]));
+        let read = runtime.store.voice_note_read("note").unwrap().unwrap();
+        let raw = json!({
+            "schemaVersion":2, "title":"行程", "overview":"改成明天走",
+            "topics":[{"text":"行程","summary":"改成明天走","sources":["S2"]}],
+            "decisions":[], "actions":[{"text":"改成明天走","sources":["S2"]}],
+            "questions":[], "terms":[], "reviewItems":[]
+        });
+        let minutes = koe_engine::minutes::parse_meeting_minutes_json(
+            &raw.to_string(),
+            &read.aggregate.spine,
+        ).unwrap();
+        publish_projected_note(&mut runtime, "note", version, &minutes);
+        let snap = runtime.snapshot(common::NOW);
+        let card = quick_card(&snap, "note");
+        let detail = &snap["detail"];
+        assert_eq!(detail["structuredMinutes"]["overview"], "改成明天走");
+        assert_eq!(card["gist"], "改成明天走");
+        assert_eq!(card["inputVersion"], version);
+        assert_eq!(card["segments"], detail["segments"]);
+        assert_eq!(card["nextSteps"].as_array().unwrap().len(), 1);
+        assert_eq!(card["nextSteps"][0]["text"], "改成明天走");
+        assert_eq!(card["summaryPreview"], find_row(&snap, "note")["summaryPreview"]);
+        for row in [card, detail, find_row(&snap, "note")] {
+            assert_eq!(row["status"], "已整理");
+            assert!(!row.to_string().contains("先前纪要"));
+        }
+        assert_note_withdrawn_after_edit(&mut runtime, "note", "note", version);
+    }
+}
+
+fn assert_note_withdrawn_after_edit(runtime: &mut KoeRuntime, head: &str, edited: &str, version: u64) {
+    runtime.commit(|w| {
+        w.append_transcript(edited, "再等一等", 3000, 4000, "manual")?;
+        Ok(())
+    }).unwrap();
+    let snap = runtime.snapshot(common::NOW);
+    let card = quick_card(&snap, head);
+    assert_eq!(card["inputVersion"], snap["detail"]["inputVersion"]);
+    assert_ne!(card["inputVersion"], version);
+    assert_eq!(card["nextSteps"], json!([]));
+    assert!(card["gist"].is_null());
+    assert!(snap["detail"]["structuredMinutes"].is_null());
+    assert!(find_row(&snap, head)["summaryPreview"].is_null());
+    assert_eq!(card["status"], "待整理");
+}

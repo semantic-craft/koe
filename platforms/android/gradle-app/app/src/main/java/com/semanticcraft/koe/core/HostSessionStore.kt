@@ -154,21 +154,23 @@ class HostSessionStore(
 
     internal suspend fun openHighlightSourceAsync(
         recordId: String, segmentId: String, nowEpochSec: Long = 0L,
+        detailId: String = recordId, voice: HostCommand.OpenVoiceSource? = null,
     ): HighlightOpenOutcome = sendAndCaptureAsync(
-        HostCommand.OpenSource(recordId, segmentId), nowEpochSec,
+        voice ?: HostCommand.OpenSource(recordId, segmentId), nowEpochSec,
         HighlightOpenOutcome(error = "工作区正在关闭。", expectedPlaybackRequestId = 0L, canAutoPlay = false),
     ) { error ->
         val currentPlayback = playback.value
         HighlightOpenOutcome(
             error = error,
             expectedPlaybackRequestId = currentPlayback.requestId,
-            canAutoPlay = error == null && recordDetail.value.detail?.id == recordId &&
-                currentPlayback.recordId == recordId && navigation.value.hasPlayableDetailAsset && !currentPlayback.isPlaying,
+            canAutoPlay = error == null && recordDetail.value.detail?.id == detailId &&
+                currentPlayback.recordId == recordId && currentPlayback.asset != null && !currentPlayback.isPlaying,
         )
     }
 
     internal fun playRecordIfPaused(
         expectedRecordId: String, expectedRequestId: Long, nowEpochSec: Long = 0L,
+        detailId: String = expectedRecordId, voice: HostCommand.OpenVoiceSource? = null,
         isStillValid: () -> Boolean = { true },
     ) {
         enqueueOrRun {
@@ -179,7 +181,10 @@ class HostSessionStore(
                 val currentPlayback = currentSnapshot.playback
                 isStillValid() &&
                     bridge.sessionGeneration(handle) == currentSnapshot.generation &&
-                    currentSnapshot.detail?.id == expectedRecordId &&
+                    currentSnapshot.detail?.id == detailId &&
+                    (voice == null && detailId == expectedRecordId ||
+                        voice != null && voice.recordId == expectedRecordId &&
+                        currentSnapshot.focusSegmentId?.let { currentSnapshot.detail?.voiceSource(it)?.open() } == voice) &&
                     currentPlayback.recordId == expectedRecordId &&
                     currentPlayback.requestId == expectedRequestId &&
                     currentPlayback.asset != null &&
