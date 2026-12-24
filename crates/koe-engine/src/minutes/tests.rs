@@ -452,3 +452,79 @@ fn note_styles_preserve_json_and_grounding_rules() {
         assert!(prompt.contains("\"schemaVersion\": 2"));
     }
 }
+
+#[test]
+fn speculative_sources_cannot_publish_decisions_or_create_action_candidates() {
+    let spine = source_spine(&[
+        "发布可能推迟。",
+        "也许可以做一个插件。",
+        "我建议定期复盘。",
+        "我先整理表格，再发给同事。",
+    ]);
+    let raw = r#"{
+        "schemaVersion":2,"title":"发布已决定推迟","overview":"发布已决定推迟。先整理表格，再发给同事。",
+        "topics":[{"text":"发布安排","summary":"发布已决定推迟。","sources":["S1"],
+                   "points":[{"text":"发布可能推迟","sources":["S1"]}]}],
+        "decisions":[{"text":"已决定推迟","sources":["S1"]},
+                     {"text":"定期复盘","sources":["S3"]}],
+        "actions":[{"text":"做一个插件","sources":["S2"]},
+                   {"text":"整理表格","sources":["S4"]},{"text":"发给同事","sources":["S4"]}]
+    }"#;
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert!(note.decisions.is_empty());
+    assert_eq!(note.title, "发布可能推迟");
+    assert_eq!(note.overview, "发布可能推迟。先整理表格，再发给同事。");
+    assert_eq!(note.topics[0].summary, "发布可能推迟。");
+    assert_eq!(note.topics[0].points[0].claim, "发布可能推迟");
+    assert_eq!(note.actions.len(), 2);
+    assert_eq!(note.actions[0].claim, "整理表格");
+    assert_eq!(note.actions[1].claim, "发给同事");
+    assert!(note.actions.iter().all(|a| a.due.is_none()));
+    for (id, phrase) in [
+        ("S1", "可能推迟"),
+        ("S2", "也许可以做一个插件"),
+        ("S3", "建议定期复盘"),
+    ] {
+        assert!(note
+            .review_items
+            .iter()
+            .any(|s| s.contains(id) && s.contains(phrase)));
+    }
+    let saved = encode_meeting_minutes_json(&note);
+    assert_eq!(parse_meeting_minutes_json(&saved, &spine).unwrap(), note);
+    assert_eq!(
+        parse_persisted_meeting_minutes_json(raw, &spine, true)
+            .unwrap()
+            .actions
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn speculative_clause_does_not_cancel_a_separate_commitment() {
+    let spine = source_spine(&[
+        "也许改版，但我明天先查故障。",
+        "我建议定期复盘。",
+        "大家一致同意定期复盘。",
+        "我决定尽可能提前提交。",
+        "我要分析可能推迟的原因。",
+        "我会按建议修改标题。",
+    ]);
+    let raw = r#"{
+        "topics":[],"title":"跟进计划","overview":"大家一致同意定期复盘。",
+        "decisions":[{"text":"定期复盘","sources":["S2","S3"]}],
+        "actions":[{"text":"改版","sources":["S1"]},{"text":"查故障","sources":["S1"]},
+                   {"text":"提前提交","sources":["S4"]},{"text":"分析可能推迟的原因","sources":["S5"]},{"text":"修改标题","sources":["S6"]}]
+    }"#;
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert_eq!(note.decisions.len(), 1);
+    assert_eq!(note.overview, "大家一致同意定期复盘。");
+    assert_eq!(
+        note.actions
+            .iter()
+            .map(|a| a.claim.as_str())
+            .collect::<Vec<_>>(),
+        ["查故障", "提前提交", "分析可能推迟的原因", "修改标题"]
+    );
+}

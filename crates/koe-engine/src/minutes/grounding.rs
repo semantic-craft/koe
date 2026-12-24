@@ -580,3 +580,99 @@ pub fn validate_minutes_citations(
     }
     Ok(())
 }
+
+// Limit automatic intervention to a verbatim predicate. A tentative marker elsewhere
+// in the sentence says nothing about the action, e.g. a commitment to investigate it.
+const DECLARATIONS: &[&str] = &["已经决定", "已决定", "一致同意", "决定"];
+const CLAUSE_BREAKS: &[char] = &['。', '，', '；', '！', '？', ',', ';', '!', '?', '\n'];
+
+fn tentative_source<'a>(
+    claim: &str,
+    outcome: bool,
+    ids: &[SegmentId],
+    spine: &'a UtteranceSpine,
+) -> Option<(SegmentId, &'a str)> {
+    let claim = claim.trim().trim_end_matches(CLAUSE_BREAKS);
+    let explicit = DECLARATIONS
+        .iter()
+        .find_map(|marker| claim.split_once(marker));
+    let (subject, predicate) = match explicit {
+        Some(parts) => parts,
+        None if outcome => ("", claim),
+        None => return None,
+    };
+    // A single character is too ambiguous to match an action.
+    predicate.chars().nth(1)?;
+
+    let mut tentative = None;
+    for &id in ids {
+        let source = &spine.get(id)?.text;
+        for clause in source.split(CLAUSE_BREAKS).map(str::trim) {
+            let Some(prefix) = clause.strip_suffix(predicate) else {
+                continue;
+            };
+            // Treat a standalone suggestion differently from acting on advice
+            // ("按建议修改"). Likewise, "尽可能" can qualify a firm commitment.
+            let Some(speaker) = ["可能会", "可能", "也许可以", "也许", "或许可以", "或许"]
+                .iter()
+                .find_map(|marker| prefix.strip_suffix(marker))
+                .or_else(|| {
+                    matches!(prefix, "建议" | "我建议").then(|| prefix.trim_end_matches("建议"))
+                })
+            else {
+                // A separate cited clause supports the same step without the hedge.
+                return None;
+            };
+            if speaker.ends_with('尽') || (!subject.is_empty() && speaker != subject) {
+                return None;
+            }
+            tentative = Some((id, clause));
+        }
+    }
+    tentative
+}
+
+// Run on generated drafts only. Never mutate saved minutes or confirmed actions.
+pub(super) fn review_tentative_outcomes(minutes: &mut MeetingMinutes, spine: &UtteranceSpine) {
+    let mut review = std::collections::BTreeSet::new();
+    for items in [&mut minutes.decisions, &mut minutes.actions] {
+        items.retain(|point| {
+            if let Some((id, source)) =
+                tentative_source(&point.claim, true, &point.citations, spine)
+            {
+                review.insert(format!("{id}：{source}"));
+                return false;
+            }
+            true
+        });
+    }
+
+    // Title and overview have no citation field. Keep the rest of each sentence intact.
+    let mut restore = |text: &mut String, ids: &[SegmentId]| {
+        if !DECLARATIONS.iter().any(|marker| text.contains(marker)) {
+            return;
+        }
+        let mut restored = String::with_capacity(text.len());
+        for part in text.split_inclusive(CLAUSE_BREAKS) {
+            if let Some((id, source)) = tentative_source(part, false, ids, spine) {
+                let claim = part.trim().trim_end_matches(CLAUSE_BREAKS);
+                restored.push_str(&part.replacen(claim, source, 1));
+                review.insert(format!("{id}：{source}"));
+            } else {
+                restored.push_str(part);
+            }
+        }
+        *text = restored;
+    };
+    let all_ids = spine.segment_ids();
+    restore(&mut minutes.title, &all_ids);
+    restore(&mut minutes.overview, &all_ids);
+    for topic in &mut minutes.topics {
+        restore(&mut topic.title, &topic.citations);
+        restore(&mut topic.summary, &topic.citations);
+        for point in &mut topic.points {
+            restore(&mut point.claim, &point.citations);
+        }
+    }
+    minutes.review_items.extend(review);
+}
