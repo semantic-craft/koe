@@ -11,6 +11,7 @@ pub struct NoteAssembly<'a> {
     spine: &'a UtteranceSpine,
     local: MeetingMinutes,
     message: String,
+    grouped: String,
     fragments: BTreeMap<SegmentId, usize>,
 }
 
@@ -46,6 +47,7 @@ impl<'a> NoteAssembly<'a> {
             review_items: vec![],
         };
         let mut message = String::from(INSTRUCTIONS);
+        let mut grouped = String::from(INSTRUCTIONS);
         let mut fragments = BTreeMap::new();
         for (block, draft) in blocks.iter().zip(extracted) {
             if draft.spine_revision != block.spine.revision() {
@@ -53,17 +55,31 @@ impl<'a> NoteAssembly<'a> {
             }
             validate_minutes_grounding(draft, &block.spine).ok()?;
             let mut part = draft.clone();
-            let mut used = BTreeSet::new();
+            // Share a source only within its block. Split ranges may have the same S ID.
+            let mut groups = BTreeMap::<SegmentId, (String, bool)>::new();
+            let mut multi_source = String::new();
             visit_claims(&mut part, &block.spine, |kind, text, ids| {
+                let first = *ids.first()?;
                 let mut labels = vec![];
                 for id in ids {
-                    used.insert(*id);
+                    groups.entry(*id).or_default();
                     *id = block.line(*id)?.source.segment_id;
                     labels.push(id.to_string());
                 }
-                writeln!(message, "[{}] {kind} {text}", labels.join(",")).ok()
+                let row = format!("[{}] {kind} {text}", labels.join(","));
+                writeln!(message, "{row}").ok()?;
+                if labels.len() == 1 {
+                    let (claims, has_original) = groups.get_mut(&first)?;
+                    let verbatim = text == block.line(first)?.text;
+                    *has_original |= verbatim;
+                    let tag = if verbatim { "原文·" } else { "" };
+                    write!(claims, "｜{tag}{kind} {text}").ok()
+                } else {
+                    // Keep every cited ID on claims spanning multiple sources.
+                    writeln!(multi_source, "{row}").ok()
+                }
             })?;
-            for id in used {
+            for (id, (claims, has_original)) in groups {
                 let line = block.line(id)?;
                 *fragments.entry(line.source.segment_id).or_default() += 1;
                 let excerpt: String = line.text.chars().take(64).collect();
@@ -73,18 +89,24 @@ impl<'a> NoteAssembly<'a> {
                     ""
                 };
                 let mark = if line.marks_ms.is_empty() { "" } else { "★" };
-                writeln!(
-                    message,
-                    "[{}] {:?} {mark}{} 原文 {excerpt}{suffix}",
+                let source = format!(
+                    "[{}] {:?} {mark}{}",
                     line.source.segment_id,
                     line.chars,
                     line.speaker.as_deref().unwrap_or("")
-                )
-                .ok()?;
+                );
+                writeln!(message, "{source} 原文 {excerpt}{suffix}").ok()?;
+                grouped.push_str(&source);
+                if !has_original {
+                    write!(grouped, " 原文 {excerpt}{suffix}").ok()?;
+                }
+                writeln!(grouped, "{claims}").ok()?;
             }
+            grouped.push_str(&multi_source);
             for item in part.review_items {
                 let item = remap_review(block, &item)?;
                 writeln!(message, "待核实 {item}").ok()?;
+                writeln!(grouped, "待核实 {item}").ok()?;
                 local.review_items.push(item);
             }
 
@@ -114,6 +136,7 @@ impl<'a> NoteAssembly<'a> {
             spine,
             local,
             message,
+            grouped,
             fragments,
         })
     }
@@ -122,7 +145,10 @@ impl<'a> NoteAssembly<'a> {
     /// evidence to meet the caller's character budget. On overflow use `finish(None)`.
     #[must_use]
     pub fn prompt(&self, max_chars: usize) -> Option<String> {
-        (self.message.chars().count() <= max_chars).then(|| self.message.clone())
+        [&self.message, &self.grouped]
+            .into_iter()
+            .find(|s| s.chars().count() <= max_chars)
+            .cloned()
     }
 
     /// Validate the final model response against the original spine. A failed or skipped

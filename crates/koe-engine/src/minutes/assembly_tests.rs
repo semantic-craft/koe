@@ -74,6 +74,50 @@ fn same_local_numbers_carry_a_change_of_mind_through_the_final_edit() {
 }
 
 #[test]
+fn tight_budget_groups_local_evidence_without_losing_the_last_correction() {
+    let last = format!("{}取消跳读，改为从头读", "我再想想".repeat(18));
+    let rec = recording(&[
+        (5, "跳读末章"),
+        (26, "定义在哪里？"),
+        (27, "第一章有定义"),
+        (50, &last),
+    ]);
+    let mut parts = blocks(&rec, 200);
+    parts[1].lines[0].marks_ms.push(26 * 60_000);
+    let mut drafts = [
+        extract(&parts[0], "actions"),
+        extract(&parts[1], "questions"),
+        extract(&parts[2], "decisions"),
+    ];
+    drafts[1].topics[0].citations.extend(SegmentId::new(2));
+    drafts[1].review_items.push("重听 S2".into());
+    let Some(edit) = NoteAssembly::new(&rec, 7, &parts, &drafts) else {
+        panic!("valid edit")
+    };
+    let full = edit.prompt(24_000).unwrap_or_default();
+    let size = full.chars().count();
+    assert!(full.contains("[S1] 当时行动 跳读末章"));
+    assert_eq!(edit.prompt(size).as_ref(), Some(&full));
+    let compact = edit
+        .prompt(size - 1)
+        .unwrap_or_else(|| panic!("shared sources fit"));
+    assert!(compact.chars().count() < size);
+    assert!(compact.contains("[S1]") && compact.contains("当时行动 跳读末章"));
+    assert!(compact.contains("[S2,S3] 主题") && compact.contains("问题 定义在哪里？"));
+    assert!(compact.contains("★") && compact.contains("第一章有定义"));
+    assert!(compact.contains("待核实 重听 S3"));
+    assert!(compact.contains("[S4]") && compact.contains(&format!("当时决定 {last}")));
+    assert!(edit.prompt(compact.chars().count() - 1).is_none());
+    let fallback = edit.finish(None);
+    assert!(fallback.actions.is_empty() && fallback.decisions.is_empty());
+    assert!(fallback
+        .review_items
+        .iter()
+        .any(|s| s.contains("未完成整篇")));
+    assert_eq!(fallback.questions[0].citations[0].ordinal(), 2);
+}
+
+#[test]
 fn three_questions_survive_an_hour_without_a_final_request() {
     let rec = recording(&[
         (0, "预算谁负责？"),
@@ -147,6 +191,13 @@ fn one_reference_to_a_split_sentence_does_not_cover_both_parts() {
     let Some(edit) = NoteAssembly::new(&rec, 7, &parts, &drafts) else {
         panic!("valid edit")
     };
+    let full = edit.prompt(1_000).unwrap_or_default();
+    let grouped = edit.prompt(full.chars().count() - 1).unwrap_or_default();
+    let mut rows = grouped.lines().filter(|s| s.starts_with("[S1]"));
+    let first = rows.next().unwrap_or_default();
+    let second = rows.next().unwrap_or_default();
+    assert!(first.contains("0..3") && first.contains("问题 讨论甲"));
+    assert!(second.contains("3..6") && second.contains("问题 讨论乙"));
     let raw = r#"{"schemaVersion":2,"title":"讨论甲","overview":"讨论甲","topics":[{"text":"讨论甲","sources":["S1"]}]}"#;
     let note = edit.finish(Some(raw));
     assert_eq!(
