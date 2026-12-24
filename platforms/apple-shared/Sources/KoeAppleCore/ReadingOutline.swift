@@ -17,8 +17,21 @@ extension RecordDetailSnapshot {
         minutesStale ? nil : structuredMinutes
     }
 
+    public var showsEmptyMinutes: Bool {
+        !minutesStale && summary.isEmpty && structuredMinutes == nil && shortOriginal == nil
+    }
+
+    public var visibleChapters: [SummaryChapterSnapshot] {
+        guard let minutes = currentMinutes else { return [] }
+        if mode == "quick_note", segments.count == 1, minutes.topics.count <= 1, minutes.chapters.count == 1 {
+            return []
+        }
+        return minutes.chapters
+    }
+
     public var visibleSummary: [SummarySnapshot] {
-        currentMinutes == nil ? summary : summary.filter { $0.imported == true }
+        if minutesStale || structuredMinutes != nil { return summary.filter { $0.imported == true } }
+        return summary
     }
 
     public var shortOriginal: String? {
@@ -115,7 +128,10 @@ extension RecordSnapshot {
 
 extension QuickNoteCardSnapshot {
     public var listPreview: String? {
-        if !minutesStale, let summary = summaryPreview?.noteText ?? gist?.noteText { return summary }
+        if !minutesStale, let summary = summaryPreview?.noteText ?? gist?.noteText,
+           summary.sentenceKey != title.sentenceKey {
+            return summary
+        }
         return segments.lazy.compactMap { $0.text.noteText }.first?.originalExcerpt
     }
 

@@ -80,7 +80,8 @@ struct IOSRecordDetailView: View {
                             case .summary:
                                 summarySection(detail, slice: slice)
                             case .transcript:
-                                if let chapters = detail.currentMinutes?.chapters, chapters.count > 1 {
+                                let chapters = detail.visibleChapters
+                                if !chapters.isEmpty {
                                     IOSCard {
                                         VStack(alignment: .leading, spacing: 8) {
                                             Text("章节").font(.headline)
@@ -286,7 +287,7 @@ struct IOSRecordDetailView: View {
                     .foregroundStyle(IOSColors.textPrimary)
                 }
             }
-        } else if sections.isEmpty {
+        } else if detail.showsEmptyMinutes {
             IOSEmptyState(
                 icon: "doc.plaintext",
                 title: "暂无纪要摘要",

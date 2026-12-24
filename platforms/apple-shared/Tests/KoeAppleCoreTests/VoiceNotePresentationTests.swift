@@ -94,3 +94,72 @@ private func voiceCard(
     let citation = try #require(note.currentMinutes?.sections(recordTitle: note.title).first?.points.first?.citations.first)
     #expect(note.transcriptSource(citation)?.quote == "订书。")
 }
+
+private func voiceDetail(
+    mode: String = "quick_note", segmentCount: Int = 1,
+    stale: Bool = false, summary: [SummarySnapshot] = []
+) -> RecordDetailSnapshot {
+    RecordDetailSnapshot(
+        id: "note", title: "采购", createdAtEpochSec: 0, durationMs: 0, source: "导入", status: "完成",
+        mode: mode,
+        segments: (0..<segmentCount).map { index in
+            SegmentSnapshot(id: "s\(index)", text: "订书。", startMs: 0, endMs: 0, timed: false)
+        },
+        summary: summary, highlights: [], minutesStale: stale
+    )
+}
+
+@Test func voiceStaleMinutesWithClearedSummaryNeverShowInitialEmptyState() {
+    #expect(voiceDetail(segmentCount: 2).showsEmptyMinutes)
+    #expect(!voiceDetail(segmentCount: 2, stale: true).showsEmptyMinutes)
+    #expect(!voiceDetail(mode: "meeting", stale: true).showsEmptyMinutes)
+    #expect(voiceDetail(stale: true).shortOriginal == "订书。")
+}
+
+@Test func voiceStaleLegacySummaryPreservesOnlyImportedText() {
+    let legacy = SummarySnapshot(title: "概览", text: "旧结论", sources: [])
+    var generated = SummarySnapshot(title: "决策", text: "旧决策", sources: [])
+    generated.imported = false
+    var imported = SummarySnapshot(title: "手记", text: "手写原文", sources: [])
+    imported.imported = true
+    let sections = [legacy, generated, imported]
+    #expect(voiceDetail(summary: sections).visibleSummary == sections)
+    #expect(voiceDetail(stale: true, summary: sections).visibleSummary == [imported])
+    #expect(voiceDetail(stale: true, summary: [legacy]).shortOriginal == "订书。")
+}
+
+@Test func voiceSingleChapterKeepsItsSourceExceptForShortSingleTopicNotes() {
+    let chapter = SummaryChapterSnapshot(title: "采购", startMs: 0, segmentId: "s0")
+    let topics = ["订书", "取件"].map {
+        StructuredTopicSnapshot(title: $0, summary: "", citations: ["s0"], points: [])
+    }
+    func minutes(topicCount: Int) -> StructuredMinutesSnapshot {
+        StructuredMinutesSnapshot(
+            title: "采购", overview: "", chapters: [chapter], topics: Array(topics.prefix(topicCount)),
+            decisions: [], actions: [], questions: []
+        )
+    }
+    var detail = voiceDetail()
+    detail.structuredMinutes = minutes(topicCount: 1)
+    #expect(detail.visibleChapters.isEmpty)
+    detail.structuredMinutes = minutes(topicCount: 2)
+    #expect(detail.visibleChapters == [chapter])
+    for var longer in [voiceDetail(mode: "meeting"), voiceDetail(segmentCount: 2)] {
+        longer.structuredMinutes = minutes(topicCount: 1)
+        #expect(longer.visibleChapters == [chapter])
+        longer.structuredMinutes = minutes(topicCount: 2)
+        #expect(longer.visibleChapters == [chapter])
+        #expect(longer.transcriptSource(chapter.segmentId)?.quote == "订书。")
+    }
+    var stale = voiceDetail(mode: "meeting", stale: true)
+    stale.structuredMinutes = minutes(topicCount: 2)
+    #expect(stale.visibleChapters.isEmpty)
+}
+
+@Test func voiceCardDoesNotReintroduceTitleWhenRustOmitsPreview() throws {
+    for gist in ["手改标题", " 手改标题。 "] {
+        let card = try voiceCard(preview: nil, gist: gist)
+        #expect(card.listPreview == "原话 · 明天订书。")
+    }
+    #expect(try voiceCard(preview: nil, gist: "手改标题续篇").listPreview == "手改标题续篇")
+}
