@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod assembly;
 mod codec;
 mod grounding;
 mod json;
@@ -12,6 +13,7 @@ mod prompt;
 #[cfg(test)]
 mod tests;
 
+pub use assembly::NoteAssembly;
 pub use codec::{
     encode_meeting_minutes_json, parse_meeting_minutes_json, parse_persisted_meeting_minutes_json,
 };
