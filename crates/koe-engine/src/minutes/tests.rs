@@ -528,3 +528,69 @@ fn speculative_clause_does_not_cancel_a_separate_commitment() {
         ["查故障", "提前提交", "分析可能推迟的原因", "修改标题"]
     );
 }
+
+#[test]
+fn published_commitment_survives_effort_qualifier() {
+    let spine = source_spine(&["我会尽一切可能联系客户，也许可以改版，我先准备清单。"]);
+    let raw = r#"{
+        "topics":[],"title":"跟进计划","overview":"先准备清单。",
+        "actions":[{"text":"联系客户","sources":["S1"]},{"text":"改版","sources":["S1"]},
+                   {"text":"准备清单","sources":["S1"]}]
+    }"#;
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert_eq!(
+        note.actions
+            .iter()
+            .map(|a| a.claim.as_str())
+            .collect::<Vec<_>>(),
+        ["联系客户", "准备清单"]
+    );
+    assert_eq!(note.review_items, ["S1：也许可以改版"]);
+}
+
+#[test]
+fn published_consensus_needs_more_than_a_personal_suggestion() {
+    let spine = source_spine(&["我建议定期复盘。"]);
+    let raw = r#"{
+        "title":"大家一致同意定期复盘","overview":"大家一致同意定期复盘。",
+        "topics":[{"text":"大家一致同意定期复盘","summary":"大家一致同意定期复盘。",
+                   "sources":["S1"],"points":[{"text":"大家一致同意定期复盘","sources":["S1"]}]}],
+        "decisions":[{"text":"大家一致同意定期复盘","sources":["S1"]}]
+    }"#;
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert!(note.decisions.is_empty(), "{note:?}");
+    assert_eq!(note.title, "我建议定期复盘");
+    assert_eq!(note.overview, "我建议定期复盘。");
+    assert_eq!(note.topics[0].title, "我建议定期复盘");
+    assert_eq!(note.topics[0].summary, "我建议定期复盘。");
+    assert_eq!(note.topics[0].points[0].claim, "我建议定期复盘");
+    assert_eq!(note.topics[0].points[0].speaker, None);
+    assert_eq!(note.review_items, ["S1：我建议定期复盘"]);
+}
+
+#[test]
+fn published_outcome_follows_explicit_reply_without_reassigning_speakers() {
+    let raw = r#"{
+        "title":"大家一致同意分批交付","overview":"大家一致同意分批交付。",
+        "topics":[{"text":"交付","sources":["S1","S2"],
+                   "points":[{"text":"大家一致同意分批交付","speaker":"AI","sources":["S1"]},
+                             {"text":"待核对交付方式","speaker":"说话人 2","sources":["S2"]}]}],
+        "decisions":[{"text":"分批交付","sources":["S3","S2","S1"]}]
+    }"#;
+    let consent = "大家一致同意分批交付";
+    let rejection = "我不同意分批交付";
+    for (earlier, reply) in [(rejection, consent), (consent, rejection)] {
+        let mut spine = source_spine(&["我建议分批交付。", earlier, reply]);
+        let ids = spine.segment_ids();
+        spine.set_speaker(ids[0], Some("AI".into()));
+        spine.set_speaker(ids[1], Some("说话人 2".into()));
+        let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+        assert_eq!(!note.decisions.is_empty(), reply == consent);
+        assert_eq!(note.title, reply);
+        assert_eq!(note.overview, format!("{reply}。"));
+        let points = &note.topics[0].points;
+        assert_eq!(points[0].claim, "我建议分批交付");
+        assert_eq!(points[0].speaker.as_deref(), Some("AI"));
+        assert_eq!(points[1].speaker.as_deref(), Some("说话人 2"));
+    }
+}

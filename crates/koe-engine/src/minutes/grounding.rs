@@ -588,7 +588,7 @@ const CLAUSE_BREAKS: &[char] = &['。', '，', '；', '！', '？', ',', ';', '!
 
 fn tentative_source<'a>(
     claim: &str,
-    outcome: bool,
+    headings: Option<[&str; 2]>,
     ids: &[SegmentId],
     spine: &'a UtteranceSpine,
 ) -> Option<(SegmentId, &'a str)> {
@@ -598,47 +598,73 @@ fn tentative_source<'a>(
         .find_map(|marker| claim.split_once(marker));
     let (subject, predicate) = match explicit {
         Some(parts) => parts,
-        None if outcome => ("", claim),
+        None if headings.is_some() => ("", claim),
         None => return None,
     };
     // A single character is too ambiguous to match an action.
     predicate.chars().nth(1)?;
 
+    // A collective declaration can be an upgrade of one person's proposal.
+    // Do not drop arbitrary subjects (including negations) from the draft.
+    let collective =
+        matches!(subject, "大家" | "我们") && claim.strip_prefix(subject)?.starts_with("一致同意");
+    // A shortened declaration can omit the subject of the same full
+    // declaration in the title or overview. Never guess one from a suffix.
+    let implied = headings
+        .filter(|_| explicit.is_some() && subject.is_empty())
+        .into_iter()
+        .flatten()
+        .flat_map(|s| s.split(CLAUSE_BREAKS))
+        .filter_map(|part| part.trim().strip_suffix(claim))
+        .find(|noun| !noun.is_empty());
     let mut tentative = None;
+    let mut reply = None;
     for &id in ids {
         let source = &spine.get(id)?.text;
         for clause in source.split(CLAUSE_BREAKS).map(str::trim) {
             let Some(prefix) = clause.strip_suffix(predicate) else {
                 continue;
             };
-            // Treat a standalone suggestion differently from acting on advice
-            // ("按建议修改"). Likewise, "尽可能" can qualify a firm commitment.
-            let Some(speaker) = ["可能会", "可能", "也许可以", "也许", "或许可以", "或许"]
-                .iter()
-                .find_map(|marker| prefix.strip_suffix(marker))
-                .or_else(|| {
-                    matches!(prefix, "建议" | "我建议").then(|| prefix.trim_end_matches("建议"))
-                })
-            else {
-                // A separate cited clause supports the same step without the hedge.
-                return None;
+            // Only compare whole prefixes. A modal embedded in a commitment
+            // or a phrase such as "按建议" is not a proposal.
+            let lead = if collective {
+                prefix
+            } else {
+                let rest = prefix.strip_prefix(subject)?;
+                implied.and_then(|s| rest.strip_prefix(s)).unwrap_or(rest)
             };
-            if speaker.ends_with('尽') || (!subject.is_empty() && speaker != subject) {
-                return None;
+            let marker = lead
+                .strip_prefix("我们")
+                .or_else(|| lead.strip_prefix("大家"))
+                .or_else(|| lead.strip_prefix('我'))
+                .unwrap_or(lead);
+            if matches!(
+                marker,
+                "建议" | "可能会" | "可能" | "也许可以" | "也许" | "或许可以" | "或许"
+            ) {
+                tentative = Some((id, clause));
+            } else if reply.is_none_or(|(previous, _)| id >= previous) {
+                // Citation order is model supplied. Follow transcript order for
+                // an explicit rejection or a later commitment to the same step.
+                let refused = marker == "不同意";
+                reply = Some((id, refused.then_some(clause)));
             }
-            tentative = Some((id, clause));
         }
     }
-    tentative
+    match reply {
+        Some((id, refusal)) => refusal.map(|text| (id, text)),
+        None => tentative,
+    }
 }
 
 // Run on generated drafts only. Never mutate saved minutes or confirmed actions.
 pub(super) fn review_tentative_outcomes(minutes: &mut MeetingMinutes, spine: &UtteranceSpine) {
     let mut review = std::collections::BTreeSet::new();
+    let headings = [minutes.title.as_str(), minutes.overview.as_str()];
     for items in [&mut minutes.decisions, &mut minutes.actions] {
         items.retain(|point| {
             if let Some((id, source)) =
-                tentative_source(&point.claim, true, &point.citations, spine)
+                tentative_source(&point.claim, Some(headings), &point.citations, spine)
             {
                 review.insert(format!("{id}：{source}"));
                 return false;
@@ -654,7 +680,7 @@ pub(super) fn review_tentative_outcomes(minutes: &mut MeetingMinutes, spine: &Ut
         }
         let mut restored = String::with_capacity(text.len());
         for part in text.split_inclusive(CLAUSE_BREAKS) {
-            if let Some((id, source)) = tentative_source(part, false, ids, spine) {
+            if let Some((id, source)) = tentative_source(part, None, ids, spine) {
                 let claim = part.trim().trim_end_matches(CLAUSE_BREAKS);
                 restored.push_str(&part.replacen(claim, source, 1));
                 review.insert(format!("{id}：{source}"));
