@@ -214,10 +214,16 @@ public struct QuickNoteWorkspaceView: View {
                                     .foregroundStyle(AppColors.textSecondary)
                                     .lineLimit(2)
                             }
-                            Text("\(card.listTime) · \(card.source) · \(card.status)")
-                                .font(.system(size: AppFontSizes.xs))
-                                .foregroundStyle(AppColors.textMuted)
-                                .monospacedDigit()
+                            ViewThatFits(in: .horizontal) {
+                                Text("\(card.listTime) · \(card.source) · \(card.status)")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(card.listTime)
+                                    Text("\(card.source) · \(card.status)")
+                                }
+                            }
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.textMuted)
+                            .monospacedDigit()
                         }
                         .padding(AppSpacing.md)
                         .frame(width: 260, alignment: .leading)
