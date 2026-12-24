@@ -1116,3 +1116,5 @@ pub(super) fn validate_persisted_project(
         }
     }
 }
+
+mod voice_note;
