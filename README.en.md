@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="docs/releases/v2.8.5.md"><img alt="v2.8.5" src="https://img.shields.io/badge/release-v2.8.5-1f6f54?style=flat-square"></a>
+  <a href="docs/releases/v2.9.0.md"><img alt="v2.9.0" src="https://img.shields.io/badge/release-v2.9.0-1f6f54?style=flat-square"></a>
   <img alt="Rust 2021" src="https://img.shields.io/badge/Rust-2021-000000?style=flat-square&logo=rust&logoColor=white">
   <img alt="SwiftUI Native" src="https://img.shields.io/badge/SwiftUI-Native-F05138?style=flat-square&logo=swift&logoColor=white">
   <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-000000?style=flat-square&logo=apple&logoColor=white">
@@ -94,6 +94,10 @@ cargo run --package koe-cli -- doctor --replay diagnostics.json
 
 ## Build and install
 
+> **Before upgrading to 2.9.0**
+>
+> Koe migrates your local library from v1 to v2. Older builds that only support v1 will refuse to open it. To roll back, use a build that supports v2.
+
 The desktop build requires macOS 14+ (macOS 14.2+ for dual-lane CoreAudio system audio capture; macOS 26+ for Apple `SpeechAnalyzer`), Xcode Command Line Tools (Swift 5.10+), Rust 1.85+, and CMake. Static `libopus 1.5.2` compiles from pinned source with no system `libopus` dependency.
 
 ```bash
@@ -122,7 +126,7 @@ Koe follows a four-layer dependency direction. C ABI `KOE_HOST_API_VERSION = 2` 
 | Layer 3 · Runtime & Host API | [koe-runtime](crates/koe-runtime/), [koe-host-api](crates/koe-host-api/) | Session orchestration, `RequestKey` transactions, binary PCM FFI fast path, immutable `generation` snapshots, and `.koe/koe.sock` local RPC |
 | Layer 4 · Native Hosts & CLI | [apple-shared](platforms/apple-shared/), [macOS](platforms/macos/), [iOS](platforms/ios/), [Android](platforms/android/), [koe-cli](crates/koe-cli/) | UI-free `KoeAppleCore` on both Apple hosts, macOS `KoeMacUI`, iOS `KoeiOSApp`, and Android Compose/JNI. Hosts own system I/O, and CLI/MCP use the same workspace contract |
 
-Further reading: [Architecture & State Ownership](docs/ARCHITECTURE.md) · [D3200 Protocol Notes](PROTOCOL.md) · [Mode Workspaces](docs/mode-workspaces.md) · [v2.8.5 Release Notes](docs/releases/v2.8.5.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md).
+Further reading: [Architecture & State Ownership](docs/ARCHITECTURE.md) · [D3200 Protocol Notes](PROTOCOL.md) · [Mode Workspaces](docs/mode-workspaces.md) · [v2.9.0 Release Notes](docs/releases/v2.9.0.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md).
 
 ## Open-source acknowledgements
 
@@ -144,9 +148,9 @@ Koe combines ideas from open-source voice and wearable projects into an independ
 
 | Status | Scope |
 | --- | --- |
-| **Release prep (`v2.8.5` build `23`)** | Tri-platform metadata locked to `v2.8.5` (build `23`); notarized macOS Apple Silicon bundle, RSA-4096 signed Android `arm64-v8a` APK, and iOS TestFlight build `23` publish upon release (latest published tri-platform build at [v2.8.4](docs/releases/v2.8.4.md)). See the [release notes](docs/releases/v2.8.5.md). |
+| **[v2.9.0 (build 24)](docs/releases/v2.9.0.md)** | On macOS, iOS, and Android, Quick Notes keep their titles and key points. A standard recording stays in one note even if it spans several files. Browse by topic, review changes of mind and open questions, and follow citations back to the recording. Distribution channels are GitHub Releases for Mac and Android and TestFlight for iOS. |
 | **Mainline implementation and automation evidence** | Three native hosts, CLI/MCP, and redacted diagnostics. See [progress](progress/) for iOS simulator, Android emulator, and automated test evidence. |
-| **Physical device acceptance (`ready-for-human`)** | Consolidated into rolling hardware issue [#915](https://github.com/semantic-craft/koe/issues/915) paired with the read-only `scripts/koe-accept.py` probe. See the [roadmap](ROADMAP.md) for cross-device sync, screen capture, and dynamic segmentation. |
+| **Pending real-world checks** | Recordings, playback, and model quality are tracked separately for [Quick Notes #966](https://github.com/semantic-craft/koe/issues/966) and [long recordings #968](https://github.com/semantic-craft/koe/issues/968). [#915](https://github.com/semantic-craft/koe/issues/915) tracks D3200 connectivity and file transfers on physical devices. |
 
 ## License
 
