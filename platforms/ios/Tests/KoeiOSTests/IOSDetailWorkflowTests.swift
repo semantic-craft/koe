@@ -75,6 +75,7 @@ final class IOSDetailWorkflowTests: XCTestCase {
         let third = SourceSnapshot(recordId: "first", title: "会谈", segment: repeated)
         let all = targets + IOSVoiceHighlight.entries(source: third, segment: repeated)
         XCTAssertEqual(Set(all.map(\.id)).count, 4)
+        XCTAssertEqual(all.map(\.tag), ["S3", "S3-1", "S4", "S4-1"])
     }
 
     func testTimedChipAndCardOpenSilentlyAndRepeatedTapRecenters() async throws {

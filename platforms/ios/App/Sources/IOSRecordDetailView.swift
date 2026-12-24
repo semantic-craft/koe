@@ -17,7 +17,7 @@ struct IOSVoiceHighlight: Identifiable {
     let timed: Bool
 
     var id: String { "\(source.id)-\(occurrence)" }
-    var tag: String { markMs == nil ? globalId : "\(globalId)-\(occurrence)" }
+    var tag: String { occurrence == 0 ? globalId : "\(globalId)-\(occurrence)" }
     var label: String {
         if let markMs { return "手动标记 \(TimeLabel.duration(markMs))" }
         return timed ? TimeLabel.duration(source.startMs) : "原话"
