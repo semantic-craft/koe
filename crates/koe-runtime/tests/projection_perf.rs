@@ -351,7 +351,28 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         &mut rt,
         json!({"type":"select_record","recordId":"meeting"}),
     );
-    let state = snapshot(&rt);
+
+    // Only the "note" card has minutes. Require explicit nulls on the other
+    // cards before comparing the historical snapshots.
+    let snapshot_with_legacy_cards = |rt: &KoeRuntime| {
+        let mut state = snapshot(rt);
+        let cards = &mut state["workspaces"]["quickNote"]["cards"];
+        for card in cards.as_array_mut().unwrap() {
+            let expected = if card["id"] == "note" {
+                json!("安排交付")
+            } else {
+                Value::Null
+            };
+            assert_eq!(
+                card.as_object_mut().unwrap().remove("summaryPreview"),
+                Some(expected),
+                "quick note {}",
+                card["id"]
+            );
+        }
+        state
+    };
+    let state = snapshot_with_legacy_cards(&rt);
     let workspaces = &state["workspaces"];
     assert_eq!(workspaces["quickNote"]["selectedRecordId"], "note");
     assert_eq!(
@@ -565,7 +586,7 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         json!({"type":"select_all_day_date","date":yesterday}),
     );
     send(&mut rt, json!({"type":"trash_record","recordId":"trash"}));
-    let state = snapshot(&rt);
+    let state = snapshot_with_legacy_cards(&rt);
     assert_eq!(
         state["workspaces"]["allDay"]["spans"][0]["primaryRecordId"],
         "day-yesterday"
@@ -598,7 +619,7 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         json!({"type":"select_record","recordId":"missing"}),
         NOW,
     );
-    let error_state = snapshot(&rt);
+    let error_state = snapshot_with_legacy_cards(&rt);
     assert!(error_state["error"].is_string());
     assert_eq!(
         snapshot_digest(strip_post_v2_additions(
