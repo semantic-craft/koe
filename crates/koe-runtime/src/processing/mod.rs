@@ -5,6 +5,7 @@ pub mod credentials;
 pub(crate) mod daily_rollup;
 mod dual_lane;
 mod provider_settings;
+mod voice_note;
 
 pub(crate) use app_update::AppUpdateDto;
 pub(crate) use provider_settings::ConfigureProviderParams;
