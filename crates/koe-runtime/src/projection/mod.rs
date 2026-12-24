@@ -1084,12 +1084,14 @@ impl KoeRuntime {
                 || header.is_analysis_no_speech()
                 || (header.is_analysis_idle() && header.next_track_window_ms().is_some()));
         RecordDetailDto {
-            input_version: read.and_then(|_| {
+            input_version: if whole_entry && self.store.voice_note_entry_id(header.id()).is_some() {
                 self.store
                     .voice_note_input_version(self.entry_id(header.id()))
                     .ok()
                     .flatten()
-            }),
+            } else {
+                (!aggregate.bookmarks.is_empty()).then_some(record.content_revision)
+            },
             id: header.id(),
             title: header.title(),
             created_at_epoch_sec: header.created_at_epoch_sec(),

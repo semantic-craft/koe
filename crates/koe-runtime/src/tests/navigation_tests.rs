@@ -311,3 +311,98 @@ fn bean_meeting_stamps_record_mode() {
         RecordMode::Meeting
     );
 }
+
+#[test]
+fn voice_source_follows_the_physical_file_and_note_sentence_in_both_directions() {
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let members = VoiceNoteMembers::new(
+        "batch".into(),
+        110_000,
+        vec![
+            VoiceNoteMember {
+                record_id: "head".into(),
+                start_ms: 0,
+                end_ms: 105_000,
+                file_offset_ms: 0,
+            },
+            VoiceNoteMember {
+                record_id: "tail".into(),
+                start_ms: 105_000,
+                end_ms: 110_000,
+                file_offset_ms: 500,
+            },
+        ],
+        vec![500, 107_000, 109_000],
+    );
+    runtime
+        .store
+        .transact_voice_note(&["head", "tail"], members, |w| {
+            for (id, duration) in [("head", 105_000), ("tail", 5000)] {
+                w.insert_record(id.into(), id.into(), RecordOrigin::Bean, 7, common::NOW, duration)?;
+                w.set_record_mode(id, RecordMode::QuickNote)?;
+                w.append_transcript(id, id, 200, 4900, "manual")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut audio = koe_engine::wav::OpusWave::wav_header_with_rate(192_000, 16_000).to_vec();
+    audio.extend(vec![0; 192_000]);
+    recording_assets::save_audio(&dir.0, "tail", &audio).unwrap();
+    let selected = command(&mut runtime, json!({"type":"select_record","recordId":"tail"}));
+    let version = selected["detail"]["inputVersion"].as_u64().unwrap();
+    let play = json!({"type":"playback","isPlaying":true});
+    assert_eq!(command(&mut runtime, play.clone())["playback"]["isPlaying"], true);
+    let legacy = json!({"type":"open_source","recordId":"tail","segmentId":"S1"});
+    let source = command(&mut runtime, legacy);
+    assert_eq!(source["focusSegmentId"], "S2");
+    assert_eq!(source["playback"]["positionMs"], 700);
+    assert_eq!(source["playback"]["isPlaying"], false);
+    command(&mut runtime, json!({"type":"back"}));
+    let mark = |ms, input| json!({
+        "type":"open_voice_source","recordId":"tail","segmentId":"S1",
+        "inputVersion":input,"markMs":ms
+    });
+    for invalid in [mark(107_000, version + 1), mark(500, version), mark(108_000, version)] {
+        let result = command(&mut runtime, invalid);
+        assert!(!result["error"].is_null());
+        assert!(result["focusSegmentId"].is_null());
+    }
+    for (ms, position) in [(107_000, 2500), (109_000, 4500)] {
+        let opened = command(&mut runtime, mark(ms, version));
+        assert!(opened["error"].is_null(), "{}", opened["error"]);
+        assert_eq!(opened["focusSegmentId"], "S2");
+        assert_eq!(opened["playback"]["isPlaying"], false);
+        let playing = command(&mut runtime, play.clone());
+        assert_eq!(playing["playback"]["recordId"], "tail");
+        assert_eq!(playing["playback"]["positionMs"], position);
+        assert_eq!(playing["playback"]["isPlaying"], true);
+        let back = command(&mut runtime, json!({"type":"back"}));
+        assert_eq!(back["selectedRecordId"], "tail");
+        assert!(back["focusSegmentId"].is_null());
+        assert_eq!(back["playback"]["isPlaying"], false);
+    }
+    let missing = command(&mut runtime, json!({"type":"open_source","recordId":"head","segmentId":"S1"}));
+    assert_eq!(missing["focusSegmentId"], "S1");
+    let unavailable = command(&mut runtime, play);
+    assert!(!unavailable["error"].is_null());
+    assert_eq!(unavailable["playback"]["isPlaying"], false);
+}
+
+#[test]
+fn untimed_source_can_be_read_but_never_plays_from_zero() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let note = command(&mut runtime, json!({"type":"create_note","title":"text","text":"untimed"}));
+    let id = note["selectedRecordId"].as_str().unwrap();
+    let mut audio = koe_engine::wav::OpusWave::wav_header_with_rate(3200, 16000).to_vec();
+    audio.extend(vec![0; 3200]);
+    recording_assets::save_audio(&dir.0, id, &audio).unwrap();
+    let opened = command(&mut runtime, json!({"type":"open_source","recordId":id,"segmentId":"S1"}));
+    assert_eq!(opened["focusSegmentId"], "S1");
+    assert!(!opened["playback"]["isPlaying"].as_bool().unwrap());
+    let play = command(&mut runtime, json!({"type":"playback","isPlaying":true}));
+    assert!(!play["error"].is_null());
+    assert_eq!(play["playback"]["isPlaying"], false);
+}

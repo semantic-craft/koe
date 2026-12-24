@@ -145,6 +145,80 @@ impl KoeRuntime {
         Ok(())
     }
 
+    /// A sentence is identified by its physical record and local S number. Only
+    /// the reading uses the whole note's S number. Never seek on the note clock.
+    pub(crate) fn open_source(
+        &mut self,
+        source: koe_engine::product::SourceRef,
+        input_version: Option<u64>,
+        mark_ms: Option<u64>,
+    ) -> Result<(), String> {
+        use crate::command::{Location, Page};
+
+        let id = &source.record_id;
+        self.store.resolve_live_source(&source).map_err(|e| e.to_string())?;
+        let record = self.store.record(id).ok_or("录音不存在")?;
+        let stale = "原文已变化，请刷新后重试";
+        let entry = self.store.voice_note_entry_id(id);
+        if let Some(version) = input_version {
+            let current = match entry {
+                Some(key) => self.store.voice_note_input_version(key).map_err(|e| e.to_string())?,
+                None => Some(record.content_revision),
+            };
+            if current != Some(version) {
+                return Err(stale.into());
+            }
+        }
+        let read = match entry {
+            Some(key) => Some(self.store.voice_note_read(key).map_err(|e| e.to_string())?.ok_or(stale)?),
+            None => None,
+        };
+        let (aggregate, focus, marks) = match &read {
+            Some(note) => (
+                &note.aggregate,
+                note.segment_id(&source).ok_or(stale)?,
+                &note.members.marks_ms,
+            ),
+            None => (&record.aggregate, source.segment_id, &record.aggregate.bookmarks),
+        };
+        let line = aggregate.spine.get(focus).ok_or(stale)?;
+        let position = if let Some(ms) = mark_ms {
+            if !marks.contains(&ms)
+                || ms < line.start_ms
+                || ms >= line.end_ms
+            {
+                return Err("该标记不属于这句原文".into());
+            }
+            Some(ms)
+        } else {
+            (line.start_ms < line.end_ms).then_some(line.start_ms)
+        };
+        let position = match (&read, position) {
+            (Some(note), Some(ms)) => {
+                let (file, offset) = note.file_position(ms).ok_or(stale)?;
+                if file != id {
+                    return Err(stale.into());
+                }
+                Some(offset)
+            }
+            _ => position,
+        };
+
+        // Even jumping to another mark in the same sentence cancels the
+        // previous native player request. Decode only on explicit playback.
+        self.go(Location {
+            page: Page::Detail,
+            record: Some(source.record_id),
+            segment: Some(focus.to_string()),
+        });
+        let playback = &mut self.selection.playback;
+        playback.playing = false;
+        playback.missing_source_time = position.is_none();
+        playback.position_ms = position.unwrap_or_default();
+        playback.request_id = playback.request_id.saturating_add(1);
+        Ok(())
+    }
+
     pub(crate) fn seek_playback(&mut self, position_ms: u64) -> Result<(), String> {
         let id = self
             .selection
@@ -156,6 +230,7 @@ impl KoeRuntime {
         record.ensure_live().map_err(|e| e.to_string())?;
         let duration = record.duration_ms();
         self.selection.playback.record = Some(id.clone());
+        self.selection.playback.missing_source_time = false;
         self.selection.playback.position_ms = position_ms.min(duration);
         self.selection.playback.request_id = self.selection.playback.request_id.saturating_add(1);
         let _ = self.ensure_opus_preview(&id);
@@ -169,6 +244,9 @@ impl KoeRuntime {
             }
         }
         if playing {
+            if self.selection.playback.missing_source_time {
+                return Err("这句原文没有时间信息，无法定位回听".into());
+            }
             let asset_to_materialize = self
                 .selected_playback_lane()
                 .and_then(|l| l.wav_path.is_none().then_some(l.asset_id).flatten());

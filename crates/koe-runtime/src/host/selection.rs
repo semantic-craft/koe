@@ -80,7 +80,10 @@ impl WorkspaceSelection {
     }
 
     pub(crate) fn set_location(&mut self, location: Location) {
-        if self.playback.record != location.record {
+        if self.playback.record != location.record
+            || (self.location.segment.is_some() && self.location.segment != location.segment)
+        {
+            self.playback.missing_source_time = false;
             self.playback.record = location.record.clone();
             self.playback.lane = None;
             self.playback.request_id = self.playback.request_id.saturating_add(1);
