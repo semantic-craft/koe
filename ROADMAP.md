@@ -6,13 +6,14 @@ macOS、iOS 与 Android 原生宿主已交付，共用 Rust 领域、服务与�
 
 | 部分 | 范围 |
 | --- | --- |
-| 输入 | **Soundcore Work（D3200）录音豆为主力硬件**：三端 BLE GATT 零配对直连、166 字节精准断点续传、双击书签与 `CustodyReceipt` 落盘删档保护，按时长智能分流（闪记 / 全天），并在 Rust/CLI 层提供 Wi-Fi SoftAP 快传（`koe device wifi-sync`）与 `03.56+` 固件 `0B/8B` 绑定认证（GUI 保持 BLE-first）。**DJI Mic Mini 2S 为兼容扩展**：支持桌面 RX 48 kHz 收音（不碰 Responsay IF0 HID）、macOS/Android/iOS 三端充电仓 USB-C 只读导盘（`stagedReadOnly` 零清卡门禁）、2TX NCC 对齐合轨与详情页 TX1/TX2/备份轨切换回听。另支持 Mac 麦克风 + 系统音频双路、三端麦克风（iOS 中断自动续录与 HFP 规避、Android `PARTIAL_WAKE_LOCK` + BLE `ScanFilter` + 媒体回放避让）、手动文字与 WAV/TXT/Markdown/`.koepack` 导入 |
+| 输入 | **Soundcore Work（D3200）录音豆为主力硬件**：三端 BLE GATT 零配对直连、166 字节精准断点续传、双击书签与 `CustodyReceipt` 落盘删档保护，离线普通录音按次归篇，全天听记按事件归组，并在 Rust/CLI 层提供 Wi-Fi SoftAP 快传（`koe device wifi-sync`）与 `03.56+` 固件 `0B/8B` 绑定认证（GUI 保持 BLE-first）。**DJI Mic Mini 2S 为兼容扩展**：支持桌面 RX 48 kHz 收音（不碰 Responsay IF0 HID）、macOS/Android/iOS 三端充电仓 USB-C 只读导盘（`stagedReadOnly` 零清卡门禁）、2TX NCC 对齐合轨与详情页 TX1/TX2/备份轨切换回听。另支持 Mac 麦克风 + 系统音频双路、三端麦克风（iOS 中断自动续录与 HFP 规避、Android `PARTIAL_WAKE_LOCK` + BLE `ScanFilter` + 媒体回放避让）、手动文字与 WAV/TXT/Markdown/`.koepack` 导入 |
 | 硬件与音频 | 统一收拢至「设置 → 硬件与音频」，优先展示 Soundcore Work 录音豆连接/控制/释放手机与音频保留配额，兼容展示 DJI 自动化导入与精简双向 DUML 控制（零格式化入口）以及本机音频路径 |
 | 转写与模型 | 收拢至「设置 → 转写与模型」，阿里云 DashScope（千问）、DeepSeek 与火山引擎豆包三槽凭据分别由平台安全存储保管并严格隔离端点。云端 ASR 默认 `qwen-audio-3.1-asr-flash-streaming`（热词直注 ASR 阶段并支持云端/本地静音压缩），另有千问文件转写（离线批转写 3 槽并发且绕过静音压缩）、火山引擎豆包语音识别 2.0（含 `doubao-hybrid` 豆包转写 + DeepSeek 分析一键预设与 `2 GiB` 长 WAV 有界分窗续接）、DeepSeek ASR、Apple 本机识别及 macOS Metal 加速离线模型（失败自动回退 CPU），纯静音进入中性 `AnalysisState::NoSpeech` 终态。文字整理与问答默认 `deepseek-flash`，可选 `deepseek-v4-pro` 或自定义 OpenAI 兼容服务 |
 | 处理 | Rust 管理音频与记录归属；共享 SpeechSession 接 Apple、下载模型与云端识别（含 Mac 系统音频「对方」+ 麦克风「我」双路实时与录后批转写、6 dB 双轨串音抑制、静音压缩时间轴回映与长音频有界背压）；全天听记采用平稳滑窗最小噪底自适应 VAD 静音切段（120 秒软窗 + 2 秒静音谷 + 300 秒硬上限），提供三端合并事件子切片直达与校验 `[record_id + S#]` 引用的二阶段当日 AI 回顾（受 `RequestKey` 防重扣费保护） |
 | 首页与导航 | macOS 默认「今天」活首页（顶部捕获条支持一键开始双路会议与记闪记、优先展示录音豆状态、下方直显今日时间轴与待确认行动，支持事后一键「转为会议纪要」）；侧栏精简为 4+1，状态栏提供录音豆/采集实时态、一键开双路会议、记闪记与录音中「标记重点」（`slice_marks`）；记录页支持全文与结构化筛选（说话人/模式/日期区间）并保留工作区入口与深链 |
-| 随心闪记 | 先保存录音，获准后自动转写和整理。三端列表保留记录名，另显本次主题、概览或有标识的原话。可从要点返回原话，已确认事项不随原文修订自动删除 |
-| 记录详情 | 单条记录的千问 Note 级阅读大纲、有据章节导航、三端重点跳播与过期重算提示、原文分段编辑与说话人改名合并、分轨回听、重命名、归档防误删与移到回收站、Markdown 导出 |
+| 随心闪记 | Mac、iOS、Android 先保存录音，获准后自动转写和整理。列表保留记录名，另显本次主题、概览或有标识的原话。短记可从要点直接查原话 |
+| 普通长录 | 一次录音一篇，跨日、分片仍有同一入口。三端按主题读整理稿，按时间查原文，次要话题也能搜到。从引文或每次手动标记可静音定位到原片，再返回整篇。修订后撤下过期结论，保留已确认事项 |
+| 记录详情 | 阅读大纲、有据章节导航、三端重点跳播与过期重算提示、原文分段编辑与说话人改名合并、分轨回听、重命名、归档防误删与移到回收站、Markdown 导出 |
 | 回收站 | 30 天保留期软删除、底部可撤销提示、恢复、单条彻底清除与清空回收站；先提交元数据再清理本机音频 |
 | 待办与记忆 | 候选审核、编辑、忽略、恢复与待办完成；保留真实来源 |
 | 实时纪要 | 独立页面展示本次采集原文与已有 AI 纪要，全天按已完成分段更新，普通会议停录后整理；停止后保持范围，历史转写不会抢占 |
@@ -34,7 +35,7 @@ macOS、iOS 与 Android 原生宿主已交付，共用 Rust 领域、服务与�
 7. **长期资料库。** 已在单一 Rust 工作区契约内落地 SQLite WAL 窄事务、校验型 Ogg/Opus 归档、消除 512 条历史截断的两阶段 FTS5 检索、结构化过滤（说话人/模式/日期区间）与空闲 `FTS5('optimize')` 维护；后续继续按超大规模真实记录库评估向量语义检索与冷热分层，保持领域接口和单一状态所有者。
 8. **移动端真机。** iOS 模拟器和 Android 模拟器已覆盖原生流程。签装升级、后台及锁屏续录与回放、实体录音豆、麦克风、文件选择器和安全存储分别按 [#775](https://github.com/semantic-craft/koe/issues/775) 与 [#777](https://github.com/semantic-craft/koe/issues/777) 验收。
 
-物理录音豆、真实账号和长时间使用的验收单独记录。无硬件或无账号时，不把本地协议测试和服务替身结果写成真机通过。
+三端签名安装、真实录音与回听分别跟踪[短记 #966](https://github.com/semantic-craft/koe/issues/966)和[长录 #968](https://github.com/semantic-craft/koe/issues/968)，实体录音豆见 [#915](https://github.com/semantic-craft/koe/issues/915)。真实模型另做同源盲评。无硬件或无账号时，不把本地协议测试和服务替身结果写成真机通过。
 
 ## 后续产品
 
