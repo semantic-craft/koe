@@ -45,6 +45,8 @@ private struct TranscriptScrollTrigger: Equatable {
 struct RecordDetailView: View {
     let store: HostSessionStore
     @State private var tab = "summary"
+    @State private var returnTab: String?
+    @State private var selectedHighlightID: String?
     @State private var renaming = false
     @State private var titleDraft = ""
     @State private var highlightJumpGeneration: UInt64 = 0
@@ -53,7 +55,7 @@ struct RecordDetailView: View {
     var body: some View {
         let slice = store.recordDetail
         if let detail = slice.detail {
-            let jumpHighlights = Self.deduplicatedHighlights(detail.highlights)
+            let jumpHighlights = VoiceHighlight.targets(in: detail)
             VStack(alignment: .leading, spacing: 0) {
                 heading(detail)
                     .padding(.horizontal, AppSpacing.page)
@@ -61,7 +63,7 @@ struct RecordDetailView: View {
                     .padding(.bottom, AppSpacing.md)
 
                 if !jumpHighlights.isEmpty {
-                    highlightJumpBar(jumpHighlights, focusedSegmentId: slice.focusSegmentId)
+                    highlightJumpBar(jumpHighlights, detail: detail, focusedSegmentId: slice.focusSegmentId)
                         .padding(.horizontal, AppSpacing.page)
                         .padding(.bottom, AppSpacing.md)
                 }
@@ -69,19 +71,32 @@ struct RecordDetailView: View {
                 HStack(spacing: AppSpacing.xl) {
                     tabButton("summary", "纪要")
                     tabButton("transcript", "原文")
-                    tabButton("highlights", "重点 \(detail.highlights.count)")
+                    tabButton("highlights", "重点 \(detail.highlights.count + detail.unalignedMarksMs.count)")
                     Spacer()
+                    if let returnTab {
+                        Button(returnTab == "summary" ? "返回纪要" : "返回重点", systemImage: "arrow.uturn.backward") {
+                            tab = returnTab
+                            self.returnTab = nil
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, AppSpacing.page)
 
                 Divider().overlay(AppColors.border)
 
                 HStack(alignment: .top, spacing: 0) {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            Group {
-                                switch tab {
-                                case "transcript":
+                    ZStack {
+                        // Keep the originating scroll view mounted, including its expanded sections.
+                        if tab == "summary" || returnTab == "summary" {
+                            readingPane("summary") { summary(detail) }
+                        }
+                        if tab == "highlights" || returnTab == "highlights" {
+                            readingPane("highlights") { highlights(detail) }
+                        }
+                        if tab == "transcript" {
+                            ScrollViewReader { proxy in
+                                ScrollView {
                                     TranscriptDetailView(detail: detail, store: store) { segmentId in
                                         proxy.scrollTo(segmentId, anchor: .center)
                                     }
@@ -104,18 +119,14 @@ struct RecordDetailView: View {
                                             proxy.scrollTo(focus, anchor: .center)
                                         }
                                     }
-                                case "highlights":
-                                    VStack(alignment: .leading, spacing: AppSpacing.lg) { highlights(detail) }
-                                default:
-                                    VStack(alignment: .leading, spacing: AppSpacing.lg) { summary(detail) }
+                                    .padding(AppSpacing.page)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
-                            .padding(AppSpacing.page)
-                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .onChange(of: slice.focusSegmentId, initial: true) { _, focus in
-                            if focus != nil { tab = "transcript" }
-                        }
+                    }
+                    .onChange(of: slice.focusSegmentId, initial: true) { _, focus in
+                        if focus != nil { tab = "transcript" }
                     }
 
                     Rectangle().fill(AppColors.border).frame(width: 1)
@@ -132,12 +143,25 @@ struct RecordDetailView: View {
             .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.page)
             .onChange(of: detail.id) { _, _ in
                 renaming = false
+                returnTab = nil
+                selectedHighlightID = nil
                 highlightJumpTargetId = nil
                 tab = store.recordDetail.focusSegmentId == nil ? "summary" : "transcript"
             }
         } else {
             EmptyState(icon: "doc.text", title: "请选择一条记录", detail: "从所有记录或今天的时间线打开。")
         }
+    }
+
+    private func readingPane<Content: View>(_ key: String, @ViewBuilder content: () -> Content) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: AppSpacing.lg, content: content)
+                .padding(AppSpacing.page)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .opacity(tab == key ? 1 : 0)
+        .allowsHitTesting(tab == key)
+        .accessibilityHidden(tab != key)
     }
 
     private func heading(_ detail: RecordDetailSnapshot) -> some View {
@@ -251,7 +275,7 @@ struct RecordDetailView: View {
         }
     }
 
-    private func highlightJumpBar(_ highlights: [SourceSnapshot], focusedSegmentId: String?) -> some View {
+    private func highlightJumpBar(_ highlights: [VoiceHighlight], detail: RecordDetailSnapshot, focusedSegmentId: String?) -> some View {
         HStack(spacing: AppSpacing.sm) {
             HStack(spacing: AppSpacing.xs) {
                 Image(systemName: "star.fill")
@@ -265,10 +289,11 @@ struct RecordDetailView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: AppSpacing.sm) {
-                    ForEach(highlights) { source in
+                    ForEach(highlights) { target in
                         highlightJumpChip(
-                            source,
-                            isFocused: tab == "transcript" && focusedSegmentId == source.segmentId
+                            target, detail: detail,
+                            isFocused: tab == "transcript" && focusedSegmentId == target.segmentID
+                                && (target.markMs == nil || selectedHighlightID == target.id)
                         )
                     }
                 }
@@ -279,13 +304,15 @@ struct RecordDetailView: View {
         .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.highlightBar)
     }
 
-    private func highlightJumpChip(_ source: SourceSnapshot, isFocused: Bool) -> some View {
+    private func highlightJumpChip(_ target: VoiceHighlight, detail: RecordDetailSnapshot, isFocused: Bool) -> some View {
+        let source = target.source
         let preview = Self.highlightPreviewQuote(source.quote)
-        let timeText = TimeLabel.duration(source.startMs)
-        let chipIdentifier = KoeAccessibilityID.RecordDetail.highlightChip(source.segmentId)
+        let timeText = target.time
+        let chipIdentifier = KoeAccessibilityID.RecordDetail.highlightChip(target.segmentID)
+            + (target.occurrence == 0 ? "" : ".\(target.occurrence)")
         let chipLabel = "★ \(timeText) \(preview)"
         return Button {
-            jumpToHighlight(source)
+            jump(target.command(in: detail), segmentID: target.segmentID, highlightID: target.id)
         } label: {
             HStack(spacing: AppSpacing.xs) {
                 Image(systemName: "star.fill")
@@ -313,7 +340,7 @@ struct RecordDetailView: View {
             )
             .background(
                 AccessibilityAnchor(identifier: chipIdentifier, label: chipLabel) {
-                    jumpToHighlight(source)
+                    jump(target.command(in: detail), segmentID: target.segmentID, highlightID: target.id)
                 }
             )
             .contentShape(Rectangle())
@@ -325,11 +352,28 @@ struct RecordDetailView: View {
         .accessibilityValue(isFocused ? "selected" : "unselected")
     }
 
-    private func jumpToHighlight(_ source: SourceSnapshot) {
+    private func jump(_ command: HostCommand, segmentID: String, highlightID: String? = nil) {
+        guard store.sendReturningError(command) == nil,
+              store.recordDetail.focusSegmentId == segmentID else { return }
+        if tab != "transcript" { returnTab = tab }
         tab = "transcript"
-        highlightJumpTargetId = source.segmentId
+        selectedHighlightID = highlightID
+        highlightJumpTargetId = segmentID
         highlightJumpGeneration &+= 1
-        store.send(.openSource(recordId: source.recordId, segmentId: source.segmentId))
+    }
+
+    private func sourceLinks(_ source: SourceSnapshot, in detail: RecordDetailSnapshot) -> some View {
+        let segment = detail.segment(for: source)
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack {
+                SourceLink(source: source, store: store) {
+                    jump(detail.openSourceCommand(for: source), segmentID: segment?.id ?? source.segmentId)
+                }
+                VoiceMarkLinks(marks: segment?.marksMs ?? source.marksMs) { ms in
+                    jump(detail.openSourceCommand(for: source, markMs: ms), segmentID: segment?.id ?? source.segmentId)
+                }
+            }
+        }
     }
 
     nonisolated static func deduplicatedHighlights(_ highlights: [SourceSnapshot]) -> [SourceSnapshot] {
@@ -342,7 +386,10 @@ struct RecordDetailView: View {
 
     private func tabButton(_ key: String, _ title: String) -> some View {
         let active = tab == key
-        return Button { tab = key } label: {
+        return Button {
+            tab = key
+            returnTab = nil
+        } label: {
             VStack(spacing: 8) {
                 Text(title)
                     .font(.system(size: AppFontSizes.sm, weight: active ? .semibold : .regular))
@@ -376,8 +423,8 @@ struct RecordDetailView: View {
                 .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
             }
         } else if let minutes = detail.currentMinutes {
-            ReadingOutline(minutes: minutes, recordTitle: detail.title) { id in
-                if let source = detail.transcriptSource(id) { jumpToHighlight(source) }
+            ReadingOutline(minutes: minutes, detail: detail) { segment, mark in
+                jump(detail.openSourceCommand(for: segment, markMs: mark), segmentID: segment.id)
             }
         } else if detail.showsEmptyMinutes {
             KoeCard {
@@ -405,7 +452,7 @@ struct RecordDetailView: View {
                         .textSelection(.enabled)
                     if !block.sources.isEmpty {
                         VStack(alignment: .leading, spacing: AppSpacing.xs) {
-                            ForEach(block.sources) { source in SourceLink(source: source, store: store) }
+                            ForEach(block.sources) { source in sourceLinks(source, in: detail) }
                         }
                     }
                 }
@@ -422,7 +469,11 @@ struct RecordDetailView: View {
     }
 
     @ViewBuilder private func highlights(_ detail: RecordDetailSnapshot) -> some View {
-        if detail.highlights.isEmpty {
+        if !detail.unalignedMarksMs.isEmpty {
+            Text("未对齐原文的标记  " + detail.unalignedMarksMs.map(TimeLabel.duration).joined(separator: " · "))
+                .font(.callout).monospacedDigit().foregroundStyle(AppColors.textSecondary)
+        }
+        if detail.highlights.isEmpty && detail.unalignedMarksMs.isEmpty {
             EmptyState(icon: "bookmark", title: "还没有标记重点", detail: "在原文中标记值得再次回看的段落。")
         }
         ForEach(detail.highlights) { source in
@@ -432,7 +483,7 @@ struct RecordDetailView: View {
                         .font(.system(size: AppFontSizes.sm))
                         .foregroundStyle(AppColors.textPrimary)
                         .lineSpacing(6)
-                    SourceLink(source: source, store: store)
+                    sourceLinks(source, in: detail)
                 }
             }
         }

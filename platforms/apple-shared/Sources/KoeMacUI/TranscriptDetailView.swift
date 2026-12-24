@@ -72,8 +72,11 @@ struct TranscriptDetailView: View {
                             ForEach(chapters.indices, id: \.self) { index in
                                 let chapter = chapters[index]
                                 Button {
-                                    store.send(.openSource(recordId: detail.id, segmentId: chapter.segmentId))
-                                    onScrollToSegment(chapter.segmentId)
+                                    guard let source = detail.transcriptSource(chapter.segmentId) else { return }
+                                    if store.sendReturningError(detail.openSourceCommand(for: source)) == nil,
+                                       store.recordDetail.focusSegmentId == chapter.segmentId {
+                                        onScrollToSegment(chapter.segmentId)
+                                    }
                                 } label: {
                                     HStack(spacing: AppSpacing.md) {
                                         Text(TimeLabel.duration(chapter.startMs)).monospacedDigit()
@@ -96,7 +99,8 @@ struct TranscriptDetailView: View {
                         .font(.system(size: AppFontSizes.xs))
                         .foregroundStyle(AppColors.textMuted)
                 }
-                if !detail.speakers.isEmpty || detail.canRetranscribe {
+                if !detail.segments.contains(where: { ($0.recordId ?? detail.id) != detail.id }),
+                   !detail.speakers.isEmpty || detail.canRetranscribe {
                     speakerAndRetranscribeBar
                 }
                 ForEach(detail.segments) { segment in segmentCard(segment) }
@@ -105,6 +109,7 @@ struct TranscriptDetailView: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Transcript.container)
         .onChange(of: detail.id) { _, _ in resetDrafts() }
+        .onChange(of: detail.inputVersion) { _, _ in resetDrafts() }
         .onChange(of: detail.canEditTranscript) { _, editable in
             if !editable { resetDrafts() }
         }
@@ -275,7 +280,7 @@ struct TranscriptDetailView: View {
     private func segmentHeader(_ segment: SegmentSnapshot) -> some View {
         HStack(spacing: AppSpacing.sm) {
             Button {
-                if segment.timed != false { store.send(.seek(positionMs: segment.startMs)) }
+                if segment.timed != false { store.send(detail.openSourceCommand(for: segment)) }
             } label: {
                 Text(segment.timed == false ? "无时码" : TimeLabel.duration(segment.startMs))
                     .monospacedDigit()
@@ -285,6 +290,16 @@ struct TranscriptDetailView: View {
             .buttonStyle(.plain)
             .disabled(segment.timed == false)
             .accessibilityIdentifier(KoeAccessibilityID.Transcript.segmentTimestampButton(segment.id))
+
+            if !segment.marksMs.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        VoiceMarkLinks(marks: segment.marksMs) { ms in
+                            store.send(detail.openSourceCommand(for: segment, markMs: ms))
+                        }
+                    }
+                }
+            }
 
             if detail.canEditTranscript {
                 Button(segment.speaker ?? "设置说话人") {
@@ -305,9 +320,10 @@ struct TranscriptDetailView: View {
             if segment.isEdited { KoeBadge("已编辑", tint: AppColors.textSecondary) }
             Spacer()
             Menu {
-                Button("标记重点") { store.send(.addHighlight(recordId: detail.id, segmentId: segment.id)) }
-                Button("设为待办") { store.send(.createTask(recordId: detail.id, segmentId: segment.id)) }
-                Button("记住") { store.send(.saveMemory(recordId: detail.id, segmentId: segment.id)) }
+                let source = detail.source(for: segment)
+                Button("标记重点") { store.send(.addHighlight(recordId: source.recordId, segmentId: source.segmentId)) }
+                Button("设为待办") { store.send(.createTask(recordId: source.recordId, segmentId: source.segmentId)) }
+                Button("记住") { store.send(.saveMemory(recordId: source.recordId, segmentId: source.segmentId)) }
                 if let orig = segment.originalText {
                     Divider()
                     Button("恢复识别原文") { applySegmentText(segment.id, text: orig) }
@@ -401,7 +417,8 @@ struct TranscriptDetailView: View {
     }
 
     private func applySegmentText(_ segmentId: String, text: String) {
-        store.send(.editSegmentText(recordId: detail.id, segmentId: segmentId, text: text))
+        guard let source = detail.transcriptSource(segmentId) else { return }
+        store.send(.editSegmentText(recordId: source.recordId, segmentId: source.segmentId, text: text))
         if store.navigation.effectiveError == nil && editingSegmentId == segmentId {
             editingSegmentId = nil
         }
@@ -412,7 +429,8 @@ struct TranscriptDetailView: View {
     }
 
     private func applySegmentSpeaker(_ segmentId: String, speaker: String) {
-        store.send(.setSegmentSpeaker(recordId: detail.id, segmentId: segmentId, speaker: speaker))
+        guard let source = detail.transcriptSource(segmentId) else { return }
+        store.send(.setSegmentSpeaker(recordId: source.recordId, segmentId: source.segmentId, speaker: speaker))
         if store.navigation.effectiveError == nil { namingSegmentId = nil }
     }
 

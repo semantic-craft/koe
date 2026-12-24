@@ -2,11 +2,11 @@ import SwiftUI
 
 struct ReadingOutline: View {
     let minutes: StructuredMinutesSnapshot
-    let recordTitle: String
-    let jump: (String) -> Void
+    let detail: RecordDetailSnapshot
+    let jump: (SegmentSnapshot, UInt64?) -> Void
 
     var body: some View {
-        ForEach(minutes.sections(recordTitle: recordTitle)) { section in
+        ForEach(minutes.sections(recordTitle: detail.title)) { section in
             KoeCard {
                 VStack(alignment: .leading, spacing: AppSpacing.md) {
                     Text(section.heading)
@@ -38,11 +38,14 @@ struct ReadingOutline: View {
             ScrollView(.horizontal) {
                 HStack {
                     ForEach(ids.indices, id: \.self) { index in
-                        Button("[\(ids[index])]") { jump(ids[index]) }
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
-                            .controlSize(.small)
-                            .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.citationButton + ".\(key).\(index)")
+                        if let segment = detail.segments.first(where: { $0.id == ids[index] }) {
+                            Button("[\(ids[index])]") { jump(segment, nil) }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.small)
+                                .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.citationButton + ".\(key).\(index)")
+                            VoiceMarkLinks(marks: segment.marksMs) { jump(segment, $0) }
+                        }
                     }
                 }
             }

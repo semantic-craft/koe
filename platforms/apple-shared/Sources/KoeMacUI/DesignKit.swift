@@ -335,9 +335,15 @@ struct SourceLink: View {
     @State private var isHovered = false
     let source: SourceSnapshot
     let store: HostSessionStore
+    var onOpen: (() -> Void)?
+
     var body: some View {
         Button {
-            store.send(.openSource(recordId: source.recordId, segmentId: source.segmentId))
+            if let onOpen {
+                onOpen()
+            } else {
+                store.send(.openSource(recordId: source.recordId, segmentId: source.segmentId))
+            }
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: "arrow.up.right")
