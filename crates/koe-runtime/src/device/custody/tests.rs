@@ -1408,3 +1408,105 @@ fn idle_cache_changes_only_when_a_catalog_entry_crosses_retention_cutoff() {
     assert_eq!(rt.device.test_auto_pull_eval_count(), 2);
     assert_eq!(staging.loads.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn offline_bean_voice_note_keeps_frame_offsets_marks_and_identity_across_reopen() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let mut frame = [0u8; OPUS_FRAME_BYTES];
+    frame[..REAL_OPUS_20MS_440HZ_PACKET.len()].copy_from_slice(&REAL_OPUS_20MS_440HZ_PACKET);
+    let receive = |runtime: &mut KoeRuntime, fid, duration_ms, cut| {
+        runtime.set_all_day_vad_config(koe_engine::VadSegmenterConfig {
+            soft_min_ms: cut,
+            hard_max_ms: cut,
+            ..Default::default()
+        });
+        let mut item = recording(fid, frame.repeat((duration_ms / 20) as usize), 0);
+        item.entry.created_at_epoch_sec = 86_399;
+        item.entry.duration_ms = duration_ms;
+        item.entry.marks_ms = vec![0, 90_019, 90_020, duration_ms];
+        runtime.device.test_finalized_mut().push(item);
+        runtime.save_device_recordings(100).unwrap();
+    };
+    receive(&mut runtime, 81, 179_000, 90_020);
+    receive(&mut runtime, 82, 180_000, 90_020);
+    receive(&mut runtime, 83, 181_000, 90_020);
+    let first = |runtime: &KoeRuntime, fid| {
+        runtime
+            .store
+            .query_headers(RecordQuery::All)
+            .into_iter()
+            .filter(|r| r.file_id() == fid)
+            .min_by_key(|r| r.created_at_epoch_sec())
+            .unwrap()
+            .id()
+            .to_owned()
+    };
+    assert!(runtime
+        .store
+        .voice_note_for_record(&first(&runtime, 81))
+        .is_none());
+    let mut notes = Vec::new();
+    for (fid, duration) in [(82, 180_000), (83, 181_000)] {
+        let id = first(&runtime, fid);
+        let note = runtime
+            .store
+            .voice_note_for_record(&id)
+            .expect("one transfer, one note");
+        assert_eq!(note.note_id, id);
+        assert_eq!(note.source_duration_ms, duration);
+        assert_eq!(note.marks_ms, [0, 90_019, 90_020, duration]);
+        assert_eq!(note.members.len(), 2);
+        let a = &note.members[0];
+        let b = &note.members[1];
+        assert_eq!((a.start_ms, a.end_ms, a.file_offset_ms), (0, 90_020, 0));
+        assert_eq!(
+            (b.start_ms, b.end_ms, b.file_offset_ms),
+            (90_020, duration, 0)
+        );
+        assert_eq!(note.member_at_ms(90_019), Some(a));
+        assert_eq!(note.member_at_ms(90_020), Some(b));
+        assert_eq!(note.member_at_ms(duration), Some(b));
+        assert_eq!(note.gaps().next(), None);
+        for m in &note.members {
+            assert!(recording_assets::opus_path(&dir.0, &m.record_id)
+                .unwrap()
+                .is_file());
+            assert_eq!(
+                runtime.store.record_header(&m.record_id).unwrap().file_id(),
+                fid
+            );
+        }
+        notes.push(note.clone());
+    }
+    assert_ne!(notes[0].batch_id, notes[1].batch_id);
+    drop(runtime);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    receive(&mut runtime, 83, 181_000, 80_000);
+    assert_eq!(runtime.store.query_headers(RecordQuery::All).len(), 5);
+    for note in &notes {
+        assert_eq!(
+            runtime.store.voice_note_for_batch(&note.batch_id),
+            Some(note)
+        );
+    }
+
+    // Same file number and length, but different bytes in the second slice.
+    let mut raw = frame.repeat(9_050);
+    raw[9_049 * OPUS_FRAME_BYTES + 8] ^= 1;
+    let mut conflict = recording(83, raw, 0);
+    conflict.entry.created_at_epoch_sec = 86_399;
+    conflict.entry.duration_ms = 181_000;
+    runtime.device.test_finalized_mut().push(conflict);
+    assert!(runtime.save_device_recordings(101).is_err());
+    assert_eq!(runtime.store.query_headers(RecordQuery::All).len(), 5);
+    for m in &notes[1].members {
+        assert!(recording_assets::opus_path(&dir.0, &m.record_id)
+            .unwrap()
+            .is_file());
+        assert_eq!(
+            runtime.store.voice_note_for_record(&m.record_id),
+            Some(&notes[1])
+        );
+    }
+}
