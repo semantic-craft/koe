@@ -7,11 +7,23 @@ public struct SourceSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let title: String
     public let quote: String
     public let startMs: UInt64
+    public var marksMs: [UInt64] = []
 }
 
 extension SourceSnapshot {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        recordId = try c.decode(String.self, forKey: .recordId)
+        segmentId = try c.decode(String.self, forKey: .segmentId)
+        title = try c.decode(String.self, forKey: .title)
+        quote = try c.decode(String.self, forKey: .quote)
+        startMs = try c.decode(UInt64.self, forKey: .startMs)
+        marksMs = try c.decodeIfPresent([UInt64].self, forKey: .marksMs) ?? []
+    }
+
     public init(recordId: String, title: String, segment: SegmentSnapshot) {
-        self.init(recordId: recordId, segmentId: segment.id, title: title, quote: segment.text, startMs: segment.startMs)
+        self.init(recordId: segment.recordId ?? recordId, segmentId: segment.segmentId ?? segment.id,
+                  title: title, quote: segment.text, startMs: segment.startMs, marksMs: segment.marksMs)
     }
 }
 
@@ -37,15 +49,26 @@ public struct SegmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let endMs: UInt64
     public var timed: Bool?
     public let speaker: String?
+    // id is entry-wide. These optional fields identify the original sentence within its recording.
+    public let recordId: String?
+    public let segmentId: String?
+    public let contentRevision: UInt64?
+    public let revision: UInt32?
+    public let marksMs: [UInt64]
 
     private enum CodingKeys: String, CodingKey {
         case id, text, originalText, isEdited, startMs, endMs, timed, speaker
+        case recordId, segmentId, contentRevision, revision, marksMs
     }
 
     public init(id: String, text: String, originalText: String? = nil, isEdited: Bool = false,
-                startMs: UInt64, endMs: UInt64, timed: Bool? = nil, speaker: String? = nil) {
+                startMs: UInt64, endMs: UInt64, timed: Bool? = nil, speaker: String? = nil,
+                recordId: String? = nil, segmentId: String? = nil, contentRevision: UInt64? = nil,
+                revision: UInt32? = nil, marksMs: [UInt64] = []) {
         self.id = id; self.text = text; self.originalText = originalText; self.isEdited = isEdited
         self.startMs = startMs; self.endMs = endMs; self.timed = timed; self.speaker = speaker
+        self.recordId = recordId; self.segmentId = segmentId; self.contentRevision = contentRevision
+        self.revision = revision; self.marksMs = marksMs
     }
 }
 
@@ -60,6 +83,11 @@ extension SegmentSnapshot {
         endMs = try c.decode(UInt64.self, forKey: .endMs)
         timed = try c.decodeIfPresent(Bool.self, forKey: .timed)
         speaker = try c.decodeIfPresent(String.self, forKey: .speaker)
+        recordId = try c.decodeIfPresent(String.self, forKey: .recordId)
+        segmentId = try c.decodeIfPresent(String.self, forKey: .segmentId)
+        contentRevision = try c.decodeIfPresent(UInt64.self, forKey: .contentRevision)
+        revision = try c.decodeIfPresent(UInt32.self, forKey: .revision)
+        marksMs = try c.decodeIfPresent([UInt64].self, forKey: .marksMs) ?? []
     }
 }
 
@@ -225,6 +253,8 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
     public var structuredMinutes: StructuredMinutesSnapshot?
     public let summary: [SummarySnapshot]
     public let highlights: [SourceSnapshot]
+    public let inputVersion: UInt64?
+    public let unalignedMarksMs: [UInt64]
     public let audioPath: String?
     public let canRetranscribe: Bool
     public let isProcessing: Bool
@@ -237,7 +267,7 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, title, createdAtEpochSec, durationMs, source, status, archived, mode, project, runId, ordinal
         case segments, structuredMinutes, summary, highlights, audioPath, canRetranscribe, isProcessing, canTrash
-        case minutesStale, canEditTranscript, speakers, captureLanes
+        case minutesStale, canEditTranscript, speakers, captureLanes, inputVersion, unalignedMarksMs
     }
 
     public init(id: String, title: String, createdAtEpochSec: UInt64, durationMs: UInt64,
@@ -248,7 +278,8 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
                 canRetranscribe: Bool = false, isProcessing: Bool = false, canTrash: Bool? = nil,
                 minutesStale: Bool = false, canEditTranscript: Bool = false,
                 speakers: [SpeakerSummarySnapshot] = [],
-                captureLanes: [CaptureLaneDetailSnapshot] = []) {
+                captureLanes: [CaptureLaneDetailSnapshot] = [], inputVersion: UInt64? = nil,
+                unalignedMarksMs: [UInt64] = []) {
         self.id = id; self.title = title; self.createdAtEpochSec = createdAtEpochSec; self.durationMs = durationMs
         self.source = source; self.status = status; self.archived = archived; self.mode = mode; self.project = project
         self.runId = runId; self.ordinal = ordinal
@@ -257,6 +288,7 @@ public struct RecordDetailSnapshot: Codable, Equatable, Identifiable, Sendable {
         self.canTrash = canTrash ?? (!archived && !isProcessing)
         self.minutesStale = minutesStale; self.canEditTranscript = canEditTranscript
         self.speakers = speakers; self.captureLanes = captureLanes
+        self.inputVersion = inputVersion; self.unalignedMarksMs = unalignedMarksMs
     }
 }
 
@@ -279,6 +311,8 @@ extension RecordDetailSnapshot {
         structuredMinutes = try c.decodeIfPresent(StructuredMinutesSnapshot.self, forKey: .structuredMinutes)
         summary = try c.decode([SummarySnapshot].self, forKey: .summary)
         highlights = try c.decode([SourceSnapshot].self, forKey: .highlights)
+        inputVersion = try c.decodeIfPresent(UInt64.self, forKey: .inputVersion)
+        unalignedMarksMs = try c.decodeIfPresent([UInt64].self, forKey: .unalignedMarksMs) ?? []
         audioPath = try c.decodeIfPresent(String.self, forKey: .audioPath)
         canRetranscribe = try c.decode(Bool.self, forKey: .canRetranscribe)
         let decodedProcessing = try c.decode(Bool.self, forKey: .isProcessing)
