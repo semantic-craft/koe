@@ -352,10 +352,30 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         json!({"type":"select_record","recordId":"meeting"}),
     );
 
-    // Only the "note" card has minutes. Require explicit nulls on the other
-    // cards before comparing the historical snapshots.
-    let snapshot_with_legacy_cards = |rt: &KoeRuntime| {
+    let snapshot_with_legacy_fields = |rt: &KoeRuntime| {
         let mut state = snapshot(rt);
+        let detail = &mut state["detail"];
+        if detail["id"] == "meeting" {
+            // Both views must identify the same source and preserve chronological mark order.
+            assert_eq!(detail["inputVersion"], 1);
+            let segment = &detail["segments"][0];
+            assert_eq!(segment["id"], "S1");
+            assert_eq!(segment["text"], "核对交付时间");
+            assert_eq!(segment["marksMs"], json!([0, 20_000]));
+            let highlight = &detail["highlights"][0];
+            assert_eq!(highlight["recordId"], "meeting");
+            assert_eq!(highlight["segmentId"], segment["id"]);
+            assert_eq!(highlight["quote"], segment["text"]);
+            assert_eq!(highlight["marksMs"], segment["marksMs"]);
+
+            // Compare every other field against the historical fingerprints below.
+            detail.as_object_mut().unwrap().remove("inputVersion");
+            for key in ["segments", "highlights"] {
+                detail[key][0].as_object_mut().unwrap().remove("marksMs");
+            }
+        }
+        // Only the "note" card has minutes. Require explicit nulls on the other
+        // cards before comparing the historical snapshots.
         let cards = &mut state["workspaces"]["quickNote"]["cards"];
         for card in cards.as_array_mut().unwrap() {
             let expected = if card["id"] == "note" {
@@ -372,7 +392,7 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         }
         state
     };
-    let state = snapshot_with_legacy_cards(&rt);
+    let state = snapshot_with_legacy_fields(&rt);
     let workspaces = &state["workspaces"];
     assert_eq!(workspaces["quickNote"]["selectedRecordId"], "note");
     assert_eq!(
@@ -586,7 +606,7 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         json!({"type":"select_all_day_date","date":yesterday}),
     );
     send(&mut rt, json!({"type":"trash_record","recordId":"trash"}));
-    let state = snapshot_with_legacy_cards(&rt);
+    let state = snapshot_with_legacy_fields(&rt);
     assert_eq!(
         state["workspaces"]["allDay"]["spans"][0]["primaryRecordId"],
         "day-yesterday"
@@ -619,7 +639,7 @@ fn all_mode_snapshots_preserve_schema_and_evidence_order() {
         json!({"type":"select_record","recordId":"missing"}),
         NOW,
     );
-    let error_state = snapshot_with_legacy_cards(&rt);
+    let error_state = snapshot_with_legacy_fields(&rt);
     assert!(error_state["error"].is_string());
     assert_eq!(
         snapshot_digest(strip_post_v2_additions(
