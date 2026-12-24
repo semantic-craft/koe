@@ -105,6 +105,9 @@ struct Manual {
     version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     history: Vec<VoiceNoteRevision>,
+    // The entry is first. Never infer a shared operation from matching timestamps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trash_groups: Vec<Vec<String>>,
     #[serde(flatten)]
     other: BTreeMap<String, serde_json::Value>,
 }
@@ -135,7 +138,28 @@ pub(super) fn sync(
         .filter(|c| note.members.iter().any(|m| m.record_id == c.id))
         .filter_map(revision)
         .collect();
-    if edits.is_empty() && changes.iter().all(|c| c.new.is_some()) {
+    let mut trashed = Vec::new();
+    let mut restored = Vec::new();
+    for change in changes {
+        let Some((before, (after, _))) = change.old.zip(change.new) else {
+            continue;
+        };
+        let was_trashed = before.retention().trashed_at_ms().is_some();
+        let is_trashed = after.retention().trashed_at_ms().is_some();
+        if was_trashed == is_trashed || !note.members.iter().any(|m| m.record_id == change.id) {
+            continue;
+        }
+        if is_trashed {
+            trashed.push(change.id);
+        } else {
+            restored.push(change.id);
+        }
+    }
+    if edits.is_empty()
+        && restored.is_empty()
+        && trashed.len() < 2
+        && changes.iter().all(|c| c.new.is_some())
+    {
         return Ok(());
     }
     let mut manual = read(db, &note.note_id)?;
@@ -143,7 +167,29 @@ pub(super) fn sync(
     manual
         .history
         .retain(|r| note.members.iter().any(|m| m.record_id == r.record_id));
-    if len == manual.history.len() && edits.is_empty() {
+    let mut changed = false;
+    for group in &mut manual.trash_groups {
+        let previous = group.len();
+        group.retain(|id| {
+            !restored.contains(&id.as_str()) && note.members.iter().any(|m| m.record_id == *id)
+        });
+        changed |= previous != group.len();
+    }
+    manual.trash_groups.retain(|group| group.len() > 1);
+    if trashed.len() > 1 {
+        let mut group: Vec<_> = note
+            .members
+            .iter()
+            .filter(|m| trashed.contains(&m.record_id.as_str()))
+            .map(|m| m.record_id.clone())
+            .collect();
+        if let Some(index) = group.iter().position(|id| *id == note.note_id) {
+            group.swap(0, index);
+        }
+        manual.trash_groups.push(group);
+        changed = true;
+    }
+    if !changed && len == manual.history.len() && edits.is_empty() {
         return Ok(());
     }
     manual.history.extend(edits);
@@ -158,6 +204,27 @@ pub(super) fn sync(
 }
 
 impl ProductStore {
+    /// Other sources trashed with this entry in one committed transaction.
+    pub fn voice_note_trashed_with(&self, entry: &str) -> Result<Vec<String>, StoreError> {
+        let Some(note) = self.voice_note_for_record(entry) else {
+            return Ok(Vec::new());
+        };
+        if note.members.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let manual = read(&self.backend.conn, &note.note_id)?;
+        let group = manual
+            .trash_groups
+            .into_iter()
+            .find(|g| g.first().is_some_and(|id| id == entry))
+            .unwrap_or_default();
+        Ok(group
+            .into_iter()
+            .skip(1)
+            .filter(|id| note.members.iter().any(|m| m.record_id == *id))
+            .collect())
+    }
+
     /// Reads the containing note's revision history on demand, without hydrating records.
     pub fn voice_note_history(
         &self,

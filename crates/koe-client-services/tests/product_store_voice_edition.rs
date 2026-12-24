@@ -194,3 +194,72 @@ fn edition_and_workspace_changes_commit_or_roll_back_together() {
         );
     }
 }
+
+#[test]
+fn recovered_note_preserves_edits_and_rejects_old_results_even_after_final_purge() {
+    let dir = support::Directory::new("trash-edition");
+    let mut store = dir.open();
+    let mut minutes = seed(&mut store);
+    let source = koe_engine::product::SourceRef {
+        record_id: "b".into(),
+        segment_id: SegmentId::new(1).unwrap(),
+    };
+    store
+        .transact_records(&["b"], |w| w.edit_segment_text(&source, "改读前两章。"))
+        .unwrap();
+    let version = store.voice_note_input_version("a").unwrap().unwrap();
+    minutes.spine_revision = store
+        .voice_note_read("a")
+        .unwrap()
+        .unwrap()
+        .aggregate
+        .spine
+        .revision();
+    store
+        .publish_voice_note("a", version, &minutes, |_| Ok(()))
+        .unwrap();
+    store
+        .transact_voice_note_progress("a", version, Some(&json!({"done":1})), |_| Ok(()))
+        .unwrap();
+    let trash = |store: &mut ProductStore| {
+        store
+            .transact_records(&["a", "b"], |w| {
+                w.trash_record("a", 1_900_000_000_000)?;
+                w.trash_record("b", 1_900_000_000_000)
+            })
+            .unwrap();
+    };
+    let reject_late_result = |store: &mut ProductStore| {
+        assert!(store
+            .publish_voice_note("a", version, &minutes, |_| Ok(()))
+            .is_err());
+    };
+    trash(&mut store);
+    reject_late_result(&mut store);
+    store
+        .transact_records(&["a", "b"], |w| {
+            w.restore_record("a")?;
+            w.restore_record("b")
+        })
+        .unwrap();
+    reject_late_result(&mut store);
+    assert!(store.voice_note_progress("a").unwrap().is_none());
+    assert!(store.voice_note_edition("b").unwrap().is_none());
+    assert_eq!(store.voice_note_history("b").unwrap().len(), 1);
+
+    trash(&mut store);
+    for id in ["a", "b"] {
+        store.transact(|w| w.purge_record(id)).unwrap();
+    }
+    drop(store);
+    let mut store = dir.open();
+    reject_late_result(&mut store);
+    let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM voice_notes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        count, 0,
+        "history, edition and progress share the deleted row"
+    );
+}
