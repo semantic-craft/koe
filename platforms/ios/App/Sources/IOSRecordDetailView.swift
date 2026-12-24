@@ -9,11 +9,48 @@ enum IOSRecordDetailTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+struct IOSVoiceHighlight: Identifiable {
+    let source: SourceSnapshot
+    let globalId: String
+    let markMs: UInt64?
+    let occurrence: Int
+    let timed: Bool
+
+    var id: String { "\(source.id)-\(occurrence)" }
+    var tag: String { markMs == nil ? globalId : "\(globalId)-\(occurrence)" }
+    var label: String {
+        if let markMs { return "手动标记 \(TimeLabel.duration(markMs))" }
+        return timed ? TimeLabel.duration(source.startMs) : "原话"
+    }
+
+    static func entries(source: SourceSnapshot, segment: SegmentSnapshot) -> [Self] {
+        let marks = source.marksMs.isEmpty ? segment.marksMs : source.marksMs
+        if marks.isEmpty {
+            return [Self(source: source, globalId: segment.id, markMs: nil,
+                         occurrence: 0, timed: segment.timed != false)]
+        }
+        return marks.enumerated().map { index, ms in
+            Self(source: source, globalId: segment.id, markMs: ms, occurrence: index, timed: true)
+        }
+    }
+
+    static func entries(in detail: RecordDetailSnapshot) -> [Self] {
+        RecordDetailSnapshot.deduplicatedHighlights(detail.highlights).flatMap { source -> [Self] in
+            guard let segment = detail.segment(for: source) else { return [] }
+            return entries(source: source, segment: segment)
+        }
+    }
+}
+
+private struct IOSReadingOrigin {
+    let tab: IOSRecordDetailTab
+    let anchor: String?
+}
+
 private struct TranscriptScrollTrigger: Equatable {
     let recordId: String
     let focus: String?
     let generation: UInt64
-    let targetId: String?
 }
 
 struct IOSRecordDetailView: View {
@@ -28,8 +65,10 @@ struct IOSRecordDetailView: View {
     @State private var edit: IOSRecordEdit?
     @Environment(IOSFileActions.self) private var files
 
-    @State private var highlightJumpGeneration: UInt64 = 0
-    @State private var highlightJumpTargetId: String?
+    @State private var origin: IOSReadingOrigin?
+    @State private var readingPosition: String?
+    @State private var sourceJumpGeneration: UInt64 = 0
+    @State private var returnAnchor: String?
     @State private var selectedTab: IOSRecordDetailTab = .summary
 
     var body: some View {
@@ -50,20 +89,20 @@ struct IOSRecordDetailView: View {
             .background(IOSColors.bgPanel)
 
             if let detail {
-                let highlights = RecordDetailSnapshot.deduplicatedHighlights(detail.highlights)
+                let highlights = IOSVoiceHighlight.entries(in: detail)
                 if !highlights.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(highlights, id: \.segmentId) { source in
-                                let preview = RecordDetailSnapshot.highlightPreviewQuote(source.quote)
-                                Button("★ \(TimeLabel.duration(source.startMs)) \(preview)") {
-                                    jumpToHighlight(source)
+                            ForEach(highlights) { target in
+                                let preview = RecordDetailSnapshot.highlightPreviewQuote(target.source.quote)
+                                Button("★ \(target.label) \(preview)") {
+                                    openSource(target.source, in: detail, markMs: target.markMs)
                                 }
                                 .font(.footnote.monospacedDigit())
                                 .lineLimit(1)
                                 .buttonStyle(.bordered)
                                 .buttonBorderShape(.capsule)
-                                .accessibilityIdentifier("record-detail-highlight-chip-\(source.segmentId)")
+                                .accessibilityIdentifier("record-detail-highlight-chip-\(target.tag)")
                             }
                         }
                         .padding(.horizontal, 16)
@@ -71,11 +110,25 @@ struct IOSRecordDetailView: View {
                 }
             }
 
+            if selectedTab == .transcript, let origin {
+                Button {
+                    self.origin = nil
+                    selectedTab = origin.tab
+                    returnAnchor = origin.anchor ?? "detail-header"
+                    sourceJumpGeneration &+= 1
+                } label: {
+                    Label(origin.tab == .transcript ? "返回章节" : "返回\(origin.tab.rawValue)",
+                          systemImage: "arrow.uturn.backward")
+                }
+                .accessibilityIdentifier("record-detail-return")
+                .frame(minHeight: 44)
+            }
+
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
                         if let detail {
-                            headerCard(detail)
+                            headerCard(detail).id("detail-header")
                             switch selectedTab {
                             case .summary:
                                 summarySection(detail, slice: slice)
@@ -89,11 +142,12 @@ struct IOSRecordDetailView: View {
                                                 let chapter = chapters[index]
                                                 Button {
                                                     guard let source = detail.transcriptSource(chapter.segmentId) else { return }
-                                                    openSource(source)
-                                                    proxy.scrollTo(source.segmentId, anchor: .center)
-                                                } label: {
+                                                openSource(source, in: detail, chapter: true)
+                                            } label: {
                                                     HStack {
+                                                        if detail.segments.first(where: { $0.id == chapter.segmentId })?.timed != false {
                                                         Text(TimeLabel.duration(chapter.startMs)).monospacedDigit()
+                                                    }
                                                         Text(chapter.title).multilineTextAlignment(.leading)
                                                     }
                                                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -101,6 +155,7 @@ struct IOSRecordDetailView: View {
                                             }
                                         }
                                     }
+                                    .id("transcript-chapters")
                                 }
                                 transcriptSection(detail, focusSegmentId: focus)
                             case .highlights:
@@ -126,15 +181,18 @@ struct IOSRecordDetailView: View {
                         }
                     }
                     .frame(maxWidth: 760)
+                    .scrollTargetLayout()
                     .padding(16)
                     .frame(maxWidth: .infinity)
                 }
                 .background(IOSColors.bgPanel)
+                .scrollPosition(id: $readingPosition)
                 .task(id: TranscriptScrollTrigger(
                     recordId: recordId, focus: selectedTab == .transcript ? focus : nil,
-                    generation: highlightJumpGeneration, targetId: highlightJumpTargetId
+                    generation: sourceJumpGeneration
                 )) {
-                    guard selectedTab == .transcript, let focus = focus ?? highlightJumpTargetId else { return }
+                    guard let target = returnAnchor ?? (selectedTab == .transcript ? focus : nil) else { return }
+                    returnAnchor = nil
                     for pass in 0..<2 {
                         if pass == 0 {
                             await Task.yield()
@@ -142,7 +200,7 @@ struct IOSRecordDetailView: View {
                             try? await Task.sleep(for: .milliseconds(20))
                         }
                         guard !Task.isCancelled else { return }
-                        proxy.scrollTo(focus, anchor: .center)
+                        proxy.scrollTo(target, anchor: target == "transcript-chapters" || selectedTab != .transcript ? .top : .center)
                     }
                 }
             }
@@ -162,6 +220,9 @@ struct IOSRecordDetailView: View {
                     detailMenu(detail)
                 }
             }
+        }
+        .onChange(of: selectedTab) { _, tab in
+            if tab != .transcript { origin = nil }
         }
         .onChange(of: [recordId, focus]) {
             if focus != nil { selectedTab = .transcript }
@@ -286,6 +347,7 @@ struct IOSRecordDetailView: View {
                     .font(IOSFonts.subheadline)
                     .foregroundStyle(IOSColors.textPrimary)
                 }
+                .id("summary-\(section.id)")
             }
         } else if detail.showsEmptyMinutes {
             IOSEmptyState(
@@ -304,21 +366,29 @@ struct IOSRecordDetailView: View {
                         .font(IOSFonts.subheadline)
                         .foregroundStyle(IOSColors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    IOSWorkspaceSources(sources: item.section.sources, onOpenSource: openSource)
+                    ForEach(item.section.sources) { source in
+                            IOSSourceLink(source: source) { openRelated(source, in: detail) }
+                            if let segment = detail.segment(for: source) {
+                                markLinks(segment, in: detail)
+                            }
+                        }
                 }
             }
+            .id("summary-item-\(item.id)")
         }
 
         if !slice.recordTasks.isEmpty {
             Text("关联待办").font(.headline)
             ForEach(slice.recordTasks) { task in
-                IOSTaskCard(store: store, task: task, onOpenSource: openSource)
+                IOSTaskCard(store: store, task: task, onOpenSource: { openRelated($0, in: detail) })
+                    .id("task-\(task.id)")
             }
         }
         if !slice.recordMemories.isEmpty {
             Text("关联记忆").font(.headline)
             ForEach(slice.recordMemories) { memory in
-                IOSMemoryCard(store: store, memory: memory, onOpenSource: openSource)
+                IOSMemoryCard(store: store, memory: memory, onOpenSource: { openRelated($0, in: detail) })
+                    .id("memory-\(memory.id)")
             }
         }
         if detail.currentMinutes != nil {
@@ -337,12 +407,13 @@ struct IOSRecordDetailView: View {
             ScrollView(.horizontal) {
                 HStack {
                     ForEach(ids.indices, id: \.self) { index in
-                        Button("[\(ids[index])]") {
-                            if let source = detail.transcriptSource(ids[index]) { openSource(source) }
+                        if let segment = detail.segments.first(where: { $0.id == ids[index] }) {
+                            Button("[\(segment.id)]") { openSource(detail.source(for: segment), in: detail) }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.small)
+                            markLinks(segment, in: detail)
                         }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                        .controlSize(.small)
                     }
                 }
             }
@@ -350,27 +421,38 @@ struct IOSRecordDetailView: View {
         }
     }
 
-    private func jumpToHighlight(_ source: SourceSnapshot) {
-        guard source.recordId == recordId,
-              let segment = store.recordDetail.detail?.segments.first(where: { $0.id == source.segmentId }),
-              store.sendReturningError(.openSource(recordId: recordId, segmentId: source.segmentId)) == nil else { return }
-        selectedTab = .transcript
-        highlightJumpTargetId = source.segmentId
-        highlightJumpGeneration &+= 1
-        let playback = store.playback
-        if segment.timed != false, playback.recordId == recordId, playback.asset != nil, !playback.isPlaying {
-            store.send(.playback(isPlaying: true))
+    @ViewBuilder
+    private func markLinks(_ segment: SegmentSnapshot, in detail: RecordDetailSnapshot) -> some View {
+        ForEach(segment.marksMs.indices, id: \.self) { index in
+            let ms = segment.marksMs[index]
+            Button("手动标记 \(TimeLabel.duration(ms))") {
+                openSource(detail.source(for: segment), in: detail, markMs: ms)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .accessibilityIdentifier("source-mark-\(segment.id)-\(index)")
         }
     }
 
-    private func openSource(_ source: SourceSnapshot) {
-        guard source.recordId == recordId else {
+    private func openRelated(_ source: SourceSnapshot, in detail: RecordDetailSnapshot) {
+        if detail.segment(for: source) != nil {
+            openSource(source, in: detail)
+        } else {
             onOpenRelatedSource(source)
-            return
         }
-        if store.sendReturningError(.openSource(recordId: source.recordId, segmentId: source.segmentId)) == nil {
-            selectedTab = .transcript
+    }
+
+    private func openSource(_ source: SourceSnapshot, in detail: RecordDetailSnapshot,
+                            markMs: UInt64? = nil, chapter: Bool = false) {
+        guard detail.segment(for: source) != nil,
+              store.sendReturningError(detail.openSourceCommand(for: source, markMs: markMs)) == nil else { return }
+        if selectedTab != .transcript {
+            origin = IOSReadingOrigin(tab: selectedTab, anchor: readingPosition)
+        } else if chapter {
+            origin = IOSReadingOrigin(tab: .transcript, anchor: "transcript-chapters")
         }
+        selectedTab = .transcript
+        sourceJumpGeneration &+= 1
     }
 
     @ViewBuilder
@@ -392,15 +474,18 @@ struct IOSRecordDetailView: View {
         } else {
             ForEach(detail.segments) { segment in
                 let isFocused = focusSegmentId == segment.id
+                let source = detail.source(for: segment)
                 IOSCard(borderColor: isFocused ? IOSColors.brand : IOSColors.border) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            IOSSegmentPlaybackButton(store: store, recordID: detail.id, segment: segment)
+                            IOSSegmentPlaybackButton(store: store, recordID: detail.id, segment: segment, detail: detail)
                             Menu {
                                 Button("修改本段说话人") { edit = .speaker(detail.id, segment) }
                                     .accessibilityIdentifier("segment-speaker-edit-\(segment.id)")
                                 if let speaker = segment.speaker, !speaker.isEmpty {
-                                    Button("改名或合并说话人") { edit = .renameSpeaker(detail.id, speaker) }
+                                    Button(segment.recordId == nil ? "改名或合并说话人" : "在本片改名或合并说话人") {
+                                        edit = .renameSpeaker(source.recordId, speaker)
+                                    }
                                         .accessibilityIdentifier("segment-speaker-merge-\(segment.id)")
                                 }
                             } label: {
@@ -421,6 +506,11 @@ struct IOSRecordDetailView: View {
                             .accessibilityIdentifier("segment-edit-\(segment.id)")
                             .disabled(!detail.canEditTranscript)
                         }
+                        if isFocused && segment.timed == false {
+                            Text("这句没有时间信息").font(.footnote).foregroundStyle(IOSColors.textSecondary)
+                        } else if isFocused && store.playback.recordId == source.recordId && store.playback.asset == nil {
+                            Text("这段原音不可用").font(.footnote).foregroundStyle(IOSColors.textSecondary)
+                        }
                         Text(segment.text).textSelection(.enabled)
                             .font(IOSFonts.subheadline)
                             .foregroundStyle(IOSColors.textPrimary)
@@ -432,14 +522,14 @@ struct IOSRecordDetailView: View {
                         }
                         HStack(spacing: 8) {
                             IOSPrimaryButton("标重点", isPrimary: false, minimumHeight: 34) {
-                                store.send(.addHighlight(recordId: detail.id, segmentId: segment.id))
+                                store.send(.addHighlight(recordId: source.recordId, segmentId: source.segmentId))
                             }
                             .accessibilityIdentifier("segment-highlight-\(segment.id)")
                             IOSPrimaryButton("建待办", isPrimary: false, minimumHeight: 34) {
-                                store.send(.createTask(recordId: detail.id, segmentId: segment.id))
+                                store.send(.createTask(recordId: source.recordId, segmentId: source.segmentId))
                             }
                             IOSPrimaryButton("存记忆", isPrimary: false, minimumHeight: 34) {
-                                store.send(.saveMemory(recordId: detail.id, segmentId: segment.id))
+                                store.send(.saveMemory(recordId: source.recordId, segmentId: source.segmentId))
                             }
                         }
                     }
@@ -451,35 +541,41 @@ struct IOSRecordDetailView: View {
 
     @ViewBuilder
     private func highlightsSection(_ detail: RecordDetailSnapshot) -> some View {
-        if detail.highlights.isEmpty {
+        let targets = IOSVoiceHighlight.entries(in: detail)
+        if targets.isEmpty && detail.unalignedMarksMs.isEmpty {
             IOSEmptyState(
                 icon: "star",
                 title: "暂无重点摘录",
                 detail: "在原文页签中点击标重点，将关键句收敛到这里。"
             )
-        } else {
-            ForEach(RecordDetailSnapshot.deduplicatedHighlights(detail.highlights), id: \.segmentId) { highlight in
-                Button {
-                    jumpToHighlight(highlight)
-                } label: {
-                    IOSCard {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(TimeLabel.duration(highlight.startMs))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(IOSColors.textMuted)
-                            Text(highlight.quote)
-                                .font(.subheadline)
-                                .foregroundStyle(IOSColors.textPrimary)
-                                .multilineTextAlignment(.leading)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .contentShape(Rectangle())
+        }
+        ForEach(targets) { target in
+            Button {
+                openSource(target.source, in: detail, markMs: target.markMs)
+            } label: {
+                IOSCard {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(target.label)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(IOSColors.textMuted)
+                        Text(target.source.quote)
+                            .font(.subheadline)
+                            .foregroundStyle(IOSColors.textPrimary)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("highlight-card-\(highlight.segmentId)")
             }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("highlight-card-\(target.tag)")
+            .id(target.id)
+        }
+        ForEach(detail.unalignedMarksMs.indices, id: \.self) { index in
+            Text("手动标记 \(TimeLabel.duration(detail.unalignedMarksMs[index])) · 未对齐原文")
+                .font(.footnote.monospacedDigit())
+                .foregroundStyle(IOSColors.textSecondary)
         }
     }
 }

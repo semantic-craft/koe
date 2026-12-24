@@ -55,7 +55,29 @@ final class IOSDetailWorkflowTests: XCTestCase {
         return try XCTUnwrap(store.recordDetail.detail?.highlights.first { $0.segmentId == segment.id })
     }
 
-    func testTimedChipAndCardPlayAndRepeatedTapRecenters() async throws {
+    func testJoinedTranscriptEditsUseLocalSentenceInSecondRecording() throws {
+        let json = #"{"id":"S3","text":"第二片","isEdited":false,"startMs":107000,"endMs":110000,"recordId":"second","segmentId":"S1","marksMs":[107000,109000]}"#
+        let segment = try JSONDecoder().decode(SegmentSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(IOSRecordEdit.text("first", segment).command("修订"),
+                       .editSegmentText(recordId: "second", segmentId: "S1", text: "修订"))
+        XCTAssertEqual(IOSRecordEdit.speaker("first", segment).command("乙"),
+                       .setSegmentSpeaker(recordId: "second", segmentId: "S1", speaker: "乙"))
+        let source = SourceSnapshot(recordId: "first", title: "会谈", segment: segment)
+        let targets = IOSVoiceHighlight.entries(source: source, segment: segment)
+        XCTAssertEqual(targets.map(\.globalId), ["S3", "S3"])
+        XCTAssertEqual(targets.map(\.source.recordId), ["second", "second"])
+        XCTAssertEqual(targets.map(\.source.segmentId), ["S1", "S1"])
+        XCTAssertEqual(targets.compactMap(\.markMs), [107000, 109000])
+        XCTAssertEqual(Set(targets.map(\.id)).count, 2)
+
+        let repeated = SegmentSnapshot(id: "S4", text: "重复标记", startMs: 110000, endMs: 112000,
+                                       recordId: "third", segmentId: "S1", marksMs: [111000, 111000])
+        let third = SourceSnapshot(recordId: "first", title: "会谈", segment: repeated)
+        let all = targets + IOSVoiceHighlight.entries(source: third, segment: repeated)
+        XCTAssertEqual(Set(all.map(\.id)).count, 4)
+    }
+
+    func testTimedChipAndCardOpenSilentlyAndRepeatedTapRecenters() async throws {
         let source = try timedHighlight()
         let segments = try XCTUnwrap(store.recordDetail.detail?.segments)
         let index = try XCTUnwrap(segments.firstIndex { $0.id == source.segmentId })
@@ -87,7 +109,7 @@ final class IOSDetailWorkflowTests: XCTestCase {
             }
             try detail.inspect().find(viewWithAccessibilityIdentifier: tag).button().tap()
             XCTAssertEqual(store.playback.positionMs, source.startMs)
-            XCTAssertTrue(store.playback.isPlaying)
+            XCTAssertFalse(store.playback.isPlaying)
             XCTAssertEqual(detail.focusTarget, source.segmentId)
             let deadline = ContinuousClock.now + .seconds(5)
             repeat {
@@ -99,7 +121,6 @@ final class IOSDetailWorkflowTests: XCTestCase {
             XCTAssertEqual(scroll.bounds.midY / scroll.contentSize.height, expected, accuracy: 0.09)
             scroll.setContentOffset(.zero, animated: false)
             XCTAssertEqual(scroll.contentOffset.y, 0, accuracy: 1)
-            store.send(.playback(isPlaying: false))
         }
     }
 

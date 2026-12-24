@@ -9,9 +9,12 @@ struct IOSPlayerBarView: View {
     var body: some View {
         let playback = store.playback
         let nav = store.navigation
-        if playback.asset != nil, playback.recordId == recordId, nav.detailId == recordId {
+        let detail = store.recordDetail.detail
+        let joined = detail?.id == recordId && detail?.segments.contains(where: { $0.recordId != nil }) == true
+        if playback.asset != nil, let playingId = playback.recordId, nav.detailId == recordId,
+           playingId == recordId || (joined && detail?.segments.contains(where: { $0.recordId == playingId }) == true) {
             let scrubber = IOSPlaybackScrubber(draft: $scrubbingMs, positionMs: playback.positionMs) {
-                guard store.playback.recordId == recordId else { return }
+                guard store.playback.recordId == playingId else { return }
                 store.send(.seek(positionMs: $0))
             }
             VStack(spacing: 8) {
@@ -19,7 +22,7 @@ struct IOSPlayerBarView: View {
                     IOSPlaybackToggle(store: store)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(nav.detailTitle ?? "录音回放")
+                        Text(joined ? "当前片段回放" : (nav.detailTitle ?? "录音回放"))
                             .font(IOSFonts.footnoteSemibold)
                             .foregroundStyle(IOSColors.textPrimary)
                             .lineLimit(1)
@@ -178,15 +181,20 @@ struct IOSSegmentPlaybackButton: View {
     let store: HostSessionStore
     let recordID: String
     let segment: SegmentSnapshot
+    var detail: RecordDetailSnapshot? = nil
 
     var body: some View {
         let timed = segment.timed != false
         let enabled = timed && store.navigation.detailId == recordID
         Button {
-            guard store.navigation.detailId == recordID,
-                  store.sendReturningError(.seek(positionMs: segment.startMs)) == nil else { return }
+            guard store.navigation.detailId == recordID else { return }
+            if let detail, detail.inputVersion != nil {
+                guard store.sendReturningError(detail.openSourceCommand(for: segment)) == nil else { return }
+            } else {
+                guard segment.recordId == nil, store.sendReturningError(.seek(positionMs: segment.startMs)) == nil else { return }
+            }
             let playback = store.playback
-            if playback.recordId == recordID, playback.asset != nil, !playback.isPlaying {
+            if playback.recordId == (segment.recordId ?? recordID), playback.asset != nil, !playback.isPlaying {
                 store.send(.playback(isPlaying: true))
             }
         } label: {
