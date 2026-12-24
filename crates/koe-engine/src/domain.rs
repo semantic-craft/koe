@@ -624,15 +624,75 @@ pub struct MeetingMinutes {
     pub review_items: Vec<String>,
 }
 
-/// Playback anchor derived from a topic's transcript evidence.
+/// A transcript anchor for a chronological section or a legacy meeting topic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SummaryChapter {
-    /// Original topic heading.
+    /// Excerpt from the opening utterance, or the meeting topic heading.
     pub title: String,
-    /// Earliest cited start time.
+    /// Start time of the anchored utterance.
     pub start_ms: u64,
     /// Transcript target for the anchor.
     pub segment_id: SegmentId,
+}
+
+impl UtteranceSpine {
+    /// Each voice-note chapter runs from its first utterance up to (but excluding)
+    /// the next anchor. The last continues to the end, including uncited remarks.
+    #[must_use]
+    pub fn transcript_chapters(&self) -> Vec<SummaryChapter> {
+        let mut chapters = Vec::new();
+        let mut previous: Option<&UtteranceSegment> = None;
+        let mut spoken_until = 0;
+        for line in self.iter() {
+            if previous.is_none_or(|prev| starts_chapter(prev, line, spoken_until)) {
+                chapters.push(SummaryChapter {
+                    title: line.text.trim().chars().take(28).collect(),
+                    start_ms: line.start_ms,
+                    segment_id: line.id,
+                });
+            }
+            previous = Some(line);
+            spoken_until = spoken_until.max(line.end_ms);
+        }
+        chapters
+    }
+}
+
+fn starts_chapter(previous: &UtteranceSegment, line: &UtteranceSegment, spoken_until: u64) -> bool {
+    let text = line.text.trim_start();
+    if ["换个话题", "说回", "另一个话题", "下一件事", "回到刚才的"]
+        .iter()
+        .any(|cue| text.starts_with(cue))
+    {
+        return true;
+    }
+
+    // Only a measured break after a complete statement suggests a fresh start.
+    // A slice boundary, unfinished thought or delayed correction is insufficient.
+    const LONG_PAUSE_MS: u64 = 30_000;
+    previous.duration_ms() > 0
+        && line.duration_ms() > 0
+        && line.start_ms.saturating_sub(spoken_until) >= LONG_PAUSE_MS
+        && previous.text.trim_end().ends_with(['。', '！', '.', '!'])
+        && ![
+            "不对",
+            "不是",
+            "更正",
+            "纠正",
+            "刚才",
+            "等等",
+            "等一下",
+            "改成",
+            "还是",
+            "不过",
+            "但是",
+            "所以",
+            "接着",
+            "继续",
+            "补充",
+        ]
+        .iter()
+        .any(|cue| text.starts_with(cue))
 }
 
 impl MeetingMinutes {

@@ -4,7 +4,10 @@ use crate::{
     KoeRuntime,
 };
 use koe_client_services::product_store::RecordHeader;
-use koe_engine::domain::{MinutePoint, MinuteTopic, SegmentId, SummaryChapter, UtteranceSegment};
+use koe_engine::domain::{
+    MeetingMinutes, MinutePoint, MinuteTopic, SegmentId, SummaryChapter, UtteranceSegment,
+    UtteranceSpine,
+};
 use koe_engine::product::{
     compute_meeting_coverage, ConsolidationStage, ProductRecord, RecordMode, RecordOrigin, SourceRef,
 };
@@ -73,28 +76,39 @@ impl TryFrom<&ProductRecord> for StructuredMinutesDto {
         if record.is_minutes_stale() {
             return Err(());
         }
-        Self::from_current(record)
+        Self::from_current(record, false)
     }
 }
 
 impl StructuredMinutesDto {
-    pub(super) fn from_current(record: &ProductRecord) -> Result<Self, ()> {
+    pub(super) fn from_current(record: &ProductRecord, whole_voice_note: bool) -> Result<Self, ()> {
         let minutes = record.aggregate.minutes.as_ref().ok_or(())?;
         let spine = &record.aggregate.spine;
         koe_engine::minutes::validate_minutes_grounding(minutes, spine).map_err(|_| ())?;
-        Ok(Self {
+        let voice_note = whole_voice_note
+            || (record.mode == RecordMode::QuickNote
+                && matches!(
+                    record.origin,
+                    RecordOrigin::Microphone | RecordOrigin::Bean | RecordOrigin::ImportedAudio
+                ));
+        Ok(Self::from_grounded(minutes, spine, voice_note))
+    }
+
+    fn from_grounded(minutes: &MeetingMinutes, spine: &UtteranceSpine, voice_note: bool) -> Self {
+        let chapters = if voice_note {
+            spine.transcript_chapters()
+        } else {
+            minutes.derive_chapters(spine)
+        };
+        Self {
             title: minutes.title.clone(),
             overview: minutes.overview.clone(),
-            chapters: minutes
-                .derive_chapters(spine)
-                .into_iter()
-                .map(Into::into)
-                .collect(),
+            chapters: chapters.into_iter().map(Into::into).collect(),
             topics: minutes.topics.iter().map(Into::into).collect(),
             decisions: structured_points(&minutes.decisions),
             actions: structured_points(&minutes.actions),
             questions: structured_points(&minutes.questions),
-        })
+        }
     }
 }
 
@@ -549,3 +563,7 @@ impl KoeRuntime {
         sections
     }
 }
+
+#[cfg(test)]
+#[path = "chapter_tests.rs"]
+mod chapter_tests;

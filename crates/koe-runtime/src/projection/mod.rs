@@ -989,7 +989,7 @@ impl KoeRuntime {
             (None, Shared::new(Vec::new()))
         } else {
             (
-                StructuredMinutesDto::from_current(record).ok(),
+                StructuredMinutesDto::from_current(record, read.is_some()).ok(),
                 Shared::new(self.reading_sections(record, read)),
             )
         };
