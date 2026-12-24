@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use super::codec;
 use super::header::{preview_text, PersistedRecordHeader, RecordHeader, RecordMinutesSummary};
 use super::sqlite_fts;
-use super::StoreError;
+use super::{StoreError, VoiceNoteMembers, VoiceNotes};
 
 pub(super) const SCHEMA_VERSION: i64 = 2;
 pub(super) const MIGRATION_COMPLETE: &str = "complete";
@@ -601,11 +601,32 @@ impl SqliteBackend {
         )))
     }
 
+    pub(super) fn load_voice_notes(
+        &self,
+        headers: &BTreeMap<String, RecordHeader>,
+    ) -> Result<VoiceNotes, StoreError> {
+        let mut notes = VoiceNotes::default();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT note_id, members_json FROM voice_notes")
+            .map_err(map_open_error)?;
+        let mut rows = stmt.query([]).map_err(map_open_error)?;
+        while let Some(row) = rows.next().map_err(map_open_error)? {
+            let id: String = row.get(0).map_err(map_open_error)?;
+            let raw: String = row.get(1).map_err(map_open_error)?;
+            let note =
+                serde_json::from_str(&raw).map_err(|_| invalid("invalid voice note payload"))?;
+            notes.restore(&id, note, headers)?;
+        }
+        Ok(notes)
+    }
+
     pub(super) fn commit_changes(
         &mut self,
         previous_meta: &ProductWorkspace,
         candidate_meta: &ProductWorkspace,
         changes: &[RecordChange<'_>],
+        notes: &[VoiceNoteMembers],
     ) -> Result<usize, StoreError> {
         let tx = self
             .conn
@@ -664,6 +685,25 @@ impl SqliteBackend {
             }
         }
 
+        for note in notes {
+            if note.members.is_empty() {
+                tx.execute(
+                    "DELETE FROM voice_notes WHERE note_id = ?1",
+                    [&note.note_id],
+                )
+                .map_err(map_write_error)?;
+            } else {
+                let raw = serde_json::to_string(note)
+                    .map_err(|_| invalid("invalid voice note payload"))?;
+                tx.execute(
+                    "INSERT INTO voice_notes(note_id,input_version,members_json) VALUES (?1,1,?2)
+                     ON CONFLICT(note_id) DO UPDATE SET members_json=excluded.members_json,
+                       input_version=input_version+1, edition_json=NULL, progress_json=NULL",
+                    params![note.note_id, raw],
+                )
+                .map_err(map_write_error)?;
+            }
+        }
         write_workspace_meta(&tx, candidate_meta, false)?;
 
         check(FsFaultPoint::AtomicWrite)?;

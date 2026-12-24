@@ -1695,6 +1695,18 @@ fn seed_v1_with_leftover_json(dir: &Path) -> String {
     let mut store = ProductStore::open(dir).unwrap();
     let stale = store.export_json().unwrap();
     seed(&mut store);
+    store
+        .transact_records(&["n"], |w| {
+            w.insert_record(
+                "n".into(),
+                "voice".into(),
+                RecordOrigin::ImportedAudio,
+                0,
+                1_800_000_000,
+                1000,
+            )
+        })
+        .unwrap();
     store.transact(|w| w.add_highlight(source("a"))).unwrap();
     let expected = store.export_json().unwrap();
     drop(store);
@@ -1729,7 +1741,8 @@ fn voice_notes_fresh_and_json_import_create_v2_without_changing_legacy_records()
         assert_eq!(schema_header(&db), (2, "complete".into()));
         db.execute(
             "INSERT INTO voice_notes (note_id, input_version, members_json) VALUES ('n', 1, ?1)",
-            [r#"{"version":1,"records":["a","b"]}"#],
+            [r#"{"version":1,"note_id":"n","batch_id":"take","source_duration_ms":1000,
+               "members":[{"record_id":"n","start_ms":0,"end_ms":1000,"file_offset_ms":0}],"marks_ms":[100]}"#],
         )
         .unwrap();
         let empty: bool = db
@@ -1766,7 +1779,8 @@ fn voice_notes_v1_upgrade_preserves_sources_and_manual_data_on_compatible_reopen
         "INSERT INTO voice_notes (note_id, input_version, members_json, manual_json, edition_json)
          VALUES ('n', 3, ?1, ?2, ?3)",
         [
-            r#"{"version":1,"records":["a","b"]}"#,
+            r#"{"version":1,"note_id":"n","batch_id":"take","source_duration_ms":1000,
+               "members":[{"record_id":"n","start_ms":0,"end_ms":1000,"file_offset_ms":0}],"marks_ms":[100]}"#,
             manual,
             r#"{"version":1,"title":"generated"}"#,
         ],
