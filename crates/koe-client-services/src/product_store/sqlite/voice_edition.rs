@@ -4,11 +4,14 @@ use koe_engine::domain::MeetingMinutes;
 use koe_engine::minutes::{
     encode_meeting_minutes_json, parse_persisted_meeting_minutes_json, validate_minutes_citations,
 };
-use koe_engine::product::{ProductError, ProductWorkspace};
-use rusqlite::{params, Connection, Row};
+use koe_engine::product::{
+    ItemKind, ProductError, ProductWorkspace, ReviewState, SourceRef, SourcedItem,
+};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 
 use super::{invalid, map_write_error};
+use crate::product_store::codec::{ItemDto, ItemRef};
 use crate::product_store::{ProductStore, StoreError, VoiceNoteRead};
 
 /// List preview extracted without loading any transcripts or decoding the edition.
@@ -22,7 +25,10 @@ pub struct VoiceNoteSummary {
 
 enum Output {
     Progress(Option<String>),
-    Edition(String),
+    Edition {
+        body: Value,
+        claims: Vec<(ItemKind, String, Vec<SourceRef>)>,
+    },
 }
 
 pub(in crate::product_store) struct Publication {
@@ -31,7 +37,61 @@ pub(in crate::product_store) struct Publication {
     output: Output,
 }
 
+// Read only the evidence for this edition. Older editions have no ownership
+// information, so never infer it from a matching text or a shared source.
+pub(super) fn proposals(tx: &Connection, id: &str) -> Result<Vec<SourcedItem>, StoreError> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT json_extract(edition_json, '$.proposals') FROM voice_notes WHERE note_id=?1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_write_error)?
+        .flatten();
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str::<Vec<ItemDto>>(&raw)
+        .map_err(|_| malformed())?
+        .into_iter()
+        .map(ItemDto::into_item)
+        .collect()
+}
+
 impl Publication {
+    pub(super) fn update_proposals(
+        &mut self,
+        tx: &Connection,
+        previous: &ProductWorkspace,
+        current: &mut ProductWorkspace,
+    ) -> Result<(), StoreError> {
+        let Output::Edition { body, claims } = &mut self.output else {
+            return Ok(());
+        };
+        let supported = |item: &SourcedItem| {
+            claims.iter().any(|(kind, text, sources)| {
+                item.kind == *kind && item.text == *text && item.sources == *sources
+            })
+        };
+        let (retained, expired): (Vec<_>, Vec<_>) = proposals(tx, &self.note_id)?
+            .into_iter()
+            .partition(supported);
+        current.withdraw_voice_note_proposals(&expired);
+        let owned: Vec<_> = current
+            .items()
+            .values()
+            .filter(|item| {
+                item.review == ReviewState::Proposed
+                    && (retained.contains(item)
+                        || (!previous.items().contains_key(&item.id) && supported(item)))
+            })
+            .map(ItemRef::from)
+            .collect();
+        body["proposals"] = serde_json::to_value(owned).map_err(|_| malformed())?;
+        Ok(())
+    }
+
     // Run after membership invalidation and before COMMIT. If this same
     // transaction edited an input, its new version must reject the output.
     pub(super) fn write(self, tx: &Connection) -> Result<(), StoreError> {
@@ -40,10 +100,10 @@ impl Publication {
                 "UPDATE voice_notes SET progress_json=?1 WHERE note_id=?2 AND input_version=?3",
                 raw,
             ),
-            Output::Edition(raw) => (
+            Output::Edition { body, .. } => (
                 "UPDATE voice_notes SET edition_json=?1, progress_json=NULL
                  WHERE note_id=?2 AND input_version=?3",
-                Some(raw),
+                Some(body.to_string()),
             ),
         };
         let version = i64::try_from(self.expected_version).map_err(|_| stale())?;
@@ -239,9 +299,24 @@ impl ProductStore {
                 validate_minutes_citations(minutes, spine).map_err(|_| malformed())?;
                 let raw = encode_meeting_minutes_json(minutes);
                 let body: Value = serde_json::from_str(&raw).map_err(|_| malformed())?;
-                Ok(Output::Edition(
-                    json!({"version":1, "minutes":body, "sources":sources(&read)?}).to_string(),
-                ))
+                let actions = minutes.actions.iter().map(|p| (ItemKind::Task, p));
+                let decisions = minutes.decisions.iter().map(|p| (ItemKind::Memory, p));
+                let mut claims = Vec::new();
+                for (kind, point) in actions.chain(decisions) {
+                    let mut origins = Vec::new();
+                    for id in &point.citations {
+                        let source = &read.source(*id).ok_or_else(malformed)?.source;
+                        if !origins.contains(source) {
+                            origins.push(source.clone());
+                        }
+                    }
+                    origins.sort();
+                    claims.push((kind, point.claim.trim().to_owned(), origins));
+                }
+                Ok(Output::Edition {
+                    body: json!({"version":1, "minutes":body, "sources":sources(&read)?}),
+                    claims,
+                })
             },
             change,
         )

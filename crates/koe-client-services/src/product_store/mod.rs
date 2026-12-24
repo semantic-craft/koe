@@ -402,7 +402,7 @@ impl ProductStore {
         if !candidate.interrupt_pending() {
             return Ok(());
         }
-        let (candidate_meta, candidate_entries) = candidate.split_records();
+        let (mut candidate_meta, candidate_entries) = candidate.split_records();
         struct UpdatedRecord {
             id: String,
             old: Option<Arc<ProductRecord>>,
@@ -440,7 +440,7 @@ impl ProductStore {
         let notes = self.voice_notes.stage(&changes, None, &self.headers)?;
         let written = self
             .backend
-            .commit_changes(&self.meta, &candidate_meta, &changes, &notes)?;
+            .commit_changes(&self.meta, &mut candidate_meta, &changes, &notes)?;
         if let Err(error) = self.durability_barrier() {
             self.uncertain = true;
             for entry in updated {
@@ -988,11 +988,11 @@ impl ProductStore {
         } else {
             request
         };
-        let (candidate_meta, _) = candidate.split_records();
+        let (mut candidate_meta, _) = candidate.split_records();
         if candidate_meta.revision() != self.meta.revision() || candidate_meta != self.meta {
             let written = self
                 .backend
-                .commit_changes(&self.meta, &candidate_meta, &[], &[])?;
+                .commit_changes(&self.meta, &mut candidate_meta, &[], &[])?;
             if let Err(error) = self.durability_barrier() {
                 self.uncertain = true;
                 return Err(StoreError::CommitUncertain(error));
@@ -1027,7 +1027,7 @@ impl ProductStore {
             self.meta.fork_with_records([])
         };
         let output = change(&mut candidate)?;
-        let (candidate_meta, mut candidate_entries) = candidate.split_records();
+        let (mut candidate_meta, mut candidate_entries) = candidate.split_records();
         let new_entry = candidate_entries.remove(record_id);
         if !candidate_entries.is_empty() {
             return Err(StoreError::InvalidData(
@@ -1068,7 +1068,7 @@ impl ProductStore {
         let notes = self.voice_notes.stage(changes, None, &self.headers)?;
         let written = self
             .backend
-            .commit_changes(&self.meta, &candidate_meta, changes, &notes)?;
+            .commit_changes(&self.meta, &mut candidate_meta, changes, &notes)?;
         if let Err(error) = self.durability_barrier() {
             self.uncertain = true;
             if record_changed {
@@ -1109,7 +1109,7 @@ impl ProductStore {
         }
         let mut candidate = self.meta.fork_with_records([]);
         let output = change(&mut candidate)?;
-        let (candidate_meta, candidate_entries) = candidate.split_records();
+        let (mut candidate_meta, candidate_entries) = candidate.split_records();
         if !candidate_entries.is_empty() {
             return Err(StoreError::InvalidData(
                 "transact_meta_and_items may not insert or mutate records".into(),
@@ -1120,7 +1120,7 @@ impl ProductStore {
         }
         let written = self
             .backend
-            .commit_changes(&self.meta, &candidate_meta, &[], &[])?;
+            .commit_changes(&self.meta, &mut candidate_meta, &[], &[])?;
         if let Err(error) = self.durability_barrier() {
             self.uncertain = true;
             return Err(StoreError::CommitUncertain(error));
@@ -1230,7 +1230,7 @@ impl ProductStore {
         }
         let mut candidate = self.meta.fork_with_records(subset);
         let output = change(&mut candidate)?;
-        let (candidate_meta, candidate_entries) = candidate.split_records();
+        let (mut candidate_meta, candidate_entries) = candidate.split_records();
         if candidate_entries
             .keys()
             .any(|id| !target_ids.contains(id))
@@ -1306,7 +1306,7 @@ impl ProductStore {
         let notes = self.voice_notes.stage(&changes, note, &self.headers)?;
         let written = self.backend.commit_with_publication(
             &self.meta,
-            &candidate_meta,
+            &mut candidate_meta,
             &changes,
             &notes,
             publication,
@@ -1436,6 +1436,7 @@ impl ProductStore {
             upserted_ids.push(id.clone());
         }
 
+        let (mut candidate_meta, mut candidate_entries) = candidate.split_records();
         let mut changes = Vec::with_capacity(deleted_ids.len() + upserted_ids.len());
         for id in &deleted_ids {
             changes.push(RecordChange {
@@ -1445,23 +1446,20 @@ impl ProductStore {
             });
         }
         for id in &upserted_ids {
-            let new_rec = candidate
-                .record(id)
+            let (new_rec, version) = candidate_entries
+                .get(id)
                 .ok_or_else(|| StoreError::InvalidData("missing candidate record".into()))?;
-            let version = candidate
-                .record_version(id)
-                .unwrap_or_else(ProductWorkspace::alloc_record_version);
             changes.push(RecordChange {
                 id: id.as_str(),
                 old: previous.record(id),
-                new: Some((new_rec, version)),
+                new: Some((new_rec, *version)),
             });
         }
 
         let notes = self.voice_notes.stage(&changes, None, &self.headers)?;
         let written = self
             .backend
-            .commit_changes(previous, &candidate, &changes, &notes)?;
+            .commit_changes(previous, &mut candidate_meta, &changes, &notes)?;
         if let Err(error) = self.durability_barrier() {
             self.uncertain = true;
             for id in deleted_ids.into_iter().chain(upserted_ids) {
@@ -1472,7 +1470,6 @@ impl ProductStore {
         }
         self.voice_notes.apply(notes);
 
-        let (candidate_meta, mut candidate_entries) = candidate.split_records();
         self.last_record_write_count = written;
         self.meta = candidate_meta;
         {

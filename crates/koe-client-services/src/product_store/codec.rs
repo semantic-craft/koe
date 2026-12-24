@@ -438,7 +438,7 @@ struct RefDto {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ItemDto {
+pub(super) struct ItemDto {
     id: String,
     kind: String,
     text: String,
@@ -965,29 +965,35 @@ impl Serialize for ItemsSeq<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
         for item in self.0.values() {
-            seq.serialize_element(&ItemRef {
-                id: item.id.as_str(),
-                kind: match item.kind {
-                    ItemKind::Task => "task",
-                    ItemKind::Memory => "memory",
-                },
-                text: item.text.as_str(),
-                sources: SourcesSeq(item.sources.as_slice()),
-                review: match item.review {
-                    ReviewState::Proposed => "proposed",
-                    ReviewState::Accepted => "accepted",
-                    ReviewState::Dismissed => "dismissed",
-                },
-                completed: item.completed,
-                due: item.due.as_deref(),
-            })?;
+            seq.serialize_element(&ItemRef::from(item))?;
         }
         seq.end()
     }
 }
 
+impl<'a> From<&'a SourcedItem> for ItemRef<'a> {
+    fn from(item: &'a SourcedItem) -> Self {
+        Self {
+            id: item.id.as_str(),
+            kind: match item.kind {
+                ItemKind::Task => "task",
+                ItemKind::Memory => "memory",
+            },
+            text: item.text.as_str(),
+            sources: SourcesSeq(item.sources.as_slice()),
+            review: match item.review {
+                ReviewState::Proposed => "proposed",
+                ReviewState::Accepted => "accepted",
+                ReviewState::Dismissed => "dismissed",
+            },
+            completed: item.completed,
+            due: item.due.as_deref(),
+        }
+    }
+}
+
 #[derive(Serialize)]
-struct ItemRef<'a> {
+pub(super) struct ItemRef<'a> {
     id: &'a str,
     kind: &'static str,
     text: &'a str,
@@ -1685,7 +1691,7 @@ impl RefDto {
 }
 
 impl ItemDto {
-    fn into_item(self) -> Result<SourcedItem, StoreError> {
+    pub(super) fn into_item(self) -> Result<SourcedItem, StoreError> {
         Ok(SourcedItem {
             id: self.id,
             kind: match self.kind.as_str() {

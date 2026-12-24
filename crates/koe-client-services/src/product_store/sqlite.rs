@@ -627,7 +627,7 @@ impl SqliteBackend {
     pub(super) fn commit_changes(
         &mut self,
         previous_meta: &ProductWorkspace,
-        candidate_meta: &ProductWorkspace,
+        candidate_meta: &mut ProductWorkspace,
         changes: &[RecordChange<'_>],
         notes: &[VoiceNoteMembers],
     ) -> Result<usize, StoreError> {
@@ -637,7 +637,7 @@ impl SqliteBackend {
     pub(super) fn commit_with_publication(
         &mut self,
         previous_meta: &ProductWorkspace,
-        candidate_meta: &ProductWorkspace,
+        candidate_meta: &mut ProductWorkspace,
         changes: &[RecordChange<'_>],
         notes: &[VoiceNoteMembers],
         publication: Option<voice_edition::Publication>,
@@ -646,6 +646,14 @@ impl SqliteBackend {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_write_error)?;
+        for note in notes {
+            let proposals = voice_edition::proposals(&tx, &note.note_id)?;
+            candidate_meta.withdraw_voice_note_proposals(&proposals);
+        }
+        let mut publication = publication;
+        if let Some(edition) = &mut publication {
+            edition.update_proposals(&tx, previous_meta, candidate_meta)?;
+        }
         let mut written_records = 0usize;
         let mut fts_writes = 0u64;
 
