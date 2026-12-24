@@ -312,8 +312,7 @@ fn bean_meeting_stamps_record_mode() {
     );
 }
 
-#[test]
-fn voice_source_follows_the_physical_file_and_note_sentence_in_both_directions() {
+fn split_voice_note(head_title: &str, tail_title: &str) -> (Sandbox, KoeRuntime) {
     use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
@@ -340,13 +339,66 @@ fn voice_source_follows_the_physical_file_and_note_sentence_in_both_directions()
         .store
         .transact_voice_note(&["head", "tail"], members, |w| {
             for (id, duration) in [("head", 105_000), ("tail", 5000)] {
-                w.insert_record(id.into(), id.into(), RecordOrigin::Bean, 7, common::NOW, duration)?;
+                let title = if id == "head" { head_title } else { tail_title };
+                w.insert_record(id.into(), title.into(), RecordOrigin::Bean, 7, common::NOW, duration)?;
                 w.set_record_mode(id, RecordMode::QuickNote)?;
                 w.append_transcript(id, id, 200, 4900, "manual")?;
             }
+            w.set_record_project("tail", Some("roadmap"))?;
             Ok(())
         })
         .unwrap();
+    (dir, runtime)
+}
+
+#[test]
+fn search_groups_voice_note_hits_and_reopens_the_matching_physical_sentence() {
+    let (_dir, mut runtime) = split_voice_note("tail planning", "second fragment");
+    for limit in [1, 10] {
+        let result = command(
+            &mut runtime,
+            json!({"type":"search_records","query":"tail","limit":limit}),
+        );
+        let search = &result["recordSearch"];
+        assert_eq!(search["totalHits"], 1);
+        assert_eq!(search["hits"].as_array().unwrap().len(), 1);
+        let hit = &search["hits"][0];
+        assert_eq!(hit["record"]["id"], "tail");
+        assert_eq!(hit["record"]["title"], "tail planning");
+        assert_eq!(hit["record"]["durationMs"], 110_000);
+        assert_eq!(hit["record"]["segmentCount"], 2);
+        assert_eq!(hit["snippet"], "tail");
+        assert_eq!(hit["startMs"], 105_200);
+        assert_eq!(hit["matchedSegmentId"], "S1");
+        let opened = command(
+            &mut runtime,
+            json!({"type":"open_source","recordId":hit["record"]["id"],
+                "segmentId":hit["matchedSegmentId"]}),
+        );
+        assert_eq!(opened["focusSegmentId"], "S2");
+        assert_eq!(opened["playback"]["isPlaying"], false);
+        let back = command(&mut runtime, json!({"type":"back"}));
+        assert_eq!(back["recordSearch"], *search);
+    }
+}
+
+#[test]
+fn voice_note_metadata_matches_use_the_single_entry_even_when_only_the_tail_matches() {
+    let (_dir, mut runtime) = split_voice_note("planning", "second fragment");
+    for query in ["roadmap", "mode:quick_note"] {
+        let result = command(&mut runtime, json!({"type":"search_records","query":query}));
+        let search = &result["recordSearch"];
+        assert_eq!(search["totalHits"], 1);
+        let hit = &search["hits"][0];
+        assert_eq!(hit["record"]["id"], "head");
+        assert_eq!(hit["record"]["title"], "planning");
+        assert!(hit["matchedSegmentId"].is_null());
+    }
+}
+
+#[test]
+fn voice_source_follows_the_physical_file_and_note_sentence_in_both_directions() {
+    let (dir, mut runtime) = split_voice_note("head", "tail");
     let mut audio = koe_engine::wav::OpusWave::wav_header_with_rate(192_000, 16_000).to_vec();
     audio.extend(vec![0; 192_000]);
     recording_assets::save_audio(&dir.0, "tail", &audio).unwrap();

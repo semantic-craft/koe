@@ -316,6 +316,30 @@ impl KoeRuntime {
         }
     }
 
+    fn entry_row_dto<'a>(
+        &'a self,
+        record: &'a RecordHeader,
+        live_record_id: Option<&str>,
+        live_duration_ms: u64,
+    ) -> LiveRecordRowDto<'a> {
+        let mut row = self.live_record_row_dto(record, live_record_id, live_duration_ms);
+        if let Some(note) = self.store.voice_note_for_record(record.id()) {
+            row.created_at_epoch_sec = self.entry_created_at(record);
+            row.duration_ms = note.source_duration_ms;
+            row.mode = RecordMode::QuickNote.as_str();
+            row.run_id = None;
+            row.ordinal = None;
+            row.segment_count = note
+                .members
+                .iter()
+                .filter_map(|m| self.store.record_header(&m.record_id))
+                .filter(|h| h.is_live())
+                .map(RecordHeader::segment_count)
+                .sum();
+        }
+        row
+    }
+
     pub(super) fn project_records_and_search<'a>(
         &'a self,
         entries: &[&'a RecordHeader],
@@ -342,24 +366,7 @@ impl KoeRuntime {
             .min();
         let rows: Vec<LiveRecordRowDto<'a>> = projected
             .iter()
-            .map(|record| {
-                let mut row = self.live_record_row_dto(record, live_record_id, live_duration_ms);
-                if let Some(note) = self.store.voice_note_for_record(record.id()) {
-                    row.created_at_epoch_sec = self.entry_created_at(record);
-                    row.duration_ms = note.source_duration_ms;
-                    row.mode = RecordMode::QuickNote.as_str();
-                    row.run_id = None;
-                    row.ordinal = None;
-                    row.segment_count = note
-                        .members
-                        .iter()
-                        .filter_map(|m| self.store.record_header(&m.record_id))
-                        .filter(|h| h.is_live())
-                        .map(RecordHeader::segment_count)
-                        .sum();
-                }
-                row
-            })
+            .map(|record| self.entry_row_dto(record, live_record_id, live_duration_ms))
             .collect();
         let loaded_count = rows.len();
         let record_window = RecordWindowDto {
@@ -435,16 +442,34 @@ impl KoeRuntime {
             else {
                 continue;
             };
-            if !seen.insert(header.id()) {
+            let Some(entry) = self.store.record_header(self.entry_id(header.id())) else {
+                continue;
+            };
+            if !seen.insert(entry.id()) {
                 continue;
             }
             total_hits += 1;
             if hits.len() < limit {
+                let mut record = self.entry_row_dto(entry, live_record_id, live_duration_ms);
+                // Hosts open the local segment with this physical id, even on a whole-note row.
+                record.id = header.id();
+                let start_ms = match self.store.voice_note_for_record(header.id()) {
+                    Some(note) => note
+                        .members
+                        .iter()
+                        .find(|m| m.record_id == header.id())
+                        .and_then(|m| {
+                            m.start_ms
+                                .checked_add(item.start_ms)
+                                .filter(|ms| *ms < m.end_ms)
+                        }),
+                    None => Some(item.start_ms),
+                };
                 hits.push(RecordSearchHitDto {
-                    record: self.live_record_row_dto(header, live_record_id, live_duration_ms),
+                    record,
                     matched_segment_id: Some(item.source.segment_id.to_string()),
                     snippet: truncate_snippet(&item.quote, MAX_SEARCH_SNIPPET_CHARS),
-                    start_ms: Some(item.start_ms),
+                    start_ms,
                 });
             }
         }
@@ -455,7 +480,7 @@ impl KoeRuntime {
         let allow_metadata_fallback =
             filter.normalized_speaker().is_none() && (!query_lower.is_empty() || mode_only_filter);
         for header in self.sorted_records().into_iter().filter(|h| h.is_live()) {
-            if !allow_metadata_fallback || seen.contains(header.id()) {
+            if !allow_metadata_fallback {
                 continue;
             }
             if let Some(mode) = filter.mode.as_deref() {
@@ -472,12 +497,17 @@ impl KoeRuntime {
                     continue;
                 }
             }
-            seen.insert(header.id());
+            let Some(entry) = self.store.record_header(self.entry_id(header.id())) else {
+                continue;
+            };
+            if !seen.insert(entry.id()) {
+                continue;
+            }
             total_hits += 1;
             if hits.len() < limit {
-                let row = self.live_record_row_dto(header, live_record_id, live_duration_ms);
+                let row = self.entry_row_dto(entry, live_record_id, live_duration_ms);
                 let snippet = if row.preview_text().is_empty() {
-                    truncate_snippet(header.title(), MAX_SEARCH_SNIPPET_CHARS)
+                    truncate_snippet(entry.title(), MAX_SEARCH_SNIPPET_CHARS)
                 } else {
                     truncate_snippet(row.preview_text(), MAX_SEARCH_SNIPPET_CHARS)
                 };
