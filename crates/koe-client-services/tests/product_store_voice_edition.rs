@@ -1,0 +1,196 @@
+#![allow(clippy::unwrap_used)]
+
+#[path = "support/mod.rs"]
+mod support;
+
+use koe_client_base::fault_injection::{arm_fs_fault, FsFaultPoint};
+use koe_client_services::product_store::{
+    ProductStore, StoreError, VoiceNoteMember, VoiceNoteMembers, WORKSPACE_DB_FILE,
+};
+use koe_engine::domain::{MeetingMinutes, SegmentId};
+use koe_engine::minutes::parse_persisted_meeting_minutes_json;
+use koe_engine::product::{ItemKind, ProductError, RecordOrigin};
+use serde_json::json;
+
+fn seed(store: &mut ProductStore) -> MeetingMinutes {
+    let slices = [("a", 0), ("b", 1000)];
+    let members = slices.map(|(id, start_ms)| VoiceNoteMember {
+        record_id: id.into(),
+        start_ms,
+        end_ms: start_ms + 1000,
+        file_offset_ms: 0,
+    });
+    let note = VoiceNoteMembers::new("take".into(), 2000, members.into(), vec![]);
+    store
+        .transact_voice_note(&["a", "b"], note, |workspace| {
+            for (id, text) in [("a", "先读末章"), ("b", "改读前两章")] {
+                workspace.insert_record(
+                    id.into(),
+                    id.into(),
+                    RecordOrigin::ImportedAudio,
+                    0,
+                    100,
+                    1000,
+                )?;
+                workspace.append_transcript(id, text, 0, 900, "local")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let read = store.voice_note_read("b").unwrap().unwrap();
+    parse_persisted_meeting_minutes_json(
+        r#"{"schemaVersion":2,"title":"读书","overview":"改读前两章",
+        "topics":[{"text":"顺序","summary":"改读前两章","sources":["S1","S2"]}],
+        "decisions":[],"actions":[],"questions":[]}"#,
+        &read.aggregate.spine,
+        false,
+    )
+    .unwrap()
+}
+
+#[test]
+fn progress_survives_restart_and_publish_keeps_both_local_s1s() {
+    let dir = support::Directory::new("edition");
+    let mut store = dir.open();
+    let minutes = seed(&mut store);
+    let partial = json!({"attempt":2,"done":[1]});
+    assert_eq!(store.voice_note_input_version("b").unwrap(), Some(1));
+    store
+        .transact_voice_note_progress("b", 1, Some(&partial), |_| Ok(()))
+        .unwrap();
+    drop(store);
+    let mut store = dir.open();
+    assert_eq!(store.voice_note_progress("a").unwrap(), Some(partial));
+    assert!(store.voice_note_edition("b").unwrap().is_none());
+    store
+        .publish_voice_note("a", 1, &minutes, |_| Ok(()))
+        .unwrap();
+    drop(store);
+    let store = dir.open();
+    let summary = store.voice_note_summary("b").unwrap().unwrap();
+    assert_eq!(summary.title, minutes.title);
+    assert_eq!(summary.overview, minutes.overview);
+    assert_eq!(store.voice_note_input_version("a").unwrap(), Some(1));
+    assert_eq!(store.voice_note_progress("b").unwrap(), None);
+    assert_eq!(store.voice_note_edition("b").unwrap(), Some(minutes));
+    drop(store);
+    let db = rusqlite::Connection::open(dir.0.join(WORKSPACE_DB_FILE)).unwrap();
+    let raw: String = db
+        .query_row("SELECT edition_json FROM voice_notes", [], |r| r.get(0))
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let sources = &value["sources"];
+    for (i, record) in ["a", "b"].into_iter().enumerate() {
+        assert_eq!(sources[i]["record_id"], record);
+        assert_eq!(sources[i]["segment_id"], 1);
+        assert_eq!(sources[i]["start_char"], 0);
+        assert_eq!(sources[i]["end_char"], 4 + i);
+    }
+    db.execute(
+        "UPDATE voice_notes SET edition_json=json_set(edition_json,'$.sources[1].record_id','a')",
+        [],
+    )
+    .unwrap();
+    drop(db);
+    assert!(dir.open().voice_note_edition("b").is_err());
+}
+
+#[test]
+fn stale_or_invalid_results_cannot_commit_or_resurrect_a_note() {
+    let dir = support::Directory::new("stale-edition");
+    let mut store = dir.open();
+    let mut minutes = seed(&mut store);
+    store
+        .publish_voice_note("b", 1, &minutes, |_| Ok(()))
+        .unwrap();
+    store
+        .transact_voice_note_progress("a", 1, Some(&json!({"done":1})), |_| Ok(()))
+        .unwrap();
+    store
+        .transact_records(&["b"], |w| {
+            w.append_transcript("b", "再等等", 900, 1000, "local")
+        })
+        .unwrap();
+    assert_eq!(store.voice_note_input_version("a").unwrap(), Some(2));
+    assert!(matches!(
+        store.publish_voice_note("a", 1, &minutes, |_| Ok(())),
+        Err(StoreError::Domain(ProductError::StaleRequest))
+    ));
+    assert!(store
+        .transact_voice_note_progress("a", 1, Some(&json!({})), |_| Ok(()))
+        .is_err());
+    minutes.spine_revision = store
+        .voice_note_read("b")
+        .unwrap()
+        .unwrap()
+        .aggregate
+        .spine
+        .revision();
+    minutes.topics[0]
+        .citations
+        .push(SegmentId::new(999).unwrap());
+    assert!(store
+        .publish_voice_note("b", 2, &minutes, |_| Ok(()))
+        .is_err());
+    drop(store);
+    let store = dir.open();
+    assert!(store.voice_note_progress("b").unwrap().is_none());
+    assert!(store.voice_note_summary("a").unwrap().is_none());
+}
+
+#[test]
+fn edition_and_workspace_changes_commit_or_roll_back_together() {
+    let dir = support::Directory::new("atomic-edition");
+    let mut store = dir.open();
+    let minutes = seed(&mut store);
+    let partial = json!({"attempt":1});
+    store
+        .transact_voice_note_progress("b", 1, Some(&partial), |_| Ok(()))
+        .unwrap();
+    let err = store
+        .publish_voice_note("a", 1, &minutes, |w| {
+            w.append_transcript("b", "再等等", 900, 1000, "local")
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        StoreError::Domain(ProductError::StaleRequest)
+    ));
+    assert_eq!(store.voice_note_input_version("b").unwrap(), Some(1));
+    assert_eq!(
+        store
+            .voice_note_read("b")
+            .unwrap()
+            .unwrap()
+            .aggregate
+            .spine
+            .iter()
+            .count(),
+        2
+    );
+    for (fault, committed) in [
+        (FsFaultPoint::AtomicRename, false),
+        (FsFaultPoint::StoreDirSync, true),
+    ] {
+        let guard = arm_fs_fault(fault, 0, "edition fault");
+        let err = store
+            .publish_voice_note("b", 1, &minutes, |w| {
+                w.propose_item(ItemKind::Task, "改读前两章", vec![support::source("b")])?;
+                Ok(())
+            })
+            .unwrap_err();
+        drop(guard);
+        assert_eq!(matches!(err, StoreError::CommitUncertain(_)), committed);
+        drop(store);
+        store = dir.open();
+        assert_eq!(store.state().items.len(), usize::from(committed));
+        assert_eq!(
+            store.voice_note_progress("a").unwrap().as_ref(),
+            (!committed).then_some(&partial)
+        );
+        assert_eq!(
+            store.voice_note_edition("b").unwrap().as_ref(),
+            committed.then_some(&minutes)
+        );
+    }
+}

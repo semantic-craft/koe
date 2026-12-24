@@ -10,6 +10,7 @@ mod voice_notes;
 
 pub use voice_note_read::{VoiceNoteRead, VoiceNoteSource};
 use voice_notes::VoiceNotes;
+pub use sqlite::voice_edition::VoiceNoteSummary;
 pub use sqlite::voice_history::{VoiceNoteQuote, VoiceNoteRevision};
 pub use voice_notes::{VoiceNoteMember, VoiceNoteMembers};
 
@@ -1177,7 +1178,7 @@ impl ProductStore {
         record_ids: &[S],
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, StoreError> {
-        self.transact_records_inner(record_ids, None, change)
+        self.transact_records_inner(record_ids, None, None, change)
     }
 
     /// Commits a complete ordered membership and its targeted records in one transaction.
@@ -1187,7 +1188,7 @@ impl ProductStore {
         note: VoiceNoteMembers,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, StoreError> {
-        self.transact_records_inner(record_ids, Some(note), change)
+        self.transact_records_inner(record_ids, Some(note), None, change)
     }
 
     /// Explicit membership only. Legacy and ordinary standalone records return none.
@@ -1206,6 +1207,7 @@ impl ProductStore {
         &mut self,
         record_ids: &[S],
         note: Option<VoiceNoteMembers>,
+        publication: Option<sqlite::voice_edition::Publication>,
         change: impl FnOnce(&mut ProductWorkspace) -> Result<T, ProductError>,
     ) -> Result<T, StoreError> {
         if self.uncertain {
@@ -1277,7 +1279,12 @@ impl ProductStore {
 
         let meta_changed =
             candidate_meta.revision() != self.meta.revision() || candidate_meta != self.meta;
-        if !meta_changed && deleted.is_empty() && upserted.is_empty() && note.is_none() {
+        if !meta_changed
+            && deleted.is_empty()
+            && upserted.is_empty()
+            && note.is_none()
+            && publication.is_none()
+        {
             return Ok(output);
         }
 
@@ -1297,9 +1304,13 @@ impl ProductStore {
             });
         }
         let notes = self.voice_notes.stage(&changes, note, &self.headers)?;
-        let written = self
-            .backend
-            .commit_changes(&self.meta, &candidate_meta, &changes, &notes)?;
+        let written = self.backend.commit_with_publication(
+            &self.meta,
+            &candidate_meta,
+            &changes,
+            &notes,
+            publication,
+        )?;
         if let Err(error) = self.durability_barrier() {
             self.uncertain = true;
             for (id, old_arc) in deleted {

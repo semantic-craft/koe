@@ -28,6 +28,7 @@ use super::header::{preview_text, PersistedRecordHeader, RecordHeader, RecordMin
 use super::sqlite_fts;
 use super::{StoreError, VoiceNoteMembers, VoiceNotes};
 
+pub(super) mod voice_edition;
 pub(super) mod voice_history;
 
 pub(super) const SCHEMA_VERSION: i64 = 2;
@@ -630,6 +631,17 @@ impl SqliteBackend {
         changes: &[RecordChange<'_>],
         notes: &[VoiceNoteMembers],
     ) -> Result<usize, StoreError> {
+        self.commit_with_publication(previous_meta, candidate_meta, changes, notes, None)
+    }
+
+    pub(super) fn commit_with_publication(
+        &mut self,
+        previous_meta: &ProductWorkspace,
+        candidate_meta: &ProductWorkspace,
+        changes: &[RecordChange<'_>],
+        notes: &[VoiceNoteMembers],
+        publication: Option<voice_edition::Publication>,
+    ) -> Result<usize, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -706,6 +718,9 @@ impl SqliteBackend {
                 .map_err(map_write_error)?;
                 voice_history::sync(&tx, note, changes)?;
             }
+        }
+        if let Some(publication) = publication {
+            publication.write(&tx)?;
         }
         write_workspace_meta(&tx, candidate_meta, false)?;
 
