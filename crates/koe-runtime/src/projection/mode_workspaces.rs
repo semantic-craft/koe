@@ -105,6 +105,7 @@ struct QuickNoteCardDto<'a> {
     minutes_stale: bool,
     can_summarize: bool,
     segments: Vec<TranscriptLine>,
+    summary_preview: Option<String>,
     gist: Option<String>,
     topics: Vec<QuickNoteTopicDto>,
     next_steps: Vec<WorkspaceItemDto<'a>>,
@@ -607,7 +608,7 @@ impl KoeRuntime {
                 } else {
                     record.duration_ms()
                 };
-                let (segments, gist, topics) = if is_inspectable {
+                let (segments, topics) = if is_inspectable {
                     match self.store.record(rec_id) {
                         Some(hydrated) => {
                             let segments = hydrated
@@ -616,17 +617,11 @@ impl KoeRuntime {
                                 .iter()
                                 .map(TranscriptLine::from)
                                 .collect();
-                            let gist = hydrated
-                                .aggregate
-                                .minutes
-                                .as_ref()
-                                .map(|m| m.overview.trim())
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned);
                             let topics = hydrated
                                 .aggregate
                                 .minutes
                                 .as_ref()
+                                .filter(|_| !record.is_minutes_stale())
                                 .map(|m| {
                                     m.topics
                                         .iter()
@@ -645,26 +640,10 @@ impl KoeRuntime {
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            (segments, gist, topics)
+                            (segments, topics)
                         }
-                        None => (Vec::new(), None, Vec::new()),
+                        None => (Vec::new(), Vec::new()),
                     }
-                } else if record.has_minutes() {
-                    let segments = if record.segment_count() > 0 {
-                        self.store
-                            .first_segment(rec_id)
-                            .into_iter()
-                            .map(|seg| TranscriptLine::from(&seg))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    let gist = self
-                        .store
-                        .minutes_summary(rec_id)
-                        .map(|m| m.overview().trim().to_owned())
-                        .filter(|s| !s.is_empty());
-                    (segments, gist, Vec::new())
                 } else if record.segment_count() > 0 {
                     let segments = self
                         .store
@@ -672,10 +651,17 @@ impl KoeRuntime {
                         .into_iter()
                         .map(|seg| TranscriptLine::from(&seg))
                         .collect();
-                    (segments, None, Vec::new())
+                    (segments, Vec::new())
                 } else {
-                    (Vec::new(), None, Vec::new())
+                    (Vec::new(), Vec::new())
                 };
+                let summary = self.current_minutes_summary(record);
+                let summary_preview = summary
+                    .as_ref()
+                    .and_then(|m| super::records::summary_preview(record.title(), m));
+                let gist = summary
+                    .map(|m| m.overview().to_owned())
+                    .filter(|s| !s.is_empty());
                 let next_steps = if is_inspectable {
                     items.for_record(rec_id)
                 } else {
@@ -696,6 +682,7 @@ impl KoeRuntime {
                     minutes_stale: record.is_minutes_stale(),
                     can_summarize,
                     segments,
+                    summary_preview,
                     gist,
                     topics,
                     next_steps,

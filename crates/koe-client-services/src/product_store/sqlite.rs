@@ -158,6 +158,8 @@ struct SourceRefJson {
 
 #[derive(Deserialize)]
 struct MinutesSummaryJson {
+    #[serde(default)]
+    title: String,
     overview: String,
     #[serde(default)]
     decisions: Option<Vec<serde::de::IgnoredAny>>,
@@ -556,6 +558,7 @@ impl SqliteBackend {
         let parsed: MinutesSummaryJson =
             serde_json::from_str(&json).map_err(|e| invalid(e.to_string()))?;
         Ok(Some(RecordMinutesSummary::new(
+            parsed.title.trim().to_owned(),
             parsed.overview.trim().to_owned(),
             parsed.decisions.map_or(0, |d| d.len()),
         )))

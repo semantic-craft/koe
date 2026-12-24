@@ -1238,3 +1238,175 @@ fn search_records_inline_filters_support_filter_only_and_multi_colon_literals() 
     );
     assert!(hit_ids_for(&mut runtime, "speaker:林工 mode:quick_note").is_empty());
 }
+
+fn quick_card<'a>(snapshot: &'a Value, id: &str) -> &'a Value {
+    snapshot["workspaces"]["quickNote"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap()
+}
+
+#[test]
+fn note_previews_preserve_names_and_focus_across_reopens_and_reject_late_summaries() {
+    use koe_engine::minutes::parse_meeting_minutes_json;
+    use koe_engine::product::{ProductError, RecordMode};
+
+    let dir = Sandbox::new();
+    let morning = common::NOW - 36_000;
+    let original = "随心闪记 08:00";
+    let edited = "读《乡土中国》";
+    let topic = "差序格局";
+    let overview = "关系像水波一样向外扩展。";
+    let evening = "文字下乡";
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    runtime
+        .commit(|w| {
+            for (id, at, text) in [
+                ("am", morning, "今天读差序格局，关系像水波一样向外扩展。"),
+                ("pm", common::NOW, "晚上再读文字下乡，熟人社会如何交流？"),
+                ("other", morning + 60, "回家路上再想想。"),
+            ] {
+                w.insert_record(id.into(), original.into(), RecordOrigin::Note, 0, at, 5_000)?;
+                w.set_record_mode(id, RecordMode::QuickNote)?;
+                w.append_transcript(id, text, 0, 4_000, "manual")?;
+            }
+            // Project heads expose their citation-bearing detail alongside the list.
+            w.set_record_project("am", Some("读书"))?;
+            w.rename_record("am", edited)?;
+            Ok(())
+        })
+        .unwrap();
+    drop(runtime);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let initial = runtime.snapshot(common::NOW);
+    assert_eq!(quick_card(&initial, "am")["title"], edited);
+    assert!(find_row(&initial, "am")["summaryPreview"].is_null());
+    assert!(find_row(&initial, "am")["preview"]
+        .as_str()
+        .unwrap()
+        .contains(topic));
+    runtime
+        .commit(|w| {
+            for (id, title, summary) in [
+                ("am", topic, overview),
+                ("pm", evening, "文字下乡，熟人社会如何交流？"),
+                ("other", original, " 本次讨论围绕…… "),
+            ] {
+                let key = w.begin_analysis(id, AnalysisStage::Summarizing)?;
+                let spine = &w.record(id).unwrap().aggregate.spine;
+                let raw = json!({
+                    "schemaVersion": 2, "title": title, "overview": summary,
+                    "topics": [{"text": title, "summary": summary, "sources": ["S1"]}],
+                    "decisions": [], "actions": [], "questions": [], "terms": [], "reviewItems": []
+                });
+                let minutes = parse_meeting_minutes_json(&raw.to_string(), spine).unwrap();
+                w.complete_summary(&key, minutes)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(runtime);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let snap = runtime.snapshot(common::NOW);
+    for row in [find_row(&snap, "am"), quick_card(&snap, "am")] {
+        assert_eq!(row["title"], edited);
+        assert_eq!(row["createdAtEpochSec"], morning);
+        assert_eq!(row["durationMs"], 5_000);
+        let preview = row["summaryPreview"].as_str().unwrap();
+        assert!(preview.contains(topic) && preview.contains(overview));
+    }
+    assert_eq!(quick_card(&snap, "am")["gist"], overview);
+    for row in [find_row(&snap, "pm"), quick_card(&snap, "pm")] {
+        assert_eq!(row["title"], original);
+        assert_eq!(row["createdAtEpochSec"], common::NOW);
+        assert_eq!(row["summaryPreview"], "文字下乡，熟人社会如何交流？");
+    }
+    for row in [find_row(&snap, "other"), quick_card(&snap, "other")] {
+        assert!(row["summaryPreview"].is_null());
+    }
+    runtime.commit(|w| w.rename_record("am", topic)).unwrap();
+    drop(runtime);
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let snap = runtime.snapshot(common::NOW);
+    for row in [find_row(&snap, "am"), quick_card(&snap, "am")] {
+        assert_eq!(row["title"], topic);
+        assert_eq!(row["summaryPreview"], overview);
+    }
+    let detail = runtime.record_detail_json("am").unwrap();
+    assert!(!detail["summary"].as_array().unwrap().is_empty());
+    assert!(!detail["structuredMinutes"].is_null());
+    assert!(!quick_card(&snap, "am")["topics"][0]["sources"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    runtime
+        .commit(|w| {
+            let old = w.record("am").unwrap().aggregate.minutes.clone().unwrap();
+            let key = w.begin_analysis("am", AnalysisStage::Summarizing)?;
+            w.append_transcript("am", "刚才的说法需要修正。", 4_000, 5_000, "manual")?;
+            assert!(matches!(
+                w.complete_summary(&key, old),
+                Err(ProductError::StaleRequest)
+            ));
+            w.append_transcript("pm", "也要看看陌生人之间。", 4_000, 5_000, "manual")?;
+            Ok(())
+        })
+        .unwrap();
+    drop(runtime);
+    let runtime = KoeRuntime::open(&dir.0).unwrap();
+    let snap = runtime.snapshot(common::NOW);
+    for row in [find_row(&snap, "am"), quick_card(&snap, "am")] {
+        assert_eq!(row["title"], topic);
+        assert!(row["summaryPreview"].is_null());
+        assert_eq!(row["status"], "处理失败");
+    }
+    for row in [find_row(&snap, "pm"), quick_card(&snap, "pm")] {
+        assert!(row["summaryPreview"].is_null());
+        assert_eq!(row["status"], "原文已变更待重算");
+    }
+    assert!(quick_card(&snap, "am")["gist"].is_null());
+    assert_eq!(quick_card(&snap, "am")["topics"], json!([]));
+    let detail = runtime.record_detail_json("am").unwrap();
+    assert!(detail["structuredMinutes"].is_null());
+    assert_eq!(detail["summary"], json!([]));
+}
+
+#[test]
+fn pending_note_previews_keep_raw_transcript_and_expose_processing_status() {
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let text = "下周回访读者。";
+    let key = runtime
+        .commit(|w| {
+            w.insert_record(
+                "note".into(),
+                "回访".into(),
+                RecordOrigin::Note,
+                0,
+                common::NOW,
+                5_000,
+            )?;
+            w.set_record_mode("note", koe_engine::product::RecordMode::QuickNote)?;
+            w.append_transcript("note", text, 0, 4_000, "manual")?;
+            w.begin_analysis("note", AnalysisStage::Summarizing)
+        })
+        .unwrap();
+    for status in ["整理中", "处理失败"] {
+        if status == "处理失败" {
+            runtime
+                .commit(|w| w.fail_analysis(&key, "offline"))
+                .unwrap();
+        }
+        let snap = runtime.snapshot(common::NOW);
+        let row = find_row(&snap, "note");
+        let card = quick_card(&snap, "note");
+        assert_eq!(row["preview"], text);
+        assert_eq!(card["segments"][0]["text"], text);
+        for entry in [row, card] {
+            assert!(entry["summaryPreview"].is_null());
+            assert_eq!(entry["status"], status);
+        }
+    }
+}
