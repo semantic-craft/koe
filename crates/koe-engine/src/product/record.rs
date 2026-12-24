@@ -151,7 +151,7 @@ impl ProductWorkspace {
         record.minutes_revision = None;
         record.live_summary = AnalysisState::Idle;
         record.analysis = AnalysisState::Idle;
-        record.content_changed();
+        record.content_changed(&mut self.items);
         self.changed();
         Ok(true)
     }
@@ -321,7 +321,7 @@ impl ProductWorkspace {
             .append_segment(clean, start_ms, end_ms, "auto", provider)
             .ok_or_else(|| ProductError::InvalidInput("无法保存文字片段".to_string()))?;
         record.aggregate.duration_ms = record.aggregate.duration_ms.max(end_ms);
-        record.content_changed();
+        record.content_changed(&mut self.items);
         self.changed();
         Ok(segment)
     }
@@ -484,7 +484,7 @@ impl ProductWorkspace {
                 id
             };
         record.aggregate.duration_ms = record.aggregate.duration_ms.max(input.end_ms);
-        record.content_changed();
+        record.content_changed(&mut self.items);
         self.changed();
         Ok(segment)
     }
@@ -592,6 +592,8 @@ impl ProductWorkspace {
         }
         validate_minutes_grounding(&minutes, snapshot)
             .map_err(|_| ProductError::InvalidEvidence)?;
+        // Older stores may still contain proposals from an invalidated summary.
+        record.retire_stale_note_candidates(&mut self.items);
         record.aggregate.minutes = Some(minutes);
         record.minutes_revision = Some(key.input_revision);
         record.live_summary = AnalysisState::Ready {
@@ -669,6 +671,8 @@ impl ProductWorkspace {
                     .map(|p| (ItemKind::Memory, p.claim.clone(), p.citations.clone(), None)),
             )
             .collect();
+        // Older stores may still contain proposals from an invalidated summary.
+        record.retire_stale_note_candidates(&mut self.items);
         record.aggregate.minutes = Some(minutes);
         record.minutes_revision = Some(key.input_revision);
         record.analysis = AnalysisState::Ready {
@@ -794,8 +798,55 @@ impl ProductRecord {
         }
     }
 
-    fn content_changed(&mut self) {
+    /// Whether an unchanged proposal matches a superseded quick-note action or decision.
+    pub fn is_stale_note_candidate(&self, item: &SourcedItem) -> bool {
+        if self.mode != RecordMode::QuickNote
+            || !self.is_minutes_stale()
+            || item.review != ReviewState::Proposed
+            || item
+                .sources
+                .iter()
+                .any(|s| s.record_id != self.aggregate.recording_id)
+        {
+            return false;
+        }
+        let Some(minutes) = self.aggregate.minutes.as_ref() else {
+            return false;
+        };
+        let points = match item.kind {
+            ItemKind::Task => &minutes.actions,
+            ItemKind::Memory => &minutes.decisions,
+        };
+        points.iter().any(|point| {
+            // Match the normalized source set produced by propose_with_due.
+            item.text == point.claim.trim()
+                && item.due == point.due
+                && point
+                    .citations
+                    .iter()
+                    .copied()
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .eq(item.sources.iter().map(|s| s.segment_id))
+        })
+    }
+
+    fn retire_stale_note_candidates(&self, items: &mut BTreeMap<String, SourcedItem>) {
+        if self.mode == RecordMode::QuickNote && self.is_minutes_stale() {
+            items.retain(|_, item| !self.is_stale_note_candidate(item));
+        }
+    }
+
+    pub(super) fn advance_content_revision(&mut self, items: &mut BTreeMap<String, SourcedItem>) {
+        let was_stale = self.is_minutes_stale();
         self.content_revision = self.content_revision.saturating_add(1);
+        if !was_stale {
+            self.retire_stale_note_candidates(items);
+        }
+    }
+
+    fn content_changed(&mut self, items: &mut BTreeMap<String, SourcedItem>) {
+        self.advance_content_revision(items);
         if let AnalysisState::Pending {
             key,
             stage: AnalysisStage::Summarizing,

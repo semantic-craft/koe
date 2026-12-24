@@ -362,11 +362,24 @@ struct RecordDetailView: View {
     }
 
     @ViewBuilder private func summary(_ detail: RecordDetailSnapshot) -> some View {
-        if let minutes = detail.currentMinutes {
+        if detail.minutesStale {
+            StaleMinutesBanner(recordId: detail.id, isProcessing: detail.isProcessing, store: store)
+        }
+        if let original = detail.shortOriginal {
+            Text("原话").font(.headline)
+            Text(original).textSelection(.enabled)
+            if detail.currentMinutes == nil && !detail.minutesStale {
+                KoeActionButton("整理纪要", systemImage: "text.alignleft") {
+                    store.send(.summarize(recordId: detail.id))
+                }
+                .disabled(detail.isProcessing)
+                .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
+            }
+        } else if let minutes = detail.currentMinutes {
             ReadingOutline(minutes: minutes, recordTitle: detail.title) { id in
                 if let source = detail.transcriptSource(id) { jumpToHighlight(source) }
             }
-        } else if detail.summary.isEmpty {
+        } else if detail.showsEmptyMinutes {
             KoeCard {
                 VStack(spacing: AppSpacing.md) {
                     EmptyState(icon: "text.alignleft", title: "纪要还没有生成", detail: "原始内容已经保留。整理后，这里会显示结论和对应的原话。")
@@ -377,8 +390,6 @@ struct RecordDetailView: View {
                     .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
                 }
             }
-        } else if detail.minutesStale {
-            StaleMinutesBanner(recordId: detail.id, isProcessing: detail.isProcessing, store: store)
         }
         ForEach(SummarySectionItem.keyed(detail.visibleSummary)) { item in
             let block = item.section

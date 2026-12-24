@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.semanticcraft.koe.core.CaptureMode
@@ -92,6 +93,7 @@ internal fun QuickNoteWorkspaceScreen(
         }
         if (cards.isEmpty()) item { Text("此分类暂无闪记", color = KoeTheme.colors.textMuted, fontSize = KoeFontSizes.sm) }
         cards.forEach { card ->
+            val expanded = selection == null && inspected?.id == card.id
             item(key = "card-" + card.id) {
                 KoeCard {
                     Row(Modifier.fillMaxWidth().clickable {
@@ -101,9 +103,17 @@ internal fun QuickNoteWorkspaceScreen(
                     }.padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             WorkspaceTitle(card.title)
+                            val excerpt = card.segments.firstOrNull { it.text.isNotBlank() }?.text
+                            recordPreview(card.previewSummary, excerpt)?.let {
+                                Text(it, color = KoeTheme.colors.textSecondary, fontSize = KoeFontSizes.xs,
+                                    maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+                            }
                             Text(
-                                text = listOf(TimeLabel.date(card.createdAtEpochSec), card.project ?: "收件箱", card.status)
-                                    .filter { it.isNotBlank() }.joinToString(" · "),
+                                text = listOfNotNull(
+                                    TimeLabel.date(card.createdAtEpochSec),
+                                    card.durationMs.takeIf { it > 0L }?.let { TimeLabel.duration(it) },
+                                    card.project ?: "收件箱", card.status,
+                                ).filter { it.isNotBlank() }.joinToString(" · "),
                                 color = KoeTheme.colors.textMuted,
                                 fontSize = KoeFontSizes.xs,
                                 style = TextStyle(fontFeatureSettings = KoeTabularDigits),
@@ -115,7 +125,7 @@ internal fun QuickNoteWorkspaceScreen(
                         Modifier.testTag("assign-" + card.id), isPrimary = false)
                 }
             }
-            if (selection == null && inspected?.id == card.id) quickNoteDetail(card, store, onSelectRecord, onOpenSource)
+            if (expanded) quickNoteDetail(card, store, onSelectRecord, onOpenSource)
         }
     }
     assignIds?.let { targets ->
@@ -133,29 +143,43 @@ internal fun QuickNoteWorkspaceScreen(
     }
 }
 
+private val QuickNoteCardSnapshot.previewSummary: String?
+    get() {
+        if (minutesStale) return null
+        return summaryPreview?.takeIf { it.isNotBlank() } ?: gist?.trim()?.takeUnless { it == title.trim() }
+    }
+
 private fun LazyListScope.quickNoteDetail(
     card: QuickNoteCardSnapshot, store: HostSessionStore, onSelectRecord: (String) -> Unit,
     onOpenSource: (SourceSnapshot) -> Unit,
 ) {
-    item { WorkspaceTitle("原文") }
-    items(card.segments, key = { "segment-${card.id}-${it.id}" }) { TranscriptSegment(it) }
-    if (card.segments.isEmpty()) item { Text("暂无原文", color = KoeTheme.colors.textMuted, fontSize = KoeFontSizes.sm) }
-    item {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            WorkspaceTitle("AI 分析")
-            card.gist?.let { Text(it, color = KoeTheme.colors.textPrimary, fontSize = KoeFontSizes.sm) }
-            if (card.gist.isNullOrBlank() && card.topics.isEmpty()) {
-                Text("尚未生成分析", color = KoeTheme.colors.textMuted, fontSize = KoeFontSizes.sm)
+    if (card.segments.isNotEmpty()) {
+        item { WorkspaceTitle("原文") }
+        items(card.segments, key = { "segment-${card.id}-${it.id}" }) { TranscriptSegment(it) }
+    }
+    if (!card.minutesStale) {
+        val heading = card.title.trim()
+        val preview = card.previewSummary?.trim().orEmpty()
+        val gist = card.gist?.trim().orEmpty()
+        if (gist.isNotEmpty() && !preview.endsWith(gist) && gist != heading &&
+            card.topics.none { it.summary.trim() == gist } && card.segments.none { it.text.trim() == gist }
+        ) {
+            item { Text(gist, color = KoeTheme.colors.textPrimary, fontSize = KoeFontSizes.sm) }
+        }
+        for (topic in card.topics) {
+            val title = topic.title.trim().takeUnless { it == heading || it == preview }.orEmpty()
+            val summary = topic.summary.trim().takeUnless { it == heading || it == title || it == preview }.orEmpty()
+            if (title.isEmpty() && summary.isEmpty() && topic.sources.isEmpty()) continue
+            item {
+                KoeCard {
+                    if (title.isNotEmpty()) WorkspaceTitle(title)
+                    if (summary.isNotEmpty()) Text(summary, color = KoeTheme.colors.textSecondary, fontSize = KoeFontSizes.sm)
+                    WorkspaceSources(StableList(topic.sources), onOpenSource, "topic")
+                }
             }
         }
     }
-    items(card.topics) { topic ->
-        KoeCard {
-            WorkspaceTitle(topic.title)
-            Text(topic.summary, color = KoeTheme.colors.textSecondary, fontSize = KoeFontSizes.sm)
-            WorkspaceSources(StableList(topic.sources), onOpenSource, "topic")
-        }
-    }
+    // Rust removes stale generated suggestions while retaining user-reviewed items.
     if (card.nextSteps.isNotEmpty()) item { WorkspaceTitle("下一步") }
     items(card.nextSteps, key = { "step-" + it.id }) { WorkspaceReviewRow(store, it, onOpenSource) }
     item {

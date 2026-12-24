@@ -268,9 +268,9 @@ final class IOSBluetoothTests: XCTestCase {
             XCTAssertNotEqual(host.wakeupScheduler.armedDelayMs, 250)
 
             var catalog: [UInt8] = [1, 0]
-            let fileId: UInt32 = 1_797_300_002
-            let endId: UInt32 = fileId + 10
             let durationMs: UInt32 = 10_000
+            let endId = UInt32(Date().timeIntervalSince1970) - 1
+            let fileId = endId - durationMs / 1_000
             withUnsafeBytes(of: fileId.littleEndian) { catalog.append(contentsOf: $0) }
             withUnsafeBytes(of: endId.littleEndian) { catalog.append(contentsOf: $0) }
             withUnsafeBytes(of: durationMs.littleEndian) { catalog.append(contentsOf: $0) }

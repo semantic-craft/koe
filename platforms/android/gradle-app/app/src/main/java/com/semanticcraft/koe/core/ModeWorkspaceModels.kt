@@ -159,6 +159,7 @@ data class QuickNoteCardSnapshot(
     val canSummarize: Boolean = false,
     val segments: List<SegmentSnapshot> = emptyList(),
     val gist: String? = null,
+    val summaryPreview: String? = null,
     val topics: List<QuickNoteTopicSnapshot> = emptyList(),
     val nextSteps: List<WorkspaceSourcedItemSnapshot> = emptyList(),
 )

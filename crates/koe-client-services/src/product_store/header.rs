@@ -704,13 +704,15 @@ impl RecordHeader {
 /// Lightweight summary metadata parsed from `record_minutes` without hydrating transcript segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordMinutesSummary {
+    title: String,
     overview: String,
     decision_count: usize,
 }
 
 impl RecordMinutesSummary {
-    pub(super) fn new(overview: String, decision_count: usize) -> Self {
+    pub(super) fn new(title: String, overview: String, decision_count: usize) -> Self {
         Self {
+            title,
             overview,
             decision_count,
         }
@@ -718,9 +720,16 @@ impl RecordMinutesSummary {
 
     pub(super) fn from_minutes(minutes: &MeetingMinutes) -> Self {
         Self {
+            title: minutes.title.trim().to_owned(),
             overview: minutes.overview.trim().to_owned(),
             decision_count: minutes.decisions.len(),
         }
+    }
+
+    /// Generated subject, independent of the editable recording name.
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.title
     }
 
     /// Trimmed high-level summary overview text.

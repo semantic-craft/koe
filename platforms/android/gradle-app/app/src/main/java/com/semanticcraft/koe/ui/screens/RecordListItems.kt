@@ -78,8 +78,7 @@ internal fun RecordRowCard(
                 }
             }
 
-            val preview = record.summaryPreview ?: record.preview
-            if (preview.isNotEmpty()) {
+            recordPreview(record.summaryPreview, record.preview)?.let { preview ->
                 Text(
                     text = preview,
                     color = colors.textSecondary,
@@ -238,6 +237,14 @@ internal fun RecordSwipeTrashBackground(modifier: Modifier = Modifier) {
             )
         }
     }
+}
+
+internal fun recordPreview(summary: String?, transcript: String?): String? {
+    summary?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+    val text = transcript?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val end = text.indexOfFirst { it in "。！？!?\n\r" }
+    val sentence = if (end < 0) text else text.take(end + 1).trimEnd()
+    return "原话：$sentence"
 }
 
 private fun recordMetadataLine(record: RecordSnapshot): String {

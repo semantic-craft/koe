@@ -452,3 +452,212 @@ fn note_styles_preserve_json_and_grounding_rules() {
         assert!(prompt.contains("\"schemaVersion\": 2"));
     }
 }
+
+#[test]
+fn speculative_sources_cannot_publish_decisions_or_create_action_candidates() {
+    let spine = source_spine(&[
+        "发布可能推迟。",
+        "也许可以做一个插件。",
+        "我建议定期复盘。",
+        "我先整理表格，再发给同事。",
+    ]);
+    let raw = r#"{
+        "schemaVersion":2,"title":"发布已决定推迟","overview":"发布已决定推迟。先整理表格，再发给同事。",
+        "topics":[{"text":"发布安排","summary":"发布已决定推迟。","sources":["S1"],
+                   "points":[{"text":"发布可能推迟","sources":["S1"]}]}],
+        "decisions":[{"text":"已决定推迟","sources":["S1"]},
+                     {"text":"定期复盘","sources":["S3"]}],
+        "actions":[{"text":"做一个插件","sources":["S2"]},
+                   {"text":"整理表格","sources":["S4"]},{"text":"发给同事","sources":["S4"]}]
+    }"#;
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert!(note.decisions.is_empty());
+    assert_eq!(note.title, "发布可能推迟");
+    assert_eq!(note.overview, "发布可能推迟。先整理表格，再发给同事。");
+    assert_eq!(note.topics[0].summary, "发布可能推迟。");
+    assert_eq!(note.topics[0].points[0].claim, "发布可能推迟");
+    assert_eq!(note.actions.len(), 2);
+    assert_eq!(note.actions[0].claim, "整理表格");
+    assert_eq!(note.actions[1].claim, "发给同事");
+    assert!(note.actions.iter().all(|a| a.due.is_none()));
+    for (id, phrase) in [
+        ("S1", "可能推迟"),
+        ("S2", "也许可以做一个插件"),
+        ("S3", "建议定期复盘"),
+    ] {
+        assert!(note
+            .review_items
+            .iter()
+            .any(|s| s.contains(id) && s.contains(phrase)));
+    }
+    let saved = encode_meeting_minutes_json(&note);
+    assert_eq!(parse_meeting_minutes_json(&saved, &spine).unwrap(), note);
+    assert_eq!(
+        parse_persisted_meeting_minutes_json(raw, &spine, true)
+            .unwrap()
+            .actions
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn speculative_clause_does_not_cancel_a_separate_commitment() {
+    let spine = source_spine(&[
+        "也许改版，但我明天先查故障。",
+        "我建议定期复盘。",
+        "大家一致同意定期复盘。",
+        "我决定尽可能提前提交。",
+        "我要分析可能推迟的原因。",
+        "我会按建议修改标题。",
+    ]);
+    let raw = r#"{
+        "topics":[],"title":"跟进计划","overview":"大家一致同意定期复盘。",
+        "decisions":[{"text":"定期复盘","sources":["S2","S3"]}],
+        "actions":[{"text":"改版","sources":["S1"]},{"text":"查故障","sources":["S1"]},
+                   {"text":"提前提交","sources":["S4"]},{"text":"分析可能推迟的原因","sources":["S5"]},{"text":"修改标题","sources":["S6"]}]
+    }"#;
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert_eq!(note.decisions.len(), 1);
+    assert_eq!(note.overview, "大家一致同意定期复盘。");
+    assert_eq!(
+        note.actions
+            .iter()
+            .map(|a| a.claim.as_str())
+            .collect::<Vec<_>>(),
+        ["查故障", "提前提交", "分析可能推迟的原因", "修改标题"]
+    );
+}
+
+#[test]
+fn published_commitment_survives_effort_qualifier() {
+    let spine = source_spine(&["我会尽一切可能联系客户，也许可以改版，我先准备清单。"]);
+    let raw = r#"{
+        "topics":[],"title":"跟进计划","overview":"先准备清单。",
+        "actions":[{"text":"联系客户","sources":["S1"]},{"text":"改版","sources":["S1"]},
+                   {"text":"准备清单","sources":["S1"]}]
+    }"#;
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert_eq!(
+        note.actions
+            .iter()
+            .map(|a| a.claim.as_str())
+            .collect::<Vec<_>>(),
+        ["联系客户", "准备清单"]
+    );
+    assert_eq!(note.review_items, ["S1：也许可以改版"]);
+}
+
+#[test]
+fn published_consensus_needs_more_than_a_personal_suggestion() {
+    let spine = source_spine(&["我建议定期复盘。"]);
+    let raw = r#"{
+        "title":"大家一致同意定期复盘","overview":"大家一致同意定期复盘。",
+        "topics":[{"text":"大家一致同意定期复盘","summary":"大家一致同意定期复盘。",
+                   "sources":["S1"],"points":[{"text":"大家一致同意定期复盘","sources":["S1"]}]}],
+        "decisions":[{"text":"大家一致同意定期复盘","sources":["S1"]}]
+    }"#;
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert!(note.decisions.is_empty(), "{note:?}");
+    assert_eq!(note.title, "我建议定期复盘");
+    assert_eq!(note.overview, "我建议定期复盘。");
+    assert_eq!(note.topics[0].title, "我建议定期复盘");
+    assert_eq!(note.topics[0].summary, "我建议定期复盘。");
+    assert_eq!(note.topics[0].points[0].claim, "我建议定期复盘");
+    assert_eq!(note.topics[0].points[0].speaker, None);
+    assert_eq!(note.review_items, ["S1：我建议定期复盘"]);
+}
+
+#[test]
+fn published_outcome_follows_explicit_reply_without_reassigning_speakers() {
+    let raw = r#"{
+        "title":"大家一致同意分批交付","overview":"大家一致同意分批交付。",
+        "topics":[{"text":"交付","sources":["S1","S2"],
+                   "points":[{"text":"大家一致同意分批交付","speaker":"AI","sources":["S1"]},
+                             {"text":"待核对交付方式","speaker":"说话人 2","sources":["S2"]}]}],
+        "decisions":[{"text":"分批交付","sources":["S3","S2","S1"]}]
+    }"#;
+    let consent = "大家一致同意分批交付";
+    let rejection = "我不同意分批交付";
+    for (earlier, reply) in [(rejection, consent), (consent, rejection)] {
+        let mut spine = source_spine(&["我建议分批交付。", earlier, reply]);
+        let ids = spine.segment_ids();
+        spine.set_speaker(ids[0], Some("AI".into()));
+        spine.set_speaker(ids[1], Some("说话人 2".into()));
+        let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+        assert_eq!(!note.decisions.is_empty(), reply == consent);
+        assert_eq!(note.title, reply);
+        assert_eq!(note.overview, format!("{reply}。"));
+        let points = &note.topics[0].points;
+        assert_eq!(points[0].claim, "我建议分批交付");
+        assert_eq!(points[0].speaker.as_deref(), Some("AI"));
+        assert_eq!(points[1].speaker.as_deref(), Some("说话人 2"));
+    }
+}
+
+#[test]
+fn action_survives_an_explicit_acceptance_without_repeating_the_proposal() {
+    let proposal = "我建议定期复盘。";
+    let consent = "同意，就按这个方案执行。";
+    let raw = r#"{
+        "title":"跟进计划","overview":"复盘安排","topics":[],
+        "actions":[{"text":"定期复盘","sources":["S2","S1"]}]
+    }"#;
+    let mut spine = source_spine(&[proposal, consent]);
+    let ids = spine.segment_ids();
+    spine.set_speaker(ids[0], Some("甲".into()));
+    spine.set_speaker(ids[1], Some("乙".into()));
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert_eq!(note.actions.len(), 1);
+    assert_eq!(note.actions[0].claim, "定期复盘");
+    assert_eq!(note.actions[0].citations.len(), 2);
+    assert!(note.actions[0].owner.is_none());
+    assert!(note.review_items.is_empty());
+
+    spine.set_speaker(ids[1], Some("甲".into()));
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert!(note.actions.is_empty());
+    let forward = raw.replace(r#""S2","S1""#, r#""S1","S2""#);
+    for reply in [consent, "同意。就这么办。", "同意，按这个方案执行！"] {
+        let spine = source_spine(&[proposal, reply]);
+        let note = parse_meeting_minutes_json(&forward, &spine).unwrap();
+        assert_eq!(note.actions.len(), 1, "{reply}");
+    }
+    for lines in [
+        [consent, proposal],
+        [proposal, "不同意，就按这个方案执行。"],
+        [proposal, "同意，就按这个方案执行吗？"],
+        [proposal, "同意，就按这个方案执行？"],
+        [proposal, "同意，就按另一个方案执行。"],
+        [proposal, "同意，就按这个方案执行。等等，先不做了。"],
+        [proposal, "可以考虑。"],
+        [proposal, "同意。"],
+        ["也许可以定期复盘。", consent],
+        ["我建议定期复盘。另一个方案是延期。", consent],
+    ] {
+        let note = parse_meeting_minutes_json(raw, &source_spine(&lines)).unwrap();
+        assert!(note.actions.is_empty(), "{lines:?}");
+    }
+}
+
+#[test]
+fn acceptance_must_cite_the_immediately_preceding_proposal_and_survive_corrections() {
+    let raw = r#"{
+        "title":"跟进计划","overview":"复盘安排","topics":[],
+        "actions":[{"text":"定期复盘","sources":["S1"]},
+                   {"text":"定期复盘","sources":["S1","S4"]},
+                   {"text":"定期复盘","sources":["S3","S2","S1"]}]
+    }"#;
+    let spine = source_spine(&[
+        "我建议定期复盘。",
+        "同意，就按这个方案执行。",
+        "我不同意定期复盘。",
+        "同意，就这么办。",
+    ]);
+    let note = parse_meeting_minutes_json(raw, &spine).unwrap();
+    assert!(note.actions.is_empty());
+    assert!(note
+        .review_items
+        .iter()
+        .any(|s| s.contains("我不同意定期复盘")));
+}

@@ -382,6 +382,7 @@ public struct QuickNoteCardSnapshot: Codable, Equatable, Identifiable, Sendable 
     public let minutesStale: Bool
     public let canSummarize: Bool
     public let segments: [SegmentSnapshot]
+    public var summaryPreview: String?
     public let gist: String?
     public let topics: [QuickNoteTopicSnapshot]
     public let nextSteps: [WorkspaceSourcedItemSnapshot]

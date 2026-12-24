@@ -4,6 +4,7 @@ use crate::capture::MicrophoneStatus;
 use crate::host::selection::MIN_RECORD_WINDOW_FLOOR;
 use crate::projection::LiveRecordRowDto;
 use crate::{KoeRuntime, RecordHeader, RecordQuery};
+use koe_client_services::product_store::RecordMinutesSummary;
 use koe_engine::context::SearchFilter;
 use koe_engine::product::SearchScope;
 use serde::Serialize;
@@ -72,6 +73,61 @@ impl<'a> RecordWindowFilter<'a> {
     }
 }
 
+// Only remove a repeated heading at a word or punctuation boundary. A shared
+// prefix can be part of a distinct topic, especially in Chinese.
+fn without_heading<'a>(text: &'a str, heading: &str) -> &'a str {
+    let Some(rest) = text.strip_prefix(heading).filter(|_| !heading.is_empty()) else {
+        return text;
+    };
+    // A period or hyphen can belong to a number, version or compound word.
+    // Only consume it as a delimiter when it stands alone.
+    let separator = |c: char| c.is_whitespace() || "：:，,。—·、；;".contains(c);
+    let body = rest.trim_start_matches(separator);
+    if let Some(tail) = body.strip_prefix(['.', '-']) {
+        if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+            return tail.trim_start_matches(separator);
+        }
+    }
+    if body.is_empty() || body.len() < rest.len() {
+        body
+    } else {
+        text
+    }
+}
+
+fn preview_part(text: &str) -> &str {
+    let body = text.trim_end_matches(['。', '.', '…', '：', ':', ' ']);
+    let lead = body.strip_prefix("本次").unwrap_or(body);
+    let lead = lead
+        .strip_prefix("讨论")
+        .or_else(|| lead.strip_prefix("会议"))
+        .unwrap_or(lead);
+    if body.is_empty()
+        || matches!(
+            lead,
+            "主要围绕" | "围绕" | "主要讨论了" | "讨论了" | "主要内容"
+        )
+    {
+        ""
+    } else {
+        text
+    }
+}
+
+pub(super) fn summary_preview(name: &str, minutes: &RecordMinutesSummary) -> Option<String> {
+    let topic = preview_part(without_heading(minutes.title(), name));
+    let overview = preview_part(without_heading(minutes.overview(), name));
+    let preview = if overview.contains(topic) {
+        overview.to_owned()
+    } else if topic.contains(overview.trim_end_matches(['。', '.'])) {
+        topic.to_owned()
+    } else {
+        format!("{topic} · {overview}")
+    };
+    let line = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then(|| truncate_snippet(&line, MAX_SEARCH_SNIPPET_CHARS))
+}
+
 fn truncate_snippet(text: &str, max_chars: usize) -> String {
     let trimmed = text.trim();
     let mut chars = trimmed.chars();
@@ -86,6 +142,16 @@ fn truncate_snippet(text: &str, max_chars: usize) -> String {
 }
 
 impl KoeRuntime {
+    pub(super) fn current_minutes_summary(
+        &self,
+        record: &RecordHeader,
+    ) -> Option<RecordMinutesSummary> {
+        if record.is_minutes_stale() {
+            return None;
+        }
+        self.store.minutes_summary(record.id())
+    }
+
     pub(super) fn window_cutoff_epoch_sec(&self, now: u64) -> Option<u64> {
         let days = self.selection.record_window_days()?;
         (now > 0).then(|| now.saturating_sub(u64::from(days).saturating_mul(SECONDS_PER_DAY)))

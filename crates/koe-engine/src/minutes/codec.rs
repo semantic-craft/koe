@@ -47,7 +47,9 @@ pub fn parse_meeting_minutes_json(
     raw: &str,
     spine: &UtteranceSpine,
 ) -> Result<MeetingMinutes, MinutesValidationError> {
-    parse_meeting_minutes_json_inner(raw, spine, true)
+    let mut minutes = parse_meeting_minutes_json_inner(raw, spine, true)?;
+    super::grounding::review_tentative_outcomes(&mut minutes, spine);
+    Ok(minutes)
 }
 
 fn parse_meeting_minutes_json_inner(

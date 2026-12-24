@@ -208,14 +208,22 @@ public struct QuickNoteWorkspaceView: View {
                                     tint: card.project == nil ? AppColors.warning : AppColors.textSecondary
                                 )
                             }
-                            Text(card.segments.first?.text ?? card.status)
-                                .font(.system(size: AppFontSizes.xs))
-                                .foregroundStyle(AppColors.textSecondary)
-                                .lineLimit(1)
-                            Text("\(TimeLabel.date(card.createdAtEpochSec))  \(card.source)")
-                                .font(.system(size: AppFontSizes.xs))
-                                .foregroundStyle(AppColors.textMuted)
-                                .monospacedDigit()
+                            if let preview = card.listPreview {
+                                Text(preview)
+                                    .font(.system(size: AppFontSizes.xs))
+                                    .foregroundStyle(AppColors.textSecondary)
+                                    .lineLimit(2)
+                            }
+                            ViewThatFits(in: .horizontal) {
+                                Text("\(card.listTime) · \(card.source) · \(card.status)")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(card.listTime)
+                                    Text("\(card.source) · \(card.status)")
+                                }
+                            }
+                            .font(.system(size: AppFontSizes.xs))
+                            .foregroundStyle(AppColors.textMuted)
+                            .monospacedDigit()
                         }
                         .padding(AppSpacing.md)
                         .frame(width: 260, alignment: .leading)

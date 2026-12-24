@@ -20,7 +20,9 @@ struct QuickNoteCardInspectorView: View {
         VStack(alignment: .leading, spacing: AppSpacing.lg) {
             actionHeaderCard
 
-            if usesSideBySideLayout {
+            if !card.hasAnalysis && card.nextSteps.isEmpty {
+                rawTranscriptColumn
+            } else if usesSideBySideLayout {
                 HStack(alignment: .top, spacing: AppSpacing.lg) {
                     rawTranscriptColumn
                         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -63,6 +65,35 @@ struct QuickNoteCardInspectorView: View {
                         store.send(.selectRecord(recordId: card.id))
                     }
                     .accessibilityIdentifier(KoeAccessibilityID.QuickNote.openDetailButton)
+                }
+
+                HStack(spacing: AppSpacing.sm) {
+                    if card.minutesStale {
+                        KoeBadge("原文已改，待更新", tint: AppColors.warning)
+                    }
+                    if card.canSummarize {
+                        KoeActionButton(
+                            !card.hasAnalysis && !card.minutesStale ? "生成理解" : "重新整理",
+                            systemImage: "text.alignleft"
+                        ) {
+                            store.send(.summarize(recordId: card.id))
+                        }
+                        .accessibilityIdentifier(KoeAccessibilityID.QuickNote.summarizeButton)
+                    }
+                    if card.nextSteps.isEmpty {
+                        if let firstSegment = card.segments.first {
+                            HStack(spacing: AppSpacing.sm) {
+                                KoeActionButton("从首段建待办", systemImage: "checklist") {
+                                    store.send(.createTask(recordId: card.id, segmentId: firstSegment.id))
+                                }
+                                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.createTaskFromFirstSegmentButton)
+                                KoeActionButton("从首段存记忆", systemImage: "bookmark") {
+                                    store.send(.saveMemory(recordId: card.id, segmentId: firstSegment.id))
+                                }
+                                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.saveMemoryFromFirstSegmentButton)
+                            }
+                        }
+                    }
                 }
 
                 HStack(spacing: AppSpacing.sm) {
@@ -228,86 +259,55 @@ struct QuickNoteCardInspectorView: View {
 
     private var analysisAndNextStepsColumn: some View {
         VStack(alignment: .leading, spacing: AppSpacing.lg) {
-            KoeCard {
-                VStack(alignment: .leading, spacing: AppSpacing.md) {
-                    HStack {
-                        Text("这段话在说什么")
-                            .font(.system(size: AppFontSizes.md, weight: .semibold))
-                            .foregroundStyle(AppColors.textPrimary)
-                        Spacer()
-                        if card.minutesStale {
-                            KoeBadge("原文已改，待更新", tint: AppColors.warning)
+            if card.hasAnalysis {
+                KoeCard {
+                    VStack(alignment: .leading, spacing: AppSpacing.md) {
+                        HStack {
+                            Text("这段话在说什么")
+                                .font(.system(size: AppFontSizes.md, weight: .semibold))
+                                .foregroundStyle(AppColors.textPrimary)
+                            Spacer()
                         }
-                        if card.canSummarize {
-                            KoeActionButton(
-                                card.gist == nil && card.topics.isEmpty ? "生成理解" : "重新整理",
-                                systemImage: "text.alignleft"
-                            ) {
-                                store.send(.summarize(recordId: card.id))
-                            }
-                            .accessibilityIdentifier(KoeAccessibilityID.QuickNote.summarizeButton)
-                        }
-                    }
 
-                    if let gist = card.gist {
-                        Text(gist)
-                            .font(.system(size: AppFontSizes.sm))
-                            .foregroundStyle(AppColors.textPrimary)
-                            .lineSpacing(4)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-
-                    if !card.topics.isEmpty {
-                        ForEach(card.topics) { topic in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(topic.title)
-                                    .font(.system(size: AppFontSizes.sm, weight: .semibold))
-                                    .foregroundStyle(AppColors.textPrimary)
-                                if !topic.summary.isEmpty {
-                                    Text(topic.summary)
-                                        .font(.system(size: AppFontSizes.xs))
-                                        .foregroundStyle(AppColors.textSecondary)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                ForEach(topic.sources) { source in
-                                    SourceLink(source: source, store: store)
-                                }
-                            }
-                            .padding(AppSpacing.md)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+                        if let gist = card.visibleGist {
+                            Text(gist)
+                                .font(.system(size: AppFontSizes.sm))
+                                .foregroundStyle(AppColors.textPrimary)
+                                .lineSpacing(4)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                    } else if card.gist == nil {
-                        Text(card.canSummarize ? "尚未生成 AI 理解，原文已完整保留。" : "在模型设置中配置文本服务后可生成 AI 理解。")
-                            .font(.system(size: AppFontSizes.xs))
-                            .foregroundStyle(AppColors.textMuted)
+
+                        if !card.visibleTopics.isEmpty {
+                            ForEach(card.visibleTopics) { topic in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(topic.title)
+                                        .font(.system(size: AppFontSizes.sm, weight: .semibold))
+                                        .foregroundStyle(AppColors.textPrimary)
+                                    if !topic.summary.isEmpty {
+                                        Text(topic.summary)
+                                            .font(.system(size: AppFontSizes.xs))
+                                            .foregroundStyle(AppColors.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                    ForEach(topic.sources) { source in
+                                        SourceLink(source: source, store: store)
+                                    }
+                                }
+                                .padding(AppSpacing.md)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+                            }
+                        }
                     }
                 }
             }
+            if !card.nextSteps.isEmpty {
+                KoeCard {
+                    VStack(alignment: .leading, spacing: AppSpacing.md) {
+                        Text("下一步确认")
+                            .font(.system(size: AppFontSizes.md, weight: .semibold))
+                            .foregroundStyle(AppColors.textPrimary)
 
-            KoeCard {
-                VStack(alignment: .leading, spacing: AppSpacing.md) {
-                    Text("下一步确认")
-                        .font(.system(size: AppFontSizes.md, weight: .semibold))
-                        .foregroundStyle(AppColors.textPrimary)
-
-                    if card.nextSteps.isEmpty {
-                        Text("还没有关联到本条闪记的待办或记忆。")
-                            .font(.system(size: AppFontSizes.xs))
-                            .foregroundStyle(AppColors.textMuted)
-                        if let firstSegment = card.segments.first {
-                            HStack(spacing: AppSpacing.sm) {
-                                KoeActionButton("从首段建待办", systemImage: "checklist") {
-                                    store.send(.createTask(recordId: card.id, segmentId: firstSegment.id))
-                                }
-                                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.createTaskFromFirstSegmentButton)
-                                KoeActionButton("从首段存记忆", systemImage: "bookmark") {
-                                    store.send(.saveMemory(recordId: card.id, segmentId: firstSegment.id))
-                                }
-                                .accessibilityIdentifier(KoeAccessibilityID.QuickNote.saveMemoryFromFirstSegmentButton)
-                            }
-                        }
-                    } else {
                         ForEach(card.nextSteps) { item in
                             WorkspaceReviewItemRow(item: item, store: store)
                         }

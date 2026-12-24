@@ -119,8 +119,12 @@ fun RecordDetailScreen(
 
     val detail = slice.detail?.takeIf { it.id == recordId }
     val listState = rememberLazyListState()
-    val minutes = detail?.structuredMinutes?.takeUnless { detail.minutesStale }
-    val chapters = minutes?.chapters.orEmpty()
+    val minutes = detail?.structuredMinutes?.takeUnless { detail.minutesStale }?.takeIf {
+        it.overview.isNotBlank() || it.topics.any { topic ->
+            topic.title.isNotBlank() || topic.summary.isNotBlank() || topic.citations.isNotEmpty() || topic.points.isNotEmpty()
+        } || it.decisions.isNotEmpty() || it.actions.isNotEmpty() || it.questions.isNotEmpty()
+    }
+    val chapters = detail?.visibleChapters.orEmpty()
     val focusIndex = detail?.transcriptItemIndex(slice.focusSegmentId)
     fun scrollToSegment(index: Int) {
         selectedTab = DetailTab.TRANSCRIPT
@@ -234,27 +238,37 @@ fun RecordDetailScreen(
                         if (minutes != null) {
                             structuredOutline(minutes, detail.title, ::jumpTo)
                         }
-                        val sections = if (minutes == null) detail.summary else detail.summary.filter { it.imported }
-                        if (minutes == null && sections.isEmpty()) {
-                            item(key = "summary-empty") {
-                                KoeEmptyState(
-                                    icon = Icons.Outlined.Description,
-                                    title = "暂无纪要摘要",
-                                    detail = "可在原文中标记重点，或点击上方整理纪要生成结构化总结。",
-                                )
+                        val sections = detail.summary.filter {
+                            (it.imported || minutes == null && !detail.minutesStale) &&
+                                (it.text.isNotBlank() || it.sources.isNotEmpty())
+                        }
+                        if (detail.minutesStale) {
+                            val segments = detail.segments.associateBy { it.id }
+                            val sources = detail.summary.filterNot { it.imported }.flatMap { it.sources }
+                                .filter { it.recordId == detail.id }
+                                .distinctBy { it.segmentId }
+                                .mapNotNull { source ->
+                                    segments[source.segmentId]?.let { source.copy(quote = it.text) }
+                                }
+                            if (sources.isNotEmpty()) item {
+                                WorkspaceSources(StableList(sources), ::followSource, "summary")
                             }
+                        }
+                        if (minutes == null && sections.isEmpty() && detail.segments.isNotEmpty()) {
+                            item { WorkspaceTitle("原话") }
+                            items(detail.segments, key = { "quote-" + it.id }) { TranscriptSegment(it) }
                         } else {
                             items(SummarySectionItem.keyed(sections), key = { it.id }) { keyed ->
                                 val item = keyed.section
                                 KoeCard {
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(
+                                        if (item.title.isNotBlank()) Text(
                                             text = item.title,
                                             color = colors.textPrimary,
                                             fontSize = KoeFontSizes.md,
                                             fontWeight = FontWeight.SemiBold,
                                         )
-                                        SelectionContainer {
+                                        if (item.text.isNotBlank()) SelectionContainer {
                                             Text(
                                                 text = item.text,
                                                 color = colors.textSecondary,
@@ -307,7 +321,7 @@ fun RecordDetailScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         ) {
-                                            Surface(
+                                            if (segment.timed != false) Surface(
                                                 onClick = {
                                                     if (!store.navigation.value.hasPlayableDetailAsset) {
                                                         store.reportNativeError("这条记录没有可播放的音频。")
@@ -469,7 +483,7 @@ private fun DetailHeaderCard(
                 KoeBadge(text = detail.modeLabel, tint = colors.accent)
                 KoeBadge(text = detail.status, tint = colors.textSecondary)
                 Spacer(modifier = Modifier.weight(1f))
-                Text(
+                if (detail.durationMs > 0L) Text(
                     text = TimeLabel.duration(detail.durationMs),
                     color = colors.textMuted,
                     fontSize = KoeFontSizes.xs,

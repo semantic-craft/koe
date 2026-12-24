@@ -161,10 +161,12 @@ struct RecordRow: View {
                             .font(.system(size: AppFontSizes.sm, weight: .medium))
                             .foregroundStyle(AppColors.textPrimary)
                             .lineLimit(1)
-                        Text(record.summaryPreview ?? (record.preview.isEmpty ? record.source : record.preview))
-                            .font(.system(size: AppFontSizes.xs))
-                            .foregroundStyle(AppColors.textMuted)
-                            .lineLimit(record.summaryPreview == nil ? 1 : 2)
+                        if let preview = record.listPreview {
+                            Text(preview)
+                                .font(.system(size: AppFontSizes.xs))
+                                .foregroundStyle(AppColors.textMuted)
+                                .lineLimit(2)
+                        }
                         Text(metadataLine)
                             .font(.system(size: AppFontSizes.xs))
                             .foregroundStyle(AppColors.textMuted)
