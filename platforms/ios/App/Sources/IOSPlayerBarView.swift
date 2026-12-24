@@ -181,7 +181,7 @@ struct IOSSegmentPlaybackButton: View {
     let store: HostSessionStore
     let recordID: String
     let segment: SegmentSnapshot
-    var detail: RecordDetailSnapshot? = nil
+    var detail: RecordDetailSnapshot?
 
     var body: some View {
         let timed = segment.timed != false

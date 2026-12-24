@@ -339,8 +339,7 @@ struct QuickNoteCardInspectorView: View {
                 DisclosureGroup(isExpanded: Binding(
                     get: { reading.expandedTopics.contains(index) },
                     set: { expanded in
-                        if expanded { reading.expandedTopics.insert(index) }
-                        else { reading.expandedTopics.remove(index) }
+                        if expanded { reading.expandedTopics.insert(index) } else { reading.expandedTopics.remove(index) }
                     }
                 )) {
                     VStack(alignment: .leading, spacing: AppSpacing.sm) {
