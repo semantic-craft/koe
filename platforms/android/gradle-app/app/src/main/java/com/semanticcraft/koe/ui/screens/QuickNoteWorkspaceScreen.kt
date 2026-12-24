@@ -143,7 +143,10 @@ internal fun QuickNoteWorkspaceScreen(
 }
 
 private val QuickNoteCardSnapshot.previewSummary: String?
-    get() = if (minutesStale) null else summaryPreview?.takeIf { it.isNotBlank() } ?: gist
+    get() {
+        if (minutesStale) return null
+        return summaryPreview?.takeIf { it.isNotBlank() } ?: gist?.trim()?.takeUnless { it == title.trim() }
+    }
 
 private fun LazyListScope.quickNoteDetail(
     card: QuickNoteCardSnapshot, store: HostSessionStore, onSelectRecord: (String) -> Unit,
@@ -154,16 +157,17 @@ private fun LazyListScope.quickNoteDetail(
         items(card.segments, key = { "segment-${card.id}-${it.id}" }) { TranscriptSegment(it) }
     }
     if (!card.minutesStale) {
+        val heading = card.title.trim()
         val preview = card.previewSummary?.trim().orEmpty()
         val gist = card.gist?.trim().orEmpty()
-        if (gist.isNotEmpty() && !preview.endsWith(gist) && gist != card.title &&
+        if (gist.isNotEmpty() && !preview.endsWith(gist) && gist != heading &&
             card.topics.none { it.summary.trim() == gist } && card.segments.none { it.text.trim() == gist }
         ) {
             item { Text(gist, color = KoeTheme.colors.textPrimary, fontSize = KoeFontSizes.sm) }
         }
         for (topic in card.topics) {
-            val title = topic.title.trim().takeUnless { it == card.title || it == preview }.orEmpty()
-            val summary = topic.summary.trim().takeUnless { it == title || it == preview }.orEmpty()
+            val title = topic.title.trim().takeUnless { it == heading || it == preview }.orEmpty()
+            val summary = topic.summary.trim().takeUnless { it == heading || it == title || it == preview }.orEmpty()
             if (title.isEmpty() && summary.isEmpty() && topic.sources.isEmpty()) continue
             item {
                 KoeCard {
@@ -173,9 +177,10 @@ private fun LazyListScope.quickNoteDetail(
                 }
             }
         }
-        if (card.nextSteps.isNotEmpty()) item { WorkspaceTitle("下一步") }
-        items(card.nextSteps, key = { "step-" + it.id }) { WorkspaceReviewRow(store, it, onOpenSource) }
     }
+    // Rust removes stale generated suggestions while retaining user-reviewed items.
+    if (card.nextSteps.isNotEmpty()) item { WorkspaceTitle("下一步") }
+    items(card.nextSteps, key = { "step-" + it.id }) { WorkspaceReviewRow(store, it, onOpenSource) }
     item {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (card.minutesStale) Text("原文已有更新，分析需要重新整理。", color = KoeTheme.colors.warning, fontSize = KoeFontSizes.xs)

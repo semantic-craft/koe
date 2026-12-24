@@ -28,9 +28,8 @@ import com.semanticcraft.koe.ui.theme.KoeTheme
 internal val RecordDetailSnapshot.visibleChapters: List<SummaryChapterSnapshot>
     get() {
         val minutes = structuredMinutes?.takeUnless { minutesStale } ?: return emptyList()
-        val quickNote = mode == "quick_note" || (mode == null && runId == null)
         return minutes.chapters.takeUnless {
-            quickNote && it.size == 1 && minutes.topics.size <= 1
+            mode == "quick_note" && segments.size == 1 && it.size == 1 && minutes.topics.size <= 1
         }.orEmpty()
     }
 

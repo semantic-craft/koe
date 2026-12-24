@@ -125,11 +125,96 @@ class RecordsWindowAndSearchUiTest {
     }
 
     @Test
+    fun staleQuickNoteStillOffersProjectedTasksAndMemories() {
+        val workspace = HostJson.json.decodeFromString(QuickNoteWorkspaceSnapshot.serializer(), """
+            {"selectedRecordId":"c","cards":[
+              {"id":"c","title":"安排","minutesStale":true,"canSummarize":true,
+               "summaryPreview":"旧摘要","gist":"旧概览","topics":[{"title":"旧主题","summary":"旧内容"}],
+               "segments":[{"id":"s","text":"更新后的原话。","timed":false}],
+               "nextSteps":[{"id":"confirmed","kind":"task","state":"accepted","text":"已确认事项"},
+                            {"id":"manual","kind":"task","state":"proposed","text":"手填事项"},
+                            {"id":"memo","kind":"memory","state":"accepted","text":"保留的记忆"}]}
+            ]}
+        """)
+        val bridge = fakeRecordsBridge(HostSnapshot.empty.copy(generation = 1L,
+            workspaces = ModeWorkspacesSnapshot(quickNote = workspace)))
+        val store = HostSessionStore("/tmp/koe-quick-stale", bridge = bridge)
+        try {
+            ui.setContent { KoeTheme { QuickNoteWorkspaceScreen(store, {}, {}, {}) } }
+            val list = ui.onNode(hasScrollToIndexAction())
+            list.performScrollToNode(hasText("原话：更新后的原话。"))
+            list.performScrollToNode(hasText("更新后的原话。"))
+            ui.onNodeWithText("旧", substring = true).assertDoesNotExist()
+            list.performScrollToNode(hasText("下一步"))
+            list.performScrollToNode(hasText("已确认事项"))
+            list.performScrollToNode(hasTestTag("complete-confirmed"))
+            ui.onNodeWithTag("complete-confirmed").performClick()
+            val command = bridge.dispatchedCommands.last { it["type"]?.jsonPrimitive?.content == "complete_task" }
+            assertEquals("confirmed", command["itemId"]?.jsonPrimitive?.content)
+            list.performScrollToNode(hasText("手填事项"))
+            list.performScrollToNode(hasText("保留的记忆"))
+            list.performScrollToNode(hasText("重新整理"))
+            list.performScrollToNode(hasText("打开详情"))
+        } finally {
+            store.shutdown()
+        }
+    }
+
+    @Test
+    fun quickNoteWithTitleOnlySummaryShowsOriginalInsteadOfRepeatingTitle() {
+        val workspace = HostJson.json.decodeFromString(QuickNoteWorkspaceSnapshot.serializer(), """
+            {"selectedRecordId":"c","cards":[
+              {"id":"c","title":"提交发票","summaryPreview":null,"gist":"提交发票",
+               "topics":[{"title":"提交发票","summary":"提交发票"}],
+               "segments":[{"id":"s","text":"周五提交。","timed":false}]}
+            ]}
+        """)
+        val bridge = fakeRecordsBridge(HostSnapshot.empty.copy(generation = 1L,
+            workspaces = ModeWorkspacesSnapshot(quickNote = workspace)))
+        val store = HostSessionStore("/tmp/koe-quick-title", bridge = bridge)
+        try {
+            ui.setContent { KoeTheme { QuickNoteWorkspaceScreen(store, {}, {}, {}) } }
+            ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("原话：周五提交。"))
+            ui.onNodeWithText("提交发票").assertExists()
+            ui.onNodeWithText("周五提交。").assertExists()
+        } finally {
+            store.shutdown()
+        }
+    }
+
+    @Test
+    fun singleChapterRemainsNavigableForMultipleSegmentsOrTopicsAndOtherModes() {
+        val topic = StructuredTopicSnapshot("发票", "提交发票", listOf("s"), emptyList())
+        val minutes = StructuredMinutesSnapshot("随录", "提交发票", listOf(SummaryChapterSnapshot("唯一章", 0L, "s")),
+            listOf(topic), emptyList(), emptyList(), emptyList())
+        val detail = RecordDetailSnapshot("r", "随录", mode = "quick_note",
+            segments = listOf(SegmentSnapshot("s", "记得交票。", timed = false)), structuredMinutes = minutes)
+        val longer = detail.copy(segments = detail.segments + SegmentSnapshot("t", "第二段。", timed = false))
+        assertEquals(2, longer.transcriptItemIndex("s"))
+        assertEquals(3, longer.transcriptItemIndex("t"))
+        assertEquals(2, detail.copy(structuredMinutes = minutes.copy(topics = listOf(topic, topic.copy(title = "税务"))))
+            .transcriptItemIndex("s"))
+        assertEquals(2, detail.copy(mode = "all_day").transcriptItemIndex("s"))
+        assertEquals(2, detail.copy(mode = null).transcriptItemIndex("s"))
+        assertEquals(1, detail.copy(structuredMinutes = minutes.copy(topics = emptyList())).transcriptItemIndex("s"))
+        val bridge = fakeRecordsBridge(HostSnapshot.empty.copy(generation = 1L, detail = longer))
+        val store = HostSessionStore("/tmp/koe-single-chapter", bridge = bridge)
+        try {
+            ui.setContent { KoeTheme { RecordDetailScreen(store, longer.id) } }
+            ui.onNodeWithText("原文").performClick()
+            ui.onNodeWithText("唯一章", substring = true).performClick()
+            ui.onNodeWithText("记得交票。").assertIsDisplayed()
+        } finally {
+            store.shutdown()
+        }
+    }
+
+    @Test
     fun oneTopicHasNoRepeatedOverviewOrSingleChapterAndCanJumpWithoutAudio() {
         val minutes = StructuredMinutesSnapshot("随录", "提交发票", listOf(SummaryChapterSnapshot("唯一章", 0L, "s")),
             listOf(StructuredTopicSnapshot("发票", "提交发票", listOf("s"), emptyList())),
             emptyList(), emptyList(), emptyList())
-        val detail = RecordDetailSnapshot("r", "随录", segments = listOf(SegmentSnapshot("s", "记得交票。", timed = false)),
+        val detail = RecordDetailSnapshot("r", "随录", mode = "quick_note", segments = listOf(SegmentSnapshot("s", "记得交票。", timed = false)),
             structuredMinutes = minutes)
         val bridge = fakeRecordsBridge(HostSnapshot.empty.copy(generation = 1L, detail = detail))
         val store = HostSessionStore("/tmp/koe-short-detail", bridge = bridge)
