@@ -362,7 +362,20 @@ struct RecordDetailView: View {
     }
 
     @ViewBuilder private func summary(_ detail: RecordDetailSnapshot) -> some View {
-        if let minutes = detail.currentMinutes {
+        if let original = detail.shortOriginal {
+            if detail.minutesStale {
+                StaleMinutesBanner(recordId: detail.id, isProcessing: detail.isProcessing, store: store)
+            }
+            Text("原话").font(.headline)
+            Text(original).textSelection(.enabled)
+            if detail.currentMinutes == nil && !detail.minutesStale {
+                KoeActionButton("整理纪要", systemImage: "text.alignleft") {
+                    store.send(.summarize(recordId: detail.id))
+                }
+                .disabled(detail.isProcessing)
+                .accessibilityIdentifier(KoeAccessibilityID.RecordDetail.summarizeButton)
+            }
+        } else if let minutes = detail.currentMinutes {
             ReadingOutline(minutes: minutes, recordTitle: detail.title) { id in
                 if let source = detail.transcriptSource(id) { jumpToHighlight(source) }
             }

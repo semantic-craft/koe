@@ -80,7 +80,7 @@ struct IOSRecordDetailView: View {
                             case .summary:
                                 summarySection(detail, slice: slice)
                             case .transcript:
-                                if let chapters = detail.currentMinutes?.chapters, !chapters.isEmpty {
+                                if let chapters = detail.currentMinutes?.chapters, chapters.count > 1 {
                                     IOSCard {
                                         VStack(alignment: .leading, spacing: 8) {
                                             Text("章节").font(.headline)
@@ -111,7 +111,7 @@ struct IOSRecordDetailView: View {
                                     Text(record.title)
                                         .font(.system(size: AppFontSizes.lg, weight: .semibold))
                                         .foregroundStyle(IOSColors.textPrimary)
-                                    Text(record.preview.isEmpty ? "正在读取记录详情…" : record.preview)
+                                    Text(record.listPreview ?? record.status)
                                         .font(.system(size: AppFontSizes.sm))
                                         .foregroundStyle(IOSColors.textSecondary)
                                 }
@@ -261,7 +261,10 @@ struct IOSRecordDetailView: View {
                 }
             }
         }
-        if let minutes = detail.currentMinutes {
+        if let original = detail.shortOriginal {
+            Text("原话").font(IOSFonts.headline)
+            Text(original).textSelection(.enabled)
+        } else if let minutes = detail.currentMinutes {
             ForEach(minutes.sections(recordTitle: detail.title)) { section in
                 IOSCard {
                     VStack(alignment: .leading, spacing: 10) {

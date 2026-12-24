@@ -64,7 +64,7 @@ struct TranscriptDetailView: View {
                     .accessibilityIdentifier(KoeAccessibilityID.Transcript.transcribeEmptyButton)
                 }
             } else {
-                if let chapters = detail.currentMinutes?.chapters, !chapters.isEmpty {
+                if let chapters = detail.currentMinutes?.chapters, chapters.count > 1 {
                     KoeCard {
                         VStack(alignment: .leading, spacing: AppSpacing.md) {
                             Text("章节").font(.headline)

@@ -132,7 +132,9 @@ struct IOSWorkspaceTranscript: View {
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text(TimeLabel.duration(segment.startMs)).monospacedDigit()
+                        if segment.timed != false {
+                            Text(TimeLabel.duration(segment.startMs)).monospacedDigit()
+                        }
                         if let speaker = segment.speaker { Text(speaker) }
                         Image(systemName: "arrow.up.right")
                     }

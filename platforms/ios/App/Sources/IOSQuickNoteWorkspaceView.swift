@@ -50,22 +50,23 @@ struct IOSQuickNoteWorkspaceView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("闪记原文").font(.headline)
                 IOSWorkspaceTranscript(segments: card.segments, recordID: card.id, title: card.title, onOpenSource: onOpenSource)
-                if card.segments.isEmpty { Text("暂无原文。").foregroundStyle(.secondary) }
+                if card.segments.isEmpty { Text(card.status).foregroundStyle(.secondary) }
             }
         }
-        IOSCard {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("AI 分析").font(.headline)
-                if let gist = card.gist { Text(gist) }
-                ForEach(card.topics) { topic in
-                    Text(topic.title).font(.subheadline.bold())
-                    Text(topic.summary)
-                    IOSWorkspaceSources(sources: topic.sources, onOpenSource: onOpenSource)
-                }
-                if card.gist == nil && card.topics.isEmpty {
-                    Text("尚未生成 AI 分析。").foregroundStyle(.secondary)
+        if card.hasAnalysis {
+            IOSCard {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("AI 分析").font(.headline)
+                    if let gist = card.visibleGist { Text(gist) }
+                    ForEach(card.visibleTopics) { topic in
+                        Text(topic.title).font(.subheadline.bold())
+                        Text(topic.summary)
+                        IOSWorkspaceSources(sources: topic.sources, onOpenSource: onOpenSource)
+                    }
                 }
             }
+        } else if card.minutesStale {
+            Text("原文已改，待更新").foregroundStyle(.secondary)
         }
         if !card.nextSteps.isEmpty {
             IOSCard {
@@ -121,11 +122,6 @@ struct IOSQuickNoteCardList: View {
         }
     }
 
-    private func previewText(_ card: QuickNoteCardSnapshot) -> String? {
-        if !card.minutesStale, let gist = card.gist?.trimmingCharacters(in: .whitespacesAndNewlines), !gist.isEmpty { return gist }
-        return card.segments.first?.text
-    }
-
     private func cardRow(_ card: QuickNoteCardSnapshot) -> some View {
         IOSCard {
             VStack(alignment: .leading, spacing: 8) {
@@ -145,14 +141,14 @@ struct IOSQuickNoteCardList: View {
                             Text(card.title)
                                 .font(IOSFonts.headline)
                                 .foregroundStyle(IOSColors.textPrimary)
-                            if let preview = previewText(card) {
+                            if let preview = card.listPreview {
                                 Text(preview)
                                     .font(IOSFonts.subheadline)
                                     .foregroundStyle(IOSColors.textSecondary)
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                             }
-                            Text("\(TimeLabel.date(card.createdAtEpochSec))  ·  \(card.project ?? "收件箱")  ·  \(card.status)")
+                            Text("\(card.listTime)  ·  \(card.project ?? "收件箱")  ·  \(card.status)")
                                 .font(IOSFonts.caption)
                                 .foregroundStyle(IOSColors.textMuted)
                         }
