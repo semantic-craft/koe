@@ -1678,3 +1678,94 @@ fn voice_note_entry_precedes_windowing_and_keeps_old_links_across_midnight_and_t
     assert_eq!(trashed["recordWindow"]["totalLiveCount"], 24);
     assert_eq!(find_row(&trashed, "backfill")["segmentCount"], 2);
 }
+
+#[test]
+fn voice_note_detail_maps_duplicate_sentence_ids_and_uses_current_edition() {
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+    use koe_engine::product::RecordMode;
+
+    let dir = Sandbox::new();
+    let mut runtime = KoeRuntime::open(&dir.0).unwrap();
+    let parts = [("head", 0, "先整理表格"), ("tail", 5000, "再发给同事")];
+    let membership = VoiceNoteMembers::new(
+        "batch".into(),
+        10_000,
+        parts
+            .map(|(id, start_ms, _)| VoiceNoteMember {
+                record_id: id.into(),
+                start_ms,
+                end_ms: start_ms + 5000,
+                file_offset_ms: 0,
+            })
+            .into(),
+        vec![],
+    );
+    runtime
+        .store
+        .transact_voice_note(&["head", "tail"], membership, |w| {
+            for (id, start, text) in parts {
+                w.insert_record(
+                    id.into(),
+                    id.into(),
+                    RecordOrigin::Bean,
+                    7,
+                    common::NOW + start / 1000,
+                    5000,
+                )?;
+                w.set_record_mode(id, RecordMode::QuickNote)?;
+                w.append_transcript(id, text, 0, 1000, "manual")?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let read = runtime.store.voice_note_read("head").unwrap().unwrap();
+    let version = runtime
+        .store
+        .voice_note_input_version("head")
+        .unwrap()
+        .unwrap();
+    let raw = json!({
+        "schemaVersion": 2, "title":"表格", "overview":"整理表格再发给同事",
+        "topics":[{"text":"表格","summary":"再发给同事","sources":["S2"]}],
+        "decisions":[], "questions":[], "terms":[], "reviewItems":[], "actions":[]
+    });
+    let minutes = koe_engine::minutes::parse_meeting_minutes_json(
+        &raw.to_string(),
+        &read.aggregate.spine,
+    )
+    .unwrap();
+    runtime
+        .store
+        .publish_voice_note("head", version, &minutes, |_| Ok(()))
+        .unwrap();
+    let snap = dispatch(
+        &mut runtime,
+        json!({"type": "select_record", "recordId": "head"}),
+    );
+    let detail = &snap["detail"];
+    assert_eq!(detail["durationMs"], 10_000);
+    assert_eq!(detail["inputVersion"], version);
+    let second = &detail["segments"][1];
+    assert_eq!(second["id"], "S2");
+    assert_eq!(second["recordId"], "tail");
+    assert_eq!(second["segmentId"], "S1");
+    assert!(second["contentRevision"].is_number() && second["revision"].is_number());
+    assert_eq!(second["text"], "再发给同事");
+    assert_eq!(second["startMs"], 5000);
+    assert_eq!(detail["structuredMinutes"]["overview"], minutes.overview);
+    let card = quick_card(&snap, "head");
+    assert_eq!(card["gist"], minutes.overview);
+    assert_eq!(card["segments"], detail["segments"]);
+    assert_eq!(card["topics"][0]["sources"][0]["recordId"], "tail");
+    assert_eq!(card["summaryPreview"], find_row(&snap, "head")["summaryPreview"]);
+    assert!(card["summaryPreview"].is_string());
+    let selected = dispatch(
+        &mut runtime,
+        json!({"type": "select_record", "recordId": "tail"}),
+    );
+    assert_eq!(selected["detail"]["id"], "tail");
+    assert_eq!(selected["detail"]["segments"], detail["segments"]);
+    let physical = runtime.record_detail_json("tail").unwrap();
+    assert_eq!(physical["segments"][0]["text"], "再发给同事");
+    assert!(physical["segments"][0].get("recordId").is_none());
+}

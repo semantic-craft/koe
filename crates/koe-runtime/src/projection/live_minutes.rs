@@ -8,6 +8,7 @@ use koe_engine::domain::{MinutePoint, MinuteTopic, SegmentId, SummaryChapter, Ut
 use koe_engine::product::{
     compute_meeting_coverage, ConsolidationStage, ProductRecord, RecordMode, RecordOrigin, SourceRef,
 };
+use koe_client_services::product_store::VoiceNoteRead;
 use serde::Serialize;
 use std::collections::HashSet;
 
@@ -72,6 +73,12 @@ impl TryFrom<&ProductRecord> for StructuredMinutesDto {
         if record.is_minutes_stale() {
             return Err(());
         }
+        Self::from_current(record)
+    }
+}
+
+impl StructuredMinutesDto {
+    pub(super) fn from_current(record: &ProductRecord) -> Result<Self, ()> {
         let minutes = record.aggregate.minutes.as_ref().ok_or(())?;
         let spine = &record.aggregate.spine;
         koe_engine::minutes::validate_minutes_grounding(minutes, spine).map_err(|_| ())?;
@@ -115,6 +122,8 @@ impl From<&MinuteTopic> for StructuredTopicDto {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TranscriptLine {
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    origin: Option<SentenceOrigin>,
     id: String,
     text: String,
     original_text: Option<String>,
@@ -125,9 +134,34 @@ pub(crate) struct TranscriptLine {
     speaker: Option<String>,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SentenceOrigin {
+    record_id: String,
+    segment_id: String,
+    content_revision: u64,
+    revision: u32,
+}
+
+impl TranscriptLine {
+    pub(super) fn from_reading(line: &UtteranceSegment, read: Option<&VoiceNoteRead>) -> Self {
+        let mut result = Self::from(line);
+        if let Some(source) = read.and_then(|r| r.source(line.id)) {
+            result.origin = Some(SentenceOrigin {
+                record_id: source.source.record_id.clone(),
+                segment_id: source.source.segment_id.to_string(),
+                content_revision: source.content_revision,
+                revision: source.revision,
+            });
+        }
+        result
+    }
+}
+
 impl From<&UtteranceSegment> for TranscriptLine {
     fn from(line: &UtteranceSegment) -> Self {
         Self {
+            origin: None,
             id: line.id.to_string(),
             text: line.text.clone(),
             original_text: line.original_text.clone(),
@@ -460,14 +494,35 @@ impl KoeRuntime {
         })
     }
 
+    pub(super) fn reading_source(
+        &self,
+        id: &str,
+        segment: SegmentId,
+        read: Option<&VoiceNoteRead>,
+    ) -> Option<SourceView> {
+        if let Some(read) = read {
+            let source = &read.source(segment)?.source;
+            return self.source_view(&source.record_id, source.segment_id);
+        }
+        self.source_view(id, segment)
+    }
+
     pub(crate) fn minutes_sections(&self, record: &ProductRecord) -> Vec<SummarySection> {
+        self.reading_sections(record, None)
+    }
+
+    pub(super) fn reading_sections(
+        &self,
+        record: &ProductRecord,
+        read: Option<&VoiceNoteRead>,
+    ) -> Vec<SummarySection> {
         let aggregate = &record.aggregate;
         let Some(minutes) = &aggregate.minutes else {
             return Vec::new();
         };
         let sources = |ids: &[SegmentId]| {
             ids.iter()
-                .filter_map(|id| self.source_view(&aggregate.recording_id, *id))
+                .filter_map(|id| self.reading_source(&aggregate.recording_id, *id, read))
                 .collect()
         };
         let mut sections = Vec::new();

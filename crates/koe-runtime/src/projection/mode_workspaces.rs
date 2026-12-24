@@ -627,17 +627,24 @@ impl KoeRuntime {
                                         .is_some_and(|item| hydrated.is_stale_note_candidate(item))
                                 });
                             }
+                            let reading = self.entry_reading(record, &hydrated);
+                            let read = reading.as_ref().map(|(_, read)| read);
+                            let hydrated = reading
+                                .as_ref()
+                                .map_or(hydrated.as_ref(), |(whole, _)| whole);
                             let segments = hydrated
                                 .aggregate
                                 .spine
                                 .iter()
-                                .map(TranscriptLine::from)
+                                .map(|line| TranscriptLine::from_reading(line, read))
                                 .collect();
                             let topics = hydrated
                                 .aggregate
                                 .minutes
                                 .as_ref()
-                                .filter(|_| !partial && !record.is_minutes_stale())
+                                .filter(|_| {
+                                    read.is_some() || (!partial && !record.is_minutes_stale())
+                                })
                                 .map(|m| {
                                     m.topics
                                         .iter()
@@ -645,7 +652,9 @@ impl KoeRuntime {
                                             let sources: Vec<SourceView> = topic
                                                 .citations
                                                 .iter()
-                                                .filter_map(|sid| self.source_view(rec_id, *sid))
+                                                .filter_map(|sid| {
+                                                    self.reading_source(rec_id, *sid, read)
+                                                })
                                                 .collect();
                                             QuickNoteTopicDto {
                                                 title: topic.title.clone(),
@@ -676,7 +685,7 @@ impl KoeRuntime {
                     .as_ref()
                     .and_then(|m| super::records::summary_preview(record.title(), m));
                 let gist = summary
-                    .map(|m| m.overview().to_owned())
+                    .map(|m| m.overview)
                     .filter(|s| !s.is_empty());
                 let can_summarize = !partial
                     && record.segment_count() > 0

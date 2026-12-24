@@ -4,7 +4,7 @@ use crate::capture::MicrophoneStatus;
 use crate::host::selection::MIN_RECORD_WINDOW_FLOOR;
 use crate::projection::LiveRecordRowDto;
 use crate::{KoeRuntime, RecordHeader, RecordQuery};
-use koe_client_services::product_store::RecordMinutesSummary;
+use koe_client_services::product_store::VoiceNoteSummary;
 use koe_engine::context::SearchFilter;
 use koe_engine::product::{RecordMode, SearchScope};
 use serde::Serialize;
@@ -115,9 +115,9 @@ fn preview_part(text: &str) -> &str {
     }
 }
 
-pub(super) fn summary_preview(name: &str, minutes: &RecordMinutesSummary) -> Option<String> {
-    let topic = preview_part(without_heading(minutes.title(), name));
-    let overview = preview_part(without_heading(minutes.overview(), name));
+pub(super) fn summary_preview(name: &str, minutes: &VoiceNoteSummary) -> Option<String> {
+    let topic = preview_part(without_heading(&minutes.title, name));
+    let overview = preview_part(without_heading(&minutes.overview, name));
     let preview = if overview.contains(topic) {
         overview.to_owned()
     } else if topic.contains(overview.trim_end_matches(['。', '.'])) {
@@ -207,11 +207,17 @@ impl KoeRuntime {
     pub(super) fn current_minutes_summary(
         &self,
         record: &RecordHeader,
-    ) -> Option<RecordMinutesSummary> {
-        if record.is_minutes_stale() || self.is_partial_record(record) {
+    ) -> Option<VoiceNoteSummary> {
+        if self.is_partial_record(record) {
+            return self.store.voice_note_summary(record.id()).ok().flatten();
+        }
+        if record.is_minutes_stale() {
             return None;
         }
-        self.store.minutes_summary(record.id())
+        self.store.minutes_summary(record.id()).map(|summary| VoiceNoteSummary {
+            title: summary.title().to_owned(),
+            overview: summary.overview().to_owned(),
+        })
     }
 
     pub(super) fn window_cutoff_epoch_sec(&self, now: u64) -> Option<u64> {

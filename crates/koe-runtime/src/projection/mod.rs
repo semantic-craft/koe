@@ -375,6 +375,8 @@ struct CaptureLaneDto {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RecordDetailDto<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_version: Option<u64>,
     id: &'a str,
     title: &'a str,
     created_at_epoch_sec: u64,
@@ -905,7 +907,7 @@ impl KoeRuntime {
             .filter(|r| r.is_live())
             .and_then(|header| {
                 let record = self.store.record(header.id())?;
-                Some(self.detail_dto(header, &record, live_record_id, live_duration_ms))
+                Some(self.detail_dto(header, &record, live_record_id, live_duration_ms, true))
             });
         let (device, dji) =
             self.device
@@ -949,23 +951,51 @@ impl KoeRuntime {
         }
     }
 
+    fn entry_reading(
+        &self,
+        header: &RecordHeader,
+        record: &ProductRecord,
+    ) -> Option<(ProductRecord, koe_client_services::product_store::VoiceNoteRead)> {
+        if !self.is_partial_record(header) {
+            return None;
+        }
+        let id = self.entry_id(header.id());
+        let read = self.store.voice_note_read(id).ok()??;
+        let mut whole = record.clone();
+        whole.aggregate = read.aggregate.clone();
+        whole.aggregate.minutes = self.store.voice_note_edition(id).ok().flatten();
+        whole.highlighted_segments.clear();
+        Some((whole, read))
+    }
+
     fn detail_dto<'a>(
         &'a self,
         header: &'a RecordHeader,
         record: &ProductRecord,
         live_record_id: Option<&str>,
         live_duration_ms: u64,
+        whole_entry: bool,
     ) -> RecordDetailDto<'a> {
+        let reading = whole_entry
+            .then(|| self.entry_reading(header, record))
+            .flatten();
+        let read = reading.as_ref().map(|(_, read)| read);
+        let record = reading.as_ref().map_or(record, |(whole, _)| whole);
         let aggregate = &record.aggregate;
-        let (structured_minutes, minutes) = if header.is_minutes_stale() {
+        let minutes_stale = read.is_none() && header.is_minutes_stale();
+        let (structured_minutes, minutes) = if minutes_stale
+            || (whole_entry && read.is_none() && self.is_partial_record(header))
+        {
             (None, Shared::new(Vec::new()))
         } else {
             (
-                record.try_into().ok(),
-                Shared::new(self.minutes_sections(record)),
+                StructuredMinutesDto::from_current(record).ok(),
+                Shared::new(self.reading_sections(record, read)),
             )
         };
-        let duration_ms = if Some(header.id()) == live_record_id {
+        let duration_ms = if let Some(read) = read {
+            read.members.source_duration_ms
+        } else if Some(header.id()) == live_record_id {
             header.duration_ms().max(live_duration_ms)
         } else {
             header.duration_ms()
@@ -973,7 +1003,7 @@ impl KoeRuntime {
         let segments: Vec<_> = aggregate
             .spine
             .iter()
-            .map(TranscriptLine::from)
+            .map(|line| TranscriptLine::from_reading(line, read))
             .collect();
         let speakers: Vec<_> = record
             .distinct_speakers()
@@ -1006,7 +1036,7 @@ impl KoeRuntime {
         }
         let highlights: Vec<_> = highlighted
             .iter()
-            .filter_map(|s| self.source_view(header.id(), *s))
+            .filter_map(|s| self.reading_source(header.id(), *s, read))
             .collect();
         let audio = recording_assets::audio_path(&self.root, header.id())
             .ok()
@@ -1054,6 +1084,12 @@ impl KoeRuntime {
                 || header.is_analysis_no_speech()
                 || (header.is_analysis_idle() && header.next_track_window_ms().is_some()));
         RecordDetailDto {
+            input_version: read.and_then(|_| {
+                self.store
+                    .voice_note_input_version(self.entry_id(header.id()))
+                    .ok()
+                    .flatten()
+            }),
             id: header.id(),
             title: header.title(),
             created_at_epoch_sec: header.created_at_epoch_sec(),
@@ -1067,7 +1103,7 @@ impl KoeRuntime {
             archived: header.is_archived(),
             segments,
             speakers,
-            minutes_stale: header.is_minutes_stale(),
+            minutes_stale,
             structured_minutes,
             can_edit_transcript: self.can_edit_record(header.id()),
             capture_lanes,
@@ -1137,8 +1173,13 @@ impl KoeRuntime {
         header.ensure_live().map_err(|e| e.to_string())?;
         let record = self.store.record(id).ok_or("记录不存在")?;
         let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
-        let mut detail =
-            serialize_value(self.detail_dto(header, &record, live_record_id, live_duration_ms));
+        let mut detail = serialize_value(self.detail_dto(
+            header,
+            &record,
+            live_record_id,
+            live_duration_ms,
+            self.entry_id(id) == id,
+        ));
         detail["contentRevision"] = record.content_revision.into();
         Ok(detail)
     }
