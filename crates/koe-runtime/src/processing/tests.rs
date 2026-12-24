@@ -163,7 +163,7 @@ fn summary_completion_retains_cloud_result_on_transient_record_read_error() {
     runtime
         .processing
         .pending
-        .insert(op_id, PendingWork::Summary(summary_key));
+        .insert(op_id, PendingWork::Summary(summary_key, None));
     runtime.processing.completed.push_back(ProviderEvent {
         operation_id: op_id,
         record_id: target_id.to_owned(),
@@ -255,7 +255,7 @@ fn next_timer_delay_ms_backs_off_on_storage_failure_and_resets_on_recovery() {
     runtime
         .processing
         .pending
-        .insert(op_id, PendingWork::Summary(summary_key));
+        .insert(op_id, PendingWork::Summary(summary_key, None));
     runtime.processing.completed.push_back(ProviderEvent {
         operation_id: op_id,
         record_id: target_id.to_owned(),
@@ -1911,4 +1911,82 @@ fn cancel_all_transcriptions_for_record_only_cancels_target_record_without_distu
 
     let _ = stop_srv.send(());
     srv_handle.join().unwrap();
+}
+
+#[test]
+fn explicit_long_voice_note_commits_one_edition_after_both_blocks() {
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+    for split in [false, true] {
+        let dir = TempDir::new("long-voice");
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        rt.processing.capture_requests = true;
+        rt.dispatch_json(
+            &json!({"type":"configure_provider","deepseekApiKey":"ds-test","doubaoApiKey":"db-test","apiKey":"long-voice-test-key","model":"deepseek-chat","asrEndpoint":"https://dashscope.aliyuncs.com/api-ws/v1/inference"}).to_string(),
+            1_800_000_000,
+        );
+        let seed = |w: &mut koe_engine::product::ProductWorkspace| {
+            for id in if split { &["a", "b"][..] } else { &["a"][..] } {
+                let duration = if split { 600_000 } else { 1_200_000 };
+                w.insert_record(
+                    (*id).into(),
+                    (*id).into(),
+                    RecordOrigin::ImportedAudio,
+                    0,
+                    1_800_000_000,
+                    duration,
+                )?;
+                w.set_record_mode(id, RecordMode::QuickNote)?;
+                let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
+                if *id == "a" {
+                    w.accept_transcript(&key, "one", "准备出发", 0, 1000, "test")?;
+                }
+                if !split || *id == "b" {
+                    let start = if split { 0 } else { 600_000 };
+                    w.accept_transcript(&key, "two", "改成明天走", start, start + 1000, "test")?;
+                }
+                w.interrupt_pending();
+            }
+            Ok(())
+        };
+        if split {
+            let members = ["a", "b"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, id)| VoiceNoteMember {
+                    record_id: id.into(),
+                    start_ms: i as u64 * 600_000,
+                    end_ms: (i as u64 + 1) * 600_000,
+                    file_offset_ms: 0,
+                })
+                .collect();
+            rt.store
+                .transact_voice_note(
+                    &["a", "b"],
+                    VoiceNoteMembers::new("batch".into(), 1_200_000, members, vec![]),
+                    seed,
+                )
+                .unwrap();
+        } else {
+            rt.commit(seed).unwrap();
+        }
+        rt.start_summary("a").unwrap();
+        for text in ["准备出发", "改成明天走", "改成明天走"] {
+            assert!(rt.store.voice_note_progress("a").unwrap().is_some());
+            assert!(rt.store.voice_note_edition("a").unwrap().is_none());
+            let operation_id = *rt.processing.pending.keys().next().unwrap();
+            let reply = json!({"schemaVersion":2, "title":text, "overview":text,
+                "topics":[{"text":text,"sources":["S1"]}]});
+            rt.processing.completed.push_back(ProviderEvent {
+                operation_id,
+                record_id: "a".into(),
+                result: Ok(ProviderOutput::Chat {
+                    text: reply.to_string(),
+                }),
+            });
+            rt.poll_timers(5, 1_800_000_000);
+        }
+        assert!(rt.processing.pending.is_empty());
+        assert!(rt.store.voice_note_progress("a").unwrap().is_none());
+        assert!(rt.store.voice_note_edition("a").unwrap().is_some());
+    }
 }
