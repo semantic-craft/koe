@@ -270,7 +270,7 @@ fun RecordDetailScreen(
                                     val segment = detail.segments.firstOrNull { it.id == id }
                                     if (segment != null && segment.marksMs.isNotEmpty()) {
                                         val line = detail.voiceSource(id)
-                                        ManualMarks(line, segment.marksMs) { openLine(line, it) }
+                                        ManualMarks(line, StableList(segment.marksMs)) { openLine(line, it) }
                                     }
                                 }
                             }
@@ -404,7 +404,7 @@ fun RecordDetailScreen(
                                                 fontSize = KoeFontSizes.sm,
                                             )
                                         }
-                                        ManualMarks(line, segment.marksMs) { openLine(line, it) }
+                                        ManualMarks(line, StableList(segment.marksMs)) { openLine(line, it) }
                                         TranscriptEditors(store, detail, segment)
                                         if (line != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             KoePrimaryButton(
@@ -447,7 +447,7 @@ fun RecordDetailScreen(
                             items(highlights, key = { it.second.globalSegmentId!! }) { (highlight, line) ->
                                 KoeCard(Modifier.testTag("highlight-card-${line.globalSegmentId}").clickable { openLine(line) }) {
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        ManualMarks(line, highlight.marksMs) { openLine(line, it) }
+                                        ManualMarks(line, StableList(highlight.marksMs)) { openLine(line, it) }
                                         if (highlight.marksMs.isEmpty()) Text(
                                             text = "查看原话",
                                             color = colors.textMuted,
@@ -505,10 +505,10 @@ fun RecordDetailScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun ManualMarks(line: VoiceSource?, marks: List<Long>, open: (Long) -> Unit) {
-    if (marks.isEmpty()) return
+internal fun ManualMarks(line: VoiceSource?, marks: StableList<Long>, open: (Long) -> Unit) {
+    if (marks.items.isEmpty()) return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        marks.forEach { ms ->
+        marks.items.forEach { ms ->
             val label = "手动重点 ${TimeLabel.duration(ms)}"
             if (line?.open(ms) != null) {
                 KoeFilterChip(label, false, { open(ms) }, Modifier.testTag("mark-${line.globalSegmentId}-$ms"))

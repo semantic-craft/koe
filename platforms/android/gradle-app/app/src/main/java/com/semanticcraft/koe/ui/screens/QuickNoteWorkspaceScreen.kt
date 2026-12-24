@@ -225,7 +225,7 @@ private fun LazyListScope.quickNoteDetail(
                 TranscriptSegment(segment)
                 if (segment.marksMs.isNotEmpty()) {
                     val line = card.voiceSource(segment.id)
-                    ManualMarks(line, segment.marksMs) { ms ->
+                    ManualMarks(line, StableList(segment.marksMs)) { ms ->
                         val command = line?.open(ms) as? HostCommand.OpenVoiceSource
                         if (command != null) onOpenVoiceSource(card.id, command)
                     }
