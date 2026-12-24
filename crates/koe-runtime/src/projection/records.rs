@@ -165,9 +165,8 @@ impl KoeRuntime {
             })
     }
 
-    pub(super) fn is_all_day_event(&self, record: &RecordHeader) -> bool {
-        record.mode() == RecordMode::AllDay
-            && self.store.voice_note_for_record(record.id()).is_none()
+    pub(crate) fn is_all_day_event(&self, record: &RecordHeader) -> bool {
+        crate::processing::daily_rollup::is_all_day_event(&self.store, record)
     }
 
     pub(super) fn entry_created_at(&self, record: &RecordHeader) -> u64 {
