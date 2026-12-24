@@ -632,12 +632,7 @@ impl KoeRuntime {
                             let hydrated = reading
                                 .as_ref()
                                 .map_or(hydrated.as_ref(), |(whole, _)| whole);
-                            let segments = hydrated
-                                .aggregate
-                                .spine
-                                .iter()
-                                .map(|line| TranscriptLine::from_reading(line, read))
-                                .collect();
+                            let (segments, _) = self.reading_transcript(record, hydrated, read);
                             let topics = hydrated
                                 .aggregate
                                 .minutes

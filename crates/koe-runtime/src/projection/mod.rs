@@ -396,6 +396,8 @@ struct RecordDetailDto<'a> {
     capture_lanes: Vec<CaptureLaneDto>,
     summary: DetailSummaryDto<'a>,
     highlights: Vec<SourceView>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unaligned_marks_ms: Vec<u64>,
     audio_path: Option<String>,
     can_retranscribe: bool,
     is_processing: bool,
@@ -965,7 +967,56 @@ impl KoeRuntime {
         whole.aggregate = read.aggregate.clone();
         whole.aggregate.minutes = self.store.voice_note_edition(id).ok().flatten();
         whole.highlighted_segments.clear();
+        for member in &read.members.members {
+            let local = self.store.record(&member.record_id)?;
+            for &segment_id in &local.highlighted_segments {
+                let source = koe_engine::product::SourceRef {
+                    record_id: member.record_id.clone(),
+                    segment_id,
+                };
+                if let Some(id) = read.segment_id(&source) {
+                    whole.highlighted_segments.insert(id);
+                }
+            }
+        }
         Some((whole, read))
+    }
+
+    fn reading_transcript(
+        &self,
+        header: &RecordHeader,
+        record: &ProductRecord,
+        read: Option<&koe_client_services::product_store::VoiceNoteRead>,
+    ) -> (Vec<TranscriptLine>, Vec<u64>) {
+        let aggregate = &record.aggregate;
+        let mut lines: Vec<_> = aggregate
+            .spine
+            .iter()
+            .map(|line| TranscriptLine::from_reading(line, read))
+            .collect();
+        // The note ledger preserves repeated taps. Aggregate bookmarks can be deduplicated.
+        let marks = self
+            .store
+            .voice_note_for_record(header.id())
+            .map_or(&aggregate.bookmarks, |note| &note.marks_ms);
+        if read.is_none() && self.is_partial_record(header) {
+            // Local timestamps cannot locate a mark on a missing whole-note timeline.
+            return (lines, marks.clone());
+        }
+        let mut unaligned = Vec::new();
+        for &ms in marks {
+            // Match open_voice_source exactly: a cut belongs to the following sentence.
+            let index = aggregate
+                .spine
+                .iter()
+                .position(|line| line.start_ms <= ms && ms < line.end_ms);
+            if let Some(index) = index {
+                lines[index].marks_ms.push(ms);
+            } else {
+                unaligned.push(ms);
+            }
+        }
+        (lines, unaligned)
     }
 
     fn detail_dto<'a>(
@@ -1000,11 +1051,7 @@ impl KoeRuntime {
         } else {
             header.duration_ms()
         };
-        let segments: Vec<_> = aggregate
-            .spine
-            .iter()
-            .map(|line| TranscriptLine::from_reading(line, read))
-            .collect();
+        let (segments, unaligned_marks_ms) = self.reading_transcript(header, record, read);
         let speakers: Vec<_> = record
             .distinct_speakers()
             .into_iter()
@@ -1028,15 +1075,18 @@ impl KoeRuntime {
                 sources: [],
             })
             .collect();
-        let mut highlighted = record.highlighted_segments.clone();
-        for mark in &aggregate.bookmarks {
-            if let Some(segment) = aggregate.spine.segment_covering_ms(*mark) {
-                highlighted.insert(segment.id);
-            }
-        }
-        let highlights: Vec<_> = highlighted
+        let highlights = aggregate
+            .spine
             .iter()
-            .filter_map(|s| self.reading_source(header.id(), *s, read))
+            .zip(&segments)
+            .filter(|(line, view)| {
+                !view.marks_ms.is_empty() || record.highlighted_segments.contains(&line.id)
+            })
+            .filter_map(|(line, view)| {
+                let mut source = self.reading_source(header.id(), line.id, read)?;
+                source.marks_ms.clone_from(&view.marks_ms);
+                Some(source)
+            })
             .collect();
         let audio = recording_assets::audio_path(&self.root, header.id())
             .ok()
@@ -1111,6 +1161,7 @@ impl KoeRuntime {
             capture_lanes,
             summary: DetailSummaryDto { imported, minutes },
             highlights,
+            unaligned_marks_ms,
             audio_path: audio.map(|p| p.to_string_lossy().to_string()),
             can_retranscribe,
             is_processing: checking_original || header.is_analysis_pending() || has_pending_local_window,

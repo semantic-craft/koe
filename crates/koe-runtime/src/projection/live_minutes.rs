@@ -138,6 +138,8 @@ impl From<&MinuteTopic> for StructuredTopicDto {
 pub(crate) struct TranscriptLine {
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     origin: Option<SentenceOrigin>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) marks_ms: Vec<u64>,
     id: String,
     text: String,
     original_text: Option<String>,
@@ -176,6 +178,7 @@ impl From<&UtteranceSegment> for TranscriptLine {
     fn from(line: &UtteranceSegment) -> Self {
         Self {
             origin: None,
+            marks_ms: Vec::new(),
             id: line.id.to_string(),
             text: line.text.clone(),
             original_text: line.original_text.clone(),
@@ -191,6 +194,8 @@ impl From<&UtteranceSegment> for TranscriptLine {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SourceView {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) marks_ms: Vec<u64>,
     record_id: String,
     segment_id: String,
     title: String,
@@ -500,6 +505,7 @@ impl KoeRuntime {
             })
             .ok()?;
         Some(SourceView {
+            marks_ms: Vec::new(),
             record_id: record_id.to_owned(),
             segment_id: segment_id.to_string(),
             title: evidence.title,
