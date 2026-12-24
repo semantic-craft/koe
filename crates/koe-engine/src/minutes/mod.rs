@@ -7,6 +7,7 @@
 mod codec;
 mod grounding;
 mod json;
+mod note_blocks;
 mod prompt;
 #[cfg(test)]
 mod tests;
@@ -14,12 +15,13 @@ mod tests;
 pub use codec::{
     encode_meeting_minutes_json, parse_meeting_minutes_json, parse_persisted_meeting_minutes_json,
 };
+#[cfg(test)]
+pub(crate) use grounding::{reset_validation_pass_count, validation_pass_count};
 pub use grounding::{
     validate_minutes_citations, validate_minutes_grounding, MinutesValidationError,
 };
-#[cfg(test)]
-pub(crate) use grounding::{reset_validation_pass_count, validation_pass_count};
 pub use json::{extract_json_object, JsonValue};
+pub use note_blocks::{note_blocks, NoteBlock, NoteLine, NotePart};
 pub use prompt::{
     build_meeting_minutes_prompt, build_meeting_minutes_system_prompt,
     format_numbered_transcript_with_marks, MinutesStyle,
