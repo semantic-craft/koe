@@ -797,7 +797,7 @@ impl ProductStore {
     }
 
     /// Searches live recordings with optional structured filters, returning at most one highest-ranked
-    /// segment per recording.
+    /// physical segment per voice note or standalone recording.
     pub fn search_records_grouped_filtered(
         &self,
         query: &str,
@@ -822,7 +822,7 @@ impl ProductStore {
         }
         let hits = self
             .backend
-            .search_hits_grouped_filtered(query, filter, limit)
+            .search_hits_grouped_filtered(query, filter, limit, &self.voice_notes)
             .map_err(|_| ProductError::InvalidPersistedState)?;
         hits.into_iter()
             .map(|hit| {

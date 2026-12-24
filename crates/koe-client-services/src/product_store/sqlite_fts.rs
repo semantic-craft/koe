@@ -416,7 +416,7 @@ pub(super) fn search_hits_two_stage(
     query: &str,
     filter: &SearchFilter,
     limit: usize,
-    grouped_by_record: bool,
+    notes: Option<&super::VoiceNotes>,
     on_healed: impl FnOnce(),
 ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
     if limit == 0 || filter.is_unsatisfiable() {
@@ -426,7 +426,7 @@ pub(super) fn search_hits_two_stage(
         return Ok(Vec::new());
     };
     let Some(plan) = build_two_stage_fts_queries(query) else {
-        if grouped_by_record && sql_filter.has_speaker() {
+        if let Some(notes) = notes.filter(|_| sql_filter.has_speaker()) {
             let mut sql = String::from(
                 "SELECT s.record_id, MIN(s.segment_id) FROM record_segments s \
                  JOIN records r ON r.id = s.record_id WHERE 1=1",
@@ -435,28 +435,37 @@ pub(super) fn search_hits_two_stage(
             sql_filter.push_speaker_predicate("s", &mut sql, &mut args);
             sql_filter.push_record_predicates("r", &mut sql, &mut args);
             sql.push_str(" GROUP BY s.record_id ORDER BY r.created_at DESC, s.record_id ASC LIMIT ?");
-            args.push(SqlValue::Integer(i64::try_from(limit).unwrap_or(i64::MAX)));
+            args.push(SqlValue::Integer(i64::try_from(limit.saturating_add(notes.extra_members())).unwrap_or(i64::MAX)));
             let mut stmt = conn.prepare_cached(&sql).map_err(map_open_error)?;
             let rows = stmt
                 .query_map(params_from_iter(args), |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
                 .map_err(map_open_error)?;
             let mut hits = Vec::new();
+            let mut seen = HashSet::new();
             for row in rows {
                 let (record_id, raw_seg) = row.map_err(map_open_error)?;
                 if let Some(segment_id) = u32::try_from(raw_seg).ok().and_then(SegmentId::new) {
+                    if let Some(note) = notes.for_record(&record_id) {
+                        if !seen.insert(&note.note_id) {
+                            continue;
+                        }
+                    }
                     hits.push(WorkspaceSearchHit { record_id, segment_id, score: 1.0 });
+                    if hits.len() == limit {
+                        break;
+                    }
                 }
             }
             return Ok(hits);
         }
         return Ok(Vec::new());
     };
-    match execute_two_stage_search(conn, &plan, &sql_filter, limit, grouped_by_record) {
+    match execute_two_stage_search(conn, &plan, &sql_filter, limit, notes) {
         Ok(hits) => Ok(hits),
         Err(err) if is_fts_corrupt_error(&err) => {
             rebuild_fts_indexes_from_authoritative_db(conn)?;
             on_healed();
-            execute_two_stage_search(conn, &plan, &sql_filter, limit, grouped_by_record)
+            execute_two_stage_search(conn, &plan, &sql_filter, limit, notes)
                 .map_err(map_open_error)
         }
         Err(err) => Err(map_open_error(err)),
@@ -856,7 +865,7 @@ fn score_direct_filtered_groups(
     plan: &TwoStageQuery,
     groups: &[DirectRecordGroup],
     limit: usize,
-    grouped_by_record: bool,
+    notes: Option<&super::VoiceNotes>,
 ) -> Vec<WorkspaceSearchHit> {
     let mut stage1_scores = BTreeMap::<(String, SegmentId), f64>::new();
     let mut stage2_scores = BTreeMap::<(String, SegmentId), f64>::new();
@@ -907,7 +916,7 @@ fn score_direct_filtered_groups(
         let title_is_s1 = title_score.is_some()
             && matches_all_clause_groups(&title_tokens, &plan.clause_groups);
 
-        if grouped_by_record {
+        if notes.is_some() {
             if let Some((seg, sc)) = best_s1 {
                 let boost = if title_is_s1 {
                     title_score.unwrap_or(0.0)
@@ -958,7 +967,7 @@ fn score_direct_filtered_groups(
         }
     }
 
-    finalize_ranked_hits(stage1_scores, stage2_scores, limit, grouped_by_record)
+    finalize_ranked_hits(stage1_scores, stage2_scores, limit, notes)
 }
 
 fn execute_two_stage_search(
@@ -966,7 +975,7 @@ fn execute_two_stage_search(
     plan: &TwoStageQuery,
     filter: &SqlFilter,
     limit: usize,
-    grouped_by_record: bool,
+    notes: Option<&super::VoiceNotes>,
 ) -> rusqlite::Result<Vec<WorkspaceSearchHit>> {
     if filter.has_speaker() && has_speaker_index(conn)? {
         if let Some(groups) = probe_filtered_speaker_groups(conn, filter)? {
@@ -977,7 +986,7 @@ fn execute_two_stage_search(
                 plan,
                 &groups,
                 limit,
-                grouped_by_record,
+                notes,
             ));
         }
     }
@@ -991,12 +1000,20 @@ fn execute_two_stage_search(
                 plan,
                 &groups,
                 limit,
-                grouped_by_record,
+                notes,
             ));
         }
     }
 
-    let fetch_limit = limit.saturating_mul(4).max(256);
+    // Allow for physical duplicates before the exact BM25 cut. Preserve the
+    // existing bounded stratified search for queries beyond the exact cap.
+    let physical_limit = notes.map_or(limit, |n| {
+        limit
+            .saturating_add(n.extra_members())
+            .min(EXACT_BM25_PROBE_CAP)
+            .max(limit)
+    });
+    let fetch_limit = limit.saturating_mul(4).max(256).max(physical_limit);
     let mut stage1_scores = BTreeMap::<(String, SegmentId), f64>::new();
     run_search_stage(
         conn,
@@ -1004,16 +1021,16 @@ fn execute_two_stage_search(
         plan.stage2_or.as_deref(),
         &plan.terms,
         filter,
-        limit,
+        physical_limit,
         fetch_limit,
-        grouped_by_record,
+        notes.is_some(),
         &mut stage1_scores,
     )?;
 
-    let stage1_count = if grouped_by_record {
+    let stage1_count = if let Some(notes) = notes {
         stage1_scores
             .keys()
-            .map(|(record_id, _)| record_id.as_str())
+            .map(|(record_id, _)| notes.group_key(record_id))
             .collect::<HashSet<_>>()
             .len()
     } else {
@@ -1029,9 +1046,9 @@ fn execute_two_stage_search(
                 None,
                 &plan.terms,
                 filter,
-                limit,
+                physical_limit,
                 fetch_limit,
-                grouped_by_record,
+                notes.is_some(),
                 &mut stage2_scores,
             )?;
         }
@@ -1041,7 +1058,7 @@ fn execute_two_stage_search(
         stage1_scores,
         stage2_scores,
         limit,
-        grouped_by_record,
+        notes,
     ))
 }
 
@@ -1049,17 +1066,8 @@ fn finalize_ranked_hits(
     stage1_scores: BTreeMap<(String, SegmentId), f64>,
     stage2_scores: BTreeMap<(String, SegmentId), f64>,
     limit: usize,
-    grouped_by_record: bool,
+    notes: Option<&super::VoiceNotes>,
 ) -> Vec<WorkspaceSearchHit> {
-    let stage1_records: HashSet<&str> = if grouped_by_record {
-        stage1_scores
-            .keys()
-            .map(|(record_id, _)| record_id.as_str())
-            .collect()
-    } else {
-        HashSet::new()
-    };
-
     let mut ranked: Vec<(bool, WorkspaceSearchHit)> =
         Vec::with_capacity(stage1_scores.len() + stage2_scores.len());
     for ((record_id, segment_id), score) in &stage1_scores {
@@ -1078,11 +1086,7 @@ fn finalize_ranked_hits(
         if !score.is_finite() || score <= 0.0 {
             continue;
         }
-        if grouped_by_record {
-            if stage1_records.contains(record_id.as_str()) {
-                continue;
-            }
-        } else if stage1_scores.contains_key(&(record_id.clone(), segment_id)) {
+        if stage1_scores.contains_key(&(record_id.clone(), segment_id)) {
             continue;
         }
         ranked.push((
@@ -1102,7 +1106,20 @@ fn finalize_ranked_hits(
             .then_with(|| a.segment_id.cmp(&b.segment_id))
     });
 
-    ranked.into_iter().take(limit).map(|(_, hit)| hit).collect()
+    // Keep the winning physical source intact for navigation. Stage-one
+    // matches sort before partial matches, including across note members.
+    let mut seen = HashSet::new();
+    ranked
+        .into_iter()
+        .filter(|(_, hit)| {
+            notes.is_none_or(|notes| {
+                let (is_note, id) = notes.group_key(&hit.record_id);
+                seen.insert((is_note, id.to_owned()))
+            })
+        })
+        .take(limit)
+        .map(|(_, hit)| hit)
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]

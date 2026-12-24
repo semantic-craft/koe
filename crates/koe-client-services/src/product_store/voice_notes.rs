@@ -141,6 +141,17 @@ fn source(
 }
 
 impl VoiceNotes {
+    // Each physical hit beyond the first can displace one other result.
+    pub(super) fn extra_members(&self) -> usize {
+        self.by_record.len().saturating_sub(self.notes.len())
+    }
+
+    pub(super) fn group_key<'a>(&'a self, id: &'a str) -> (bool, &'a str) {
+        self.by_record
+            .get(id)
+            .map_or((false, id), |note_id| (true, note_id.as_str()))
+    }
+
     pub(super) fn for_record(&self, id: &str) -> Option<&VoiceNoteMembers> {
         self.notes.get(self.by_record.get(id)?)
     }
