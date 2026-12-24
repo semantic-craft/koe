@@ -53,6 +53,99 @@ class MobileWorkflowTest {
     private fun command(type: String) = bridge.dispatchedCommands.last { it["type"]?.jsonPrimitive?.content == type }
     private fun input(value: String) = ui.onNodeWithTag("editor-value").performTextReplacement(value)
 
+    private fun joinedDetail(): RecordDetailSnapshot {
+        val first = detail.segments.first().copy(recordId = detail.id, segmentId = "S1")
+        val second = detail.segments[1].copy(recordId = "part-b", segmentId = "S1",
+            marksMs = listOf(107000L, 109000L), text = "周五再核对报销单。", startMs = 106000, endMs = 110000)
+        val source = detail.highlights.single().copy(recordId = detail.id, segmentId = "S1", quote = first.text)
+        return detail.copy(
+            inputVersion = 42L, segments = listOf(first, second), durationMs = 120000,
+            highlights = listOf(source, source.copy(recordId = "part-b", quote = second.text,
+                startMs = second.startMs, marksMs = second.marksMs)),
+            unalignedMarksMs = listOf(115000L),
+        )
+    }
+
+    private fun assertSecondPart() {
+        val cmd = bridge.dispatchedCommands.last()
+        assertEquals("part-b", cmd["recordId"]?.jsonPrimitive?.content)
+        assertEquals("S1", cmd["segmentId"]?.jsonPrimitive?.content)
+    }
+
+    @Test fun joinedReplayChecksCurrentFocusVersionAndPhysicalAsset() {
+        val joined = joinedDetail()
+        val player = fixture.playback.copy(recordId = "part-b")
+        val store = store(fixture.copy(detail = joined, focusSegmentId = "seg-2", playback = player))
+        val voice = HostCommand.OpenVoiceSource("part-b", "S1", 42L)
+        fun replay(command: HostCommand.OpenVoiceSource, request: Long = player.requestId) =
+            store.playRecordIfPaused("part-b", request, detailId = joined.id, voice = command)
+        replay(voice.copy(inputVersion = 41L))
+        replay(voice.copy(recordId = joined.id))
+        replay(voice.copy(segmentId = "S2"))
+        replay(voice, player.requestId + 1)
+        assertTrue(bridge.dispatchedCommands.isEmpty())
+        replay(voice)
+        assertEquals("true", command("playback")["isPlaying"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun joinedTopicReturnsToReadingPositionAndEditsPhysicalLine() {
+        val minutes = checkNotNull(detail.structuredMinutes)
+        val earlier = List(9) { index ->
+            minutes.topics.first().copy(title = "前文 ${index + 1}", citations = emptyList(), points = emptyList())
+        }
+        val joined = joinedDetail().copy(structuredMinutes = minutes.copy(topics = earlier + minutes.topics))
+        val store = store(fixture.copy(detail = joined))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        val list = ui.onNode(hasScrollToIndexAction())
+        list.performScrollToNode(hasText("[seg-2]"))
+        ui.onNodeWithTag("detail-rename").assertDoesNotExist()
+        val reference = ui.onAllNodesWithText("[seg-2]").onFirst()
+        val top = reference.fetchSemanticsNode().positionInRoot.y
+        reference.performClick()
+        assertSecondPart()
+        assertEquals("42", command("open_voice_source")["inputVersion"]!!.jsonPrimitive.content)
+        ui.onNodeWithText(joined.segments.last().text).assertIsDisplayed()
+        click("纪要")
+        assertEquals(top, reference.fetchSemanticsNode().positionInRoot.y, 1f)
+        reference.performClick()
+        tap("segment-edit-seg-2")
+        input("周四。")
+        click("保存")
+        assertSecondPart()
+        tap("segment-speaker-seg-2")
+        ui.onNodeWithText("整条记录").assertDoesNotExist()
+        input("小方")
+        click("仅此段")
+        assertSecondPart()
+        tap("segment-highlight-seg-2")
+        assertSecondPart()
+        for (label in listOf("建待办", "存记忆")) {
+            ui.onAllNodesWithText(label).onLast().performClick()
+            assertSecondPart()
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h800dp-mdpi")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun joinedHighlightsKeepBothMarksAndNeverAutoplay() {
+        val joined = joinedDetail()
+        val store = store(fixture.copy(detail = joined))
+        ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+        click("重点")
+        ui.onNodeWithTag("highlight-card-seg-1").assertExists()
+        ui.onNodeWithTag("highlight-card-seg-2").assertExists()
+        ui.onNodeWithText("01:55", substring = true).assertExists()
+        for (ms in listOf(107000L, 109000L)) {
+            ui.onNodeWithTag("mark-seg-2-$ms").performClick()
+            ui.onNodeWithText(joined.segments.last().text).assertIsDisplayed()
+            assertSecondPart()
+            assertEquals(ms.toString(), command("open_voice_source")["markMs"]!!.jsonPrimitive.content)
+        }
+        assertEquals(listOf("open_voice_source", "open_voice_source"),
+            bridge.dispatchedCommands.map { it["type"]!!.jsonPrimitive.content })
+    }
+
     @Test fun originalTextAndSpeakerEditsKeepTheirSegmentIdentity() {
         val seg = detail.segments.first().copy(isEdited = true, originalText = "修改前的句子")
         val store = store(fixture.copy(detail = detail.copy(segments = listOf(seg))))
@@ -81,7 +174,7 @@ class MobileWorkflowTest {
         assertEquals("true", command("playback")["isPlaying"]!!.jsonPrimitive.content)
     }
 
-    @Test fun highlightChipAndCardScrollToTheSameTranscriptItemAndPlay() {
+    @Test fun onlyExplicitReplayChipStartsPlaybackWhenOpeningALegacyHighlight() {
         val highlight = detail.highlights.single()
         val marked = detail.copy(highlights = listOf(highlight, highlight))
         val store = store(fixture.copy(detail = marked))
@@ -93,7 +186,8 @@ class MobileWorkflowTest {
             val start = bridge.dispatchedCommands.size
             tap(tag)
             ui.waitForIdle()
-            assertEquals(listOf("open_source", "playback"), bridge.dispatchedCommands.drop(start).map { it["type"]!!.jsonPrimitive.content })
+            val expected = if (tag == chip) listOf("open_source", "playback") else listOf("open_source")
+            assertEquals(expected, bridge.dispatchedCommands.drop(start).map { it["type"]!!.jsonPrimitive.content })
             assertEquals(highlight.segmentId, command("open_source")["segmentId"]!!.jsonPrimitive.content)
             assertEquals("true", command("playback")["isPlaying"]!!.jsonPrimitive.content)
             ui.onNodeWithText(detail.segments[1].text).assertIsDisplayed()

@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.semanticcraft.koe.core.HostCommand
+import com.semanticcraft.koe.core.voiceSource
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.RecordDetailSnapshot
 import com.semanticcraft.koe.core.SegmentSnapshot
@@ -82,10 +83,11 @@ internal fun TextEditorDialog(
 
 @Composable
 internal fun TranscriptEditors(store: HostSessionStore, detail: RecordDetailSnapshot, segment: SegmentSnapshot) {
+    val source = detail.voiceSource(segment.id)
     var originalExpanded by rememberSaveable(segment.id) { mutableStateOf(false) }
     var editor by rememberSaveable(segment.id) { mutableStateOf<String?>(null) }
     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (detail.canEditTranscript) {
+        if (detail.canEditTranscript && source != null) {
             KoePrimaryButton("编辑原文", { editor = "text" }, Modifier.testTag("segment-edit-${segment.id}"), isPrimary = false)
             KoePrimaryButton("说话人", { editor = "speaker" }, Modifier.testTag("segment-speaker-${segment.id}"), isPrimary = false)
         }
@@ -97,17 +99,18 @@ internal fun TranscriptEditors(store: HostSessionStore, detail: RecordDetailSnap
     if (originalExpanded && segment.isEdited && !segment.originalText.isNullOrBlank()) {
         SelectionContainer { Text(segment.originalText) }
     }
+    if (source == null || !detail.canEditTranscript) return
     when (editor) {
         "text" -> TextEditorDialog("编辑原文", segment.text, { editor = null }, { text ->
-            store.sendReturningErrorAsync(HostCommand.EditSegmentText(detail.id, segment.id, text)) == null
+            store.sendReturningErrorAsync(HostCommand.EditSegmentText(source.recordId, source.segmentId, text)) == null
         })
         "speaker" -> {
             val from = segment.speaker
             TextEditorDialog("说话人姓名", from.orEmpty(), { editor = null }, { name ->
-                store.sendReturningErrorAsync(HostCommand.SetSegmentSpeaker(detail.id, segment.id, name.ifBlank { null })) == null
+                store.sendReturningErrorAsync(HostCommand.SetSegmentSpeaker(source.recordId, source.segmentId, name.ifBlank { null })) == null
             }, singleLine = true, allowEmpty = true, saveLabel = "仅此段",
-                onSaveAll = if (from.isNullOrBlank()) null else { name ->
-                    store.sendReturningErrorAsync(HostCommand.RenameSpeaker(detail.id, from, name)) == null
+                onSaveAll = if (from.isNullOrBlank() || segment.recordId != null) null else { name ->
+                    store.sendReturningErrorAsync(HostCommand.RenameSpeaker(source.recordId, from, name)) == null
                 })
         }
     }
