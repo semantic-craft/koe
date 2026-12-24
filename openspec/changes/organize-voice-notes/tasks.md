@@ -4,6 +4,8 @@
 
 每项可单开会话，同文件串行，先复现再修复并重跑对应行为测试，上下文到 20% 准备交接、25% 停加新内容、绝不超过 30%。
 
+勾选表示已完成该项代码及可自动执行的回归。签名真机、真实模型和盲评单列，不随代码一起勾选。
+
 三端路径与行为测试（1.6–1.7、4.2–4.3 共用）
 
 - Apple 共享源码从 `platforms/apple-shared/Sources/` 起，Mac 测 `platforms/apple-shared/Tests/KoeMacUITests/{KoeMacUITests,RecordDetailHighlightJumpTests}.swift`。
@@ -12,13 +14,15 @@
 
 ## 1. 首批 · 随手录一句，隔天找得到，点开有原话（D1）
 
-- [ ] 1.1 为比较同一输入下的变化，在新增的 `crates/koe-runtime/src/tests/voice_notes.rs` 固定九组脱敏用例，接入 `crates/koe-runtime/src/tests/mod.rs`。四条短想法、两条阅读、一条讲解、长独白和长对话各标必留内容与禁止推断，先跑现版记录差距。私人原文、截图和音频不入库。（C4、S1、S2、S4、S5、S7、S8、R1）
-- [ ] 1.2 在 `crates/koe-runtime/src/processing/mod.rs` 沿用快录和录音豆的授权处理流程，保证先保存、有效转写到达后才自动整理。用十八秒录音断网重开，查时间、时长和本地素材。模拟无模型、静音、失败、只读历史、返回和换设备，断言不强制命名或选模板，不补造内容，不额外采集、上传或重试。（C1、C2、S3、R2、R11）
-- [ ] 1.3 在 `crates/koe-engine/src/minutes/prompt.rs` 沿用 `MeetingMinutes`，保留对象、困惑、理由、改口和未决问题。用两本书择一、讲解转应用和改读前两章核对主题标题、短概览、正文与出处，撤回项不再当作当前计划。在 `voice_notes.rs` 断言短记取得有效转写后正常成功只请求一次 `MeetingMinutes`，ASR 单独计数。（S1、S2、S5、S6、S8、S9）
-- [ ] 1.4 在 `crates/koe-engine/src/minutes/grounding.rs` 核对判断、引语和行动的原句与提出者，区分原话和事后归纳。测助手解释、匿名发言、个人建议、可能推迟和插件设想，证据不足时保留不确定性或标待核实。十八秒录音样本「先整理表格，再发给同事」应有两个有序、可查原话的 `SourcedItem` 候选，确认前不生效，不补日期、责任人或执行外发。（S7–S12）
-- [ ] 1.5 在 `crates/koe-runtime/src/projection/{mod,records,mode_workspaces}.rs` 统一普通和闪记列表。原库无标题归属，始终优先显示可编辑的记录名，不按前缀猜测。不同的生成主题放入短预览，与记录名、有效概览去重。无有效摘要时标明原话摘录或处理状态。在 `crates/koe-runtime/src/tests/projection_contract_tests.rs` 测同书早晚焦点、生成前后改名各自重启、旧名似系统默认值及修订后迟到回包，名称不丢、旧结论不显示。（C8、C9、S1、S13、R1、R2）
-- [ ] 1.6 接通 Apple `KoeAppleCore/{HostSnapshot,ModeWorkspacesDetailSnapshot}.swift` 和 Android `core/HostSnapshot{Models,Decoder}.kt`。核对快录与普通列表，Mac `KoeMacUI/{QuickNoteWorkspaceView,RecordListComponents}.swift`、iOS `{IOSQuickNoteWorkspaceView,IOSRecordsView,IOSRecordSearchComponents}.swift`、Android `ui/screens/{QuickNoteWorkspaceScreen,RecordListItems}.kt`。同一快照跑三端测试并对照截图，三端均显示记录名、时间、可用时长和短预览，iOS 也补时长与原话标识。空白或失效时能区分摘录、处理中和失败。（C2、R1、R2）
-- [ ] 1.7 在 `crates/koe-runtime/src/projection/mod.rs` 复用详情和来源入口。快录与普通详情分别检查 Mac `KoeMacUI/{QuickNoteWorkspaceColumns,RecordDetailView,TranscriptDetailView}.swift`、iOS `{IOSQuickNoteWorkspaceView,IOSRecordDetailView}.swift`、Android `ui/screens/{QuickNoteWorkspaceScreen,RecordDetailScreen}.kt`。跑三端测试，实点单句和两步交代，均无空分析卡、重复概览、单项目录或空栏，每步可静音查原话并返回。缺音频仍可读，缺时间不编秒数。原库重开复测后即可交付。（C1、C2、S7、R3、R7、R10、R11）
+- [x] 1.1 为比较同一输入下的变化，在新增的 `crates/koe-runtime/src/tests/voice_notes.rs` 固定九组脱敏用例，接入 `crates/koe-runtime/src/tests/mod.rs`。四条短想法、两条阅读、一条讲解、长独白和长对话各标必留内容与禁止推断，先跑现版记录差距。私人原文、截图和音频不入库。（C4、S1、S2、S4、S5、S7、S8、R1）
+- [x] 1.2 在 `crates/koe-runtime/src/processing/mod.rs` 沿用快录和录音豆的授权处理流程，保证先保存、有效转写到达后才自动整理。用十八秒录音断网重开，查时间、时长和本地素材。模拟无模型、静音、失败、只读历史、返回和换设备，断言不强制命名或选模板，不补造内容，不额外采集、上传或重试。（C1、C2、S3、R2、R11）
+- [x] 1.3 在 `crates/koe-engine/src/minutes/prompt.rs` 沿用 `MeetingMinutes`，保留对象、困惑、理由、改口和未决问题。用两本书择一、讲解转应用和改读前两章核对主题标题、短概览、正文与出处，撤回项不再当作当前计划。在 `voice_notes.rs` 断言短记取得有效转写后正常成功只请求一次 `MeetingMinutes`，ASR 单独计数。（S1、S2、S5、S6、S8、S9）
+- [x] 1.4 在 `crates/koe-engine/src/minutes/grounding.rs` 核对判断、引语和行动的原句与提出者，区分原话和事后归纳。测助手解释、匿名发言、个人建议、可能推迟和插件设想，证据不足时保留不确定性或标待核实。十八秒录音样本「先整理表格，再发给同事」应有两个有序、可查原话的 `SourcedItem` 候选，确认前不生效，不补日期、责任人或执行外发。（S7–S12）
+- [x] 1.5 在 `crates/koe-runtime/src/projection/{mod,records,mode_workspaces}.rs` 统一普通和闪记列表。原库无标题归属，始终优先显示可编辑的记录名，不按前缀猜测。不同的生成主题放入短预览，与记录名、有效概览去重。无有效摘要时标明原话摘录或处理状态。在 `crates/koe-runtime/src/tests/projection_contract_tests.rs` 测同书早晚焦点、生成前后改名各自重启、旧名似系统默认值及修订后迟到回包，名称不丢、旧结论不显示。（C8、C9、S1、S13、R1、R2）
+- [x] 1.6 接通 Apple `KoeAppleCore/{ModeWorkspacesSnapshot,ReadingOutline}.swift` 和 Android `core/ModeWorkspaceModels.kt`。核对快录与普通列表，Mac `KoeMacUI/{QuickNoteWorkspaceView,RecordListComponents}.swift`、iOS `{IOSQuickNoteWorkspaceView,IOSRecordsView,IOSRecordSearchComponents}.swift`、Android `ui/screens/{QuickNoteWorkspaceScreen,RecordListItems}.kt`。同一快照跑三端测试并对照截图，三端均显示记录名、时间、可用时长和短预览，iOS 也补时长与原话标识。空白或失效时能区分摘录、处理中和失败。（C2、R1、R2）
+- [x] 1.7 在 `crates/koe-runtime/src/projection/mod.rs` 复用详情和来源入口。快录与普通详情分别检查 Mac `KoeMacUI/{QuickNoteWorkspaceColumns,RecordDetailView,TranscriptDetailView}.swift`、iOS `{IOSQuickNoteWorkspaceView,IOSRecordDetailView}.swift`、Android `ui/screens/{QuickNoteWorkspaceScreen,RecordDetailScreen}.kt`。跑三端测试，实点单句和两步交代，均无空分析卡、重复概览、单项目录或空栏，每步可静音查原话并返回。缺音频仍可读，缺时间不编秒数。原库重开复测后即可交付。（C1、C2、S7、R3、R7、R10、R11）
+
+首批验收范围　九组虚构材料用于逐句核对原文、出处和顺序。十八秒样本另通过本地语音回调和测试服务验证一次纪要请求、两个候选及隔天只读。三端使用合成材料看图，iOS 模拟器另用真实宿主和测试库点引用、返回。签名真机和原音回听跟踪 [#966](https://github.com/semantic-craft/koe/issues/966)，同源盲评和真实模型质量仍待验证。下方各批独立验收。
 
 ## 2. 后续 · 一次长录保留一个入口（D2、D3）
 
