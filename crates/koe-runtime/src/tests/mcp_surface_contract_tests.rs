@@ -1186,3 +1186,78 @@ fn mcp_import_export_and_settings_security_table() {
     let dji = call_ok(&mut rt, "configure_settings", json!({"domain": "dji", "auto_stereo_on_dual_tx": false, "auto_import": false, "tx_quick_note_sync": false, "primary_tx_slot": 2}), NOW + 9);
     assert_eq!((dji["dji"]["autoStereoOnDualTx"].as_bool(), dji["dji"]["autoImportEnabled"].as_bool(), dji["dji"]["txQuickNoteSyncEnabled"].as_bool(), dji["dji"]["primaryTxSlot"].as_u64()), (Some(false), Some(false), Some(false), Some(2)));
 }
+
+#[test]
+fn mcp_voice_note_lists_and_filters_one_entry_but_keeps_physical_links() {
+    const DAY_MAR_20: u64 = 1_774_003_200;
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+
+    let sandbox = Sandbox::new();
+    let mut rt = open_utc_runtime(&sandbox.0, DAY_MAR_20);
+    let ids = ["part-a", "part-b"];
+    let members = ids.iter().zip([0, 10_000]).map(|(id, start_ms)| VoiceNoteMember {
+        record_id: (*id).into(),
+        start_ms,
+        end_ms: start_ms + 10_000,
+        file_offset_ms: 0,
+    }).collect();
+    rt.store.transact_voice_note(
+        &ids,
+        VoiceNoteMembers::new("reading".into(), 20_000, members, vec![11_000, 12_000]),
+        |w| {
+            for (id, time) in ids.into_iter().zip([DAY_MAR_20, DAY_MAR_20 + 10]) {
+                w.insert_record(id.into(), id.into(), RecordOrigin::ImportedAudio, 0, time, 10_000)?;
+                w.set_record_mode(id, RecordMode::QuickNote)?;
+                let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
+                w.accept_transcript(&key, id, id, 0, 4_000, "test")?;
+                w.finish_transcription(&key)?;
+            }
+            Ok(())
+        },
+    ).unwrap();
+
+    let list = call_ok(&mut rt, "list_records", json!({"limit": 1}), DAY_MAR_20);
+    assert_eq!(list["total"], 1);
+    let row = &list["records"][0];
+    assert_eq!(row["id"], "part-a");
+    assert_eq!(row["durationMs"], 20_000);
+    assert_eq!(row["segmentCount"], 2);
+    assert_eq!(row["hasHighlights"], true);
+    for (args, count) in [
+        (json!({"hasHighlights": true}), 1),
+        (json!({"has_highlights": false}), 0),
+        (json!({"offset": 1}), 0),
+    ] {
+        let list = call_ok(&mut rt, "list_records", args, DAY_MAR_20);
+        assert_eq!(list["records"].as_array().unwrap().len(), count);
+    }
+    let page = call_ok(&mut rt, "get_record", json!({
+        "record_id": "part-a", "include_segments": true, "segment_offset": 1, "segment_limit": 1
+    }), DAY_MAR_20);
+    assert_eq!(page["hasHighlights"], true);
+    assert_eq!(page["segments"][0]["recordId"], "part-b");
+    assert_eq!(page["highlights"][0]["marksMs"], json!([11_000, 12_000]));
+    let old = call_ok(&mut rt, "get_record", json!({
+        "record_id": "part-b", "include_segments": true
+    }), DAY_MAR_20);
+    assert_eq!(old["id"], "part-b");
+    assert_eq!(old["segments"].as_array().unwrap().len(), 1);
+    assert_eq!(old["hasHighlights"], false);
+
+    rt.commit(|w| w.trash_record("part-a", DAY_MAR_20 * 1000)).unwrap();
+    let after = call_ok(&mut rt, "list_records", json!({}), DAY_MAR_20);
+    assert_eq!(after["total"], 1);
+    let fallback = &after["records"][0];
+    assert_eq!(fallback["id"], "part-b");
+    assert_eq!(fallback["segmentCount"], 1);
+    assert_eq!(fallback["createdAtEpochSec"], DAY_MAR_20 + 10);
+    assert_eq!(fallback["durationMs"], 20_000);
+    assert_eq!(fallback["hasHighlights"], true);
+    let all = call_ok(&mut rt, "list_records", json!({"include_trashed": true}), DAY_MAR_20);
+    assert_eq!(all["total"], 2);
+    let trashed = all["records"].as_array().unwrap().iter()
+        .find(|record| record["trashed"] == true).unwrap();
+    assert_eq!(trashed["id"], "part-a");
+    assert_eq!(trashed["durationMs"], 10_000);
+    assert_eq!(trashed["hasHighlights"], false);
+}

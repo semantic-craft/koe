@@ -13,6 +13,21 @@ use koe_engine::product::{
     ItemKind, RecordMode, RecordOrigin, ReviewState, SearchScope, SourcedItem, SpeakerName,
 };
 
+// Keep old physical links local. Only a visible entry represents the entire note.
+fn entry_has_highlights(rt: &KoeRuntime, id: &str) -> bool {
+    if rt.store.voice_note_entry_id(id) != Some(id) {
+        return rt.record_has_highlights(id);
+    }
+    rt.store.voice_note_for_record(id).is_some_and(|note| {
+        !note.marks_ms.is_empty()
+            || note.members.iter().any(|member| {
+                rt.store
+                    .record_header(&member.record_id)
+                    .is_some_and(|header| header.is_live() && header.has_highlights())
+            })
+    })
+}
+
 pub(in crate::mcp_surface) const MCP_RESPONSE_BYTE_BUDGET: usize = 1_200_000;
 const QUOTE_EXCERPT_MAX_JSON_BYTES: usize = 512;
 
@@ -719,23 +734,35 @@ pub(in crate::mcp_surface) fn call_read_tool(
             let offset = optional_u64(obj, "offset")?.unwrap_or(0) as usize;
             let eff_now = rt.effective_now_sec(now);
 
-            let records = rt.sorted_records();
+            let mut records: Vec<_> = rt.live_entries().collect();
+            if include_trashed {
+                // Trash operations still target individual files.
+                records.extend(rt.sorted_records().into_iter().filter(|r| r.is_trashed()));
+            }
+            let created_at = |r: &crate::RecordHeader| {
+                if r.is_trashed() {
+                    r.created_at_epoch_sec()
+                } else {
+                    rt.entry_created_at(r)
+                }
+            };
+            records.sort_by(|a, b| {
+                created_at(b).cmp(&created_at(a)).then_with(|| b.id().cmp(a.id()))
+            });
             let filtered: Vec<_> = records
                 .into_iter()
                 .filter(|r| {
-                    if r.is_trashed() && !include_trashed {
-                        return false;
-                    }
                     if r.is_archived() && !include_archived {
                         return false;
                     }
-                    let ts = r.created_at_epoch_sec();
+                    let ts = created_at(r);
                     origin_filter.is_none_or(|wanted| r.origin() == wanted)
                         && mode_filter.is_none_or(|wanted| r.mode() == wanted)
                         && project_filter.is_none_or(|wanted| r.project() == Some(wanted))
                         && date_from.is_none_or(|from| ts >= from)
                         && date_to.is_none_or(|to| ts <= to)
-                        && has_highlights_filter.is_none_or(|wanted| r.has_highlights() == wanted)
+                        && has_highlights_filter
+                            .is_none_or(|wanted| entry_has_highlights(rt, r.id()) == wanted)
                 })
                 .collect();
             let total = filtered.len();
@@ -744,16 +771,24 @@ pub(in crate::mcp_surface) fn call_read_tool(
                 .skip(offset)
                 .take(limit)
                 .map(|record| {
-                    let preview = if record.segment_count() > 0 {
-                        record.first_segment_preview().chars().take(100).collect()
+                    let (duration, count, has_minutes, summary) = if record.is_trashed() {
+                        (record.duration_ms(), record.segment_count(), record.has_minutes(), None)
                     } else {
-                        String::new()
+                        let (has_minutes, summary) = rt.entry_minutes_preview(record);
+                        let duration = rt.entry_duration_ms(record, None, 0);
+                        (duration, rt.entry_segment_count(record), has_minutes, summary)
                     };
+                    let preview = summary
+                        .as_deref()
+                        .unwrap_or_else(|| record.first_segment_preview())
+                        .chars()
+                        .take(100)
+                        .collect::<String>();
                     json!({
                         "id": record.id(),
                         "title": record.title(),
-                        "createdAtEpochSec": record.created_at_epoch_sec(),
-                        "durationMs": record.duration_ms(),
+                        "createdAtEpochSec": created_at(record),
+                        "durationMs": duration,
                         "origin": projection::origin_slug(record.origin()),
                         "source": rt.record_source_label(record),
                         "mode": record.mode().as_str(),
@@ -761,13 +796,13 @@ pub(in crate::mcp_surface) fn call_read_tool(
                         "runId": record.all_day_run_id(),
                         "ordinal": record.all_day_ordinal(),
                         "status": rt.record_status(record),
-                        "segmentCount": record.segment_count(),
+                        "segmentCount": count,
                         "preview": preview,
                         "archived": record.is_archived(),
                         "trashed": record.is_trashed(),
-                        "hasHighlights": record.has_highlights(),
+                        "hasHighlights": entry_has_highlights(rt, record.id()),
                         "isTranscribing": rt.is_record_transcribing(record),
-                        "hasMinutes": record.has_minutes(),
+                        "hasMinutes": has_minutes,
                         "trashedAtMs": record.retention().trashed_at_ms(),
                         "expiresAtMs": record.retention().expires_at_ms(),
                         "remainingDays": projection::trash_remaining_days(record, eff_now)
@@ -793,7 +828,7 @@ pub(in crate::mcp_surface) fn call_read_tool(
             )?;
             let id = required_str(obj, "record_id")?;
             let page = parse_record_segment_page(obj)?;
-            let has_highlights = rt.record_has_highlights(id);
+            let has_highlights = entry_has_highlights(rt, id);
             let result = rt.record_detail_json(id).map(|mut detail| {
                 if let Some(detail_obj) = detail.as_object_mut() {
                     detail_obj.insert("hasHighlights".into(), Value::Bool(has_highlights));

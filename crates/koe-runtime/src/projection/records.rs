@@ -147,7 +147,7 @@ impl KoeRuntime {
         self.store.voice_note_entry_id(id).unwrap_or(id)
     }
 
-    pub(super) fn live_entries(&self) -> impl Iterator<Item = &RecordHeader> {
+    pub(crate) fn live_entries(&self) -> impl Iterator<Item = &RecordHeader> {
         let mut seen = HashSet::new();
         self.store
             .query_headers(RecordQuery::Live)
@@ -169,7 +169,7 @@ impl KoeRuntime {
         crate::processing::daily_rollup::is_all_day_event(&self.store, record)
     }
 
-    pub(super) fn entry_created_at(&self, record: &RecordHeader) -> u64 {
+    pub(crate) fn entry_created_at(&self, record: &RecordHeader) -> u64 {
         let created = record.created_at_epoch_sec();
         if record.mode() != RecordMode::AllDay {
             return created;
@@ -181,7 +181,7 @@ impl KoeRuntime {
             .map_or(created, |m| created.saturating_sub(m.start_ms / 1_000))
     }
 
-    pub(super) fn entry_duration_ms(
+    pub(crate) fn entry_duration_ms(
         &self,
         record: &RecordHeader,
         live_record_id: Option<&str>,
@@ -315,6 +315,25 @@ impl KoeRuntime {
         }
     }
 
+    pub(crate) fn entry_segment_count(&self, record: &RecordHeader) -> usize {
+        self.store
+            .voice_note_for_record(record.id())
+            .map_or_else(|| record.segment_count(), |note| {
+                note.members
+                    .iter()
+                    .filter_map(|m| self.store.record_header(&m.record_id))
+                    .filter(|h| h.is_live())
+                    .map(RecordHeader::segment_count)
+                    .sum()
+            })
+    }
+
+    pub(crate) fn entry_minutes_preview(&self, record: &RecordHeader) -> (bool, Option<String>) {
+        let summary = self.current_minutes_summary(record);
+        let preview = summary.as_ref().and_then(|s| summary_preview(record.title(), s));
+        (summary.is_some(), preview)
+    }
+
     fn entry_row_dto<'a>(
         &'a self,
         record: &'a RecordHeader,
@@ -328,13 +347,7 @@ impl KoeRuntime {
             row.mode = RecordMode::QuickNote.as_str();
             row.run_id = None;
             row.ordinal = None;
-            row.segment_count = note
-                .members
-                .iter()
-                .filter_map(|m| self.store.record_header(&m.record_id))
-                .filter(|h| h.is_live())
-                .map(RecordHeader::segment_count)
-                .sum();
+            row.segment_count = self.entry_segment_count(record);
         }
         row
     }
