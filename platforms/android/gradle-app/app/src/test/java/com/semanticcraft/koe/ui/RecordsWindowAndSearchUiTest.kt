@@ -13,6 +13,18 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
+import com.semanticcraft.koe.core.HostJson
+import com.semanticcraft.koe.core.ModeWorkspacesSnapshot
+import com.semanticcraft.koe.core.QuickNoteWorkspaceSnapshot
+import com.semanticcraft.koe.core.RecordDetailSnapshot
+import com.semanticcraft.koe.core.SegmentSnapshot
+import com.semanticcraft.koe.core.StructuredMinutesSnapshot
+import com.semanticcraft.koe.core.StructuredTopicSnapshot
+import com.semanticcraft.koe.core.SummaryChapterSnapshot
+import com.semanticcraft.koe.core.TimeLabel
+import com.semanticcraft.koe.ui.screens.QuickNoteWorkspaceScreen
+import com.semanticcraft.koe.ui.screens.RecordDetailScreen
+import com.semanticcraft.koe.ui.screens.transcriptItemIndex
 import com.semanticcraft.koe.core.HostSessionStore
 import com.semanticcraft.koe.core.HostSnapshot
 import com.semanticcraft.koe.core.RecordSearchHitSnapshot
@@ -60,6 +72,82 @@ class RecordsWindowAndSearchUiTest {
                 )
             }
             else -> current.copy(generation = current.generation + 1L)
+        }
+    }
+
+    @Test
+    fun blankSummaryFallsBackToFirstQuotedSentenceInRecordList() {
+        val snapshot = HostSnapshot.empty.copy(generation = 1L, records = listOf(
+            RecordSnapshot("r", "随录", 1763596800L, 4500L, status = "整理失败",
+                preview = " 先去取票。再去车站。", summaryPreview = "   "),
+            RecordSnapshot("b", "清单", status = "整理中", preview = "  "),
+        ))
+        val store = HostSessionStore("/tmp/koe-records-preview", bridge = fakeRecordsBridge(snapshot))
+        try {
+            ui.setContent { KoeTheme { RecordsScreen(store = store, onSelectRecord = {}) } }
+            ui.onNodeWithText("原话：先去取票。").assertExists()
+            ui.onNodeWithText("整理失败", substring = true).assertExists()
+            ui.onNodeWithText("整理中", substring = true).assertExists()
+        } finally {
+            store.shutdown()
+        }
+    }
+
+    @Test
+    fun quickNotesShowPreviewOrLegacyGistAndHideStaleGeneratedText() {
+        val workspace = HostJson.json.decodeFromString(QuickNoteWorkspaceSnapshot.serializer(), """
+            {"selectedRecordId":"c","cards":[
+              {"id":"a","title":"随录","durationMs":4500,"createdAtEpochSec":1763596800,
+               "summaryPreview":"发票 · 周五提交","gist":"周五提交"},
+              {"id":"b","title":"清单","gist":"  先取票  "},
+              {"id":"c","title":"安排","minutesStale":true,"status":"整理失败",
+               "summaryPreview":"旧摘要","gist":"旧概览","topics":[{"title":"旧主题","summary":"旧主题文字"}],
+               "segments":[{"id":"s","text":"先去车站。再取票。","timed":false}]}
+            ]}
+        """)
+        val snapshot = HostSnapshot.empty.copy(generation = 1L, workspaces = ModeWorkspacesSnapshot(quickNote = workspace))
+        val store = HostSessionStore("/tmp/koe-quick-preview", bridge = fakeRecordsBridge(snapshot))
+        try {
+            ui.setContent { KoeTheme { QuickNoteWorkspaceScreen(store, {}, {}, {}) } }
+            val list = ui.onNode(hasScrollToIndexAction())
+            list.performScrollToNode(hasText("发票 · 周五提交"))
+            ui.onNodeWithText(TimeLabel.duration(4500L), substring = true).assertExists()
+            list.performScrollToNode(hasText("先取票"))
+            list.performScrollToNode(hasText("原话：先去车站。"))
+            list.performScrollToNode(hasText("打开详情"))
+            ui.onNodeWithText("先去车站。再取票。").assertExists()
+            ui.onNodeWithText("AI 分析").assertDoesNotExist()
+            ui.onNodeWithText("旧", substring = true).assertDoesNotExist()
+            ui.onNodeWithText(TimeLabel.duration(0L)).assertDoesNotExist()
+        } finally {
+            store.shutdown()
+        }
+    }
+
+    @Test
+    fun oneTopicHasNoRepeatedOverviewOrSingleChapterAndCanJumpWithoutAudio() {
+        val minutes = StructuredMinutesSnapshot("随录", "提交发票", listOf(SummaryChapterSnapshot("唯一章", 0L, "s")),
+            listOf(StructuredTopicSnapshot("发票", "提交发票", listOf("s"), emptyList())),
+            emptyList(), emptyList(), emptyList())
+        val detail = RecordDetailSnapshot("r", "随录", segments = listOf(SegmentSnapshot("s", "记得交票。", timed = false)),
+            structuredMinutes = minutes)
+        val bridge = fakeRecordsBridge(HostSnapshot.empty.copy(generation = 1L, detail = detail))
+        val store = HostSessionStore("/tmp/koe-short-detail", bridge = bridge)
+        try {
+            ui.setContent { KoeTheme { RecordDetailScreen(store, detail.id) } }
+            ui.onNodeWithText("提交发票").assertExists()
+            ui.onNodeWithText("总览").assertDoesNotExist()
+            ui.onNodeWithText("[s]").performClick()
+            ui.onNodeWithText("记得交票。").assertExists()
+            ui.onNodeWithText("章节").assertDoesNotExist()
+            ui.onNodeWithTag("segment-time-s").assertDoesNotExist()
+            assertEquals(1, detail.transcriptItemIndex("s"))
+            ui.onNodeWithText("纪要").performSemanticsAction(SemanticsActions.OnClick)
+            ui.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("提交发票"))
+            ui.onNodeWithText("提交发票").assertExists()
+            assertFalse(bridge.dispatchedCommands.any { it["type"]?.jsonPrimitive?.content in setOf("playback", "seek") })
+        } finally {
+            store.shutdown()
         }
     }
 

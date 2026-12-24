@@ -25,24 +25,43 @@ import com.semanticcraft.koe.ui.theme.KoeFontSizes
 import com.semanticcraft.koe.ui.theme.KoeShapes
 import com.semanticcraft.koe.ui.theme.KoeTheme
 
+internal val RecordDetailSnapshot.visibleChapters: List<SummaryChapterSnapshot>
+    get() {
+        val minutes = structuredMinutes?.takeUnless { minutesStale } ?: return emptyList()
+        val quickNote = mode == "quick_note" || (mode == null && runId == null)
+        return minutes.chapters.takeUnless {
+            quickNote && it.size == 1 && minutes.topics.size <= 1
+        }.orEmpty()
+    }
+
 internal fun RecordDetailSnapshot.transcriptItemIndex(segmentId: String?): Int? {
     val segment = segments.indexOfFirst { it.id == segmentId }
     if (segment < 0) return null
-    val headerItems = if (!minutesStale && !structuredMinutes?.chapters.isNullOrEmpty()) 2 else 1
+    val headerItems = if (visibleChapters.isEmpty()) 1 else 2
     return headerItems + segment
 }
 
 internal fun LazyListScope.structuredOutline(minutes: StructuredMinutesSnapshot, recordTitle: String, jump: (String) -> Unit) {
-    item(key = "overview") {
+    val topics = minutes.topics.filter {
+        it.title.isNotBlank() || it.summary.isNotBlank() || it.citations.isNotEmpty() || it.points.isNotEmpty()
+    }
+    val overview = minutes.overview.trim()
+    val title = minutes.title.trim().takeIf { it.isNotBlank() && it != recordTitle }
+    val showOverview = overview.isNotEmpty() && overview != recordTitle &&
+        topics.none { it.title.trim() == overview || it.summary.trim() == overview }
+    val showTitle = title != null && topics.none { it.title.trim() == title || it.summary.trim() == title }
+    if (showOverview || showTitle) item(key = "overview") {
         KoeCard {
-            Heading(minutes.title.takeIf { it.isNotBlank() && it != recordTitle } ?: "总览")
-            Body(minutes.overview)
+            if (showTitle) Heading(minutes.title)
+            if (showOverview && overview != title) Body(overview)
         }
     }
-    itemsIndexed(minutes.topics, key = { index, _ -> "topic-$index" }) { index, topic ->
+    itemsIndexed(topics, key = { index, _ -> "topic-$index" }) { index, topic ->
         KoeCard {
-            Heading("${index + 1}  ${topic.title}")
-            Body(topic.summary)
+            if (topic.title.isNotBlank()) {
+                Heading(if (topics.size == 1) topic.title else "${index + 1}  ${topic.title}")
+            }
+            if (topic.summary.trim() != topic.title.trim()) Body(topic.summary)
             Citations(StableList(topic.citations), jump)
             Points(StableList(topic.points), jump)
         }
@@ -80,6 +99,7 @@ private fun Points(points: StableList<StructuredPointSnapshot>, jump: (String) -
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Citations(ids: StableList<String>, jump: (String) -> Unit) {
+    if (ids.items.isEmpty()) return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         ids.items.forEach { id ->
             Surface(onClick = { jump(id) }, shape = KoeShapes.pill, color = KoeTheme.colors.bgSubtle) {

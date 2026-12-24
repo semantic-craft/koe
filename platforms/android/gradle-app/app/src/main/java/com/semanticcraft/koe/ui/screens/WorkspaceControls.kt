@@ -189,8 +189,10 @@ internal fun WorkspaceReviewRow(store: HostSessionStore, item: WorkspaceSourcedI
 internal fun TranscriptSegment(segment: SegmentSnapshot) {
     val colors = KoeTheme.colors
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(
-            text = listOfNotNull(segment.speaker, TimeLabel.duration(segment.startMs)).joinToString(" · "),
+        val time = if (segment.timed != false) TimeLabel.duration(segment.startMs) else null
+        val metadata = listOfNotNull(segment.speaker, time).joinToString(" · ")
+        if (metadata.isNotBlank()) Text(
+            text = metadata,
             color = colors.textMuted,
             fontSize = KoeFontSizes.xs,
             style = TextStyle(fontFeatureSettings = KoeTabularDigits),

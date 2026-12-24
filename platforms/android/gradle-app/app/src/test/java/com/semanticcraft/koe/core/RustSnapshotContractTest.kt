@@ -32,6 +32,18 @@ class RustSnapshotContractTest {
     val ui = createRobolectricComposeRule()
 
     @Test
+    fun quickNoteRetainsSummaryPreviewAndAcceptsLegacyCards() {
+        val card = HostJson.json.decodeFromString(QuickNoteCardSnapshot.serializer(),
+            """{"id":"r","title":"随录","summaryPreview":"发票 · 周五提交","gist":"周五提交","durationMs":4500}""")
+        assertEquals("发票 · 周五提交", card.summaryPreview)
+        assertEquals(4500L, card.durationMs)
+        val old = HostJson.json.decodeFromString(QuickNoteCardSnapshot.serializer(),
+            """{"id":"r","title":"随录","gist":"周五提交"}""")
+        assertEquals("周五提交", old.gist)
+        assertNull(old.summaryPreview)
+    }
+
+    @Test
     fun realRustSnapshotsDecodeCleanlyAcrossWorkflowAndAppUpdateLifecycle() {
         ensureHostJniLoaded()
         val workspaceDir = Files.createTempDirectory("koe-rust-kotlin-contract-").toFile()
