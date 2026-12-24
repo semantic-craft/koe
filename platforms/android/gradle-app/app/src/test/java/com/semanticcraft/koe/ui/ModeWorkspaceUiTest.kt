@@ -132,6 +132,67 @@ class ModeWorkspaceUiTest {
             QuickNoteCardSnapshot("q2", "第二条")),
     )
 
+    @Test fun groupedQuickVoiceOpensPhysicalTopicTaskAndEachMark() {
+        val ref = SourceSnapshot("part2", "S1", "预算出处", "预算已通过")
+        val grouped = QuickNoteCardSnapshot(
+            "q", "合并记录", inputVersion = 37L,
+            topics = listOf(QuickNoteTopicSnapshot("预算主题", "预算细节", listOf(ref))),
+            nextSteps = listOf(task.copy(sources = listOf(ref))),
+            segments = listOf(
+                SegmentSnapshot("S1", "开头", recordId = "q", segmentId = "S1"),
+                SegmentSnapshot("S2", "预算已通过", recordId = "part2", segmentId = "S1",
+                    marksMs = listOf(107000L, 109000L, 109000L)),
+            ),
+        )
+        enter(CaptureMode.QUICK_NOTE, ModeWorkspacesSnapshot(quickNote = quick.copy(cards = listOf(grouped))))
+        find(hasTestTag("topic-source-part2:S1")).performClick()
+        command(HostCommand.OpenVoiceSource("part2", "S1", 37L))
+        find(hasTestTag("item-source-part2:S1")).performClick()
+        command(HostCommand.OpenVoiceSource("part2", "S1", 37L))
+        find(hasTestTag("mark-S2-107000")).performClick()
+        command(HostCommand.OpenVoiceSource("part2", "S1", 37L, 107000L))
+        val repeated = ui.onAllNodesWithTag("mark-S2-109000")
+        repeated.assertCountEquals(2)
+        repeated[1].performClick()
+        command(HostCommand.OpenVoiceSource("part2", "S1", 37L, 109000L))
+    }
+
+    @Config(sdk = [35], qualifiers = "w360dp-h740dp-xhdpi")
+    @Test fun groupedQuickVoiceReturnsToFilteredLineWithoutPlaying() {
+        val segments = (1..14).map { index ->
+            SegmentSnapshot("S$index", "核对第 ${index} 项的预算。", recordId = "q", segmentId = "S$index",
+                startMs = index * 6000L)
+        } + SegmentSnapshot("S15", "改一下，下周五上午再提交。", recordId = "part2", segmentId = "S1",
+            startMs = 105000L, marksMs = listOf(107000L, 109000L))
+        val card = QuickNoteCardSnapshot("q", "预算讨论", inputVersion = 37L, isInbox = false, project = "研发",
+            segments = segments, summaryPreview = "改到下周五提交。",
+            topics = listOf(QuickNoteTopicSnapshot("提交时间", "周四改为周五上午。", listOf(
+                SourceSnapshot("part2", "S1", "原话", segments.last().text),
+            ))))
+        val workspace = ModeWorkspacesSnapshot(quickNote = quick.copy(
+            cards = listOf(QuickNoteCardSnapshot("other", "其他项目"), card), totalCount = 2, inboxCount = 1,
+        ))
+        enter(CaptureMode.QUICK_NOTE, workspace)
+        click("研发 (1)")
+        val mark = find(hasTestTag("mark-S15-109000"))
+        val y = mark.fetchSemanticsNode().boundsInRoot.top
+        bridge.dispatchHandler = { _, _ ->
+            HostJson.json.encodeToString(HostSnapshot.serializer(), HostSnapshot.empty.copy(
+                generation = 100, workspaces = workspace, selectedRecordId = "q", focusSegmentId = "S15",
+                detail = RecordDetailSnapshot("q", card.title, mode = "quick_note", inputVersion = 37L, segments = segments),
+            ))
+        }
+        mark.performClick()
+        command(HostCommand.OpenVoiceSource("part2", "S1", 37L, 109000L))
+        ui.onNodeWithTag("segment-highlight-S15").assertIsDisplayed()
+        ui.onNodeWithContentDescription("返回").performClick()
+        assertEquals(y, ui.onNodeWithTag("mark-S15-109000").assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top, 1f)
+        find(hasText("预算讨论")).assertIsDisplayed()
+        ui.onNodeWithText("其他项目").assertDoesNotExist()
+        click("全部")
+        find(hasText("其他项目")).assertIsDisplayed()
+    }
+
     @Test fun failedInlineNoteKeepsItsDraft() {
         enter(CaptureMode.QUICK_NOTE, ModeWorkspacesSnapshot(quickNote = quick), error = "写入失败")
         find(hasTestTag("quick-note-input")).performTextInput("保留文字")

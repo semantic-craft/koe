@@ -505,7 +505,7 @@ fun RecordDetailScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ManualMarks(line: VoiceSource?, marks: List<Long>, open: (Long) -> Unit) {
+internal fun ManualMarks(line: VoiceSource?, marks: List<Long>, open: (Long) -> Unit) {
     if (marks.isEmpty()) return
     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         marks.forEach { ms ->
