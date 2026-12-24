@@ -152,6 +152,7 @@ impl KoeRuntime {
         source: koe_engine::product::SourceRef,
         input_version: Option<u64>,
         mark_ms: Option<u64>,
+        detail_id: Option<String>,
     ) -> Result<(), String> {
         use crate::command::{Location, Page};
 
@@ -160,6 +161,11 @@ impl KoeRuntime {
         let record = self.store.record(id).ok_or("录音不存在")?;
         let stale = "原文已变化，请刷新后重试";
         let entry = self.store.voice_note_entry_id(id);
+        if detail_id.as_deref().is_some_and(|detail| {
+            entry.is_none() || self.store.voice_note_entry_id(detail) != entry
+        }) {
+            return Err(stale.into());
+        }
         if let Some(version) = input_version {
             let current = match entry {
                 Some(key) => self.store.voice_note_input_version(key).map_err(|e| e.to_string())?,
@@ -206,12 +212,29 @@ impl KoeRuntime {
 
         // Even jumping to another mark in the same sentence cancels the
         // previous native player request. Decode only on explicit playback.
-        self.go(Location {
+        let current = &self.selection.location;
+        let detail = detail_id.as_ref().unwrap_or(id);
+        // A citation can move between files without opening another reading.
+        // A jump back to the entry file omits detailId.
+        let replace_focus = input_version.is_some()
+            && current.record.as_ref() == Some(detail)
+            && current.segment.is_some()
+            && (detail_id.is_some() || self.selection.playback.record != current.record);
+        let location = Location {
             page: Page::Detail,
-            record: Some(source.record_id),
+            record: Some(detail.clone()),
             segment: Some(focus.to_string()),
-        });
+        };
+        if replace_focus {
+            self.selection.set_location(location);
+        } else {
+            self.go(location);
+        }
         let playback = &mut self.selection.playback;
+        if playback.record.as_ref() != Some(id) {
+            playback.record = Some(source.record_id);
+            playback.lane = None;
+        }
         playback.playing = false;
         playback.missing_source_time = position.is_none();
         playback.position_ms = position.unwrap_or_default();
@@ -222,14 +245,13 @@ impl KoeRuntime {
     pub(crate) fn seek_playback(&mut self, position_ms: u64) -> Result<(), String> {
         let id = self
             .selection
-            .location
+            .playback
             .record
             .clone()
             .ok_or("先选择一条录音")?;
         let record = self.store.record_header(&id).ok_or("录音不存在")?;
         record.ensure_live().map_err(|e| e.to_string())?;
         let duration = record.duration_ms();
-        self.selection.playback.record = Some(id.clone());
         self.selection.playback.missing_source_time = false;
         self.selection.playback.position_ms = position_ms.min(duration);
         self.selection.playback.request_id = self.selection.playback.request_id.saturating_add(1);

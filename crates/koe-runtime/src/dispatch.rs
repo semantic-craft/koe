@@ -301,16 +301,18 @@ impl KoeRuntime {
             HostIntent::OpenSource {
                 record_id,
                 segment_id,
-            } => self.open_source(source_ref(&record_id, &segment_id)?, None, None)?,
+            } => self.open_source(source_ref(&record_id, &segment_id)?, None, None, None)?,
             HostIntent::OpenVoiceSource {
                 record_id,
                 segment_id,
                 input_version,
                 mark_ms,
+                detail_id,
             } => self.open_source(
                 source_ref(&record_id, &segment_id)?,
                 Some(input_version),
                 mark_ms,
+                detail_id,
             )?,
             HostIntent::CreateNote {
                 title,

@@ -244,6 +244,7 @@ pub(crate) enum HostIntent {
         segment_id: String,
         input_version: u64,
         mark_ms: Option<u64>,
+        detail_id: Option<String>,
     },
     OpenSource {
         record_id: String,

@@ -443,6 +443,110 @@ fn voice_source_follows_the_physical_file_and_note_sentence_in_both_directions()
 }
 
 #[test]
+fn voice_source_keeps_the_reading_entry_while_switching_files_and_marks() {
+    let (dir, mut runtime) = split_voice_note("planning", "closing");
+    let mut audio = koe_engine::wav::OpusWave::wav_header_with_rate(192_000, 16_000).to_vec();
+    audio.extend(vec![0; 192_000]);
+    for id in ["head", "tail"] {
+        recording_assets::save_audio(&dir.0, id, &audio).unwrap();
+    }
+    let selected = command(&mut runtime, json!({"type":"select_record","recordId":"head"}));
+    let version = &selected["detail"]["inputVersion"];
+    let tail = |ms| json!({
+        "type":"open_voice_source","recordId":"tail","segmentId":"S1",
+        "inputVersion":version,"markMs":ms,"detailId":"head"
+    });
+    let head = json!({
+        "type":"open_voice_source","recordId":"head","segmentId":"S1","inputVersion":version
+    });
+    let play = json!({"type":"playback","isPlaying":true});
+    for (source, focus, file, position) in [
+        (tail(107_000), "S2", "tail", 2500),
+        (tail(109_000), "S2", "tail", 4500),
+        (tail(109_000), "S2", "tail", 4500),
+        (head.clone(), "S1", "head", 200),
+        (tail(107_000), "S2", "tail", 2500),
+    ] {
+        let opened = command(&mut runtime, source);
+        assert!(opened["error"].is_null(), "{}", opened["error"]);
+        assert_eq!(opened["selectedRecordId"], "head");
+        assert_eq!(opened["detail"]["id"], "head");
+        assert_eq!(opened["detail"]["title"], "planning");
+        assert_eq!(opened["focusSegmentId"], focus);
+        assert_eq!(opened["playback"]["recordId"], file);
+        assert_eq!(opened["playback"]["positionMs"], position);
+        assert_eq!(opened["playback"]["isPlaying"], false);
+        let playing = command(&mut runtime, play.clone());
+        assert_eq!(playing["playback"]["recordId"], file);
+        assert_eq!(playing["playback"]["isPlaying"], true);
+    }
+    let mut invalid = tail(109_000);
+    invalid["detailId"] = json!("missing");
+    let rejected = command(&mut runtime, invalid);
+    assert!(!rejected["error"].is_null());
+    assert_eq!(rejected["focusSegmentId"], "S2");
+    assert_eq!(rejected["playback"]["isPlaying"], true);
+    assert_eq!(rejected["playback"]["positionMs"], 2500);
+    let seek = command(&mut runtime, json!({"type":"seek","positionMs":3500}));
+    assert_eq!(seek["playback"]["recordId"], "tail");
+    assert_eq!(seek["playback"]["positionMs"], 3500);
+    let back = command(&mut runtime, json!({"type":"back"}));
+    assert_eq!(back["detail"]["id"], "head");
+    assert!(back["focusSegmentId"].is_null());
+    assert_eq!(back["playback"]["recordId"], "head");
+    assert_eq!(back["playback"]["isPlaying"], false);
+
+    command(&mut runtime, tail(107_000));
+    command(&mut runtime, head);
+    let playing = command(&mut runtime, play);
+    assert_eq!(playing["playback"]["recordId"], "head");
+    assert_eq!(playing["playback"]["isPlaying"], true);
+    let back = command(&mut runtime, json!({"type":"back"}));
+    assert!(back["focusSegmentId"].is_null());
+    assert_eq!(back["playback"]["isPlaying"], false);
+}
+
+#[test]
+fn voice_source_rejects_unrelated_or_stale_reading_entries_before_navigation() {
+    let (_dir, mut runtime) = split_voice_note("planning", "closing");
+    let other = command(&mut runtime, json!({"type":"create_note","title":"other","text":"other"}));
+    let other_id = other["selectedRecordId"].as_str().unwrap();
+    let selected = command(&mut runtime, json!({"type":"select_record","recordId":"head"}));
+    let version = selected["detail"]["inputVersion"].as_u64().unwrap();
+    let source = |detail, input| json!({
+        "type":"open_voice_source","recordId":"tail","segmentId":"S1",
+        "inputVersion":input,"detailId":detail
+    });
+    let unrelated = json!({
+        "type":"open_voice_source","recordId":other_id,"segmentId":"S1",
+        "inputVersion":other["detail"]["inputVersion"],"detailId":"head"
+    });
+    for invalid in [
+        source(other_id, version),
+        source("missing", version),
+        source("head", version + 1),
+        unrelated,
+    ] {
+        let rejected = command(&mut runtime, invalid);
+        assert!(!rejected["error"].is_null());
+        assert_eq!(rejected["detail"]["id"], "head");
+        assert!(rejected["focusSegmentId"].is_null());
+        assert_eq!(rejected["playback"], selected["playback"]);
+    }
+    let old = command(&mut runtime, json!({
+        "type":"open_voice_source","recordId":"tail","segmentId":"S1","inputVersion":version
+    }));
+    assert_eq!(old["detail"]["id"], "tail");
+    assert_eq!(old["focusSegmentId"], "S2");
+    let trashed = command(&mut runtime, json!({"type":"trash_record","recordId":"head"}));
+    assert!(trashed["error"].is_null());
+    let rejected = command(&mut runtime, source("head", version));
+    assert!(!rejected["error"].is_null());
+    assert_eq!(rejected["selectedRecordId"], trashed["selectedRecordId"]);
+    assert_eq!(rejected["playback"], trashed["playback"]);
+}
+
+#[test]
 fn untimed_source_can_be_read_but_never_plays_from_zero() {
     let dir = Sandbox::new();
     let mut runtime = KoeRuntime::open(&dir.0).unwrap();
