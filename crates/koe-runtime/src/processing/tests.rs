@@ -1913,9 +1913,65 @@ fn cancel_all_transcriptions_for_record_only_cancels_target_record_without_distu
     srv_handle.join().unwrap();
 }
 
+fn long_voice_note(split: bool, auto: Option<&str>) -> (TempDir, KoeRuntime) {
+    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
+    let dir = TempDir::new("long-voice");
+    let mut rt = KoeRuntime::open(&dir.0).unwrap();
+    configure_voice_test(&mut rt);
+    let seed = |w: &mut koe_engine::product::ProductWorkspace| {
+        for id in if split { &["a", "b"][..] } else { &["a"][..] } {
+            let duration = if split { 600_000 } else { 1_200_000 };
+            w.insert_record(
+                (*id).into(),
+                (*id).into(),
+                RecordOrigin::ImportedAudio,
+                0,
+                1_800_000_000,
+                duration,
+            )?;
+            w.set_record_mode(id, RecordMode::QuickNote)?;
+            let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
+            if *id == "a" {
+                w.accept_transcript(&key, "one", "准备出发", 0, 1000, "test")?;
+            }
+            if !split || *id == "b" {
+                let start = if split { 0 } else { 600_000 };
+                w.accept_transcript(&key, "two", "改成明天走", start, start + 1000, "test")?;
+            }
+            if auto.is_some() {
+                w.finish_transcription(&key)?;
+            } else {
+                w.interrupt_pending();
+            }
+        }
+        Ok(())
+    };
+    if split {
+        let members = ["a", "b"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| VoiceNoteMember {
+                record_id: id.into(),
+                start_ms: i as u64 * 600_000,
+                end_ms: (i as u64 + 1) * 600_000,
+                file_offset_ms: 0,
+            })
+            .collect();
+        rt.store
+            .transact_voice_note(
+                &["a", "b"],
+                VoiceNoteMembers::new("batch".into(), 1_200_000, members, vec![]),
+                seed,
+            )
+            .unwrap();
+    } else {
+        rt.commit(seed).unwrap();
+    }
+    (dir, rt)
+}
+
 #[test]
 fn long_voice_note_commits_one_edition_after_both_blocks() {
-    use koe_client_services::product_store::{VoiceNoteMember, VoiceNoteMembers};
     for (split, auto) in [
         (true, Some("b")),
         (true, Some("a")),
@@ -1923,58 +1979,7 @@ fn long_voice_note_commits_one_edition_after_both_blocks() {
         (false, None),
         (true, None),
     ] {
-        let dir = TempDir::new("long-voice");
-        let mut rt = KoeRuntime::open(&dir.0).unwrap();
-        configure_voice_test(&mut rt);
-        let seed = |w: &mut koe_engine::product::ProductWorkspace| {
-            for id in if split { &["a", "b"][..] } else { &["a"][..] } {
-                let duration = if split { 600_000 } else { 1_200_000 };
-                w.insert_record(
-                    (*id).into(),
-                    (*id).into(),
-                    RecordOrigin::ImportedAudio,
-                    0,
-                    1_800_000_000,
-                    duration,
-                )?;
-                w.set_record_mode(id, RecordMode::QuickNote)?;
-                let key = w.begin_analysis(id, AnalysisStage::Transcribing)?;
-                if *id == "a" {
-                    w.accept_transcript(&key, "one", "准备出发", 0, 1000, "test")?;
-                }
-                if !split || *id == "b" {
-                    let start = if split { 0 } else { 600_000 };
-                    w.accept_transcript(&key, "two", "改成明天走", start, start + 1000, "test")?;
-                }
-                if auto.is_some() {
-                    w.finish_transcription(&key)?;
-                } else {
-                    w.interrupt_pending();
-                }
-            }
-            Ok(())
-        };
-        if split {
-            let members = ["a", "b"]
-                .into_iter()
-                .enumerate()
-                .map(|(i, id)| VoiceNoteMember {
-                    record_id: id.into(),
-                    start_ms: i as u64 * 600_000,
-                    end_ms: (i as u64 + 1) * 600_000,
-                    file_offset_ms: 0,
-                })
-                .collect();
-            rt.store
-                .transact_voice_note(
-                    &["a", "b"],
-                    VoiceNoteMembers::new("batch".into(), 1_200_000, members, vec![]),
-                    seed,
-                )
-                .unwrap();
-        } else {
-            rt.commit(seed).unwrap();
-        }
+        let (_dir, mut rt) = long_voice_note(split, auto);
         if let Some(id) = auto {
             rt.processing.queue_auto_summarize(id.into());
             if split {
@@ -1994,17 +1999,7 @@ fn long_voice_note_commits_one_edition_after_both_blocks() {
         for text in ["准备出发", "改成明天走", "改成明天走"] {
             assert!(rt.store.voice_note_progress("a").unwrap().is_some());
             assert!(rt.store.voice_note_edition("a").unwrap().is_none());
-            let operation_id = *rt.processing.pending.keys().next().unwrap();
-            let reply = json!({"schemaVersion":2, "title":text, "overview":text,
-                "topics":[{"text":text,"sources":["S1"]}]});
-            rt.processing.completed.push_back(ProviderEvent {
-                operation_id,
-                record_id: "a".into(),
-                result: Ok(ProviderOutput::Chat {
-                    text: reply.to_string(),
-                }),
-            });
-            rt.poll_timers(5, 1_800_000_000);
+            reply_note_block(&mut rt, text);
         }
         assert!(rt.processing.pending.is_empty());
         assert!(rt.store.voice_note_progress("a").unwrap().is_none());
@@ -2112,4 +2107,157 @@ fn configure_voice_test(rt: &mut KoeRuntime) {
         &json!({"type":"configure_provider","deepseekApiKey":"ds-test","doubaoApiKey":"db-test","apiKey":"long-voice-test-key","model":"deepseek-chat","asrEndpoint":"https://dashscope.aliyuncs.com/api-ws/v1/inference"}).to_string(),
         1_800_000_000,
     );
+}
+
+fn reply_note_block(rt: &mut KoeRuntime, text: &str) {
+    let reply = json!({"schemaVersion":2, "title":text, "overview":text,
+        "topics":[{"text":text,"sources":["S1"]}]});
+    reply_note(rt, Ok(reply.to_string()));
+}
+
+fn reply_note(rt: &mut KoeRuntime, result: Result<String, &str>) {
+    assert_eq!(rt.processing.pending.len(), 1);
+    rt.processing.completed.push_back(ProviderEvent {
+        operation_id: *rt.processing.pending.keys().next().unwrap(),
+        record_id: "a".into(),
+        result: result.map(|text| ProviderOutput::Chat { text }).map_err(str::to_owned),
+    });
+    rt.poll_timers(5, 1_800_000_000);
+}
+
+#[test]
+fn long_voice_note_final_failure_keeps_only_sourced_sections() {
+    let (_dir, mut rt) = long_voice_note(true, None);
+    rt.start_summary("a").unwrap();
+    reply_note_block(&mut rt, "准备出发");
+    reply_note_block(&mut rt, "改成明天走");
+    reply_note(&mut rt, Err("问答服务返回 HTTP 503；未自动重试"));
+    let edition = rt.store.voice_note_edition("a").unwrap().unwrap();
+    assert!(!edition.review_items.is_empty());
+    assert!(!edition.topics.is_empty());
+    assert!(edition.actions.is_empty());
+    assert!(rt.store.voice_note_progress("a").unwrap().is_none());
+    assert!(rt.processing.pending.is_empty());
+}
+
+#[test]
+fn long_voice_note_invalid_extraction_retries_once_from_the_same_block() {
+    let (_dir, mut rt) = long_voice_note(true, None);
+    rt.start_summary("a").unwrap();
+    reply_note_block(&mut rt, "准备出发");
+    let before = rt.store.voice_note_progress("a").unwrap().unwrap();
+    reply_note(&mut rt, Ok("{".into()));
+    assert_eq!(rt.processing.pending.len(), 1);
+    let after = rt.store.voice_note_progress("a").unwrap().unwrap();
+    assert_eq!(before["drafts"], after["drafts"]);
+    assert_ne!(before["attempt"], after["attempt"]);
+    reply_note(&mut rt, Ok("{".into()));
+    assert!(rt.processing.pending.is_empty());
+    assert!(rt.store.voice_note_edition("a").unwrap().is_none());
+    rt.start_summary("a").unwrap();
+    reply_note_block(&mut rt, "改成明天走");
+    reply_note_block(&mut rt, "改成明天走");
+    assert!(rt.store.voice_note_edition("a").unwrap().is_some());
+}
+
+#[test]
+fn long_voice_note_unknown_outcome_or_restart_needs_explicit_retry() {
+    for interrupted in [true, false] {
+        let (dir, mut rt) = long_voice_note(true, None);
+        rt.start_summary("a").unwrap();
+        reply_note_block(&mut rt, "准备出发");
+        reply_note_block(&mut rt, "改成明天走");
+        if !interrupted {
+            reply_note(&mut rt, Err("云端请求超时，结果未知；未自动重试"));
+            assert!(rt.processing.pending.is_empty());
+        }
+        drop(rt);
+        let mut rt = KoeRuntime::open(&dir.0).unwrap();
+        configure_voice_test(&mut rt);
+        rt.drive_analysis_queue();
+        assert!(rt.processing.pending.is_empty());
+        assert!(rt.store.voice_note_edition("a").unwrap().is_none());
+        assert!(rt.store.voice_note_progress("a").unwrap().is_some());
+        rt.start_summary("a").unwrap();
+        reply_note_block(&mut rt, "改成明天走");
+        assert!(rt.store.voice_note_edition("a").unwrap().is_some());
+    }
+}
+
+#[test]
+fn long_voice_note_changed_member_releases_lane_without_clobbering_new_attempt() {
+    for trash in [true, false] {
+        let (_dir, mut rt) = long_voice_note(true, None);
+        rt.start_summary("a").unwrap();
+        let old = *rt.processing.pending.keys().next().unwrap();
+        rt.store.transact_record("b", |w| {
+            if trash {
+                w.trash_record("b", 1_800_000_000_000)
+            } else {
+                w.append_transcript("b", "取消行程", 1000, 2000, "test")?;
+                Ok(())
+            }
+        }).unwrap();
+        rt.reclaim_stale_summaries().unwrap();
+        assert!(rt.processing.pending.is_empty());
+        assert!(!rt.store.record_header("a").unwrap().is_analysis_pending());
+        rt.start_summary("a").unwrap();
+        let new = *rt.processing.pending.keys().next().unwrap();
+        rt.processing.completed.push_back(ProviderEvent {
+            operation_id: old,
+            record_id: "a".into(),
+            result: Err("问答服务未返回回答".into()),
+        });
+        rt.poll_timers(5, 1_800_000_000);
+        assert!(rt.processing.pending.contains_key(&new));
+        assert!(rt.store.voice_note_edition("a").unwrap().is_none());
+    }
+}
+
+#[test]
+fn long_voice_note_changed_model_drops_late_success_and_failure() {
+    for failed in [false, true] {
+        let (_dir, mut rt) = long_voice_note(true, None);
+        rt.start_summary("a").unwrap();
+        reply_note_block(&mut rt, "准备出发");
+        reply_note_block(&mut rt, "改成明天走");
+        let mut config = rt.store.state().provider.clone();
+        rt.commit(|w| {
+            config.model = "deepseek-reasoner".into();
+            w.configure_provider(config)
+        }).unwrap();
+        if failed {
+            reply_note(&mut rt, Err("问答服务返回 HTTP 500；未自动重试"));
+        } else {
+            reply_note_block(&mut rt, "改成明天走");
+        }
+        assert!(rt.store.voice_note_edition("a").unwrap().is_none());
+        assert!(rt.processing.pending.is_empty());
+        assert!(!rt.store.record_header("a").unwrap().is_analysis_pending());
+        rt.start_summary("a").unwrap();
+        let progress = rt.store.voice_note_progress("a").unwrap().unwrap();
+        assert_eq!(progress["drafts"], json!([]));
+    }
+}
+
+#[test]
+fn long_voice_note_cancelled_attempt_cannot_publish_or_trigger_retry() {
+    for failed in [false, true] {
+        let (_dir, mut rt) = long_voice_note(true, None);
+        rt.start_summary("a").unwrap();
+        reply_note_block(&mut rt, "准备出发");
+        reply_note_block(&mut rt, "改成明天走");
+        rt.commit(|w| {
+            w.interrupt_pending();
+            Ok(())
+        }).unwrap();
+        if failed {
+            reply_note(&mut rt, Err("问答服务未返回回答"));
+        } else {
+            reply_note_block(&mut rt, "改成明天走");
+        }
+        assert!(rt.processing.pending.is_empty());
+        assert!(rt.store.voice_note_edition("a").unwrap().is_none());
+        assert!(rt.store.voice_note_progress("a").unwrap().is_some());
+    }
 }

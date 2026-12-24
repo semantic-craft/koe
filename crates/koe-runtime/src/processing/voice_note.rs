@@ -221,6 +221,14 @@ impl<'a> Plan<'a> {
         self.next(p, grant == Grant::Note)
     }
 
+    pub(super) fn retry_invalid(&self, saved: &Value) -> Result<Step, Error> {
+        let p = self.restore(saved)?;
+        if !p.pending || p.grant != Grant::Note || p.drafts.len() >= self.blocks.len() {
+            return Err(Error::NeedsRetry);
+        }
+        self.next(p, true)
+    }
+
     /// Known failure of the final edit only. Unknown outcomes still wait for a retry.
     pub(super) fn fallback(&self, saved: &Value) -> Option<MeetingMinutes> {
         let p = self.restore(saved).ok()?;

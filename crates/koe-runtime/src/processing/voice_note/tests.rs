@@ -48,6 +48,7 @@ fn once_saves_the_verified_block_and_requires_new_consent() {
     let rec = recording();
     let p = plan(&rec);
     let (_, first) = request(p.start(None, Grant::Once, false).unwrap());
+    assert!(matches!(p.retry_invalid(&first), Err(Error::NeedsRetry)));
     let response = reply("准备出发", "S1");
     assert!(p.accept(&first, Grant::Note, &response).is_err());
     assert!(p.accept(&first, Grant::Once, &reply("准备", "S2")).is_err());

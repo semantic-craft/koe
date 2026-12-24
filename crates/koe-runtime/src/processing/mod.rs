@@ -656,9 +656,12 @@ impl ProcessingHub {
 
     fn is_stale_summary(&self, store: &ProductStore, work: &PendingWork) -> bool {
         match work {
-            PendingWork::Summary(key, _) => store
-                .record_header(&key.record_id)
-                .is_none_or(|r| !r.is_pending_summary_for(key)),
+            PendingWork::Summary(key, note) => {
+                store
+                    .record_header(&key.record_id)
+                    .is_none_or(|r| !r.is_pending_summary_for(key))
+                    || note.as_ref().is_some_and(|note| note.outdated(store, key))
+            }
             PendingWork::LiveSummary { key, .. } => store
                 .record_header(&key.record_id)
                 .is_none_or(|r| !r.is_live()),
@@ -668,21 +671,25 @@ impl ProcessingHub {
         }
     }
 
-    pub(crate) fn reclaim_stale_summaries(&mut self, store: &ProductStore) {
+    pub(crate) fn reclaim_stale_summaries(&mut self, store: &mut ProductStore) -> Result<(), StoreError> {
         let stale_ids: Vec<u64> = self
             .pending
             .iter()
             .filter_map(|(&id, work)| self.is_stale_summary(store, work).then_some(id))
             .collect();
         if stale_ids.is_empty() {
-            return;
+            return Ok(());
         }
         for &id in &stale_ids {
+            if let Some(PendingWork::Summary(key, Some(note))) = self.pending.get(&id) {
+                note.release(store, key)?;
+            }
             self.provider.cancel(ProviderLane::Summary, id);
             self.pending.remove(&id);
         }
         self.completed
             .retain(|event| !stale_ids.contains(&event.operation_id));
+        Ok(())
     }
 
     fn minutes_system_prompt(store: &ProductStore, mode: RecordMode) -> String {
@@ -834,7 +841,7 @@ impl ProcessingHub {
         if record.aggregate.spine.is_empty() {
             return Err("这条录音还没有文字，请先转写".into());
         }
-        self.reclaim_stale_summaries(store);
+        self.reclaim_stale_summaries(store)?;
         if self.has_pending_in_lane(ProviderLane::Summary) {
             return Err(StartError::Other("已有云端任务正在处理，请稍后重试".into()));
         }
@@ -894,7 +901,7 @@ impl ProcessingHub {
             return Ok(());
         }
         self.ensure_configured(store)?;
-        self.reclaim_stale_summaries(store);
+        self.reclaim_stale_summaries(store)?;
         if self.has_pending_in_lane(ProviderLane::Summary) {
             return Err("已有云端任务正在处理，请稍后重试".into());
         }
@@ -981,7 +988,7 @@ impl ProcessingHub {
 
     fn start_daily_rollup_job(
         &mut self,
-        store: &ProductStore,
+        store: &mut ProductStore,
         job_seq: &mut JobSequence,
         replay_mode: bool,
         date: &str,
@@ -992,7 +999,7 @@ impl ProcessingHub {
             return Ok(());
         }
         self.ensure_configured(store)?;
-        self.reclaim_stale_summaries(store);
+        self.reclaim_stale_summaries(store).map_err(|e| e.to_string())?;
         if self.has_pending_in_lane(ProviderLane::Summary) {
             return Err("已有云端任务正在处理，请稍后重试".into());
         }
@@ -1057,6 +1064,14 @@ impl ProcessingHub {
                     | ProductError::UnknownRecord
                     | ProductError::RecordTrashed,
                 ))) => {
+                    if let PendingWork::Summary(ref key, Some(ref note)) = work {
+                        if let Err(error) = note.release(ctx.store, key) {
+                            let message = error.to_string();
+                            *ctx.drain_error = Some(message.clone());
+                            *ctx.error = Some(RuntimeError::External(message));
+                            break;
+                        }
+                    }
                     if let PendingWork::Ask(operation) = work {
                         if ctx
                             .store
@@ -1220,6 +1235,9 @@ impl ProcessingHub {
         work: &PendingWork,
         error: &str,
     ) -> Result<(), CompletionError> {
+        if let PendingWork::Summary(key, Some(note)) = work {
+            return self.accept_voice_note(ctx, key, note, Err(error));
+        }
         if let PendingWork::Transcription(key, frozen) = work {
             let dual_key = (key.record_id.clone(), key.attempt);
             if let Some(fallback) = self
@@ -1315,7 +1333,7 @@ impl ProcessingHub {
             (PendingWork::Summary(key, Some(note)), ProviderOutput::Chat { text })
                 if id == key.record_id =>
             {
-                self.accept_voice_note(ctx, key, note, &text)?;
+                self.accept_voice_note(ctx, key, note, Ok(&text))?;
             }
             (PendingWork::Summary(key, None), ProviderOutput::Chat { text }) if id == key.record_id => {
                 let record = ctx
@@ -1532,8 +1550,7 @@ fn accept_transcript_segment(
 
 impl KoeRuntime {
     pub(crate) fn reclaim_stale_summaries(&mut self) -> Result<(), String> {
-        self.processing.reclaim_stale_summaries(&self.store);
-        Ok(())
+        self.processing.reclaim_stale_summaries(&mut self.store).map_err(|e| e.to_string())
     }
 
     fn transcription_tracks(
@@ -1796,7 +1813,7 @@ impl KoeRuntime {
             return Ok(());
         }
         self.processing.start_daily_rollup_job(
-            &self.store,
+            &mut self.store,
             &mut self.job_seq,
             self.env.is_replay_mode(),
             &date,

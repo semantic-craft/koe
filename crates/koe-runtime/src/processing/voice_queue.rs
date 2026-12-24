@@ -6,10 +6,58 @@ pub(super) struct NoteRequest {
     version: u64,
     progress: Value,
     grant: Grant,
+    revision: u64,
+    provider: String,
+    system: String,
 }
+
+impl NoteRequest {
+    pub(super) fn outdated(&self, store: &ProductStore, key: &RequestKey) -> bool {
+        store.state().revision != self.revision
+            && (provider_identity(store) != self.provider
+                || ProcessingHub::minutes_system_prompt(store, RecordMode::QuickNote) != self.system
+                || store.voice_note_input_version(&key.record_id).is_ok_and(|v| v != Some(self.version)))
+    }
+
+    // Only release our own attempt. The next block can share this RequestKey.
+    pub(super) fn release(&self, store: &mut ProductStore, key: &RequestKey) -> Result<(), StoreError> {
+        let id = &key.record_id;
+        if store.record_header(id).is_some_and(|h| h.is_pending_summary_for(key))
+            && (store.voice_note_input_version(id)? != Some(self.version)
+                || store.voice_note_progress(id)?.as_ref() == Some(&self.progress))
+        {
+            store.transact_record(id, |w| w.fail_analysis(key, "整理依据已更改，请重新整理"))?;
+        }
+        Ok(())
+    }
+}
+
+// ProviderEvent currently carries strings. Unrecognized failures, interrupted reads,
+// timeouts and cancellations must not be treated as a completed final edit.
+fn known_failure(error: &str) -> bool {
+    error.starts_with("问答服务返回 HTTP ")
+        || matches!(error,
+            "无法连接问答服务" | "问答响应超过 4 MiB 限制" | "问答服务返回无效 JSON"
+            | "问答服务未返回回答" | "问答响应因长度限制被截断"
+            | "问答服务未完整生成回答" | "问答服务返回空回答")
+}
+
 
 fn stale() -> StoreError {
     StoreError::Domain(ProductError::StaleRequest)
+}
+
+fn provider_identity(store: &ProductStore) -> String {
+    let config = store.state().provider;
+    format!(
+        "{:?}",
+        (
+            &config.chat_endpoint,
+            &config.model,
+            config.llm_provider,
+            config.enable_thinking
+        )
+    )
 }
 
 fn plan<'a>(
@@ -18,16 +66,7 @@ fn plan<'a>(
     store: &ProductStore,
     system: &str,
 ) -> Result<Plan<'a>, StoreError> {
-    let config = store.state().provider;
-    let identity = format!(
-        "{:?}",
-        (
-            &config.chat_endpoint,
-            &config.model,
-            config.llm_provider,
-            config.enable_thinking
-        )
-    );
+    let identity = provider_identity(store);
     Plan::new(read, version, true, &identity, system).ok_or_else(stale)
 }
 
@@ -124,6 +163,9 @@ impl ProcessingHub {
                 version,
                 progress,
                 grant,
+                revision: store.state().revision,
+                provider: provider_identity(store),
+                system: system.clone(),
             },
             config,
             ProviderTask::Chat { system, user },
@@ -163,13 +205,14 @@ impl ProcessingHub {
         ctx: &mut PollContext<'_>,
         key: &RequestKey,
         note: &NoteRequest,
-        text: &str,
+        result: Result<&str, &str>,
     ) -> Result<(), CompletionError> {
         let id = &key.record_id;
         let store = &mut *ctx.store;
         if !store
             .record_header(id)
             .is_some_and(|r| r.is_live() && r.is_pending_summary_for(key))
+            || note.outdated(store, key)
             || store.voice_note_entry_id(id) != Some(id.as_str())
             || store.voice_note_input_version(id)? != Some(note.version)
             || store.voice_note_progress(id)?.as_ref() != Some(&note.progress)
@@ -179,12 +222,32 @@ impl ProcessingHub {
         let read = store.voice_note_read(id)?.ok_or_else(stale)?;
         let system = Self::minutes_system_prompt(store, RecordMode::QuickNote);
         let config = self.chat_config(store);
-        let step = plan(&read, note.version, store, &system)?
-            .accept(&note.progress, note.grant, text)
-            .map_err(|err| match err {
-                voice_note::Error::Invalid(e) => invalid_minutes(e),
-                _ => CompletionError::Save(stale()),
-            })?;
+        let plan = plan(&read, note.version, store, &system)?;
+        let retry_key = (id.clone(), key.input_revision);
+        let mut retry = false;
+        let step = match result {
+            Ok(text) => match plan.accept(&note.progress, note.grant, text) {
+                Ok(step) => step,
+                Err(voice_note::Error::Invalid(MinutesValidationError::InvalidJson(_)))
+                    if note.grant == Grant::Note
+                        && !self.summary_validation_retried.contains(&retry_key) =>
+                {
+                    retry = true;
+                    plan.retry_invalid(&note.progress).map_err(|_| stale())?
+                }
+                Err(voice_note::Error::Invalid(e)) => return Err(invalid_minutes(e)),
+                Err(_) => return Err(stale().into()),
+            },
+            Err(error) => {
+                let Some(minutes) = known_failure(error)
+                    .then(|| plan.fallback(&note.progress))
+                    .flatten()
+                else {
+                    return Err(CompletionError::Invalid(error.to_owned()));
+                };
+                Step::Complete(minutes)
+            }
+        };
         match step {
             Step::Request { user, progress } => {
                 if ctx.quitting
@@ -201,6 +264,10 @@ impl ProcessingHub {
                     Some(&progress),
                     |_| Ok(()),
                 )?;
+                if retry {
+                    self.summary_validation_retried.insert(retry_key);
+                    *ctx.notice = Some("分节格式异常，正在重试一次…".into());
+                }
                 // Submission errors are deferred to the same pending-work failure path.
                 let _ = self.submit_note(
                     ctx.job_seq,
@@ -209,6 +276,9 @@ impl ProcessingHub {
                         version: note.version,
                         progress,
                         grant: note.grant,
+                        revision: store.state().revision,
+                        provider: note.provider.clone(),
+                        system: system.clone(),
                     },
                     config,
                     ProviderTask::Chat { system, user },
@@ -228,7 +298,12 @@ impl ProcessingHub {
                 store.publish_voice_note(id, note.version, &minutes, |w| {
                     w.complete_voice_note(key, &read.aggregate, &sources, &minutes)
                 })?;
-                *ctx.notice = Some("整理完成，待办与记忆等待你的确认".into());
+                self.summary_validation_retried.remove(&retry_key);
+                *ctx.notice = Some(if result.is_err() {
+                    "整篇整理未完成，已保留有原话出处的分节".into()
+                } else {
+                    "整理完成，待办与记忆等待你的确认".into()
+                });
             }
             Step::Paused(progress) => {
                 store.transact_voice_note_progress(id, note.version, Some(&progress), |w| {
