@@ -65,6 +65,16 @@ fn publishes_whole_note_once_with_real_sources_and_no_local_minutes() {
 }
 
 #[test]
+fn rejects_an_entry_outside_the_note_even_when_all_sentences_match() {
+    let (ws, _, mut whole, sources, _) = note();
+    whole.recording_id = "unrelated".into();
+    assert_eq!(
+        ws.validate_note_sources(&whole, &sources),
+        Err(ProductError::InvalidSource)
+    );
+}
+
+#[test]
 fn rejects_wrong_sources_stale_attempt_and_deleted_member_without_partial_publication() {
     let (mut ws, key, whole, mut sources, mut minutes) = note();
     let revision = ws.revision();

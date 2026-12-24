@@ -120,10 +120,7 @@ fn reading_from_second_slice_preserves_originals_and_joins_on_the_source_clock()
     assert!(store.voice_note_read("legacy").unwrap().is_none());
 }
 
-#[test]
-fn entry_survives_backfill_and_a_trashed_member_becomes_a_gap() {
-    let dir = support::Directory::new("voice-note-entry");
-    let mut store = dir.open();
+fn seed_backfilled(store: &mut ProductStore) {
     let mut note = VoiceNoteMembers::new(
         "partial".into(),
         2000,
@@ -145,6 +142,51 @@ fn entry_survives_backfill_and_a_trashed_member_becomes_a_gap() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn backfilled_note_publishes_under_the_original_entry_with_earlier_sources() {
+    use koe_engine::minutes::parse_meeting_minutes_json;
+    use koe_engine::product::AnalysisStage;
+
+    let dir = support::Directory::new("voice-note-backfill");
+    let mut store = dir.open();
+    seed_backfilled(&mut store);
+    let read = store.voice_note_read("a").unwrap().unwrap();
+    let entry = &read.aggregate.recording_id;
+    assert_eq!(entry, "b");
+    let sources = [1, 2].map(|id| {
+        read.source(SegmentId::new(id).unwrap())
+            .unwrap()
+            .source
+            .clone()
+    });
+    assert_eq!(sources, [support::source("a"), support::source("b")]);
+    let minutes = parse_meeting_minutes_json(
+        r#"{"schemaVersion":2,"title":"前后两段","overview":"前半","topics":[{"text":"前半","summary":"前半","sources":["S1"]}],"decisions":[],"actions":[],"questions":[]}"#,
+        &read.aggregate.spine,
+    ).unwrap();
+    let version = store.voice_note_input_version(entry).unwrap().unwrap();
+    store
+        .publish_voice_note(entry, version, &minutes, |w| {
+            let key = w.begin_analysis(entry, AnalysisStage::Summarizing)?;
+            w.complete_voice_note(&key, &read.aggregate, &sources, &minutes)
+        })
+        .unwrap();
+    drop(store);
+    let store = dir.open();
+    assert_eq!(store.voice_note_entry_id("a"), Some("b"));
+    assert_eq!(
+        store.voice_note_edition("b").unwrap().unwrap().title,
+        minutes.title
+    );
+}
+
+#[test]
+fn entry_survives_backfill_and_a_trashed_member_becomes_a_gap() {
+    let dir = support::Directory::new("voice-note-entry");
+    let mut store = dir.open();
+    seed_backfilled(&mut store);
     drop(store);
     let mut store = dir.open();
     assert_eq!(store.voice_note_entry_id("a"), Some("b"));

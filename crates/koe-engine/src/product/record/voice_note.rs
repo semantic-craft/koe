@@ -78,12 +78,7 @@ impl ProductWorkspace {
             .filter(|record| record.ensure_live().is_ok())
             .map(|record| record.aggregate.spine.len())
             .sum();
-        if sources.len() != whole.spine.len()
-            || sources.len() != count
-            || sources
-                .first()
-                .is_none_or(|first| first.record_id != whole.recording_id)
-        {
+        if sources.len() != whole.spine.len() || sources.len() != count {
             return Err(ProductError::InvalidSource);
         }
         let mut positions = BTreeMap::new();
@@ -102,6 +97,10 @@ impl ProductWorkspace {
                 return Err(ProductError::InvalidSource);
             }
             *position += 1;
+        }
+        // Backfilling an earlier slice changes the first sentence, but keeps the note entry.
+        if !positions.contains_key(whole.recording_id.as_str()) {
+            return Err(ProductError::InvalidSource);
         }
         Ok(())
     }
