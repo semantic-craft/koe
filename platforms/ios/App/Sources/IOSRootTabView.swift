@@ -153,6 +153,7 @@ struct IOSRootTabView: View {
                                 route: modeRoute,
                                 onSelectRecord: openRecordInCurrentTab,
                                 onOpenSource: openSource,
+                                onOpenQuickNoteSource: openQuickNoteSource,
                                 onAsk: openAsk
                             )
                         }
@@ -325,12 +326,7 @@ struct IOSRootTabView: View {
 
     private func openRecordInCurrentTab(_ recordId: String) {
         store.send(.selectRecord(recordId: recordId))
-        switch selectedTab {
-        case .today: todayPath.append(IOSDetailRoute.record(recordId))
-        case .records: recordsPath.append(IOSDetailRoute.record(recordId))
-        case .actions: actionsPath.append(IOSDetailRoute.record(recordId))
-        case .ask: askPath.append(IOSDetailRoute.record(recordId))
-        }
+        showRecordInCurrentTab(recordId)
     }
 
     private func openSource(_ source: SourceSnapshot) {
@@ -339,6 +335,15 @@ struct IOSRootTabView: View {
 
     private func openSource(recordId: String, segmentId: String) {
         store.send(.openSource(recordId: recordId, segmentId: segmentId))
+        showRecordInCurrentTab(recordId)
+    }
+
+    private func openQuickNoteSource(recordId: String, command: HostCommand) {
+        guard store.sendReturningError(command) == nil else { return }
+        showRecordInCurrentTab(recordId)
+    }
+
+    private func showRecordInCurrentTab(_ recordId: String) {
         switch selectedTab {
         case .today: todayPath.append(IOSDetailRoute.record(recordId))
         case .records: recordsPath.append(IOSDetailRoute.record(recordId))
