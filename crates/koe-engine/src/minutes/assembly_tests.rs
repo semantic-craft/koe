@@ -209,3 +209,78 @@ fn one_reference_to_a_split_sentence_does_not_cover_both_parts() {
     );
     assert!(!note.review_items.is_empty());
 }
+
+#[test]
+fn an_editor_stopping_before_a_change_of_plan_cannot_publish_the_old_plan(
+) -> Result<(), crate::product::ProductError> {
+    use crate::product::{AnalysisStage, ProductWorkspace, RecordOrigin, SourceRef};
+
+    let rows = [
+        (5, "我打算跳读末章"),
+        (26, "反对跳读，概念在前面定义"),
+        (50, "改为先读前两章"),
+    ];
+    let rec = recording(&rows);
+    let parts = blocks(&rec, 200);
+    let drafts = [
+        extract(&parts[0], "actions"),
+        extract(&parts[1], "questions"),
+        extract(&parts[2], "actions"),
+    ];
+    let Some(edit) = NoteAssembly::new(&rec, 7, &parts, &drafts) else {
+        panic!("valid edit")
+    };
+    let raw = r#"{"schemaVersion":2,"title":"跳读末章","overview":"我打算跳读末章","topics":[{"text":"我打算跳读末章","sources":["S1"]}],"actions":[{"text":"跳读末章","sources":["S1"]}],"decisions":[{"text":"跳读末章","sources":["S1"]}]}"#;
+    let note = edit.finish(Some(raw));
+
+    let mut ws = ProductWorkspace::new();
+    ws.insert_record(
+        "recording".into(),
+        "读书".into(),
+        RecordOrigin::Note,
+        0,
+        0,
+        3_600_000,
+    )?;
+    let mut sources = Vec::new();
+    for line in rec.spine.iter() {
+        ws.append_transcript("recording", &line.text, line.start_ms, line.end_ms, "test")?;
+        sources.push(SourceRef {
+            record_id: "recording".into(),
+            segment_id: line.id,
+        });
+    }
+    let key = ws.begin_analysis("recording", AnalysisStage::Summarizing)?;
+    let published = ws.complete_voice_note(&key, &rec, &sources, &note)?;
+    assert!(published.is_empty(), "{published:?} {}", note.overview);
+    assert!(!note.title.contains("跳读末章") && !note.overview.contains("跳读末章"));
+    assert_eq!(ids(&note), [1, 2, 3]);
+    assert_eq!(note.topics[0].title, rows[0].1);
+    assert_eq!(note.topics[1].title, rows[1].1);
+    assert_eq!(note.topics[2].title, rows[2].1);
+    assert!(note.review_items.iter().any(|item| item.contains("S3")));
+
+    let overview_only = r#"{"schemaVersion":2,"title":"跳读末章","overview":"我打算跳读末章","topics":[{"text":"我打算跳读末章","sources":["S1"]}]}"#;
+    let without_actions = edit.finish(Some(overview_only));
+    assert_eq!(without_actions.overview, note.overview);
+    assert_eq!(without_actions.title, note.title);
+    Ok(())
+}
+
+#[test]
+fn a_later_unrelated_question_does_not_invalidate_an_edited_plan() {
+    let rec = recording(&[(5, "先读前两章"), (50, "周五几点开会？")]);
+    let parts = blocks(&rec, 200);
+    let drafts = [
+        extract(&parts[0], "actions"),
+        extract(&parts[1], "questions"),
+    ];
+    let Some(edit) = NoteAssembly::new(&rec, 7, &parts, &drafts) else {
+        panic!("valid edit")
+    };
+    let raw = r#"{"schemaVersion":2,"title":"读书顺序","overview":"先读前两章","topics":[{"text":"先读前两章","sources":["S1"]}],"actions":[{"text":"先读前两章","sources":["S1"]}]}"#;
+    let note = edit.finish(Some(raw));
+    assert_eq!(note.overview, "先读前两章");
+    assert_eq!(note.actions[0].claim, "先读前两章");
+    assert_eq!(note.questions[0].citations[0].ordinal(), 2);
+}
