@@ -184,7 +184,7 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         _ = ensureSessionStore()
         bluetoothBridge.activateHost()
         djiHardware.start()
-        NSApp?.applicationIconImage = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+        // Only customize the menu bar. The Dock selects AppIcon at the current scale and appearance.
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.menu = buildStatusMenu()
         statusItem = item

@@ -134,6 +134,16 @@ func syncTrackedIcon(_ data: Data, to url: URL, mismatches: inout [String]) thro
     try writeIfChanged(data, to: url)
 }
 
+// Rasterize the same vectors as Icon Composer for the legacy ICNS fallback.
+// The SVG fills supply the flat palette on systems without glass effects.
+let macLayers = ["arc-recent", "arc-earlier", "bars", "bead"].map { name -> NSImageRep in
+    let url = artworkDir.appendingPathComponent("AppIcon.icon/Assets/\(name).svg")
+    guard let image = NSImageRep(contentsOf: url) else {
+        fatalError("Cannot load macOS icon layer: \(url.path)")
+    }
+    return image
+}
+
 func renderMacIcon(pixels: Int) -> Data {
     let context = makeContext(pixels: pixels, alpha: .premultipliedLast)
     let side = CGFloat(pixels)
@@ -149,7 +159,19 @@ func renderMacIcon(pixels: Int) -> Data {
         )
     )
     context.clip()
-    context.draw(defaultImage, in: bounds)
+    let background = CGGradient(
+        colorSpace: srgb,
+        colorComponents: [0.175, 0.180, 0.205, 1, 0.082, 0.086, 0.102, 1],
+        locations: nil, count: 2
+    )!
+    context.drawLinearGradient(background, start: CGPoint(x: 0, y: bounds.maxY),
+                               end: CGPoint(x: 0, y: bounds.minY), options: [])
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+    for layer in macLayers {
+        guard layer.draw(in: bounds) else { fatalError("Cannot draw macOS icon layer") }
+    }
     return pngData(from: context)
 }
 
@@ -217,8 +239,28 @@ let macSpecs: [(String, Int)] = [
     ("icon_512x512@2x.png", 1024),
 ]
 
+// The pulse must survive at Finder and Dock sizes. Scan through the middle
+// third, ignoring antialiased edges between bright strokes and dark gaps.
+func hasDistinctPulse(_ png: Data) -> Bool {
+    guard let image = decodedPixels(from: png) else { return false }
+    let row = image.width * (image.height / 2)
+    var bands: [Bool] = []
+    for x in (image.width / 3)..<(image.width - image.width / 3) {
+        let green = image.rgba[(row + x) * 4 + 1]
+        guard green < 64 || green > 224 else { continue }
+        let bright = green > 224
+        if bands.last != bright { bands.append(bright) }
+    }
+    return bands == [false, true, false, true, false, true, false]
+}
+
 for (filename, pixels) in macSpecs {
-    try writeIfChanged(renderMacIcon(pixels: pixels), to: iconsetDir.appendingPathComponent(filename))
+    let png = renderMacIcon(pixels: pixels)
+    if checkOnly && (32...128).contains(pixels) && !hasDistinctPulse(png) {
+        fputs("FAIL: macos: \(filename) lacks three distinct high-contrast pulse bars\n", stderr)
+        exit(1)
+    }
+    try writeIfChanged(png, to: iconsetDir.appendingPathComponent(filename))
     print("macos: \(filename) (\(pixels) px)")
 }
 
