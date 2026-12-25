@@ -17,8 +17,8 @@ android {
         applicationId = "com.semanticcraft.koe"
         minSdk = 29
         targetSdk = 36
-        versionCode = 24
-        versionName = "2.9.0"
+        versionCode = 25
+        versionName = "2.9.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

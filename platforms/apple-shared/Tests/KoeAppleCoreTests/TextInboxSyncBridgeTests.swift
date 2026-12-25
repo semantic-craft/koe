@@ -841,8 +841,8 @@ struct TextInboxSyncBridgeTests {
 
         store.send(
             .syncAppMetadata(
-                version: "2.9.0",
-                build: "24",
+                version: "2.9.1",
+                build: "25",
                 platform: "ios",
                 hostDisplayName: "iPhone",
                 supportsSystemAudio: false,

@@ -2,6 +2,12 @@
 
 ## 未发布
 
+## [2.9.1] - 2026-12-25
+
+- macOS、iOS 和 Android 同步至 `2.9.1`（构建 25）。分发文件及实测范围见[发行说明](docs/releases/v2.9.1.md)。
+- **共享 Rust 内核性能压榨与瘦身（#972）**：SQLite `ProductStore` 增加有界页缓存与批量纪要加载、重构 FTS5 为 32-rowid 批量回查与 top-K 剪枝（200 条隔离语料检索提速 `3.93x–5.94x`、空目录只读零写入耗时 `-79.6%`）；引入 `LazyProviderPool`、`OfflineSpeechWorker` 懒加载、零分配 `ProjectionHasher`、零拷贝 FFI 入参、Slicing-by-4 Ogg CRC 与 4×`u32` AES-CTR 就地解密；`libkoe_host_api.a` 体积 `-52.7%`，独立 `koe` CLI 体积 `-44.5%`，`deslop-please` 债务由 114 降至 99。
+- **macOS 宿主生命周期与 UI/UX 升级（#972）**：异步会话打开与硬件桥接懒挂载、消除 `HostSessionStore` 快照与切片双重持有并修复异步打开中途释放的句柄泄漏（冷启动就绪 `-29.1%`，静置 `phys_footprint` `-17.7%`）；修复侧栏「行动与记忆」待办徽标计数、`v2.9.x` 启动蓝框焦点环与「已归档」胶囊裁切，全面升级为 Apple 极简视觉层级与原生分段控件。
+
 ## [2.9.0] - 2026-12-25
 
 - macOS、iOS 和 Android 同步至 `2.9.0`（构建 24）。分发文件及待验证项目见[发行说明](docs/releases/v2.9.0.md)。

@@ -247,7 +247,7 @@ fn invalid_platform_in_sync_app_metadata_is_rejected_without_mutating_profile() 
         &mut runtime,
         json!({
             "type": "sync_app_metadata",
-            "version": "2.9.1",
+            "version": "2.9.2",
             "build": "301",
             "platform": "ios"
         }),
@@ -272,7 +272,7 @@ fn invalid_platform_in_sync_app_metadata_is_rejected_without_mutating_profile() 
             "expected invalid platform error for {bad_platform:?}, got {rejected}"
         );
         assert_eq!(rejected["platform"]["id"], "ios");
-        assert_eq!(rejected["appUpdate"]["currentVersion"], "2.9.1");
+        assert_eq!(rejected["appUpdate"]["currentVersion"], "2.9.2");
     }
 }
 
@@ -286,7 +286,7 @@ fn first_install_persists_the_supported_speech_engine() {
         let ws = TempWorkspace::new(platform);
         let mut runtime = KoeRuntime::open(&ws.0).expect("open fresh workspace");
         let metadata = json!({
-            "type": "sync_app_metadata", "version": "2.9.0", "build": "24", "platform": platform
+            "type": "sync_app_metadata", "version": "2.9.1", "build": "25", "platform": platform
         });
         let snapshot = send(&mut runtime, metadata, 1);
         assert!(
