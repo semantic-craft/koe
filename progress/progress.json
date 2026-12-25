@@ -393,7 +393,7 @@
         "updated_at": "2026-12-24T15:51:10Z"
       }
     ],
-    "main": "c2af6b30a3f5f2a8facb7487c510859fba24c57c",
+    "main": "575c1158cedc0e0d69abbf4f82c03f3b3d488151",
     "open_pulls": [],
     "pulls": [
       {
@@ -2299,9 +2299,40 @@
         "merged": true,
         "number": 970,
         "state": "closed"
+      },
+      {
+        "base": "c2af6b30a3f5f2a8facb7487c510859fba24c57c",
+        "head": "ec4477804d24a12c86d2b572d768c09615248f42",
+        "merge_commit": "7b82b5302ca10820a00c2d3cab109ed5a4c25882",
+        "merged": true,
+        "number": 971,
+        "state": "closed"
+      },
+      {
+        "base": "7b82b5302ca10820a00c2d3cab109ed5a4c25882",
+        "head": "f177f4ead0e8ffcf391a59c5b1c35bf14193aeb7",
+        "merge_commit": "057de928139bdbad074fec73b5b44580414a68eb",
+        "merged": true,
+        "number": 972,
+        "state": "closed"
+      },
+      {
+        "base": "057de928139bdbad074fec73b5b44580414a68eb",
+        "head": "1c11146506a14f630e37b757c90f9a3101e5e5fb",
+        "merge_commit": "575c1158cedc0e0d69abbf4f82c03f3b3d488151",
+        "merged": true,
+        "number": 973,
+        "state": "closed"
       }
     ],
     "releases": [
+      {
+        "draft": false,
+        "id": 497397567,
+        "prerelease": false,
+        "published_at": "2026-12-25T14:21:48Z",
+        "tag": "v2.9.1"
+      },
       {
         "draft": false,
         "id": 496428066,
@@ -2364,18 +2395,11 @@
         "prerelease": false,
         "published_at": "2026-11-21T11:26:50Z",
         "tag": "v2.7.0"
-      },
-      {
-        "draft": false,
-        "id": 451031101,
-        "prerelease": false,
-        "published_at": "2026-11-19T07:58:16Z",
-        "tag": "v2.6.0"
       }
     ]
   },
   "inputs": [],
-  "observed_at": "2026-12-25T01:19:24.483177Z",
+  "observed_at": "2026-12-25T16:29:52.603479Z",
   "outputs": [
     "progress/index.html"
   ],
@@ -3729,6 +3753,35 @@
           "status": "done",
           "summary": "基于六条语音笔记产品原则落地三端随心闪记与长录整篇体验并完成 v2.9.0（构建 24，#970）三端正式发布：随心闪记（#967）保留用户记录名并分别展示本次主题、要点概览或带状态标识的原话摘录，修订原文后自动撤下过期摘要与相关未审核建议并保留已确认事项；长录音（#969）将本地资料库升级至 SQLite SCHEMA_VERSION = 2（单向升级边界），通过 voice_notes 实现一次普通录音（含跨文件分片、跨午夜及安克 D3200 离线普通录音）单一笔记归属，按十分钟有效录音分块提取并整篇组装，独立划分主题阅读目录（保留跨段改口、次要话题与未决问题）与时间顺序原文章节，支持从引文或手动重点标记跨片静音查原话并返回原阅读位置；同步交付 Mac/iOS 设备优先录音首页（#949）、安克原音原位补齐与离线断点抢占调度（#950/#951/#953）、测试精简与 CI 提速 PR A–I（#954–#963）以及 macOS 昼环图标重绘与 Dock 原生分辨率选择（#965）。",
           "title": "语音笔记整篇归篇、独立双目录与跨片原话核实（v2.9.0 / #967 / #969）"
+        },
+        {
+          "id": "extreme-opt-and-macos-ui-v291",
+          "title": "Rust 共享内核极限优化、架构瘦身、macOS UI/UX 升级与三端发版（v2.9.1 / #972 / #973）",
+          "status": "done",
+          "summary": "完成三轮（1+2）零上下文极限性能重构、架构瘦身与 macOS 原生极简界面升级（#972）并同步发布 v2.9.1（构建 25，#973）：隔离 200 条真实语料实测中，SQLite 有界页缓存与 FTS5 32-rowid 批量回查使英文/中文检索分别提速 5.94x / 3.93x，空目录只读检查降至 3.69 ms（-79.6%，零磁盘写入）；引入 LazyProviderPool、OfflineSpeechWorker 懒加载、零分配 ProjectionHasher、零拷贝 FFI 入参、Slicing-by-4 Ogg CRC 与 4x u32 AES-CTR 就地解密（10k 包基准 2.00x），libkoe_host_api.a 体积压减 52.7%、独立 koe CLI 体积压减 44.5%，deslop-please 债务由 114 降至 99；macOS 异步会话打开并消除快照与 18 切片双重持有（冷启动就绪 -29.1%，静置 phys_footprint -17.7%，修复异步释放句柄泄漏），重构 6 视图 Apple 极简视觉层级并修复侧栏徽标计数、焦点环与已归档胶囊裁切。三端正式分发均已完成：GitHub Release v2.9.1 上传 Apple 公证 Koe-2.9.1-macos-arm64.zip（Notary 2f050a50-1f0e-4b2e-9940-9ece5161be27）与 Android 签名 APK（Run 51798932527），Helios 已上传 iOS TestFlight Build 25（VALID，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444），Karios 与 Helios 双机已同步安装运行 2.9.1（25）。",
+          "evidence": [
+            {
+              "kind": "pull",
+              "ref": 972,
+              "note": "squash 057de928：1+2 轮零上下文极限性能优化、架构瘦身（deslop 114→99）、macOS UI/UX 极简升级与异步会话句柄泄漏修复。"
+            },
+            {
+              "kind": "pull",
+              "ref": 973,
+              "note": "squash 575c1158：三端版本锁步至 2.9.1（构建 25），更新发行说明、CHANGELOG 与双语 README。"
+            },
+            {
+              "kind": "release",
+              "ref": "v2.9.1",
+              "note": "公开 GitHub Release v2.9.1（Koe 2.9.1 (25)）已上传公证 Koe-2.9.1-macos-arm64.zip（sha256 0d47b232…b3af）与签名 Koe-2.9.1-android-arm64.apk（sha256 22e25f5d…c77），Helios 已上传 iOS TestFlight Build 25（VALID，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444，IPA sha256 a5a12548…196b7d）。"
+            },
+            {
+              "kind": "file",
+              "ref": "docs/releases/v2.9.1.md",
+              "note": "v2.9.1（构建 25）三端发行说明、性能实测边界与分发清单。"
+            }
+          ],
+          "next": "物理真机录音、蓝牙录音豆与日常体验继续按 #966、#968 与 #915 独立验收，保持代码/自动化门禁与真机质量验收分离。"
         }
       ],
       "title": "当前产品实现"
@@ -4400,7 +4453,7 @@
         {
           "evidence": [
             {
-              "kind": "release",
+              "kind": "note",
               "note": "私有 GitHub Release v2.6.0（e2c431d）已上传经 xw-notary 公证（aea774a8-fc4a-4b06-a036-39f753ab2b47 Accepted）的 Koe-2.6.0-macos-arm64.zip、SHA256SUMS.txt 与 Koe-2.6.0-release-receipt.json。",
               "ref": "v2.6.0"
             },
@@ -5349,6 +5402,11 @@
           "evidence": [
             {
               "kind": "release",
+              "ref": "v2.9.1",
+              "note": "v2.9.1（构建 25）已发布签名 Android APK（Koe-2.9.1-android-arm64.apk，Run 51798932527）与 iOS TestFlight Build 25（VALID，App Store Connect App ID 6837671016，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444），物理真机录音与同源盲评按 #966、#968、#915 跟踪。"
+            },
+            {
+              "kind": "release",
               "note": "v2.9.0（构建 24）已发布签名 Android APK（Koe-2.9.0-android-arm64.apk）与 iOS TestFlight Build 24（App Store Connect App ID 6837671016），物理真机录音与同源盲评按 #966、#968、#915 跟踪。",
               "ref": "v2.9.0"
             },
@@ -5389,9 +5447,9 @@
             }
           ],
           "id": "mobile-physical-device-acceptance",
-          "next": "基于最新 v2.9.0 正式包在物理 iPhone/iPad 安装 TestFlight Build 24（App ID 6837671016）、在物理 Android 15/16 与 API 29–30 设备安装 Koe-2.9.0-android-arm64.apk，分别按 #966（随心闪记实机录音与原话核实）、#968（长录多主题、改口与同源盲评）及滚动真机验收总单 #915（收编原 #775/#777，配合 python3 scripts/koe-accept.py 只读核验）完成硬件与体验验收。",
+          "next": "基于最新 v2.9.1 正式包在物理 iPhone/iPad 安装 TestFlight Build 25（App ID 6837671016）、在物理 Android 15/16 与 API 29–30 设备安装 Koe-2.9.1-android-arm64.apk，分别按 #966（随心闪记实机录音与原话核实）、#968（长录多主题、改口与同源盲评）及滚动真机验收总单 #915（收编原 #775/#777，配合 python3 scripts/koe-accept.py 只读核验）完成硬件与体验验收。",
           "status": "unverified",
-          "summary": "双端功能齐平代码、单测与模拟/仿真器 9 旅程 E2E 均已通过，最新公开版 v2.9.0（构建 24）已完成 Android RSA-4096 v2 签名 APK 发布（Koe-2.9.0-android-arm64.apk，含官方自适应与 Material You 单色图标）与 iOS TestFlight Build 24 分发（App Store Connect App ID 6837671016），物理移动设备硬件与真实录音体验保持独立验收（unverified）。iOS 侧（原 #775，归口 #915/#966/#968）待在物理 iPhone/iPad 验证 TestFlight Build 24 安装与 Keychain 升级保留、真实 soundcore Work（D3200）BLE 发现/实时录停/离线取回、杀进程后 CoreBluetooth willRestoreState 后台唤醒、锁屏与控制中心/AirPods 媒控按键、物理麦克风与 Apple 本机语音识别、iCloud Drive 文件同步以及真实外网模型调用；Android 侧（原 #777，归口 #915/#966/#968）待在物理 Android 15/16（16 KB 页大小，含 Pixel 11 Pro）与 API 29–30 设备验证 Koe-2.9.0-android-arm64.apk 安装与 GitHub 自更新、Android Keystore AES-256-GCM 凭据保留、实体 D3200 BLE 与前台通知栏暂停续录、物理麦克风/蓝牙路由与 AudioFocus 打断、真实 DocumentsUI 跨目录读写以及真实外网模型调用。",
+          "summary": "双端功能齐平代码、单测与模拟/仿真器 9 旅程 E2E 均已通过，最新公开版 v2.9.1（构建 25）已完成 Android RSA-4096 v2 签名 APK 发布（Koe-2.9.1-android-arm64.apk，含官方自适应与 Material You 单色图标）与 iOS TestFlight Build 25 分发（App Store Connect App ID 6837671016），物理移动设备硬件与真实录音体验保持独立验收（unverified）。iOS 侧（原 #775，归口 #915/#966/#968）待在物理 iPhone/iPad 验证 TestFlight Build 25 安装与 Keychain 升级保留、真实 soundcore Work（D3200）BLE 发现/实时录停/离线取回、杀进程后 CoreBluetooth willRestoreState 后台唤醒、锁屏与控制中心/AirPods 媒控按键、物理麦克风与 Apple 本机语音识别、iCloud Drive 文件同步以及真实外网模型调用；Android 侧（原 #777，归口 #915/#966/#968）待在物理 Android 15/16（16 KB 页大小，含 Pixel 11 Pro）与 API 29–30 设备验证 Koe-2.9.1-android-arm64.apk 安装与 GitHub 自更新、Android Keystore AES-256-GCM 凭据保留、实体 D3200 BLE 与前台通知栏暂停续录、物理麦克风/蓝牙路由与 AudioFocus 打断、真实 DocumentsUI 跨目录读写以及真实外网模型调用。",
           "title": "移动端物理真机硬件验收与签装发行（iOS #775 / Android #777）"
         }
       ],
@@ -5862,7 +5920,10 @@
       965,
       967,
       969,
-      970
+      970,
+      971,
+      972,
+      973
     ],
     "reviewed_pulls": [
       904,

@@ -3,8 +3,8 @@
 <title>Koe · Rust 与三端原生产品进度</title>
 <style>body{font:16px system-ui;max-width:960px;margin:3rem auto;padding:0 1rem;color:#202936;background:#f7f8fb}article,section{padding:1rem;margin:1rem 0;background:white;border-radius:12px}a{color:#1555ac}.badge{padding:.25rem .6rem;border-radius:20px;background:#e9edf5}small{color:#566}</style>
 <h1>Koe · Rust 与三端原生产品进度</h1>
-<p>Observed: 2026-12-25T01:19:24.483177Z</p>
-<p>Main: <code>main: c2af6b30a3f5f2a8facb7487c510859fba24c57c</code></p>
+<p>Observed: 2026-12-25T16:29:52.603479Z</p>
+<p>Main: <code>main: 575c1158cedc0e0d69abbf4f82c03f3b3d488151</code></p>
 <section id="mode-workspaces-definition"><h2>三模式工作区业务定义</h2>
 <article id="mode-workspaces-spec"><h3>三种业务与界面方案</h3><span class="badge">done</span><p>随心闪记保留原话并梳理事项/项目；全天听记整理事件与全天上下文；实时纪要并排原文和纪要。本项交付业务定义文档，正式页面已由 PR #712 实现并收敛为三模式工作区。</p><ul>
 <li><a href="https://github.com/semantic-craft/koe/pull/688">pull 688: 业务定义文档已squash合并dec5813，受验head与远端合并tree相同；正式业务页面仍待实现。</a></li>
@@ -281,6 +281,12 @@
 <li><a href="https://github.com/semantic-craft/koe/issues/964">issue 964: macOS 签名安装启动前后 Dock 图标清晰度验收工单。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/issues/915">issue 915: Soundcore-First 实体录音豆三端连接与取回原件滚动真机验收总单。</a></li>
 </ul><p>Next: 真实录音、原音回听与同源对比 Qwen Note 盲评分别按 #966、#968、#915 及 #964 独立验收，保持实施合并与真机质量验收分离。</p></article>
+<article id="extreme-opt-and-macos-ui-v291"><h3>Rust 共享内核极限优化、架构瘦身、macOS UI/UX 升级与三端发版（v2.9.1 / #972 / #973）</h3><span class="badge">done</span><p>完成三轮（1+2）零上下文极限性能重构、架构瘦身与 macOS 原生极简界面升级（#972）并同步发布 v2.9.1（构建 25，#973）：隔离 200 条真实语料实测中，SQLite 有界页缓存与 FTS5 32-rowid 批量回查使英文/中文检索分别提速 5.94x / 3.93x，空目录只读检查降至 3.69 ms（-79.6%，零磁盘写入）；引入 LazyProviderPool、OfflineSpeechWorker 懒加载、零分配 ProjectionHasher、零拷贝 FFI 入参、Slicing-by-4 Ogg CRC 与 4x u32 AES-CTR 就地解密（10k 包基准 2.00x），libkoe_host_api.a 体积压减 52.7%、独立 koe CLI 体积压减 44.5%，deslop-please 债务由 114 降至 99；macOS 异步会话打开并消除快照与 18 切片双重持有（冷启动就绪 -29.1%，静置 phys_footprint -17.7%，修复异步释放句柄泄漏），重构 6 视图 Apple 极简视觉层级并修复侧栏徽标计数、焦点环与已归档胶囊裁切。三端正式分发均已完成：GitHub Release v2.9.1 上传 Apple 公证 Koe-2.9.1-macos-arm64.zip（Notary 2f050a50-1f0e-4b2e-9940-9ece5161be27）与 Android 签名 APK（Run 51798932527），Helios 已上传 iOS TestFlight Build 25（VALID，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444），Karios 与 Helios 双机已同步安装运行 2.9.1（25）。</p><ul>
+<li><a href="https://github.com/semantic-craft/koe/pull/972">pull 972: squash 057de928：1+2 轮零上下文极限性能优化、架构瘦身（deslop 114→99）、macOS UI/UX 极简升级与异步会话句柄泄漏修复。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/pull/973">pull 973: squash 575c1158：三端版本锁步至 2.9.1（构建 25），更新发行说明、CHANGELOG 与双语 README。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.9.1">release v2.9.1: 公开 GitHub Release v2.9.1（Koe 2.9.1 (25)）已上传公证 Koe-2.9.1-macos-arm64.zip（sha256 0d47b232…b3af）与签名 Koe-2.9.1-android-arm64.apk（sha256 22e25f5d…c77），Helios 已上传 iOS TestFlight Build 25（VALID，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444，IPA sha256 a5a12548…196b7d）。</a></li>
+<li><a href="https://github.com/semantic-craft/koe/blob/main/docs/releases/v2.9.1.md">file docs/releases/v2.9.1.md: v2.9.1（构建 25）三端发行说明、性能实测边界与分发清单。</a></li>
+</ul><p>Next: 物理真机录音、蓝牙录音豆与日常体验继续按 #966、#968 与 #915 独立验收，保持代码/自动化门禁与真机质量验收分离。</p></article>
 </section>
 <section id="validation"><h2>验收与交付</h2>
 <article id="automated-check"><h3>自动化与独立代码评审</h3><span class="badge">done</span><p>该阶段的全量 scripts/check 通过 48 项 Python 契约测试、89 文件 verify-ui-principles 零违规、check_swiftui_perf 零告警、391 项离线 Rust 工作区测试（Clippy 零警告）与 Swift apple-shared（29 项）及 macos（38 项 Swift Testing + 57 项 XCTest）测试；PR #712、#714、#715、#721、#724、#726 均经独立审查与远端 CI 通过后 squash 合并。</p><ul>
@@ -421,7 +427,7 @@
 <li><a href="https://github.com/semantic-craft/koe/blob/main/docs/releases/v2.5.0.md">file docs/releases/v2.5.0.md: 2.5.0 发行说明与验收边界。</a></li>
 </ul><p>Next: 已被 v2.6.0（构建 15）接替。</p></article>
 <article id="private-release-260"><h3>Koe 2.6.0 私有发行包与本机公证升级</h3><span class="badge">done</span><p>2026-11-19 已在私有仓库发布经 xw-notary 完成 Apple 公证（提交 aea774a8-fc4a-4b06-a036-39f753ab2b47 Accepted）并装订票据的 v2.6.0（构建 15，tag 指向 e2c431d）发行包，提供 arm64 zip（sha256 c67be8ebdc56f1589e94ac75ff3003785ad86f6f2288b3598e720aa3f2552cd2，7992241 bytes）、SHA256SUMS.txt 与无秘密验收回执；解压包及替换安装的 /Applications/Koe.app 均已通过 codesign、xcrun stapler validate、spctl（source=Notarized Developer ID）、--verify-self 与 --smoke-test，且已实机确认 v2.5.0 工作区自动迁移至 DeepSeek 4.1 Flash、Qwen 钥匙串静默继承与新版「模型设置」窗口呈现。</p><ul>
-<li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.6.0">release v2.6.0: 私有 GitHub Release v2.6.0（e2c431d）已上传经 xw-notary 公证（aea774a8-fc4a-4b06-a036-39f753ab2b47 Accepted）的 Koe-2.6.0-macos-arm64.zip、SHA256SUMS.txt 与 Koe-2.6.0-release-receipt.json。</a></li>
+<li>note v2.6.0: 私有 GitHub Release v2.6.0（e2c431d）已上传经 xw-notary 公证（aea774a8-fc4a-4b06-a036-39f753ab2b47 Accepted）的 Koe-2.6.0-macos-arm64.zip、SHA256SUMS.txt 与 Koe-2.6.0-release-receipt.json。</li>
 <li><a href="https://github.com/semantic-craft/koe/pull/765">pull 765: 2.6.0（构建 15）发版准备 PR 已通过本地 ./scripts/check 与远端 CI 并 squash 合并进 main（e2c431d）。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/docs/releases/v2.6.0.md">file docs/releases/v2.6.0.md: 2.6.0 发行说明与验收边界。</a></li>
 </ul><p>Next: 已被公开三端发行版 v2.7.0（构建 16）接替；DeepSeek 实网调用与物理 D3200 -filetrans 离线转写继续按 #757 追踪；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。</p></article>
@@ -615,7 +621,8 @@
 <li><a href="https://github.com/semantic-craft/koe/blob/main/scripts/verify_mobile_e2e.py">file scripts/verify_mobile_e2e.py: 严格四维移动端 E2E 产物校验器（退出码 0）。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/blob/main/docs/agents/lessons.md">file docs/agents/lessons.md: 沉淀双端模拟器/仿真器实测与排障经验。</a></li>
 </ul><p>Next: 双端轻量验证底座与模拟/仿真器九旅程 E2E 闭环已完成；后续继续按 #775 与 #777 推进物理设备与实体 D3200 真机验收；现已统一收编归口至滚动真机验收总单 #915（配合 python3 scripts/koe-accept.py 只读核验）。</p></article>
-<article id="mobile-physical-device-acceptance"><h3>移动端物理真机硬件验收与签装发行（iOS #775 / Android #777）</h3><span class="badge">unverified</span><p>双端功能齐平代码、单测与模拟/仿真器 9 旅程 E2E 均已通过，最新公开版 v2.9.0（构建 24）已完成 Android RSA-4096 v2 签名 APK 发布（Koe-2.9.0-android-arm64.apk，含官方自适应与 Material You 单色图标）与 iOS TestFlight Build 24 分发（App Store Connect App ID 6837671016），物理移动设备硬件与真实录音体验保持独立验收（unverified）。iOS 侧（原 #775，归口 #915/#966/#968）待在物理 iPhone/iPad 验证 TestFlight Build 24 安装与 Keychain 升级保留、真实 soundcore Work（D3200）BLE 发现/实时录停/离线取回、杀进程后 CoreBluetooth willRestoreState 后台唤醒、锁屏与控制中心/AirPods 媒控按键、物理麦克风与 Apple 本机语音识别、iCloud Drive 文件同步以及真实外网模型调用；Android 侧（原 #777，归口 #915/#966/#968）待在物理 Android 15/16（16 KB 页大小，含 Pixel 11 Pro）与 API 29–30 设备验证 Koe-2.9.0-android-arm64.apk 安装与 GitHub 自更新、Android Keystore AES-256-GCM 凭据保留、实体 D3200 BLE 与前台通知栏暂停续录、物理麦克风/蓝牙路由与 AudioFocus 打断、真实 DocumentsUI 跨目录读写以及真实外网模型调用。</p><ul>
+<article id="mobile-physical-device-acceptance"><h3>移动端物理真机硬件验收与签装发行（iOS #775 / Android #777）</h3><span class="badge">unverified</span><p>双端功能齐平代码、单测与模拟/仿真器 9 旅程 E2E 均已通过，最新公开版 v2.9.1（构建 25）已完成 Android RSA-4096 v2 签名 APK 发布（Koe-2.9.1-android-arm64.apk，含官方自适应与 Material You 单色图标）与 iOS TestFlight Build 25 分发（App Store Connect App ID 6837671016），物理移动设备硬件与真实录音体验保持独立验收（unverified）。iOS 侧（原 #775，归口 #915/#966/#968）待在物理 iPhone/iPad 验证 TestFlight Build 25 安装与 Keychain 升级保留、真实 soundcore Work（D3200）BLE 发现/实时录停/离线取回、杀进程后 CoreBluetooth willRestoreState 后台唤醒、锁屏与控制中心/AirPods 媒控按键、物理麦克风与 Apple 本机语音识别、iCloud Drive 文件同步以及真实外网模型调用；Android 侧（原 #777，归口 #915/#966/#968）待在物理 Android 15/16（16 KB 页大小，含 Pixel 11 Pro）与 API 29–30 设备验证 Koe-2.9.1-android-arm64.apk 安装与 GitHub 自更新、Android Keystore AES-256-GCM 凭据保留、实体 D3200 BLE 与前台通知栏暂停续录、物理麦克风/蓝牙路由与 AudioFocus 打断、真实 DocumentsUI 跨目录读写以及真实外网模型调用。</p><ul>
+<li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.9.1">release v2.9.1: v2.9.1（构建 25）已发布签名 Android APK（Koe-2.9.1-android-arm64.apk，Run 51798932527）与 iOS TestFlight Build 25（VALID，App Store Connect App ID 6837671016，Delivery UUID 0b812897-263f-41e3-abdc-6ed9a535e444），物理真机录音与同源盲评按 #966、#968、#915 跟踪。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.9.0">release v2.9.0: v2.9.0（构建 24）已发布签名 Android APK（Koe-2.9.0-android-arm64.apk）与 iOS TestFlight Build 24（App Store Connect App ID 6837671016），物理真机录音与同源盲评按 #966、#968、#915 跟踪。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.7.1">release v2.7.1: v2.7.1（构建 17）已发布签名 Android APK（Koe-2.7.1-android-arm64.apk，含官方自适应图标）并将 iOS Build 17（com.semanticcraft.koe.ios，App Store Connect App ID 6837671016）上传至 TestFlight Internal Team；物理硬件验收仍待执行。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.7.0">release v2.7.0: v2.7.0（构建 16）已发布签名 Android APK（Koe-2.7.0-android-arm64.apk）并完成 iOS 2.7.0（16）直装真机 Hermes（iPhone 17 Pro Max）与 KoeiOSApp.xcarchive 归档；物理硬件验收仍待执行。</a></li>
@@ -624,7 +631,7 @@
 <li><a href="https://github.com/semantic-craft/koe/issues/966">issue 966: 三端签名构建与随心闪记真机口述、隔天重看要点及回听原话验收。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/issues/968">issue 968: 三端长录跨文件定位、改口与未决问题核对及同源录音盲评验收。</a></li>
 <li><a href="https://github.com/semantic-craft/koe/issues/915">issue 915: 实体录音豆三端连接、离线取回与跨设备日常使用滚动验收总单。</a></li>
-</ul><p>Next: 基于最新 v2.9.0 正式包在物理 iPhone/iPad 安装 TestFlight Build 24（App ID 6837671016）、在物理 Android 15/16 与 API 29–30 设备安装 Koe-2.9.0-android-arm64.apk，分别按 #966（随心闪记实机录音与原话核实）、#968（长录多主题、改口与同源盲评）及滚动真机验收总单 #915（收编原 #775/#777，配合 python3 scripts/koe-accept.py 只读核验）完成硬件与体验验收。</p></article>
+</ul><p>Next: 基于最新 v2.9.1 正式包在物理 iPhone/iPad 安装 TestFlight Build 25（App ID 6837671016）、在物理 Android 15/16 与 API 29–30 设备安装 Koe-2.9.1-android-arm64.apk，分别按 #966（随心闪记实机录音与原话核实）、#968（长录多主题、改口与同源盲评）及滚动真机验收总单 #915（收编原 #775/#777，配合 python3 scripts/koe-accept.py 只读核验）完成硬件与体验验收。</p></article>
 </section>
 <section id="contracts-and-diagnostics"><h2>三端契约、诊断与工程门禁</h2>
 <article id="host-contracts-v2"><h3>统一运行时目录与三端宿主契约</h3><span class="badge">done</span><p>Rust Runtime 按 8 个领域目录组织状态、处理与投影。macOS 渲染层为 KoeMacUI，iOS 复用无 UI 的 KoeAppleCore，Android 通过 JNI 接入同一 Host API。契约测试核对 Rust、C 头文件、Swift 和 Kotlin 的命令、事件、类型与字节上限。C ABI v2 共导出 19 个符号。</p><ul>
@@ -662,6 +669,7 @@
 </section>
 <section><h2>Open pull requests</h2><ul>
 </ul><h2>Recent releases</h2><ul>
+<li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.9.1">v2.9.1</a> 2026-12-25T14:21:48Z (draft: False, prerelease: False)</li>
 <li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.9.0">v2.9.0</a> 2026-12-24T17:49:23Z (draft: False, prerelease: False)</li>
 <li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.8.5">v2.8.5</a> 2026-12-19T00:48:41Z (draft: False, prerelease: False)</li>
 <li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.8.4">v2.8.4</a> 2026-12-18T08:23:24Z (draft: False, prerelease: False)</li>
@@ -671,5 +679,4 @@
 <li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.8.0">v2.8.0</a> 2026-12-10T01:08:19Z (draft: False, prerelease: False)</li>
 <li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.7.1">v2.7.1</a> 2026-11-22T04:31:37Z (draft: False, prerelease: False)</li>
 <li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.7.0">v2.7.0</a> 2026-11-21T11:26:50Z (draft: False, prerelease: False)</li>
-<li><a href="https://github.com/semantic-craft/koe/releases/tag/v2.6.0">v2.6.0</a> 2026-11-19T07:58:16Z (draft: False, prerelease: False)</li>
 </ul></section></html>
