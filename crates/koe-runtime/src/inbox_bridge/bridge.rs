@@ -1664,7 +1664,7 @@ mod tests {
         let _ = mobile.dispatch_json(
             &json!({
                 "type": "sync_app_metadata",
-                "version": "2.9.0",
+                "version": "2.9.1",
                 "build": "100",
                 "platform": "ios",
                 "hostDisplayName": "iPhone"

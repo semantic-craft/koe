@@ -157,7 +157,7 @@ fn check_app_update_detects_newer_semver_and_reconciles_when_bundle_metadata_adv
         &runtime.dispatch_json(
             &json!({
                 "type": "sync_app_metadata",
-                "version": "2.9.1",
+                "version": "2.9.2",
                 "build": "19",
                 "updateEndpoint": endpoint,
             })
@@ -167,7 +167,7 @@ fn check_app_update_detects_newer_semver_and_reconciles_when_bundle_metadata_adv
     )
     .expect("parse sync snapshot");
     assert!(sync_snap["error"].is_null());
-    assert_eq!(sync_snap["appUpdate"]["currentVersion"], "2.9.1");
+    assert_eq!(sync_snap["appUpdate"]["currentVersion"], "2.9.2");
     assert_eq!(sync_snap["appUpdate"]["currentBuild"], "19");
 
     let checking_snap: Value = serde_json::from_str(
@@ -226,7 +226,7 @@ fn check_app_update_detects_newer_semver_and_reconciles_when_bundle_metadata_adv
     assert!(raw_requests[0].contains("GET /repos/semantic-craft/koe/releases/latest HTTP/1.1"));
     assert!(raw_requests[0]
         .to_ascii_lowercase()
-        .contains("user-agent: koe/2.9.1"));
+        .contains("user-agent: koe/2.9.2"));
     assert!(!raw_requests[0]
         .to_ascii_lowercase()
         .contains("authorization:"));
