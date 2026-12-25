@@ -14,7 +14,7 @@ public struct ViewRequestGeneration {
 }
 
 @MainActor
-private struct HostSnapshotCore: Equatable, Sendable {
+private struct HostSnapshotCore: Equatable {
     var version: UInt32 = HostSnapshot.empty.version
     var generation: UInt64 = HostSnapshot.empty.generation
     var section: String = HostSnapshot.empty.section
