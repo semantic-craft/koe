@@ -1,6 +1,7 @@
 #!/usr/bin/env swift
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Darwin
 import Foundation
 
@@ -18,10 +19,13 @@ private let knownFlags: Set<String> = [
   "--help", "-h", "--json", "--id", "--label", "--role", "--scope",
   "--activate", "--pid", "--bundle-id", "--max-depth", "--submit",
   "--clear", "--timeout", "--interval", "--window-title",
+  "--prompt", "--check", "--open-settings", "--macos-perm-probe",
 ]
 
 private let usageText = """
 Usage:
+  scripts/mac-ax permissions [--json] [--prompt] [--check] [--open-settings]
+  scripts/mac-ax --macos-perm-probe <path.json> [--prompt]
   scripts/mac-ax dump [--json] [--id <id>] [--label <text>] [--role <role>]
                       [--scope window|sheet|menubar|all] [--max-depth <n>]
                       [--activate] [--pid <pid> | PID] [--bundle-id <id>]
@@ -48,12 +52,20 @@ Defaults:
 
 Notes:
   - Koe is never activated unless --activate is explicitly passed.
-  - AX commands (dump, press, type, wait) require macOS Accessibility permission.
+  - On macOS 27.3+, AX commands (dump, press, type, wait) require full
+    System & App Protection Override (系统与App保护覆盖) (`+ -> Recently Requested
+    -> Override System Protections`, or `macos-perm ensure`).
   - screenshot captures Koe's window via CGWindowListCopyWindowInfo + screencapture.
 """
 
-private enum Command: String { case dump, press, type, wait, screenshot }
+private enum Command: String { case dump, press, type, wait, screenshot, permissions }
 private enum Scope: String { case window, sheet, menubar, all }
+private enum AXPermissionState: String, Encodable {
+  case granted
+  case needsRestart = "needs_restart"
+  case limited
+  case denied
+}
 
 private struct CLIError: Error {
   let code: Int32
@@ -89,6 +101,9 @@ private struct Options {
   var interval = defaultIntervalSec
   var outputPath: String?
   var windowTitle: String?
+  var prompt = false
+  var check = false
+  var openSettings = false
 }
 
 private struct TargetApp {
@@ -176,6 +191,337 @@ private struct ScreenshotPayload: Encodable {
   let path: String, bytes: Int
 }
 
+private struct PermissionProbePayload: Encodable {
+  let schema = "macos-perm-probe-v1"
+  @ExplicitNull var bundle_id: String?
+  let ax_state: AXPermissionState
+  let process_trusted: Bool
+  let all_apps_trusted: Bool
+  let post_event_trusted: Bool
+  let screen_recording: Bool
+  let input_monitoring: Bool
+  let os_version: String
+  let pane_name: String
+  let settings_url: String
+  let fallback_settings_url: String
+  @ExplicitNull var remediation: String?
+}
+
+private struct PermissionsPayload: Encodable {
+  let ok: Bool
+  let command = "permissions"
+  let schema = "macos-perm-probe-v1"
+  @ExplicitNull var bundle_id: String?
+  let ax_state: AXPermissionState
+  let process_trusted: Bool
+  let all_apps_trusted: Bool
+  let post_event_trusted: Bool
+  let screen_recording: Bool
+  let input_monitoring: Bool
+  let os_version: String
+  let pane_name: String
+  let settings_url: String
+  let fallback_settings_url: String
+  let prompted: Bool
+  @ExplicitNull var remediation: String?
+}
+
+private struct PermissionEvaluation {
+  let bundleId: String?
+  let osVersion: OperatingSystemVersion
+  let axState: AXPermissionState
+  let processTrusted: Bool
+  let allAppsTrusted: Bool
+  let postEventTrusted: Bool
+  let screenRecording: Bool
+  let inputMonitoring: Bool
+  let prompted: Bool
+  let paneName: String
+  let settingsURL: String
+  let fallbackSettingsURL: String
+  let remediation: String?
+}
+
+private struct TestPermissionOverride {
+  var osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+  var processTrusted = false
+  var allAppsTrusted = false
+  var postEventTrusted = false
+  var screenRecording = false
+  var inputMonitoring = false
+  var bundleIdSpecified = false
+  var bundleId: String?
+}
+
+private let macos27PrivacyAccessibilityURL =
+  "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+private let legacyPrivacyAccessibilityURL =
+  "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+
+private func resolveAXCFStringSymbol(_ symbol: String, fallback: String) -> String {
+  let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+  guard let symAddr = dlsym(rtldDefault, symbol),
+        let rawCFString = symAddr.load(as: UnsafeRawPointer?.self) else {
+    return fallback
+  }
+  return Unmanaged<CFString>.fromOpaque(rawCFString).takeUnretainedValue() as String
+}
+
+private var axOptionPromptKey: String {
+  resolveAXCFStringSymbol("kAXTrustedCheckOptionPrompt", fallback: "AXTrustedCheckOptionPrompt")
+}
+
+private var axOptionTargetBundleIDKey: String {
+  resolveAXCFStringSymbol(
+    "kAXTrustedCheckOptionTargetBundleIdentifier",
+    fallback: "AXTrustedCheckOptionTargetBundleIdentifier"
+  )
+}
+
+private var axTargetAllApplicationsValue: String {
+  resolveAXCFStringSymbol("kAXTrustedCheckTargetAllApplications", fallback: "*")
+}
+
+private func isAtLeastMacOS27_3(_ version: OperatingSystemVersion) -> Bool {
+  version.majorVersion > 27 || (version.majorVersion == 27 && version.minorVersion >= 3)
+}
+
+private func formatOSVersion(_ version: OperatingSystemVersion) -> String {
+  "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+}
+
+private func axPermissionPaneName(for version: OperatingSystemVersion) -> String {
+  if isAtLeastMacOS27_3(version) {
+    return "System & App Protection Override (系统与App保护覆盖)"
+  }
+  if version.majorVersion == 27 {
+    return "Device Control and Data Access (设备控制与数据访问)"
+  }
+  return "Accessibility (辅助功能)"
+}
+
+private func axPermissionSettingsURL(for version: OperatingSystemVersion) -> String {
+  version.majorVersion >= 27 ? macos27PrivacyAccessibilityURL : legacyPrivacyAccessibilityURL
+}
+
+private func evaluateAXPermissionState(
+  osVersion: OperatingSystemVersion,
+  processTrusted: Bool,
+  allAppsTrusted: Bool,
+  postEventTrusted: Bool
+) -> AXPermissionState {
+  guard processTrusted else { return .denied }
+  guard isAtLeastMacOS27_3(osVersion) else { return .granted }
+  guard allAppsTrusted else { return .limited }
+  guard postEventTrusted else { return .needsRestart }
+  return .granted
+}
+
+private func buildAXRemediationMessage(
+  state: AXPermissionState,
+  osVersion: OperatingSystemVersion
+) -> String? {
+  let pane = axPermissionPaneName(for: osVersion)
+  let url = axPermissionSettingsURL(for: osVersion)
+  switch state {
+  case .granted:
+    return nil
+  case .needsRestart:
+    return "Full `Override System Protections` (`覆盖系统保护`) is already granted in "
+      + "System Settings -> Privacy & Security -> \(pane), but `CGPreflightPostEventAccess()` "
+      + "is still cached as false for this running session (ax_state=needs_restart). "
+      + "Do NOT remove the entry in System Settings; relaunch the responsible terminal or host app "
+      + "(or verify via `macos-perm ensure`) so event-posting access refreshes."
+  case .limited:
+    return "System & App Protection Override is restricted to a partial `Choose Apps` (`选取App`) grant "
+      + "(ax_state=limited). Open System Settings -> Privacy & Security -> \(pane) [\(url)] "
+      + "or run `macos-perm ensure`: select the responsible app and click `-` to remove the partial "
+      + "`Choose Apps` entry, then click `+` -> `Recently Requested` (`最近请求`) "
+      + "(or `Choose App…` / `选取App…` via `⌘⇧G`) -> click the left gray button "
+      + "`Override System Protections` (`覆盖系统保护`, NOT `Choose Apps` / `选取App`) -> "
+      + "click `OK` (`好`) on all 5 warning rows -> `Allow System & App Protection Override`."
+  case .denied:
+    if isAtLeastMacOS27_3(osVersion) {
+      return "System & App Protection Override permission is denied (ax_state=denied). "
+        + "Grant full access in System Settings -> Privacy & Security -> \(pane) [\(url)] "
+        + "or run `macos-perm ensure`: (1) click `+` -> select the responsible app under "
+        + "`Recently Requested` (`最近请求`), or click `Choose App…` (`选取App…`), press `⌘⇧G`, "
+        + "and paste its `.app` path; (2) click the left gray button `Override System Protections` "
+        + "(`覆盖系统保护`) — do NOT click the blue default `Choose Apps` (`选取App`); "
+        + "(3) click `OK` (`好`) on all 5 warning rows, click `Allow System & App Protection Override`, "
+        + "and authenticate."
+    }
+    return "\(pane) permission is denied (ax_state=denied). Grant access for the responsible "
+      + "terminal or host app in System Settings -> Privacy & Security -> \(pane) [\(url)] "
+      + "or run `macos-perm ensure`."
+  }
+}
+
+private func parseBoolToken(_ raw: String) -> Bool {
+  let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  return normalized == "1" || normalized == "true" || normalized == "yes"
+}
+
+private func parseOSVersionToken(_ raw: String) -> OperatingSystemVersion? {
+  let parts = raw.split(separator: ".", omittingEmptySubsequences: false)
+  guard !parts.isEmpty, parts.count <= 3,
+        let major = Int(parts[0]), major > 0 else { return nil }
+  let minor = parts.count >= 2 ? (Int(parts[1]) ?? 0) : 0
+  let patch = parts.count == 3 ? (Int(parts[2]) ?? 0) : 0
+  return OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: patch)
+}
+
+private func currentTestPermissionOverride() -> TestPermissionOverride? {
+  guard let raw = ProcessInfo.processInfo.environment["KOE_MAC_AX_TEST_PERM_OVERRIDE"],
+        !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    return nil
+  }
+  var parsed = TestPermissionOverride()
+  for pair in raw.split(separator: ",") {
+    let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+    guard kv.count == 2 else { continue }
+    let key = String(kv[0]).trimmingCharacters(in: .whitespacesAndNewlines)
+    let value = String(kv[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+    switch key {
+    case "os":
+      if let ver = parseOSVersionToken(value) { parsed.osVersion = ver }
+    case "process":
+      parsed.processTrusted = parseBoolToken(value)
+    case "all_apps":
+      parsed.allAppsTrusted = parseBoolToken(value)
+    case "post_event":
+      parsed.postEventTrusted = parseBoolToken(value)
+    case "screen":
+      parsed.screenRecording = parseBoolToken(value)
+    case "input":
+      parsed.inputMonitoring = parseBoolToken(value)
+    case "bundle_id":
+      parsed.bundleIdSpecified = true
+      parsed.bundleId = value.isEmpty ? nil : value
+    default:
+      break
+    }
+  }
+  return parsed
+}
+
+private func resolveCurrentBundleIdentifier(override: TestPermissionOverride?) -> String? {
+  if let override, override.bundleIdSpecified {
+    return override.bundleId
+  }
+  if let bundleId = Bundle.main.bundleIdentifier, !bundleId.isEmpty {
+    return bundleId
+  }
+  if let envBundleId = ProcessInfo.processInfo.environment["__CFBundleIdentifier"],
+     !envBundleId.isEmpty {
+    return envBundleId
+  }
+  return nil
+}
+
+@discardableResult
+private func registerInRecentlyRequested(osVersion: OperatingSystemVersion) -> Bool {
+  if currentTestPermissionOverride() != nil {
+    return false
+  }
+  let options: NSDictionary
+  if isAtLeastMacOS27_3(osVersion) {
+    options = [
+      axOptionTargetBundleIDKey: axTargetAllApplicationsValue,
+      axOptionPromptKey: true,
+    ]
+  } else {
+    options = [
+      axOptionPromptKey: true,
+    ]
+  }
+  return AXIsProcessTrustedWithOptions(options)
+}
+
+private func openAXPermissionSettings(osVersion: OperatingSystemVersion) {
+  _ = registerInRecentlyRequested(osVersion: osVersion)
+  if currentTestPermissionOverride() != nil {
+    return
+  }
+  let primary = axPermissionSettingsURL(for: osVersion)
+  if let primaryURL = URL(string: primary), NSWorkspace.shared.open(primaryURL) {
+    return
+  }
+  if let fallbackURL = URL(string: legacyPrivacyAccessibilityURL) {
+    _ = NSWorkspace.shared.open(fallbackURL)
+  }
+}
+
+private func evaluateCurrentPermissions(prompt: Bool) -> PermissionEvaluation {
+  let override = currentTestPermissionOverride()
+  let osVersion = override?.osVersion ?? ProcessInfo.processInfo.operatingSystemVersion
+  if prompt {
+    _ = registerInRecentlyRequested(osVersion: osVersion)
+  }
+
+  let processTrusted: Bool
+  let allAppsTrusted: Bool
+  let postEventTrusted: Bool
+  let screenRecording: Bool
+  let inputMonitoring: Bool
+
+  if let override {
+    processTrusted = override.processTrusted
+    if !processTrusted {
+      allAppsTrusted = false
+    } else if isAtLeastMacOS27_3(osVersion) {
+      allAppsTrusted = override.allAppsTrusted
+    } else {
+      allAppsTrusted = true
+    }
+    postEventTrusted = override.postEventTrusted
+    screenRecording = override.screenRecording
+    inputMonitoring = override.inputMonitoring
+  } else {
+    processTrusted = AXIsProcessTrusted()
+    if !processTrusted {
+      allAppsTrusted = false
+    } else if isAtLeastMacOS27_3(osVersion) {
+      let checkOptions: NSDictionary = [
+        axOptionTargetBundleIDKey: axTargetAllApplicationsValue,
+        axOptionPromptKey: false,
+      ]
+      allAppsTrusted = AXIsProcessTrustedWithOptions(checkOptions)
+    } else {
+      allAppsTrusted = true
+    }
+    postEventTrusted = CGPreflightPostEventAccess()
+    screenRecording = CGPreflightScreenCaptureAccess()
+    inputMonitoring = CGPreflightListenEventAccess()
+  }
+
+  let axState = evaluateAXPermissionState(
+    osVersion: osVersion,
+    processTrusted: processTrusted,
+    allAppsTrusted: allAppsTrusted,
+    postEventTrusted: postEventTrusted
+  )
+  let paneName = axPermissionPaneName(for: osVersion)
+  let settingsURL = axPermissionSettingsURL(for: osVersion)
+  let remediation = buildAXRemediationMessage(state: axState, osVersion: osVersion)
+
+  return PermissionEvaluation(
+    bundleId: resolveCurrentBundleIdentifier(override: override),
+    osVersion: osVersion,
+    axState: axState,
+    processTrusted: processTrusted,
+    allAppsTrusted: allAppsTrusted,
+    postEventTrusted: postEventTrusted,
+    screenRecording: screenRecording,
+    inputMonitoring: inputMonitoring,
+    prompted: prompt,
+    paneName: paneName,
+    settingsURL: settingsURL,
+    fallbackSettingsURL: legacyPrivacyAccessibilityURL,
+    remediation: remediation
+  )
+}
+
 private func usageErr(_ message: String, _ command: String? = nil) -> CLIError {
   CLIError(code: 2, message: message, command: command)
 }
@@ -239,7 +585,7 @@ private func parseOptions(_ rawArgs: [String]) throws -> Options? {
   }
 
   guard let cmdToken = args.first else {
-    throw usageErr("missing command; usage: mac-ax dump|press|type|wait|screenshot (use --help)")
+    throw usageErr("missing command; usage: mac-ax dump|press|type|wait|screenshot|permissions (use --help)")
   }
   args.removeFirst()
   guard let command = Command(rawValue: cmdToken) else { throw usageErr("unknown command: \(cmdToken)") }
@@ -298,6 +644,9 @@ private func parseOptions(_ rawArgs: [String]) throws -> Options? {
         opts.interval = try parsePositiveDouble(try nextValue(for: arg), flag: arg, command: cmd)
         intervalSet = true
       case "--window-title": opts.windowTitle = try nextValue(for: arg)
+      case "--prompt": opts.prompt = true
+      case "--check": opts.check = true
+      case "--open-settings": opts.openSettings = true
       default: throw usageErr("unknown option: \(arg)", cmd)
       }
     } else {
@@ -309,8 +658,17 @@ private func parseOptions(_ rawArgs: [String]) throws -> Options? {
   if command != .type && (opts.submit || opts.clear) { throw usageErr("--submit and --clear are only valid for type", cmd) }
   if command != .wait && (timeoutSet || intervalSet) { throw usageErr("--timeout and --interval are only valid for wait", cmd) }
   if command != .screenshot && opts.windowTitle != nil { throw usageErr("--window-title is only valid for screenshot", cmd) }
+  if command != .permissions && (opts.prompt || opts.check || opts.openSettings) {
+    throw usageErr("--prompt, --check, and --open-settings are only valid for permissions", cmd)
+  }
   if command == .screenshot && (opts.id != nil || opts.label != nil || opts.role != nil || scopeSet || maxDepthSet) {
     throw usageErr("--id, --label, --role, --scope, and --max-depth are not valid for screenshot", cmd)
+  }
+  if command == .permissions && (
+    opts.activate || opts.pid != nil || opts.explicitBundleId || opts.id != nil ||
+    opts.label != nil || opts.role != nil || scopeSet || maxDepthSet
+  ) {
+    throw usageErr("target and element selector flags are not valid for permissions", cmd)
   }
 
   func consumeTrailingPID(_ token: String) throws {
@@ -356,6 +714,11 @@ private func parseOptions(_ rawArgs: [String]) throws -> Options? {
       throw usageErr("screenshot requires exactly one output path (<path.png>)", cmd)
     }
     opts.outputPath = positionals[0]
+
+  case .permissions:
+    if !positionals.isEmpty {
+      throw usageErr("unexpected positional arguments for permissions", cmd)
+    }
   }
 
   return opts
@@ -378,12 +741,15 @@ private func allowedSystemRootSymlink(_ path: String) -> String? {
   return "/" + expected
 }
 
-private func validateScreenshotPath(_ rawPath: String) throws -> String {
+private func validateOutputFilePath(_ rawPath: String, label: String, command: Command?) throws -> String {
+  let makeErr: (String) -> CLIError = { msg in
+    CLIError(code: 1, message: msg, command: command?.rawValue)
+  }
   if rawPath.isEmpty || rawPath.hasSuffix("/") {
-    throw runtimeErr("invalid screenshot output path: \(rawPath)", .screenshot)
+    throw makeErr("invalid \(label) output path: \(rawPath)")
   }
   if rawPath.split(separator: "/").contains("..") {
-    throw runtimeErr("refusing to write screenshot with '..' path component: \(rawPath)", .screenshot)
+    throw makeErr("refusing to write \(label) with '..' path component: \(rawPath)")
   }
 
   let combined = rawPath.hasPrefix("/")
@@ -391,11 +757,11 @@ private func validateScreenshotPath(_ rawPath: String) throws -> String {
     : FileManager.default.currentDirectoryPath + "/" + rawPath
   let rawParts = combined.split(separator: "/").map(String.init)
   if rawParts.contains("..") {
-    throw runtimeErr("refusing to write screenshot with '..' path component: \(rawPath)", .screenshot)
+    throw makeErr("refusing to write \(label) with '..' path component: \(rawPath)")
   }
   let parts = rawParts.filter { !$0.isEmpty && $0 != "." }
   guard let leaf = parts.last, !leaf.isEmpty, leaf != ".", leaf != ".." else {
-    throw runtimeErr("invalid screenshot output path: \(rawPath)", .screenshot)
+    throw makeErr("invalid \(label) output path: \(rawPath)")
   }
 
   var canonicalParent = ""
@@ -403,22 +769,22 @@ private func validateScreenshotPath(_ rawPath: String) throws -> String {
     canonicalParent += "/" + part
     var st = stat()
     guard lstat(canonicalParent, &st) == 0 else {
-      throw runtimeErr("screenshot parent directory does not exist: \(canonicalParent)", .screenshot)
+      throw makeErr("\(label) parent directory does not exist: \(canonicalParent)")
     }
     let kind = st.st_mode & S_IFMT
     if kind == S_IFLNK {
       guard let systemTarget = allowedSystemRootSymlink(canonicalParent) else {
-        throw runtimeErr("refusing to write screenshot through symlink directory: \(canonicalParent)", .screenshot)
+        throw makeErr("refusing to write \(label) through symlink directory: \(canonicalParent)")
       }
       canonicalParent = systemTarget
       var targetStat = stat()
       guard lstat(canonicalParent, &targetStat) == 0, (targetStat.st_mode & S_IFMT) == S_IFDIR else {
-        throw runtimeErr("screenshot parent path is not a directory: \(canonicalParent)", .screenshot)
+        throw makeErr("\(label) parent path is not a directory: \(canonicalParent)")
       }
       continue
     }
     guard kind == S_IFDIR else {
-      throw runtimeErr("screenshot parent path is not a directory: \(canonicalParent)", .screenshot)
+      throw makeErr("\(label) parent path is not a directory: \(canonicalParent)")
     }
   }
 
@@ -426,13 +792,133 @@ private func validateScreenshotPath(_ rawPath: String) throws -> String {
   var targetStat = stat()
   if lstat(canonicalTarget, &targetStat) == 0 {
     let kind = targetStat.st_mode & S_IFMT
-    if kind == S_IFLNK { throw runtimeErr("refusing to write screenshot to symlink target: \(rawPath)", .screenshot) }
-    if kind == S_IFDIR { throw runtimeErr("screenshot output path is a directory: \(rawPath)", .screenshot) }
-    if kind != S_IFREG { throw runtimeErr("screenshot output path is not a regular file: \(rawPath)", .screenshot) }
+    if kind == S_IFLNK { throw makeErr("refusing to write \(label) to symlink target: \(rawPath)") }
+    if kind == S_IFDIR { throw makeErr("\(label) output path is a directory: \(rawPath)") }
+    if kind != S_IFREG { throw makeErr("\(label) output path is not a regular file: \(rawPath)") }
   } else if errno != ENOENT {
-    throw runtimeErr("cannot access screenshot output path '\(rawPath)': \(String(cString: strerror(errno)))", .screenshot)
+    throw makeErr("cannot access \(label) output path '\(rawPath)': \(String(cString: strerror(errno)))")
   }
   return canonicalTarget
+}
+
+private func validateScreenshotPath(_ rawPath: String) throws -> String {
+  try validateOutputFilePath(rawPath, label: "screenshot", command: .screenshot)
+}
+
+private func parsePermProbeArgs(_ rawArgs: [String]) throws -> (outputPath: String, prompt: Bool)? {
+  let hasProbeFlag = rawArgs.prefix(while: { $0 != "--" }).contains {
+    $0 == "--macos-perm-probe" || $0.hasPrefix("--macos-perm-probe=")
+  }
+  guard hasProbeFlag else { return nil }
+  if hasFlagBeforeSeparator("--help", in: rawArgs) || hasFlagBeforeSeparator("-h", in: rawArgs) {
+    return nil
+  }
+
+  var outputPath: String?
+  var prompt = false
+  var i = 0
+  while i < rawArgs.count {
+    let arg = rawArgs[i]
+    if arg == "--macos-perm-probe" {
+      if outputPath != nil {
+        throw usageErr("duplicate --macos-perm-probe option")
+      }
+      guard i + 1 < rawArgs.count else {
+        throw usageErr("missing value for --macos-perm-probe")
+      }
+      let val = rawArgs[i + 1]
+      if val.isEmpty || knownFlags.contains(val) {
+        throw usageErr("missing value for --macos-perm-probe")
+      }
+      outputPath = val
+      i += 2
+      continue
+    }
+    if arg.hasPrefix("--macos-perm-probe=") {
+      if outputPath != nil {
+        throw usageErr("duplicate --macos-perm-probe option")
+      }
+      let val = String(arg.dropFirst("--macos-perm-probe=".count))
+      if val.isEmpty {
+        throw usageErr("missing value for --macos-perm-probe")
+      }
+      outputPath = val
+      i += 1
+      continue
+    }
+    switch arg {
+    case "--prompt":
+      prompt = true
+    case "--json":
+      break
+    default:
+      if !arg.hasPrefix("-psn_") {
+        throw usageErr("unexpected argument with --macos-perm-probe: \(arg)")
+      }
+    }
+    i += 1
+  }
+
+  guard let resolved = outputPath else {
+    throw usageErr("missing value for --macos-perm-probe")
+  }
+  return (outputPath: resolved, prompt: prompt)
+}
+
+private func runPermProbe(rawOutputPath: String, prompt: Bool) throws {
+  let outputPath = try validateOutputFilePath(rawOutputPath, label: "probe", command: nil)
+  let eval = evaluateCurrentPermissions(prompt: prompt)
+  let payload = PermissionProbePayload(
+    bundle_id: eval.bundleId,
+    ax_state: eval.axState,
+    process_trusted: eval.processTrusted,
+    all_apps_trusted: eval.allAppsTrusted,
+    post_event_trusted: eval.postEventTrusted,
+    screen_recording: eval.screenRecording,
+    input_monitoring: eval.inputMonitoring,
+    os_version: formatOSVersion(eval.osVersion),
+    pane_name: eval.paneName,
+    settings_url: eval.settingsURL,
+    fallback_settings_url: eval.fallbackSettingsURL,
+    remediation: eval.remediation
+  )
+  let encoder = JSONEncoder()
+  encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+  let encoded = try encoder.encode(payload)
+  var outputData = encoded
+  outputData.append(0x0A)
+  try outputData.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
+}
+
+private func runPermissions(options: Options) {
+  let shouldPrompt = options.prompt || options.openSettings
+  let eval = evaluateCurrentPermissions(prompt: shouldPrompt)
+  if options.openSettings {
+    openAXPermissionSettings(osVersion: eval.osVersion)
+  }
+  let payload = PermissionsPayload(
+    ok: eval.axState == .granted,
+    bundle_id: eval.bundleId,
+    ax_state: eval.axState,
+    process_trusted: eval.processTrusted,
+    all_apps_trusted: eval.allAppsTrusted,
+    post_event_trusted: eval.postEventTrusted,
+    screen_recording: eval.screenRecording,
+    input_monitoring: eval.inputMonitoring,
+    os_version: formatOSVersion(eval.osVersion),
+    pane_name: eval.paneName,
+    settings_url: eval.settingsURL,
+    fallback_settings_url: eval.fallbackSettingsURL,
+    prompted: shouldPrompt,
+    remediation: eval.remediation
+  )
+  emitJSON(payload, to: .standardOutput)
+  if let remediation = eval.remediation {
+    writeLine(remediation, to: .standardError)
+  }
+  if options.check && eval.axState != .granted {
+    exit(1)
+  }
 }
 
 private func resolveTargetApp(_ options: Options) throws -> TargetApp {
@@ -932,30 +1418,43 @@ private func main() {
   let earlyJson = hasFlagBeforeSeparator("--json", in: rawArgs)
 
   do {
+    if let probeReq = try parsePermProbeArgs(rawArgs) {
+      try runPermProbe(rawOutputPath: probeReq.outputPath, prompt: probeReq.prompt)
+      exit(0)
+    }
+
     guard let options = try parseOptions(rawArgs) else {
       writeLine(usageText, to: .standardOutput)
       exit(0)
     }
 
-    if options.command == .screenshot {
-      _ = try validateScreenshotPath(options.outputPath ?? "")
-    }
-    let target = try resolveTargetApp(options)
-    if options.activate, let app = target.runningApp {
-      app.activate()
-      Thread.sleep(forTimeInterval: activationSettleSec)
+    if options.command == .permissions {
+      runPermissions(options: options)
+      return
     }
 
     if options.command == .screenshot {
+      _ = try validateScreenshotPath(options.outputPath ?? "")
+      let target = try resolveTargetApp(options)
+      if options.activate, let app = target.runningApp {
+        app.activate()
+        Thread.sleep(forTimeInterval: activationSettleSec)
+      }
       try runScreenshot(target: target, rawOutputPath: options.outputPath ?? "", options: options)
       return
     }
 
-    guard AXIsProcessTrusted() else {
-      throw runtimeErr(
-        "this process has no Accessibility permission (System Settings -> Privacy & Security -> Accessibility)",
-        options.command
-      )
+    let perm = evaluateCurrentPermissions(prompt: false)
+    guard perm.axState == .granted else {
+      let message = perm.remediation
+        ?? "System & App Protection Override / Accessibility permission is not granted (ax_state=\(perm.axState.rawValue))"
+      throw runtimeErr(message, options.command)
+    }
+
+    let target = try resolveTargetApp(options)
+    if options.activate, let app = target.runningApp {
+      app.activate()
+      Thread.sleep(forTimeInterval: activationSettleSec)
     }
     let appElement = AXUIElementCreateApplication(target.pid)
 
@@ -964,7 +1463,7 @@ private func main() {
     case .press: try runPress(app: appElement, target: target, options: options)
     case .type: try runType(app: appElement, target: target, options: options)
     case .wait: try runWait(app: appElement, target: target, options: options)
-    case .screenshot: break
+    case .screenshot, .permissions: break
     }
   } catch let err as CLIError {
     emitError(err, json: earlyJson)
