@@ -20,15 +20,17 @@ pub use migration::{ImportedSummary, MigrationReceipt};
 mod capture;
 mod record;
 pub use capture::CaptureLaneRecord;
-pub use record::{PersistedProductRecord, RestoredProductRecord, TranscriptFinal};
+pub use record::{
+    MAX_SPEAKER_NAME_CHARS, MinutesFreshness, PersistedProductRecord, RestoredProductRecord,
+    TranscriptFinal, sanitize_speaker_lossy,
+};
 mod capture_timeline;
 pub use capture_timeline::{place_capture_span, CaptureSpan};
 mod state;
 pub use state::PersistedWorkspaceState;
 mod transcript_edit;
 pub use transcript_edit::{
-    MAX_SEGMENT_TEXT_CHARS, MAX_SPEAKER_NAME_CHARS, MinutesFreshness, SpeakerName, SpeakerSummary,
-    TranscriptEditReceipt, sanitize_speaker_lossy,
+    MAX_SEGMENT_TEXT_CHARS, SpeakerName, SpeakerSummary, TranscriptEditReceipt,
 };
 mod trash;
 pub use trash::PurgeReceipt;
@@ -51,6 +53,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::context::{AskSession, ScoringMode, WorkspaceSearchIndex};
+pub use crate::domain::SourceRef;
 use crate::domain::{RecordingAggregate, SegmentId};
 
 /// Stable recording identity independent of selection and file names.
@@ -138,15 +141,6 @@ pub(super) fn normalize_project(project: Option<&str>) -> Result<Option<String>,
         )));
     }
     Ok(Some(clean.to_string()))
-}
-
-/// A source in exactly one recording's utterance spine.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct SourceRef {
-    /// Owning recording.
-    pub record_id: String,
-    /// Stable utterance identifier inside that recording.
-    pub segment_id: SegmentId,
 }
 
 /// Resolved evidence suitable for display and source navigation.

@@ -3,10 +3,33 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
+use koe_engine::domain::UtteranceSegment;
 use koe_engine::product::{ProductRecord, RecordMode, RecordOrigin};
 use serde::{Deserialize, Serialize};
 
-use super::{RecordChange, RecordHeader, StoreError};
+use super::{RecordHeader, StoreError};
+
+pub(super) struct RecordChange<'a> {
+    pub(super) id: &'a str,
+    pub(super) old: Option<&'a ProductRecord>,
+    pub(super) new: Option<(&'a ProductRecord, u64)>,
+}
+
+fn segment_changed(a: &UtteranceSegment, b: &UtteranceSegment) -> bool {
+    a.start_ms != b.start_ms || a.end_ms != b.end_ms || a.text != b.text || a.speaker != b.speaker
+}
+
+pub(super) fn has_correction(change: &RecordChange<'_>) -> bool {
+    let Some((old, (new, _))) = change.old.zip(change.new) else {
+        return false;
+    };
+    old.content_revision != new.content_revision
+        && old
+            .aggregate
+            .spine
+            .iter()
+            .any(|a| new.aggregate.spine.get(a.id).is_none_or(|b| segment_changed(a, b)))
+}
 
 /// One slice, with both the source and the playable file time base.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -141,6 +164,10 @@ fn source(
 }
 
 impl VoiceNotes {
+    pub(super) fn is_empty(&self) -> bool {
+        self.notes.is_empty()
+    }
+
     // Each physical hit beyond the first can displace one other result.
     pub(super) fn extra_members(&self) -> usize {
         self.by_record.len().saturating_sub(self.notes.len())
@@ -267,7 +294,7 @@ impl VoiceNotes {
                     && !incoming.as_ref().is_some_and(|id| {
                         staged[id].members.iter().any(|m| m.record_id == change.id)
                     })
-                    && super::sqlite::voice_history::has_correction(change)
+                    && has_correction(change)
                 {
                     let single = VoiceNoteMembers::single(record);
                     if self.by_batch.contains_key(&single.batch_id)

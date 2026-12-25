@@ -38,8 +38,8 @@ const OGG_PAGE_HEADER_BYTES: usize = 27;
 const MAX_OGG_SEGMENTS: usize = 255;
 const MAX_OGG_PACKET_BYTES: usize = 4 * 1024 * 1024;
 
-const fn build_ogg_crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_ogg_crc_tables() -> [[u32; 256]; 4] {
+    let mut tables = [[0u32; 256]; 4];
     let mut i = 0usize;
     while i < 256 {
         let mut crc = (i as u32) << 24;
@@ -52,19 +52,39 @@ const fn build_ogg_crc_table() -> [u32; 256] {
             }
             bit += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 4 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev << 8) ^ tables[0][(prev >> 24) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-/// Compile-time 256-entry lookup table for non-reflected Ogg CRC-32 (`0x04C11DB7`).
-const OGG_CRC_TABLE: [u32; 256] = build_ogg_crc_table();
+/// Compile-time Slicing-by-4 lookup tables for non-reflected Ogg CRC-32 (`0x04C11DB7`).
+const OGG_CRC_TABLES: [[u32; 256]; 4] = build_ogg_crc_tables();
 
+#[inline(always)]
 fn ogg_crc_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &byte in data {
+    let (chunks, rem) = data.as_chunks::<4>();
+    for &chunk in chunks {
+        let w = u32::from_be_bytes(chunk);
+        let c = crc ^ w;
+        crc = OGG_CRC_TABLES[3][(c >> 24) as usize]
+            ^ OGG_CRC_TABLES[2][((c >> 16) & 0xFF) as usize]
+            ^ OGG_CRC_TABLES[1][((c >> 8) & 0xFF) as usize]
+            ^ OGG_CRC_TABLES[0][(c & 0xFF) as usize];
+    }
+    for &byte in rem {
         let idx = ((crc >> 24) ^ u32::from(byte)) as usize;
-        crc = (crc << 8) ^ OGG_CRC_TABLE[idx];
+        crc = (crc << 8) ^ OGG_CRC_TABLES[0][idx];
     }
     crc
 }
@@ -829,6 +849,7 @@ impl OggOpus {
     /// assert_eq!(OggOpus::ogg_crc(b"OggS"), 0x5FB0_A94F);
     /// assert_eq!(OggOpus::ogg_crc(b""), 0);
     /// ```
+    #[inline]
     #[must_use]
     pub fn ogg_crc(data: &[u8]) -> u32 {
         ogg_crc_update(0, data)
@@ -836,10 +857,20 @@ impl OggOpus {
 
     /// Muxes concatenated 160-byte Opus frames into a complete Ogg Opus byte buffer
     /// using pre-sized single-buffer allocation and table-driven CRC-32.
+    #[inline]
     #[must_use]
     pub fn mux_raw_frames(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        Self::mux_raw_frames_into(raw, &mut out);
+        out
+    }
+
+    /// Muxes concatenated 160-byte Opus frames into `out`, reusing its capacity.
+    #[inline]
+    pub fn mux_raw_frames_into(raw: &[u8], out: &mut Vec<u8>) {
+        out.clear();
         if raw.is_empty() {
-            return Vec::new();
+            return;
         }
         let num_frames = if raw.len() >= FRAME_SIZE {
             raw.len().div_ceil(FRAME_SIZE)
@@ -848,14 +879,14 @@ impl OggOpus {
         };
         let num_audio_pages = num_frames.div_ceil(FRAMES_PER_PAGE);
         let estimated_cap = 128 + num_audio_pages * 80 + raw.len();
-        let mut out = Vec::with_capacity(estimated_cap);
+        out.reserve(estimated_cap);
 
         let head = Self::opus_head(1, SAMPLE_RATE);
         let tags = Self::opus_tags();
         let mut seq = 0u32;
 
         Self::append_page(
-            &mut out,
+            out,
             &[&head],
             OggPageSpec {
                 serial: OGG_SERIAL,
@@ -867,7 +898,7 @@ impl OggOpus {
         );
         seq += 1;
         Self::append_page(
-            &mut out,
+            out,
             &[&tags],
             OggPageSpec {
                 serial: OGG_SERIAL,
@@ -884,7 +915,7 @@ impl OggOpus {
             let trimmed = Self::trim_trailing_zeros(raw);
             granule += SAMPLES_PER_FRAME;
             Self::append_page(
-                &mut out,
+                out,
                 &[trimmed],
                 OggPageSpec {
                     serial: OGG_SERIAL,
@@ -894,7 +925,7 @@ impl OggOpus {
                     eos: true,
                 },
             );
-            return out;
+            return;
         }
 
         let mut offset = 0usize;
@@ -910,7 +941,7 @@ impl OggOpus {
             granule += SAMPLES_PER_FRAME * (count as u64);
             let eos = offset >= raw.len();
             Self::append_page(
-                &mut out,
+                out,
                 &packets[..count],
                 OggPageSpec {
                     serial: OGG_SERIAL,
@@ -922,7 +953,6 @@ impl OggOpus {
             );
             seq += 1;
         }
-        out
     }
 
     fn opus_head(channels: u8, sample_rate: u32) -> [u8; 19] {

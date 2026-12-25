@@ -4,6 +4,8 @@
 mod support;
 #[path = "suites/runtime/ble_protocol_regressions.rs"]
 mod ble_protocol_regressions;
+#[path = "suites/runtime/extreme_opt_regression.rs"]
+mod extreme_opt_regression;
 #[path = "suites/runtime/flight_recorder_replay.rs"]
 mod flight_recorder_replay;
 #[path = "suites/runtime/fs_fault_injection.rs"]

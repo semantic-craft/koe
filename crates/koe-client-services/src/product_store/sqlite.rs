@@ -18,27 +18,22 @@ use koe_engine::product::{
     SourcedItem, sanitize_speaker_lossy,
 };
 use rusqlite::{
-    params, Connection, ErrorCode, OpenFlags, OptionalExtension, Row, Transaction,
-    TransactionBehavior,
+    params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
 use serde::{Deserialize, Serialize};
 
 use super::codec;
+use super::error::{invalid, map_open_error, map_write_error, StoreError};
 use super::header::{preview_text, PersistedRecordHeader, RecordHeader, RecordMinutesSummary};
 use super::sqlite_fts;
-use super::{StoreError, VoiceNoteMembers, VoiceNotes};
+use super::voice_notes::RecordChange;
+use super::{VoiceNoteMembers, VoiceNotes};
 
 pub(super) mod voice_edition;
 pub(super) mod voice_history;
 
 pub(super) const SCHEMA_VERSION: i64 = 2;
 pub(super) const MIGRATION_COMPLETE: &str = "complete";
-
-pub(super) struct RecordChange<'a> {
-    pub(super) id: &'a str,
-    pub(super) old: Option<&'a ProductRecord>,
-    pub(super) new: Option<(&'a ProductRecord, u64)>,
-}
 
 // Each non-NULL note payload carries its own JSON format version. Neither
 // that version nor input_version is the SQLite workspace schema version.
@@ -241,7 +236,7 @@ impl SqliteBackend {
         let conn = Connection::open_with_flags(&open_path, flags).map_err(map_open_error)?;
         repair_db_family_permissions(&open_path)?;
         conn.execute_batch(
-            "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
+            "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4096;",
         )
         .map_err(map_open_error)?;
         Ok(Self {
@@ -266,13 +261,50 @@ impl SqliteBackend {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let conn = Connection::open_with_flags(&open_path, flags).map_err(map_open_error)?;
         conn.execute_batch(
-            "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;",
+            "PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4096;",
         )
         .map_err(map_open_error)?;
         Ok(Self {
             conn,
             fts_self_heal_count: AtomicU64::new(0),
             fts_maintenance_ready: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn create_in_memory_readonly(
+        workspace: &ProductWorkspace,
+    ) -> Result<Self, StoreError> {
+        let mut conn = Connection::open_in_memory().map_err(map_open_error)?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -4096;",
+        )
+        .map_err(map_open_error)?;
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_open_error)?;
+            tx.execute_batch(SCHEMA_SQL).map_err(map_open_error)?;
+            tx.execute_batch(CREATE_VOICE_NOTES).map_err(map_open_error)?;
+            write_workspace_meta(&tx, workspace, true)?;
+            for (id, record) in workspace.records() {
+                let version = workspace.record_version(id).unwrap_or(0);
+                upsert_record_row(&tx, id, record, version)?;
+                insert_all_segments_and_fts(&tx, id, record)?;
+                if let Some(minutes) = record.aggregate.minutes.as_ref() {
+                    upsert_record_minutes(&tx, id, minutes)?;
+                }
+            }
+            for item in workspace.items().values() {
+                upsert_item(&tx, item)?;
+            }
+            tx.commit().map_err(map_open_error)?;
+        }
+        conn.execute_batch("PRAGMA query_only = ON;")
+            .map_err(map_open_error)?;
+        Ok(Self {
+            conn,
+            fts_self_heal_count: AtomicU64::new(0),
+            fts_maintenance_ready: AtomicBool::new(true),
         })
     }
 
@@ -426,6 +458,19 @@ impl SqliteBackend {
     pub(super) fn load_headers_and_meta(
         &self,
     ) -> Result<(ProductWorkspace, BTreeMap<String, RecordHeader>), StoreError> {
+        self.load_headers_and_meta_inner(true)
+    }
+
+    pub(super) fn load_headers_and_meta_fast(
+        &self,
+    ) -> Result<(ProductWorkspace, BTreeMap<String, RecordHeader>), StoreError> {
+        self.load_headers_and_meta_inner(false)
+    }
+
+    fn load_headers_and_meta_inner(
+        &self,
+        verify_strict: bool,
+    ) -> Result<(ProductWorkspace, BTreeMap<String, RecordHeader>), StoreError> {
         let meta_row = read_meta_row(&self.conn)?;
         let (headers, max_record_attempt) = load_headers(&self.conn)?;
         let items = load_items(&self.conn)?;
@@ -448,24 +493,26 @@ impl SqliteBackend {
             |id| headers.get(id).map(|h| (h.is_live(), h.segment_count())),
             max_record_attempt,
         )?;
-        verify_structural_counts(&self.conn, &headers)?;
-        let expected_titles = headers
-            .values()
-            .filter(|h| h.is_live() && h.segment_count() > 0)
-            .count();
-        let expected_segments: usize = headers
-            .values()
-            .filter(|h| h.is_live())
-            .map(RecordHeader::segment_count)
-            .sum();
-        if !sqlite_fts::check_fts_health(&self.conn, expected_titles, expected_segments)? {
-            sqlite_fts::rebuild_fts_indexes_savepoint(
-                &self.conn,
-                expected_titles,
-                expected_segments,
-            )?;
-            self.fts_self_heal_count
-                .fetch_add(1, AtomicOrdering::Relaxed);
+        if verify_strict {
+            verify_structural_counts(&self.conn, &headers)?;
+            let expected_titles = headers
+                .values()
+                .filter(|h| h.is_live() && h.segment_count() > 0)
+                .count();
+            let expected_segments: usize = headers
+                .values()
+                .filter(|h| h.is_live())
+                .map(RecordHeader::segment_count)
+                .sum();
+            if !sqlite_fts::check_fts_health(&self.conn, expected_titles, expected_segments)? {
+                sqlite_fts::rebuild_fts_indexes_savepoint(
+                    &self.conn,
+                    expected_titles,
+                    expected_segments,
+                )?;
+                self.fts_self_heal_count
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+            }
         }
         Ok((meta, headers))
     }
@@ -559,6 +606,30 @@ impl SqliteBackend {
         Ok(row.map(|(text, start_ms)| (text, sql_to_u64(start_ms))))
     }
 
+    pub(super) fn load_segment_evidence_batch(
+        &self,
+        refs: &[(&str, SegmentId)],
+    ) -> Result<Vec<Option<(String, u64)>>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT text, start_ms FROM record_segments \
+                 WHERE record_id = ?1 AND segment_id = ?2",
+            )
+            .map_err(map_open_error)?;
+        let mut out = Vec::with_capacity(refs.len());
+        for &(record_id, segment_id) in refs {
+            let row: Option<(String, i64)> = stmt
+                .query_row(params![record_id, i64::from(segment_id.ordinal())], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()
+                .map_err(map_open_error)?;
+            out.push(row.map(|(text, start_ms)| (text, sql_to_u64(start_ms))));
+        }
+        Ok(out)
+    }
+
     pub(super) fn load_first_segment(
         &self,
         record_id: &str,
@@ -602,6 +673,121 @@ impl SqliteBackend {
             parsed.overview.trim().to_owned(),
             parsed.decisions.map_or(0, |d| d.len()),
         )))
+    }
+
+    pub(super) fn load_all_minutes_summaries(
+        &self,
+    ) -> Result<HashMap<String, RecordMinutesSummary>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT record_id, minutes_json FROM record_minutes")
+            .map_err(map_open_error)?;
+        let mut rows = stmt.query([]).map_err(map_open_error)?;
+        let mut out = HashMap::new();
+        while let Some(row) = rows.next().map_err(map_open_error)? {
+            let id: String = row.get(0).map_err(map_open_error)?;
+            let json: String = row.get(1).map_err(map_open_error)?;
+            let parsed: MinutesSummaryJson =
+                serde_json::from_str(&json).map_err(|e| invalid(e.to_string()))?;
+            out.insert(
+                id,
+                RecordMinutesSummary::new(
+                    parsed.title.trim().to_owned(),
+                    parsed.overview.trim().to_owned(),
+                    parsed.decisions.map_or(0, |d| d.len()),
+                ),
+            );
+        }
+        Ok(out)
+    }
+
+    pub(super) fn load_all_minutes_summaries_lenient(
+        &self,
+    ) -> Result<HashMap<String, Option<RecordMinutesSummary>>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT record_id, minutes_json FROM record_minutes")
+            .map_err(map_open_error)?;
+        let mut rows = stmt.query([]).map_err(map_open_error)?;
+        let mut out = HashMap::new();
+        while let Some(row) = rows.next().map_err(map_open_error)? {
+            let id: String = row.get(0).map_err(map_open_error)?;
+            let json: String = row.get(1).map_err(map_open_error)?;
+            let parsed = serde_json::from_str::<MinutesSummaryJson>(&json)
+                .ok()
+                .map(|p| {
+                    RecordMinutesSummary::new(
+                        p.title.trim().to_owned(),
+                        p.overview.trim().to_owned(),
+                        p.decisions.map_or(0, |d| d.len()),
+                    )
+                });
+            out.insert(id, parsed);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn read_voice_note_input_version(&self, note_id: &str) -> Result<u64, StoreError> {
+        let raw: i64 = self
+            .conn
+            .prepare_cached("SELECT input_version FROM voice_notes WHERE note_id=?1")
+            .map_err(map_write_error)?
+            .query_row([note_id], |r| r.get(0))
+            .map_err(map_write_error)?;
+        u64::try_from(raw).map_err(|_| invalid("invalid voice note publication"))
+    }
+
+    pub(super) fn read_voice_note_progress_json(
+        &self,
+        note_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.conn
+            .prepare_cached("SELECT progress_json FROM voice_notes WHERE note_id=?1")
+            .map_err(map_write_error)?
+            .query_row([note_id], |r| r.get(0))
+            .map_err(map_write_error)
+    }
+
+    pub(super) fn read_voice_note_summary(
+        &self,
+        note_id: &str,
+    ) -> Result<Option<voice_edition::VoiceNoteSummary>, StoreError> {
+        self.conn
+            .prepare_cached(
+                "SELECT json_extract(edition_json,'$.version'),
+                        json_extract(edition_json,'$.minutes.title'),
+                        json_extract(edition_json,'$.minutes.overview')
+                 FROM voice_notes WHERE note_id=?1",
+            )
+            .map_err(map_write_error)?
+            .query_row([note_id], |r| {
+                if r.get::<_, Option<i64>>(0)? != Some(1) {
+                    return Ok(None);
+                }
+                Ok(Some(voice_edition::VoiceNoteSummary {
+                    title: r.get(1)?,
+                    overview: r.get(2)?,
+                }))
+            })
+            .map_err(map_write_error)
+    }
+
+    pub(super) fn read_voice_note_edition_json(
+        &self,
+        note_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.conn
+            .prepare_cached("SELECT edition_json FROM voice_notes WHERE note_id=?1")
+            .map_err(map_write_error)?
+            .query_row([note_id], |r| r.get(0))
+            .map_err(map_write_error)
+    }
+
+    pub(super) fn read_voice_note_manual_json(
+        &self,
+        note_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        voice_history::read_manual_json(&self.conn, note_id)
     }
 
     pub(super) fn load_voice_notes(
@@ -708,7 +894,7 @@ impl SqliteBackend {
         }
 
         for note in notes {
-            voice_edition::search::withdraw(&tx, &note.note_id)?;
+            sqlite_fts::edition_search::withdraw(&tx, &note.note_id)?;
             if note.members.is_empty() {
                 tx.execute(
                     "DELETE FROM voice_notes WHERE note_id = ?1",
@@ -751,8 +937,9 @@ impl SqliteBackend {
         filter: &SearchFilter,
         limit: usize,
         notes: &super::VoiceNotes,
+        readonly: bool,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
-        self.search_hits_inner(query, filter, limit, notes, false)
+        self.search_hits_inner(query, filter, limit, notes, false, readonly)
     }
 
     pub(super) fn search_hits_grouped_filtered(
@@ -761,8 +948,9 @@ impl SqliteBackend {
         filter: &SearchFilter,
         limit: usize,
         notes: &super::VoiceNotes,
+        readonly: bool,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
-        self.search_hits_inner(query, filter, limit, notes, true)
+        self.search_hits_inner(query, filter, limit, notes, true, readonly)
     }
 
     fn search_hits_inner(
@@ -772,14 +960,18 @@ impl SqliteBackend {
         limit: usize,
         notes: &super::VoiceNotes,
         grouped: bool,
+        readonly: bool,
     ) -> Result<Vec<WorkspaceSearchHit>, StoreError> {
         sqlite_fts::search_hits_two_stage(
             &self.conn,
             query,
             filter,
-            limit,
             notes,
-            grouped,
+            sqlite_fts::FtsSearchOptions {
+                limit,
+                grouped,
+                readonly,
+            },
             || {
                 self.fts_self_heal_count
                     .fetch_add(1, AtomicOrdering::Relaxed);
@@ -794,7 +986,8 @@ fn apply_rw_pragmas(conn: &Connection) -> rusqlite::Result<()> {
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
-         PRAGMA temp_store = MEMORY;",
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -4096;",
     )
 }
 
@@ -1066,25 +1259,10 @@ fn insert_title_fts(tx: &Transaction<'_>, record_id: &str, title: &str) -> Resul
 
 fn update_title_fts(tx: &Connection, id: &str, title: &str) -> Result<(), StoreError> {
     // Renaming is independent of publication and must retain an existing edition.
-    replace_title_fts(tx, id, title, None)?;
+    sqlite_fts::replace_title_fts(tx, id, title, None)?;
     if tx.table_exists(None, "voice_notes").map_err(map_write_error)? {
-        voice_edition::search::reindex_after_rename(tx, id)?;
+        sqlite_fts::edition_search::reindex_after_rename(tx, id)?;
     }
-    Ok(())
-}
-
-fn replace_title_fts(
-    tx: &Connection,
-    id: &str,
-    title: &str,
-    edition: Option<&str>,
-) -> Result<(), StoreError> {
-    tx.execute(
-        "UPDATE record_title_fts SET record_id=?1, title=?2
-         WHERE rowid=(SELECT rowid FROM records WHERE id=?1)",
-        params![id, sqlite_fts::title_tokens(title, edition)],
-    )
-    .map_err(map_write_error)?;
     Ok(())
 }
 
@@ -1676,20 +1854,20 @@ fn verify_structural_counts(
     conn: &Connection,
     headers: &BTreeMap<String, RecordHeader>,
 ) -> Result<(), StoreError> {
-    let minutes_mismatch: i64 = conn
+    let (minutes_mismatch, actual_minutes, actual_segments): (i64, i64, i64) = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM records r LEFT JOIN record_minutes m ON m.record_id = r.id WHERE (r.minutes_revision IS NOT NULL) != (m.record_id IS NOT NULL))",
+            "SELECT \
+                EXISTS(SELECT 1 FROM records r LEFT JOIN record_minutes m ON m.record_id = r.id WHERE (r.minutes_revision IS NOT NULL) != (m.record_id IS NOT NULL)), \
+                (SELECT COUNT(*) FROM record_minutes), \
+                (SELECT COUNT(*) FROM record_segments NOT INDEXED)",
             [],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(map_open_error)?;
     if minutes_mismatch != 0 {
         return Err(invalid("record_minutes presence mismatch"));
     }
     let expected_minutes = headers.values().filter(|h| h.has_minutes()).count();
-    let actual_minutes: i64 = conn
-        .query_row("SELECT COUNT(*) FROM record_minutes", [], |row| row.get(0))
-        .map_err(map_open_error)?;
     if usize::try_from(actual_minutes).ok() != Some(expected_minutes) {
         return Err(invalid("record_minutes presence mismatch"));
     }
@@ -1697,11 +1875,6 @@ fn verify_structural_counts(
         .values()
         .try_fold(0usize, |acc, h| acc.checked_add(h.segment_count()))
         .ok_or_else(|| invalid("record_segments count mismatch"))?;
-    let actual_segments: i64 = conn
-        .query_row("SELECT COUNT(*) FROM record_segments NOT INDEXED", [], |row| {
-            row.get(0)
-        })
-        .map_err(map_open_error)?;
     if usize::try_from(actual_segments).ok() != Some(expected_segments) {
         return Err(invalid("record_segments count mismatch"));
     }
@@ -1854,29 +2027,4 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
     os.into()
-}
-
-fn map_open_error(err: rusqlite::Error) -> StoreError {
-    if let rusqlite::Error::SqliteFailure(ffi_err, _) = &err {
-        if matches!(
-            ffi_err.code,
-            ErrorCode::CannotOpen
-                | ErrorCode::PermissionDenied
-                | ErrorCode::SystemIoFailure
-                | ErrorCode::DiskFull
-                | ErrorCode::DatabaseBusy
-                | ErrorCode::DatabaseLocked
-        ) {
-            return StoreError::Io(io::Error::other(err));
-        }
-    }
-    StoreError::InvalidData(err.to_string())
-}
-
-fn map_write_error(err: rusqlite::Error) -> StoreError {
-    StoreError::Io(io::Error::other(err))
-}
-
-fn invalid(message: impl Into<String>) -> StoreError {
-    StoreError::InvalidData(message.into())
 }

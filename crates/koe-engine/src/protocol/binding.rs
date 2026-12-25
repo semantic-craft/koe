@@ -4,10 +4,10 @@
 
 use core::fmt;
 
-use crate::commands::RxCmd;
 use crate::crypto::DeviceCrypto;
-use crate::frame::{read_u16_le, DecodedPacket, FrameReassembler, ProtocolFrame, TX_MAGIC};
-use crate::protocol::wifi::decode_hex_bytes;
+use crate::frame::{
+    decode_hex_bytes, read_u16_le, DecodedPacket, FrameReassembler, ProtocolFrame, RxCmd, TX_MAGIC,
+};
 
 /// Maximum UTF-8 byte length for a D3200 binding `account_id` (leaves room for 4-byte timestamp in a u8 length prefix).
 pub const MAX_BINDING_ACCOUNT_ID_BYTES: usize = 250;

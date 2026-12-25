@@ -23,11 +23,11 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             lastSyncedAppMetadata = nil
             lastObservedHardwareGeneration = 0
             lastTick = nil
-            bluetoothBridge.store = store
-            files.store = store
-            playback.store = store
-            capture.store = store
-            localTranscription.store = store
+            _bluetoothBridge?.store = store
+            _files?.store = store
+            _playback?.store = store
+            _capture?.store = store
+            _localTranscription?.store = store
             store?.onSnapshotChanged = { [weak self] snapshot in
                 guard let self else { return }
                 self.applyLifecycle(device: snapshot.device, lifecycle: snapshot.lifecycle)
@@ -54,34 +54,74 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
                     replacing: oldValue,
                     onlyUnboundWindows: oldValue == nil
                 )
-                syncAppMetadataIfNeeded()
-                audioInputMonitor.start { [weak self] in
-                    self?.syncAudioInputsIfNeeded()
-                }
-                syncAudioInputsIfNeeded(force: true)
-                store.reconcileMenuSlicesIfNeeded()
-                inboxSyncBridge.syncDirectoryWatcher(snapshot: store.settings.inboxSync, store: store)
-                applyLifecycle(device: store.device, lifecycle: store.lifecycle)
-                syncStatusItemIconFromStore()
-                if isWakeupSchedulerActive {
-                    attachWakeupScheduler(to: store)
+                if store.handle != 0 {
+                    activateOpenedStore(store, asyncStartup: false)
                 }
             } else {
                 inboxSyncBridge.stop()
                 KoeWindowPresenter.unbind(store: oldValue)
-                audioInputMonitor.stop()
+                _audioInputMonitor?.stop()
                 syncStatusItemIcon(snapshot: nil)
             }
         }
     }
-    lazy var djiHardware = DjiHardwareHost(store: { [weak self] in self?.store })
-    public let bluetoothBridge: BluetoothBridge
-    let files: NativeFileActions
-    let playback: NativePlayback
-    private let audioInputMonitor: CoreAudioInputMonitor
+    private var _djiHardware: DjiHardwareHost?
+    var djiHardware: DjiHardwareHost {
+        if let existing = _djiHardware { return existing }
+        let created = DjiHardwareHost(store: { [weak self] in self?.store })
+        _djiHardware = created
+        return created
+    }
+    private var _bluetoothBridge: BluetoothBridge?
+    public var bluetoothBridge: BluetoothBridge {
+        if let existing = _bluetoothBridge { return existing }
+        let created = BluetoothBridge()
+        _bluetoothBridge = created
+        created.store = store
+        return created
+    }
+    private var _files: NativeFileActions?
+    var files: NativeFileActions {
+        if let existing = _files { return existing }
+        let created = NativeFileActions()
+        _files = created
+        created.store = store
+        return created
+    }
+    private var _playback: NativePlayback?
+    var playback: NativePlayback {
+        if let existing = _playback { return existing }
+        let created = NativePlayback()
+        _playback = created
+        created.store = store
+        return created
+    }
+    private var _audioInputMonitor: CoreAudioInputMonitor?
+    private var audioInputMonitor: CoreAudioInputMonitor {
+        if let existing = _audioInputMonitor { return existing }
+        let created = CoreAudioInputMonitor()
+        _audioInputMonitor = created
+        return created
+    }
     private let defaultInputsProvider: () -> [MicrophoneInput]
-    let capture: NativeCapture
-    let localTranscription: NativeLocalTranscription
+    private let usesSystemInputsProvider: Bool
+    private let usesDeferredOpenOnLaunch: Bool
+    private var _capture: NativeCapture?
+    var capture: NativeCapture {
+        if let existing = _capture { return existing }
+        let created = NativeCapture(source: NativeAudioSource(), systemSource: NativeSystemAudioSource())
+        _capture = created
+        created.store = store
+        return created
+    }
+    private var _localTranscription: NativeLocalTranscription?
+    var localTranscription: NativeLocalTranscription {
+        if let existing = _localTranscription { return existing }
+        let created = NativeLocalTranscription()
+        _localTranscription = created
+        created.store = store
+        return created
+    }
     private let makeDefaultStore: @MainActor () -> HostSessionStore
     private var lastSyncedInputs: [HostAudioInputDescriptor]?
     private var lastSyncedAppMetadata: (version: String, build: String)?
@@ -102,21 +142,27 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     var isTicking = false
 
     public override convenience init() {
-        self.init(playback: NativePlayback())
+        self.init(
+            playback: nil,
+            usesSystemInputsProvider: true,
+            usesDeferredOpenOnLaunch: true
+        )
     }
 
     convenience init(makeDefaultStore: @escaping @MainActor () -> HostSessionStore) {
-        self.init(playback: NativePlayback(), makeDefaultStore: makeDefaultStore)
+        self.init(playback: nil, makeDefaultStore: makeDefaultStore)
     }
 
     init(
-        playback: NativePlayback,
+        playback: NativePlayback? = nil,
         capture: NativeCapture? = nil,
-        localTranscription: NativeLocalTranscription = NativeLocalTranscription(),
-        bluetoothBridge: BluetoothBridge = BluetoothBridge(),
-        files: NativeFileActions = NativeFileActions(),
-        audioInputMonitor: CoreAudioInputMonitor = CoreAudioInputMonitor(),
+        localTranscription: NativeLocalTranscription? = nil,
+        bluetoothBridge: BluetoothBridge? = nil,
+        files: NativeFileActions? = nil,
+        audioInputMonitor: CoreAudioInputMonitor? = nil,
         defaultInputsProvider: @escaping () -> [MicrophoneInput] = NativeAudioSource.inputs,
+        usesSystemInputsProvider: Bool = false,
+        usesDeferredOpenOnLaunch: Bool = false,
         workspaceNotificationCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
         distributedNotificationCenter: NotificationCenter = DistributedNotificationCenter.default(),
         defaultNotificationCenter: NotificationCenter = .default,
@@ -124,13 +170,15 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         screenLockGraceSeconds: TimeInterval = 120,
         makeDefaultStore: @escaping @MainActor () -> HostSessionStore = { KoeAppDelegate.createDefaultStore() }
     ) {
-        self.bluetoothBridge = bluetoothBridge
-        self.files = files
-        self.playback = playback
-        self.capture = capture ?? NativeCapture(source: NativeAudioSource(), systemSource: NativeSystemAudioSource())
-        self.localTranscription = localTranscription
-        self.audioInputMonitor = audioInputMonitor
+        self._bluetoothBridge = bluetoothBridge
+        self._files = files
+        self._playback = playback
+        self._capture = capture
+        self._localTranscription = localTranscription
+        self._audioInputMonitor = audioInputMonitor
         self.defaultInputsProvider = defaultInputsProvider
+        self.usesSystemInputsProvider = usesSystemInputsProvider
+        self.usesDeferredOpenOnLaunch = usesDeferredOpenOnLaunch
         self.workspaceNotificationCenter = workspaceNotificationCenter
         self.distributedNotificationCenter = distributedNotificationCenter
         self.defaultNotificationCenter = defaultNotificationCenter
@@ -149,10 +197,11 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         Self.removeWorkspaceObservers(dayChangedObserverBox, from: defaultNotificationCenter)
     }
 
-    private static func createDefaultStore() -> HostSessionStore {
+    private static func createDefaultStore(deferInitialOpen: Bool = false) -> HostSessionStore {
         HostSessionStore(
             workspacePath: KoeMainEntry.workspacePath,
-            credentials: NativeCredentials(workspaceOverride: KoeMainEntry.workspacePath != nil)
+            credentials: NativeCredentials(workspaceOverride: KoeMainEntry.workspacePath != nil),
+            deferInitialOpen: deferInitialOpen
         )
     }
 
@@ -177,20 +226,60 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     var lastTick: TimeInterval?
 
     public func applicationWillFinishLaunching(_ notification: Notification) {
+        if store == nil, usesDeferredOpenOnLaunch {
+            let deferred = Self.createDefaultStore(deferInitialOpen: true)
+            store = deferred
+            deferred.openSessionAsync { [weak self, weak deferred] opened in
+                guard let self, let deferred, self.store === deferred, opened else { return }
+                self.activateOpenedStore(deferred, asyncStartup: true)
+                self.startPostLaunchHardware()
+            }
+            return
+        }
         _ = ensureSessionStore()
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
-        _ = ensureSessionStore()
-        bluetoothBridge.activateHost()
-        djiHardware.start()
+        if store == nil {
+            _ = ensureSessionStore()
+        }
         // Only customize the menu bar. The Dock selects AppIcon at the current scale and appearance.
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.menu = buildStatusMenu()
         statusItem = item
         syncStatusItemIconFromStore()
-        startWakeupScheduler()
         KoeWindowPresenter.presentPrimaryWorkspaceWindow()
+        if store?.handle != 0 {
+            startPostLaunchHardware()
+        }
+    }
+
+    private func activateOpenedStore(_ openedStore: HostSessionStore, asyncStartup: Bool) {
+        syncAppMetadataIfNeeded(useAsync: asyncStartup)
+        audioInputMonitor.start { [weak self] in
+            self?.syncAudioInputsIfNeededAsync()
+        }
+        if asyncStartup {
+            syncAudioInputsIfNeededAsync(force: true)
+        } else {
+            syncAudioInputsIfNeeded(force: true)
+        }
+        openedStore.reconcileMenuSlicesIfNeeded()
+        inboxSyncBridge.syncDirectoryWatcher(snapshot: openedStore.settings.inboxSync, store: openedStore)
+        applyLifecycle(device: openedStore.device, lifecycle: openedStore.lifecycle)
+        syncStatusItemIconFromStore()
+        if isWakeupSchedulerActive {
+            attachWakeupScheduler(to: openedStore)
+        }
+    }
+
+    private func startPostLaunchHardware() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.bluetoothBridge.activateHost()
+            self.djiHardware.start()
+            self.startWakeupScheduler()
+        }
     }
 
     public func syncAudioInputsIfNeeded(
@@ -215,7 +304,59 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         store.send(.syncAudioInputs(inputs: descriptors))
     }
 
-    public func syncAppMetadataIfNeeded(infoDictionary: [String: Any]? = Bundle.main.infoDictionary) {
+    private func syncAudioInputsIfNeededAsync(force: Bool = false) {
+        guard let store, store.handle != 0 else { return }
+        let observedGeneration = audioInputMonitor.currentChangeGeneration
+        if !force, lastSyncedInputs != nil, observedGeneration == lastObservedHardwareGeneration {
+            return
+        }
+        lastObservedHardwareGeneration = observedGeneration
+        let applyDescriptors: @MainActor @Sendable ([HostAudioInputDescriptor]) -> Void = { [weak self, weak store] descriptors in
+            guard let self, let store, self.store === store, store.handle != 0 else { return }
+            let existing = HostAudioInputDescriptor.normalized(
+                store.captureStudio.studio.inputs.map {
+                    HostAudioInputDescriptor(id: $0.id, name: $0.name, transport: $0.transport, isDefault: $0.isDefault)
+                }
+            )
+            let changedFromRuntime = existing != descriptors
+            guard changedFromRuntime else {
+                self.lastSyncedInputs = descriptors
+                return
+            }
+            guard force || self.lastSyncedInputs != descriptors else {
+                self.lastSyncedInputs = descriptors
+                return
+            }
+            self.lastSyncedInputs = descriptors
+            store.sendAsync(.syncAudioInputs(inputs: descriptors))
+        }
+        if usesSystemInputsProvider {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let descriptors = HostAudioInputDescriptor.normalized(
+                    NativeAudioSource.inputs().map {
+                        HostAudioInputDescriptor(id: $0.id, name: $0.name, transport: $0.transport, isDefault: $0.isDefault)
+                    }
+                )
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        applyDescriptors(descriptors)
+                    }
+                }
+            }
+        } else {
+            let descriptors = HostAudioInputDescriptor.normalized(
+                defaultInputsProvider().map {
+                    HostAudioInputDescriptor(id: $0.id, name: $0.name, transport: $0.transport, isDefault: $0.isDefault)
+                }
+            )
+            applyDescriptors(descriptors)
+        }
+    }
+
+    public func syncAppMetadataIfNeeded(
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary,
+        useAsync: Bool = false
+    ) {
         guard let store, store.handle != 0, let infoDictionary else { return }
         guard let rawVersion = (infoDictionary["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -236,7 +377,11 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         guard rawVersion != current.currentVersion || effectiveBuild != current.currentBuild else {
             return
         }
-        store.send(.syncAppMetadata(version: rawVersion, build: effectiveBuild))
+        if useAsync {
+            store.sendAsync(.syncAppMetadata(version: rawVersion, build: effectiveBuild))
+        } else {
+            store.send(.syncAppMetadata(version: rawVersion, build: effectiveBuild))
+        }
     }
 
     #if DEBUG
@@ -350,8 +495,12 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
     private func applyLifecycle(device: DeviceSnapshot, lifecycle current: LifecycleSnapshot?) {
         bluetoothBridge.syncWithRuntimeDevice(device)
         bluetoothBridge.flushOutboundFrames()
-        playback.tick()
-        capture.apply()
+        if _playback != nil || store?.playback.recordId != nil {
+            playback.tick()
+        }
+        if _capture != nil || store?.hasActiveMicrophone == true {
+            capture.apply()
+        }
         localTranscription.apply()
         lifecycle.apply(current)
         quitPanel?.update(current)
@@ -376,13 +525,13 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         Self.removeWorkspaceObservers(workspaceObserverBox, from: workspaceNotificationCenter)
         Self.removeWorkspaceObservers(distributedObserverBox, from: distributedNotificationCenter)
         Self.removeWorkspaceObservers(dayChangedObserverBox, from: defaultNotificationCenter)
-        audioInputMonitor.stop()
-        capture.shutdown()
-        playback.stop()
-        bluetoothBridge.shutdown()
-        djiHardware.stop()
+        _audioInputMonitor?.stop()
+        _capture?.shutdown()
+        _playback?.stop()
+        _bluetoothBridge?.shutdown()
+        _djiHardware?.stop()
         lifecycle.shutdown()
-        localTranscription.shutdown()
+        _localTranscription?.shutdown()
         inboxSyncBridge.stop()
         store?.shutdown()
     }
@@ -428,7 +577,8 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         pendingUnlockSystemWake = false
         handleHostWake()
         if let store {
-            inboxSyncBridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store, forcePoll: true)
+            store.reconcileMenuSlicesIfNeeded()
+            inboxSyncBridge.syncDirectoryWatcher(snapshot: store.settings.inboxSync, store: store, forcePoll: true)
         }
     }
 
@@ -458,13 +608,15 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
             pendingUnlockSystemWake = false
             djiHardware.didWake()
             if let store {
-                inboxSyncBridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store, forcePoll: true)
+                store.reconcileMenuSlicesIfNeeded()
+                inboxSyncBridge.syncDirectoryWatcher(snapshot: store.settings.inboxSync, store: store, forcePoll: true)
             }
             if isWakeupSchedulerActive {
                 tick()
             }
         } else if let store {
-            inboxSyncBridge.syncDirectoryWatcher(snapshot: store.snapshot.inboxSync, store: store)
+            store.reconcileMenuSlicesIfNeeded()
+            inboxSyncBridge.syncDirectoryWatcher(snapshot: store.settings.inboxSync, store: store)
         }
     }
 
@@ -601,7 +753,8 @@ public final class KoeAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelega
         bluetoothBridge.requestScan()
     }
     @objc private func scanFromMenu() {
-        guard store?.snapshot.device.transferPhase != "reconnecting" else { return }
+        store?.reconcileMenuSlicesIfNeeded()
+        guard store?.device.transferPhase != "reconnecting" else { return }
         prepareManualScan()
         bluetoothBridge.startScanningIfPoweredOn(initiatedByUser: true)
         KoeWindowPresenter.presentPrimaryWorkspaceWindow()

@@ -39,6 +39,7 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("CoreBluetooth"),
                 .linkedFramework("SwiftUI"),
+                .unsafeFlags(["-Xlinker", "-dead_strip", "-Xlinker", "-S"], .when(configuration: .release)),
             ]
         ),
         .testTarget(

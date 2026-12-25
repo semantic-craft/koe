@@ -221,26 +221,30 @@ pub(crate) fn run_benchmark(soa_fast_path: bool) -> Result<(), String> {
         let csum = ProtocolFrame::checksum(&rx_stream[start_idx..]);
         rx_stream.push(csum);
     }
-    let decoded_pkts = ProtocolFrame::process_buffer(&mut rx_stream);
+    let mut decoded_packets = 0usize;
+    ProtocolFrame::process_buffer_with(&mut rx_stream, |_| {
+        decoded_packets += 1;
+    });
 
     let session_key = DeviceCrypto::hkdf_sha256(&ikm, &[1, 2, 3], &[1, 2, 3], 32);
-    let (decrypted_len, ogg_bytes) = if soa_fast_path {
-        let stream_dec =
-            AesCtrStreamDecrypt::new(&session_key, &nonce).ok_or("invalid AES-CTR key")?;
+    let stream_dec =
+        AesCtrStreamDecrypt::new(&session_key, &nonce).ok_or("invalid AES-CTR key")?;
+    let mut ogg_bytes = Vec::new();
+    let decrypted_len = if soa_fast_path {
         let mut decrypted = raw_encrypted;
         stream_dec.decrypt_contiguous_in_place(&mut decrypted, 0);
-        let ogg = OggOpus::mux_raw_frames(&decrypted);
-        (decrypted.len(), ogg)
+        OggOpus::mux_raw_frames_into(&decrypted, &mut ogg_bytes);
+        decrypted.len()
     } else {
         let mut decrypted = Vec::with_capacity(NUM_CHUNKS * 160);
+        let mut chunk_buf = Vec::with_capacity(160);
         for seq in 0..NUM_CHUNKS {
-            let stream_dec =
-                AesCtrStreamDecrypt::new(&session_key, &nonce).ok_or("invalid AES-CTR key")?;
             let slice = &raw_encrypted[seq * 160..(seq + 1) * 160];
-            decrypted.extend_from_slice(&stream_dec.decrypt_chunk(slice, seq as u32));
+            stream_dec.decrypt_chunk_into(slice, seq as u32, &mut chunk_buf);
+            decrypted.extend_from_slice(&chunk_buf);
         }
-        let ogg = OggOpus::mux_raw_frames(&decrypted);
-        (decrypted.len(), ogg)
+        OggOpus::mux_raw_frames_into(&decrypted, &mut ogg_bytes);
+        decrypted.len()
     };
     let wav_hdr = OpusWave::wav_header((NUM_CHUNKS * 960 * 2) as u32);
 
@@ -249,7 +253,7 @@ pub(crate) fn run_benchmark(soa_fast_path: bool) -> Result<(), String> {
     println!(
         "{{\"wall_time_ms\":{:.3},\"decoded_packets\":{},\"tx_csum_acc\":{},\"decrypted_bytes\":{},\"ogg_bytes\":{},\"ogg_fnv\":\"{}\",\"wav_hdr_len\":{}}}",
         elapsed_ms,
-        decoded_pkts.len(),
+        decoded_packets,
         rx_checksum_acc,
         decrypted_len,
         ogg_bytes.len(),

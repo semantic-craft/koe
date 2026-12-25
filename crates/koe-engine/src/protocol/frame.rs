@@ -39,19 +39,28 @@ impl ProtocolFrame {
     /// assert_eq!(frame.len(), 10);
     /// assert!(ProtocolFrame::verify_checksum(&frame));
     /// ```
+    #[inline]
     #[must_use]
     pub fn encode(cmd_type: u8, cmd_id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        Self::encode_into(cmd_type, cmd_id, payload, &mut out);
+        out
+    }
+
+    /// Encodes a host-to-device command frame directly into `out`, reusing its allocation.
+    #[inline]
+    pub fn encode_into(cmd_type: u8, cmd_id: u8, payload: &[u8], out: &mut Vec<u8>) {
+        out.clear();
         let body_len = 5 + 2 + 2 + payload.len() + 1;
-        let mut out = Vec::with_capacity(body_len);
+        out.reserve(body_len);
         out.extend_from_slice(&TX_MAGIC);
         out.push(cmd_type);
         out.push(cmd_id);
         out.push((body_len & 0xFF) as u8);
         out.push(((body_len >> 8) & 0xFF) as u8);
         out.extend_from_slice(payload);
-        let csum = Self::checksum(&out);
+        let csum = Self::checksum(out);
         out.push(csum);
-        out
     }
 
     /// Computes the 8-bit wrapping sum over `data`.
@@ -63,17 +72,15 @@ impl ProtocolFrame {
     ///
     /// assert_eq!(ProtocolFrame::checksum(&[0x10, 0x20, 0xD5]), 0x05);
     /// ```
+    #[inline(always)]
     #[must_use]
     pub fn checksum(data: &[u8]) -> u8 {
-        let mut sum: u8 = 0;
-        for &b in data {
-            sum = sum.wrapping_add(b);
-        }
-        sum
+        data.iter().copied().fold(0u8, u8::wrapping_add)
     }
 
     /// Verifies that `packet` has at least 2 bytes and its final byte matches
     /// the additive checksum of the preceding slice without allocating.
+    #[inline(always)]
     #[must_use]
     pub fn verify_checksum(packet: &[u8]) -> bool {
         if packet.len() < 2 {
@@ -84,6 +91,7 @@ impl ProtocolFrame {
     }
 
     /// Checks whether `data[offset..]` starts with the 4-byte `RX_MAGIC` header.
+    #[inline(always)]
     #[must_use]
     pub fn is_rx_header(data: &[u8], offset: usize) -> bool {
         data.len() >= offset.saturating_add(4) && data[offset..offset + 4] == RX_MAGIC
@@ -108,17 +116,36 @@ impl ProtocolFrame {
     /// assert!(packets[0].is_success());
     /// assert!(buf.is_empty());
     /// ```
+    #[inline]
     pub fn process_buffer(buffer: &mut Vec<u8>) -> Vec<DecodedPacket> {
-        let mut results = Vec::new();
+        let cap = if buffer.len() >= 10 {
+            (buffer.len() / 32).min(1024)
+        } else {
+            0
+        };
+        let mut results = Vec::with_capacity(cap);
+        Self::process_buffer_with(buffer, |slice| {
+            results.push(DecodedPacket::from_bytes(slice));
+        });
+        results
+    }
+
+    /// Scans `buffer` for complete RX packets, invokes `on_packet` with each verified
+    /// packet slice without allocating per-packet buffers, and drains consumed bytes.
+    #[inline]
+    pub fn process_buffer_with(buffer: &mut Vec<u8>, mut on_packet: impl FnMut(&[u8])) {
         let mut i = 0usize;
         while i + RX_MAGIC.len() <= buffer.len() {
-            let mut found: Option<usize> = None;
-            let limit = buffer.len() - RX_MAGIC.len();
-            for j in i..=limit {
-                if Self::is_rx_header(buffer, j) {
-                    found = Some(j);
+            let search = &buffer[i..=buffer.len() - RX_MAGIC.len()];
+            let mut offset = 0usize;
+            let mut found = None;
+            while let Some(rel) = search[offset..].iter().position(|&b| b == RX_MAGIC[0]) {
+                let candidate = i + offset + rel;
+                if Self::is_rx_header(buffer, candidate) {
+                    found = Some(candidate);
                     break;
                 }
+                offset += rel + 1;
             }
             let Some(header_pos) = found else {
                 i = buffer.len().saturating_sub(RX_MAGIC.len() - 1);
@@ -138,14 +165,13 @@ impl ProtocolFrame {
             }
             let slice = &buffer[i..i + total_len];
             if Self::verify_checksum(slice) {
-                results.push(DecodedPacket::from_bytes(slice));
+                on_packet(slice);
             }
             i += total_len;
         }
         if i > 0 && i <= buffer.len() {
             buffer.drain(0..i);
         }
-        results
     }
 }
 
@@ -318,6 +344,151 @@ pub fn to_hex(bytes: &[u8]) -> String {
         out.push(lo);
     }
     out
+}
+
+/// Durable disk `fsync` custody receipt required before hardware file deletion (`0x1A/0x10`),
+/// modeled after `BasedHardware/omi` `PENDANT_RING_CUSTODY.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustodyReceipt {
+    /// D3200 hardware file identifier (`file_id`).
+    pub file_id: u32,
+    /// Verified `.opus` byte count flushed to local storage.
+    pub byte_count: u32,
+    /// Lowercase 64-character hex SHA-256 digest of the persisted `.opus` container.
+    pub sha256_hex: String,
+    /// Unix epoch timestamp (seconds) when `fsync` completed.
+    pub fsynced_at_epoch_sec: u64,
+}
+
+/// Verified disk `fsync` custody proof authorizing D3200 `0x1A/0x10` hardware deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedCustodyReceipt(CustodyReceipt);
+
+impl CustodyReceipt {
+    /// Validates `file_id != 0`, `byte_count > 0`, and 64-character hex SHA-256 format.
+    #[must_use]
+    pub fn verify(self) -> Option<VerifiedCustodyReceipt> {
+        if self.file_id == 0
+            || self.byte_count == 0
+            || !crate::hash::is_valid_sha256_hex(&self.sha256_hex)
+        {
+            return None;
+        }
+        Some(VerifiedCustodyReceipt(self))
+    }
+}
+
+impl VerifiedCustodyReceipt {
+    /// Returns the verified D3200 hardware file identifier.
+    #[must_use]
+    pub const fn file_id(&self) -> u32 {
+        self.0.file_id
+    }
+
+    /// Returns the verified `.opus` byte count flushed to local storage.
+    #[must_use]
+    pub const fn byte_count(&self) -> usize {
+        self.0.byte_count as usize
+    }
+
+    /// Returns the validated 64-character hex SHA-256 digest.
+    #[must_use]
+    pub fn sha256_hex(&self) -> &str {
+        &self.0.sha256_hex
+    }
+
+    /// Borrows the underlying validated [`CustodyReceipt`].
+    #[must_use]
+    pub const fn receipt(&self) -> &CustodyReceipt {
+        &self.0
+    }
+}
+
+/// Known RX command types and identifiers used for packet dispatch.
+pub struct RxCmd;
+
+impl RxCmd {
+    /// Device info command family (`0x01`).
+    pub const DEVICE_INFO_TYPE: u8 = 0x01;
+    /// Device info report (`0x01`).
+    pub const DEVICE_INFO_ID: u8 = 0x01;
+    /// Device RTC time synchronization command/response (`0xA6`).
+    pub const SYNC_TIME_ID: u8 = 0xA6;
+
+    /// Audio control command family (`0x18`).
+    pub const AUDIO_TYPE: u8 = 0x18;
+    /// Realtime recording status / start notification id (`0x81`).
+    pub const AUDIO_REALTIME_START_ID: u8 = 0x81;
+    /// Start/pause recording command id (`0x82`).
+    pub const AUDIO_CONTROL_ID: u8 = 0x82;
+
+    /// Primary file transport command family (`0x1A`).
+    pub const TRANSPORT_TYPE: u8 = 0x1A;
+    /// Alternate file transport command family with end timestamps (`0x1B`).
+    pub const TRANSPORT_TYPE_ALT: u8 = 0x1B;
+    /// Legacy offline file list response (`0x01`).
+    pub const FILE_LIST_LEGACY_ID: u8 = 0x01;
+    /// Wi-Fi SoftAP close command (`0x02`).
+    pub const WIFI_CLOSE_ID: u8 = 0x02;
+    /// Wi-Fi SoftAP open/config command and IP/port response (`0x05`).
+    pub const WIFI_CONFIG_ID: u8 = 0x05;
+    /// Realtime recording status notification (`0x06`).
+    pub const RECORD_STATUS_ID: u8 = 0x06;
+    /// File stream header (`0x07`).
+    pub const FILE_HEAD_ID: u8 = 0x07;
+    /// Encrypted Opus audio slice (`0x08`).
+    pub const FILE_SLICE_ID: u8 = 0x08;
+    /// File transfer completed notification (`0x0A`).
+    pub const FILE_DONE_ID: u8 = 0x0A;
+    /// File list page response without explicit page tag (`0x0D`).
+    pub const FILE_LIST_NO_END_ID: u8 = 0x0D;
+    /// File list page response (`0x0E`).
+    pub const FILE_LIST_ID: u8 = 0x0E;
+    /// File deletion response (`0x10`).
+    pub const DELETE_ID: u8 = 0x10;
+    /// Marked audio slice notification (`0x12`).
+    pub const FILE_SLICE_MARK_ID: u8 = 0x12;
+
+    /// Encryption handshake command family (`0x2E`).
+    pub const ENCRYPT_TYPE: u8 = 0x2E;
+    /// Encryption ECDH handshake id (`0x01`).
+    pub const ENCRYPT_HANDSHAKE_ID: u8 = 0x01;
+
+    /// Device binding and `03.56+` authentication command family (`0x0B`).
+    pub const BINDING_TYPE: u8 = 0x0B;
+    /// Binding account string command id (`0x03`).
+    pub const BINDING_ACCOUNT_ID: u8 = 0x03;
+    /// Binding key registration command id (`0x87`).
+    pub const BINDING_KEY_ID: u8 = 0x87;
+    /// Device-side binding confirmation response id (`0x88`).
+    pub const BINDING_CONFIRM_ID: u8 = 0x88;
+    /// Per-connection binding-key authentication command/response id (`0x8B`).
+    pub const BINDING_AUTH_ID: u8 = 0x8B;
+}
+
+#[inline]
+pub(crate) fn decode_hex_bytes(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let mut high: Option<u8> = None;
+    for byte in text.bytes() {
+        if byte.is_ascii_whitespace() || byte == b':' {
+            continue;
+        }
+        let val = match byte {
+            b'0'..=b'9' => byte - b'0',
+            b'a'..=b'f' => byte - b'a' + 10,
+            b'A'..=b'F' => byte - b'A' + 10,
+            _ => return None,
+        };
+        match high.take() {
+            None => high = Some(val),
+            Some(hi) => out.push((hi << 4) | val),
+        }
+    }
+    if high.is_some() {
+        return None;
+    }
+    Some(out)
 }
 
 #[cfg(test)]

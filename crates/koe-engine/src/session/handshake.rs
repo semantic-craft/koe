@@ -118,18 +118,6 @@ impl TransportSession {
         self.time_synced_in_connection = false;
     }
 
-    pub(super) fn flush_active_offline_staging_checkpoint(&self) {
-        if !self.active_is_realtime {
-            if let (Some(fid), Some(staging)) = (self.active_file_id, self.offline_staging()) {
-                let _ = staging.flush_checkpoint(
-                    fid,
-                    self.transfer.expected_wire_bytes,
-                    &self.marks_ms,
-                );
-            }
-        }
-    }
-
     pub(super) fn maybe_emit_sync_time(
         &mut self,
         now_epoch_sec: u64,

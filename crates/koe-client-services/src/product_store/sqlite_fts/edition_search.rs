@@ -7,12 +7,36 @@ use koe_engine::context::tokenize_for_index;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-use super::{decode, malformed, map_write_error, StoreError};
+use super::super::error::{invalid, map_write_error, StoreError};
+use super::super::voice_notes::VoiceNotes;
+use super::{replace_title_fts, MAX_INDEXED_TITLE_CHARS};
 
-pub(in crate::product_store::sqlite) fn withdraw(
-    tx: &Connection,
-    note_id: &str,
-) -> Result<(), StoreError> {
+fn malformed() -> StoreError {
+    invalid("invalid voice note publication")
+}
+
+fn decode(raw: &str) -> Result<Value, StoreError> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| malformed())?;
+    if value["version"] != 1 {
+        return Err(malformed());
+    }
+    Ok(value)
+}
+
+pub(in crate::product_store) fn title_tokens(title: &str, edition: Option<&str>) -> String {
+    let end = title
+        .char_indices()
+        .nth(MAX_INDEXED_TITLE_CHARS)
+        .map_or(title.len(), |(offset, _)| offset);
+    let mut tokens = tokenize_for_index(&title[..end]);
+    if let Some(edition) = edition {
+        tokens.push('\n');
+        tokens.push_str(edition);
+    }
+    tokens
+}
+
+pub(in crate::product_store) fn withdraw(tx: &Connection, note_id: &str) -> Result<(), StoreError> {
     let mut stmt = tx
         .prepare_cached(
             "SELECT DISTINCT r.id, r.title FROM voice_notes n, json_each(n.edition_json,'$.sources') s
@@ -24,7 +48,7 @@ pub(in crate::product_store::sqlite) fn withdraw(
     while let Some(row) = rows.next().map_err(map_write_error)? {
         let id: String = row.get(0).map_err(map_write_error)?;
         let title: String = row.get(1).map_err(map_write_error)?;
-        super::super::replace_title_fts(tx, &id, &title, None)?;
+        replace_title_fts(tx, &id, &title, None)?;
     }
     Ok(())
 }
@@ -47,19 +71,19 @@ pub(in crate::product_store) fn rebuild(conn: &Connection) -> Result<(), StoreEr
     Ok(())
 }
 
-pub(super) fn index(tx: &Connection, edition: &Value) -> Result<(), StoreError> {
+pub(in crate::product_store) fn index(tx: &Connection, edition: &Value) -> Result<(), StoreError> {
     for (id, text) in tokens(edition, true)? {
         let title: String = tx
             .query_row("SELECT title FROM records WHERE id=?1", params![id], |r| {
                 r.get(0)
             })
             .map_err(map_write_error)?;
-        super::super::replace_title_fts(tx, id, &title, Some(&text))?;
+        replace_title_fts(tx, id, &title, Some(&text))?;
     }
     Ok(())
 }
 
-pub(in crate::product_store::sqlite) fn reindex_after_rename(
+pub(in crate::product_store) fn reindex_after_rename(
     conn: &Connection,
     id: &str,
 ) -> Result<(), StoreError> {
@@ -78,9 +102,9 @@ pub(in crate::product_store::sqlite) fn reindex_after_rename(
     Ok(())
 }
 
-pub(in crate::product_store) fn for_record(
+pub(super) fn for_record(
     conn: &Connection,
-    notes: &crate::product_store::VoiceNotes,
+    notes: &VoiceNotes,
     grouped: bool,
     id: &str,
 ) -> rusqlite::Result<Option<String>> {
@@ -135,12 +159,14 @@ fn append_text(
 ) -> Result<(), StoreError> {
     let index = match value["sources"].get(0) {
         Some(_) if !grouped && value["sources"].as_array().is_some_and(|s| s.len() > 1) => None,
-        Some(first) => Some(first
-            .as_str()
-            .and_then(|s| s.strip_prefix('S'))
-            .and_then(|s| s.parse::<usize>().ok())
-            .and_then(|s| s.checked_sub(1))
-            .ok_or_else(malformed)?),
+        Some(first) => Some(
+            first
+                .as_str()
+                .and_then(|s| s.strip_prefix('S'))
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|s| s.checked_sub(1))
+                .ok_or_else(malformed)?,
+        ),
         None => inherited,
     };
     let Some(fields) = value.as_object() else {

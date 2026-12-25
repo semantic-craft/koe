@@ -485,7 +485,7 @@ impl KoeRuntime {
         true
     }
 
-    pub(crate) fn try_reconcile_orphan_audio(&mut self) -> Result<usize, String> {
+    pub(crate) fn try_reconcile_orphan_audio_files_only(&mut self) -> Result<usize, String> {
         if self.device.defer_dji_audio_cleanup() {
             return Ok(0);
         }
@@ -496,16 +496,82 @@ impl KoeRuntime {
             .flat_map(RecordHeader::owned_audio_filenames)
             .collect();
         retained.extend(self.active_runtime_audio_filenames());
-        let result = recording_assets::reconcile_audio_directory(&self.root, &retained);
-        self.reclaim_cold_opus_wavs();
-        self.refresh_audio_storage_summary();
-        result
+        recording_assets::reconcile_audio_directory(&self.root, &retained)
+    }
+
+    pub(crate) fn try_reconcile_orphan_audio(&mut self) -> Result<usize, String> {
+        let count = self.try_reconcile_orphan_audio_files_only()?;
+        if !self.device.defer_dji_audio_cleanup() {
+            self.reclaim_cold_opus_wavs();
+            self.refresh_audio_storage_summary();
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn reconcile_orphan_audio_files_only(&mut self) {
+        if let Err(error) = self.try_reconcile_orphan_audio_files_only() {
+            self.set_error(error);
+        }
     }
 
     pub(crate) fn reconcile_orphan_audio(&mut self) {
         if let Err(error) = self.try_reconcile_orphan_audio() {
             self.set_error(error);
         }
+    }
+
+    pub(crate) fn reclaim_cold_opus_wavs(&mut self) {
+        let _ = self.reclaim_cold_opus_wavs_with_budget(
+            recording_assets::OPUS_WAV_HOT_BUDGET_BYTES,
+            None,
+        );
+    }
+
+    pub(crate) fn reclaim_cold_opus_wavs_protecting(&mut self, protected_id: &str) {
+        let _ = self.reclaim_cold_opus_wavs_with_budget(
+            recording_assets::OPUS_WAV_HOT_BUDGET_BYTES,
+            Some(protected_id),
+        );
+    }
+
+    pub(crate) fn reclaim_cold_opus_wavs_with_budget(
+        &mut self,
+        hot_budget_bytes: u64,
+        extra_protected: Option<&str>,
+    ) -> recording_assets::AudioReclaimSummary {
+        let mut protected_ids = BTreeSet::new();
+        for filename in self.active_runtime_audio_filenames() {
+            let stem = filename
+                .strip_suffix(".wav")
+                .or_else(|| filename.strip_suffix(".opus"))
+                .or_else(|| filename.strip_suffix(".capture"))
+                .unwrap_or(&filename);
+            if !stem.is_empty() {
+                protected_ids.insert(stem.to_owned());
+            }
+        }
+        for id in self.selection.active_record_ids().into_iter().flatten() {
+            protected_ids.insert(id.to_owned());
+        }
+        if let Some(id) = extra_protected {
+            protected_ids.insert(id.to_owned());
+        }
+        let mut trashed_ids = BTreeSet::new();
+        for header in self.store.query_headers(RecordQuery::All) {
+            let id = header.id();
+            if header.is_analysis_pending() {
+                protected_ids.insert(id.to_owned());
+            }
+            if header.is_trashed() {
+                trashed_ids.insert(id.to_owned());
+            }
+        }
+        self.device.reclaim_cold_opus_wavs(
+            &self.root,
+            &protected_ids,
+            &trashed_ids,
+            hot_budget_bytes,
+        )
     }
 }
 

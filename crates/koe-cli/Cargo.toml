@@ -14,12 +14,23 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+offline-speech = ["koe-runtime/offline-speech"]
+
 [dependencies]
 koe-client-base = { path = "../koe-client-base" }
 koe-engine = { path = "../koe-engine" }
 koe-opus = { path = "../koe-opus" }
-koe-runtime = { path = "../koe-runtime" }
+koe-runtime = { path = "../koe-runtime", default-features = false }
 serde_json = "1"
 
 [dev-dependencies]
-koe-host-api = { path = "../koe-host-api" }
+koe-host-api = { path = "../koe-host-api", default-features = false }
+
+[[example]]
+name = "verify_offline"
+required-features = ["offline-speech"]
+
+[[example]]
+name = "verify_offline_socket"
+required-features = ["offline-speech"]

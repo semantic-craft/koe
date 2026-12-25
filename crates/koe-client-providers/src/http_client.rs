@@ -1,7 +1,10 @@
 use std::{
     net::{IpAddr, Ipv4Addr},
+    sync::OnceLock,
     time::Duration,
 };
+#[cfg(any(feature = "offline-speech", test))]
+use std::{collections::HashMap, sync::Mutex};
 
 use koe_engine::product::is_loopback_host_str;
 
@@ -20,17 +23,36 @@ fn hardened_builder(connect_timeout: Duration, no_proxy: bool) -> reqwest::Clien
     }
 }
 
+static CLOUD_API_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static UPDATE_CLIENT_NO_PROXY: OnceLock<reqwest::Client> = OnceLock::new();
+static UPDATE_CLIENT_PROXY: OnceLock<reqwest::Client> = OnceLock::new();
+
 pub(crate) fn cloud_api_client() -> Result<reqwest::Client, reqwest::Error> {
-    hardened_builder(Duration::from_secs(15), true)
+    if let Some(client) = CLOUD_API_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = hardened_builder(Duration::from_secs(15), true)
         .redirect(reqwest::redirect::Policy::none())
-        .build()
+        .build()?;
+    let _ = CLOUD_API_CLIENT.set(client.clone());
+    Ok(client)
 }
 
 pub(crate) fn update_check_client(no_proxy: bool) -> Result<reqwest::Client, reqwest::Error> {
-    hardened_builder(Duration::from_secs(10), no_proxy)
+    let slot = if no_proxy {
+        &UPDATE_CLIENT_NO_PROXY
+    } else {
+        &UPDATE_CLIENT_PROXY
+    };
+    if let Some(client) = slot.get() {
+        return Ok(client.clone());
+    }
+    let client = hardened_builder(Duration::from_secs(10), no_proxy)
         .redirect(reqwest::redirect::Policy::none())
         .read_timeout(Duration::from_secs(10))
-        .build()
+        .build()?;
+    let _ = slot.set(client.clone());
+    Ok(client)
 }
 
 pub(crate) fn is_loopback_host(url: &reqwest::Url) -> bool {
@@ -131,21 +153,38 @@ pub(crate) fn validate_download_redirect(
 }
 
 #[cfg(any(feature = "offline-speech", test))]
+type DownloadClientCache = Mutex<HashMap<(Duration, Duration, bool), reqwest::Client>>;
+
+#[cfg(any(feature = "offline-speech", test))]
+static VALIDATED_DOWNLOAD_CLIENTS: OnceLock<DownloadClientCache> = OnceLock::new();
+
+#[cfg(any(feature = "offline-speech", test))]
 pub(crate) fn validated_download_client(
     connect_timeout: Duration,
     read_timeout: Duration,
     no_proxy: bool,
 ) -> Result<reqwest::Client, reqwest::Error> {
+    let cache = VALIDATED_DOWNLOAD_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (connect_timeout, read_timeout, no_proxy);
+    if let Ok(guard) = cache.lock() {
+        if let Some(client) = guard.get(&key) {
+            return Ok(client.clone());
+        }
+    }
     let policy = reqwest::redirect::Policy::custom(|attempt| {
         match validate_download_redirect(attempt.previous(), attempt.url()) {
             Ok(()) => attempt.follow(),
             Err(reason) => attempt.error(reason),
         }
     });
-    hardened_builder(connect_timeout, no_proxy)
+    let client = hardened_builder(connect_timeout, no_proxy)
         .redirect(policy)
         .read_timeout(read_timeout)
-        .build()
+        .build()?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
 }
 
 #[cfg(test)]

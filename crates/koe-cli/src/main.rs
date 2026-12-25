@@ -375,12 +375,13 @@ impl Options {
                 workspace_path,
             )));
         }
-        self.with_workspace_backend(&workspace_path, |backend| {
+        let readonly = matches!(self.command.as_str(), "doctor" | "search");
+        self.with_workspace_backend(&workspace_path, readonly, |backend| {
             self.dispatch_workspace_command(backend)
         })
     }
 
-    fn with_workspace_backend<F>(&self, workspace_path: &Path, run: F) -> Result<(), String>
+    fn with_workspace_backend<F>(&self, workspace_path: &Path, readonly: bool, run: F) -> Result<(), String>
     where
         F: FnOnce(WorkspaceBackend<'_>) -> Result<(), String>,
     {
@@ -392,6 +393,10 @@ impl Options {
         }
         if self.bridge_policy == BridgeConnectionPolicy::BridgeOnly {
             return Err(BRIDGE_OFFLINE_ERROR_MESSAGE.into());
+        }
+        if readonly {
+            let mut runtime = KoeRuntime::open_readonly_fast(workspace_path)?;
+            return run(WorkspaceBackend::Offline(&mut runtime));
         }
         let mut runtime = KoeRuntime::open(workspace_path)?;
         runtime.poll_timers(0, now());
@@ -432,7 +437,9 @@ impl Options {
             }
             ToolCliAction::Call { name, args } => {
                 let workspace_path = self.path()?;
-                self.with_workspace_backend(&workspace_path, |mut backend| {
+                let readonly = KoeRuntime::is_mcp_read_only_tool(&name)
+                    && !is_live_session_only_destructive_tool(&name, &args);
+                self.with_workspace_backend(&workspace_path, readonly, |mut backend| {
                     let output = backend.call_tool(&name, args)?;
                     println!("{output}");
                     Ok(())
@@ -444,7 +451,8 @@ impl Options {
     fn run_short_subcommand(self) -> Result<(), String> {
         let call = parse_short_command(&self.command, &self.sub_args)?;
         let workspace_path = self.path()?;
-        self.with_workspace_backend(&workspace_path, |mut backend| {
+        let readonly = self.command == "view";
+        self.with_workspace_backend(&workspace_path, readonly, |mut backend| {
             let output = backend.call_tool(call.tool, call.args)?;
             println!("{output}");
             Ok(())
@@ -516,7 +524,13 @@ impl Options {
             "doctor" => match &self.doctor_mode {
                 DoctorMode::Snapshot => match &mut backend {
                     WorkspaceBackend::Online { client, .. } => client.doctor()?,
-                    WorkspaceBackend::Offline(runtime) => runtime.doctor_snapshot(now()),
+                    WorkspaceBackend::Offline(runtime) => {
+                        if runtime.is_readonly_fast() {
+                            runtime.doctor_snapshot_readonly()
+                        } else {
+                            runtime.doctor_snapshot(now())
+                        }
+                    }
                 },
                 DoctorMode::Bundle(target_path) => {
                     let bundle = match &mut backend {

@@ -237,8 +237,8 @@ struct RecordListView: View {
                     )
                 }
             }
-            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
         }
     }
 
@@ -276,8 +276,8 @@ struct RecordListView: View {
                     )
                 }
             }
-            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
         }
         if store.recordWindow.hasMore {
             RecordWindowFooter(window: store.recordWindow) {
@@ -289,11 +289,21 @@ struct RecordListView: View {
     }
 
     private var headerBar: some View {
-        HStack(alignment: .top, spacing: AppSpacing.lg) {
-            PageHeading(
-                title: "记录",
-                subtitle: "检索、排序、归类并清理每一条录音与资料。"
-            )
+        HStack(alignment: .center, spacing: AppSpacing.lg) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("记录")
+                    .font(.system(size: AppFontSizes.lg, weight: .semibold))
+                    .foregroundStyle(AppColors.textPrimary)
+                if !store.records.isEmpty || store.recordWindow.totalLiveCount > 0 {
+                    Text(summaryMetaText)
+                        .font(.system(size: AppFontSizes.xs))
+                        .foregroundStyle(AppColors.textMuted)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .accessibilityIdentifier(KoeAccessibilityID.Records.summaryMeta)
+                        .accessibilityValue("\(visibleRecords.count)")
+                }
+            }
             Spacer(minLength: AppSpacing.md)
             HStack(spacing: AppSpacing.sm) {
                 KoeActionButton("手动导入…", systemImage: "square.and.arrow.down", action: onImport)
@@ -314,7 +324,6 @@ struct RecordListView: View {
                     .accessibilityValue(isManaging ? "enabled" : "disabled")
                 }
             }
-            .padding(.top, 2)
         }
     }
 
@@ -356,9 +365,9 @@ struct RecordListView: View {
                     }
                 }
                 .padding(.horizontal, 10)
-                .frame(minHeight: 32)
-                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control))
-                .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+                .frame(minHeight: 30)
+                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
 
                 if !distinctProjects.isEmpty || selectedProjectFilter != .all {
                     RecordProjectFilterMenu(
@@ -370,31 +379,18 @@ struct RecordListView: View {
                 RecordSortOrderMenu(sortOrder: $sortOrder)
             }
 
-            HStack(spacing: AppSpacing.md) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: AppSpacing.sm) {
-                        ForEach([RecordFilterCategory.all, .meeting, .quickNote, .allDay, .inbox, .archived]) { category in
-                            RecordFilterPill(
-                                category: category,
-                                title: category == .meeting ? "会议纪要" : category.title,
-                                count: categoryCount(category),
-                                isSelected: selectedFilter == category
-                            ) {
-                                selectedFilter = category
-                            }
-                        }
+            HStack(spacing: 6) {
+                ForEach([RecordFilterCategory.all, .meeting, .quickNote, .allDay, .inbox, .archived]) { category in
+                    RecordFilterPill(
+                        category: category,
+                        title: category == .meeting ? "会议纪要" : category.title,
+                        count: categoryCount(category),
+                        isSelected: selectedFilter == category
+                    ) {
+                        selectedFilter = category
                     }
                 }
-                if !store.records.isEmpty || store.recordWindow.totalLiveCount > 0 {
-                    Text(summaryMetaText)
-                        .font(.system(size: AppFontSizes.xs))
-                        .foregroundStyle(AppColors.textMuted)
-                        .monospacedDigit()
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .accessibilityIdentifier(KoeAccessibilityID.Records.summaryMeta)
-                        .accessibilityValue("\(visibleRecords.count)")
-                }
+                Spacer(minLength: 0)
             }
             if let section = selectedFilter.workspaceSection {
                 KoeInlineActionButton(title: "打开" + section.title + "工作区", trailingIcon: "arrow.up.right") {

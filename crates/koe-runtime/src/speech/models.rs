@@ -104,11 +104,7 @@ impl SpeechState {
         {
             return Err("请等待当前本机转写结束后切换模型".into());
         }
-        let worker = self.worker.as_ref().ok_or_else(|| {
-            self.worker_error
-                .clone()
-                .unwrap_or_else(|| "本机识别不可用".into())
-        })?;
+        let worker = self.ensure_worker()?;
         worker.prepare(id)?;
         self.preparation = Some(ModelPreparation {
             id: id.into(),

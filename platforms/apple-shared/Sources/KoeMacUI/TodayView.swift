@@ -13,9 +13,7 @@ struct TodayView: View {
                 } else {
                     sourceStrip(store.today)
                 }
-                TimelineView(.everyMinute) { clock in
-                    TodayTimeline(store: store, date: clock.date)
-                }
+                TodayTimeline(store: store)
                 pendingActions
             }
             .padding(AppSpacing.page)
@@ -31,13 +29,17 @@ struct TodayView: View {
         let input = today.captureSelectedLabel
         let studio = store.captureStudio.studio
         let includesSystem = studio.includeSystemAudio && studio.canIncludeSystemAudio
-        return VStack(alignment: .leading, spacing: AppSpacing.sm) {
-            HStack(spacing: AppSpacing.md) {
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: AppSpacing.sm) {
                 deviceButton("安克录音豆", icon: "waveform.badge.mic", detail: beanDetail(today)) {
                     showBeanGuide.toggle()
                 }
                 .accessibilityIdentifier(KoeAccessibilityID.Today.beanGuideButton)
                 .popover(isPresented: $showBeanGuide) { BeanDevicePopoverView(store: store) }
+
+                Rectangle()
+                    .fill(AppColors.border.opacity(0.75))
+                    .frame(width: 0.5, height: 22)
 
                 deviceButton("DJI Mic Mini 2S", icon: "mic.badge.plus", detail: djiDetail(dji)) {
                     showDjiGuide.toggle()
@@ -45,6 +47,11 @@ struct TodayView: View {
                 .accessibilityIdentifier(KoeAccessibilityID.Today.djiGuideButton)
                 .popover(isPresented: $showDjiGuide) { DjiDevicePopoverView(store: store) }
             }
+            .padding(.horizontal, AppSpacing.sm)
+            .padding(.vertical, AppSpacing.xs)
+
+            KoeHairlineDivider()
+
             HStack(spacing: AppSpacing.sm) {
                 Button {
                     store.send(.navigate(section: "capture"))
@@ -59,13 +66,17 @@ struct TodayView: View {
                         if includesSystem {
                             Image(systemName: "speaker.wave.2").accessibilityLabel("同时录系统声音")
                         }
-                        Image(systemName: "chevron.right").foregroundStyle(AppColors.textMuted)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(AppColors.textMuted)
                     }
                     .font(.system(size: AppFontSizes.xs, weight: .medium))
-                    .frame(minHeight: 32)
+                    .padding(.horizontal, AppSpacing.xs)
+                    .frame(minHeight: 30)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .focusEffectDisabled()
                 .help("设置音源，当前为「\(input)」" + (includesSystem ? "，同时录系统声音" : ""))
                 .accessibilityIdentifier(KoeAccessibilityID.Today.sourceTitleButton)
                 .accessibilityValue(input)
@@ -87,11 +98,14 @@ struct TodayView: View {
                 .help("录制麦克风和系统声音。录音豆不支持双路，会议会另选可用麦克风。")
                 .accessibilityIdentifier(KoeAccessibilityID.Today.startMeetingButton)
             }
+            .padding(.horizontal, AppSpacing.md)
+            .padding(.vertical, AppSpacing.sm)
         }
-        .padding(.horizontal, AppSpacing.md)
-        .padding(.vertical, AppSpacing.sm)
-        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous)
+                .stroke(AppColors.border.opacity(0.8), lineWidth: 0.5)
+        )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Today.sourceStrip)
     }
@@ -101,22 +115,29 @@ struct TodayView: View {
     ) -> some View {
         Button(action: action) {
             HStack(spacing: AppSpacing.sm) {
-                Image(systemName: icon).foregroundStyle(AppColors.brandAccent)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(name).fontWeight(.semibold).foregroundStyle(AppColors.textPrimary)
-                    Text(detail).foregroundStyle(AppColors.textSecondary)
+                Image(systemName: icon)
+                    .font(.system(size: AppFontSizes.xs, weight: .medium))
+                    .foregroundStyle(AppColors.textSecondary)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name)
+                        .fontWeight(.medium)
+                        .foregroundStyle(AppColors.textPrimary)
+                    Text(detail)
+                        .foregroundStyle(AppColors.textMuted)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.right").foregroundStyle(AppColors.textMuted)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(AppColors.textMuted)
             }
             .font(.system(size: AppFontSizes.xs))
             .lineLimit(1)
-            .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-            .padding(.horizontal, AppSpacing.md)
-            .background(AppColors.bgSubtle, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
+            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+            .padding(.horizontal, AppSpacing.sm)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .accessibilityLabel(name)
         .accessibilityValue(detail)
         .help(detail)
@@ -188,12 +209,12 @@ struct TodayView: View {
                         .padding(.horizontal, AppSpacing.lg)
                         .padding(.vertical, AppSpacing.md)
                         if idx < pending.count - 1 {
-                            Divider().overlay(AppColors.border).padding(.leading, AppSpacing.lg)
+                            KoeHairlineDivider(leadingInset: AppSpacing.lg)
                         }
                     }
                 }
-                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
-                .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
             }
         }
         .accessibilityElement(children: .contain)
@@ -203,18 +224,32 @@ struct TodayView: View {
 
 struct TodayTimeline: View {
     let store: HostSessionStore
-    let date: Date
     @State private var hoveredRecordId: String?
 
-    var records: [RecordSnapshot] {
-        guard let day = Calendar.current.dateInterval(of: .day, for: date) else { return [] }
-        let start = day.start.timeIntervalSince1970
-        let end = day.end.timeIntervalSince1970
-        return store.records.filter { (start..<end).contains(Double($0.createdAtEpochSec)) }
+    private static func todayBounds() -> (start: UInt64, end: UInt64) {
+        let now = Date()
+        let startDate = Calendar.current.startOfDay(for: now)
+        let endDate = Calendar.current.date(byAdding: .day, value: 1, to: startDate) ?? startDate.addingTimeInterval(86_400)
+        return (
+            start: UInt64(max(0, startDate.timeIntervalSince1970)),
+            end: UInt64(max(0, endDate.timeIntervalSince1970))
+        )
+    }
+
+    private func filteredTodayRecords(from source: [RecordSnapshot]) -> [RecordSnapshot] {
+        let bounds = Self.todayBounds()
+        var result: [RecordSnapshot] = []
+        result.reserveCapacity(min(source.count, 32))
+        for record in source where record.createdAtEpochSec >= bounds.start && record.createdAtEpochSec < bounds.end {
+            result.append(record)
+        }
+        return result
     }
 
     var body: some View {
-        let today = records
+        let source = store.recordsSlice.records
+        let today = filteredTodayRecords(from: source)
+        let lastRecordId = today.last?.id
         VStack(alignment: .leading, spacing: AppSpacing.md) {
             Text("今日时间轴")
                 .font(.system(size: AppFontSizes.md, weight: .semibold))
@@ -226,7 +261,7 @@ struct TodayTimeline: View {
                             .font(.system(size: AppFontSizes.sm))
                             .foregroundStyle(AppColors.textMuted)
                         Spacer()
-                        if let latest = store.records.first {
+                        if let latest = source.first {
                             KoeInlineActionButton(title: "最近记录  " + latest.title) {
                                 store.send(.selectRecord(recordId: latest.id))
                             }
@@ -241,44 +276,41 @@ struct TodayTimeline: View {
                 }
             } else {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(today.enumerated()), id: \.element.id) { idx, record in
-                        timelineRow(record)
-                        if idx < today.count - 1 {
-                            Divider().overlay(AppColors.border).padding(.leading, AppSpacing.lg)
-                        }
+                    ForEach(today) { record in
+                        timelineRow(record, showDivider: record.id != lastRecordId)
                     }
                 }
-                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
-                .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+                .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
             }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier(KoeAccessibilityID.Today.timelineSection)
     }
 
-    private func timelineRow(_ record: RecordSnapshot) -> some View {
+    private func timelineRow(_ record: RecordSnapshot, showDivider: Bool) -> some View {
         let isHovered = hoveredRecordId == record.id
+        let isMeeting = record.effectiveMode == "meeting"
         return HStack(spacing: AppSpacing.md) {
             Button {
                 store.send(.selectRecord(recordId: record.id))
             } label: {
                 HStack(spacing: AppSpacing.md) {
-                    Text(Date(timeIntervalSince1970: Double(record.createdAtEpochSec)), style: .time)
+                    Text(TimeLabel.timeOfDay(record.createdAtEpochSec))
                         .font(.system(size: AppFontSizes.xs, weight: .medium))
-                        .foregroundStyle(AppColors.textSecondary)
+                        .foregroundStyle(AppColors.textMuted)
                         .monospacedDigit()
-                        .frame(width: 68, alignment: .leading)
-                    KoeBadge(
-                        record.effectiveMode == "meeting" ? "会议纪要" : record.modeLabel,
-                        tint: record.effectiveMode == "meeting" ? AppColors.accent : AppColors.textSecondary
-                    )
-                    .frame(width: 72, alignment: .leading)
-                    VStack(alignment: .leading, spacing: AppSpacing.xs) {
+                        .frame(width: 58, alignment: .leading)
+                    Text(isMeeting ? "会议纪要" : record.modeLabel)
+                        .font(.system(size: 11, weight: isMeeting ? .semibold : .medium))
+                        .foregroundStyle(isMeeting ? AppColors.textPrimary : AppColors.textMuted)
+                        .frame(width: 54, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(record.title)
                             .font(.system(size: AppFontSizes.sm, weight: .medium))
                             .foregroundStyle(AppColors.textPrimary)
                             .lineLimit(1)
-                        Text("\(TimeLabel.duration(record.durationMs))  \(record.source)")
+                        Text("\(TimeLabel.duration(record.durationMs)) · \(record.source)")
                             .font(.system(size: AppFontSizes.xs))
                             .foregroundStyle(AppColors.textMuted)
                             .monospacedDigit()
@@ -289,15 +321,24 @@ struct TodayTimeline: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .focusEffectDisabled()
             .accessibilityIdentifier(KoeAccessibilityID.Today.timelineRow(record.id))
-            if record.effectiveMode != "meeting" {
-                KoeActionButton("转为会议纪要") { store.promoteRecordToMeeting(recordID: record.id) }
-                    .accessibilityIdentifier(KoeAccessibilityID.Today.timelinePromoteButton(record.id))
+            if !isMeeting {
+                KoeInlineActionButton(title: "转为会议纪要", tint: AppColors.textSecondary) {
+                    store.promoteRecordToMeeting(recordID: record.id)
+                }
+                .opacity(isHovered ? 1 : 0.001)
+                .accessibilityIdentifier(KoeAccessibilityID.Today.timelinePromoteButton(record.id))
             }
         }
         .padding(.horizontal, AppSpacing.lg)
-        .padding(.vertical, AppSpacing.md)
+        .padding(.vertical, 9)
         .background(isHovered ? AppColors.hoverFill.opacity(0.45) : Color.clear)
+        .overlay(alignment: .bottom) {
+            if showDivider {
+                KoeHairlineDivider(leadingInset: AppSpacing.lg)
+            }
+        }
         .onHover { hovering in
             if hovering {
                 hoveredRecordId = record.id

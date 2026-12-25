@@ -2,21 +2,21 @@ import AppKit
 import SwiftUI
 
 public enum AppColors {
-    public static let accent = adaptive(light: 0x1A1B1F, dark: 0xF2F3F6)
+    public static let accent = adaptive(light: 0x18191D, dark: 0xF2F3F6)
     public static let onAccent = adaptive(light: 0xFFFFFF, dark: 0x131417)
-    public static let accentSoft = adaptive(light: 0xE6E7EC, dark: 0x2B2D36)
+    public static let accentSoft = adaptive(light: 0xE8E9EF, dark: 0x2B2D36)
     public static let brandLive = Color(hex: 0xFF5A36)
     public static let brandAccent = adaptive(light: 0xCE3617, dark: 0xFF5A36)
-    public static let surface0 = adaptive(light: 0xF5F5F7, dark: 0x131417)
-    public static let surface1 = adaptive(light: 0xFFFFFF, dark: 0x1C1D22)
-    public static let surfaceElevated = adaptive(light: 0xFFFFFF, dark: 0x22232A)
-    public static let bgPanel = adaptive(light: 0xEFEFF3, dark: 0x18191E)
-    public static let bgSubtle = adaptive(light: 0xEAEAF0, dark: 0x252730)
-    public static let hoverFill = adaptive(light: 0xE4E5EC, dark: 0x2C2E38)
-    public static let border = adaptive(light: 0xDCDCE3, dark: 0x2E303A)
-    public static let textPrimary = adaptive(light: 0x1A1B1F, dark: 0xF2F3F6)
-    public static let textSecondary = adaptive(light: 0x4E5058, dark: 0xB2B5C0)
-    public static let textMuted = adaptive(light: 0x646670, dark: 0x8E919E)
+    public static let surface0 = adaptive(light: 0xF7F7F9, dark: 0x131417)
+    public static let surface1 = adaptive(light: 0xFFFFFF, dark: 0x1B1C21)
+    public static let surfaceElevated = adaptive(light: 0xFFFFFF, dark: 0x24252D)
+    public static let bgPanel = adaptive(light: 0xF1F1F5, dark: 0x17181D)
+    public static let bgSubtle = adaptive(light: 0xECECF1, dark: 0x24262E)
+    public static let hoverFill = adaptive(light: 0xE5E6ED, dark: 0x2D2F3A)
+    public static let border = adaptive(light: 0xE1E1E8, dark: 0x2D2F39)
+    public static let textPrimary = adaptive(light: 0x18191D, dark: 0xF2F3F6)
+    public static let textSecondary = adaptive(light: 0x52545E, dark: 0xB2B5C0)
+    public static let textMuted = adaptive(light: 0x71737E, dark: 0x8B8E9B)
     public static let disabledBg = adaptive(light: 0xE8E8EE, dark: 0x22242C)
     public static let disabledText = adaptive(light: 0x72747E, dark: 0x848896)
     public static let success = adaptive(light: 0x1F6E43, dark: 0x4ADE80)
@@ -61,7 +61,7 @@ public enum AppFontSizes {
 public enum AppRadii {
     public static let control: CGFloat = 6
     public static let cardInner: CGFloat = 8
-    public static let cardOuter: CGFloat = 12
+    public static let cardOuter: CGFloat = 10
 }
 
 public enum AppSpacing {
@@ -81,80 +81,113 @@ public struct KoeDayringMark: View {
     }
 
     public var body: some View {
-        Canvas { context, canvasSize in
-            let s = min(canvasSize.width, canvasSize.height)
-            let center = CGPoint(x: s / 2.0, y: s / 2.0)
-            let radius = s * 0.31
-            let strokeWidth = max(1.5, s * 0.082)
-
-            let bgRect = CGRect(origin: .zero, size: canvasSize)
-            let bgPath = Path(roundedRect: bgRect, cornerRadius: s * 0.25)
-            context.fill(bgPath, with: .color(Color(hex: 0x1A1B1F)))
-
-            var upperArc = Path()
-            upperArc.addArc(
-                center: center,
-                radius: radius,
-                startAngle: .degrees(170),
-                endAngle: .degrees(298),
-                clockwise: false
-            )
-            context.stroke(
-                upperArc,
-                with: .color(.white.opacity(0.95)),
-                style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round)
-            )
-
-            var lowerArc = Path()
-            lowerArc.addArc(
-                center: center,
-                radius: radius,
-                startAngle: .degrees(34),
-                endAngle: .degrees(144),
-                clockwise: false
-            )
-            context.stroke(
-                lowerArc,
-                with: .color(.white.opacity(0.42)),
-                style: StrokeStyle(lineWidth: strokeWidth, lineCap: .round)
-            )
-
-            let pillW = max(1.5, s * 0.082)
-            let pillR = pillW / 2.0
-            let offsets: [(CGFloat, CGFloat)] = [
-                (-s * 0.125, s * 0.19),
-                (0, s * 0.34),
-                (s * 0.125, s * 0.24),
-            ]
-            for (dx, height) in offsets {
-                let rect = CGRect(
-                    x: center.x + dx - pillW / 2.0,
-                    y: center.y - height / 2.0,
-                    width: pillW,
-                    height: height
-                )
-                context.fill(
-                    Path(roundedRect: rect, cornerRadius: pillR),
-                    with: .color(.white.opacity(0.96))
-                )
+        let corner = size * 0.25
+        let barW = max(1.5, size * 0.088)
+        let ringSize = size * 0.62
+        ZStack {
+            RoundedRectangle(cornerRadius: corner, style: .continuous)
+                .fill(Color(hex: 0x1A1B1F))
+            Circle()
+                .trim(from: 0.47, to: 0.83)
+                .stroke(Color.white.opacity(0.95), style: StrokeStyle(lineWidth: barW, lineCap: .round))
+                .frame(width: ringSize, height: ringSize)
+            Circle()
+                .trim(from: 0.09, to: 0.40)
+                .stroke(Color.white.opacity(0.42), style: StrokeStyle(lineWidth: barW, lineCap: .round))
+                .frame(width: ringSize, height: ringSize)
+            HStack(spacing: max(1.2, size * 0.04)) {
+                Capsule().fill(Color.white.opacity(0.96)).frame(width: barW, height: size * 0.19)
+                Capsule().fill(Color.white.opacity(0.96)).frame(width: barW, height: size * 0.34)
+                Capsule().fill(Color.white.opacity(0.96)).frame(width: barW, height: size * 0.24)
             }
-
-            let beadAngle = CGFloat(344.0) * .pi / 180.0
-            let beadCenter = CGPoint(
-                x: center.x + radius * cos(beadAngle),
-                y: center.y + radius * sin(beadAngle)
-            )
-            let beadRadius = max(1.6, s * 0.088)
-            let beadRect = CGRect(
-                x: beadCenter.x - beadRadius,
-                y: beadCenter.y - beadRadius,
-                width: beadRadius * 2.0,
-                height: beadRadius * 2.0
-            )
-            context.fill(Path(ellipseIn: beadRect), with: .color(AppColors.brandLive))
+            Circle()
+                .fill(AppColors.brandLive)
+                .frame(width: max(3.0, size * 0.175), height: max(3.0, size * 0.175))
+                .offset(x: ringSize * 0.48, y: -ringSize * 0.14)
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
+    }
+}
+
+struct KoeSidebarVisualEffect: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .sidebar
+        view.blendingMode = .behindWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+struct KoeSegmentedOption<Value: Hashable>: Identifiable {
+    let value: Value
+    let title: String
+    var id: Value { value }
+}
+
+struct KoeSegmentedControl<Value: Hashable>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Binding var selection: Value
+    let options: [KoeSegmentedOption<Value>]
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options) { option in
+                let active = selection == option.value
+                Button {
+                    guard selection != option.value else { return }
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        selection = option.value
+                    }
+                } label: {
+                    Text(option.title)
+                        .font(.system(size: AppFontSizes.xs, weight: active ? .semibold : .medium))
+                        .foregroundStyle(active ? AppColors.textPrimary : AppColors.textSecondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 26)
+                        .background {
+                            if active {
+                                RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous)
+                                    .fill(AppColors.surfaceElevated)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous)
+                                            .stroke(AppColors.border.opacity(colorScheme == .dark ? 0.85 : 0.75), lineWidth: 0.5)
+                                    )
+                                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 1.5, x: 0, y: 0.5)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .accessibilityValue(active ? "selected" : "unselected")
+            }
+        }
+        .padding(3)
+        .background(
+            RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous)
+                .fill(AppColors.bgSubtle)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous)
+                .stroke(AppColors.border.opacity(0.65), lineWidth: 0.5)
+        )
+        .fixedSize()
+        .accessibilityElement(children: .contain)
+    }
+}
+
+struct KoeHairlineDivider: View {
+    var leadingInset: CGFloat = 0
+    var body: some View {
+        Rectangle()
+            .fill(AppColors.border.opacity(0.75))
+            .frame(height: 0.5)
+            .padding(.leading, leadingInset)
     }
 }
 
@@ -212,13 +245,17 @@ public struct KoeActionButton: View {
             .font(.system(size: AppFontSizes.xs, weight: .medium))
             .foregroundStyle(foregroundColor)
             .fixedSize(horizontal: true, vertical: false)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 32)
-            .background(backgroundColor, in: RoundedRectangle(cornerRadius: AppRadii.control))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(borderColor))
+            .padding(.horizontal, 11)
+            .frame(minHeight: 30)
+            .background(backgroundColor, in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous)
+                    .stroke(primary ? Color.clear : borderColor.opacity(0.85), lineWidth: 0.5)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { hovering in isHovered = hovering }
         .accessibilityLabel(title)
     }
@@ -231,8 +268,8 @@ public struct KoeCard<Content: View>: View {
         content
             .padding(AppSpacing.lg)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter))
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter).stroke(AppColors.border))
+            .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.cardOuter, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
     }
 }
 
@@ -243,16 +280,16 @@ struct KoeBadge: View {
     init(_ text: String, tint: Color = AppColors.accent) { self.text = text; self.tint = tint }
     var body: some View {
         Text(text)
-            .font(.system(size: AppFontSizes.xs, weight: .medium))
+            .font(.system(size: 11, weight: .medium))
             .monospacedDigit()
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
             .foregroundStyle(tint)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
             .background(
-                tint.opacity(colorScheme == .dark ? 0.16 : 0.10),
-                in: RoundedRectangle(cornerRadius: AppRadii.control)
+                tint.opacity(colorScheme == .dark ? 0.15 : 0.08),
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
             )
     }
 }
@@ -279,13 +316,14 @@ struct KoeInlineActionButton: View {
             .padding(.horizontal, 8)
             .frame(minHeight: 26)
             .background(
-                isHovered && isEnabled ? AppColors.hoverFill : AppColors.bgSubtle,
-                in: RoundedRectangle(cornerRadius: AppRadii.control)
+                isHovered && isEnabled ? AppColors.hoverFill : AppColors.bgSubtle.opacity(0.75),
+                in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous)
             )
-            .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+            .overlay(RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous).stroke(AppColors.border.opacity(0.75), lineWidth: 0.5))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .onHover { hovering in isHovered = hovering }
         .accessibilityLabel(title)
     }
@@ -318,15 +356,17 @@ struct EmptyState: View {
 
 struct PageHeading: View {
     let title: String
-    let subtitle: String
+    var subtitle: String?
     var body: some View {
         VStack(alignment: .leading, spacing: AppSpacing.xs) {
             Text(title)
                 .font(.system(size: AppFontSizes.lg, weight: .semibold))
                 .foregroundStyle(AppColors.textPrimary)
-            Text(subtitle)
-                .font(.system(size: AppFontSizes.sm))
-                .foregroundStyle(AppColors.textSecondary)
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.system(size: AppFontSizes.sm))
+                    .foregroundStyle(AppColors.textSecondary)
+            }
         }
     }
 }

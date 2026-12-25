@@ -1,5 +1,6 @@
 //! High-level D3200 BLE TX command builders and RX command identifiers (`PROTOCOL.md` §5).
 
+pub use crate::frame::{CustodyReceipt, RxCmd, VerifiedCustodyReceipt};
 use crate::frame::{u16_le, u32_le, ProtocolFrame};
 use crate::protocol::binding::{
     encode_account_string_frame, encode_authenticate_binding_frame, encode_bind_key_frame,
@@ -15,64 +16,6 @@ pub const MIN_SYNCED_EPOCH_FILE_ID: u32 = 1_700_000_000;
 #[must_use]
 pub const fn is_synced_epoch_file_id(file_id: u32) -> bool {
     file_id >= MIN_SYNCED_EPOCH_FILE_ID
-}
-
-/// Durable disk `fsync` custody receipt required before hardware file deletion (`0x1A/0x10`),
-/// modeled after `BasedHardware/omi` `PENDANT_RING_CUSTODY.md`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CustodyReceipt {
-    /// D3200 hardware file identifier (`file_id`).
-    pub file_id: u32,
-    /// Verified `.opus` byte count flushed to local storage.
-    pub byte_count: u32,
-    /// Lowercase 64-character hex SHA-256 digest of the persisted `.opus` container.
-    pub sha256_hex: String,
-    /// Unix epoch timestamp (seconds) when `fsync` completed.
-    pub fsynced_at_epoch_sec: u64,
-}
-
-/// Verified disk `fsync` custody proof authorizing D3200 `0x1A/0x10` hardware deletion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedCustodyReceipt(CustodyReceipt);
-
-impl CustodyReceipt {
-    /// Validates `file_id != 0`, `byte_count > 0`, and 64-character hex SHA-256 format.
-    #[must_use]
-    pub fn verify(self) -> Option<VerifiedCustodyReceipt> {
-        if self.file_id == 0
-            || self.byte_count == 0
-            || !crate::hash::is_valid_sha256_hex(&self.sha256_hex)
-        {
-            return None;
-        }
-        Some(VerifiedCustodyReceipt(self))
-    }
-}
-
-impl VerifiedCustodyReceipt {
-    /// Returns the verified D3200 hardware file identifier.
-    #[must_use]
-    pub const fn file_id(&self) -> u32 {
-        self.0.file_id
-    }
-
-    /// Returns the verified `.opus` byte count flushed to local storage.
-    #[must_use]
-    pub const fn byte_count(&self) -> usize {
-        self.0.byte_count as usize
-    }
-
-    /// Returns the validated 64-character hex SHA-256 digest.
-    #[must_use]
-    pub fn sha256_hex(&self) -> &str {
-        &self.0.sha256_hex
-    }
-
-    /// Borrows the underlying validated [`CustodyReceipt`].
-    #[must_use]
-    pub const fn receipt(&self) -> &CustodyReceipt {
-        &self.0
-    }
 }
 
 /// Stateless packet builders for D3200 BLE TX commands.
@@ -231,68 +174,6 @@ impl DeviceCommands {
             &[ts[0], ts[1], ts[2], ts[3], tz_byte],
         )
     }
-}
-
-/// Known RX command types and identifiers used for packet dispatch.
-pub struct RxCmd;
-
-impl RxCmd {
-    /// Device info command family (`0x01`).
-    pub const DEVICE_INFO_TYPE: u8 = 0x01;
-    /// Device info report (`0x01`).
-    pub const DEVICE_INFO_ID: u8 = 0x01;
-    /// Device RTC time synchronization command/response (`0xA6`).
-    pub const SYNC_TIME_ID: u8 = 0xA6;
-
-    /// Audio control command family (`0x18`).
-    pub const AUDIO_TYPE: u8 = 0x18;
-    /// Realtime recording status / start notification id (`0x81`).
-    pub const AUDIO_REALTIME_START_ID: u8 = 0x81;
-    /// Start/pause recording command id (`0x82`).
-    pub const AUDIO_CONTROL_ID: u8 = 0x82;
-
-    /// Primary file transport command family (`0x1A`).
-    pub const TRANSPORT_TYPE: u8 = 0x1A;
-    /// Alternate file transport command family with end timestamps (`0x1B`).
-    pub const TRANSPORT_TYPE_ALT: u8 = 0x1B;
-    /// Legacy offline file list response (`0x01`).
-    pub const FILE_LIST_LEGACY_ID: u8 = 0x01;
-    /// Wi-Fi SoftAP close command (`0x02`).
-    pub const WIFI_CLOSE_ID: u8 = 0x02;
-    /// Wi-Fi SoftAP open/config command and IP/port response (`0x05`).
-    pub const WIFI_CONFIG_ID: u8 = 0x05;
-    /// Realtime recording status notification (`0x06`).
-    pub const RECORD_STATUS_ID: u8 = 0x06;
-    /// File stream header (`0x07`).
-    pub const FILE_HEAD_ID: u8 = 0x07;
-    /// Encrypted Opus audio slice (`0x08`).
-    pub const FILE_SLICE_ID: u8 = 0x08;
-    /// File transfer completed notification (`0x0A`).
-    pub const FILE_DONE_ID: u8 = 0x0A;
-    /// File list page response without explicit page tag (`0x0D`).
-    pub const FILE_LIST_NO_END_ID: u8 = 0x0D;
-    /// File list page response (`0x0E`).
-    pub const FILE_LIST_ID: u8 = 0x0E;
-    /// File deletion response (`0x10`).
-    pub const DELETE_ID: u8 = 0x10;
-    /// Marked audio slice notification (`0x12`).
-    pub const FILE_SLICE_MARK_ID: u8 = 0x12;
-
-    /// Encryption handshake command family (`0x2E`).
-    pub const ENCRYPT_TYPE: u8 = 0x2E;
-    /// Encryption ECDH handshake id (`0x01`).
-    pub const ENCRYPT_HANDSHAKE_ID: u8 = 0x01;
-
-    /// Device binding and `03.56+` authentication command family (`0x0B`).
-    pub const BINDING_TYPE: u8 = 0x0B;
-    /// Binding account string command id (`0x03`).
-    pub const BINDING_ACCOUNT_ID: u8 = 0x03;
-    /// Binding key registration command id (`0x87`).
-    pub const BINDING_KEY_ID: u8 = 0x87;
-    /// Device-side binding confirmation response id (`0x88`).
-    pub const BINDING_CONFIRM_ID: u8 = 0x88;
-    /// Per-connection binding-key authentication command/response id (`0x8B`).
-    pub const BINDING_AUTH_ID: u8 = 0x8B;
 }
 
 #[cfg(test)]

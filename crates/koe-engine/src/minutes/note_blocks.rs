@@ -1,7 +1,6 @@
 use std::ops::Range;
 
-use crate::domain::{RecordingAggregate, SegmentId, UtteranceSpine};
-use crate::product::SourceRef;
+use crate::domain::{RecordingAggregate, SegmentId, SourceRef, UtteranceSpine};
 
 /// One file in note order. Segment and input mark times are file-local.
 #[derive(Clone, Copy)]

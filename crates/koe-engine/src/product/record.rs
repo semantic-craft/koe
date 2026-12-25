@@ -1,4 +1,80 @@
 use super::*;
+
+/// Maximum Unicode scalar value count for a normalized speaker label.
+pub const MAX_SPEAKER_NAME_CHARS: usize = 40;
+
+pub(super) fn strip_speaker_colons(raw: &str) -> &str {
+    let mut normalized = raw.trim();
+    while let Some(stripped) = normalized.strip_suffix([':', '：']) {
+        normalized = stripped.trim();
+    }
+    normalized
+}
+
+/// Lossily normalizes historical or persisted speaker strings by stripping control characters,
+/// trimming surrounding whitespace and trailing colons, and truncating to [`MAX_SPEAKER_NAME_CHARS`].
+#[must_use]
+pub fn sanitize_speaker_lossy(raw: &str) -> Option<String> {
+    let filtered: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = strip_speaker_colons(&filtered);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(MAX_SPEAKER_NAME_CHARS).collect();
+    let final_clean = strip_speaker_colons(&truncated);
+    (!final_clean.is_empty()).then(|| final_clean.to_string())
+}
+
+/// Freshness of `aggregate.minutes` relative to `ProductRecord::content_revision`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MinutesFreshness {
+    /// No structured minutes have been committed for this recording.
+    Absent,
+    /// Structured minutes match the current `content_revision`.
+    Fresh {
+        /// Content revision covered by the current minutes.
+        input_revision: u64,
+    },
+    /// Transcript text or speaker labels changed after `minutes_revision`.
+    Stale {
+        /// Content revision when the retained minutes were generated.
+        minutes_revision: u64,
+        /// Current recording content revision (`> minutes_revision`).
+        current_revision: u64,
+    },
+}
+
+impl ProductRecord {
+    /// Revision of `content_revision` at which `aggregate.minutes` was generated, if present.
+    #[must_use]
+    pub const fn minutes_revision(&self) -> Option<u64> {
+        self.minutes_revision
+    }
+
+    /// Computes whether structured minutes are absent, fresh, or stale relative to `content_revision`.
+    #[must_use]
+    pub const fn minutes_freshness(&self) -> MinutesFreshness {
+        if self.aggregate.minutes.is_none() {
+            return MinutesFreshness::Absent;
+        }
+        match self.minutes_revision {
+            None => MinutesFreshness::Absent,
+            Some(rev) if rev < self.content_revision => MinutesFreshness::Stale {
+                minutes_revision: rev,
+                current_revision: self.content_revision,
+            },
+            Some(rev) => MinutesFreshness::Fresh {
+                input_revision: rev,
+            },
+        }
+    }
+
+    /// Returns `true` when retained structured minutes lag behind `content_revision`.
+    #[must_use]
+    pub const fn is_minutes_stale(&self) -> bool {
+        matches!(self.minutes_freshness(), MinutesFreshness::Stale { .. })
+    }
+}
 use crate::domain::{MeetingMinutes, UtteranceSpine};
 use crate::minutes::{
     parse_persisted_meeting_minutes_json, validate_minutes_citations, validate_minutes_grounding,

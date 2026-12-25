@@ -221,7 +221,7 @@ impl KoeRuntime {
                 .query_headers(RecordQuery::Live)
                 .into_iter()
                 .filter(|r| {
-                    self.is_all_day_event(r)
+                    crate::processing::daily_rollup::is_all_day_event(&self.store, r)
                         && self.local_date(r.created_at_epoch_sec()) == Some(parsed)
                 })
                 .map(|r| {

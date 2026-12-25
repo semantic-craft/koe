@@ -182,9 +182,9 @@ struct RecordProjectFilterMenu: View {
         .tint(AppColors.textPrimary)
         .fixedSize()
         .padding(.horizontal, 10)
-        .frame(minHeight: 32)
-        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+        .frame(minHeight: 30)
+        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
         .accessibilityIdentifier(KoeAccessibilityID.Records.projectFilterMenu)
         .accessibilityValue(selectedProjectFilter.title)
     }
@@ -218,9 +218,9 @@ struct RecordSortOrderMenu: View {
         .tint(AppColors.textPrimary)
         .fixedSize()
         .padding(.horizontal, 10)
-        .frame(minHeight: 32)
-        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.control).stroke(AppColors.border))
+        .frame(minHeight: 30)
+        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
         .accessibilityIdentifier(KoeAccessibilityID.Records.sortOrderMenu)
         .accessibilityValue(sortOrder.rawValue)
     }
@@ -285,20 +285,23 @@ struct RecordFilterPill: View {
                 }
             }
             .font(.system(size: AppFontSizes.xs, weight: isSelected ? .semibold : .regular))
-            .foregroundStyle(isSelected ? AppColors.textPrimary : AppColors.textMuted)
-            .padding(.horizontal, AppSpacing.md)
-            .frame(minHeight: 30)
+            .foregroundStyle(isSelected ? AppColors.textPrimary : AppColors.textSecondary)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 10)
+            .frame(minHeight: 28)
             .background(
                 isSelected ? AppColors.accentSoft : AppColors.surface1,
-                in: RoundedRectangle(cornerRadius: AppRadii.control)
+                in: RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: AppRadii.control)
-                    .stroke(isSelected ? AppColors.accent.opacity(0.45) : AppColors.border)
+                RoundedRectangle(cornerRadius: AppRadii.control, style: .continuous)
+                    .stroke((isSelected ? AppColors.accent.opacity(0.4) : AppColors.border).opacity(0.85), lineWidth: 0.5)
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .accessibilityIdentifier(KoeAccessibilityID.Records.filterPill(category.rawValue))
         .accessibilityValue(isSelected ? "selected" : "unselected")
     }

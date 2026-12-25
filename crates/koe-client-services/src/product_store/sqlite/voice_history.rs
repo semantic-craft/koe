@@ -1,9 +1,9 @@
 //! Manual history stays off the workspace open and projection paths.
-use super::super::ProductStore;
 use super::{
     invalid, map_write_error, Connection, RecordChange, StoreError, UtteranceSegment,
     VoiceNoteMembers,
 };
+use crate::product_store::voice_notes::has_correction;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -61,18 +61,6 @@ fn changed(a: &UtteranceSegment, b: &UtteranceSegment) -> bool {
     a.start_ms != b.start_ms || a.end_ms != b.end_ms || a.text != b.text || a.speaker != b.speaker
 }
 
-pub(in crate::product_store) fn has_correction(change: &RecordChange<'_>) -> bool {
-    let Some((old, (new, _))) = change.old.zip(change.new) else {
-        return false;
-    };
-    old.content_revision != new.content_revision
-        && old
-            .aggregate
-            .spine
-            .iter()
-            .any(|a| new.aggregate.spine.get(a.id).is_none_or(|b| changed(a, b)))
-}
-
 fn revision(change: &RecordChange<'_>) -> Option<VoiceNoteRevision> {
     let (old, (new, _)) = change.old.zip(change.new)?;
     if !has_correction(change) {
@@ -112,20 +100,44 @@ struct Manual {
     other: BTreeMap<String, serde_json::Value>,
 }
 
-fn read(db: &Connection, id: &str) -> Result<Manual, StoreError> {
-    let raw: Option<String> = db
-        .query_row(
-            "SELECT manual_json FROM voice_notes WHERE note_id=?1",
-            [id],
-            |r| r.get(0),
-        )
-        .map_err(map_write_error)?;
-    let manual: Manual = serde_json::from_str(raw.as_deref().unwrap_or(r#"{"version":1}"#))
+pub(super) fn read_manual_json(db: &Connection, id: &str) -> Result<Option<String>, StoreError> {
+    db.prepare_cached("SELECT manual_json FROM voice_notes WHERE note_id=?1")
+        .map_err(map_write_error)?
+        .query_row([id], |r| r.get(0))
+        .map_err(map_write_error)
+}
+
+fn decode_manual(raw: Option<&str>) -> Result<Manual, StoreError> {
+    let manual: Manual = serde_json::from_str(raw.unwrap_or(r#"{"version":1}"#))
         .map_err(|_| invalid("invalid voice note manual data"))?;
     if manual.version != 1 {
         return Err(invalid("unknown voice note manual data format"));
     }
     Ok(manual)
+}
+
+pub(in crate::product_store) fn parse_trashed_with(
+    raw: Option<&str>,
+    entry: &str,
+    note: &VoiceNoteMembers,
+) -> Result<Vec<String>, StoreError> {
+    let manual = decode_manual(raw)?;
+    let group = manual
+        .trash_groups
+        .into_iter()
+        .find(|g| g.first().is_some_and(|id| id == entry))
+        .unwrap_or_default();
+    Ok(group
+        .into_iter()
+        .skip(1)
+        .filter(|id| note.members.iter().any(|m| m.record_id == *id))
+        .collect())
+}
+
+pub(in crate::product_store) fn parse_history(
+    raw: Option<&str>,
+) -> Result<Vec<VoiceNoteRevision>, StoreError> {
+    Ok(decode_manual(raw)?.history)
 }
 
 pub(super) fn sync(
@@ -162,7 +174,8 @@ pub(super) fn sync(
     {
         return Ok(());
     }
-    let mut manual = read(db, &note.note_id)?;
+    let raw_opt = read_manual_json(db, &note.note_id)?;
+    let mut manual = decode_manual(raw_opt.as_deref())?;
     let len = manual.history.len();
     manual
         .history
@@ -201,40 +214,6 @@ pub(super) fn sync(
     )
     .map_err(map_write_error)?;
     Ok(())
-}
-
-impl ProductStore {
-    /// Other sources trashed with this entry in one committed transaction.
-    pub fn voice_note_trashed_with(&self, entry: &str) -> Result<Vec<String>, StoreError> {
-        let Some(note) = self.voice_note_for_record(entry) else {
-            return Ok(Vec::new());
-        };
-        if note.members.len() < 2 {
-            return Ok(Vec::new());
-        }
-        let manual = read(&self.backend.conn, &note.note_id)?;
-        let group = manual
-            .trash_groups
-            .into_iter()
-            .find(|g| g.first().is_some_and(|id| id == entry))
-            .unwrap_or_default();
-        Ok(group
-            .into_iter()
-            .skip(1)
-            .filter(|id| note.members.iter().any(|m| m.record_id == *id))
-            .collect())
-    }
-
-    /// Reads the containing note's revision history on demand, without hydrating records.
-    pub fn voice_note_history(
-        &self,
-        record_id: &str,
-    ) -> Result<Vec<VoiceNoteRevision>, StoreError> {
-        let Some(note) = self.voice_note_for_record(record_id) else {
-            return Ok(Vec::new());
-        };
-        Ok(read(&self.backend.conn, &note.note_id)?.history)
-    }
 }
 
 fn map_sources(before: &[VoiceNoteQuote], after: &[VoiceNoteQuote]) -> BTreeMap<u32, Vec<u32>> {

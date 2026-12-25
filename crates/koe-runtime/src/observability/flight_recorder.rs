@@ -634,7 +634,7 @@ impl FlightRecorder {
             next_seq: 1,
             dropped_count: 0,
             pending_poll_elapsed_ms: 0,
-            entries: VecDeque::with_capacity(cap.min(64)),
+            entries: VecDeque::new(),
             ble_framer: FrameReassembler::new(),
             replay_discarded_bytes: None,
             pending_bean_checkpoints: None,
@@ -925,6 +925,9 @@ impl FlightRecorder {
             if !truncated {
                 self.dropped_count = self.dropped_count.saturating_add(1);
             }
+        }
+        if self.entries.capacity() > 256 && self.entries.len().saturating_mul(4) < self.entries.capacity() {
+            self.entries.shrink_to((self.entries.len() * 2).max(64));
         }
     }
 

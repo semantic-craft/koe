@@ -13,21 +13,6 @@ use koe_engine::product::{
     ItemKind, RecordMode, RecordOrigin, ReviewState, SearchScope, SourcedItem, SpeakerName,
 };
 
-// Keep old physical links local. Only a visible entry represents the entire note.
-fn entry_has_highlights(rt: &KoeRuntime, id: &str) -> bool {
-    if rt.store.voice_note_entry_id(id) != Some(id) {
-        return rt.record_has_highlights(id);
-    }
-    rt.store.voice_note_for_record(id).is_some_and(|note| {
-        !note.marks_ms.is_empty()
-            || note.members.iter().any(|member| {
-                rt.store
-                    .record_header(&member.record_id)
-                    .is_some_and(|header| header.is_live() && header.has_highlights())
-            })
-    })
-}
-
 pub(in crate::mcp_surface) const MCP_RESPONSE_BYTE_BUDGET: usize = 1_200_000;
 const QUOTE_EXCERPT_MAX_JSON_BYTES: usize = 512;
 
@@ -762,7 +747,7 @@ pub(in crate::mcp_surface) fn call_read_tool(
                         && date_from.is_none_or(|from| ts >= from)
                         && date_to.is_none_or(|to| ts <= to)
                         && has_highlights_filter
-                            .is_none_or(|wanted| entry_has_highlights(rt, r.id()) == wanted)
+                            .is_none_or(|wanted| rt.entry_has_highlights(r.id()) == wanted)
                 })
                 .collect();
             let total = filtered.len();
@@ -800,7 +785,7 @@ pub(in crate::mcp_surface) fn call_read_tool(
                         "preview": preview,
                         "archived": record.is_archived(),
                         "trashed": record.is_trashed(),
-                        "hasHighlights": entry_has_highlights(rt, record.id()),
+                        "hasHighlights": rt.entry_has_highlights(record.id()),
                         "isTranscribing": rt.is_record_transcribing(record),
                         "hasMinutes": has_minutes,
                         "trashedAtMs": record.retention().trashed_at_ms(),
@@ -828,7 +813,7 @@ pub(in crate::mcp_surface) fn call_read_tool(
             )?;
             let id = required_str(obj, "record_id")?;
             let page = parse_record_segment_page(obj)?;
-            let has_highlights = entry_has_highlights(rt, id);
+            let has_highlights = rt.entry_has_highlights(id);
             let result = rt.record_detail_json(id).map(|mut detail| {
                 if let Some(detail_obj) = detail.as_object_mut() {
                     detail_obj.insert("hasHighlights".into(), Value::Bool(has_highlights));

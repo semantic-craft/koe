@@ -328,61 +328,12 @@ async fn prepare_oss_upload(
 
 const DOUBAO_BODY_LIMIT: usize = 10 * 1024 * 1024;
 
-pub(super) fn doubao_body(vocabulary: &[String]) -> Value {
-    let mut body = json!({"user":{"uid":"koe"},"audio":{"data":""},"request":{
-        "model_name":"bigmodel","enable_itn":true,"enable_punc":true,"enable_ddc":true,
-        "enable_speaker_info":true,"show_utterances":true
-    }});
-    if !vocabulary.is_empty() {
-        let words: Vec<_> = vocabulary.iter().map(|word| json!({"word":word})).collect();
-        body["request"]["corpus"] = json!({"context":json!({"hotwords":words}).to_string()});
-    }
-    body
-}
-
-pub(super) fn doubao_segments(
-    value: &Value,
-    offset: u64,
-    keep_speakers: bool,
-) -> Result<Vec<TranscriptSegment>, String> {
-    let items = value["result"]["utterances"]
-        .as_array()
-        .ok_or("豆包响应缺少分句")?;
-    let mut segments = Vec::new();
-    for item in items {
-        let text = item["text"].as_str().ok_or("豆包分句缺少文本")?.trim();
-        if text.is_empty() {
-            continue;
-        }
-        let start = item["start_time"].as_u64().ok_or("豆包分句缺少开始时间")?;
-        let end = item["end_time"].as_u64().ok_or("豆包分句缺少结束时间")?;
-        let speaker_id = &item["additions"];
-        let speaker = match speaker_id
-            .get("speaker_id")
-            .unwrap_or(&speaker_id["speaker"])
-        {
-            Value::String(id) if keep_speakers && !id.trim().is_empty() => {
-                Some(format!("说话人 {id}"))
-            }
-            Value::Number(id) if keep_speakers => Some(format!("说话人 {id}")),
-            _ => None,
-        };
-        segments.push(TranscriptSegment {
-            start_ms: offset.saturating_add(start),
-            end_ms: offset.saturating_add(end.max(start)),
-            text: text.into(),
-            speaker,
-        });
-    }
-    Ok(segments)
-}
-
 pub(super) async fn transcribe_doubao(
     config: &ProviderConfig,
     mut pcm16: Vec<u8>,
 ) -> Result<ProviderOutput, String> {
     let client = build_http_client()?;
-    let template = doubao_body(&config.vocabulary);
+    let template = super::doubao::doubao_body(&config.vocabulary);
     let overhead = template.to_string().len();
     // Base64 encodes each three WAV bytes into four JSON-safe characters.
     let limit = ((DOUBAO_BODY_LIMIT.saturating_sub(overhead) / 4 * 3).saturating_sub(44)) & !1;
@@ -434,7 +385,7 @@ pub(super) async fn transcribe_doubao(
         let bytes = read_bounded_bytes(response, remaining).await?;
         remaining -= bytes.len();
         let value = serde_json::from_slice(&bytes).map_err(|_| "豆包响应格式无效")?;
-        segments.extend(doubao_segments(&value, pcm_byte_ms(offset), single)?);
+        segments.extend(super::doubao::doubao_segments(&value, pcm_byte_ms(offset), single)?);
         offset = end;
     }
     Ok(ProviderOutput::Transcript { segments })
@@ -533,9 +484,12 @@ pub(super) async fn transcribe_qwen_flash(
 ) -> Result<ProviderOutput, String> {
     let (duration_ms, data_uri) = prepare_qwen_flash_data_uri(pcm16).await?;
     let client = build_http_client()?;
+    let payload = serde_json::to_vec(&qwen_flash_request_body(config, &data_uri))
+        .map_err(|_| "Qwen 语音请求编码失败")?;
     let mut req = client
         .post(&config.endpoint)
-        .json(&qwen_flash_request_body(config, &data_uri));
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload);
     if !config.api_key.trim().is_empty() {
         req = req.bearer_auth(&config.api_key);
     }
@@ -724,11 +678,14 @@ async fn submit_filetrans_task(
     config: &ProviderConfig,
     oss_url: &str,
 ) -> Result<String, String> {
+    let payload = serde_json::to_vec(&qwen_filetrans_request_body(config, oss_url))
+        .map_err(|_| "提交 Qwen 异步转写请求编码失败")?;
     let mut submit_req = client
         .post(&config.endpoint)
         .header("X-DashScope-Async", "enable")
         .header("X-DashScope-OssResourceResolve", "enable")
-        .json(&qwen_filetrans_request_body(config, oss_url));
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(payload);
     if !config.api_key.trim().is_empty() {
         submit_req = submit_req.bearer_auth(&config.api_key);
     }

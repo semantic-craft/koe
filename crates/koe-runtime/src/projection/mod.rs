@@ -1,11 +1,12 @@
-pub(crate) mod all_day;
-pub(crate) mod live_minutes;
-pub(crate) mod mode_workspaces;
+mod all_day;
+mod live_minutes;
+mod mode_workspaces;
 mod records;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap},
+    hash::{Hash, Hasher},
     sync::Arc,
 };
 
@@ -449,10 +450,151 @@ struct ProjectionFragments {
     workspaces: Box<RawValue>,
 }
 
-#[derive(Default)]
-pub(crate) struct ProjectionCache(RefCell<Option<(ProjectionKey, Shared<ProjectionFragments>)>>);
+type TodayAllDayCache = Option<(u64, Option<chrono::NaiveDate>, (usize, u64))>;
 
-type ProjectionKey = (Value, Vec<Option<u64>>);
+#[derive(Default)]
+pub(crate) struct ProjectionCache {
+    fragments: RefCell<Option<(ProjectionKey, Shared<ProjectionFragments>)>>,
+    last_json_len: Cell<usize>,
+    today_all_day: RefCell<TodayAllDayCache>,
+}
+
+impl ProjectionCache {
+    pub(crate) fn serialize_snapshot_json(&self, dto: &SnapshotDto<'_>) -> String {
+        let cap = self.last_json_len.get().max(4096);
+        let mut buf = Vec::with_capacity(cap + cap / 16);
+        if serde_json::to_writer(&mut buf, dto).is_ok() {
+            if let Ok(json) = String::from_utf8(buf) {
+                self.last_json_len.set(json.len());
+                return json;
+            }
+        }
+        "null".to_owned()
+    }
+
+    fn fragments_or_init(
+        &self,
+        revision: u64,
+        key: ProjectionKey,
+        build: impl FnOnce() -> FragmentResult,
+    ) -> FragmentResult {
+        if revision != u64::MAX {
+            if let Some((old, cached)) = self.fragments.borrow().as_ref() {
+                if *old == key {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        let fragments = build()?;
+        *self.fragments.borrow_mut() = Some((key, fragments.clone()));
+        Ok(fragments)
+    }
+
+    pub(super) fn today_all_day_or_compute(
+        &self,
+        revision: u64,
+        today: Option<chrono::NaiveDate>,
+        compute: impl FnOnce() -> (usize, u64),
+    ) -> (usize, u64) {
+        if revision != u64::MAX {
+            if let Some((rev, date, summary)) = self.today_all_day.borrow().as_ref() {
+                if *rev == revision && *date == today {
+                    return *summary;
+                }
+            }
+        }
+        let summary = compute();
+        if revision != u64::MAX {
+            *self.today_all_day.borrow_mut() = Some((revision, today, summary));
+        }
+        summary
+    }
+}
+
+struct ProjectionHasher(u64, u64);
+
+impl ProjectionHasher {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325, 0x9e37_79b9_7f4a_7c15)
+    }
+
+    fn write_str_val(&mut self, value: &str) {
+        value.len().hash(self);
+        self.write(value.as_bytes());
+    }
+
+    fn write_opt_str(&mut self, value: Option<&str>) {
+        match value {
+            Some(s) => {
+                1u8.hash(self);
+                self.write_str_val(s);
+            }
+            None => 0u8.hash(self),
+        }
+    }
+
+    const fn digest(self) -> (u64, u64) {
+        (self.0, self.1)
+    }
+}
+
+impl Hasher for ProjectionHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ self.1.rotate_left(32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h0 = self.0;
+        let mut h1 = self.1;
+        for &b in bytes {
+            h0 ^= u64::from(b);
+            h0 = h0.wrapping_mul(0x0100_0000_01b3);
+            h1 = h1.rotate_left(7) ^ u64::from(b);
+            h1 = h1.wrapping_mul(0x9e37_79b1_85eb_ca87);
+        }
+        self.0 = h0;
+        self.1 = h1;
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ProjectionKey {
+    revision: u64,
+    now_is_zero: bool,
+    tz_offset_secs: Option<i32>,
+    effective_tz_offset_secs: i32,
+    local_date: Option<chrono::NaiveDate>,
+    record_window_days: Option<u32>,
+    in_window_count: Option<usize>,
+    record_search_limit: usize,
+    live_duration_ms: u64,
+    is_quitting: bool,
+    requires_reopen: bool,
+    text_provider_configured: bool,
+    platform_kind: &'static str,
+    cap_active_tag: &'static str,
+    active_capture_mode_tag: Option<crate::command::CaptureMode>,
+    daily_rollup_revision: u64,
+    bean_pending: bool,
+    ble_connection_phase: u8,
+    ble_transfer_phase: u8,
+    ble_quiet_draining: bool,
+    ble_awaiting_stop: bool,
+    ble_recording_active: bool,
+    ble_realtime_paused: bool,
+    ble_connected: bool,
+    ble_busy: bool,
+    can_release_to_phone: bool,
+    dji_connected: bool,
+    dji_audio_ready: bool,
+    dji_has_charging_tx: bool,
+    dji_ready: bool,
+    dji_case_has_volumes: bool,
+    dji_case_importing: bool,
+    dji_verified_local_count: usize,
+    selection_can_start: bool,
+    dynamic_fingerprint: (u64, u64),
+}
 
 type FragmentResult = Result<Shared<ProjectionFragments>, serde_json::Error>;
 
@@ -711,177 +853,198 @@ impl KoeRuntime {
         &self,
         now: u64,
         live: (Option<&str>, u64),
+        dev: &device::DeviceView<'_>,
         mic: Option<&MicrophoneStatus>,
         selection: &CaptureSelection,
     ) -> ProjectionKey {
-        let dev = self.device.view();
         let store_state = self.store.state();
-        let trashed_days: Vec<Option<u64>> = if store_state.has_trashed_records {
-            self.store
-                .query_headers(RecordQuery::Trashed)
-                .into_iter()
-                .map(|r| trash_remaining_days(r, now))
-                .collect()
-        } else {
-            Vec::new()
-        };
         let cap = self.capture.view();
-        let crate::capture::ProjectionCaptureKey {
-            active_mic,
-            mic_asset_ids,
-            active_captures,
-            active_targets,
-        } = self.capture.projection_key_fragments(mic);
-        let drafts: Vec<_> = self
-            .speech
-            .session_summaries()
-            .into_iter()
-            .map(|s| (s.id, s.source.map(|src| src as u8), s.is_terminal, s.drafts))
-            .collect();
         let dji_ready = dev.dji_audio_ready && cap.dji_audio_input_id.is_some();
         let bean_pending = cap.bean_single_shot_mode.is_some()
             && self
                 .capture
                 .bean_capture_pending(&self.root, &self.store, &self.device);
-        let device_in_flight = self.device.projection_in_flight_key();
         let dji_verified_local_count = self.device.dji_verified_local_count();
-        let processing_busy = self.processing.projection_busy_key();
-        let pinned_ids: Vec<&str> = self.pinned_record_ids(live.0, mic).into_iter().collect();
         let in_window_count = self.window_in_range_count(now);
-        let state = serde_json::json!([
-            [
-                store_state.revision,
-                now == 0,
-                self.env.tz_offset_secs(),
-                self.env.effective_tz_offset_secs(),
-                self.local_date(now).map(|d| d.to_string()),
-            ],
-            [
-                self.selection.record_window_days(),
-                in_window_count,
-                self.selection.record_search_query(),
-                self.selection.record_search_limit(),
-            ],
-            pinned_ids,
-            live, self.selection.selected_quick_note_record,
-            self.selection.selected_all_day_date, self.selection.selected_live_minutes_record,
-            [self.is_quitting(), self.store.requires_reopen(), self.text_provider_configured()],
-            [self.platform.kind.as_str(), self.platform.host_display_name],
-            cap.active_tag, self.active_capture_mode_tag(), active_mic, mic_asset_ids, drafts,
-            active_captures, active_targets, device_in_flight, processing_busy,
+
+        let mut h = ProjectionHasher::new();
+        h.write_str_val(self.selection.record_search_query());
+        h.write_opt_str(self.selection.location.record.as_deref());
+        h.write_opt_str(self.selection.playback.record.as_deref());
+        h.write_opt_str(self.selection.selected_quick_note_record.as_deref());
+        h.write_opt_str(self.selection.selected_live_minutes_record.as_deref());
+        h.write_opt_str(live.0);
+        match &store_state.ask_scope {
+            koe_engine::product::SearchScope::Record(id) => {
+                1u8.hash(&mut h);
+                h.write_str_val(id);
+            }
+            _ => 0u8.hash(&mut h),
+        }
+        h.write_opt_str(cap.active_mic_record_id);
+        h.write_opt_str(cap.dji_quicknote_record_id);
+        h.write_opt_str(cap.first_active_bean_record_id);
+        self.capture.hash_active_capture_ids(&mut h);
+        self.speech.hash_session_ids(&mut h);
+        h.write_opt_str(self.selection.selected_all_day_date.as_deref());
+        h.write_str_val(&self.platform.host_display_name);
+        self.capture.hash_projection_key(mic, &mut h);
+        self.speech.hash_session_summaries(&mut h);
+        self.device.hash_projection_in_flight(&mut h);
+        let daily_rollup_revision = self.processing.hash_projection_busy(&mut h);
+        h.write_opt_str(dev.ble_device_name);
+        h.write_opt_str(dev.dji_online_tx_summary.as_deref());
+        h.write_opt_str(dev.dji_case_picker_summary.0.as_deref());
+        h.write_opt_str(dev.dji_case_picker_summary.1.as_deref());
+        h.write_str_val(&selection.source);
+        h.write_str_val(&selection.label);
+        h.write_str_val(&selection.badge);
+        h.write_opt_str(selection.active_source.as_deref());
+        if store_state.has_trashed_records {
+            1u8.hash(&mut h);
+            let trashed = self.store.query_headers(RecordQuery::Trashed);
+            trashed.len().hash(&mut h);
+            for r in trashed {
+                trash_remaining_days(r, now).hash(&mut h);
+            }
+        } else {
+            0u8.hash(&mut h);
+        }
+
+        ProjectionKey {
+            revision: store_state.revision,
+            now_is_zero: now == 0,
+            tz_offset_secs: self.env.tz_offset_secs(),
+            effective_tz_offset_secs: self.env.effective_tz_offset_secs(),
+            local_date: self.local_date(now),
+            record_window_days: self.selection.record_window_days(),
+            in_window_count,
+            record_search_limit: self.selection.record_search_limit(),
+            live_duration_ms: live.1,
+            is_quitting: self.is_quitting(),
+            requires_reopen: self.store.requires_reopen(),
+            text_provider_configured: self.text_provider_configured(),
+            platform_kind: self.platform.kind.as_str(),
+            cap_active_tag: cap.active_tag,
+            active_capture_mode_tag: self.active_capture_mode_tag(),
+            daily_rollup_revision,
             bean_pending,
-            dev.ble_device_name, dev.ble_connection_phase as u8, dev.ble_transfer_phase as u8,
-            [
-                dev.ble_quiet_draining,
-                dev.ble_awaiting_stop,
-                dev.ble_recording_active,
-                dev.ble_realtime_paused,
-            ],
-            [dev.ble_connected, dev.ble_busy, self.can_release_to_phone()],
-            [dev.dji_connected, dev.dji_audio_ready, dev.dji_has_charging_tx, dji_ready],
-            dev.dji_online_tx_summary,
-            [dev.dji_case_has_volumes, dev.dji_case_importing],
-            dev.dji_case_picker_summary, dji_verified_local_count,
-            [selection.source, selection.label, selection.badge], selection.active_source,
-            selection.can_start,
-        ]);
-        (state, trashed_days)
+            ble_connection_phase: dev.ble_connection_phase as u8,
+            ble_transfer_phase: dev.ble_transfer_phase as u8,
+            ble_quiet_draining: dev.ble_quiet_draining,
+            ble_awaiting_stop: dev.ble_awaiting_stop,
+            ble_recording_active: dev.ble_recording_active,
+            ble_realtime_paused: dev.ble_realtime_paused,
+            ble_connected: dev.ble_connected,
+            ble_busy: dev.ble_busy,
+            can_release_to_phone: self.can_release_to_phone(),
+            dji_connected: dev.dji_connected,
+            dji_audio_ready: dev.dji_audio_ready,
+            dji_has_charging_tx: dev.dji_has_charging_tx,
+            dji_ready,
+            dji_case_has_volumes: dev.dji_case_has_volumes,
+            dji_case_importing: dev.dji_case_importing,
+            dji_verified_local_count,
+            selection_can_start: selection.can_start,
+            dynamic_fingerprint: h.digest(),
+        }
     }
 
     fn projection_fragments(
-        &self, now: u64, (live_record_id, live_duration_ms): (Option<&str>, u64),
-        microphone: Option<&MicrophoneStatus>, capture_selection: &CaptureSelection,
+        &self,
+        now: u64,
+        (live_record_id, live_duration_ms): (Option<&str>, u64),
+        dev: &device::DeviceView<'_>,
+        microphone: Option<&MicrophoneStatus>,
+        capture_selection: &CaptureSelection,
     ) -> FragmentResult {
-        let key = self.projection_key(now, (live_record_id, live_duration_ms), microphone, capture_selection);
-        if let Some((old, cached)) = self.projection_cache.0.borrow().as_ref() {
-            if self.store.state().revision != u64::MAX && *old == key {
-                return Ok(cached.clone());
-            }
-        }
-        let mut entries: Vec<_> = self.live_entries().collect();
-        entries.sort_by_cached_key(|r| std::cmp::Reverse((self.entry_created_at(r), r.id())));
-        let window = self.build_record_window_filter(now, live_record_id, microphone);
-        let (rows, record_window, record_search) =
-            self.project_records_and_search(&entries, &window, live_record_id, live_duration_ms);
-        let mut trashed_records = self.store.query_headers(RecordQuery::Trashed);
-        trashed_records.sort_by(|a, b| {
-            b.retention()
-                .trashed_at_ms()
-                .cmp(&a.retention().trashed_at_ms())
-                .then_with(|| b.created_at_epoch_sec().cmp(&a.created_at_epoch_sec()))
-                .then_with(|| a.id().cmp(b.id()))
-        });
-        let trash_rows: Vec<_> = trashed_records
-            .iter()
-            .filter_map(|record| {
-                let trashed_at_ms = record.retention().trashed_at_ms()?;
-                let expires_at_ms = record.retention().expires_at_ms()?;
-                let remaining_days = trash_remaining_days(record, now)?;
-                let preview = if record.segment_count() > 0 {
-                    record.first_segment_preview().chars().take(100).collect()
-                } else {
-                    String::new()
+        let key = self.projection_key(now, (live_record_id, live_duration_ms), dev, microphone, capture_selection);
+        self.projection_cache
+            .fragments_or_init(self.store.state().revision, key, || {
+                let _ = self.store.load_all_minutes_summaries();
+                let mut entries: Vec<_> = self.live_entries().collect();
+                entries.sort_by_cached_key(|r| std::cmp::Reverse((self.entry_created_at(r), r.id())));
+                let window = self.build_record_window_filter(now, live_record_id);
+                let (rows, record_window, record_search) =
+                    self.project_records_and_search(&entries, &window, live_record_id, live_duration_ms);
+                let mut trashed_records = self.store.query_headers(RecordQuery::Trashed);
+                trashed_records.sort_by(|a, b| {
+                    b.retention()
+                        .trashed_at_ms()
+                        .cmp(&a.retention().trashed_at_ms())
+                        .then_with(|| b.created_at_epoch_sec().cmp(&a.created_at_epoch_sec()))
+                        .then_with(|| a.id().cmp(b.id()))
+                });
+                let trash_rows: Vec<_> = trashed_records
+                    .iter()
+                    .filter_map(|record| {
+                        let trashed_at_ms = record.retention().trashed_at_ms()?;
+                        let expires_at_ms = record.retention().expires_at_ms()?;
+                        let remaining_days = trash_remaining_days(record, now)?;
+                        let preview = if record.segment_count() > 0 {
+                            record.first_segment_preview().chars().take(100).collect()
+                        } else {
+                            String::new()
+                        };
+                        Some(TrashRecordRowDto {
+                            id: record.id(),
+                            title: record.title(),
+                            created_at_epoch_sec: record.created_at_epoch_sec(),
+                            duration_ms: record.duration_ms(),
+                            source: self.record_source_label(record),
+                            segment_count: record.segment_count(),
+                            preview,
+                            trashed_at_ms,
+                            expires_at_ms,
+                            remaining_days,
+                        })
+                    })
+                    .collect();
+                let items = self.sourced_items();
+                let proposed_task_count = items
+                    .tasks
+                    .iter()
+                    .filter(|t| t.0.state == "proposed")
+                    .count();
+                let proposed_memory_count = items
+                    .memories
+                    .iter()
+                    .filter(|m| m.0.state == "proposed")
+                    .count();
+                let active_memory_count = items
+                    .memories
+                    .iter()
+                    .filter(|m| m.0.state != "dismissed")
+                    .count();
+                let review_counts = ReviewCountsDto {
+                    proposed_task_count,
+                    proposed_memory_count,
+                    proposed_action_count: proposed_task_count + proposed_memory_count,
+                    active_memory_count,
                 };
-                Some(TrashRecordRowDto {
-                    id: record.id(),
-                    title: record.title(),
-                    created_at_epoch_sec: record.created_at_epoch_sec(),
-                    duration_ms: record.duration_ms(),
-                    source: self.record_source_label(record),
-                    segment_count: record.segment_count(),
-                    preview,
-                    trashed_at_ms,
-                    expires_at_ms,
-                    remaining_days,
-                })
+                let workspaces = self.mode_workspaces_dto(
+                    now,
+                    &WorkspaceProjection {
+                        records: &entries,
+                        window: &window,
+                        items: &items,
+                        live_record_id,
+                        live_duration_ms,
+                        microphone,
+                        capture_selection,
+                    },
+                );
+                Ok(Shared::new(ProjectionFragments {
+                    records: to_raw_value(&rows)?,
+                    record_window: to_raw_value(&record_window)?,
+                    record_search: to_raw_value(&record_search)?,
+                    trash_records: to_raw_value(&trash_rows)?,
+                    tasks: to_raw_value(&items.tasks)?,
+                    memories: to_raw_value(&items.memories)?,
+                    review_counts: to_raw_value(&review_counts)?,
+                    workspaces: to_raw_value(&workspaces)?,
+                }))
             })
-            .collect();
-        let items = self.sourced_items();
-        let proposed_task_count = items
-            .tasks
-            .iter()
-            .filter(|t| t.0.state == "proposed")
-            .count();
-        let proposed_memory_count = items
-            .memories
-            .iter()
-            .filter(|m| m.0.state == "proposed")
-            .count();
-        let active_memory_count = items
-            .memories
-            .iter()
-            .filter(|m| m.0.state != "dismissed")
-            .count();
-        let review_counts = ReviewCountsDto {
-            proposed_task_count,
-            proposed_memory_count,
-            proposed_action_count: proposed_task_count + proposed_memory_count,
-            active_memory_count,
-        };
-        let workspaces = self.mode_workspaces_dto(
-            now,
-            &WorkspaceProjection {
-                records: &entries,
-                window: &window,
-                items: &items,
-                live_record_id,
-                live_duration_ms,
-                microphone,
-                capture_selection,
-            },
-        );
-        let fragments = Shared::new(ProjectionFragments {
-            records: to_raw_value(&rows)?,
-            record_window: to_raw_value(&record_window)?,
-            record_search: to_raw_value(&record_search)?,
-            trash_records: to_raw_value(&trash_rows)?,
-            tasks: to_raw_value(&items.tasks)?,
-            memories: to_raw_value(&items.memories)?,
-            review_counts: to_raw_value(&review_counts)?,
-            workspaces: to_raw_value(&workspaces)?,
-        });
-        *self.projection_cache.0.borrow_mut() = Some((key, fragments.clone()));
-        Ok(fragments)
     }
 
     pub(crate) fn project_dto(&self, now: u64) -> SnapshotDto<'_> {
@@ -893,7 +1056,11 @@ impl KoeRuntime {
             .microphone_status(&dev.dji_display_name, &self.platform);
         let capture_selection = self.capture_selection();
         let fragments = self.projection_fragments(
-            now, (live_record_id, live_duration_ms), microphone.as_ref(), &capture_selection,
+            now,
+            (live_record_id, live_duration_ms),
+            &dev,
+            microphone.as_ref(),
+            &capture_selection,
         );
         let undo_trash = self.undo_trash.as_ref().map(|b| UndoTrashDto {
             record_id: &b.record_id,

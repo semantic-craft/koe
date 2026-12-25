@@ -34,12 +34,10 @@ public struct SettingsDoctorView: View {
         let speech = store.settings.speech
         ScrollView {
             VStack(alignment: .leading, spacing: AppSpacing.xl) {
-                Picker("设置", selection: $tab) {
-                    ForEach(SettingsTab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .fixedSize()
+                KoeSegmentedControl(
+                    selection: $tab,
+                    options: SettingsTab.allCases.map { KoeSegmentedOption(value: $0, title: $0.rawValue) }
+                )
                 .accessibilityIdentifier(KoeAccessibilityID.Settings.tabPicker)
                 .accessibilityValue(tab.accessibilityValue)
                 switch tab {
@@ -110,8 +108,8 @@ public struct SettingsDoctorView: View {
         }
         .padding(.horizontal, AppSpacing.md)
         .padding(.vertical, AppSpacing.sm)
-        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner))
-        .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner).stroke(AppColors.border))
+        .background(AppColors.surface1, in: RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: AppRadii.cardInner, style: .continuous).stroke(AppColors.border.opacity(0.8), lineWidth: 0.5))
     }
 
     @ViewBuilder
@@ -134,10 +132,11 @@ public struct SettingsDoctorView: View {
                 .padding(.horizontal, 12)
                 .frame(minHeight: 28)
                 .background(active ? AppColors.accent : AppColors.bgSubtle, in: Capsule())
-                .overlay(Capsule().stroke(active ? AppColors.accent : AppColors.border))
+                .overlay(Capsule().stroke((active ? AppColors.accent : AppColors.border).opacity(0.8), lineWidth: 0.5))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
         .accessibilityIdentifier(KoeAccessibilityID.Settings.presetChip(id))
         .accessibilityValue(active ? "selected" : "unselected")
     }
@@ -333,7 +332,7 @@ struct RetentionAndInboxSyncSettingsCard: View {
                         .foregroundStyle(AppColors.textMuted)
                 }
 
-                Divider().overlay(AppColors.border)
+                KoeHairlineDivider()
 
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 12) {

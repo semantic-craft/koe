@@ -39,13 +39,12 @@ pub use speech::LocalSpeechJobView;
 use capture::CaptureSelection;
 use device::{BleCommand, DeviceHub, SaveRecordingContext};
 pub use koe_client_providers::WakeupSignal;
-use koe_client_services::{product_store::ProductStore, recording_assets};
+use koe_client_services::product_store::ProductStore;
 pub use koe_client_services::product_store::{RecordHeader, RecordQuery, StoreState};
 use koe_engine::{product::*, session::TransferPhaseTag};
 use processing::ProcessingHub;
 use speech::{FileSpeechTrack, LocalAsrInput, SpeechHost, SpeechModelCommand};
 use serde_json::Value;
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 /// Version of the native JSON snapshot and command contract.
@@ -187,6 +186,9 @@ pub struct KoeRuntime {
     window_request_seq: u64,
     window_request_action: Option<String>,
     wakeup: WakeupSignal,
+    readonly_fast: bool,
+    startup_audio_housekeeping_pending: bool,
+    startup_speech_prep_model: Option<String>,
 }
 
 impl KoeRuntime {
@@ -212,6 +214,7 @@ impl KoeRuntime {
         let root = path.as_ref().to_path_buf();
         let wakeup = WakeupSignal::new();
         let store = ProductStore::open(&root).map_err(|e| e.to_string())?;
+        store.set_hydrated_cache_capacity(16);
         let device = DeviceHub::open(&root, wakeup.clone())?;
         let retention = inbox_bridge::RetentionState::open(&root)?;
         let inbox_bridge = inbox_bridge::InboxBridgeState::open(&root)?;
@@ -245,11 +248,12 @@ impl KoeRuntime {
             window_request_seq: 0,
             window_request_action: None,
             wakeup,
+            readonly_fast: false,
+            startup_audio_housekeeping_pending: true,
+            startup_speech_prep_model: None,
         };
         runtime.recover_local_captures()?;
-        runtime.reconcile_orphan_audio();
-        runtime.reclaim_cold_opus_wavs();
-        runtime.refresh_audio_storage_summary();
+        runtime.reconcile_orphan_audio_files_only();
         if let Err(error) = runtime.load_credentials() {
             runtime.set_error(error);
         }
@@ -260,9 +264,69 @@ impl KoeRuntime {
             .speech_engine
             .clone()
         {
-            let _ = runtime.prepare_speech_model(&id);
+            if runtime.processing.has_queued_auto_transcribe() {
+                let _ = runtime.prepare_speech_model(&id);
+            } else {
+                runtime.startup_speech_prep_model = Some(id);
+            }
         }
         Ok(runtime)
+    }
+
+    /// Opens a lightweight read-only runtime for side-effect-free CLI inspection commands.
+    ///
+    /// Skips exclusive workspace lock acquisition, WAL recovery, startup scans, credential
+    /// loading, and background worker thread initialization.
+    pub fn open_readonly_fast(path: impl AsRef<Path>) -> Result<Self, String> {
+        let root = path.as_ref().to_path_buf();
+        let wakeup = WakeupSignal::new();
+        let store = ProductStore::open_readonly_fast(&root).map_err(|e| e.to_string())?;
+        let device = DeviceHub::open_readonly(wakeup.clone());
+        let retention = inbox_bridge::RetentionState::default();
+        let inbox_bridge = inbox_bridge::InboxBridgeState::default();
+        let processing = ProcessingHub::open_readonly(
+            Box::<credentials::IsolatedCredentials>::default(),
+            wakeup.clone(),
+        );
+        let speech = speech::SpeechState::new(&root, wakeup.clone());
+        Ok(Self {
+            device,
+            store,
+            speech,
+            root,
+            generation: 1,
+            projection_cache: Default::default(),
+            selection: Default::default(),
+            processing,
+            platform: host::platform::HostPlatformProfile::default(),
+            retention,
+            inbox_bridge,
+            capture: Default::default(),
+            job_seq: command::JobSequence::default(),
+            error: None,
+            notice: None,
+            quit: Default::default(),
+            drain_error: None,
+            poll_retry_remaining_ms: 0,
+            poll_retry_backoff_ms: 0,
+            undo_trash: None,
+            last_now_sec: 0,
+            env: RuntimeEnv::system(),
+            flight_recorder: observability::flight_recorder::FlightRecorder::default(),
+            confirm_tokens: mcp_surface::ConfirmTokenStore::default(),
+            window_request_seq: 0,
+            window_request_action: None,
+            wakeup,
+            readonly_fast: true,
+            startup_audio_housekeeping_pending: false,
+            startup_speech_prep_model: None,
+        })
+    }
+
+    /// Reports whether this runtime was opened with [`Self::open_readonly_fast`].
+    #[must_use]
+    pub const fn is_readonly_fast(&self) -> bool {
+        self.readonly_fast
     }
 
     /// Returns a clone of the wakeup signal triggered by background async producers.
@@ -1433,6 +1497,22 @@ impl KoeRuntime {
     }
     /// Advances protocol deadlines and consumes completed provider work.
     pub fn poll_timers(&mut self, elapsed_ms: u64, now: u64) {
+        if self.readonly_fast {
+            return;
+        }
+        if std::mem::take(&mut self.startup_audio_housekeeping_pending) {
+            self.reclaim_cold_opus_wavs();
+            self.capture.refresh_audio_storage(&self.root);
+        }
+        if let Some(model_id) = self.startup_speech_prep_model.take() {
+            if matches!(
+                &self.store.state().provider.speech_engine,
+                SpeechEngine::Downloaded(id) if *id == model_id
+            ) && !self.speech.speech_ready(&SpeechEngine::Downloaded(model_id.clone()), false, false)
+            {
+                let _ = self.prepare_speech_model(&model_id);
+            }
+        }
         self.env.note_now_sec(now);
         self.poll_retry_remaining_ms = self.poll_retry_remaining_ms.saturating_sub(elapsed_ms);
         let had_immediate_before = self.has_immediate_work(now);
@@ -1531,16 +1611,12 @@ impl KoeRuntime {
     }
     /// Serializes an immutable projection without changing domain state.
     pub fn snapshot_json(&self, now: u64) -> String {
-        serde_json::to_string(&self.project_dto(now)).unwrap_or_else(|_| "null".to_owned())
+        self.projection_cache
+            .serialize_snapshot_json(&self.project_dto(now))
     }
     /// Structured read-only projection for native and CLI clients.
     pub fn snapshot(&self, now: u64) -> Value {
         serde_json::to_value(self.project_dto(now)).unwrap_or(Value::Null)
-    }
-    /// Advances timers and returns the diagnostic projection shared by CLI and local bridge.
-    pub fn doctor_snapshot(&mut self, now: u64) -> Value {
-        self.poll_timers(0, now);
-        self.doctor_snapshot_readonly()
     }
     pub(crate) fn effective_now_sec(&self, now: u64) -> u64 {
         if now > 0 {
@@ -1761,108 +1837,6 @@ impl KoeRuntime {
         (self.window_request_seq, self.generation)
     }
 
-    pub(crate) fn live_bean_capture_progress(&self) -> (Option<&str>, u64) {
-        let dev = self.device.view();
-        let (live_record_id, pcm_ms) = self.capture.live_bean_progress(&self.device, &self.speech);
-        let live_duration_ms = if dev.ble_recording_active
-            || matches!(dev.ble_transfer_phase, TransferPhaseTag::StreamingRealtime)
-        {
-            let opus_ms = u64::from(dev.ble_received_slices) * 20;
-            let record_ms = live_record_id
-                .and_then(|id| self.store.record_header(id))
-                .map_or(0, RecordHeader::duration_ms);
-            opus_ms.max(pcm_ms).max(record_ms)
-        } else {
-            0
-        };
-        (live_record_id, live_duration_ms)
-    }
-
-    pub(crate) fn device_json(&self) -> Value {
-        let (live_record_id, live_duration_ms) = self.live_bean_capture_progress();
-        serde_json::to_value(
-            self.device
-                .snapshot_dtos(&self.root, &self.store, live_record_id, live_duration_ms)
-                .0,
-        )
-        .unwrap_or(Value::Null)
-    }
-
-    pub(crate) fn device_status_mcp_json(&self, now: u64) -> Value {
-        let mut device = self.device_json();
-        if let Some(obj) = device.as_object_mut() {
-            obj.insert(
-                "secondaryHardware".into(),
-                self.device.secondary_hardware_mcp_json(),
-            );
-            obj.insert(
-                "inboxSyncStatus".into(),
-                serde_json::to_value(self.inbox_sync_dto(now)).unwrap_or(Value::Null),
-            );
-        }
-        device
-    }
-
-    pub(crate) fn record_has_highlights(&self, id: &str) -> bool {
-        self.store
-            .record_header(id)
-            .is_some_and(RecordHeader::has_highlights)
-    }
-
-    pub(crate) fn reclaim_cold_opus_wavs(&mut self) {
-        let _ = self.reclaim_cold_opus_wavs_with_budget(
-            recording_assets::OPUS_WAV_HOT_BUDGET_BYTES,
-            None,
-        );
-    }
-
-    pub(crate) fn reclaim_cold_opus_wavs_protecting(&mut self, protected_id: &str) {
-        let _ = self.reclaim_cold_opus_wavs_with_budget(
-            recording_assets::OPUS_WAV_HOT_BUDGET_BYTES,
-            Some(protected_id),
-        );
-    }
-
-    pub(crate) fn reclaim_cold_opus_wavs_with_budget(
-        &mut self,
-        hot_budget_bytes: u64,
-        extra_protected: Option<&str>,
-    ) -> recording_assets::AudioReclaimSummary {
-        let mut protected_ids = BTreeSet::new();
-        for filename in self.active_runtime_audio_filenames() {
-            let stem = filename
-                .strip_suffix(".wav")
-                .or_else(|| filename.strip_suffix(".opus"))
-                .or_else(|| filename.strip_suffix(".capture"))
-                .unwrap_or(&filename);
-            if !stem.is_empty() {
-                protected_ids.insert(stem.to_owned());
-            }
-        }
-        for id in self.selection.active_record_ids().into_iter().flatten() {
-            protected_ids.insert(id.to_owned());
-        }
-        if let Some(id) = extra_protected {
-            protected_ids.insert(id.to_owned());
-        }
-        let mut trashed_ids = BTreeSet::new();
-        for header in self.store.query_headers(RecordQuery::All) {
-            let id = header.id();
-            if header.is_analysis_pending() {
-                protected_ids.insert(id.to_owned());
-            }
-            if header.is_trashed() {
-                trashed_ids.insert(id.to_owned());
-            }
-        }
-        self.device.reclaim_cold_opus_wavs(
-            &self.root,
-            &protected_ids,
-            &trashed_ids,
-            hot_budget_bytes,
-        )
-    }
-
     pub(crate) fn ensure_opus_preview(&mut self, id: &str) -> Result<bool, String> {
         let marks_ms: Vec<u64> = self
             .store
@@ -1880,8 +1854,8 @@ impl KoeRuntime {
     pub(crate) fn maybe_start_auto_offline_pull(&mut self) -> bool {
         let quitting = self.is_quitting();
         let window = u64::from(self.effective_audio_retention_days()) * 86_400;
-        let auto_sync_cutoff_epoch_sec = (window > 0 && self.last_now_sec > window)
-            .then(|| self.last_now_sec - window);
+        let auto_sync_cutoff_epoch_sec =
+            (window > 0 && self.last_now_sec > window).then(|| self.last_now_sec - window);
         let evicted_bean_ids = self.retention.evicted_bean_file_ids();
         let (started, skip_error) = self.capture.with_bean_queues_mut(|active, targets| {
             self.device.maybe_start_auto_offline_pull(
@@ -1936,18 +1910,16 @@ impl KoeRuntime {
             self.clear_error();
             self.notice = Some(saved.notice.into());
             if saved.reset_live_speech {
-                self.processing.cancel_all_transcriptions_for_record(&saved.id);
+                self.processing
+                    .cancel_all_transcriptions_for_record(&saved.id);
                 self.cancel_capture_speech(&saved.id);
             }
             let had_live = self.capture_saved(&saved.id);
             self.reclaim_cold_opus_wavs_protecting(&saved.id);
             self.refresh_audio_storage_summary();
-            let already_transcribed = self
-                .store
-                .record_header(&saved.id)
-                .is_some_and(|h| {
-                    h.segment_count() > 0 && !h.has_recoverable_partial_transcription()
-                });
+            let already_transcribed = self.store.record_header(&saved.id).is_some_and(|h| {
+                h.segment_count() > 0 && !h.has_recoverable_partial_transcription()
+            });
             if saved.should_auto_transcribe && !had_live && !already_transcribed {
                 self.processing.enqueue_auto_transcribe([saved.id]);
             }

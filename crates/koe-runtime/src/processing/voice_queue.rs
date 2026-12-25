@@ -15,7 +15,7 @@ impl NoteRequest {
     pub(super) fn outdated(&self, store: &ProductStore, key: &RequestKey) -> bool {
         store.state().revision != self.revision
             && (provider_identity(store) != self.provider
-                || ProcessingHub::minutes_system_prompt(store, RecordMode::QuickNote) != self.system
+                || minutes_system_prompt(store, RecordMode::QuickNote) != self.system
                 || store.voice_note_input_version(&key.record_id).is_ok_and(|v| v != Some(self.version)))
     }
 
@@ -42,6 +42,20 @@ fn known_failure(error: &str) -> bool {
             | "问答服务未完整生成回答" | "问答服务返回空回答")
 }
 
+
+pub(super) fn minutes_system_prompt(store: &ProductStore, mode: RecordMode) -> String {
+    build_meeting_minutes_system_prompt(
+        "zh",
+        &[],
+        Some(MINUTES_INSTRUCTIONS),
+        &store.state().provider.minutes_vocabulary,
+        match mode {
+            RecordMode::QuickNote => MinutesStyle::ReadingNote,
+            RecordMode::Meeting => MinutesStyle::Meeting,
+            RecordMode::AllDay => MinutesStyle::AllDayOutline,
+        },
+    )
+}
 
 fn stale() -> StoreError {
     StoreError::Domain(ProductError::StaleRequest)
@@ -147,6 +161,27 @@ impl ProcessingHub {
         Ok(true)
     }
 
+    pub(super) fn voice_note_members_ready_inner(
+        &self,
+        store: &ProductStore,
+        device: &DeviceHub,
+        id: &str,
+    ) -> bool {
+        store.voice_note_for_record(id).is_none_or(|note| {
+            note.gaps().next().is_none()
+                && note.members.iter().all(|member| {
+                    let part = &member.record_id;
+                    store.record_header(part).is_some_and(|header| {
+                        !header.is_trashed()
+                            && header.segment_count() > 0
+                            && !header.is_analysis_pending()
+                    }) && !self.is_transcription_pending(part)
+                        && !self.local_opus_windows.contains_key(part)
+                        && !device.awaiting_bean_original(store, part)
+                })
+        })
+    }
+
     pub(super) fn start_voice_note(
         &mut self,
         store: &mut ProductStore,
@@ -157,7 +192,7 @@ impl ProcessingHub {
         if !explicit && !Self::auto_note_valid(store, id)? {
             return Ok(());
         }
-        let system = Self::minutes_system_prompt(store, RecordMode::QuickNote);
+        let system = minutes_system_prompt(store, RecordMode::QuickNote);
         let read = store.voice_note_read(id)?.ok_or_else(stale)?;
         let id = &read.aggregate.recording_id;
         let version = store.voice_note_input_version(id)?.ok_or_else(stale)?;
@@ -240,7 +275,7 @@ impl ProcessingHub {
             return Err(stale().into());
         }
         let read = store.voice_note_read(id)?.ok_or_else(stale)?;
-        let system = Self::minutes_system_prompt(store, RecordMode::QuickNote);
+        let system = minutes_system_prompt(store, RecordMode::QuickNote);
         let config = self.chat_config(store);
         let plan = plan(&read, note.version, store, &system)?;
         let retry_key = (id.clone(), key.input_revision);
