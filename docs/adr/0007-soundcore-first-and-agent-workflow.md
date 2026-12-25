@@ -33,7 +33,7 @@ Koe 在 Wave 1–4 合入 DJI Mic Mini 2S 完整能力后，验证了高保真�
 
 - **状态机严格隔离暂停与封箱：**
   - `TransportSession`（[crates/koe-engine/src/session/transfer.rs](../../crates/koe-engine/src/session/transfer.rs)）显式跟踪 `PausedOnDevice`（由 `0x18 0x82 [0x02]`、`1A/06` 状态 `2` 或设备握手 `recording_status == 2` 触发）。
-  - 暂停分段落盘后必须标记 `FinalizedRecording.is_complete = false`。`DeviceCustody`（[crates/koe-runtime/src/device/custody.rs](../../crates/koe-runtime/src/device/custody.rs)）对 `is_complete == false`、`recording_status == 2`（暂停未封箱）或 `base_slice_offset > 0` 的续录前缀**严禁签发 `CustodyReceipt`**。
+  - 暂停分段落盘后必须标记 `FinalizedRecording.is_complete = false`。`DeviceCustody`（[crates/koe-runtime/src/device/custody/mod.rs](../../crates/koe-runtime/src/device/custody/mod.rs)）对 `is_complete == false`、`recording_status == 2`（暂停未封箱）或 `base_slice_offset > 0` 的续录前缀**严禁签发 `CustodyReceipt`**。
   - 当同一 `file_id` 从暂停态继续录制（`1A/06` 状态 `1` 或目录重连识别）时，`finalize_staged_catalog` 与 `ingest` 分发入口必须以该文件已捕获片数 `captured_slices` 作为 `base_slice_offset` 续接，禁止从 `slice 0` 重新回灌已落盘前缀。
 - **D3200 硬件闪存零自动删档：**
   - 针对豆子 58.2 GB 机载存储，Koe 永久禁止后台无人值守自动删档，避免未封箱、低时间戳未对齐或跨端尚未同步的设备原声丢失。
@@ -48,7 +48,7 @@ Koe 在 Wave 1–4 合入 DJI Mic Mini 2S 完整能力后，验证了高保真�
 
 - **流式盘暂存：** 用磁盘流 `.bean-pull-staging/<file_id>.part` 与原子 `.part.meta`（磁盘不落任何密钥字节）替代 `256 MiB` 内存 `opus_buffer` 上限，支持断链后按 `166 * N` 字节精确续传。
 - **超长文件保护：** `.opus` 设为磁盘长期主本，超过 48 kHz RIFF WAV 4 GiB 上限（约 12.42 小时）的文件按有界窗口分段解码供本地/云端转写，避免 `WavCapacityExceeded` 与内存峰值飙升。
-- **防饥饿拉取调度与智能分流：** 离线队列按「半截 `.part`（含防饥饿计数） > `< 15 min` 最新闪记快车道 > 长文件从新到旧」排序；拉取结束后按 `< 3 min` 进 `QuickNote`、`>= 3 min` 按离线 VAD 静音边界拆段进 `AllDay`。
+- **防饥饿拉取调度与智能分流：** 离线队列按「半截 `.part`（含防饥饿计数） > `< 15 min` 最新闪记快车道 > 长文件从新到旧」排序；拉取结束后按 `< 3 min` 进 `QuickNote`、`>= 3 min` 按离线 VAD 静音边界拆段进 `AllDay`（注：`v2.9.0` `#969` 起，离线普通长录底层仍按 `180 s` 切片托管与转写，但按单次采集归入同一 `voice_notes` 入口整篇整理，详见 [mode-workspaces.md](../mode-workspaces.md)）。
 - **重点标记与对时护栏：** 硬件双击 `SliceMark`（`flags & 0x01`）经 `segment_covering_ms` 标红为 `[S# ★ 重点标记]` 注入纪要提示词并保留前端跳转标签；`PR-3` 规划新增的 `DeviceCommands::sync_time`（`0x01/0xA6`）须在实机 `04.92` 固件向量验明后再启用，低时间戳未同步 `file_id < 1_700_000_000` 禁止盲目合并前缀。
 
 ### 2.5 本地原声过期与纯文字 Agent 桥梁（PR-4 演进边界）

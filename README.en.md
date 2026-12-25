@@ -78,18 +78,20 @@ Koe handles encrypted BLE framing, high-rate audio buffers, and macOS permission
 
 ## CLI and MCP
 
-While the macOS `Koe.app` is running, it opens an owner-private Unix domain socket inside its container (`.koe` directory mode `0700`, `koe.sock` mode `0600`, verified via `getpeereid` for the same UID). CLI commands and external AI agents attach to the live `KoeRuntime` session over that socket, or fall back to single-writer file locking when the GUI app is closed:
+While the macOS `Koe.app` is running, it opens an owner-private Unix domain socket inside its container (`.koe` directory mode `0700`, `koe.sock` mode `0600`, verified via `getpeereid` for the same UID). Installing `/Applications/Koe.app` via `./scripts/install-macos.sh` also Developer ID-signs `Contents/MacOS/koe-cli` and links `~/.local/bin/koe`. CLI commands and external AI agents attach directly to the live `KoeRuntime` session and refresh the GUI while the app is open, fall back to single-writer file locking when the app is closed, and never contend for workspace locks when `--bridge-only` is passed:
 
 ```bash
-cargo run --package koe-cli -- status
-cargo run --package koe-cli -- search "product decisions"
-cargo run --package koe-cli -- ask "what needs follow-up next"
-cargo run --package koe-cli -- mcp-stdio
-cargo run --package koe-cli -- doctor --bundle diagnostics.json
-cargo run --package koe-cli -- doctor --replay diagnostics.json
+koe tool list --json
+koe view overview --bridge-only
+koe search "product decisions" --mode meeting --bridge-only
+koe ui navigate records --bridge-only
+koe mcp-stdio --bridge-only
+koe doctor --bundle diagnostics.json
+koe doctor --replay diagnostics.json
 ```
 
-- **17 MCP stdio tools.** Serves targeted projections for full-text search, today brief, record list and paginated record details, cited Q&A, task and memory review or completion, note creation, segment annotation, transcript editing, speaker rename and merge, archive and Trash recovery, minutes vocabulary sync (`manage_vocabulary`), D3200 status and control, and generation polling, with `--bridge-only` zero-lock bridge mode. **Permanent purge is excluded by design** so agents cannot trigger irreversible deletion.
+- **28 MCP tools and unified CLI.** Covers structured full-text search, 11 read-only workspace views, record lists, paginated details, and batch management, cited Q&A, task and memory review, note creation and transcript editing, mic and system-audio capture, audio playback and lane switching, daily AI rollups, import and Markdown export, non-secret settings, hotword vocabulary sync, D3200 and DJI controls, and UI navigation and window visibility; see the [Agent API & Automation Guide](docs/agent-api.md). Permanent purge operations are gated by a two-step short-lived `confirm_token`, and reading or writing API keys or Keychain credentials over CLI/MCP is strictly prohibited.
+- **macOS semantic accessibility automation.** Native `KoeMacUI` exposes stable `AXIdentifier` and state values through a centralized `KoeAccessibilityID` registry, paired with `scripts/mac-ax` for `--json`, `--id`, `type --submit`, `wait`, and window screenshots.
 - **Redacted diagnostics and replay.** All three hosts can export the Rust flight recorder. `koe doctor --bundle [path]` exports the same JSON format and writes to stdout when the path is omitted. `koe doctor --replay <file>` replays the bundle deterministically in a temporary workspace. See the [security policy](SECURITY.md#诊断包与资料包) for export boundaries.
 
 ## Build and install
@@ -126,7 +128,7 @@ Koe follows a four-layer dependency direction. C ABI `KOE_HOST_API_VERSION = 2` 
 | Layer 3 · Runtime & Host API | [koe-runtime](crates/koe-runtime/), [koe-host-api](crates/koe-host-api/) | Session orchestration, `RequestKey` transactions, binary PCM FFI fast path, immutable `generation` snapshots, and `.koe/koe.sock` local RPC |
 | Layer 4 · Native Hosts & CLI | [apple-shared](platforms/apple-shared/), [macOS](platforms/macos/), [iOS](platforms/ios/), [Android](platforms/android/), [koe-cli](crates/koe-cli/) | UI-free `KoeAppleCore` on both Apple hosts, macOS `KoeMacUI`, iOS `KoeiOSApp`, and Android Compose/JNI. Hosts own system I/O, and CLI/MCP use the same workspace contract |
 
-Further reading: [Architecture & State Ownership](docs/ARCHITECTURE.md) · [D3200 Protocol Notes](PROTOCOL.md) · [Mode Workspaces](docs/mode-workspaces.md) · [v2.9.0 Release Notes](docs/releases/v2.9.0.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md).
+Further reading: [Architecture & State Ownership](docs/ARCHITECTURE.md) · [Agent API & Automation Guide](docs/agent-api.md) · [D3200 Protocol Notes](PROTOCOL.md) · [Mode Workspaces](docs/mode-workspaces.md) · [v2.9.0 Release Notes](docs/releases/v2.9.0.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Third-Party Notices](THIRD_PARTY_NOTICES.md).
 
 ## Open-source acknowledgements
 
@@ -136,7 +138,7 @@ Koe combines ideas from open-source voice and wearable projects into an independ
 | --- | --- | --- |
 | **[msime](https://github.com/metasequoiaime/msime)** | Pure-Rust core + thin native Apple host four-layer split | Exposes versioned C ABI v2 with `catch_unwind`, immutable `generation` snapshots, and an owner-private `koe.sock` RPC socket shared by GUI, CLI, and MCP |
 | **[tacshi/Soundcore](https://github.com/tacshi/Soundcore)** | Reverse-engineered D3200 BLE protocol notes and Dart client | Ports the protocol to `#![forbid(unsafe_code)]` Rust state machines with exact `166 * N` byte slice resume, double-tap flag parsing, and telemetry polling |
-| **[BasedHardware/omi](https://github.com/BasedHardware/omi)** | Wearable disconnect WAL custody and review confirmation cards | Requires `CustodyReceipt` disk verification before `0x1A/0x10` device deletion, and wires three-state review to 17 MCP tools |
+| **[BasedHardware/omi](https://github.com/BasedHardware/omi)** | Wearable disconnect WAL custody and review confirmation cards | Requires `CustodyReceipt` disk verification before `0x1A/0x10` device deletion, and wires three-state review to 28 MCP tools |
 | **[screenpipe](https://github.com/screenpipe/screenpipe)** | Timeline context aggregation and global live caption strip | Drives `LiveCaptionBar` directly from Rust `SpeechSession` snapshots across both D3200 and Mac microphone streams |
 | **[TaoSheng](https://github.com/0xCoach/TaoSheng)** | All-day 5-minute memory segments, multi-mode workspaces, citation relabeling, and optimistic locks | Ships three formal workspaces, non-blocking 5-minute segment pipelines, `RequestKey` guards, and `relabel_citations` |
 | **[Shiyin](https://github.com/juinwei7/Shiyin)** | CoreAudio mic + system audio capture and structured templates | Pairs `-100 dBFS` Barker-13 canary detection with system dialog inspection on a Rust-managed dual-lane sparse timeline |
